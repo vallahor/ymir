@@ -229,9 +229,10 @@ fn end_text_write(
         0
     else
         @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
+    // A turn here is one model call: a turn with a tool call and its answer counts 2.
     try w.print(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
-        .{ run.turns, subtree.input + subtree.output, active_s },
+        .{ run.calls, subtree.input + subtree.output, active_s },
     );
     try cost_text(w, run.cost);
     try w.writeAll("; subtree: ");
@@ -1329,7 +1330,12 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
         .run = p,
         .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
     } });
-    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
+    // Two model calls in the turn: a tool call, then the answer.
+    try s.send(.{ .turn_ended = .{
+        .run = c,
+        .end = .{ .done = "child result" },
+        .usage = .{ .calls = 2 },
+    } });
     // The parent heard the end: its wait ended and a new runner started from its session.
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
     try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[2]);
@@ -1339,7 +1345,7 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
-        "Usage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+        "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
         "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
 }
 
