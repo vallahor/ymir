@@ -35,7 +35,7 @@ const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
-const confine = @import("../search/confine.zig");
+const LibraryRoots = @import("../harness/library_roots.zig");
 const files = @import("../settings/files.zig");
 const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
@@ -2913,6 +2913,18 @@ const SessionTools = struct {
         });
         const roots = &session_tools.harness.library_roots;
         roots.options.command_file = command_file;
+        roots.options.roots_folder = protected[ROOTS_FOLDER_INDEX];
+        roots.options.roots_folder_target = profile.read_only_targets[ROOTS_FOLDER_INDEX];
+        // Load the project roots file only when the sandbox protected it from the start.
+        const project_file = try std.fs.path.resolveAlloc(
+            arena,
+            &.{ inputs.root, ".ymir/roots.json" },
+        );
+        roots.options.project_file_at_start = false;
+        for (protected, profile.read_only_targets) |file, target| {
+            if (target.len == 0 or !paths.equal(.native, file, project_file)) continue;
+            roots.options.project_file_at_start = true;
+        }
         roots.configure(roots_file, inputs.tree_trusted);
     }
 
@@ -2944,27 +2956,14 @@ const SessionTools = struct {
             if (target.len != 0 and paths.equal(.native, target, real)) return true;
         }
         const folder = session_tools.protected_roots[ROOTS_FOLDER_INDEX];
-        const folder_target = targets[ROOTS_FOLDER_INDEX];
-        if (folder_target.len == 0) return false;
-        if (!paths.is_inside(.native, named, folder)) return false;
-        const inner = std.mem.trimStart(u8, named[folder.len..], "/\\");
-        if (inner.len == 0) return false;
-        var dir = std.Io.Dir.openDirAbsolute(io, folder_target, .{}) catch return false;
-        defer dir.close(io);
-        // One open with no link followed: the handle gives the kind, the links and the path.
-        const opened = confine.open_file(io, dir, inner) catch return false;
-        defer opened.close(io);
-        const stat = opened.stat(io) catch return false;
-        // A second hard link could live outside the protected folder.
-        if (stat.kind != .file or stat.nlink != 1) return false;
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const size = opened.realPath(io, &buffer) catch return false;
-        const actual = paths.display_path(arena, .native, buffer[0..size]) catch |err|
+        const target = targets[ROOTS_FOLDER_INDEX];
+        const opened = LibraryRoots.open_folder_file(arena, io, folder, target, named) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return false,
+                error.Missing, error.Refused => return false,
             };
-        return paths.is_inside(.native, actual, folder_target);
+        opened.close(io);
+        return true;
     }
 
     fn has_roots_file(io: std.Io, files_to_protect: []const []const u8) bool {

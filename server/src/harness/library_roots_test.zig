@@ -471,3 +471,56 @@ test "library roots: the configured user file can change and project trust contr
     roots.set_file("");
     try testing.expect(fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
 }
+
+test "library roots: a project roots file made after the session start is not loaded" {
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("lib/a.txt", "alpha\n");
+    const roots = &fixture.harness.library_roots;
+    // The session sandbox did not protect .ymir/roots.json: it did not exist at the start.
+    roots.options.project_file_at_start = false;
+    try testing.expect(fixture.call(.read, "{\"path\":\"here:a.txt\"}").failed);
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"here\":\"../lib\"}}");
+    try testing.expect(fixture.call(.read, "{\"path\":\"here:a.txt\"}").failed);
+    const listing = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(std.mem.find(u8, listing.text, "here: ") == null);
+}
+
+test "library roots: a changed roots.d file must pass the handle check again" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    const io = testing.io;
+    try fixture.put("lib/a.txt", "alpha\n");
+    try fixture.put("outside/evil.json", "{\"roots\":{\"evil\":\"../lib\"}}");
+    const file = "project/.ymir/roots.d/mine.json";
+    try fixture.put(file, "{\"roots\":{\"mine\":\"../lib\"}}");
+    const roots = &fixture.harness.library_roots;
+    roots.options.roots_folder = try fixture.path("project/.ymir/roots.d");
+    roots.options.roots_folder_target = roots.options.roots_folder;
+    roots.configure(try fixture.path(file), true);
+    try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
+
+    const kept = "roots file problem: .ymir/roots.d/mine.json: not a regular file with one " ++
+        "link inside .ymir/roots.d; the last good roots stay";
+    // A link to a file outside the folder: the last good roots stay, with one problem.
+    try fixture.tmp.dir.deleteFile(io, file);
+    try fixture.tmp.dir.symLink(io, "../../../outside/evil.json", file, .{});
+    const linked = fixture.call(.read, "{\"path\":\"mine:a.txt\"}");
+    try testing.expect(!linked.failed);
+    try has(linked.text, kept);
+    try testing.expect(fixture.call(.read, "{\"path\":\"evil:a.txt\"}").failed);
+    const once = fixture.call(.read, "{\"path\":\"mine:a.txt\"}");
+    try testing.expect(std.mem.find(u8, once.text, "problem") == null);
+
+    // A regular file with a second hard link outside the folder is refused too.
+    try fixture.tmp.dir.deleteFile(io, file);
+    try fixture.put(file, "{\"roots\":{\"mine\":\"../lib\",\"two\":\"../lib\"}}");
+    try fixture.tmp.dir.hardLink(file, fixture.tmp.dir, "outside/alias.json", io, .{});
+    const second = fixture.call(.read, "{\"path\":\"two:a.txt\"}");
+    try testing.expect(second.failed);
+    try has(second.text, kept);
+    try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
+}

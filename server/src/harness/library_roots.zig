@@ -42,13 +42,24 @@ pub const Options = struct {
     env: []const []const u8 = &.{},
     /// The canonical user file protected by the session sandbox. Null for standalone tools.
     command_file: ?[]const u8 = null,
+    /// False when the session sandbox did not protect `<cwd>/.ymir/roots.json` at the start
+    /// (it did not exist then): the loader skips that file.
+    project_file_at_start: bool = true,
+    /// The session's `.ymir/roots.d` folder and its real path at the start ("": none). A user
+    /// file in it is read only through the checked handle of `open_folder_file`.
+    roots_folder: []const u8 = "",
+    roots_folder_target: []const u8 = "",
 };
 
 const Stamp = struct { path: []const u8 = "", size: u64 = 0, mtime: i96 = 0 };
 const Data = struct {
     roots: std.ArrayList(Root) = .empty,
     problems: std.ArrayList([]const u8) = .empty,
+    /// The user file in `.ymir/roots.d` failed the handle check: it was skipped.
+    refused: bool = false,
 };
+
+const FOLDER_REFUSAL = "not a regular file with one link inside .ymir/roots.d";
 
 options: Options,
 memory: std.heap.ArenaAllocator,
@@ -317,26 +328,12 @@ pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot
         try std.fs.path.join(arena, &.{ options.home, CONFIG_FILE })
     else
         "";
-    const project = if (roots.trusted)
+    const project = if (roots.trusted and options.project_file_at_start)
         try std.fs.path.join(arena, &.{ options.cwd, CONFIG_FILE })
     else
         "";
     const stamps = [2]Stamp{ stamp(io, user), stamp(io, project) };
-    if (roots.stamps == null or !same_stamps(roots.stamps.?, stamps)) {
-        var memory: std.heap.ArenaAllocator = .init(roots.memory.child_allocator);
-        errdefer memory.deinit();
-        const cache = memory.allocator();
-        var data: Data = .{};
-        try discover(cache, options, stamps, &data);
-        var stored = stamps;
-        for (&stored) |*item| item.path = try cache.dupe(u8, item.path);
-        roots.memory.deinit();
-        roots.memory = memory;
-        roots.stamps = stored;
-        roots.data = data;
-        roots.reported = false;
-        roots.revision +%= 1;
-    }
+    if (roots.stamps == null or !same_stamps(roots.stamps.?, stamps)) try roots.refresh(stamps);
     var data: Data = .{};
     for (roots.data.roots.items) |root| try data.roots.append(arena, .{
         .name = try arena.dupe(u8, root.name),
@@ -363,6 +360,38 @@ pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot
         .scope = roots.scope,
         .problems = problems,
     };
+}
+
+/// Discovers the roots again for new stamps. A user file that fails the `.ymir/roots.d` handle
+/// check keeps the last good roots (none yet: the file is skipped) and gives one problem.
+fn refresh(roots: *LibraryRoots, stamps: [2]Stamp) Allocator.Error!void {
+    var memory: std.heap.ArenaAllocator = .init(roots.memory.child_allocator);
+    // The arena that is not in use at the end: the new one, or the old one after the swap.
+    defer memory.deinit();
+    var data: Data = .{};
+    try discover(memory.allocator(), roots.options, stamps, &data);
+    const keep = data.refused and roots.stamps != null;
+    if (keep) {
+        roots.data.problems = .empty;
+    } else {
+        std.mem.swap(std.heap.ArenaAllocator, &memory, &roots.memory);
+        roots.data = data;
+    }
+    const owner = roots.memory.allocator();
+    if (data.refused) {
+        const file = stamps[0].path;
+        const shown = relative(roots.options.cwd, file) orelse file;
+        const detail = if (keep)
+            FOLDER_REFUSAL ++ "; the last good roots stay"
+        else
+            FOLDER_REFUSAL ++ "; the file is skipped";
+        try problem(owner, &roots.data, shown, detail);
+    }
+    var stored = stamps;
+    for (&stored) |*item| item.path = try owner.dupe(u8, item.path);
+    roots.stamps = stored;
+    roots.reported = false;
+    roots.revision +%= 1;
 }
 
 fn take_problems(roots: *LibraryRoots, state: Snapshot) []const u8 {
@@ -461,6 +490,10 @@ fn discover(
         const config = read_config(arena, options, item.path, index == 0) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unreadable => continue,
+            error.Refused => {
+                data.refused = true;
+                continue;
+            },
         };
         try load(arena, options, data, &entries, item.path, config.bytes, config.commands);
     }
@@ -497,18 +530,31 @@ fn read_small(arena: Allocator, io: Io, path: []const u8) ReadError![]const u8 {
 }
 
 const Config = struct { bytes: []const u8, commands: bool };
+const ConfigError = ReadError || error{Refused};
 
 fn read_config(
     arena: Allocator,
     options: Options,
     path: []const u8,
     user: bool,
-) ReadError!Config {
+) ConfigError!Config {
     const io = options.io;
     const target = paths.real_path(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Unreadable,
     };
+    const folder = options.roots_folder;
+    if (folder.len != 0 and paths.is_inside(.native, path, folder)) {
+        const target_folder = options.roots_folder_target;
+        const checked = open_folder_file(arena, io, folder, target_folder, path) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Missing => return error.Unreadable,
+                error.Refused => return error.Refused,
+            };
+        defer checked.close(io);
+        return read_open_config(arena, options, checked, path, target, user);
+    }
     const parent = std.fs.path.dirname(target) orelse return error.Unreadable;
     const dir = confine.open_absolute_dir(io, parent) catch return error.Unreadable;
     defer dir.close(io);
@@ -516,6 +562,42 @@ fn read_config(
         return error.Unreadable;
     defer file.close(io);
     return read_open_config(arena, options, file, path, target, user);
+}
+
+pub const FolderFileError = Allocator.Error || error{ Missing, Refused };
+
+/// The roots file `named` in `folder` (`folder_target`: its real path at the session start),
+/// opened once with no link followed at any part. The handle must be a regular file with one
+/// link whose real path is inside `folder_target`: a link or a second hard link could put the
+/// bytes outside the protected folder. The caller reads from it and closes it.
+pub fn open_folder_file(
+    arena: Allocator,
+    io: Io,
+    folder: []const u8,
+    folder_target: []const u8,
+    named: []const u8,
+) FolderFileError!Io.File {
+    if (folder.len == 0 or folder_target.len == 0) return error.Refused;
+    if (!paths.is_inside(.native, named, folder)) return error.Refused;
+    const inner = std.mem.trimStart(u8, named[folder.len..], "/\\");
+    if (inner.len == 0) return error.Refused;
+    const dir = confine.open_absolute_dir(io, folder_target) catch return error.Refused;
+    defer dir.close(io);
+    const file = confine.open_file(io, dir, inner) catch |err| switch (err) {
+        error.Missing => return error.Missing,
+        else => return error.Refused,
+    };
+    errdefer file.close(io);
+    const stat = file.stat(io) catch return error.Refused;
+    if (stat.kind != .file or stat.nlink != 1) return error.Refused;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const size = file.realPath(io, &buffer) catch return error.Refused;
+    const actual = paths.display_path(arena, .native, buffer[0..size]) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Refused,
+    };
+    if (!paths.is_inside(.native, actual, folder_target)) return error.Refused;
+    return file;
 }
 
 fn read_open_config(
