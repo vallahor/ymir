@@ -178,6 +178,9 @@ pub const Approval = struct {
     /// The asked actions as `<kind> <target>`, each ended by a 0 byte: what a session or
     /// project answer grants.
     asked: []const u8 = "",
+    /// The model's text when the answer is deny: the mode's or the rule's refusal. A gate
+    /// with no policy keeps the plain text.
+    refused: []const u8 = FakeAgent.USER_DENIED,
 };
 
 /// Where the user's session and project grants go: the policy check that the next calls
@@ -453,7 +456,7 @@ pub const Gate = struct {
             .allow => "",
             .deny => |text| try arena.dupe(u8, text),
             .ask => |approval| ask: {
-                if (denied.*) break :ask FakeAgent.USER_DENIED;
+                if (denied.*) break :ask approval.refused;
                 const owner = waiter orelse break :ask try arena.print(
                     "Blocked: the policy asks before {s} {s}, and a script cannot ask; " ++
                         "make this call directly.",
@@ -463,7 +466,7 @@ pub const Gate = struct {
                     .allow => "",
                     .deny => refused: {
                         denied.* = true;
-                        break :refused FakeAgent.USER_DENIED;
+                        break :refused approval.refused;
                     },
                     .stopped => "interrupted",
                     .unavailable => "the approval request could not be shown",

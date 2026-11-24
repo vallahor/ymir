@@ -7910,7 +7910,7 @@ test "runner process: a literal inline-code bash call refuses the script; one in
     try testing.expect(script_run.is_error);
     try testing.expect(std.mem.startsWith(u8, script_run.output, prerun_module.REFUSED) or
         std.mem.find(u8, script_run.output, "\n" ++ prerun_module.REFUSED) != null);
-    try testing.expect(std.mem.find(u8, script_run.output, "tools.bash{...} (exec ") != null);
+    try testing.expect(std.mem.find(u8, script_run.output, "tools.bash{...} (bash touch ") != null);
     try testing.expect(std.mem.find(u8, script_run.output, "exit") == null);
     // 2. No effect: the write did not run and the command did not start.
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker.txt", .{}));

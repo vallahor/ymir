@@ -223,6 +223,11 @@ pub const Policy = struct {
             }
         }
         var result = verdict orelse policy.mode_verdict(action_in);
+        // A rule's allow or ask never widens the read-only mode; a rule's deny keeps its text.
+        if (verdict != null and result.decision != .deny and policy.mode == .read_only) {
+            const mode = policy.mode_verdict(action_in);
+            if (mode.decision == .deny) result = mode;
+        }
         for ([_]Layer{
             .global,
             .project_shared,
