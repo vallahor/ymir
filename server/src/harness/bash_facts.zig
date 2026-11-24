@@ -10,6 +10,12 @@ const assert = std.debug.assert;
 pub const EXIT_KILLED: i64 = 128 + 9;
 /// The exit of a command whose code is not known: its shell ended before it gave one.
 pub const EXIT_UNKNOWN: i64 = -1;
+/// The shell's exit for a command it did not find.
+const EXIT_NOT_FOUND: i64 = 127;
+/// The limit of a command with no timeout given.
+pub const TIMEOUT_S_DEFAULT: u32 = 120;
+/// Past the sleeps of a command with no timeout (`plain_sleeps`): room for what else it runs.
+pub const SLEEP_ROOM_S: f64 = 60;
 
 /// How ymir ended the command before its own end.
 pub const Stop = enum { none, timeout, cancel };
@@ -52,6 +58,12 @@ pub const Facts = struct {
     /// stdout and stderr are both empty.
     no_output: bool = false,
     benign: Benign = .none,
+    /// No timeout was given: `limit_s` is the default.
+    default_limit: bool = false,
+    /// What ran, as the call gave it.
+    command: []const u8 = "",
+    /// The command's stderr, for the hint of a codemode call run as a shell command.
+    stderr: []const u8 = "",
 
     /// The call failed: an exit that is not 0 and not benign, a stop of ymir or a shell that
     /// ended.
@@ -168,6 +180,52 @@ pub fn write_trailer(writer: *std.Io.Writer, facts: Facts) std.Io.Writer.Error!v
     }
     if (facts.ended_in) |dir| try writer.print(" · ended in {s}", .{dir});
     try writer.writeAll("]\n");
+    if (facts.code == EXIT_NOT_FOUND and std.mem.find(u8, facts.stderr, "tools.") != null and
+        std.mem.find(u8, facts.stderr, "command not found") != null)
+    {
+        try writer.writeAll(
+            "hint: tools.NAME{...} is Lua: run it with the codemode tool, not bash.\n",
+        );
+    }
+    if (facts.stop == .timeout) {
+        if (facts.default_limit) {
+            try writer.print("hint: no timeout was given, so the default of {d} s applied; " ++
+                "rerun with timeout=N (seconds) for a longer command, or with " ++
+                "background=true to get a job id at once and read its state later with " ++
+                "job=ID.\n", .{TIMEOUT_S_DEFAULT});
+        } else if (waits(facts.command)) {
+            try writer.writeAll("hint: a command that waits (a sleep, a poll loop): rerun it " ++
+                "with background=true to get a job id at once, do other work, and read its " ++
+                "state and output later with job=ID.\n");
+        }
+    }
+}
+
+/// A command that sleeps or polls: its timeout is the wait, not a stuck process.
+fn waits(command: []const u8) bool {
+    var words = std.mem.tokenizeAny(u8, command, SPACE);
+    while (words.next()) |word| {
+        const Word = enum { sleep, wait, until, @"while" };
+        if (std.meta.stringToEnum(Word, word) != null) return true;
+    }
+    return false;
+}
+
+/// The seconds of the `sleep N` words of a command outside a loop; 0 in a loop, whose count is
+/// not known.
+pub fn plain_sleeps(command: []const u8) f64 {
+    var words = std.mem.tokenizeAny(u8, command, SPACE);
+    var total: f64 = 0;
+    while (words.next()) |word| {
+        const Loop = enum { @"while", until, @"for" };
+        if (std.meta.stringToEnum(Loop, word) != null) return 0;
+        if (!std.mem.eql(u8, word, "sleep")) continue;
+        const after = words.peek() orelse continue;
+        const number = std.mem.trimEnd(u8, std.mem.trimEnd(u8, after, ";&|)"), "s");
+        const seconds = std.fmt.parseFloat(f64, number) catch continue;
+        if (seconds > 0 and std.math.isFinite(seconds)) total += seconds;
+    }
+    return total;
 }
 
 /// A run time as people read it: `850 ms`, `2.5 s`, `3m 7s`.
@@ -225,6 +283,62 @@ test "bash facts: the facts line on success, exit, timeout, cancel and a shell e
         "(no output)\n(exit 1: no match)\n[exit 1 · 1 ms]\n",
         .{ .code = 1, .ms = 1, .no_output = true, .benign = .no_match },
     );
+}
+
+test "bash facts: a timeout at the default limit says how to rerun; a wait says background" {
+    const testing = std.testing;
+    try testing.expectEqual(120, TIMEOUT_S_DEFAULT);
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try write_trailer(&writer, .{
+        .command = "make",
+        .code = EXIT_KILLED,
+        .ms = 120_000,
+        .stop = .timeout,
+        .limit_s = 120,
+        .default_limit = true,
+    });
+    try testing.expectEqualStrings("[exit 137 · 2m 0s · timed out after 120 s]\n" ++
+        "hint: no timeout was given, so the default of 120 s applied; rerun with timeout=N " ++
+        "(seconds) for a longer command, or with background=true to get a job id at once " ++
+        "and read its state later with job=ID.\n", writer.buffered());
+    // An explicit timeout: no hint.
+    writer = .fixed(&buffer);
+    try write_trailer(&writer, .{
+        .command = "make",
+        .code = EXIT_KILLED,
+        .ms = 5,
+        .stop = .timeout,
+        .limit_s = 300,
+    });
+    try testing.expect(std.mem.find(u8, writer.buffered(), "background=true") == null);
+    // A wait loop: the hint to run it in the background.
+    writer = .fixed(&buffer);
+    try write_trailer(&writer, .{
+        .command = "until test -f x; do sleep 1; done",
+        .code = EXIT_KILLED,
+        .ms = 5,
+        .stop = .timeout,
+        .limit_s = 300,
+    });
+    try testing.expect(std.mem.endsWith(u8, writer.buffered(), "]\nhint: a command that waits " ++
+        "(a sleep, a poll loop): rerun it with background=true to get a job id at once, do " ++
+        "other work, and read its state and output later with job=ID.\n"));
+    // A plain sleep longer than the default sets the limit: its wait, not a kill at 120 s.
+    try testing.expectEqual(150, plain_sleeps("cd x && sleep 150; echo ready"));
+    try testing.expectEqual(3, plain_sleeps("sleep 1s && sleep 2;"));
+    try testing.expectEqual(0, plain_sleeps("while true; do sleep 5; done"));
+    try testing.expectEqual(0, plain_sleeps("make"));
+    try testing.expectEqual(0, plain_sleeps("sleep"));
+    // A codemode call run as a shell command.
+    writer = .fixed(&buffer);
+    try write_trailer(&writer, .{
+        .code = 127,
+        .ms = 5,
+        .stderr = "bash: line 1: tools.read{path=x}: command not found\n",
+    });
+    try testing.expectEqualStrings("[exit 127 · 5 ms]\nhint: tools.NAME{...} is Lua: run it " ++
+        "with the codemode tool, not bash.\n", writer.buffered());
 }
 
 test "bash facts: exit 1 of a search, a diff or a test is an answer, not a failure" {

@@ -16,7 +16,7 @@ const bash_facts = @import("bash_facts.zig");
 const Result = catalog.Result;
 const Args = files.Args;
 
-pub const TIMEOUT_S_DEFAULT: u32 = 120;
+pub const TIMEOUT_S_DEFAULT: u32 = bash_facts.TIMEOUT_S_DEFAULT;
 pub const TIMEOUT_S_MAX: u32 = 3600;
 /// The longest wait on a job in one call.
 pub const WAIT_S_MAX: u32 = 600;
@@ -270,12 +270,21 @@ fn with_notice(arena: std.mem.Allocator, preview: Preview, finished: Procs.Finis
 /// The time limit of a foreground command.
 const Limit = struct {
     seconds: f64,
+    /// No timeout was given: the default applies.
+    default: bool = false,
 
-    fn of(args: Args) Limit {
+    fn of(args: Args, command: []const u8) Limit {
         // A limit that is not a number above 0 is no limit given: the default applies.
         const given = args.number("timeout") orelse 0;
-        const seconds = if (given > 0) given else TIMEOUT_S_DEFAULT;
-        return .{ .seconds = @min(seconds, @as(f64, TIMEOUT_S_MAX)) };
+        var limit: Limit = .{ .seconds = given, .default = !(given > 0) };
+        if (limit.default) limit.seconds = TIMEOUT_S_DEFAULT;
+        // `sleep 150; echo x` with no timeout: the wait it asks for and room for the rest.
+        const sleeps = bash_facts.plain_sleeps(command);
+        if (limit.default and sleeps >= limit.seconds) limit = .{
+            .seconds = sleeps + bash_facts.SLEEP_ROOM_S,
+        };
+        limit.seconds = @min(limit.seconds, @as(f64, TIMEOUT_S_MAX));
+        return limit;
     }
 
     fn ns(limit: Limit) u64 {
@@ -301,6 +310,7 @@ fn facts_of(
         .ms = finished.ms,
         .stop = stop,
         .limit_s = limit.seconds,
+        .default_limit = limit.default,
         .ended_in = ended_in(finished.cwd, base),
         .no_output = no_output,
     };
@@ -339,8 +349,12 @@ fn command_end(
         !finished.inherited_sandbox;
     var facts = facts_of(finished, limit, base, no_output);
     // The notice about the outer sandbox is a part of stderr.
-    const stderr =
-        if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else finished.err.output;
+    const stderr = if (finished.inherited_sandbox)
+        try std.mem.concat(arena, u8, &.{ finished.err.output, INHERITED_SANDBOX_NOTICE })
+    else
+        finished.err.output;
+    facts.command = command;
+    facts.stderr = stderr;
     facts.benign = bash_facts.exit1_benign(
         command,
         facts.code,
@@ -503,7 +517,7 @@ pub fn run(
     const command = args.string("command") orelse "";
     if (std.mem.trim(u8, command, " \t\r\n\x0b\x0c").len == 0)
         return files.fail(arena, "command is empty", .{});
-    const limit: Limit = .of(args);
+    const limit: Limit = .of(args, command);
     const background = args.boolean("background");
     const id = shells.submit(.{
         .command = command,

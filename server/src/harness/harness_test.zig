@@ -237,7 +237,11 @@ test "harness bash: the facts line in each presentation, the stop texts and an e
             \\{"command":"sleep 30","timeout":0.5}
         , presentation);
         try testing.expect(timed.failed);
-        try expect_facts(timed.text, "(no output)\n[exit 137 · ", " · timed out after 0.5 s]\n");
+        // A command that waits: the hint to run it in the background.
+        try expect_facts(timed.text, "(no output)\n[exit 137 · ", " · timed out after 0.5 s]\n" ++
+            "hint: a command that waits (a sleep, a poll loop): rerun it with background=true " ++
+            "to get a job id at once, do other work, and read its state and output later with " ++
+            "job=ID.\n");
         // The shell itself ended: a signal to it, not a stop of ymir.
         const shell = fixture.bash_as(
             \\{"command":"echo before; kill -9 $$"}
@@ -277,6 +281,13 @@ test "harness bash: the facts line in each presentation, the stop texts and an e
     , .script);
     try testing.expect(other.failed);
     try expect_facts(other.text, "(no output)\n[exit 1 · ", "]\n");
+    // A codemode call given to bash: the hint names the codemode tool.
+    const lua = fixture.bash_as(
+        \\{"command":"tools.read{path=x}"}
+    , .direct);
+    try testing.expect(lua.failed);
+    try testing.expect(std.mem.endsWith(u8, lua.text, "]\nhint: tools.NAME{...} is Lua: run " ++
+        "it with the codemode tool, not bash.\n"));
     // A limit that is not a number above 0 is the default, not an error.
     for ([_][]const u8{
         \\{"command":"echo ok","timeout":0}
