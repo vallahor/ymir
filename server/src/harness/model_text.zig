@@ -57,7 +57,12 @@ pub fn key(w: *Writer, text: []const u8) Writer.Error!void {
 
 /// A rawtail value: one line, the outer blanks trimmed, line breaks as " / ".
 pub fn raw(w: *Writer, text: []const u8) Writer.Error!void {
-    var rest = std.mem.trim(u8, text, " \t\r\n");
+    try raw_untrimmed(w, std.mem.trim(u8, text, " \t\r\n"));
+}
+
+/// A rawtail value that keeps its outer blanks (a grep pattern), line breaks as " / ".
+fn raw_untrimmed(w: *Writer, text: []const u8) Writer.Error!void {
+    var rest = text;
     while (rest.len > 0) {
         const at = std.mem.findAny(u8, rest, "\r\n") orelse {
             try w.writeAll(rest);
@@ -132,7 +137,7 @@ pub fn grep(
         has_enclosing = has_enclosing or hit.enclosing.len > 0;
     }
     try w.print("summary: {d} {s} of ", .{ total, plural(total, "occurrence", "occurrences") });
-    try raw(w, pattern);
+    try raw_untrimmed(w, pattern);
     try w.print(" in {d} {s}\n", .{ files, plural(files, "file", "files") });
     if (shown < total) {
         try w.print("shown: {d} of {d} matches (limit={d} shows all)\n", .{ shown, total, total });

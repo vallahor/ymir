@@ -1375,8 +1375,8 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
             "\"src/a.odin\"[1]{line,role,enclosing,text:raw}:\n" ++
                 "  7,def,helper,helper :: proc(n: int) -> int {\n",
         }, .not = &.{} },
-        // The reference keeps the pattern's end space in the summary ("of def  in"): not yet.
         .{ .args = "{\"pattern\":\"def \",\"path\":\"py\"}", .want = &.{
+            "summary: 2 occurrences of def  in 1 file\n",
             "\"py/b.py\"[2]{",
             "\n  2,ref,get,def get(self):\n",
             "\n  5,ref,top,def top(a):\n",
