@@ -11,9 +11,11 @@ const Error = ymui.context.Error;
 opener: ymui.Id = .none,
 card: ymui.Id = .none,
 list: ymui.Id = .none,
+sub_list: ymui.Id = .none,
 viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
 plugins_open: bool = false,
+requested: bool = false,
 
 pub const Action = enum { none, opened, closed, skills, subscription, trust };
 pub const Choice = union(enum) { skill: skills_menu.Choice, subscription };
@@ -71,7 +73,7 @@ pub fn take_input(menu: *StatusMore, ctx: *Context, ready: bool, list_open: bool
             .mouse => |mouse| {
                 if (mouse.action != .press) continue;
                 if (list_keys) return .none;
-                for ([_]ymui.Id{ menu.opener, menu.card, menu.list }) |id| {
+                for ([_]ymui.Id{ menu.opener, menu.card, menu.list, menu.sub_list }) |id| {
                     const box = ctx.box_of(id) orelse continue;
                     if (box.contains(mouse.position)) break;
                 } else {
@@ -162,14 +164,14 @@ pub fn draw_at(
     });
     defer ymui.row_end(ctx);
     const id = try ctx.make_id(@src(), .none);
-    if (menu.opener != id) menu.* = .{ .opener = id };
+    if (menu.opener != id) menu.* = .{ .opener = id, .requested = menu.requested };
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
     const opening = hit.fired() and menu.card == .none;
     if (hit.fired()) {
         menu.close();
         ctx.refresh(@src());
     }
-    const open = opening or menu.card != .none;
+    const open = opening or menu.requested or menu.card != .none;
     const lit = open or hit.hovered or hit.ring;
     try ymui.element.box_open(ctx, id, .{
         .tag = "status_more",
@@ -287,7 +289,11 @@ pub fn draw_bar(
         ctx.refresh(@src());
     }
     const row = ctx.box_of(row_id) orelse return null;
-    const anchor = ctx.box_of(menu.opener) orelse return null;
+    const anchor = ctx.box_of(menu.opener) orelse {
+        if (menu.requested) ctx.refresh(@src());
+        return null;
+    };
+    menu.requested = false;
     const scale = ctx.metrics.line / 20;
     var buffer: [32]u8 = undefined;
     const skills = std.mem.print(&buffer, "Skills ({d})", .{loaded}) catch unreachable;
@@ -317,8 +323,8 @@ pub fn draw_bar(
         },
     });
     defer ymui.layer_end(ctx);
-    const prior_list = menu.list;
     menu.list = .none;
+    menu.sub_list = .none;
     var choice: ?Choice = null;
     inline for (std.enums.values(Tab), 0..) |tab, i| {
         const id = try ctx.make_id(@src(), .{ .number = i });
@@ -371,25 +377,15 @@ pub fn draw_bar(
             .profiler => "Profiling is not available in this client",
         }, .above);
         if (tab == .skills and selected) {
-            // The list ends at the tab's right end, a gap above the bar, so the bar stays in
-            // sight. Its size and the tab's box come from the last frame.
-            const prior = ctx.box_of(prior_list);
-            const tab_box = ctx.box_of(id);
-            if (prior == null or tab_box == null) ctx.refresh(@src());
-            const size: ymui.metrics.Size = if (prior) |box|
-                .{ .width = box.width, .height = box.height }
-            else
-                .{ .width = 0, .height = 0 };
-            const right = if (tab_box) |box| box.x + box.width else x + widths[i];
-            const bar_top = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
-            var options: ymui.layer.LayerOptions = .{ .origin = .{
-                .x = @max(row.x, right - size.width),
-                .y = @max(0, bar_top - BAR_GAP * scale - size.height),
-            } };
-            options.card.tag = "skills";
-            menu.list = try ymui.layer_begin(ctx, @src(), options);
-            if (try picker.draw(ctx, palette)) |skill| choice = .{ .skill = skill };
-            ymui.layer_end(ctx);
+            if (ctx.box_of(id)) |chip| {
+                var status_box = row;
+                status_box.y = row.y - (BAR_HEIGHT + BAR_GAP) * scale;
+                if (try picker.draw_anchored(ctx, palette, chip, status_box)) |skill| {
+                    choice = .{ .skill = skill };
+                }
+                menu.list = picker.card;
+                menu.sub_list = picker.sub_card;
+            } else ctx.refresh(@src());
         }
         ymui.box_end(ctx);
     }

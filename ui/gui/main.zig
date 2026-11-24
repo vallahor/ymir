@@ -810,6 +810,7 @@ fn app_loop(
             const web_urls = [_]?[:0]const u8{
                 app.pulls.take_url(),
                 app.view.take_web_url(),
+                app.pulls.take_url(),
                 app.status.usage.take_web_url(),
             };
             for (web_urls) |maybe_url| {
