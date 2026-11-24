@@ -86,7 +86,15 @@ pub fn write(w: *std.Io.Writer, policy: *const Policy, on: bool) std.Io.Writer.E
         }
         for (action.TEXT_LAYERS) |layer| {
             const narrow = !action.is_user_owned(layer) or policy.closed.contains(layer);
-            for (policy.layer_rules(layer)) |*rule| {
+            const layer_rules = policy.layer_rules(layer);
+            assert(layer_rules.len <= layers.LAYER_RULES_MAX);
+            var indices: [layers.LAYER_RULES_MAX]u16 = undefined;
+            for (layer_rules, 0..) |rule, index| {
+                assert(rule.source_position < layer_rules.len);
+                indices[rule.source_position] = @intCast(index);
+            }
+            for (indices[0..layer_rules.len]) |index| {
+                const rule = &layer_rules[index];
                 if (rule.decision == .allow or !role_meets(policy.role, rule.kind)) continue;
                 if (!narrow and overridden(policy, layer, rule)) continue;
                 if (!emit) {
