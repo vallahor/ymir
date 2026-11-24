@@ -56,7 +56,7 @@ pub fn parse(text: []const u8) ?Ident {
     return .{ .pid = pid, .start = start };
 }
 
-extern "c" fn proc_pidinfo(
+pub extern "c" fn proc_pidinfo(
     pid: c_int,
     flavor: c_int,
     arg: u64,
@@ -65,7 +65,7 @@ extern "c" fn proc_pidinfo(
 ) c_int;
 
 /// `struct proc_bsdinfo` of <sys/proc_info.h>, the fields up to the start time.
-const BsdInfo = extern struct {
+pub const BsdInfo = extern struct {
     flags: u32,
     status: u32,
     xstatus: u32,
@@ -84,7 +84,7 @@ const BsdInfo = extern struct {
     start_tvsec: u64,
     start_tvusec: u64,
 };
-const PROC_PIDTBSDINFO = 3;
+pub const PROC_PIDTBSDINFO = 3;
 const SZOMB = 5;
 comptime {
     std.debug.assert(@sizeOf(BsdInfo) == 136);

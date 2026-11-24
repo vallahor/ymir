@@ -48,6 +48,8 @@ pub const sandbox = @import("sandbox/root.zig");
 pub const paths = @import("platform/paths.zig");
 pub const project = @import("platform/project.zig");
 pub const lifeline = @import("platform/lifeline.zig");
+/// The stack of a stuck process, read before a timeout kills it.
+pub const proc_stacks = @import("platform/proc_stacks.zig");
 /// Process hardening: no core files, no loader injection variables, no debugger in release.
 pub const harden = @import("platform/harden.zig");
 pub const file_lock = @import("platform/file_lock.zig");

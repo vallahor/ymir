@@ -16,6 +16,10 @@ const CLOSE_SHOWN_MAX: u32 = 5;
 const NAME_BYTES_MAX: usize = 255;
 /// Folders the walk up climbs at most.
 const DEPTH_MAX: u32 = 512;
+/// Entries the same-name walk reads at most.
+const SAME_NAME_ENTRIES_MAX: u32 = 50_000;
+/// Same-name paths shown at most.
+const SAME_NAME_SHOWN_MAX: u32 = 3;
 /// The distance added to a name that only shares a topic word with the missing name: it ranks
 /// after every near spelling.
 const TOPIC_RANK: u32 = 100;
@@ -92,25 +96,81 @@ pub fn hint(
         ) orelse continue;
         try close.append(arena, .{ .name = name, .distance = distance });
     }
+    std.mem.sort(Close, close.items, {}, Close.less_than);
+    // A file or folder that moved: the same name elsewhere in the checkout.
+    var elsewhere: []const u8 = "";
+    if (close.items.len == 0 or close.items[0].distance > 0) {
+        const found = try same_name(arena, io, folder, std.fs.path.basename(full));
+        if (found.len > 0) elsewhere = try arena.print(
+            " Same name elsewhere: {s}.",
+            .{try std.mem.join(arena, ", ", found)},
+        );
+    }
     const shown = files.display(context, folder);
     if (close.items.len == 0) {
         if (count > LISTED_MAX) return arena.print(
-            "\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).",
-            .{ shown, count },
+            "\nNearest folder that exists: {s} ({d} entries, no close name; ls lists them).{s}",
+            .{ shown, count, elsewhere },
         );
         std.mem.sort([]const u8, all.items, {}, name_less_than);
         return arena.print(
-            "\nNearest folder that exists: {s}. It has: {s}.",
-            .{ shown, try std.mem.join(arena, ", ", all.items) },
+            "\nNearest folder that exists: {s}. It has: {s}.{s}",
+            .{ shown, try std.mem.join(arena, ", ", all.items), elsewhere },
         );
     }
-    std.mem.sort(Close, close.items, {}, Close.less_than);
     const names = try arena.alloc([]const u8, @min(close.items.len, CLOSE_SHOWN_MAX));
     for (names, close.items[0..names.len]) |*name, item| name.* = item.name;
     return arena.print(
-        "\nNearest folder that exists: {s}. Close names there: {s}.",
-        .{ shown, try std.mem.join(arena, ", ", names) },
+        "\nNearest folder that exists: {s}. Close names there: {s}.{s}",
+        .{ shown, try std.mem.join(arena, ", ", names), elsewhere },
     );
+}
+
+/// The full paths named `name` under the git checkout that holds `folder`, breadth first, a
+/// folder with a `/`; none outside a checkout. Hidden folders and `build` are skipped.
+fn same_name(
+    arena: std.mem.Allocator,
+    io: Io,
+    folder: []const u8,
+    name: []const u8,
+) error{OutOfMemory}![]const []const u8 {
+    if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return &.{};
+    var root = folder;
+    var depth: u32 = 0;
+    while (depth < DEPTH_MAX) : (depth += 1) {
+        const git = try std.fs.path.join(arena, &.{ root, ".git" });
+        const checkout = if (Io.Dir.cwd().access(io, git, .{})) |_| true else |_| false;
+        if (checkout) break;
+        root = std.fs.path.dirname(root) orelse return &.{};
+    } else return &.{};
+    var found: std.ArrayList([]const u8) = .empty;
+    var queue: std.ArrayList([]const u8) = .empty;
+    try queue.append(arena, root);
+    var seen: u32 = 0;
+    var next: usize = 0;
+    while (next < queue.items.len and found.items.len < SAME_NAME_SHOWN_MAX and
+        seen < SAME_NAME_ENTRIES_MAX) : (next += 1)
+    {
+        var dir = Io.Dir.cwd().openDir(io, queue.items[next], .{ .iterate = true }) catch
+            continue;
+        defer dir.close(io);
+        var iterator = dir.iterate();
+        while (iterator.next(io) catch null) |entry| {
+            seen += 1;
+            if (std.mem.startsWith(u8, entry.name, ".")) continue;
+            if (std.mem.eql(u8, entry.name, "build")) continue;
+            const path = try std.fs.path.join(arena, &.{ queue.items[next], entry.name });
+            const folder_entry = entry.kind == .directory;
+            if (std.mem.eql(u8, entry.name, name) and found.items.len < SAME_NAME_SHOWN_MAX) {
+                try found.append(
+                    arena,
+                    if (folder_entry) try std.mem.concat(arena, u8, &.{ path, "/" }) else path,
+                );
+            }
+            if (folder_entry) try queue.append(arena, path);
+        }
+    }
+    return found.items;
 }
 
 fn name_less_than(_: void, a: []const u8, b: []const u8) bool {

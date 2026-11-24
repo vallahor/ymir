@@ -13,6 +13,7 @@ const LibraryRoots = @import("library_roots.zig");
 const bash = @import("bash.zig");
 const outcome = @import("outcome.zig");
 const Procs = @import("procs.zig");
+const ChangedFiles = @import("changed_files.zig");
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
 const root_bash_hint = @import("root_bash_hint.zig");
@@ -29,6 +30,8 @@ procs: Procs = undefined,
 has_bash: bool = false,
 /// Where a cut text that the process thread did not spill goes.
 spill: spill_module.Spill,
+/// The deleted files of each repository at the last bash command, for the changed files.
+changed: ChangedFiles,
 mutex: Io.Mutex = .init,
 calls: [CALLS_MAX]Call = @splat(.{}),
 /// The bash calls' habit lines shown and the log files they wrote.
@@ -77,6 +80,7 @@ pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, O
             .secrets = options.secrets,
         },
         .search = .init(options.gpa, options.io, root),
+        .changed = .init(options.gpa, options.io),
         .library_roots = .init(options.gpa, .{
             .io = options.io,
             .cwd = root,
@@ -86,6 +90,7 @@ pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, O
     };
     errdefer harness.search.deinit();
     errdefer harness.library_roots.deinit();
+    errdefer harness.changed.deinit();
     if (options.bash.len > 0) {
         try harness.procs.start(options);
         harness.has_bash = true;
@@ -98,6 +103,7 @@ pub fn deinit(harness: *Harness) void {
     if (harness.has_bash) harness.procs.deinit();
     harness.search.deinit();
     harness.library_roots.deinit();
+    harness.changed.deinit();
     harness.gpa.free(harness.context.root);
     harness.gpa.free(harness.context.home);
     harness.* = undefined;
@@ -198,6 +204,7 @@ fn run_prepared(
             });
         }
     }
+    scoped.spill = &harness.spill;
     const context = &scoped;
     const search: files.Search = .{
         .searcher = if (scoped.library_root == null) &harness.search else null,
@@ -224,6 +231,8 @@ fn run_prepared(
             stop,
             presentation,
             if (options.bash_purpose == .tool) harness.sandbox_lines else null,
+            &harness.changed,
+            .{ .io = harness.context.io, .config = harness.checks },
         ),
     };
     // The call was open at the interrupt (01 section 6.9).

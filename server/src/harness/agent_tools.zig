@@ -22,6 +22,19 @@ fn lane(_: *anyopaque, kind: catalog.Kind) tools_module.Lane {
     return catalog.lane_of(kind);
 }
 
+/// A call of a name the harness does not know: Ymir's own tools (msg, plan, worker...) run
+/// only inside codemode, so the text names that way.
+fn unknown_tool(arena: std.mem.Allocator, name: []const u8) tools_module.Result {
+    const prefix = "mcp__ymir__";
+    const shown = if (std.mem.startsWith(u8, name, prefix)) name[prefix.len..] else name;
+    const text = arena.print(
+        "no tool \"{s}\"; Ymir tools (msg, plan, worker...) run inside codemode as " ++
+            "tools.NAME{{...}}",
+        .{shown},
+    ) catch return .{ .text = "no such tool", .is_error = true };
+    return .{ .text = text, .is_error = true };
+}
+
 fn run(
     context: *anyopaque,
     arena: std.mem.Allocator,
@@ -29,9 +42,7 @@ fn run(
     stop: *const std.atomic.Value(bool),
 ) tools_module.Result {
     const harness: *Harness = @ptrCast(@alignCast(context));
-    const kind = catalog.kind_of(
-        call.name,
-    ) orelse return .{ .text = "no such tool", .is_error = true };
+    const kind = catalog.kind_of(call.name) orelse return unknown_tool(arena, call.name);
     // A write and an edit give their details: the call's tool item shows their patch.
     const structured = switch (kind) {
         .write, .edit => true,
