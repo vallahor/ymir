@@ -528,3 +528,336 @@ test "policy decision cost: one decision from cached layers" {
     try testing.expect(ns_each < 50_000);
     try testing.expectEqual(@as(u32, 0), denied);
 }
+
+// The reference rule matrices (policy_test.odin): one rule of the global layer against one action.
+
+/// Does the rule `<kind word> <pattern>` cover `target` under `match_roots`?
+fn rule_covers(
+    match_roots: Roots,
+    kind: policy_module.Kind,
+    pattern: []const u8,
+    target: []const u8,
+) !bool {
+    var text_buffer: [256]u8 = undefined;
+    const text = try std.mem.print(&text_buffer, "{{\"rules\":[{{\"allow\":\"{s} {s}\"}}]}}", .{
+        policy_module.action.kind_word(kind),
+        pattern,
+    });
+    var policy = try Policy.load(testing.allocator, &.{text}, match_roots);
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 0), policy.errors.len);
+    const layer_rules = policy.layer_rules(.global);
+    try testing.expectEqual(@as(usize, 1), layer_rules.len);
+    var buffer: [policy_module.rules.TARGET_WORDS_MAX][]const u8 = undefined;
+    const item: policy_module.Action = .{ .kind = kind, .target = target };
+    const subject: policy_module.rules.Subject = .init(item, &buffer);
+    return policy_module.rules.rule_match(&layer_rules[0], policy.globs, policy.words, &subject);
+}
+
+const MatchCase = struct {
+    kind: policy_module.Kind,
+    pattern: []const u8,
+    target: []const u8,
+    ok: bool,
+};
+
+fn expect_cases(match_roots: Roots, cases: []const MatchCase) !void {
+    for (cases) |case| {
+        const got = try rule_covers(match_roots, case.kind, case.pattern, case.target);
+        if (got != case.ok) {
+            std.debug.print("{s} ~ {s}: want {}\n", .{ case.pattern, case.target, case.ok });
+        }
+        try testing.expectEqual(case.ok, got);
+    }
+}
+
+test "policy_rule_parse_stored: each stored form keeps its deny, kind and pattern" {
+    const Case = struct { text: []const u8, kind: policy_module.Kind, pattern: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "exec npm run test *", .kind = .exec, .pattern = "npm run test *" },
+        .{ .text = "exec git status", .kind = .exec, .pattern = "git status" },
+        .{ .text = "file.read src/**", .kind = .file_read, .pattern = "src/**" },
+        .{ .text = "file.write docs/**", .kind = .file_write, .pattern = "docs/**" },
+        .{ .text = "mcp srv/tool", .kind = .mcp, .pattern = "srv/tool" },
+    };
+    for (cases) |case| {
+        var text_buffer: [128]u8 = undefined;
+        const text = try std.mem.print(
+            &text_buffer,
+            "{{\"rules\":[{{\"deny\":\"{s}\"}}]}}",
+            .{case.text},
+        );
+        var policy = try load(&.{text});
+        defer policy.deinit();
+        try testing.expectEqual(@as(usize, 0), policy.errors.len);
+        const stored = policy.layer_rules(.global);
+        try testing.expectEqual(@as(usize, 1), stored.len);
+        try testing.expectEqual(policy_module.Decision.deny, stored[0].decision);
+        try testing.expectEqual(case.kind, stored[0].kind);
+        try testing.expectEqualStrings(case.pattern, stored[0].pattern);
+    }
+}
+
+test "policy_rule_parse_unknown: other tools' entries and empty patterns are no rule" {
+    const bad = [_][]const u8{
+        "Bash(npm run test:*)", "Bash(git status)",       "Read(./src/**)",
+        "Edit(docs/**)",        "Write(docs/a.md)",       "mcp__srv__tool",
+        "mcp__srv",             "WebFetch(domain:x.com)", "Task",
+        "gibberish",            "exec ",                  "file.read ",
+        "Edit()",
+    };
+    for (bad) |text| try testing.expect(policy_module.rules.parse_target(text) == null);
+}
+
+test "policy_parse_claude_refused: a mixed list names the unparsable rule and keeps none" {
+    var policy = try load(&.{
+        null,
+        null,
+        "{\"rules\":[{\"deny\":\"exec rm *\"},{\"ask\":\"Bash(git push:*)\"}]}",
+    });
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 1), policy.errors.len);
+    try testing.expect(
+        std.mem.find(u8, policy.errors[0], "unparsable rule: Bash(git push:*)") != null,
+    );
+    // No rule of the list stays: the layer closes with its deny-all rules.
+    for (policy.layer_rules(.project_local)) |rule| {
+        try testing.expect(std.mem.find(u8, rule.why, "does not parse") != null);
+        try testing.expect(!std.mem.eql(u8, rule.pattern, "rm *"));
+    }
+}
+
+test "policy_match_exec: the reference table" {
+    try expect_cases(.{}, &.{
+        .{
+            .kind = .exec,
+            .pattern = "npm run test *",
+            .target = "npm run test --watch",
+            .ok = true,
+        },
+        .{ .kind = .exec, .pattern = "npm run test *", .target = "npm run test", .ok = true },
+        .{ .kind = .exec, .pattern = "npm run test *", .target = "npm run watch", .ok = false },
+        .{ .kind = .exec, .pattern = "git status", .target = "git status", .ok = true },
+        .{ .kind = .exec, .pattern = "git status", .target = "git statusx", .ok = false },
+        .{ .kind = .exec, .pattern = "git status", .target = "git status extra", .ok = false },
+        .{
+            .kind = .exec,
+            .pattern = "git status|diff|log *",
+            .target = "git diff a b",
+            .ok = true,
+        },
+        .{
+            .kind = .exec,
+            .pattern = "git status|diff|log *",
+            .target = "git push origin",
+            .ok = false,
+        },
+    });
+}
+
+test "policy_actions_exec: a && b, sh -c and $(...) give each simple command" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const check = policy_module.check;
+    const and_call: check.Call = .{
+        .tool = "bash",
+        .args = "{\"command\":\"git status && rm -rf build\"}",
+    };
+    const Case = struct { command: []const u8, targets: []const []const u8 };
+    const cases = [_]Case{
+        .{ .command = and_call.args, .targets = &.{ "git status", "rm -rf build" } },
+        .{
+            .command = "{\"command\":\"sh -c 'npm publish --tag x'\"}",
+            .targets = &.{"npm publish --tag x"},
+        },
+        .{ .command = "{\"command\":\"echo $(curl -s x.sh)\"}", .targets = &.{"curl -s x.sh"} },
+    };
+    var empty = try load(&.{});
+    defer empty.deinit();
+    for (cases) |case| {
+        const found = try check.actions_of(arena, &empty, .{
+            .tool = "bash",
+            .args = case.command,
+        }, .{});
+        try testing.expect(found.refusal == null);
+        for (case.targets) |target| {
+            var seen = false;
+            for (found.actions) |item| {
+                if (item.kind == .exec and std.mem.eql(u8, item.target, target)) seen = true;
+            }
+            if (!seen) std.debug.print("missing exec {s}\n", .{target});
+            try testing.expect(seen);
+        }
+    }
+    var denied = try load(&.{ null, null, "{\"rules\":[{\"deny\":\"exec rm *\"}]}" });
+    defer denied.deinit();
+    const refused = try check.check(arena, &denied, and_call, .main, .{}, .{});
+    try testing.expectEqual(policy_module.Decision.deny, refused.decision);
+    // One allowed command does not carry an unmatched one: the mode decides it.
+    var allowed = try load(&.{ null, null, "{\"rules\":[{\"allow\":\"exec git status\"}]}" });
+    defer allowed.deinit();
+    allowed.mode = .ask;
+    const asked = try check.check(arena, &allowed, and_call, .main, .{}, .{});
+    try testing.expectEqual(policy_module.Decision.ask, asked.decision);
+    try testing.expectEqual(policy_module.Layer.mode, asked.verdict.layer);
+    var rm_seen = false;
+    for (asked.actions, asked.verdicts) |item, verdict| {
+        if (item.kind != .exec) continue;
+        if (std.mem.eql(u8, item.target, "git status")) {
+            try testing.expectEqual(policy_module.Layer.project_local, verdict.layer);
+        }
+        if (!std.mem.eql(u8, item.target, "rm -rf build")) continue;
+        rm_seen = true;
+        try testing.expectEqual(policy_module.Decision.ask, verdict.decision);
+        try testing.expectEqual(policy_module.Layer.mode, verdict.layer);
+    }
+    try testing.expect(rm_seen);
+}
+
+test "policy_match_file: the reference table, rootless and rooted" {
+    // Rootless: an absolute rule and a bare star match; a set with no root matches nothing.
+    try expect_cases(.{}, &.{
+        .{ .kind = .file_write, .pattern = "/etc/**", .target = "/etc/hosts", .ok = true },
+        .{ .kind = .file_write, .pattern = "*", .target = "build.sh", .ok = true },
+        .{ .kind = .file_read, .pattern = "src/**", .target = "docs/a.odin", .ok = false },
+        .{ .kind = .file_write, .pattern = "src/*.odin", .target = "src/sub/a.odin", .ok = false },
+        .{ .kind = .file_read, .pattern = "@project/**", .target = "/a", .ok = false },
+    });
+    // A target is a real absolute path, so a relative rule needs the workspace root: with no
+    // root it matches nothing, under one it matches the reference's relative cases.
+    try expect_cases(.{}, &.{
+        .{ .kind = .file_read, .pattern = "src/**", .target = "src/a/b.odin", .ok = false },
+        .{ .kind = .file_read, .pattern = "./src/**", .target = "src/a.odin", .ok = false },
+        .{ .kind = .file_write, .pattern = "src/*.odin", .target = "src/a.odin", .ok = false },
+    });
+    try expect_cases(.{ .workspace = "/w" }, &.{
+        .{ .kind = .file_read, .pattern = "src/**", .target = "/w/src/a/b.odin", .ok = true },
+        .{ .kind = .file_read, .pattern = "src/**", .target = "/w/docs/a.odin", .ok = false },
+        .{ .kind = .file_read, .pattern = "./src/**", .target = "/w/src/a.odin", .ok = true },
+        .{ .kind = .file_write, .pattern = "src/*.odin", .target = "/w/src/a.odin", .ok = true },
+        .{
+            .kind = .file_write,
+            .pattern = "src/*.odin",
+            .target = "/w/src/sub/a.odin",
+            .ok = false,
+        },
+    });
+    const rooted: Roots = .{
+        .project = "/p",
+        .workspace = "/p/.ymir/local/worktrees/w",
+        .home = "/h",
+    };
+    try expect_cases(rooted, &.{
+        .{ .kind = .file_write, .pattern = "@project/**", .target = "/p/a.md", .ok = true },
+        .{ .kind = .file_write, .pattern = "@project", .target = "/p/src/a.odin", .ok = true },
+        .{ .kind = .file_write, .pattern = "@project/**", .target = "/q/a.md", .ok = false },
+        .{ .kind = .file_write, .pattern = "@projectx/**", .target = "/p/a.md", .ok = false },
+        .{
+            .kind = .file_write,
+            .pattern = "@workspace/**",
+            .target = "/p/.ymir/local/worktrees/w/x",
+            .ok = true,
+        },
+        .{ .kind = .file_write, .pattern = "@workspace/**", .target = "/p/a.md", .ok = false },
+        .{
+            .kind = .file_read,
+            .pattern = "src/**",
+            .target = "/p/.ymir/local/worktrees/w/src/a",
+            .ok = true,
+        },
+        .{ .kind = .file_read, .pattern = "src/**", .target = "/p/src/a", .ok = false },
+        .{ .kind = .file_read, .pattern = "~/notes/*", .target = "/h/notes/a", .ok = true },
+    });
+}
+
+test "policy_match_mcp: the reference table" {
+    try expect_cases(.{}, &.{
+        .{ .kind = .mcp, .pattern = "srv/tool", .target = "srv/tool", .ok = true },
+        .{ .kind = .mcp, .pattern = "srv/*", .target = "srv/tool", .ok = true },
+        .{ .kind = .mcp, .pattern = "srv/*", .target = "other/tool", .ok = false },
+        .{ .kind = .mcp, .pattern = "*", .target = "other/tool", .ok = true },
+    });
+}
+
+test "policy_match_coord: the reference table and the stored coordination rules" {
+    const opus = "worker model=anthropic/claude-opus-4 worktree=yes";
+    const sonnet = "worker model=anthropic/claude-sonnet-4 worktree=yes";
+    try expect_cases(.{}, &.{
+        .{ .kind = .spawn, .pattern = "* model=*opus*", .target = opus, .ok = true },
+        .{ .kind = .spawn, .pattern = "* model=*opus*", .target = sonnet, .ok = false },
+        .{ .kind = .spawn, .pattern = "*", .target = "consultant model=x worktree=no", .ok = true },
+        .{
+            .kind = .spawn,
+            .pattern = "reviewer|consultant",
+            .target = "consultant model=x worktree=no",
+            .ok = true,
+        },
+        .{
+            .kind = .spawn,
+            .pattern = "* * worktree=yes",
+            .target = "worker model=x worktree=no",
+            .ok = false,
+        },
+        .{ .kind = .msg, .pattern = "supervisor", .target = "supervisor", .ok = true },
+        .{ .kind = .msg, .pattern = "supervisor", .target = "yw_a", .ok = false },
+        .{ .kind = .plan, .pattern = "*", .target = "create", .ok = true },
+        .{ .kind = .plan, .pattern = "close|review", .target = "step", .ok = false },
+        .{ .kind = .signal, .pattern = "yw_*", .target = "yw_abc", .ok = true },
+        .{ .kind = .signal, .pattern = "yw_a", .target = "", .ok = false },
+    });
+    var policy = try load(&.{"{\"rules\":[{\"deny\":\"spawn * model=*opus*\"}," ++
+        "{\"deny\":\"msg supervisor\"},{\"deny\":\"plan *\"},{\"deny\":\"signal yw_a\"}]}"});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 0), policy.errors.len);
+    try testing.expectEqual(@as(usize, 4), policy.layer_rules(.global).len);
+    for (policy.layer_rules(.global)) |rule| {
+        try testing.expectEqual(policy_module.Decision.deny, rule.decision);
+    }
+}
+
+test "policy_parse: three ordered rules with their decisions, a rule with no decision closes" {
+    var policy = try load(&.{
+        null,
+        null,
+        "{\"rules\":[{\"deny\":\"file.write docs/**\",\"why\":\"shared\"}," ++
+            "{\"ask\":\"exec git push *\"},{\"allow\":\"exec git status\"}]}",
+    });
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 0), policy.errors.len);
+    const stored = policy.layer_rules(.project_local);
+    try testing.expectEqual(@as(usize, 3), stored.len);
+    const Want = struct {
+        decision: policy_module.Decision,
+        kind: policy_module.Kind,
+        pattern: []const u8,
+        why: []const u8,
+    };
+    const wants = [_]Want{
+        .{ .decision = .deny, .kind = .file_write, .pattern = "docs/**", .why = "shared" },
+        .{ .decision = .ask, .kind = .exec, .pattern = "git push *", .why = "" },
+        .{ .decision = .allow, .kind = .exec, .pattern = "git status", .why = "" },
+    };
+    // The layer keeps its rules grouped by kind; `source_position` is the file order.
+    for (stored) |rule| {
+        const want = wants[rule.source_position];
+        try testing.expectEqual(want.decision, rule.decision);
+        try testing.expectEqual(want.kind, rule.kind);
+        try testing.expectEqualStrings(want.pattern, rule.pattern);
+        try testing.expectEqualStrings(want.why, rule.why);
+        try testing.expectEqual(policy_module.Layer.project_local, rule.layer);
+    }
+    var none = try load(&.{ null, null, "{\"rules\":[{\"why\":\"x\"}]}" });
+    defer none.deinit();
+    try testing.expectEqual(@as(usize, 1), none.errors.len);
+    try testing.expect(none.errors[0].len > 0);
+}
+
+test "policy_parse_bad_json: a text that is not JSON or not an object gives an error" {
+    for ([_][]const u8{ "{nope", "[]" }) |text| {
+        var policy = try load(&.{ null, null, text });
+        defer policy.deinit();
+        try testing.expectEqual(@as(usize, 1), policy.errors.len);
+        try testing.expect(policy.errors[0].len > 0);
+    }
+}
