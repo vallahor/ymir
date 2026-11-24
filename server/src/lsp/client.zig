@@ -177,6 +177,9 @@ pub const Answer = struct {
     outcome: Outcome = .answered,
     /// Unavailable: why no server answers, in a few words.
     reason: []const u8 = "",
+    /// Unavailable: the whole line that says no installed server answers the file, its
+    /// `lsp: ` prefix included; "" when the absence has no missing or skipped server.
+    miss: []const u8 = "",
     /// The file to suggest for syntax-only navigation, on eligible server failures only.
     fallback_path: []const u8 = "",
 };
@@ -794,8 +797,12 @@ pub const Client = struct {
             "";
         if (source) |data| {
             if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
-                if (try outline_fallback(arena, request, path, client.shown_path(path), data, reason)) |answer|
-                    return answer;
+                const shown = client.shown_path(path);
+                if (try outline_fallback(arena, request, path, shown, data, reason)) |answer| {
+                    var found = answer;
+                    found.miss = miss;
+                    return found;
+                }
             }
         }
         const message = if (miss.len > 0) miss else try arena.print(
@@ -808,7 +815,13 @@ pub const Client = struct {
                 if (request.path.len > 0) request.path else ".",
             },
         );
-        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = reason };
+        return .{
+            .text = message,
+            .failed = true,
+            .outcome = .unavailable,
+            .reason = reason,
+            .miss = miss,
+        };
     }
 
     fn no_installed_text(client: *Client, arena: Allocator, path: []const u8, absence: Absence) Allocator.Error![]const u8 {

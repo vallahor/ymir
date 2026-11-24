@@ -59,44 +59,57 @@ pub const Bounds = struct {
     packet_bytes_max: u32 = PACKET_BYTES_MAX,
 };
 
-/// The semantic seam of scout: the references a language server resolves for a definition.
-/// The lsp tool gives one (lsp/tool.zig); without it, references come from syntax.
+/// The semantic seam of scout: the definition or the references a language server resolves for
+/// one definition. The lsp tool gives one (lsp/tool.zig); without it, a references query is
+/// unavailable and a definition query keeps its syntax rows.
 pub const Semantic = struct {
     context: *anyopaque,
-    /// The uses of `name`, defined at `path`:`line` (1-based); rows or the one line why none.
-    references: *const fn (
+    /// The relation of `name`, defined at `path`:`line` (1-based): the rows from `offset`, at
+    /// most `limit`, and the status and detail of the answer.
+    relations: *const fn (
         context: *anyopaque,
         arena: Allocator,
-        path: []const u8,
-        line: u32,
-        name: []const u8,
+        question: SemanticQuestion,
     ) Allocator.Error!SemanticAnswer,
+};
+
+pub const Relation = enum { definition, references };
+
+pub const SemanticQuestion = struct {
+    relation: Relation,
+    path: []const u8,
+    /// 1-based: the line of the name, not of its doc comment.
+    line: u32,
+    name: []const u8,
+    offset: u32,
+    limit: u32,
 };
 
 pub const SemanticRow = struct {
     /// Relative to the project root, as scout paths are; a row outside the scan is left out.
     path: []const u8,
     /// 1-based.
-    line: u32,
+    first: u32,
+    last: u32,
 };
 
 pub const SemanticAnswer = struct {
-    status: packet_module.LspStatus,
-    /// Why the server did not confirm; "" when it did.
-    detail: []const u8 = "",
+    /// One of confirmed, recovery, empty, unavailable, startup, error, timeout, cancelled,
+    /// blocked and busy.
+    status: packet_module.Status,
+    /// The query's coverage text.
+    detail: []const u8,
     rows: []const SemanticRow = &.{},
+    partial: bool = false,
+    more: bool = false,
+    next: u32 = 0,
 };
 
-/// Files one scout call asks the language server about at most; past it, syntax answers.
+/// Language server questions one scout call asks at most; past it, a query's semantic budget
+/// is spent.
 const SEMANTIC_FILES_MAX: u32 = 2;
 /// The wait of one scout question to the language server, its start included.
 pub const SEMANTIC_WAIT_NS: u64 = std.time.ns_per_s;
-/// The detail of an LSP row is cut after this many bytes.
-const LSP_DETAIL_MAX: u32 = 384;
-/// The detail of the LSP row without a language server seam.
-pub const LSP_NO_CALLBACK = "no native LSP callback; lexical evidence only";
-/// The coverage of a references query past its semantic calls.
-const SEMANTIC_SPENT = "semantic fanout or deadline exhausted; narrow queries";
 
 pub const View = enum { compact, full };
 
@@ -938,8 +951,7 @@ fn run_query(
         .files => .files,
         .occurrences => .text,
         .body => if (full) .syntax else .body_compact,
-        .references => .references,
-        .symbols, .definition => .syntax,
+        .symbols, .definition, .references => .syntax,
     };
     var pattern = q.pattern;
     if (q.op == .occurrences and pattern.len == 0) {
@@ -1189,150 +1201,80 @@ fn run_query(
         q.pattern,
         "|\\[*+?^$",
     ) != null) r.note = .literal;
-    if (q.op == .references and count == 1) try references(scan, q, &r, sources, full);
+    if ((q.op == .references or q.op == .definition) and count == 1) {
+        try ask_semantic(scan, q, &r, sources);
+    }
     return r;
 }
 
-/// The uses of the one definition a references query found: lines that name it, across every
-/// source, comments left out.
-fn references(
-    scan: *Scan,
-    q: Query,
-    r: *QueryResult,
-    sources: []Source,
-    full: bool,
-) Allocator.Error!void {
+/// The language server's answer for the one definition a definition or references query found:
+/// its status and detail become the query's, and its rows are ranges of the definition's name.
+fn ask_semantic(scan: *Scan, q: Query, r: *QueryResult, sources: []Source) Allocator.Error!void {
     const arena = scan.arena;
+    const relation: Relation = switch (q.op) {
+        .definition => .definition,
+        .references => .references,
+        .orient, .files, .symbols, .body, .occurrences => unreachable,
+    };
+    const seam = scan.semantic orelse {
+        if (relation == .references) {
+            r.status = .unavailable;
+            r.coverage = .semantic_unavailable;
+            r.incomplete = false;
+        }
+        return;
+    };
+    if (scan.semantic_calls >= SEMANTIC_FILES_MAX) {
+        r.status = .budget_exhausted;
+        r.partial = true;
+        r.coverage = .semantic_spent;
+        r.incomplete = false;
+        return;
+    }
     var seed: ?Symbol = null;
     for (r.groups.items) |g| for (g.symbols.items) |s| {
         seed = s;
     };
     const s = seed orelse return;
-    r.seed = s;
-    r.groups.clearRetainingCapacity();
-    r.more = false;
-    r.next = 0;
-    var spent = false;
-    if (scan.semantic) |semantic| {
-        if (scan.semantic_calls < SEMANTIC_FILES_MAX) {
-            scan.semantic_calls += 1;
-            const answer = try semantic.references(
-                semantic.context,
-                arena,
-                s.path,
-                s.first,
-                s.name,
-            );
-            if (answer.status == .confirmed) return semantic_references(
-                scan,
-                q,
-                r,
-                sources,
-                full,
-                answer.rows,
-            );
-            r.lsp = try lsp_row(arena, s.path, answer.status, answer.detail);
-        } else {
-            spent = true;
-        }
-    } else {
-        r.lsp = try lsp_row(arena, s.path, .unavailable, LSP_NO_CALLBACK);
-    }
-    defer if (spent) {
-        r.status = .budget_exhausted;
-        r.partial = true;
-        r.coverage = .semantic_spent;
-    };
-    var word = s.name;
-    if (std.mem.findLastAny(u8, word, ".:")) |cut| word = word[cut + 1 ..];
-    var count: u32 = 0;
-    for (sources) |*source| {
-        if (source.kind != .file or !source.measured) continue;
-        if (std.mem.find(u8, source.data, word) == null) continue;
-        const refs = try scan.finder.refs(arena, source.path, source.data, s.name) orelse continue;
-        var lines: []const []const u8 = &.{};
-        for (refs) |ref| {
-            if (ref.kind == .comment) continue;
-            if (count >= q.offset and count - q.offset < q.limit) {
-                if (lines.len == 0) lines = try line_finder.split_lines(arena, source.data);
-                if (ref.line == 0 or ref.line > lines.len) continue;
-                const line = lines[ref.line - 1];
-                const g = try r.group(arena, source.path);
-                g.language = source.language;
-                const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
-                try g.ranges.append(
-                    arena,
-                    .{ .path = source.path, .first = ref.line, .last = ref.line, .text = text },
-                );
-            }
-            count += 1;
+    scan.semantic_calls += 1;
+    // The server is asked at the line of the name; a symbol's lines start at its doc comment.
+    var line = s.first;
+    if (find_source(sources, s.path)) |index| {
+        for (sources[index].defs orelse &.{}) |d| {
+            if (std.mem.eql(u8, d.name, s.name) and d.first -| d.doc == s.first) line = d.first;
         }
     }
-    if (count == 0) r.status = .no_match;
-    r.hits = count;
-    r.more = count > q.offset + q.limit;
-    if (r.more) r.next = q.offset + q.limit;
-}
-
-/// The LSP row of a references query the language server did not confirm.
-fn lsp_row(
-    arena: Allocator,
-    path: []const u8,
-    status: packet_module.LspStatus,
-    detail: []const u8,
-) Allocator.Error!packet_module.LspRow {
-    var cut = @min(detail.len, LSP_DETAIL_MAX);
-    while (cut > 0 and cut < detail.len and (detail[cut] & 0xC0) == 0x80) cut -= 1;
-    return .{
-        .path = path,
-        .status = status,
-        .detail = detail[0..cut],
-        .recovery = try arena.print(
-            "read{{path=\"{s}\",outline=true}}; retry lsp{{action=\"symbols\",path=\"{s}\"}} " ++
-                "after checking Settings → Code checks",
-            .{ path, path },
-        ),
-    };
-}
-
-/// The rows of the language server's references, with their source lines.
-fn semantic_references(
-    scan: *Scan,
-    q: Query,
-    r: *QueryResult,
-    sources: []Source,
-    full: bool,
-    rows: []const SemanticRow,
-) Allocator.Error!void {
-    const arena = scan.arena;
-    r.coverage = .semantic;
+    const answer = try seam.relations(seam.context, arena, .{
+        .relation = relation,
+        .path = s.path,
+        .line = line,
+        .name = s.name,
+        .offset = q.offset,
+        .limit = q.limit,
+    });
+    r.status = answer.status;
+    r.coverage = .lsp;
+    r.detail = answer.detail;
+    r.incomplete = false;
     var count: u32 = 0;
-    var lines_index: ?usize = null;
-    var lines: []const []const u8 = &.{};
-    for (rows) |row| {
-        const index = find_source(sources, row.path) orelse continue;
-        const source = &sources[index];
-        if (count >= q.offset and count - q.offset < q.limit) {
-            if (lines_index == null or lines_index.? != index) {
-                lines = try line_finder.split_lines(arena, source.data);
-                lines_index = index;
-            }
-            if (row.line == 0 or row.line > lines.len) continue;
-            const line = lines[row.line - 1];
-            const g = try r.group(arena, source.path);
-            g.language = source.language;
-            const text = if (full) line else try clip(arena, line, LINE_BYTES_MAX);
+    for (answer.rows) |row| {
+        if (find_source(sources, row.path) == null) {
+            r.partial = true;
+            continue;
+        }
+        if (count < q.limit) {
+            const g = try r.group(arena, row.path);
             try g.ranges.append(
                 arena,
-                .{ .path = source.path, .first = row.line, .last = row.line, .text = text },
+                .{ .path = row.path, .name = s.name, .first = row.first, .last = row.last },
             );
         }
         count += 1;
     }
-    if (count == 0) r.status = .no_match;
-    r.hits = count;
-    r.more = count > q.offset + q.limit;
-    if (r.more) r.next = q.offset + q.limit;
+    r.more = answer.more;
+    r.next = answer.next;
+    const answered = answer.status == .confirmed or answer.status == .empty;
+    r.partial = r.partial or answer.partial or !answered;
 }
 
 fn digits(n: u32) u32 {
@@ -1370,12 +1312,12 @@ fn header_cost(r: *const QueryResult) u32 {
 
 /// Keeps the leading rows that fit in `share` and pages the rest; the first row may use all of
 /// `room`, so work done returns rows when one fits. A row is a file for orient and files, a
-/// symbol for symbols and a line for occurrences and references; other ops fit whole or not at
-/// all. Returns the bytes used.
+/// symbol for symbols and a line for occurrences; other ops fit whole or not at all. Returns the
+/// bytes used.
 fn fit(arena: Allocator, r: *QueryResult, offset: u32, share: u32, room: u32) Allocator.Error!u32 {
     var used = header_cost(r);
     const op = r.op;
-    const by_rows = op == .symbols or op == .occurrences or op == .references;
+    const by_rows = op == .symbols or op == .occurrences;
     const paged = by_rows or op == .orient or op == .files;
     var cut = false;
     var kept: u32 = 0;
@@ -1563,12 +1505,6 @@ pub const Result = struct {
             }
         };
         for (result.packet.queries.items) |item| {
-            if (item.seed) |symbol| {
-                if (!try cited.add_summary(arena, result, symbol.path)) return null;
-            }
-            if (item.lsp) |row| {
-                if (!try cited.add_summary(arena, result, row.path)) return null;
-            }
             if (item.stop.any()) {
                 if (!try cited.add_summary(arena, result, item.focus)) return null;
                 for (item.unsearched.items) |entry| {

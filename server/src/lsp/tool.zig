@@ -56,6 +56,10 @@ const Args = struct {
 const USAGE = "lsp{action=\"definition\"|\"references\"|\"hover\"|\"symbols\"|\"diagnostics\", " ++
     "path=\"src/a.zig\", symbol=\"name\", line=12, column=5}";
 
+/// Relation rows one scout question returns at most, and rows taken from one server answer.
+const RELATIONS: u32 = 4;
+const RELATION_TARGETS: u32 = 8;
+
 pub const LspTool = struct {
     client: *Client,
     /// The language table of the session's settings; it must outlive the tool.
@@ -120,45 +124,119 @@ pub const LspTool = struct {
 
     /// Scout's semantic seam over this tool's client.
     pub fn semantic(tool: *LspTool) query.Semantic {
-        return .{ .context = tool, .references = semantic_references };
+        return .{ .context = tool, .relations = semantic_relations };
     }
 
-    fn semantic_references(
+    fn semantic_relations(
         context: *anyopaque,
         arena: Allocator,
-        path: []const u8,
-        line: u32,
-        name: []const u8,
+        question: query.SemanticQuestion,
     ) Allocator.Error!query.SemanticAnswer {
         const tool: *LspTool = @ptrCast(@alignCast(context));
         const answer = try tool.client.ask(arena, tool.table, .{
-            .kind = .references,
-            .path = path,
-            .line = line,
-            .symbol = name,
+            .kind = switch (question.relation) {
+                .definition => .definition,
+                .references => .references,
+            },
+            .path = question.path,
+            .line = question.line,
+            .symbol = question.name,
             .within_ns = query.SEMANTIC_WAIT_NS,
         });
         if (answer.source == .server and !answer.failed) {
-            if (answer.items.len == 0)
-                return .{ .status = .empty, .detail = "the language server found no references" };
-            const rows = try arena.alloc(query.SemanticRow, answer.items.len);
-            for (answer.items, rows) |item, *row| row.* = .{ .path = item.path, .line = item.line };
-            return .{ .status = .confirmed, .rows = rows };
+            return relations_of(arena, question, answer.items);
         }
-        // The first line of a fallback or a failure says why the server did not answer.
+        // The no-server line, or the first line of a fallback or a failure, says why the
+        // server did not answer.
         const end = std.mem.findScalar(u8, answer.text, '\n') orelse answer.text.len;
         const first = answer.text[0..end];
-        const why = if (answer.reason.len > 0) answer.reason else std.mem.trimEnd(
-            u8,
-            if (std.mem.startsWith(u8, first, "lsp: ")) first["lsp: ".len..] else first,
-            ".",
+        const why = if (answer.miss.len > 0) answer.miss else if (answer.reason.len > 0)
+            answer.reason
+        else
+            std.mem.trimEnd(
+                u8,
+                if (std.mem.startsWith(u8, first, "lsp: ")) first["lsp: ".len..] else first,
+                ".",
+            );
+        return .{
+            .status = switch (answer.outcome) {
+                .answered, .failed => .@"error",
+                .unavailable => .unavailable,
+                .startup => .startup,
+                .timeout => .timeout,
+            },
+            .detail = try relation_detail(arena, why, 0, 0),
+            .partial = true,
+        };
+    }
+
+    /// The server's locations as rows, within the relation bounds: from the question's offset,
+    /// at most RELATION_TARGETS and at most min(limit, RELATIONS); the place asked about is
+    /// not a row.
+    fn relations_of(
+        arena: Allocator,
+        question: query.SemanticQuestion,
+        items: []const client_module.Item,
+    ) Allocator.Error!query.SemanticAnswer {
+        const limit = @max(@min(question.limit, RELATIONS), 1);
+        var rows: std.ArrayList(query.SemanticRow) = .empty;
+        var rejected: u32 = 0;
+        var omitted: u32 = 0;
+        var more = false;
+        var next: u32 = 0;
+        const start = @min(question.offset, items.len);
+        for (items[start..], start..) |item, n| {
+            if (n - start >= RELATION_TARGETS or rows.items.len >= limit) {
+                omitted = @intCast(items.len - n);
+                more = true;
+                next = @intCast(n);
+                break;
+            }
+            if (std.mem.eql(u8, item.path, question.path) and item.line == question.line) {
+                rejected += 1;
+                continue;
+            }
+            const row: query.SemanticRow = .{
+                .path = item.path,
+                .first = item.line,
+                .last = item.line,
+            };
+            var duplicate = false;
+            for (rows.items) |old| duplicate = duplicate or
+                (std.mem.eql(u8, old.path, row.path) and old.first == row.first);
+            if (!duplicate) try rows.append(arena, row);
+        }
+        const found = rows.items.len > 0;
+        return .{
+            .status = if (found) .confirmed else .empty,
+            .detail = try relation_detail(
+                arena,
+                if (found)
+                    "LSP-confirmed bounded definition/reference relations; " ++
+                        "not a complete call graph"
+                else
+                    "no admitted relations in bounded LSP results; not proof of absence",
+                rejected,
+                omitted,
+            ),
+            .rows = rows.items,
+            .partial = rejected > 0 or omitted > 0,
+            .more = more,
+            .next = next,
+        };
+    }
+
+    fn relation_detail(
+        arena: Allocator,
+        why: []const u8,
+        rejected: u32,
+        omitted: u32,
+    ) Allocator.Error![]const u8 {
+        return arena.print(
+            "{s}; rejected targets {d}; omitted returned targets {d}; bounds: 2 seeds, " ++
+                "4 requests, 8 targets/request, 4 edges; unqueried relations unknown",
+            .{ why, rejected, omitted },
         );
-        return .{ .status = switch (answer.outcome) {
-            .answered, .failed => .@"error",
-            .unavailable => .unavailable,
-            .startup => .startup,
-            .timeout => .timeout,
-        }, .detail = why };
     }
 };
 

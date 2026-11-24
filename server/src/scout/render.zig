@@ -685,23 +685,16 @@ fn render_query(
         try w.writeAll(q.note.message());
         try w.writeAll(".\n");
     }
-    if (q.lsp) |row| try w.print(
-        "  [LSP {s}: {t}; {s}; {s}]\n",
-        .{ row.path, row.status, row.detail, row.recovery },
-    );
+    // A semantic query with rows shown needs no account of the bounded language server lookup.
+    const semantic_rows = (q.op == .definition or q.op == .references) and groups.items.len > 0;
     const ok = q.status == .ok or q.status == .no_match;
-    if (!noted and (q.partial or !ok)) {
-        try w.writeAll("  ");
-        try w.writeAll(q.coverage.message());
-        try w.writeByte('\n');
-    }
-    if (q.seed) |s| {
-        try w.print("  Uses of {s} ", .{@tagName(s.kind)});
-        try label(w, s.name);
-        try w.writeAll(" (");
-        try label(w, s.path);
-        try lines_label(w, s.first, s.last);
-        try w.writeAll(").\n");
+    if (!noted and !semantic_rows and (q.partial or !ok)) {
+        const coverage = try q.coverage_text(arena);
+        if (coverage.len > 0) {
+            try w.writeAll("  ");
+            try label(w, coverage);
+            try w.writeByte('\n');
+        }
     }
     if (!noted and !q.stop.any() and q.status == .no_match and (q.partial or packet.partial)) {
         try w.writeAll(
