@@ -70,6 +70,20 @@ pub fn kind_of(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.File.Kind {
     if (parts.len == 0) return .directory;
     const parent = try open_folders(io, root, parts[0 .. parts.len - 1]);
     defer parent.close(io);
+    if (builtin.os.tag == .windows) return switch (try open_child(
+        io,
+        parent,
+        parts[parts.len - 1],
+    )) {
+        .file => |file| blk: {
+            file.close(io);
+            break :blk .file;
+        },
+        .folder => |dir| blk: {
+            dir.close(io);
+            break :blk .directory;
+        },
+    };
     const kind = try kind_no_follow(io, parent, parts[parts.len - 1]);
     if (kind == .sym_link) return error.Skipped;
     return kind;
@@ -169,6 +183,7 @@ pub fn open_absolute_dir(io: Io, path: []const u8) OpenError!Io.Dir {
             else => error.Refused,
         };
     defer root.close(io);
+    if (builtin.os.tag == .windows) try check_reparse(root.handle);
     return open_dir(io, root, path[volume.len..]);
 }
 
@@ -188,7 +203,8 @@ pub fn open_folder(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.Dir {
         };
     };
     errdefer opened.close(io);
-    // On Windows a link opens as itself: its kind refuses it.
+    // Windows file kinds do not distinguish all reparse points, such as junctions.
+    if (builtin.os.tag == .windows) try check_reparse(opened.handle);
     const stat = opened.stat(io) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.Refused,
@@ -208,6 +224,7 @@ pub fn open_regular(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.File {
         else => try open_nonblocking(dir, name),
     };
     errdefer file.close(io);
+    if (builtin.os.tag == .windows) try check_reparse(file.handle);
     const stat = file.stat(io) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return error.Refused,
@@ -270,6 +287,20 @@ fn open_windows(dir: Io.Dir, name: []const u8) OpenError!Io.File {
     };
 }
 
+/// Check the opened handle, not a path that could now name a different entry.
+fn check_reparse(handle: std.os.windows.HANDLE) OpenError!void {
+    const windows = std.os.windows;
+    var status: windows.IO_STATUS_BLOCK = undefined;
+    var info: windows.FILE.BASIC_INFORMATION = undefined;
+    switch (windows.ntdll.NtQueryInformationFile(handle, &status, &info, @sizeOf(
+        windows.FILE.BASIC_INFORMATION,
+    ), .Basic)) {
+        .SUCCESS => if (info.FileAttributes.REPARSE_POINT) return error.Skipped,
+        .CANCELLED => return error.Canceled,
+        else => return error.Refused,
+    }
+}
+
 /// Clears O_NONBLOCK on a regular file's handle.
 fn set_blocking(fd: Io.File.Handle) OpenError!void {
     const c = std.c;
@@ -282,10 +313,7 @@ fn set_blocking(fd: Io.File.Handle) OpenError!void {
 /// A new handle of the folder `parts` under `root`, opened part by part with no link followed.
 fn open_folders(io: Io, root: Io.Dir, parts: []const []const u8) OpenError!Io.Dir {
     assert(parts.len <= PARTS_MAX);
-    var dir = root.openDir(io, ".", .{ .iterate = true }) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return error.Refused,
-    };
+    var dir = try open_folder(io, root, ".");
     for (parts) |part| {
         const next = open_folder(io, dir, part) catch |err| {
             dir.close(io);

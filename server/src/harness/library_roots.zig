@@ -149,17 +149,32 @@ pub const Snapshot = struct {
     };
 
     pub fn resolve(state: Snapshot, arena: Allocator, raw: []const u8) Allocator.Error!Found {
+        return state.resolve_path(arena, raw, .canonical);
+    }
+
+    const ResolveMode = enum { canonical, pinned };
+
+    fn resolve_path(
+        state: Snapshot,
+        arena: Allocator,
+        raw: []const u8,
+        mode: ResolveMode,
+    ) Allocator.Error!Found {
         const parts = split(raw) orelse return .plain;
         const options = state.options;
         const literal = try paths.tool_path(arena, options.cwd, options.home, raw);
         if (Io.Dir.cwd().access(options.io, literal, .{})) |_| return .plain else |_| {}
         for (state.list) |root| {
             if (!eql(parts.name, root.name)) continue;
+            if (mode == .pinned) {
+                confine.check_text(parts.relative) catch return .{ .escape = root };
+            }
             if (parts.relative.len > PATH_BYTES_MAX or
                 std.mem.findScalar(u8, parts.relative, 0) != null or
                 std.fs.path.isAbsolute(parts.relative)) return .{ .escape = root };
             const full = try std.fs.path.resolve(arena, &.{ root.path, parts.relative });
             if (relative(root.path, full) == null) return .{ .escape = root };
+            if (mode == .pinned) return .{ .path = .{ .root = root, .full = full } };
             // Reject symlinks that leave the root, even when the leaf does not exist.
             var probe: []const u8 = full;
             for (0..confine.PARTS_MAX) |_| {
@@ -1213,7 +1228,11 @@ pub fn prepare(
     const state = try roots.snapshot(arena);
     dispatch.scope = state.scope;
     for (values.items) |value| {
-        const resolved = try state.resolve(arena, value.string);
+        const resolved = try state.resolve_path(
+            arena,
+            value.string,
+            if (use == .scout) .pinned else .canonical,
+        );
         if (resolved == .unknown or (resolved == .path and use != .write)) {
             if (dispatch.problems.len == 0) dispatch.problems = roots.take_problems(state);
         }
@@ -1254,11 +1273,6 @@ fn translate(
                 "which is read-only: write and edit change project files only", .{
                 raw, found.root.name,
             });
-            if (use == .scout) if (state.scope) |scope| {
-                const reason = try scope.check(scope.context, arena, found.full);
-                if (reason.len > 0)
-                    return try arena.print("Blocked by a hard lock: {s}", .{reason});
-            };
             value.* = .{ .string = found.full };
             for (used.items) |root| if (eql(root.name, found.root.name)) return null;
             try used.append(arena, found.root);
