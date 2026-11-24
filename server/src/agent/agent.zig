@@ -47,6 +47,7 @@ const mention = @import("mention.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const Keepwarm = @import("keepwarm.zig");
+const cache_watch = @import("cache_watch.zig");
 const Guide = @import("guide.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
@@ -98,11 +99,20 @@ saved_messages: u32 = 0,
 saved_blocks: u32 = 0,
 pin: ?prompt.Pin = null,
 pin_loaded: bool = false,
-/// A fold or a rewind changed the history since the last request.
-rewritten: bool = false,
+/// What changed the history since the last request.
+rewrite: prompt.Rewrite = .none,
+/// The summary of the last fold in bytes.
+fold_bytes: u64 = 0,
 /// Why the last prefix was fresh; null: the pin went out as it was.
 pin_why: ?prompt.Why = null,
-last_request_ms: ?i64 = null,
+/// What the last adoption changed, and whether the pin found the cache cold.
+pin_cause: cache_watch.Why = .{},
+pin_cold: bool = false,
+/// The last use of the provider's cache (wall ms; 0: none) and its life then (0: not known).
+cache_used_ms: i64 = 0,
+cache_ttl_ms: i64 = 0,
+/// The previous request's digests, across runs: what differs from it names the cause.
+cache_seen: cache_watch.Seen = .{},
 /// The first call of the current batch has already joined its stream.
 stream_ready: bool = false,
 stream_answer_ms: ?i64 = null,
@@ -196,6 +206,18 @@ stop: std.atomic.Value(bool) = .init(false),
 /// A steer waits for the next request: a running script stops at its next call.
 steered: std.atomic.Value(bool) = .init(false),
 abort_call: transport.Abort = .{},
+/// The arena of the last request: it holds the request kept for keepwarm pings.
+request_arena: std.heap.ArenaAllocator,
+/// The last answered request, in `request_arena`; valid while `keepwarm.kept`.
+kept_request: types.Request = undefined,
+/// The tool round's ping timer.
+ping_thread: ?std.Thread = null,
+/// The round ended: the timer stops.
+ping_stop: std.atomic.Value(bool) = .init(false),
+/// Wakes the waiting timer at the round's end.
+ping_wake: std.Io.Event = .unset,
+/// The cut of the ping in flight, guarded by the lock; null: none.
+ping_cut: ?*transport.Abort = null,
 answer_event: std.Io.Event = .unset,
 /// Set when the runner asks for output after the message boundary.
 boundary_event: std.Io.Event = .unset,
@@ -281,6 +303,13 @@ pub const ModelControl = struct {
     read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
 };
 
+/// The parts of the system text that each request reads again: the instruction files as they
+/// are on disk now and today's date. A changed file adopts a fresh prefix at the next request.
+pub const PartsSource = struct {
+    context: *anyopaque,
+    fresh_fn: *const fn (*anyopaque, Allocator, *prompt.Parts) error{OutOfMemory}!void,
+};
+
 const provider_hook = @import("../plugin/provider_hook.zig");
 
 pub const Config = struct {
@@ -295,6 +324,8 @@ pub const Config = struct {
     /// The session id: the cache key and the pin's key.
     session: []const u8,
     parts: prompt.Parts,
+    /// Null: `parts` as they are.
+    parts_source: ?PartsSource = null,
     head: []const u8 = prompt.HEAD_MAIN,
     /// The policy text (H18): after the pin, at the end of the system tail. Empty: 0 bytes.
     policy_block: []const u8 = "",
@@ -449,7 +480,7 @@ const Item = struct {
     }
 };
 
-const Task = enum { none, turn, ping };
+const Task = enum { none, turn };
 
 /// The result with its secrets masked: the text ends with its count line, so the notes of the
 /// batch come after it. The details (JSON for the app and the session) and a script's nested
@@ -567,6 +598,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .fold_at = .init(config.fold_at),
         .fold_keep = .init(config.fold_keep),
         .payload_arena = .init(gpa),
+        .request_arena = .init(gpa),
     };
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
     native.guide.pieces = config.outcome;
@@ -578,6 +610,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
 
 pub fn deinit(native: *Native) void {
     _ = native.end_task();
+    native.ping_round_end();
     native.detached.cancel(native.io);
     native.client.deinit();
     native.clear_queue();
@@ -594,6 +627,7 @@ pub fn deinit(native: *Native) void {
     native.policy_known.deinit(native.gpa);
     native.tooling.deinit(native.gpa);
     native.payload_arena.deinit();
+    native.request_arena.deinit();
     native.* = undefined;
 }
 
@@ -838,8 +872,8 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     native.current = native.queue.orderedRemove(0);
     native.unlock();
     const kind = native.current.?.kind;
-    // The turn's thread may still run its idle work (the snapshot prune): the next prompt,
-    // model change or ping stops it after its current step and joins it, so the turn's end
+    // The turn's thread may still run its idle work (the snapshot prune): the next prompt
+    // or model change stops it after its current step and joins it, so the turn's end
     // does not wait for it.
     if (kind == .done or kind == .failure) {
         native.running = false;
@@ -906,7 +940,7 @@ pub fn use_model(native: *Native, pick: ModelPick) void {
     native.history.model_changed();
     native.keepwarm = .{ .enabled = native.config.keepwarm and pick.descriptor.flags.keepwarm };
     native.effort.up = false;
-    native.rewritten = true;
+    if (native.rewrite == .none) native.rewrite = .rewind;
     native.active_route = null;
     native.lock();
     defer native.unlock();
@@ -1321,10 +1355,12 @@ fn end_task(native: *Native) Task {
 fn run_task(native: *Native) void {
     switch (native.task) {
         .none => unreachable,
-        .ping => native.ping(),
         .turn => {
             native.run_stats = .start(native.clock.monotonic_ns());
             const turned = native.turn();
+            // The idle agent keeps no request for pings.
+            native.keepwarm.forget();
+            _ = native.request_arena.reset(.free_all);
             native.lock();
             native.accepting_steers = false;
             native.unlock();
@@ -1431,6 +1467,7 @@ fn turn(native: *Native) TurnError!TurnResult {
             .fallback => |cause| {
                 const route = native.fallback_route().?;
                 native.fallback_used = true;
+                native.run_stats.fallbacks += 1;
                 try native.handoff(route, cause);
             },
             .continuation => |next| {
@@ -1442,6 +1479,10 @@ fn turn(native: *Native) TurnError!TurnResult {
                         return .ended;
                     }
                     empty_continuations += 1;
+                }
+                switch (next.reason) {
+                    .length, .empty => native.run_stats.stops += 1,
+                    .broken => {},
                 }
                 reminder = next.reason;
             },
@@ -1659,8 +1700,10 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
             }
         }
     }
+    var parts = native.config.parts;
+    if (native.config.parts_source) |source| try source.fresh_fn(source.context, arena, &parts);
     var tail: Writer.Allocating = .init(arena);
-    prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
+    prompt.write_tail(&tail.writer, parts) catch return error.OutOfMemory;
     const offered = native.tools.schemas();
     const mode = native.tools_mode.load(.acquire);
     const own = schemas_for(offered, mode);
@@ -1671,21 +1714,29 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         CODEMODE_NAME,
     )) mode else .all;
     const schemas = own;
+    const level = native.thinking_now();
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
-        .user = prompt.user_digest(native.config.parts),
+        .thinking = if (level == .adaptive) "" else @tagName(level),
+        .user = prompt.user_digest(parts),
+        .parts = prompt.user_parts_of(parts),
         .head = native.config.head,
         .tail = tail.written(),
         .tools = schemas,
         .preferred = prompt.preferred_of(schemas),
     };
-    const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
+    const facts: prompt.Facts = .{
+        .rewrite = native.rewrite,
+        .fold_bytes = native.fold_bytes,
+        .cold = native.pin_cold_now(),
+    };
     const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
-    native.pin_why = prompt.decide(
-        held,
-        fresh,
-        .{ .rewritten = native.rewritten, .since_last_ms = since },
-    );
+    native.pin_why = prompt.decide(held, fresh, facts);
+    native.pin_cold = facts.cold;
+    native.pin_cause = if (native.pin_why) |why|
+        prompt.adoption_cause(held, why, fresh, facts)
+    else
+        .{};
     const adopts = native.pin_why != null;
     if (adopts or !native.policy_pinned) {
         // The fresh block goes out with a fresh prefix; the model knows it from then on.
@@ -1710,7 +1761,7 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
             } else |_| {}
         }
     }
-    native.rewritten = false;
+    native.rewrite = .none;
     return &native.pin.?;
 }
 
@@ -1811,9 +1862,7 @@ fn request_of(
         with_reminder[projected.len] = .{ .role = .user, .blocks = block[0..1] };
         break :messages with_reminder;
     } else projected;
-    const configured_level = native.thinking_level.load(.acquire);
-    const routed_level = if (native.active_route) |route| route.thinking else null;
-    const level = routed_level orelse configured_level;
+    const level = native.thinking_now();
     const sent = thinking_module.sent(native.config.descriptor, native.config.model, level);
     return .{
         .model = native.config.model,
@@ -1829,6 +1878,60 @@ fn request_of(
         ),
         .cache_key = native.config.session,
     };
+}
+
+/// The thinking level the next request sends: the route's, else the configured one.
+fn thinking_now(native: *const Native) thinking_module.Level {
+    const configured_level = native.thinking_level.load(.acquire);
+    const routed_level = if (native.active_route) |route| route.thinking else null;
+    return routed_level orelse configured_level;
+}
+
+/// Digests `sent` for the run's cache diagnostics and names why its cached prefix changed.
+/// `reminder`: the last message is the request-only continuation reminder.
+fn observe_cache(
+    native: *Native,
+    sent: *const types.Request,
+    reminder: bool,
+    pin: cache_watch.PinFacts,
+) cache_watch.Why {
+    const known = native.cache_seen.ready;
+    const stats = &native.run_stats;
+    assert(sent.messages.len >= @intFromBool(reminder));
+    _ = stats.cache.observe(.{
+        .provider = native.config.descriptor.id,
+        .wire = native.config.descriptor.wire,
+        .session = native.config.session,
+        .request = sent,
+        .messages = sent.messages[0 .. sent.messages.len - @intFromBool(reminder)],
+        .generation = .{ stats.folds, stats.rewinds },
+    }, &native.cache_seen);
+    const why = cache_watch.cause_of(pin, stats.cache.delta, known, sent);
+    stats.cache.causes.getPtr(why.cause).* += 1;
+    return why;
+}
+
+/// The pin sees the cache as cold: its life ran out since its last use.
+fn pin_cold_now(native: *const Native) bool {
+    const life_ms = if (native.cache_ttl_ms > 0)
+        native.cache_ttl_ms
+    else
+        cache_watch.cache_life_ms(native.config.descriptor.wire);
+    return cache_watch.pin_cold(native.clock.wall_ms(), native.cache_used_ms, life_ms);
+}
+
+/// A write now is a gap write: the cache life ran out since the cache's last use.
+fn gap_cold_now(native: *const Native) bool {
+    return cache_watch.gap_cold(native.clock.wall_ms(), native.cache_used_ms, native.cache_ttl_ms);
+}
+
+/// The provider's cache was used now: its life follows the request's cache length.
+fn cache_touched(native: *Native, long: bool) void {
+    native.cache_used_ms = native.clock.wall_ms();
+    native.cache_ttl_ms = if (long)
+        cache_watch.CACHE_LIFE_LONG_MS
+    else
+        cache_watch.cache_life_ms(native.config.descriptor.wire);
 }
 
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
@@ -1848,7 +1951,7 @@ fn login_now(native: *const Native) ?Login {
 }
 
 /// A login note during a turn: a `notify` notice at its level, as the reference's `note`
-/// notifies the app. A keepwarm ping runs outside a turn: its notes go to the log.
+/// notifies the app. A keepwarm ping runs on its round's timer: its notes go to the log.
 fn login_note(native: *Native, mode: transport.Mode) Login.Note {
     return switch (mode) {
         .ping => .{ .note_fn = log_note },
@@ -1890,10 +1993,11 @@ fn call_with_login(
     sent: *const types.Request,
     collect: *Collect,
     mode: transport.Mode,
+    abort: *transport.Abort,
 ) transport.Error!transport.Outcome {
     var call_options = native.options(mode);
     const login = native.login_now() orelse
-        return native.call_once(sent, collect, native.config.credential, call_options);
+        return native.call_once(sent, collect, native.config.credential, call_options, abort);
     var retained: transport.HookRequest = .{ .arena = collect.arena };
     if (call_options.provider != null) call_options.hook_request = &retained;
     const link: transport.Link = .{
@@ -1912,7 +2016,7 @@ fn call_with_login(
     }
     var credential = prepared.credential;
     call_options.renewal = if (prepared.renewed) .spent else .ready;
-    const first = try native.call_once(sent, collect, credential, call_options);
+    const first = try native.call_once(sent, collect, credential, call_options, abort);
     if (call_options.renewal == .spent) return first;
     const end = first.end orelse return first;
     if (end.class != .auth or first.first_frame_ns != 0 or native.stopped()) return first;
@@ -1924,7 +2028,7 @@ fn call_with_login(
         error.QueueFull => collect.queue_full = true,
     };
     call_options.renewal = .spent;
-    var again = try native.call_once(sent, collect, credential, call_options);
+    var again = try native.call_once(sent, collect, credential, call_options, abort);
     again.attempts += first.attempts;
     return again;
 }
@@ -1935,6 +2039,7 @@ fn call_once(
     collect: *Collect,
     credential: adapter.Credential,
     call_options: transport.Options,
+    abort: *transport.Abort,
 ) transport.Error!transport.Outcome {
     return transport.call(
         &native.client,
@@ -1944,7 +2049,7 @@ fn call_once(
         sent,
         native.config.descriptor,
         credential,
-        &native.abort_call,
+        abort,
         collect.sink(),
         call_options,
     );
@@ -1953,18 +2058,70 @@ fn call_once(
 /// One model request of the turn, and its `call_stats` line.
 fn request(native: *Native, reminder: ?Continuation) TurnError!Answer {
     var call: telemetry.Call = .{ .build_ns = native.clock.monotonic_ns() };
-    const result = native.request_answer(&call, reminder);
+    var lines: CallLines = .{ .call = &call };
+    const result = native.request_answer(&lines, reminder);
+    // A cancel in a retry wait sends no other attempt: its line was the last.
+    if (lines.open) native.write_call(&call);
+    return result;
+}
+
+/// The `call_stats` lines of one model request. Each attempt of the transport is a request of
+/// its own for the stats: its line, its count and its cache facts.
+const CallLines = struct {
+    call: *telemetry.Call,
+    /// The request the attempts send; null: not built yet.
+    sent: ?*const types.Request = null,
+    /// The last message is the request-only continuation reminder.
+    reminder: bool = false,
+    /// Why the current attempt's cached prefix changed.
+    why: cache_watch.Why = .{},
+    /// The cache life ran out before the attempt.
+    gap_cold: bool = false,
+    /// The first attempt's call into the transport, before its body is built.
+    called_ns: u64 = 0,
+    /// An attempt after the first started: its line's send is its start.
+    resent: bool = false,
+    /// The line of the current attempt is not written yet.
+    open: bool = true,
+};
+
+/// Appends the line of `call` at its end; the next line measures from here.
+fn write_call(native: *Native, call: *telemetry.Call) void {
     call.end_ns = native.clock.monotonic_ns();
     call.emit_at_done = native.emit_ns.load(.monotonic);
     telemetry.append_call(
         native.io,
         native.config.run_stats,
         &native.run_stats.call,
-        &call,
+        call,
         native.telemetry_meta(),
     );
-    native.run_stats.call.done(&call);
-    return result;
+    native.run_stats.call.done(call);
+}
+
+/// One attempt's usage: the totals, the run's request and its cost, the cache diagnostics and
+/// a write after the cache life ran out.
+fn account(
+    native: *Native,
+    call: *telemetry.Call,
+    usage: ?types.Usage,
+    gap_cold: bool,
+) ?telemetry.Cost {
+    const cost = native.count(usage);
+    if (usage) |got| call.usage = .{
+        .input = got.input,
+        .output = got.output,
+        .cache_read = got.cache_read,
+        .cache_write = got.cache_write,
+    };
+    native.run_stats.request(call.usage, cost);
+    const descriptor = native.config.descriptor;
+    native.run_stats.cache.report(descriptor.id, descriptor.wire, usage orelse .{});
+    if (gap_cold and call.usage.cache_write > 0) {
+        native.run_stats.gap_writes += 1;
+        native.run_stats.gap_write_tokens += call.usage.cache_write;
+    }
+    return cost;
 }
 
 fn telemetry_meta(native: *const Native) telemetry.Meta {
@@ -1980,12 +2137,15 @@ fn telemetry_meta(native: *const Native) telemetry.Meta {
 /// Streams text to the runner. Only a complete answer can add tool calls to the history.
 fn request_answer(
     native: *Native,
-    call: *telemetry.Call,
+    lines: *CallLines,
     reminder: ?Continuation,
 ) TurnError!Answer {
-    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    const call = lines.call;
+    // The request stays in its arena until the next one: a tool round may ping with it.
+    assert(native.ping_thread == null);
+    native.keepwarm.forget();
+    _ = native.request_arena.reset(.free_all);
+    const arena = native.request_arena.allocator();
     try native.tooling_recheck(arena);
     const pin = try native.prefix(arena);
     call.pre_end_ns = native.clock.monotonic_ns();
@@ -2009,39 +2169,43 @@ fn request_answer(
     const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
     call.prepare_end_ns = native.clock.monotonic_ns();
-    call.cache_why = if (native.pin_why) |why| @tagName(why) else "";
+    const why = native.observe_cache(&sent, reminder != null, .{
+        .adopted = native.pin_why,
+        .cold = native.pin_cold,
+        .cause = native.pin_cause,
+    });
+    call.cache_why = why.cause.name();
+    call.cache_why_bytes = why.bytes;
     call.effort = if (sent.effort) |effort| @tagName(effort) else "";
-    var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
+    lines.sent = &sent;
+    lines.reminder = reminder != null;
+    lines.why = why;
+    lines.gap_cold = native.gap_cold_now();
+    var collect: Collect = .{ .native = native, .arena = arena, .stream = true, .lines = lines };
     var appended_answer = false;
     errdefer collect.recover_stream(appended_answer);
     call.emit_at_send = native.emit_ns.load(.monotonic);
-    const called_ns = native.clock.monotonic_ns();
-    const outcome = native.call_with_login(&sent, &collect, .normal);
+    lines.called_ns = native.clock.monotonic_ns();
+    const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
     call.emit_at_end = native.emit_ns.load(.monotonic);
     if (outcome) |result| {
-        call.send_ns = called_ns + result.body_ns;
+        if (!lines.resent) call.send_ns = lines.called_ns + result.body_ns;
         call.first_frame_ns = result.first_frame_ns;
         call.first_block_ns = result.first_delta_ns;
         call.first_delta_ns = result.first_data_ns;
         call.total_ns = result.total_ns;
         call.status = result.status;
         call.body_bytes = result.body_bytes;
-        native.run_stats.retries += result.attempts -| 1;
     } else |_| {}
-    native.last_request_ms = native.clock.wall_ms();
+    const answered = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
+    if (answered or collect.usage != null) native.cache_touched(sent.cache_long);
     if (collect.oom) return error.OutOfMemory;
     if (collect.queue_full) return error.QueueFull;
     for (collect.partial_text.items) |text| try native.history.append_text(.assistant, text);
-    const cost = native.count(collect.usage);
-    if (collect.usage) |usage| call.usage = .{
-        .input = usage.input,
-        .output = usage.output,
-        .cache_read = usage.cache_read,
-        .cache_write = usage.cache_write,
-    };
     call.text_chars = collect.text.items.len;
     call.thinking_chars = collect.thinking_bytes;
-    native.run_stats.request(call.usage, cost);
+    // A cancel in a retry wait sent no other attempt: nothing more to count.
+    const cost = if (lines.open) native.account(call, collect.usage, lines.gap_cold) else null;
     if (native.stopped()) {
         // The text that came stays in the history; calls without their end go.
         if (collect.text.items.len > 0) try native.history.append_text(
@@ -2140,7 +2304,7 @@ fn request_answer(
             .usage = collect.usage orelse .{},
             .cost = cost orelse .unknown,
             .stop = collect.stop,
-            .cache_why = native.pin_why,
+            .cache_why = lines.why,
         },
     });
     if (collect.started) {
@@ -2158,12 +2322,17 @@ fn request_answer(
     if (collect.usage) |usage| {
         const input = usage.input + usage.cache_read + usage.cache_write;
         native.context_tokens = input + usage.output;
-        native.keepwarm.remember(
-            native.clock.wall_ms(),
-            usage.cache_read,
-            native.context_tokens,
-            sent.cache_long,
-        );
+        if (answered) {
+            // The history's message list may move when it grows; its messages do not.
+            native.kept_request = sent;
+            native.kept_request.messages = try arena.dupe(types.Message, sent.messages);
+            native.keepwarm.remember(
+                native.clock.wall_ms(),
+                native.cache_used_ms,
+                usage,
+                sent.cache_long,
+            );
+        }
     }
     native.stream_ready = collect.early;
     native.stream_answer_ms = if (collect.early) answer_at else null;
@@ -2402,7 +2571,7 @@ fn fold_run(
         .thinking = .off,
     };
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = native.call_with_login(&sent, &collect, .normal);
+    const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
     if (collect.oom) return error.OutOfMemory;
     _ = native.count(collect.usage);
     if (collect.usage) |usage| {
@@ -2460,15 +2629,18 @@ fn fold_run(
     try native.save_fold(keep, cut.keep_row);
     native.folds += 1;
     native.run_stats.folds += 1;
-    native.rewritten = true;
+    native.rewrite = .fold;
+    native.fold_bytes = note.len;
     native.context_tokens = 0;
+    const tokens_after = fold.scale_tokens(
+        fold.tokens(try native.context_view(arena, false)),
+        ratio,
+    );
+    native.run_stats.ctx_freed += @intCast(@max(tokens_before - tokens_after, 0));
     return .{
         .summary = note,
         .tokens_before = tokens_before,
-        .tokens_after = fold.scale_tokens(
-            fold.tokens(try native.context_view(arena, false)),
-            ratio,
-        ),
+        .tokens_after = tokens_after,
     };
 }
 
@@ -2624,6 +2796,9 @@ fn run_batch(native: *Native) TurnError!bool {
     // The tree before the batch: a change no edit explains shows after it.
     const first_batch = native.guide.print == null;
     try native.guide.begin(native.io, native.config.parts.cwd);
+    // A long round keeps the cache warm; its pings end with the round, before its results.
+    native.ping_round_start(slots[0..count_calls]);
+    defer native.ping_round_end();
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
     for (plan.items()) |step| {
@@ -2655,6 +2830,7 @@ fn run_batch(native: *Native) TurnError!bool {
             .reads => try native.run_reads(slots[0..count_calls], order),
         }
     }
+    native.ping_round_end();
     // The guide line goes after the last result's text.
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
@@ -2876,7 +3052,7 @@ fn rewind_after(native: *Native) TurnError!void {
                 native.saved_blocks = @intCast(kept_blocks);
             }
             native.tools.folded();
-            native.rewritten = true;
+            if (native.rewrite == .none) native.rewrite = .rewind;
             native.context_tokens = 0;
             try native.append_rewind_reminder(
                 try rewind_module.note(arena, dropped_count, report, files, step),
@@ -3324,58 +3500,137 @@ fn enqueue_locked(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!v
 
 // Keepwarm
 
-/// When the runner's loop should fire the keepwarm timer (wall ms); null: no ping is due.
-/// No ping while a turn or a ping runs or an approval waits; a turn's idle work does not
-/// hold it.
-pub fn keepwarm_due_ms(native: *Native) ?i64 {
-    if (native.running) return null;
-    if (native.thread != null and native.task == .ping) return null;
-    native.lock();
-    const waiting = native.waiting_approval;
-    native.unlock();
-    return native.keepwarm.due_ms(waiting);
-}
+/// The top-level calls that wait for a timer or the user: their round sends no pings.
+const ROUND_WAITS = std.StaticStringMap(void).initComptime(.{ .{"wait"}, .{"ask_user"} });
 
-/// The loop timer fired: a ping goes when one is due. True: a ping started.
-pub fn keepwarm_fire(native: *Native, now_ms: i64) bool {
-    if (native.running) return false;
-    if (native.thread != null) {
-        // A ping that ended, or a turn's idle work: stop and collect its thread first.
-        _ = native.end_task();
-    }
-    if (!native.keepwarm.fire(now_ms, false)) return false;
-    native.start_task(.ping) catch |err| {
-        std.log.warn("agent: the keep-warm ping did not start: {t}", .{err});
-        return false;
+/// The most waits of one round: its limit in slices, and some for its pings.
+const PING_WAITS_MAX: u32 = @intCast(@divExact(
+    Keepwarm.KEEPWARM_LIMIT_MS,
+    Keepwarm.KEEPWARM_SLICE_MS,
+) + 64);
+
+/// A tool round starts: its ping timer, when the kept request may keep the cache warm.
+fn ping_round_start(native: *Native, slots: []const Slot) void {
+    assert(native.ping_thread == null);
+    for (slots) |slot| if (ROUND_WAITS.has(slot.call.name)) return;
+    if (!native.keepwarm.may_start(native.clock.wall_ms())) return;
+    native.keepwarm.round = .{};
+    native.ping_stop.store(false, .release);
+    native.ping_wake.reset();
+    native.ping_thread = std.Thread.spawn(.{}, ping_loop, .{native}) catch |err| {
+        std.log.warn("agent: the keep-warm timer did not start: {t}", .{err});
+        return;
     };
-    return true;
 }
 
-/// Waits for a running ping (tests and shutdown).
-pub fn keepwarm_wait(native: *Native) void {
-    const thread = native.thread orelse return;
-    assert(native.task == .ping);
+/// The round ended: the timer and a ping in flight stop. The round's pings go to the run's
+/// stats and the session's usage, and a warm ping moves the cache's last use.
+fn ping_round_end(native: *Native) void {
+    const thread = native.ping_thread orelse return;
+    native.ping_stop.store(true, .release);
+    native.lock();
+    if (native.ping_cut) |cut| cut.set(native.io);
+    native.unlock();
+    native.ping_wake.set(native.io);
     thread.join();
-    native.thread = null;
-    native.task = .none;
+    native.ping_thread = null;
+    const round = native.keepwarm.round;
+    if (round.pings == 0 and round.errors == 0) return;
+    const unpriced = round.unpriced;
+    const tokens = unpriced.input + unpriced.output + unpriced.cache_read + unpriced.cache_write;
+    const estimate: f64 = if (tokens == 0) 0 else native.config.pricer.cost(
+        native.config.descriptor.id,
+        native.config.model,
+        .{
+            .input = unpriced.input,
+            .output = unpriced.output,
+            .cache_read = unpriced.cache_read,
+            .cache_write = unpriced.cache_write,
+            .cache_write_1h = unpriced.cache_write_1h,
+        },
+    ) orelse 0;
+    const cost = round.cost_reported + estimate;
+    const stats = &native.run_stats;
+    stats.pings += round.pings;
+    stats.ping_errors += round.errors;
+    stats.ping_input += round.usage.input;
+    stats.ping_output += round.usage.output;
+    stats.ping_read += round.usage.cache_read;
+    stats.ping_write += round.usage.cache_write;
+    stats.ping_cost += cost;
+    stats.cost += cost;
+    if (round.pings > 0) {
+        native.cache_used_ms = @max(native.cache_used_ms, native.keepwarm.touched_ms);
+    }
+    native.lock();
+    defer native.unlock();
+    const totals = &native.totals;
+    totals.input += @intCast(round.usage.input);
+    totals.output += @intCast(round.usage.output);
+    totals.cache_read += @intCast(round.usage.cache_read);
+    totals.cache_write += @intCast(round.usage.cache_write);
+    totals.cost += cost;
 }
 
-fn ping(native: *Native) void {
+/// The round's timer: it waits for the next ping in slices, so the round's end stops it at
+/// once. It ends at the round's end, a stop, an approval wait, the limit, or a failed or cold
+/// ping.
+fn ping_loop(native: *Native) void {
+    var waits: u32 = 0;
+    while (waits < PING_WAITS_MAX) : (waits += 1) {
+        if (native.ping_stop.load(.acquire) or native.stopped()) return;
+        const due = native.keepwarm.next_ms() orelse return;
+        const left = due - native.clock.wall_ms();
+        if (left > 0) {
+            const slice = @min(left, Keepwarm.KEEPWARM_SLICE_MS);
+            native.ping_wake.waitTimeout(native.io, .{
+                .duration = .{ .raw = .fromMilliseconds(slice), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
+            continue;
+        }
+        // An approval waits: the user is away, no requests on their account.
+        native.lock();
+        const asking = native.waiting_approval;
+        native.unlock();
+        if (asking) return;
+        if (!native.ping_once()) return;
+    }
+}
+
+/// One ping of the kept request: one output token, no retry, cut at its first usage.
+/// False: the round's pings end.
+fn ping_once(native: *Native) bool {
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const pin = &(native.pin orelse return);
-    const sent = native.request_of(arena, pin, null) catch return;
-    var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = native.call_with_login(&sent, &collect, .ping);
-    const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
-    const usage = collect.usage orelse types.Usage{};
-    _ = native.count(collect.usage);
-    native.keepwarm.pinged(
-        native.clock.wall_ms(),
-        ok and collect.failure == null,
-        usage.cache_read,
-    );
+    var cut: transport.Abort = .{};
+    native.lock();
+    native.ping_cut = &cut;
+    native.unlock();
+    defer {
+        native.lock();
+        native.ping_cut = null;
+        native.unlock();
+    }
+    // The round's end stores the stop before it looks for the cut: one sees the other.
+    if (native.ping_stop.load(.acquire)) return false;
+    var collect: Collect = .{
+        .native = native,
+        .arena = arena_state.allocator(),
+        .stream = false,
+        .cut = &cut,
+    };
+    const outcome = native.call_with_login(&native.kept_request, &collect, .ping, &cut);
+    const now = native.clock.wall_ms();
+    if (collect.usage == null) {
+        // The round's end or the user's stop cut it: not a failed ping.
+        if (native.ping_stop.load(.acquire) or native.stopped()) return false;
+        const result = outcome catch return native.keepwarm.pinged(now, null);
+        if (result.end) |end| if (end.status == 429) native.keepwarm.quiet(now, end.wait_ms);
+    }
+    return native.keepwarm.pinged(now, collect.usage);
 }
 
 /// The sink of one call: the text, the thinking, the tool calls and the usage.
@@ -3405,6 +3660,10 @@ const Collect = struct {
     failure: ?[]const u8 = null,
     oom: bool = false,
     queue_full: bool = false,
+    /// A ping's cut: set at its first usage. A ping is never sent again.
+    cut: ?*transport.Abort = null,
+    /// The `call_stats` lines of a model request; null: a ping or a summary call.
+    lines: ?*CallLines = null,
 
     const Pending = struct {
         index: u32,
@@ -3451,7 +3710,70 @@ const Collect = struct {
     }
 
     fn sink(collect: *Collect) transport.Sink {
-        return .{ .context = collect, .function = receive, .can_retry = can_retry };
+        return .{
+            .context = collect,
+            .function = receive,
+            .can_retry = can_retry,
+            .attempt_failed = attempt_failed,
+            .attempt_again = attempt_again,
+        };
+    }
+
+    /// A failed attempt that the transport sends again: its own line and request count, before
+    /// the retry's event and its wait, as a request of the reference's retry loop ends.
+    fn attempt_failed(
+        context: *anyopaque,
+        outcome: *const transport.Outcome,
+        failure: types.Failure,
+    ) void {
+        const collect: *Collect = @ptrCast(@alignCast(context));
+        const lines = collect.lines orelse return;
+        const native = collect.native;
+        const call = lines.call;
+        if (!lines.resent) call.send_ns = lines.called_ns + outcome.body_ns;
+        call.emit_at_end = native.emit_ns.load(.monotonic);
+        call.first_frame_ns = outcome.first_frame_ns;
+        call.first_block_ns = outcome.first_delta_ns;
+        call.first_delta_ns = outcome.first_data_ns;
+        call.total_ns = outcome.total_ns;
+        call.status = outcome.status;
+        call.body_bytes = outcome.body_bytes;
+        call.set_error(failure.message);
+        call.text_chars = collect.text.items.len;
+        call.thinking_chars = collect.thinking_bytes;
+        collect.thinking_bytes = 0;
+        if (collect.usage != null) native.cache_touched(lines.sent.?.cache_long);
+        _ = native.account(call, collect.usage, lines.gap_cold);
+        native.run_stats.retries += 1;
+        native.write_call(call);
+        lines.open = false;
+    }
+
+    /// The next attempt starts after the wait: a new line from here. The same body goes
+    /// again, so nothing is built, and its prefix is observed again as a new request's.
+    fn attempt_again(context: *anyopaque) void {
+        const collect: *Collect = @ptrCast(@alignCast(context));
+        const lines = collect.lines orelse return;
+        const native = collect.native;
+        const now = native.clock.monotonic_ns();
+        const effort = lines.call.effort;
+        const why = native.observe_cache(lines.sent.?, lines.reminder, .{
+            .cold = native.pin_cold_now(),
+        });
+        lines.call.* = .{
+            .build_ns = now,
+            .pre_end_ns = now,
+            .prepare_end_ns = now,
+            .send_ns = now,
+            .emit_at_send = native.emit_ns.load(.monotonic),
+            .cache_why = why.cause.name(),
+            .cache_why_bytes = why.bytes,
+            .effort = effort,
+        };
+        lines.why = why;
+        lines.gap_cold = native.gap_cold_now();
+        lines.resent = true;
+        lines.open = true;
     }
 
     fn can_retry(context: *anyopaque) bool {
@@ -3460,6 +3782,8 @@ const Collect = struct {
     }
 
     fn retryable(collect: *Collect) bool {
+        // A ping is sent once.
+        if (collect.cut != null) return false;
         if (collect.early) collect.cut_result = collect.cut_stream();
         return collect.cut_result == null;
     }
@@ -3609,7 +3933,11 @@ const Collect = struct {
                     } else collect.mismatch = true;
                 }
             },
-            .usage => |usage| collect.usage = usage,
+            .usage => |usage| {
+                collect.usage = usage;
+                // A ping needs only its first usage.
+                if (collect.cut) |cut| cut.set(collect.native.io);
+            },
             .stop => |stop| collect.stop = stop,
             .@"error" => |failure| collect.failure = try arena.dupe(u8, failure.message),
             .retry_start => |retry| {

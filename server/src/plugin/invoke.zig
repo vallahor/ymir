@@ -40,3 +40,22 @@ pub fn invoke(
     }
     return plugin.invoke_fn(plugin.context, arena, operation, input);
 }
+
+/// The deepest nesting of a plugin's JSON input or output.
+pub const JSON_DEPTH_MAX = 64;
+
+/// True when `bytes` is one JSON value of at most 1 MiB and at most `JSON_DEPTH_MAX` deep.
+pub fn bounded_json(scratch: Allocator, bytes: []const u8) Allocator.Error!bool {
+    if (bytes.len > PAYLOAD_BYTES_MAX) return false;
+    var scanner: std.json.Scanner = .initCompleteInput(scratch, bytes);
+    defer scanner.deinit();
+    while (true) {
+        const token = scanner.next() catch |err| switch (err) {
+            error.SyntaxError, error.UnexpectedEndOfInput => return false,
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BufferUnderrun => unreachable, // Complete input, not a stream.
+        };
+        if (scanner.stackHeight() > JSON_DEPTH_MAX) return false;
+        if (token == .end_of_document) return true;
+    }
+}

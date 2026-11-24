@@ -3,6 +3,7 @@
 //! markers and init options of the server id (an entry may name a server another entry
 //! describes, as `{"id":"typescript"}` does). Also where a program is installed (PATH).
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -26,6 +27,19 @@ pub const Config = struct {
     push_grace_ms: u32 = 0,
     pull_grace_ms: u32 = 0,
 };
+
+/// The folder name of `skip` that holds `relative`, a path below the workspace; null: none.
+pub fn skipped_folder(relative: []const u8, skip: []const []const u8) ?[]const u8 {
+    if (skip.len == 0) return null;
+    const parent = std.fs.path.dirname(relative) orelse return null;
+    var parts = std.mem.tokenizeAny(u8, parent, if (builtin.os.tag == .windows) "/\\" else "/");
+    while (parts.next()) |part| {
+        for (skip) |folder| {
+            if (std.mem.eql(u8, part, folder)) return part;
+        }
+    }
+    return null;
+}
 
 /// A file's server, or the one line that says why there is none.
 pub const Resolved = union(enum) {

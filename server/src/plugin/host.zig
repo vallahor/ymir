@@ -955,7 +955,15 @@ pub fn call_tool(
             .is_error = true,
             .text = "this server sends no service requests for plugin tools",
         };
-        return service_module.call(arena, plugin, tool.id, service, args_json, services);
+        return service_module.call(
+            arena,
+            plugin,
+            tool.id,
+            service,
+            args_json,
+            services,
+            options.stop,
+        );
     }
     const operation = try arena.print("tool.{s}", .{tool.id});
     var outcome = try host.call(arena, entry.plugin, operation, args_json);
@@ -1084,7 +1092,7 @@ fn call(
     operation: []const u8,
     input: []const u8,
 ) Allocator.Error!Outcome {
-    if (!try bounded_json(arena, input)) return .{
+    if (!try Plugin.bounded_json(arena, input)) return .{
         .is_error = true,
         .text = "plugin input is invalid or oversized JSON",
     };
@@ -1098,29 +1106,12 @@ fn call(
     };
     const outcome = try active.invoke(arena, operation, input);
     if (outcome.is_error) return outcome;
-    if (!try bounded_json(arena, outcome.text)) return .{
+    if (!try Plugin.bounded_json(arena, outcome.text)) return .{
         .is_error = true,
         .text = "plugin output is not valid JSON",
         .log = outcome.log,
     };
     return outcome;
-}
-
-const JSON_DEPTH_MAX = 64;
-
-fn bounded_json(arena: Allocator, bytes: []const u8) Allocator.Error!bool {
-    if (bytes.len > Plugin.PAYLOAD_BYTES_MAX) return false;
-    var scanner: std.json.Scanner = .initCompleteInput(arena, bytes);
-    defer scanner.deinit();
-    while (true) {
-        const token = scanner.next() catch |err| switch (err) {
-            error.SyntaxError, error.UnexpectedEndOfInput => return false,
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BufferUnderrun => unreachable, // Complete input, not a stream.
-        };
-        if (scanner.stackHeight() > JSON_DEPTH_MAX) return false;
-        if (token == .end_of_document) return true;
-    }
 }
 
 // Only these operations use this invocation path. A provider and a service response
@@ -1897,7 +1888,15 @@ const FakeTransport = struct {
     authorization_len: u8 = 0,
 
     fn transport(fake: *FakeTransport) service_module.Transport {
-        return .{ .context = fake, .send_fn = send };
+        return .{ .context = fake, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: Allocator,
+        _: service_module.WebSocket,
+    ) service_module.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
     }
 
     fn send(
@@ -1983,7 +1982,7 @@ test "plugin host: a service envelope that leaves the origin sends nothing" {
     defer host_state.deinit();
     const outcome = try host_state.call_tool(fixture.arena(), "plugin__demo__bad", "{}", .{});
     try testing.expect(outcome.is_error);
-    try testing.expect(std.mem.find(u8, outcome.text, "the path starts with //") != null);
+    try testing.expectEqualStrings("plugin service: invalid service request", outcome.text);
     try testing.expectEqual(@as(u32, 0), fake.sends);
 }
 
@@ -2002,7 +2001,7 @@ test "plugin host: a service tool with no credential sends nothing" {
         .{},
     );
     try testing.expect(outcome.is_error);
-    try testing.expect(std.mem.find(u8, outcome.text, service_module.NO_CREDENTIAL_TEXT) != null);
+    try testing.expectEqualStrings(service_module.Failure.no_credential.text(), outcome.text);
     try testing.expectEqual(@as(u32, 0), fake.sends);
 }
 
@@ -2021,7 +2020,7 @@ test "plugin host: a failed service request stops the operation and is not sent 
         .{},
     );
     try testing.expect(outcome.is_error);
-    try testing.expect(std.mem.find(u8, outcome.text, "request 1 failed (Transport)") != null);
+    try testing.expectEqualStrings("plugin service: service transport failed", outcome.text);
     try testing.expectEqual(@as(u32, 1), fake.sends);
 }
 

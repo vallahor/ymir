@@ -18,6 +18,7 @@ const types = @import("../providers/types.zig");
 const codec = @import("../wire/codec.zig");
 const description = @import("../codemode/description.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const cache_watch = @import("cache_watch.zig");
 
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -219,8 +220,63 @@ fn frame(hash: *Sha256, text: []const u8) void {
     hash.update(text);
 }
 
+/// The bytes of an instruction block without its path and text (`write_tail`).
+const INSTRUCTION_FRAME_BYTES =
+    "\n<project_instructions path=\"\">\n\n</project_instructions>\n".len;
+
+/// The user parts of the tail, each with its own digest: the pin names the part that changed.
+pub const UserPart = enum { cwd, instructions, skills };
+pub const PartDigests = std.enums.EnumArray(UserPart, u64);
+
+/// A digest and a size in bytes per user part, over the text the tail writes for it.
+pub const UserParts = struct {
+    digest: PartDigests = .initFill(0),
+    size: std.enums.EnumArray(UserPart, u64) = .initFill(0),
+
+    fn add(user_parts: *UserParts, part: UserPart, text: []const u8) void {
+        const digest = user_parts.digest.getPtr(part);
+        digest.* = cache_watch.field(digest.*, text);
+        user_parts.size.getPtr(part).* += text.len;
+    }
+};
+
+/// The digests of `parts` as the tail writes them: the working folder with its project root,
+/// each instruction file once with the notice of an untrusted tree, and the skills list.
+pub fn user_parts_of(parts: Parts) UserParts {
+    assert(parts.instructions.len <= INSTRUCTIONS_MAX);
+    var out: UserParts = .{};
+    var cwd_buffer: [2 * std.Io.Dir.max_path_bytes + 96]u8 = undefined;
+    const cwd = if (parts.project_root.len > 0 and !std.mem.eql(u8, parts.cwd, parts.project_root))
+        std.mem.print(
+            &cwd_buffer,
+            "{s}\nProject root: {s} (relative paths start at the working directory)",
+            .{ parts.cwd, parts.project_root },
+        ) catch parts.cwd
+    else
+        parts.cwd;
+    out.add(.cwd, cwd);
+    for (parts.instructions, 0..) |instruction, index| {
+        var seen = false;
+        for (parts.instructions[0..index]) |earlier|
+            seen = seen or std.mem.eql(u8, earlier.text, instruction.text);
+        if (seen) continue;
+        out.add(.instructions, instruction.path);
+        out.add(.instructions, instruction.text);
+        out.size.getPtr(.instructions).* += INSTRUCTION_FRAME_BYTES;
+    }
+    if (parts.untrusted_root.len > 0) {
+        out.add(.instructions, parts.untrusted_root);
+        out.size.getPtr(.instructions).* += UNTRUSTED_NOTICE.len - "{s}".len;
+    }
+    out.add(.skills, parts.skills);
+    return out;
+}
+
 /// Why the request adopts a fresh prefix.
-pub const Why = enum { tools, user, model, rewrite, cold, new };
+pub const Why = cache_watch.Adoption;
+
+/// What rewrote the history since the last request: a fold goes before a rewind.
+pub const Rewrite = enum { none, fold, rewind };
 
 /// The share of the cache life after which the cache counts as cold, in tenths.
 pub const COLD_TENTHS: i64 = 9;
@@ -242,6 +298,8 @@ pub const PinTool = struct {
 pub const Record = struct {
     v: i64,
     model: []const u8,
+    /// The thinking level sent; "": adaptive.
+    thinking: []const u8 = "",
     /// The user digest in hex.
     user: []const u8,
     /// The codemode preference the descriptions were built with.
@@ -249,13 +307,20 @@ pub const Record = struct {
     /// The system text after the head (the tail).
     system: []const u8,
     head: []const u8,
+    /// The digest of each user part in hex, in `UserPart` order; empty: not known.
+    parts: []const []const u8 = &.{},
     tools: []const PinTool,
+
+    pub const omit_empty = .{ "thinking", "parts" };
 };
 
 /// The prefix of one request as assembly builds it.
 pub const Prefix = struct {
     model: []const u8,
+    /// The thinking level sent; "": adaptive.
+    thinking: []const u8 = "",
     user: [Sha256.digest_length]u8,
+    parts: UserParts = .{},
     head: []const u8,
     tail: []const u8,
     tools: []const types.ToolSchema,
@@ -278,7 +343,10 @@ pub fn preferred_of(tools: []const types.ToolSchema) bool {
 pub const Pin = struct {
     arena: std.heap.ArenaAllocator,
     model: []const u8 = "",
+    thinking: []const u8 = "",
     user: [Sha256.digest_length]u8 = undefined,
+    /// The digest of each user part; null: a record without them.
+    parts: ?PartDigests = null,
     head: []const u8 = "",
     tail: []const u8 = "",
     tools: []types.ToolSchema = &.{},
@@ -296,7 +364,9 @@ pub const Pin = struct {
         errdefer pin.arena.deinit();
         const arena = pin.arena.allocator();
         pin.model = try arena.dupe(u8, prefix.model);
+        pin.thinking = try arena.dupe(u8, prefix.thinking);
         pin.user = prefix.user;
+        pin.parts = prefix.parts.digest;
         pin.preferred = prefix.preferred;
         pin.head = try arena.dupe(u8, prefix.head);
         pin.tail = try arena.dupe(u8, prefix.tail);
@@ -319,13 +389,24 @@ pub const Pin = struct {
             .schema = tool.schema,
         };
         var hex = std.fmt.bytesToHex(pin.user, .lower);
+        var part_hex: [PARTS][16]u8 = undefined;
+        var part_texts: [PARTS][]const u8 = undefined;
+        if (pin.parts) |digests| {
+            for (std.enums.values(UserPart), 0..) |part, index| {
+                _ = std.mem.print(&part_hex[index], "{x:0>16}", .{digests.get(part)}) catch
+                    unreachable;
+                part_texts[index] = &part_hex[index];
+            }
+        }
         try codec.encode(w, Record{
             .v = PIN_VERSION,
             .model = pin.model,
+            .thinking = pin.thinking,
             .user = &hex,
             .preferred = pin.preferred,
             .system = pin.tail,
             .head = pin.head,
+            .parts = if (pin.parts != null) &part_texts else &.{},
             .tools = tools_buffer[0..pin.tools.len],
         });
     }
@@ -363,23 +444,42 @@ pub const Pin = struct {
             .description = tool.description,
             .schema = tool.schema,
         };
-        return try Pin.of(gpa, .{
+        var pin = try Pin.of(gpa, .{
             .model = record.model,
+            .thinking = record.thinking,
             .user = user,
             .head = record.head,
             .tail = record.system,
             .tools = tools_buffer[0..record.tools.len],
             .preferred = record.preferred,
         });
+        pin.parts = parts_of_record(record.parts);
+        return pin;
     }
 };
 
+const PARTS = std.enums.values(UserPart).len;
+
+/// The part digests of a record; null: none, or one that does not read.
+fn parts_of_record(texts: []const []const u8) ?PartDigests {
+    if (texts.len != PARTS) return null;
+    var digests: PartDigests = .initFill(0);
+    for (std.enums.values(UserPart), texts) |part, text| {
+        const digest = std.fmt.parseUnsigned(u64, text, 16) catch |err| switch (err) {
+            error.Overflow, error.InvalidCharacter => return null,
+        };
+        digests.set(part, digest);
+    }
+    return digests;
+}
+
 pub const Facts = struct {
-    /// A fold or a rewind changed the history since the last request.
-    rewritten: bool = false,
-    /// Milliseconds since the last request; null: no request yet in this process.
-    since_last_ms: ?i64 = null,
-    cache_life_ms: i64 = CACHE_LIFE_MS,
+    /// What changed the history since the last request.
+    rewrite: Rewrite = .none,
+    /// The summary of the last fold in bytes: the size a fold cause names.
+    fold_bytes: u64 = 0,
+    /// The last use of the cache is older than 9/10 of its life (`cache_watch.pin_cold`).
+    cold: bool = false,
 };
 
 /// Null: keep sending the pin. Else why the fresh prefix is adopted.
@@ -389,21 +489,53 @@ pub fn decide(pin: ?*const Pin, fresh: Prefix, facts: Facts) ?Why {
     if (!std.mem.eql(u8, &held.user, &fresh.user) or held.preferred != fresh.preferred)
         return .user;
     if (!std.mem.eql(u8, held.model, fresh.model)) return .model;
-    if (facts.rewritten) return .rewrite;
-    if (facts.since_last_ms) |since| {
-        if (since * 10 > facts.cache_life_ms * COLD_TENTHS) return .cold;
-    }
+    if (!std.mem.eql(u8, held.thinking, fresh.thinking)) return .model;
+    if (facts.rewrite != .none) return .rewrite;
+    if (facts.cold) return .cold;
     return null;
 }
 
-/// The same tool names and schemas in the same order; descriptions are code text.
-fn same_tools(a: []const types.ToolSchema, b: []const types.ToolSchema) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| {
-        if (!std.mem.eql(u8, x.name, y.name)) return false;
-        if (!std.mem.eql(u8, x.schema, y.schema)) return false;
+/// What an adoption for `why` changed: the catalog's size, the fold's summary size, or for a
+/// user part the preference, else the first part whose digest differs, with its size.
+pub fn adoption_cause(pin: ?*const Pin, why: Why, fresh: Prefix, facts: Facts) cache_watch.Why {
+    return switch (why) {
+        .new => .{ .cause = .new },
+        .tools => .{ .cause = .tools, .bytes = cache_watch.catalog_bytes(fresh.tools) },
+        .model => .{ .cause = .model },
+        .cold => .{ .cause = .cold },
+        .rewrite => switch (facts.rewrite) {
+            .fold => .{ .cause = .fold, .bytes = facts.fold_bytes },
+            .rewind, .none => .{ .cause = .rewind },
+        },
+        .user => user: {
+            const held = pin orelse break :user .{ .cause = .user };
+            if (held.preferred != fresh.preferred) break :user .{ .cause = .preference };
+            const digests = held.parts orelse break :user .{ .cause = .user };
+            for (std.enums.values(UserPart)) |part| {
+                if (digests.get(part) == fresh.parts.digest.get(part)) continue;
+                const cause: cache_watch.Cause = switch (part) {
+                    .cwd => .cwd,
+                    .instructions => .instructions,
+                    .skills => .skills,
+                };
+                break :user .{ .cause = cause, .bytes = fresh.parts.size.get(part) };
+            }
+            break :user .{ .cause = .user };
+        },
+    };
+}
+
+/// The same tool names and schemas, in any order; descriptions are code text.
+fn same_tools(pinned: []const types.ToolSchema, fresh: []const types.ToolSchema) bool {
+    assert(pinned.len <= PIN_TOOLS_MAX);
+    if (pinned.len != fresh.len) return false;
+    for (fresh) |tool| {
+        const held = for (pinned) |candidate| {
+            if (std.mem.eql(u8, candidate.name, tool.name)) break candidate;
+        } else return false;
+        if (!std.mem.eql(u8, held.schema, tool.schema)) return false;
         // Restored pins lack local routes. Adopt only after reading the live catalog.
-        if (!std.mem.eql(u8, x.route_name, y.route_name)) return false;
+        if (!std.mem.eql(u8, held.route_name, tool.route_name)) return false;
     }
     return true;
 }
@@ -517,6 +649,7 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
     const fresh: Prefix = .{
         .model = "m",
         .user = user_digest(parts),
+        .parts = user_parts_of(parts),
         .head = "H",
         .tail = "T",
         .tools = &tools,
@@ -531,25 +664,73 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
         .{ .name = "bash", .description = "Run a command.", .schema = "{}" },
     };
     changed.tools = &described;
-    try testing.expect(decide(&pin, changed, .{ .since_last_ms = 1000 }) == null);
+    try testing.expect(decide(&pin, changed, .{}) == null);
+    // The same tools in another order keep the pin.
+    const two = [_]types.ToolSchema{
+        .{ .name = "bash", .description = "Run.", .schema = "{}" },
+        .{ .name = "read", .description = "Read.", .schema = "{}" },
+    };
+    const swapped = [_]types.ToolSchema{ two[1], two[0] };
+    var both = fresh;
+    both.tools = &two;
+    var pin_two = try Pin.of(testing.allocator, both);
+    defer pin_two.deinit();
+    both.tools = &swapped;
+    try testing.expect(decide(&pin_two, both, .{}) == null);
     const schema = [_]types.ToolSchema{
         .{ .name = "bash", .description = "Run.", .schema = "{\"a\":1}" },
     };
     changed.tools = &schema;
     try testing.expectEqual(Why.tools, decide(&pin, changed, .{}).?);
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .tools, .bytes = 4 + 4 + 7 },
+        adoption_cause(&pin, .tools, changed, .{}),
+    );
     changed = fresh;
     changed.user = user_digest(.{ .cwd = "/q", .date = "" });
+    changed.parts = user_parts_of(.{ .cwd = "/q", .date = "" });
     try testing.expectEqual(Why.user, decide(&pin, changed, .{}).?);
+    // The changed part is named with the size of its text.
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .cwd, .bytes = 2 },
+        adoption_cause(&pin, .user, changed, .{}),
+    );
+    // A pin without part digests names no part.
+    var no_parts = try Pin.of(testing.allocator, fresh);
+    defer no_parts.deinit();
+    no_parts.parts = null;
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .user },
+        adoption_cause(&no_parts, .user, changed, .{}),
+    );
     // A preference change adopts as a user part does.
     changed = fresh;
     changed.preferred = true;
     try testing.expectEqual(Why.user, decide(&pin, changed, .{}).?);
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .preference },
+        adoption_cause(&pin, .user, changed, .{}),
+    );
     changed = fresh;
     changed.model = "n";
     try testing.expectEqual(Why.model, decide(&pin, changed, .{}).?);
-    try testing.expectEqual(Why.rewrite, decide(&pin, fresh, .{ .rewritten = true }).?);
-    try testing.expectEqual(Why.cold, decide(&pin, fresh, .{ .since_last_ms = 270_001 }).?);
-    try testing.expect(decide(&pin, fresh, .{ .since_last_ms = 270_000 }) == null);
+    // A thinking change adopts as a model change does.
+    changed = fresh;
+    changed.thinking = "high";
+    try testing.expectEqual(Why.model, decide(&pin, changed, .{}).?);
+    try testing.expectEqual(Why.rewrite, decide(&pin, fresh, .{ .rewrite = .rewind }).?);
+    const folded: Facts = .{ .rewrite = .fold, .fold_bytes = 321 };
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .fold, .bytes = 321 },
+        adoption_cause(&pin, .rewrite, fresh, folded),
+    );
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .rewind },
+        adoption_cause(&pin, .rewrite, fresh, .{ .rewrite = .rewind }),
+    );
+    try testing.expectEqual(Why.cold, decide(&pin, fresh, .{ .cold = true }).?);
+    const new_cause = adoption_cause(null, .new, fresh, .{});
+    try testing.expectEqual(cache_watch.Why{ .cause = .new }, new_cause);
 
     var out: Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -563,6 +744,27 @@ test "agent prompt: the pin keeps code text changes and adopts the six causes" {
     try testing.expectEqualStrings("T", loaded.tail);
     try testing.expectEqualStrings("bash", loaded.tools[0].name);
     try testing.expect(decide(&loaded, fresh, .{}) == null);
+    // The part digests come back: a changed part is named with the size of its text.
+    try testing.expectEqual(pin.parts.?, loaded.parts.?);
+    changed = fresh;
+    const instruction = [_]Instruction{.{ .path = "/p/AGENTS.md", .text = "Be brief." }};
+    const with_rules: Parts = .{ .cwd = "/p", .date = "", .instructions = &instruction };
+    changed.parts = user_parts_of(with_rules);
+    var tail: Writer.Allocating = .init(testing.allocator);
+    defer tail.deinit();
+    try write_tail(&tail.writer, with_rules);
+    var bare: Writer.Allocating = .init(testing.allocator);
+    defer bare.deinit();
+    try write_tail(&bare.writer, .{ .cwd = "/p", .date = "" });
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .instructions, .bytes = tail.written().len - bare.written().len },
+        adoption_cause(&loaded, .user, changed, .{}),
+    );
+    changed.parts = user_parts_of(.{ .cwd = "/p", .date = "", .skills = "S" });
+    try testing.expectEqual(
+        cache_watch.Why{ .cause = .skills, .bytes = 1 },
+        adoption_cause(&loaded, .user, changed, .{}),
+    );
     var preferred_pin = try Pin.of(testing.allocator, changed_preferred: {
         var p = fresh;
         p.preferred = true;

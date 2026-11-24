@@ -1,37 +1,59 @@
-//! The keepwarm schedule: when a ping keeps the provider's prompt cache warm.
+//! The keepwarm schedule: when a ping keeps the provider's prompt cache warm while a tool round
+//! runs.
 //!
-//! The cache lives `ttl_ms` after its last use. After a request that wrote or read the cache,
-//! a ping (the same prefix, one output token) goes at min(90 % of the cache life, the life less
-//! 10 s) after the last use, so the next real request reads the cache instead of writing it
-//! again. The process loop arms its timer for `due_ms` and calls the agent when it fires:
-//! the schedule is a loop timer, not a thread that sleeps.
+//! The cache lives `ttl_ms` after its last use. After each answered request that wrote or read
+//! the cache, the agent keeps the request. While a tool round runs, a timer sends it again with
+//! one output token at min(90 % of the cache life, the life less 10 s) after the last use, so
+//! the next real request reads the cache instead of writing it again. At the round's end the
+//! round's pings go to the run's stats and the session's usage. At the turn's end the kept
+//! request goes: there are no pings between turns.
 //!
 //! No ping: on a wire without the keepwarm flag (only Anthropic has it), for a small context
 //! (the saving is under KEEPWARM_MIN_USD), with the one-hour cache, later than
-//! KEEPWARM_LIMIT_MS after the last real request, while an approval waits, after a failed or
-//! cold ping, or with `YMIR_KEEPWARM=0`.
+//! KEEPWARM_LIMIT_MS after the last real request, for a cache that is already cold, in a round
+//! that waits or asks the user, while an approval waits, after a failed or cold ping, in a
+//! 429's quiet time, or with `YMIR_KEEPWARM=0`.
 
 const Keepwarm = @This();
 
 const std = @import("std");
 const assert = std.debug.assert;
+const types = @import("../providers/types.zig");
 
 /// Off: no pings at all (`YMIR_KEEPWARM=0` or a wire without the flag).
 enabled: bool = false,
 ttl_ms: i64 = CACHE_LIFE_MS,
 limit_ms: i64 = KEEPWARM_LIMIT_MS,
-/// A request may be sent again as a ping (null: none fits).
-armed: bool = false,
+/// A request is kept and may be sent again as a ping.
+kept: bool = false,
 /// The last use of the cache (wall ms).
 touched_ms: i64 = 0,
 /// The last real request (wall ms).
 real_ms: i64 = 0,
-pings: u32 = 0,
-errors: u32 = 0,
+/// A 429 answered a ping: no round starts before this (wall ms).
+quiet_until_ms: i64 = 0,
+/// The pings of the running round. Only the round's timer writes it while the round runs.
+round: Round = .{},
+
+/// What the pings of one round got.
+pub const Round = struct {
+    pings: u32 = 0,
+    errors: u32 = 0,
+    /// The tokens of all pings.
+    usage: types.Usage = .{},
+    /// The cost the provider reported for its pings, in US$.
+    cost_reported: f64 = 0,
+    /// The tokens of the pings with no reported cost: the agent prices them.
+    unpriced: types.Usage = .{},
+};
 
 pub const KEEPWARM_PERCENT: i64 = 90;
 pub const KEEPWARM_MARGIN_MS: i64 = 10_000;
 pub const KEEPWARM_LIMIT_MS: i64 = 60 * 60_000;
+/// A 429 without a retry-after: no pings for this long.
+pub const KEEPWARM_429_MS: i64 = 60_000;
+/// How often the waiting timer looks at the round's end.
+pub const KEEPWARM_SLICE_MS: i64 = 50;
 pub const CACHE_LIFE_MS: i64 = 5 * 60_000;
 /// The least saving of one ping in US$.
 pub const KEEPWARM_MIN_USD: f64 = 0.05;
@@ -55,46 +77,75 @@ pub fn worth(tokens: u64) bool {
     return saving >= KEEPWARM_MIN_USD;
 }
 
-/// After a real request: its usage decides whether pings may follow.
+/// After an answered request: its usage decides whether its request is kept for pings.
+/// `touched_ms`: the cache's last use.
 pub fn remember(
     keepwarm: *Keepwarm,
     now_ms: i64,
-    cached_tokens: u64,
-    context_tokens: u64,
+    touched_ms: i64,
+    usage: types.Usage,
     long_cache: bool,
 ) void {
     keepwarm.real_ms = now_ms;
-    keepwarm.touched_ms = now_ms;
-    keepwarm.armed = keepwarm.enabled and cached_tokens > 0 and !long_cache and worth(
-        context_tokens,
-    );
+    keepwarm.touched_ms = touched_ms;
+    const context = usage.input + usage.cache_read + usage.cache_write;
+    keepwarm.kept = keepwarm.enabled and usage.cache_read + usage.cache_write > 0 and
+        !long_cache and worth(context);
 }
 
-/// When the next ping is due (wall ms); null: none.
-pub fn due_ms(keepwarm: *const Keepwarm, approval_waiting: bool) ?i64 {
-    if (!keepwarm.armed or approval_waiting) return null;
+/// The kept request goes: a new request or the turn's end.
+pub fn forget(keepwarm: *Keepwarm) void {
+    keepwarm.kept = false;
+}
+
+/// A ping at `at_ms` comes later than the limit after the last real request.
+fn past_limit(keepwarm: *const Keepwarm, at_ms: i64) bool {
+    return at_ms > keepwarm.real_ms + keepwarm.limit_ms;
+}
+
+/// A tool round may start its timer at `now_ms`.
+pub fn may_start(keepwarm: *const Keepwarm, now_ms: i64) bool {
+    if (!keepwarm.kept or keepwarm.ttl_ms <= 0) return false;
+    if (now_ms < keepwarm.quiet_until_ms or keepwarm.past_limit(now_ms)) return false;
+    // Already cold: nothing to keep warm.
+    return now_ms - keepwarm.touched_ms <= keepwarm.ttl_ms;
+}
+
+/// When the round's next ping is due (wall ms); null: none, it would be past the limit.
+pub fn next_ms(keepwarm: *const Keepwarm) ?i64 {
+    assert(keepwarm.kept);
     const at = keepwarm.touched_ms + every_ms(keepwarm.ttl_ms);
-    if (at > keepwarm.real_ms + keepwarm.limit_ms) return null;
+    if (keepwarm.past_limit(at)) return null;
     return at;
 }
 
-/// The timer fired at `now_ms`: true when a ping goes now.
-pub fn fire(keepwarm: *const Keepwarm, now_ms: i64, approval_waiting: bool) bool {
-    const at = keepwarm.due_ms(approval_waiting) orelse return false;
-    return now_ms >= at;
+/// After a ping: true when the round's pings go on. A ping without usage failed; a warm one
+/// moves the last use; a cold one (no cache read) wrote the cache again, so more pings would
+/// not save the round.
+pub fn pinged(keepwarm: *Keepwarm, now_ms: i64, usage: ?types.Usage) bool {
+    const got = usage orelse {
+        keepwarm.round.errors += 1;
+        return false;
+    };
+    const round = &keepwarm.round;
+    round.pings += 1;
+    add(&round.usage, got);
+    if (got.cost) |cost| round.cost_reported += cost else add(&round.unpriced, got);
+    keepwarm.touched_ms = now_ms;
+    return got.cache_read > 0;
 }
 
-/// After a ping: a warm answer moves the last use; a failed or cold one ends the pings.
-pub fn pinged(keepwarm: *Keepwarm, now_ms: i64, ok: bool, cache_read: u64) void {
-    if (!ok) {
-        keepwarm.errors += 1;
-        keepwarm.armed = false;
-        return;
-    }
-    keepwarm.pings += 1;
-    keepwarm.touched_ms = now_ms;
-    // A cold cache: this ping wrote it again; more pings would not save the round.
-    if (cache_read == 0) keepwarm.armed = false;
+/// A 429 refused a ping: no round starts until its retry-after (0: KEEPWARM_429_MS).
+pub fn quiet(keepwarm: *Keepwarm, now_ms: i64, wait_ms: u32) void {
+    keepwarm.quiet_until_ms = now_ms + if (wait_ms > 0) @as(i64, wait_ms) else KEEPWARM_429_MS;
+}
+
+fn add(sum: *types.Usage, usage: types.Usage) void {
+    sum.input += usage.input;
+    sum.output += usage.output;
+    sum.cache_read += usage.cache_read;
+    sum.cache_write += usage.cache_write;
+    sum.cache_write_1h += usage.cache_write_1h;
 }
 
 const testing = std.testing;
@@ -105,32 +156,51 @@ test "agent keepwarm: the interval, the worth and the stop rules" {
     try testing.expect(!worth(8_000));
     try testing.expect(worth(10_000));
 
+    const warm: types.Usage = .{ .input = 10, .cache_read = 50_000 };
     var keepwarm: Keepwarm = .{ .enabled = true };
-    keepwarm.remember(1_000, 50_000, 50_000, false);
-    try testing.expectEqual(@as(?i64, 271_000), keepwarm.due_ms(false));
-    try testing.expect(!keepwarm.fire(270_999, false));
-    try testing.expect(keepwarm.fire(271_000, false));
-    // An approval waits: no ping.
-    try testing.expect(keepwarm.due_ms(true) == null);
-    try testing.expect(!keepwarm.fire(271_000, true));
-    keepwarm.pinged(271_000, true, 50_000);
-    try testing.expectEqual(@as(?i64, 541_000), keepwarm.due_ms(false));
-    // A cold ping ends the pings.
-    keepwarm.pinged(541_000, true, 0);
-    try testing.expect(keepwarm.due_ms(false) == null);
+    keepwarm.remember(1_000, 1_000, warm, false);
+    try testing.expect(keepwarm.may_start(1_000));
+    try testing.expectEqual(@as(?i64, 271_000), keepwarm.next_ms());
+    // A warm ping moves the last use and goes on; its tokens count for the round.
+    try testing.expect(keepwarm.pinged(271_000, warm));
+    try testing.expectEqual(@as(?i64, 541_000), keepwarm.next_ms());
+    try testing.expectEqual(@as(u32, 1), keepwarm.round.pings);
+    try testing.expectEqual(@as(u64, 50_000), keepwarm.round.usage.cache_read);
+    try testing.expectEqual(@as(u64, 50_000), keepwarm.round.unpriced.cache_read);
+    // A reported cost is kept as it is.
+    try testing.expect(keepwarm.pinged(541_000, .{ .cache_read = 5, .cost = 0.25 }));
+    try testing.expectEqual(@as(f64, 0.25), keepwarm.round.cost_reported);
+    try testing.expectEqual(@as(u64, 50_000), keepwarm.round.unpriced.cache_read);
+    // A cold ping and a failed one end the round's pings; a failure counts as an error.
+    try testing.expect(!keepwarm.pinged(811_000, .{ .cache_write = 50_000 }));
+    try testing.expect(!keepwarm.pinged(811_000, null));
+    try testing.expectEqual(@as(u32, 1), keepwarm.round.errors);
+    // A cache older than its life is cold: no round starts.
+    keepwarm.remember(0, 0, warm, false);
+    try testing.expect(!keepwarm.may_start(CACHE_LIFE_MS + 1));
+    // A 429's quiet time: its retry-after, else a minute.
+    keepwarm.quiet(10, 0);
+    try testing.expect(!keepwarm.may_start(10 + KEEPWARM_429_MS - 1));
+    try testing.expect(keepwarm.may_start(10 + KEEPWARM_429_MS));
+    keepwarm.quiet(10, 5);
+    try testing.expect(keepwarm.may_start(15));
     // Past the limit after the last real request.
-    keepwarm.remember(0, 50_000, 50_000, false);
     keepwarm.limit_ms = 200_000;
-    try testing.expect(keepwarm.due_ms(false) == null);
-    // Small contexts, the hour cache, no cache use and a disabled schedule: none.
+    try testing.expect(keepwarm.next_ms() == null);
+    // Small contexts, the hour cache, no cache use, a disabled schedule and a forgotten
+    // request: none.
     var small: Keepwarm = .{ .enabled = true };
-    small.remember(0, 100, 100, false);
-    try testing.expect(small.due_ms(false) == null);
-    small.remember(0, 50_000, 50_000, true);
-    try testing.expect(small.due_ms(false) == null);
-    small.remember(0, 0, 50_000, false);
-    try testing.expect(small.due_ms(false) == null);
+    small.remember(0, 0, .{ .cache_read = 100 }, false);
+    try testing.expect(!small.may_start(0));
+    small.remember(0, 0, warm, true);
+    try testing.expect(!small.may_start(0));
+    small.remember(0, 0, .{ .input = 50_000 }, false);
+    try testing.expect(!small.may_start(0));
+    small.remember(0, 0, .{ .cache_write = 50_000 }, false);
+    try testing.expect(small.may_start(0));
+    small.forget();
+    try testing.expect(!small.may_start(0));
     var off: Keepwarm = .{};
-    off.remember(0, 50_000, 50_000, false);
-    try testing.expect(off.due_ms(false) == null);
+    off.remember(0, 0, warm, false);
+    try testing.expect(!off.may_start(0));
 }

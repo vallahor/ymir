@@ -231,6 +231,8 @@ const TestTools = struct {
     idle_block: bool = false,
     idle_started: std.atomic.Value(bool) = .init(false),
     idle_stopped: std.atomic.Value(bool) = .init(false),
+    /// The keepwarm tests: each call spends its tool round so.
+    ping_round: ?struct { harness: *Harness, round: PingRound } = null,
 
     const NESTED = [_]tools_module.Nested{
         .{ .name = "read", .args_json = "{}", .text = "", .failed = false },
@@ -250,6 +252,32 @@ const TestTools = struct {
     const SCHEMAS_CODEMODE = SCHEMAS ++ [_]types.ToolSchema{
         .{ .name = "codemode", .description = "Run a script.", .schema = "{\"type\":\"object\"}" },
     };
+
+    /// The ping is due 1 s after the cache's last use: the clock goes there. Only this thread
+    /// moves the clock while the round's timer reads it.
+    fn spend_round(h: *Harness, round: PingRound) void {
+        switch (round) {
+            .ping => {
+                h.clock.advance_ns(PING_TTL_MS / 2 * std.time.ns_per_ms);
+                var waited: u32 = 0;
+                while (@atomicLoad(u32, &h.native.keepwarm.round.pings, .acquire) == 0 and
+                    waited < 10_000) : (waited += 1)
+                    testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            },
+            .approval, .wait => {
+                const asks = round == .approval;
+                h.native.mutex.lockUncancelable(testing.io);
+                h.native.waiting_approval = asks;
+                h.native.mutex.unlock(testing.io);
+                h.clock.advance_ns(PING_TTL_MS / 2 * std.time.ns_per_ms);
+                // The timer looks every 50 ms: some slices go by with the ping due.
+                testing.io.sleep(.fromMilliseconds(300), .awake) catch {};
+                h.native.mutex.lockUncancelable(testing.io);
+                h.native.waiting_approval = false;
+                h.native.mutex.unlock(testing.io);
+            },
+        }
+    }
 
     fn tools(t: *TestTools) tools_module.Tools {
         return .{ .context = t, .vtable = &.{ .schemas = schemas, .lane = lane, .run = run } };
@@ -289,6 +317,7 @@ const TestTools = struct {
     ) tools_module.Result {
         const t = from(context);
         t.started.store(true, .release);
+        if (t.ping_round) |spend| spend_round(spend.harness, spend.round);
         if (t.block) {
             var waited: u32 = 0;
             while (!stop.load(.acquire) and waited < 10_000) : (waited += 1)
@@ -1396,6 +1425,12 @@ test "agent core: the fold trigger uses scaled history and the model window" {
             try pull(&h.native, &out, null);
         }
         try testing.expectEqual(@as(u32, @intFromBool(small)), h.native.folds);
+        // The last turn's stats count the context its fold freed: the long message's tokens.
+        if (small) {
+            try testing.expect(h.native.run_stats.ctx_freed > 40_000);
+        } else {
+            try testing.expectEqual(@as(u64, 0), h.native.run_stats.ctx_freed);
+        }
         try h.finish();
         const bodies = h.server.bodies.items;
         try testing.expectEqual(@as(usize, if (small) 4 else 3), bodies.len);
@@ -1440,6 +1475,7 @@ test "agent core: a fold summarizes the span before the newest step" {
         out.written(),
     );
     try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.folds);
     try testing.expect(h.native.fold_id != 0);
     const messages = h.native.history.items();
     try testing.expectEqual(@as(usize, 4), messages.len);
@@ -1611,35 +1647,140 @@ test "agent core: after the retries the turn fails with the provider's error" {
     try testing.expectEqual(@as(usize, 5), h.server.bodies.items.len);
 }
 
-test "agent core: the keepwarm timer pings with the same prefix and stops while an approval waits" {
-    const replies = [_]fake.Reply{
-        .{ .script = .{ .text = "ok", .prompt_tokens = 1000, .cached_tokens = 20_000 } },
-        .{ .script = .{ .text = "", .prompt_tokens = 10, .cached_tokens = 20_000 } },
+/// How a keepwarm test's tool spends its round.
+const PingRound = enum {
+    /// Moves the clock to the ping's time and waits until the round counted a ping.
+    ping,
+    /// Holds an approval while the ping is due, then gives it back.
+    approval,
+    /// The round's call is `wait`: the ping is due, and the tool waits as `approval` does.
+    wait,
+};
+
+/// The keepwarm test's cache life: a ping is due 1 s after the cache's last use.
+const PING_TTL_MS = 2000;
+
+/// The ping fields of a run_stats line.
+const PingStats = struct {
+    pings: i64,
+    read: i64,
+    write: i64,
+    errors: i64,
+    input: i64,
+    requests: i64,
+};
+
+/// The run_stats line of a turn with one tool round whose tool spends it as `round` says.
+fn ping_turn(round: PingRound, bodies: *std.ArrayList([]u8)) !PingStats {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const answer: fake.Reply = .{ .script = .{ .text = "done" } };
+    const call: fake.Reply = .{ .script = .{
+        .tool = "ls",
+        .tool_name = if (round == .wait) "wait" else "bash",
+        .prompt_tokens = 21_000,
+        .cached_tokens = 20_000,
+    } };
+    const ping: fake.Reply = .{
+        .script = .{ .text = "", .prompt_tokens = 20_010, .cached_tokens = 20_000 },
+    };
+    const replies = switch (round) {
+        .ping => &[_]fake.Reply{ call, ping, answer },
+        .approval, .wait => &[_]fake.Reply{ call, answer },
     };
     var h: Harness = undefined;
-    try h.start(&replies, true);
+    try h.start(replies, true);
     defer h.close();
-    h.native.keepwarm.ttl_ms = 2000;
+    h.native.keepwarm.ttl_ms = PING_TTL_MS;
+    h.native.config.run_stats = try arena.print("{s}/run_stats.jsonl", .{folder});
+    var t: TestTools = .{ .ping_round = .{ .harness = &h, .round = round } };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try testing.expect(h.native.keepwarm_due_ms() == null);
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    const due = h.native.keepwarm_due_ms().?;
-    try testing.expectEqual(h.clock.clock().wall_ms() + 1000, due);
-    h.native.waiting_approval = true;
-    try testing.expect(h.native.keepwarm_due_ms() == null);
-    h.native.waiting_approval = false;
-    try testing.expect(!h.native.keepwarm_fire(due - 1));
-    try testing.expect(h.native.keepwarm_fire(due));
-    h.native.keepwarm_wait();
-    try testing.expectEqual(@as(u32, 1), h.native.keepwarm.pings);
+    try testing.expectEqualStrings(if (round == .wait) "wait " else "bash ", t.runs.items);
+    // The session's usage has the ping's tokens too.
+    const totals = h.native.totals;
     try h.finish();
-    const bodies = h.server.bodies.items;
-    try testing.expectEqual(@as(usize, 2), bodies.len);
-    try testing.expect(std.mem.find(u8, bodies[1], "\"max_tokens\":1") != null);
-    // The ping sends the same tools and system text; only its output limit differs.
-    try testing.expectEqualStrings(cached_of(bodies[0]), cached_of(bodies[1]));
+    for (h.server.bodies.items) |body| {
+        try bodies.append(testing.allocator, try testing.allocator.dupe(u8, body));
+    }
+    const lines = try json_lines(arena, tmp.dir, "run_stats.jsonl");
+    // A call_stats line per request, none for a ping, and the turn's run_stats line.
+    try testing.expectEqual(@as(usize, 3), lines.len);
+    const run = lines[2];
+    try testing.expectEqualStrings("run_stats", run.get("type").?.string);
+    const pings = run.get("pings").?.integer;
+    // The tool call's request and each ping read the cache; the answer's request does not.
+    try testing.expectEqual(20_000 * (1 + pings), @as(i64, @intCast(totals.cache_read)));
+    return .{
+        .pings = pings,
+        .read = run.get("pingRead").?.integer,
+        .write = run.get("pingWrite").?.integer,
+        .errors = run.get("pingErrors").?.integer,
+        .input = run.get("pingInput").?.integer,
+        .requests = run.get("requests").?.integer,
+    };
+}
+
+test "agent core: a long tool round pings the kept request; run and session stats count it" {
+    var bodies: std.ArrayList([]u8) = .empty;
+    defer {
+        for (bodies.items) |body| testing.allocator.free(body);
+        bodies.deinit(testing.allocator);
+    }
+    const run = try ping_turn(.ping, &bodies);
+    try testing.expectEqual(@as(i64, 1), run.pings);
+    try testing.expectEqual(@as(i64, 20_000), run.read);
+    try testing.expectEqual(@as(i64, 0), run.write);
+    try testing.expectEqual(@as(i64, 0), run.errors);
+    try testing.expectEqual(@as(i64, 10), run.input);
+    // A ping is no request of the run.
+    try testing.expectEqual(@as(i64, 2), run.requests);
+    // The answer's request, the ping, the request after the round; none after the turn.
+    try testing.expectEqual(@as(usize, 3), bodies.items.len);
+    // The ping is the kept request with one output token: the same history, tools and
+    // thinking.
+    const limit = "\"max_tokens\":1,";
+    const at = std.mem.find(u8, bodies.items[1], limit) orelse return error.TestUnexpectedResult;
+    const as_sent = try std.mem.concat(testing.allocator, u8, &.{
+        bodies.items[1][0..at],
+        "\"max_tokens\":8192,",
+        bodies.items[1][at + limit.len ..],
+    });
+    defer testing.allocator.free(as_sent);
+    try testing.expectEqualStrings(bodies.items[0], as_sent);
+}
+
+test "agent core: no ping while an approval waits in the round" {
+    var bodies: std.ArrayList([]u8) = .empty;
+    defer {
+        for (bodies.items) |body| testing.allocator.free(body);
+        bodies.deinit(testing.allocator);
+    }
+    const run = try ping_turn(.approval, &bodies);
+    try testing.expectEqual(@as(i64, 0), run.pings);
+    try testing.expectEqual(@as(i64, 0), run.errors);
+    try testing.expectEqual(@as(usize, 2), bodies.items.len);
+}
+
+test "agent core: no ping in a round that calls wait" {
+    var bodies: std.ArrayList([]u8) = .empty;
+    defer {
+        for (bodies.items) |body| testing.allocator.free(body);
+        bodies.deinit(testing.allocator);
+    }
+    const run = try ping_turn(.wait, &bodies);
+    try testing.expectEqual(@as(i64, 0), run.pings);
+    try testing.expectEqual(@as(i64, 0), run.errors);
+    try testing.expectEqual(@as(usize, 2), bodies.items.len);
 }
 
 /// The bytes of a chat body before its first user message: the model, the system text.
@@ -1838,6 +1979,7 @@ test "agent recovery: length discards both calls and sends the retained text" {
             "start\ndelta finished\nend finished\ndone\n",
         out.written(),
     );
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.stops);
     const bodies = try h.finish_recovery();
     try testing.expectEqual(2, bodies.len);
     try testing.expect(std.mem.find(u8, bodies[1], "partial answer") != null);
@@ -1866,6 +2008,8 @@ test "agent recovery: empty and malformed batches share the two-continuation cap
         "failure the provider returned no usable answer\n",
         out.written(),
     );
+    // The empty answer asked again is a stop; the incomplete batch and the last answer are not.
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.stops);
     const bodies = try h.finish_recovery();
     try testing.expectEqual(3, bodies.len);
     try testing.expect(std.mem.find(u8, bodies[1], "had no text and no tool call") != null);
@@ -1981,6 +2125,7 @@ test "agent handoff: fallback keeps the result and sends the configured route on
     try h.native.agent().prompt(.{ .text = "Keep the goal and result." });
     try pull(&h.native, &out, null);
     try expect_body(out.written(), "m to worker-provider/backup (transient recovery exhausted)");
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.fallbacks);
     try expect_body(out.written(), "end finished the task\ndone\n");
     const bodies = try h.finish_recovery();
     const next = 1 + busy.len;
@@ -2075,6 +2220,10 @@ test "agent login: a refused request renews once and sends the same body with th
     const routes = h.server.routes.items;
     try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
     try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
+    // The resend keeps the URL and every header but the credential.
+    try testing.expectEqualStrings(routes[0].target, routes[1].target);
+    try testing.expectEqualStrings(routes[0].others, routes[1].others);
+    try expect_body(routes[1].others, "application/json");
     try testing.expectEqual(1, login.prepared);
     try testing.expectEqual(1, login.renewals);
 }
@@ -2152,6 +2301,8 @@ test "agent login: a clean refusal reuses the mapped request and changes only au
     try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
     try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
     for (routes) |route| try testing.expectEqualStrings("mapped-session", route.session);
+    try testing.expectEqualStrings(routes[0].target, routes[1].target);
+    try testing.expectEqualStrings(routes[0].others, routes[1].others);
     try testing.expectEqual(1, hook.requests);
     try testing.expectEqual(1, hook.responses);
     try testing.expectEqual(1, login.renewals);
@@ -3458,6 +3609,69 @@ test "agent core: the provider gets the system text of each role byte-equal to t
         const system = try system_text_of(arena_state.allocator(), h.server.bodies.items[0]);
         try testing.expectEqualStrings(case.golden, system);
     }
+}
+
+test "agent core: each request reads the instruction files again; a change adopts a prefix" {
+    const Source = struct {
+        text: []const u8 = "rule one",
+
+        fn fresh(
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            parts: *prompt.Parts,
+        ) error{OutOfMemory}!void {
+            const source: *@This() = @ptrCast(@alignCast(context));
+            const list = try arena.alloc(prompt.Instruction, 1);
+            list[0] = .{ .path = "/p/AGENTS.md", .text = try arena.dupe(u8, source.text) };
+            parts.instructions = list;
+            parts.date = "2027-02-03";
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "a" } },
+        .{ .script = .{ .text = "b" } },
+        .{ .script = .{ .text = "c" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var source: Source = .{};
+    h.native.config.parts_source = .{ .context = &source, .fresh_fn = Source.fresh };
+    h.native.config.run_stats = try arena.print(".zig-cache/tmp/{s}/run_stats.jsonl", .{
+        tmp.sub_path,
+    });
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for ([_][]const u8{ "one", "two", "three" }, 0..) |text, index| {
+        if (index == 2) source.text = "rule two";
+        try h.native.agent().prompt(.{ .text = text });
+        try pull(&h.native, &out, null);
+    }
+    try h.finish();
+    try testing.expectEqual(@as(usize, 3), h.server.bodies.items.len);
+    const first = try system_text_of(arena, h.server.bodies.items[0]);
+    const kept = try system_text_of(arena, h.server.bodies.items[1]);
+    const changed = try system_text_of(arena, h.server.bodies.items[2]);
+    try testing.expect(std.mem.find(u8, first, "\nDate: 2027-02-03\n") != null);
+    try testing.expect(std.mem.find(u8, first, "rule one") != null);
+    try testing.expectEqualStrings(first, kept);
+    try testing.expect(std.mem.find(u8, changed, "rule two") != null);
+    try testing.expect(std.mem.find(u8, changed, "rule one") == null);
+    const stats = try json_lines(arena, tmp.dir, "run_stats.jsonl");
+    var whys: std.ArrayList([]const u8) = .empty;
+    for (stats) |line| {
+        if (!std.mem.eql(u8, line.get("type").?.string, "call_stats")) continue;
+        try whys.append(arena, line.get("cacheWhy").?.string);
+    }
+    try testing.expectEqual(@as(usize, 3), whys.items.len);
+    try testing.expectEqualStrings("new", whys.items[0]);
+    try testing.expectEqualStrings("", whys.items[1]);
+    try testing.expectEqualStrings("instructions", whys.items[2]);
 }
 
 test "agent core: an eager mention reaches the provider expanded; a refused read gives no body" {
@@ -5714,12 +5928,16 @@ test "agent history log: fold scaling survives a restart for threshold and compa
         for (uninterrupted.rows.items[0..last], restarted.rows.items[0..last]) |left, right| {
             try testing.expectEqualStrings(left, right);
         }
-        // The final request rewrites a held pin or makes a new pin after a restart.
-        const live_head, const live_tail = std.mem.cut(
+        // The final request rewrites a held pin for the fold, with the summary's size, or makes
+        // a new pin after a restart.
+        const live_head, const live_rest = std.mem.cut(
             u8,
             uninterrupted.rows.items[last],
-            ",\"cacheWhy\":\"rewrite\"",
+            ",\"cacheWhy\":\"fold\",\"cacheWhyBytes\":",
         ) orelse return error.TestUnexpectedResult;
+        const digits = std.mem.findNone(u8, live_rest, "0123456789") orelse live_rest.len;
+        try testing.expect(digits > 0);
+        const live_tail = live_rest[digits..];
         const reopened_head, const reopened_tail = std.mem.cut(
             u8,
             restarted.rows.items[last],
@@ -6066,7 +6284,27 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
         run.get("costAccounting").?.object.get("unknown").?.integer,
     );
     // The agent keeps no cache diagnostics, and its pings run only between turns.
-    try testing.expectEqual(@as(usize, 0), run.get("cacheDiagnostics").?.object.count());
+    // The cache diagnostics: the first request is unknown, the grown history is stable; one
+    // provider row with both attempts and their reported tokens; one cause, the new pin.
+    const cache = run.get("cacheDiagnostics").?.object;
+    try testing.expectEqualStrings("logical_history_prefix", cache.get("scope").?.string);
+    try testing.expectEqual(@as(i64, 1), cache.get("unknown").?.integer);
+    try testing.expectEqual(@as(i64, 1), cache.get("stable").?.integer);
+    try testing.expectEqual(@as(i64, 0), cache.get("changed").?.integer);
+    try testing.expectEqual(@as(i64, 0), cache.get("reset").?.integer);
+    try testing.expectEqual(@as(i64, 0), cache.get("historyChanges").?.integer);
+    const usage_rows = cache.get("usage").?.array.items;
+    try testing.expectEqual(@as(usize, 1), usage_rows.len);
+    const row = usage_rows[0].object;
+    const provider, _ = std.mem.cutScalar(u8, run.get("model").?.string, '/').?;
+    try testing.expectEqualStrings(provider, row.get("provider").?.string);
+    try testing.expectEqual(@as(i64, 2), row.get("attempts").?.integer);
+    try testing.expectEqual(@as(i64, 200), row.get("uncachedInput").?.integer);
+    try testing.expectEqual(@as(i64, 2), row.get("uncachedInputReported").?.integer);
+    const causes = cache.get("causes").?.object;
+    try testing.expectEqual(@as(usize, 1), causes.count());
+    try testing.expectEqual(@as(i64, 1), causes.get("new").?.integer);
+    try testing.expectEqual(@as(i64, 0), run.get("gapWrites").?.integer);
     try testing.expectEqual(@as(i64, 0), run.get("pings").?.integer);
     const bash = run.get("tools").?.object.get("bash").?.object;
     try testing.expectEqual(@as(i64, 1), bash.get("calls").?.integer);
@@ -6098,4 +6336,95 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
         try testing.expectEqual(@as(f64, 0), line.get("tls_ms").?.float);
     }
     try testing.expectEqual(@as(i64, 1), http[0].get("new_conns").?.integer);
+}
+
+/// The real time of a retry wait in the per-attempt test: longer than a local answer's spans.
+const RETRY_REAL_WAIT_MS = 400;
+
+/// A retry wait that moves the agent's clock by the wait and lets real time pass too, so a span
+/// measured from the first attempt's send would hold the wait.
+fn wait_agent_clock(context: ?*anyopaque, ms: u32) void {
+    const clock: *FakeClock = @ptrCast(@alignCast(context.?));
+    clock.advance_ns(@as(u64, ms) * std.time.ns_per_ms);
+    testing.io.sleep(.fromMilliseconds(RETRY_REAL_WAIT_MS), .awake) catch |err| switch (err) {
+        error.Canceled => {},
+    };
+}
+
+test "agent core: bench telemetry: a call_stats line per attempt; the wait is in the next line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const replies = [_]fake.Reply{
+        .{ .status = .{
+            .code = 503,
+            .body = "{\"error\":{\"message\":\"busy\"}}",
+            .headers = &.{.{ .name = "retry-after", .value = "2" }},
+        } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.run_stats = try arena.print("{s}/run_stats.jsonl", .{folder});
+    h.native.config.transport.wait = .{ .context = &h.clock, .wait_fn = wait_agent_clock };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "done\n"));
+    try h.finish();
+    try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+
+    // One line per attempt, then the run.
+    const stats = try json_lines(arena, tmp.dir, "run_stats.jsonl");
+    try testing.expectEqual(@as(usize, 3), stats.len);
+    const failed = stats[0];
+    const again = stats[1];
+    try testing.expectEqualStrings("call_stats", failed.get("type").?.string);
+    try testing.expectEqualStrings("call_stats", again.get("type").?.string);
+    try testing.expectEqual(@as(i64, 0), failed.get("n").?.integer);
+    try testing.expectEqual(@as(i64, 1), again.get("n").?.integer);
+    // The failed attempt: its status and the provider's text, no answer.
+    try testing.expectEqual(@as(i64, 503), failed.get("status").?.integer);
+    try testing.expect(std.mem.find(u8, failed.get("error").?.string, "busy") != null);
+    try testing.expectEqual(@as(i64, 0), failed.get("textChars").?.integer);
+    try testing.expectEqual(@as(f64, -1), failed.get("after_ms").?.float);
+    try testing.expect(failed.get("cacheWhy").?.string.len > 0);
+    // The answered attempt.
+    try testing.expectEqual(@as(i64, 200), again.get("status").?.integer);
+    try testing.expectEqualStrings("", again.get("error").?.string);
+    try testing.expectEqual(@as(i64, 4), again.get("textChars").?.integer);
+    try testing.expectEqual(@as(i64, 100), again.get("input").?.integer);
+    // The retry wait (2 s on the agent's clock) is the next line's after and ymir time.
+    try testing.expectEqual(@as(f64, 2000), again.get("after_ms").?.float);
+    try testing.expectEqual(@as(f64, 0), again.get("tool_ms").?.float);
+    try testing.expectEqual(@as(f64, 2000), again.get("ymir_ms").?.float);
+    // The same body goes again: the next attempt builds nothing.
+    for ([_][]const u8{ "build_ms", "pre_ms", "prepare_ms", "body_ms" }) |name| {
+        try testing.expectEqual(@as(f64, 0), again.get(name).?.float);
+    }
+    // Its spans start at its own send: the real wait is not in them.
+    for ([_][]const u8{ "ttfb_ms", "ttft_ms", "first_delta_ms" }) |name| {
+        const ms = again.get(name).?.float;
+        try testing.expect(ms >= 0);
+        try testing.expect(ms < RETRY_REAL_WAIT_MS);
+    }
+    // The same request again: its cached prefix did not change.
+    try testing.expectEqualStrings("", again.get("cacheWhy").?.string);
+
+    // Each attempt is a request of the run; one retry.
+    const run = stats[2];
+    try testing.expectEqualStrings("run_stats", run.get("type").?.string);
+    try testing.expectEqual(@as(i64, 2), run.get("requests").?.integer);
+    try testing.expectEqual(@as(i64, 1), run.get("retries").?.integer);
+    const cache = run.get("cacheDiagnostics").?.object;
+    try testing.expectEqual(@as(i64, 1), cache.get("unknown").?.integer);
+    try testing.expectEqual(@as(i64, 1), cache.get("stable").?.integer);
+    const usage_rows = cache.get("usage").?.array.items;
+    try testing.expectEqual(@as(usize, 1), usage_rows.len);
+    try testing.expectEqual(@as(i64, 2), usage_rows[0].object.get("attempts").?.integer);
 }

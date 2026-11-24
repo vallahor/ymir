@@ -191,7 +191,15 @@ pub const Metadata = struct {
     calls: u32 = 0,
 
     pub fn transport(metadata: *Metadata) service.Transport {
-        return .{ .context = metadata, .send_fn = send };
+        return .{ .context = metadata, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: service.WebSocket,
+    ) service.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
     }
 
     fn send(

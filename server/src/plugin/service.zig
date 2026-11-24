@@ -6,13 +6,17 @@
 //! result. The plugin never sees the credential, and a raw plugin call (`command`, the plugin
 //! check) never sends anything: only the gated tool path does.
 //!
-//! WebSocket operations are refused: this server has no WebSocket client yet.
+//! A WebSocket envelope runs one exchange on the origin with the same credential: it sends the
+//! messages, receives `receive` text messages and closes. `tool.<id>.response` gets
+//! `{"messages":[...],"closed":true}`.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Plugin = @import("invoke.zig");
 const provider_transport = @import("../providers/transport.zig");
+const websocket = @import("websocket.zig");
+const json = @import("../lua/support/json.zig");
 
 pub const VERSION: i64 = 1;
 pub const REQUESTS_MAX: u32 = 16;
@@ -27,8 +31,72 @@ pub const KEY_ENV_BYTES_MAX: u32 = 128;
 pub const BASE_BYTES_MAX: u32 = 256;
 pub const TIMEOUT_MS_DEFAULT: u32 = 10_000;
 pub const TIMEOUT_MS_MAX: u32 = 60_000;
-/// The fixed text of a `key_env` that is not set or is empty.
-pub const NO_CREDENTIAL_TEXT = "plugin service credential is not configured";
+/// The WebSocket envelope limits: messages to send, messages to receive, bytes per message.
+pub const MESSAGES_MAX = 32;
+pub const MESSAGE_BYTES_MAX = 256 << 10;
+/// Why a service tool call fails. The tool result is the failure's fixed text: it never holds
+/// the credential, its variable name, a callback's error text or a response.
+pub const Failure = enum {
+    /// `tool.<id>` failed, or its input or output is not bounded JSON.
+    request_transform,
+    /// The `key_env` variable is not set or is empty.
+    no_credential,
+    invalid_credential,
+    /// The descriptor's base is not one exact HTTP(S) origin; nothing was sent.
+    invalid_origin,
+    /// The envelope failed a check; nothing was sent.
+    invalid_request,
+    cancelled,
+    timeout,
+    /// The transport could not build a request before any byte went out.
+    transport_setup,
+    transport,
+    /// A response body, all bodies or the response callback input is over 1 MiB.
+    response_limit,
+    /// The WebSocket exchange could not start its deadline watch; nothing was sent.
+    websocket_setup,
+    /// The upgrade response has no Sec-WebSocket-Accept of the key.
+    websocket_upgrade,
+    websocket_send,
+    /// A frame broke RFC 6455, or the connection ended.
+    websocket_receive,
+    /// The origin sent a binary message.
+    websocket_expected_text,
+    /// A message is over 256 KiB.
+    websocket_message_limit,
+    /// A frame is over 256 KiB, or the origin sent more than 256 frames.
+    websocket_frame_limit,
+    websocket_invalid_close,
+    /// A text message is not UTF-8.
+    websocket_invalid_text,
+    /// `tool.<id>.response` failed, or its output is not bounded JSON.
+    response_transform,
+
+    pub fn text(failure: Failure) []const u8 {
+        return switch (failure) {
+            .request_transform => "plugin service request transform failed",
+            .no_credential => "plugin service credential is not configured",
+            .invalid_credential => "plugin service: invalid service credential",
+            .invalid_origin => "plugin service: invalid service origin",
+            .invalid_request => "plugin service: invalid service request",
+            .cancelled => "plugin service: service cancelled",
+            .timeout => "plugin service: service timeout",
+            .transport_setup => "plugin service: service transport setup failed",
+            .transport => "plugin service: service transport failed",
+            .response_limit => "plugin service: service response limit exceeded",
+            .websocket_setup => "plugin service: service websocket setup failed",
+            .websocket_upgrade => "plugin service: service websocket upgrade failed",
+            .websocket_send => "plugin service: service websocket send failed",
+            .websocket_receive => "plugin service: service websocket receive failed",
+            .websocket_expected_text => "plugin service: service websocket expected text",
+            .websocket_message_limit => "plugin service: service websocket message limit exceeded",
+            .websocket_frame_limit => "plugin service: service websocket frame limit exceeded",
+            .websocket_invalid_close => "plugin service: service websocket invalid close",
+            .websocket_invalid_text => "plugin service: service websocket invalid text",
+            .response_transform => "plugin service response transform failed",
+        };
+    }
+};
 
 /// The service fields of a tool descriptor.
 pub const Service = struct {
@@ -54,6 +122,14 @@ pub const Envelope = struct {
     timeout_ms: u32,
 };
 
+/// A checked WebSocket envelope.
+pub const Exchange = struct {
+    path: []const u8,
+    messages: []const []const u8,
+    receive: u32,
+    timeout_ms: u32,
+};
+
 pub const Response = struct {
     status: u16,
     body: []const u8,
@@ -76,15 +152,47 @@ pub const Send = struct {
     usage_body_bytes_max: ?u32 = null,
 };
 
+/// One WebSocket exchange as the transport runs it.
+pub const WebSocket = struct {
+    /// The descriptor's origin: the transport connects there only.
+    origin: []const u8,
+    path: []const u8,
+    /// `Bearer <credential>` as the Authorization header, or empty to omit it.
+    authorization: []const u8,
+    messages: []const []const u8,
+    receive: u32,
+    /// Bounds the whole exchange, the connect included.
+    timeout_ms: u32,
+    /// Set: the exchange ends with `error.Cancelled`.
+    stop: ?*const std.atomic.Value(bool),
+};
+
 /// Sends one request and reads its whole response. A 3xx is a response: it is not followed.
+/// `exchange_fn` runs one WebSocket exchange and gives the text messages received.
 pub const Transport = struct {
     context: *anyopaque,
     send_fn: *const fn (context: *anyopaque, arena: Allocator, send: Send) Error!Response,
+    exchange_fn: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        socket: WebSocket,
+    ) WebSocketError![]const []const u8,
 
-    pub const Error = error{ OutOfMemory, Transport, Timeout, Limit };
+    pub const WebSocketError = websocket.Error;
+
+    /// `Setup`: the request could not be built, before any byte went out.
+    pub const Error = error{ OutOfMemory, Setup, Transport, Timeout, Limit };
 
     pub fn send(transport: Transport, arena: Allocator, request: Send) Error!Response {
         return transport.send_fn(transport.context, arena, request);
+    }
+
+    pub fn exchange(
+        transport: Transport,
+        arena: Allocator,
+        socket: WebSocket,
+    ) WebSocketError![]const []const u8 {
+        return transport.exchange_fn(transport.context, arena, socket);
     }
 };
 
@@ -153,6 +261,7 @@ pub fn valid_key_env(name: []const u8) bool {
 pub const Parsed = union(enum) {
     envelope: Envelope,
     refused: []const u8,
+    exchange: Exchange,
 };
 
 /// Checks the request envelope of `tool.<id>` whole, before any I/O. Strings live in `arena`.
@@ -182,18 +291,6 @@ pub fn parse_envelope(arena: Allocator, text: []const u8) Allocator.Error!Parsed
         std.meta.stringToEnum(Kind, kind_value.string)
     else
         null;
-    switch (kind orelse return refuse(
-        arena,
-        "the request envelope kind is not \"http\" or \"websocket\"",
-        .{},
-    )) {
-        .websocket => return refuse(
-            arena,
-            "WebSocket service operations are not available on this server",
-            .{},
-        ),
-        .http => {},
-    }
     const timeout_ms = switch (root.object.get(
         "timeout_ms",
     ) orelse std.json.Value{ .integer = 0 }) {
@@ -201,6 +298,31 @@ pub fn parse_envelope(arena: Allocator, text: []const u8) Allocator.Error!Parsed
             value <= TIMEOUT_MS_MAX) @as(u32, @intCast(value)) else null,
         else => null,
     } orelse return refuse(arena, "timeout_ms is not 0 to 60000", .{});
+    switch (kind orelse return refuse(
+        arena,
+        "the request envelope kind is not \"http\" or \"websocket\"",
+        .{},
+    )) {
+        // A WebSocket envelope is checked whole, so an invalid one is refused as a request.
+        .websocket => return if (websocket_refusal(root.object)) |why|
+            refuse(arena, "{s}", .{why})
+        else
+            .{ .exchange = try exchange_of(arena, root.object, timeout_ms) },
+        .http => {},
+    }
+    // The WebSocket fields of an http envelope may only hold their empty values.
+    if (root.object.get("path")) |path| {
+        if (path != .string or path.string.len > 0)
+            return refuse(arena, "an http envelope has a path", .{});
+    }
+    if (root.object.get("messages")) |messages| {
+        if (messages != .array or messages.array.items.len > 0)
+            return refuse(arena, "an http envelope has messages", .{});
+    }
+    if (root.object.get("receive")) |receive| {
+        if (receive != .integer or receive.integer != 0)
+            return refuse(arena, "an http envelope has a receive count", .{});
+    }
     const requests_value = root.object.get("requests") orelse return refuse(
         arena,
         "the http envelope has no requests",
@@ -218,6 +340,55 @@ pub fn parse_envelope(arena: Allocator, text: []const u8) Allocator.Error!Parsed
         };
     }
     return .{ .envelope = .{ .requests = requests, .timeout_ms = timeout_ms } };
+}
+
+/// Why a WebSocket envelope is invalid, or null: no requests, a checked path, at most
+/// `MESSAGES_MAX` UTF-8 text messages of `MESSAGE_BYTES_MAX` and a receive count of 0 to
+/// `MESSAGES_MAX`.
+fn websocket_refusal(object: std.json.ObjectMap) ?[]const u8 {
+    if (object.get("requests")) |requests| {
+        if (requests != .array or requests.array.items.len > 0)
+            return "a websocket envelope has requests";
+    }
+    const path = object.get("path") orelse return "a websocket envelope has no path";
+    if (path != .string) return "the websocket path is not text";
+    check_path(path.string) catch return "the websocket path is invalid";
+    if (object.get("messages")) |messages| {
+        if (messages != .array) return "messages is not an array";
+        if (messages.array.items.len > MESSAGES_MAX)
+            return "a websocket envelope has too many messages";
+        for (messages.array.items) |message| {
+            if (message != .string) return "a websocket message is not text";
+            if (message.string.len > MESSAGE_BYTES_MAX) return "a websocket message is too long";
+            if (!std.unicode.utf8ValidateSlice(message.string))
+                return "a websocket message is not UTF-8";
+        }
+    }
+    if (object.get("receive")) |receive| {
+        if (receive != .integer or receive.integer < 0 or receive.integer > MESSAGES_MAX)
+            return "the receive count is not 0 to 32";
+    }
+    return null;
+}
+
+/// The exchange of a WebSocket envelope that `websocket_refusal` accepted.
+fn exchange_of(
+    arena: Allocator,
+    object: std.json.ObjectMap,
+    timeout_ms: u32,
+) Allocator.Error!Exchange {
+    const items = if (object.get("messages")) |messages| messages.array.items else &.{};
+    assert(items.len <= MESSAGES_MAX);
+    const messages = try arena.alloc([]const u8, items.len);
+    for (items, messages) |item, *message| message.* = item.string;
+    const receive: u32 = if (object.get("receive")) |receive| @intCast(receive.integer) else 0;
+    assert(receive <= MESSAGES_MAX);
+    return .{
+        .path = object.get("path").?.string,
+        .messages = messages,
+        .receive = receive,
+        .timeout_ms = timeout_ms,
+    };
 }
 
 fn refuse(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Parsed {
@@ -388,7 +559,7 @@ fn check_header(name: []const u8, value: []const u8) HeaderError!void {
         if (!token) return error.HeaderNameByte;
     }
     for (value) |byte| {
-        if ((byte < 0x20 and byte != '\t') or byte == 0x7f) return error.HeaderValueControl;
+        if (byte < 0x20 or byte == 0x7f) return error.HeaderValueControl;
     }
     for (HOST_HEADERS) |owned| {
         if (std.ascii.eqlIgnoreCase(name, owned)) return error.HeaderHostOwned;
@@ -408,8 +579,10 @@ pub fn check_credential(value: []const u8) CredentialError!void {
 }
 
 /// Runs the service tool `tool_id` of `plugin` on the final arguments: the request callback,
-/// the checked envelope, the requests in order, then the response callback. A failure stops
-/// the operation; requests sent before it are not undone and are never sent again.
+/// the credential, the checked envelope, the requests in order, then the response callback.
+/// A failure stops the operation with its fixed text (`Failure`) and no partial result;
+/// requests sent before it are not undone and are never sent again. `stop` set before or
+/// during a request cancels the operation.
 pub fn call(
     arena: Allocator,
     plugin: Plugin,
@@ -417,65 +590,120 @@ pub fn call(
     service: Service,
     args_json: []const u8,
     services: Services,
+    stop: ?*const std.atomic.Value(bool),
 ) Allocator.Error!Plugin.Outcome {
-    const built = try plugin.invoke(arena, try arena.print("tool.{s}", .{tool_id}), args_json);
-    if (built.is_error) return built;
-    const envelope = switch (try parse_envelope(arena, built.text)) {
-        .envelope => |envelope| envelope,
-        .refused => |why| return failed(arena, "tool {s}: {s}", .{ tool_id, why }),
-    };
+    const operation = try arena.print("tool.{s}", .{tool_id});
+    const built = try transform(arena, plugin, operation, args_json) orelse
+        return failed(.request_transform);
     const secret = services.credentials.get(service.key_env) orelse "";
-    if (secret.len == 0) return .{ .is_error = true, .text = NO_CREDENTIAL_TEXT };
-    check_credential(secret) catch |err| return failed(
-        arena,
-        "tool {s}: {s}",
-        .{ tool_id, describe(err) },
-    );
+    if (secret.len == 0) return failed(.no_credential);
+    const origin = origin_of(service.base) orelse return failed(.invalid_origin);
+    check_credential(secret) catch return failed(.invalid_credential);
+    const parsed = try parse_envelope(arena, built.text);
     const authorization = try arena.print("Bearer {s}", .{secret});
+    const envelope = switch (parsed) {
+        .envelope => |envelope| envelope,
+        .refused => return failed(.invalid_request),
+        .exchange => |exchange| {
+            if (stopped(stop)) return failed(.cancelled);
+            const messages = services.transport.exchange(arena, .{
+                .origin = origin,
+                .path = exchange.path,
+                .authorization = authorization,
+                .messages = exchange.messages,
+                .receive = exchange.receive,
+                .timeout_ms = exchange.timeout_ms,
+                .stop = stop,
+            }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Setup => failed(.websocket_setup),
+                error.Transport => failed(.transport),
+                error.Timeout => failed(.timeout),
+                error.Cancelled => failed(.cancelled),
+                error.Limit => failed(.response_limit),
+                error.Upgrade => failed(.websocket_upgrade),
+                error.Send => failed(.websocket_send),
+                error.Receive => failed(.websocket_receive),
+                error.ExpectedText => failed(.websocket_expected_text),
+                error.MessageLimit => failed(.websocket_message_limit),
+                error.FrameLimit => failed(.websocket_frame_limit),
+                error.InvalidClose => failed(.websocket_invalid_close),
+                error.InvalidText => failed(.websocket_invalid_text),
+            };
+            const input = try exchange_result(arena, messages);
+            if (input.len > BODY_BYTES_MAX) return failed(.response_limit);
+            const response_operation = try arena.print("{s}.response", .{operation});
+            return try transform(arena, plugin, response_operation, input) orelse
+                failed(.response_transform);
+        },
+    };
     const responses = try arena.alloc(Response, envelope.requests.len);
     var bytes: usize = 0;
-    for (envelope.requests, responses, 1..) |request, *response, number| {
+    for (envelope.requests, responses) |request, *response| {
+        if (stopped(stop)) return failed(.cancelled);
         response.* = services.transport.send(arena, .{
             .method = request.method,
-            .origin = service.base,
-            .url = try std.mem.concat(arena, u8, &.{ service.base, request.path }),
+            .origin = origin,
+            .url = try std.mem.concat(arena, u8, &.{ origin, request.path }),
             .headers = request.headers,
             .body = request.body,
             .authorization = authorization,
             .timeout_ms = envelope.timeout_ms,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Transport, error.Timeout, error.Limit => return failed(
-                arena,
-                "tool {s}: request {d} failed ({t}); earlier requests are not undone",
-                .{ tool_id, number, err },
-            ),
+            error.Setup => return failed(.transport_setup),
+            error.Transport => return failed(.transport),
+            error.Timeout => return failed(.timeout),
+            error.Limit => return failed(.response_limit),
         };
+        // A cancel during the request makes its response uncertain: no partial result.
+        if (stopped(stop)) return failed(.cancelled);
         bytes += response.body.len;
-        if (bytes > BODY_BYTES_MAX)
-            return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
+        if (bytes > BODY_BYTES_MAX) return failed(.response_limit);
     }
     const input = try std.json.Stringify.valueAlloc(arena, .{ .responses = responses }, .{
         .emit_null_optional_fields = false,
     });
-    if (input.len > Plugin.PAYLOAD_BYTES_MAX)
-        return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
-    const result = try plugin.invoke(
-        arena,
-        try arena.print("tool.{s}.response", .{tool_id}),
-        input,
-    );
-    if (!result.is_error and result.text.len > Plugin.PAYLOAD_BYTES_MAX)
-        return failed(arena, "tool {s}: the result is over 1 MiB", .{tool_id});
-    return result;
+    if (input.len > Plugin.PAYLOAD_BYTES_MAX) return failed(.response_limit);
+    const response_operation = try arena.print("{s}.response", .{operation});
+    return try transform(arena, plugin, response_operation, input) orelse
+        failed(.response_transform);
 }
 
-fn failed(
+/// `{"messages":[...],"closed":true}`. Each message is UTF-8, so only memory can fail.
+fn exchange_result(arena: Allocator, messages: []const []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "{\"messages\":[");
+    for (messages, 0..) |message, index| {
+        if (index > 0) try out.append(arena, ',');
+        try json.write_string(arena, &out, message);
+    }
+    try out.appendSlice(arena, "],\"closed\":true}");
+    return out.items;
+}
+
+/// The outcome of a callback whose input and output are bounded JSON; null when the
+/// callback fails (a Lua error, a native error emit or non-zero return) or either is not.
+fn transform(
     arena: Allocator,
-    comptime format: []const u8,
-    args: anytype,
-) Allocator.Error!Plugin.Outcome {
-    return .{ .is_error = true, .text = try arena.print(format, args) };
+    plugin: Plugin,
+    operation: []const u8,
+    input: []const u8,
+) Allocator.Error!?Plugin.Outcome {
+    if (!try Plugin.bounded_json(arena, input)) return null;
+    const outcome = try plugin.invoke(arena, operation, input);
+    if (outcome.is_error) return null;
+    if (!try Plugin.bounded_json(arena, outcome.text)) return null;
+    return outcome;
+}
+
+fn stopped(stop: ?*const std.atomic.Value(bool)) bool {
+    const flag = stop orelse return false;
+    return flag.load(.acquire);
+}
+
+fn failed(failure: Failure) Plugin.Outcome {
+    return .{ .is_error = true, .text = failure.text() };
 }
 
 /// The production transport: one HTTP client for the process, no ambient proxy, no cookie
@@ -497,7 +725,60 @@ pub const HttpTransport = struct {
     }
 
     pub fn transport(http: *HttpTransport) Transport {
-        return .{ .context = http, .send_fn = send };
+        return .{ .context = http, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    /// Connects, then runs the exchange on the connection. The connection never goes back to
+    /// the pool: after the upgrade it speaks WebSocket.
+    fn exchange(
+        context: *anyopaque,
+        arena: Allocator,
+        socket: WebSocket,
+    ) Transport.WebSocketError![]const []const u8 {
+        const http: *HttpTransport = @ptrCast(@alignCast(context));
+        const client = &http.client;
+        const io = client.io;
+        assert(socket.origin.len <= BASE_BYTES_MAX);
+        var guard: websocket.Watch = .{ .stop = socket.stop, .timeout_ms = socket.timeout_ms };
+        var watch_future = io.concurrent(
+            websocket.Watch.run,
+            .{ &guard, io },
+        ) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => return error.Setup,
+        };
+        defer watch_future.cancel(io);
+        const connection = switch (provider_transport.connect_bounded(
+            client,
+            &http.detached,
+            &http.lookups,
+            socket.origin,
+            &guard.abort,
+            socket.timeout_ms,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return guard.failure(error.Transport),
+        }) {
+            .connection => |connection| connection,
+            .cancelled => return guard.failure(error.Timeout),
+            .failed => |err| return switch (err) {
+                error.Timeout => error.Timeout,
+                error.ConcurrencyUnavailable => error.Setup,
+                else => guard.failure(error.Transport),
+            },
+        };
+        guard.abort.attach(io, connection.stream_reader.stream);
+        defer {
+            guard.abort.detach(io);
+            connection.closing = true;
+            client.connection_pool.release(connection, io);
+        }
+        return websocket.run(arena, io, connection, .{
+            .host = websocket.host_of(socket.origin),
+            .path = socket.path,
+            .authorization = socket.authorization,
+            .messages = socket.messages,
+            .receive = socket.receive,
+        }, &guard);
     }
 
     fn send(context: *anyopaque, arena: Allocator, request: Send) Transport.Error!Response {
@@ -539,7 +820,7 @@ pub const HttpTransport = struct {
         };
         const uri = std.Uri.parse(request.url) catch {
             client.connection_pool.release(connection, io);
-            return error.Transport;
+            return error.Setup;
         };
         var extra: [HEADERS_MAX]std.http.Header = undefined;
         assert(request.headers.len <= HEADERS_MAX);
@@ -566,8 +847,9 @@ pub const HttpTransport = struct {
             .extra_headers = extra[0..request.headers.len],
             .connection = connection,
         }) catch {
+            // With a connection given, only the URI scheme or the CA bundle load can fail.
             client.connection_pool.release(connection, io);
-            return error.Transport;
+            return error.Setup;
         };
         abort.attach(io, connection.stream_reader.stream);
         defer {
@@ -641,7 +923,7 @@ fn parse_test(text: []const u8) !?[]const u8 {
     defer arena_state.deinit();
     return switch (try parse_envelope(arena_state.allocator(), text)) {
         .envelope => null,
-        .refused => "refused",
+        .refused, .exchange => "refused",
     };
 }
 
@@ -740,6 +1022,25 @@ test "plugin service: a WebSocket operation is refused" {
     );
 }
 
+test "plugin service: a base that is not one exact origin fails before any send" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: FakeService = .{ .envelope = TWO_GETS };
+    var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
+    const credentials: FakeCredentials = .{ .value = "k1" };
+    const outcome = try call(
+        arena.allocator(),
+        plugin.plugin(),
+        "t",
+        .{ .base = "ftp://h", .key_env = "KEY" },
+        "{}",
+        .{ .transport = transport.transport(), .credentials = credentials.credentials() },
+        null,
+    );
+    try testing.expect(outcome.is_error and transport.sent == 0);
+    try testing.expectEqualStrings("plugin service: invalid service origin", outcome.text);
+}
+
 test "plugin service: a credential with a space or a control byte is refused" {
     try check_credential("abc123");
     try testing.expectError(error.CredentialByte, check_credential("a b"));
@@ -778,7 +1079,15 @@ const FakeTransport = struct {
     sent: u32 = 0,
 
     fn transport(fake: *FakeTransport) Transport {
-        return .{ .context = fake, .send_fn = send };
+        return .{ .context = fake, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: Allocator,
+        _: WebSocket,
+    ) Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
     }
 
     fn send(context: *anyopaque, _: Allocator, _: Send) Transport.Error!Response {
@@ -819,6 +1128,7 @@ fn call_test(
         .{ .base = "https://h", .key_env = key_env },
         "{}",
         .{ .transport = transport.transport(), .credentials = credentials.credentials() },
+        null,
     );
 }
 
@@ -828,8 +1138,8 @@ test "plugin service: credential: a key_env that is not set fails with the fixed
     var plugin: FakeService = .{ .envelope = TWO_GETS };
     var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
     const outcome = try call_test(arena.allocator(), &plugin, &transport, "OTHER", "k1");
-    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and
-        transport.sent == 0);
+    try testing.expect(outcome.is_error and transport.sent == 0);
+    try testing.expectEqualStrings(Failure.no_credential.text(), outcome.text);
 }
 
 test "plugin service: credential: an empty key_env value fails with the fixed text and sends nothing" {
@@ -838,8 +1148,8 @@ test "plugin service: credential: an empty key_env value fails with the fixed te
     var plugin: FakeService = .{ .envelope = TWO_GETS };
     var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
     const outcome = try call_test(arena.allocator(), &plugin, &transport, "KEY", "");
-    try testing.expect(outcome.is_error and std.mem.eql(u8, outcome.text, NO_CREDENTIAL_TEXT) and
-        transport.sent == 0);
+    try testing.expect(outcome.is_error and transport.sent == 0);
+    try testing.expectEqualStrings(Failure.no_credential.text(), outcome.text);
 }
 
 test "plugin service: responses: a non-2xx status is a response and the later requests still run" {
@@ -871,9 +1181,8 @@ test "plugin service: result: a final result over 1 MiB fails" {
     var plugin: FakeService = .{ .envelope = TWO_GETS, .result = big };
     var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
     const outcome = try call_test(arena.allocator(), &plugin, &transport, "KEY", "k1");
-    try testing.expect(
-        outcome.is_error and std.mem.eql(u8, outcome.text, "tool t: the result is over 1 MiB"),
-    );
+    try testing.expect(outcome.is_error);
+    try testing.expectEqualStrings(Failure.response_transform.text(), outcome.text);
 }
 
 /// Answers one request with 302 and records its head.

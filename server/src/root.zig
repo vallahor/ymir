@@ -117,6 +117,7 @@ pub const agent = struct {
     pub const mention = @import("agent/mention.zig");
     pub const tools = @import("agent/tools.zig");
     pub const keepwarm = @import("agent/keepwarm.zig");
+    pub const cache_watch = @import("agent/cache_watch.zig");
     pub const guide = @import("agent/guide.zig");
     pub const guide_phase = @import("agent/guide_phase.zig");
     pub const guide_composite = @import("agent/guide_composite.zig");

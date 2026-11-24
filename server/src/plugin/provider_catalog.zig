@@ -68,7 +68,11 @@ pub fn read(
         .usage_body_bytes_max = BODY_BYTES_MAX,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Transport, error.Timeout, error.Limit => return error.ProviderHookRefused,
+        error.Setup,
+        error.Transport,
+        error.Timeout,
+        error.Limit,
+        => return error.ProviderHookRefused,
     };
     if (received.status != 200 or received.body.len > BODY_BYTES_MAX or
         !std.unicode.utf8ValidateSlice(received.body)) return error.ProviderHookRefused;

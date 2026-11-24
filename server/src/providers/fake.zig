@@ -175,16 +175,30 @@ pub const Server = struct {
     pub const Route = struct {
         authorization: []const u8,
         session: []const u8,
+        /// The request's target: its path and query.
+        target: []const u8,
+        /// Every header but authorization, as `name: value` lines in the order sent.
+        others: []const u8,
 
         fn from(
             gpa: std.mem.Allocator,
             request: *const std.http.Server.Request,
         ) error{OutOfMemory}!Route {
-            var route: Route = .{ .authorization = "", .session = "" };
+            var route: Route = .{
+                .authorization = "",
+                .session = "",
+                .target = request.head.target,
+                .others = "",
+            };
+            var others: std.Io.Writer.Allocating = .init(gpa);
+            defer others.deinit();
             var headers = request.iterateHeaders();
             while (headers.next()) |header| {
                 if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
                     route.authorization = header.value;
+                } else {
+                    others.writer.print("{s}: {s}\n", .{ header.name, header.value }) catch
+                        return error.OutOfMemory;
                 }
                 if (std.ascii.eqlIgnoreCase(header.name, "session_id")) {
                     route.session = header.value;
@@ -193,12 +207,18 @@ pub const Server = struct {
             route.authorization = try gpa.dupe(u8, route.authorization);
             errdefer gpa.free(route.authorization);
             route.session = try gpa.dupe(u8, route.session);
+            errdefer gpa.free(route.session);
+            route.target = try gpa.dupe(u8, route.target);
+            errdefer gpa.free(route.target);
+            route.others = try others.toOwnedSlice();
             return route;
         }
 
         fn deinit(route: Route, gpa: std.mem.Allocator) void {
             gpa.free(route.authorization);
             gpa.free(route.session);
+            gpa.free(route.target);
+            gpa.free(route.others);
         }
     };
 

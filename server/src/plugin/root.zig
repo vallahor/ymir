@@ -29,4 +29,7 @@ test {
     _ = Host;
     _ = service;
     _ = @import("custom_wire_test.zig");
+    _ = @import("service_test.zig");
+    _ = @import("websocket.zig");
+    _ = @import("websocket_test.zig");
 }

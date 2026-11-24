@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Writer = std.Io.Writer;
 const codec = @import("wire/codec.zig");
+const cache_watch = @import("agent/cache_watch.zig");
 
 /// The longest line; a longer one is dropped with the write-failure log.
 pub const LINE_BYTES_MAX = 16 * 1024;
@@ -213,8 +214,10 @@ pub const Call = struct {
     thinking_chars: u64 = 0,
     text_chars: u64 = 0,
     body_bytes: u64 = 0,
-    /// Why the cached prefix was fresh (a tag name); "": the pin went out as it was.
+    /// Why the cached prefix changed (`cache_watch.Cause`); "": it did not.
     cache_why: []const u8 = "",
+    /// The size of the changed part in bytes; 0: not one known part.
+    cache_why_bytes: u64 = 0,
     /// The effort the request sent (a tag name); "": adaptive.
     effort: []const u8 = "",
 
@@ -253,12 +256,32 @@ pub const RunStats = struct {
     estimates: u32 = 0,
     unknown: u32 = 0,
     folds: u32 = 0,
+    /// The context tokens the run's folds freed.
+    ctx_freed: u64 = 0,
     summary_input: u64 = 0,
     summary_output: u64 = 0,
     /// Attempts after the first of each request.
     retries: u32 = 0,
+    /// Switches to the fallback route.
+    fallbacks: u32 = 0,
+    /// Answers cut at the output limit or empty that the run asked again.
+    stops: u32 = 0,
     rewinds: u32 = 0,
     rewound_messages: u32 = 0,
+    /// The cache diagnostics of the run's requests.
+    cache: cache_watch.Diagnostics = .{},
+    /// Requests after the cache life ran out that wrote the cache, and the tokens they wrote.
+    gap_writes: u32 = 0,
+    gap_write_tokens: u64 = 0,
+    /// The keepwarm pings of the run's tool rounds, their failed ones and their tokens. Their
+    /// cost is in `cost` too.
+    pings: u32 = 0,
+    ping_errors: u32 = 0,
+    ping_input: u64 = 0,
+    ping_output: u64 = 0,
+    ping_read: u64 = 0,
+    ping_write: u64 = 0,
+    ping_cost: f64 = 0,
     tools: [TOOLS_MAX]ToolStat = undefined,
     tool_count: u8 = 0,
     call: CallClock = .{},
@@ -344,19 +367,35 @@ pub const RunStats = struct {
                 stats.unknown,
             },
         );
-        // The agent keeps no cache diagnostics: an empty object.
-        try w.writeAll("\"cacheDiagnostics\":{},");
+        try w.writeAll("\"cacheDiagnostics\":");
+        try stats.cache.write(w);
+        try w.writeByte(',');
         try w.print(
-            "\"folds\":{d},\"ctxFreed\":0,\"summaryInput\":{d},\"summaryOutput\":{d},",
-            .{ stats.folds, stats.summary_input, stats.summary_output },
+            "\"folds\":{d},\"ctxFreed\":{d},\"summaryInput\":{d},\"summaryOutput\":{d},",
+            .{ stats.folds, stats.ctx_freed, stats.summary_input, stats.summary_output },
         );
-        // Keepwarm pings run only between turns, so a run has none.
-        try w.writeAll("\"pings\":0,\"pingRead\":0,\"pingWrite\":0,\"pingErrors\":0," ++
-            "\"pingInput\":0,\"pingOutput\":0,\"pingCost\":0.000000,\"gapWrites\":0," ++
-            "\"gapWriteTokens\":0,");
-        try w.print("\"retries\":{d},\"fallbacks\":0,\"stops\":0,\"rules\":0,\"rewinds\":{d}," ++
+        try w.print("\"pings\":{d},\"pingRead\":{d},\"pingWrite\":{d},\"pingErrors\":{d}," ++
+            "\"pingInput\":{d},\"pingOutput\":{d},\"pingCost\":{d:.6},\"gapWrites\":{d}," ++
+            "\"gapWriteTokens\":{d},", .{
+            stats.pings,
+            stats.ping_read,
+            stats.ping_write,
+            stats.ping_errors,
+            stats.ping_input,
+            stats.ping_output,
+            stats.ping_cost,
+            stats.gap_writes,
+            stats.gap_write_tokens,
+        });
+        try w.print("\"retries\":{d},\"fallbacks\":{d},\"stops\":{d},\"rules\":0,\"rewinds\":{d}," ++
             "\"rewoundMsgs\":{d},\"reviews\":0,\"reviewNotes\":0,\"reviewSkipped\":0," ++
-            "\"tools\":{{", .{ stats.retries, stats.rewinds, stats.rewound_messages });
+            "\"tools\":{{", .{
+            stats.retries,
+            stats.fallbacks,
+            stats.stops,
+            stats.rewinds,
+            stats.rewound_messages,
+        });
         for (stats.tools[0..stats.tool_count], 0..) |*stat, index| {
             if (index > 0) try w.writeByte(',');
             try codec.write_string(w, stat.name());
@@ -431,7 +470,7 @@ pub fn write_call(
     });
     try w.writeAll("\"cacheWhy\":");
     try codec.write_string(w, call.cache_why);
-    try w.writeAll(",\"cacheWhyBytes\":0,\"effort\":");
+    try w.print(",\"cacheWhyBytes\":{d},\"effort\":", .{call.cache_why_bytes});
     try codec.write_string(w, call.effort);
     try w.writeAll("}\n");
 }
@@ -625,7 +664,9 @@ test "telemetry: the run line counts tools by name up to the limit; missing feat
             "\"ms\":3,\"requests\":2,\"input\":30,\"output\":5,\"cacheRead\":100," ++
             "\"cacheWrite\":0,\"cost\":0.500000,\"ctxMax\":110,",
         "\"known\":1,\"estimates\":0,\"unknown\":1}",
-        "\"cacheDiagnostics\":{},",
+        "\"cacheDiagnostics\":{\"scope\":\"logical_history_prefix\",\"unknown\":0," ++
+            "\"stable\":0,\"changed\":0,\"reset\":0,\"systemChanges\":0,\"toolChanges\":0," ++
+            "\"historyChanges\":0,\"usageOverflow\":0,\"usage\":[],\"causes\":{}},",
         "\"pings\":0,",
         "\"fallbacks\":0,\"stops\":0,\"rules\":0,",
         "\"tools\":{\"bash\":{\"calls\":2,\"errors\":1,\"bytes\":10},\"t0\":",

@@ -23,6 +23,9 @@ const scout_tool = @import("../scout/tool.zig");
 const query = @import("../scout/query.zig");
 const DiskTree = @import("../scout/tree.zig").DiskTree;
 const TreeFinder = @import("../syntax/tree_finder.zig");
+const Check = @import("../checks/Check.zig");
+const CheckCatalog = @import("../runner/CheckCatalog.zig");
+const checks_config = @import("../codemode/checks_config.zig");
 const FAKE_LSP = @import("test_options").fake_lsp;
 
 const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
@@ -1360,7 +1363,8 @@ test "lsp client: a missing server says why in one line, and the line finder ans
     defer fixture.deinit();
     const answer = try fixture.ask(.{ .kind = .definition, .path = "m.lua", .symbol = "alpha" });
     try testing.expectEqual(client_module.Source.finder, answer.source);
-    try expect_contains(answer.reason, "the language server lua-missing is not installed");
+    try expect_contains(answer.reason, "lsp: no language server for m.lua: lua-missing " ++
+        "(ymir-no-such-language-server not found on PATH). Install one");
     try testing.expectEqual(@as(u32, 1), answer.items[0].line);
 }
 
@@ -1423,6 +1427,271 @@ test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a ba
     try expect_contains(result.text, "]:4: lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
 }
 
+/// codemode over the production check catalog, over the lsp catalog of the fixture's client.
+fn run_check_script(fixture: *Fixture, script: []const u8) !codemode.Result {
+    var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+    var empty: EmptyCatalog = .{};
+    var lsp_catalog = try tool_module.LspCatalog.init(
+        testing.allocator,
+        empty.catalog(),
+        &lsp_tool,
+    );
+    defer lsp_catalog.deinit();
+    const config: checks_config.Config = .{};
+    var check: Check = .{
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .root = fixture.workspace,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = PLAIN,
+        .profile = null,
+        .gate = .none,
+        .checks = &config,
+        .lsp_tool = &lsp_tool,
+    };
+    var check_catalog = try CheckCatalog.init(testing.allocator, lsp_catalog.catalog(), &check);
+    defer check_catalog.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    return codemode.run(
+        testing.allocator,
+        fixture.arena_state.allocator(),
+        check_catalog.catalog(),
+        script,
+        .{ .stop = &stop },
+    );
+}
+
+/// `text` with each duration before " s)" or " s;" as "S": the waits vary per run.
+fn without_seconds(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < text.len) {
+        const at = std.mem.findPos(u8, text, index, " s") orelse break;
+        var start = at;
+        while (start > index and (std.ascii.isDigit(text[start - 1]) or text[start - 1] == '.'))
+            start -= 1;
+        const unit_end = at + " s".len;
+        const closed = unit_end < text.len and (text[unit_end] == ')' or text[unit_end] == ';');
+        if (start < at and closed) {
+            try out.appendSlice(arena, text[index..start]);
+            try out.append(arena, 'S');
+        } else try out.appendSlice(arena, text[index..at]);
+        try out.appendSlice(arena, " s");
+        index = unit_end;
+    }
+    try out.appendSlice(arena, text[index..]);
+    return out.items;
+}
+
+/// The script's text with the durations as "S".
+fn check_text(fixture: *Fixture, script: []const u8) ![]const u8 {
+    const result = try run_check_script(fixture, script);
+    try testing.expect(!result.failed);
+    return without_seconds(fixture.arena_state.allocator(), result.text);
+}
+
+test "lsp check: check{} reports a push server's diagnostics of a file no checker covers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const text = try check_text(&fixture,
+        \\local ok, report, items = check{paths={"a.fk"}, expect="any"}
+        \\text(tostring(ok) .. " " .. #items .. " " .. items[1].severity)
+        \\text(report)
+    );
+    try testing.expectEqualStrings("false 1 warning\n" ++
+        "no check for: a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+        "a.fk:2:3: warning: fake warning v1", text);
+}
+
+test "lsp check: check{} asks a pull server; a failed pull falls back to the push" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const text = try check_text(&fixture,
+        \\local ok, report = check{paths={"p.fkp", "f.fkf"}, expect="any"}
+        \\text(tostring(ok))
+        \\text(report)
+    );
+    try expect_contains(text, "false\n" ++
+        "no check for: p.fkp, f.fkf (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "lsp fake-pull: 1 errors, 0 warnings, 0 other (pull, S s)\n" ++
+        "p.fkp:1:4: error: fake pull\n" ++
+        "lsp fake-pull-fail: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+        "f.fkf:2:3: warning: fake warning v1\n\nSource at the failures:\np.fkp:1-3\n");
+}
+
+test "lsp check: a missing server adds no lsp line and the file stays uncovered" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const text = try check_text(&fixture,
+        \\local ok, report = check{paths={"m.lua"}}
+        \\text(tostring(ok))
+        \\text(report)
+    );
+    try testing.expectEqualStrings("true\n" ++
+        "no check for: m.lua (Settings → Code checks, ~/.ymir/checks.json)", text);
+    try testing.expectEqual(@as(u32, 0), fixture.servers.count());
+}
+
+test "lsp check: a file outside the workspace gets the diagnostics of its server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.tmp.dir.createDirPath(testing.io, "out");
+    try fixture.write("out/a.fk", SOURCE);
+    const outside = try std.fs.path.join(
+        arena,
+        &.{ std.fs.path.dirname(fixture.workspace).?, "out", "a.fk" },
+    );
+    try testing.expectEqualStrings(
+        "fake-lsp",
+        (try fixture.client.server_of(arena, &fixture.table, outside)).?,
+    );
+    const text = try check_text(&fixture,
+        \\local ok, report = check{paths={"../out/a.fk"}, expect="any"}
+        \\text(tostring(ok))
+        \\text(report)
+    );
+    try testing.expectEqualStrings(try arena.print("false\n" ++
+        "no check for: {s} (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+        "{s}:2:3: warning: fake warning v1", .{ outside, outside }), text);
+    try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
+test "lsp tool: a file outside the workspace is navigated with its server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "out");
+    try fixture.write("out/a.fk", SOURCE);
+    const text = try check_text(&fixture,
+        \\text(tools.lsp{action="symbols", path="../out/a.fk"})
+    );
+    try expect_contains(text, "alpha (function) :1-3");
+    try testing.expect(std.mem.find(u8, text, "outside the workspace") == null);
+    try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
+test "lsp check: two marker roots start two servers, one per server id and root" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/fake.json", "{}");
+    const text = try check_text(&fixture,
+        \\local ok, report = check{paths={"a.fk", "sub/b.fk"}, expect="any"}
+        \\text(report)
+        \\ok, report = check{paths={"a.fk", "sub/b.fk"}, expect="any"}
+    );
+    try testing.expectEqualStrings(
+        "no check for: a.fk, sub/b.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+            "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+            "a.fk:2:3: warning: fake warning v1\n" ++
+            "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+            "sub/b.fk:2:3: warning: fake warning v1",
+        text,
+    );
+    // The second check reuses both servers.
+    try testing.expectEqual(@as(u32, 2), fixture.servers.count());
+}
+
+test "lsp check: a tie between servers adds no lsp line until server= keeps one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = try arena.print(
+        \\ [{{"id":"route-a","extensions":[".fk"],"lsp":{{"id":"first","markers":["first.json"],
+        \\   "command":[{f},"serve"]}}}},
+        \\  {{"id":"route-b","extensions":[".fk"],"lsp":{{"id":"second","markers":["second.json"],
+        \\   "command":[{f},"serve"]}}}}]
+    , .{ fake, fake }) }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    try fixture.write("ws/sub/a.fk", SOURCE);
+    try fixture.write("ws/sub/first.json", "{}");
+    try fixture.write("ws/sub/second.json", "{}");
+    const text = try check_text(&fixture,
+        \\local ok, report = check{paths={"sub/a.fk"}}
+        \\text(tostring(ok))
+        \\text(report)
+        \\lsp{action="hover", path="sub/a.fk", line=1, column=4, server="second"}
+        \\ok, report = check{paths={"sub/a.fk"}, expect="any"}
+        \\text(report)
+    );
+    try testing.expectEqualStrings("true\n" ++
+        "no check for: sub/a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "no check for: sub/a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "lsp second: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+        "sub/a.fk:2:3: warning: fake warning v1", text);
+}
+
+test "lsp scout: several installed servers give no server until lsp keeps one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    fixture.table = try languages.merge(arena, &.{try arena.print(
+        \\[{{"id":"zig","lsp":{{"id":"first","markers":["first.json"],"command":[{f},"serve"]}}}},
+        \\ {{"id":"zig-b","extensions":[".zig"],"lsp":{{"id":"second","command":[{f},"serve"]}}}}]
+    , .{ fake, fake })});
+    // A nearer marker would pick the first server for lsp; scout does not compare markers.
+    try fixture.write("ws/first.json", "{}");
+    var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+    var root = try Io.Dir.cwd().openDir(testing.io, fixture.workspace, .{ .iterate = true });
+    defer root.close(testing.io);
+    var disk: DiskTree = .{ .io = testing.io, .root = root };
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    var scout: scout_tool.Scout = .{
+        .io = testing.io,
+        .tree = disk.tree(),
+        .finder = finder_state.finder(),
+        .store = null,
+        .session = "",
+        .semantic = lsp_tool.semantic(),
+    };
+    const request =
+        \\{"path":"z.zig","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
+    ;
+    const refused = try scout.call(arena, request, false);
+    try expect_contains(refused.text, "  [LSP z.zig: unavailable; " ++
+        client_module.SCOUT_AMBIGUOUS ++ BOUNDS ++
+        "; read{path=\"z.zig\",outline=true}; retry lsp{action=\"symbols\"," ++
+        "path=\"z.zig\"} after checking Settings → Code checks]\n");
+    const kept = try fixture.ask(.{
+        .kind = .hover,
+        .path = "z.zig",
+        .line = 1,
+        .symbol = "alpha",
+        .server = "second",
+    });
+    try testing.expect(!kept.failed);
+    const confirmed = try scout.call(arena, request, false);
+    try testing.expect(std.mem.find(u8, confirmed.text, "[LSP ") == null);
+}
+
+/// The bounds after each LSP row detail of a scout references query.
+const BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, 4 requests, " ++
+    "8 targets/request, 4 edges; unqueried relations unknown";
+
 test "lsp scout E01: the semantic deadline gives its own timeout row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1462,10 +1731,20 @@ test "lsp scout E01: the semantic deadline gives its own timeout row" {
     const syntax = try scout.call(arena,
         \\{"path":"m.lua","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
-    try expect_contains(syntax.text, "  [LSP m.lua: unavailable; the language server " ++
-        "lua-missing is not installed (ymir-no-such-language-server is not on PATH); " ++
-        "read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} " ++
-        "after checking Settings → Code checks]\n");
+    const missing = try arena.print(
+        "lsp: no language server for m.lua: lua-missing (ymir-no-such-language-server not " ++
+            "found on PATH). Install one, or add another in {s}/.ymir/checks.json: " ++
+            "{{\"servers\": [{{\"id\": \"<name>\", \"include\": [\"*.lua\"], \"command\": " ++
+            "[\"<program>\"]}}]}}.{s}",
+        .{ std.fs.path.dirname(fixture.workspace).?, BOUNDS },
+    );
+    // The row cuts its detail after 384 bytes.
+    try expect_contains(syntax.text, try std.mem.concat(arena, u8, &.{
+        "  [LSP m.lua: unavailable; ",
+        missing[0..@min(missing.len, 384)],
+        "; read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} " ++
+            "after checking Settings → Code checks]\n",
+    }));
     try expect_contains(syntax.text, "  Uses of function alpha");
     // A server that does not answer: 1 s, then `timeout`.
     const clock = fixture.system.clock();
@@ -1477,8 +1756,9 @@ test "lsp scout E01: the semantic deadline gives its own timeout row" {
     const at = std.mem.find(u8, late.text, prefix) orelse return error.TestExpectedEqual;
     const length = std.mem.findScalar(u8, late.text[at..], '\n') orelse late.text.len - at;
     try testing.expectEqualStrings(
-        "  [LSP h.py: timeout; navigation deadline reached; read{path=\"h.py\",outline=true}; " ++
-            "retry lsp{action=\"symbols\",path=\"h.py\"} after checking Settings → Code checks]",
+        "  [LSP h.py: timeout; navigation deadline reached" ++ BOUNDS ++
+            "; read{path=\"h.py\",outline=true}; retry lsp{action=\"symbols\",path=\"h.py\"} " ++
+            "after checking Settings → Code checks]",
         late.text[at..][0..length],
     );
     try testing.expect(clock.monotonic_ns() - started < 3 * std.time.ns_per_s);

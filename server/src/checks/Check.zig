@@ -558,11 +558,10 @@ fn diagnose(
     const budget_ns = @min(remaining(check.io, began), LSP_WAIT_NS);
     for (skipped) |file| {
         if (check.file_kind(file) != .file) continue;
-        const config_for_file = switch (try lsp_config.of_path(arena, check.lsp_tool.table, file)) {
-            .missing => continue,
-            .config => |found| found,
-        };
-        if (try lsp_config.find_program(arena, check.io, check.path_env, config_for_file.command[0]) == null) continue;
+        const shown = report.rel(file, cwd);
+        // As the reference route: a file no installed server takes, or a tie, gets no line.
+        const client = check.lsp_tool.client;
+        const server = try client.server_of(arena, check.lsp_tool.table, shown) orelse continue;
         const elapsed = started.untilNow(check.io, .awake).nanoseconds;
         const wait_ns = budget_ns -| @as(u64, @intCast(@max(0, elapsed)));
         if (asked == LSP_FILES_MAX or wait_ns == 0 or stop.load(.acquire)) {
@@ -570,8 +569,7 @@ fn diagnose(
             continue;
         }
         asked += 1;
-        const shown = report.rel(file, cwd);
-        const answer = try check.lsp_tool.client.ask(arena, check.lsp_tool.table, .{
+        const answer = try client.ask(arena, check.lsp_tool.table, .{
             .kind = .diagnostics,
             .path = shown,
             .within_ns = wait_ns,
@@ -588,7 +586,7 @@ fn diagnose(
         } else {
             const why = if (answer.reason.len > 0) answer.reason else std.mem.trim(u8, answer.text, &std.ascii.whitespace);
             try writer.print(arena, "lsp {s}: no diagnostics of {s} ({s}{s}\n", .{
-                config_for_file.server, shown, why, LSP_NOT_CLEAN,
+                server, shown, why, LSP_NOT_CLEAN,
             });
         }
         unanswered = true;

@@ -141,7 +141,17 @@ pub const Request = struct {
     column: u32 = 0,
     /// Overall wait for this call; 0: no overall deadline.
     within_ns: u64 = 0,
+    /// Who asks; scout compares no root markers.
+    route: Route = .navigate,
 };
+
+/// Who asks the client. With several installed servers for a file and no kept choice,
+/// `navigate` takes the nearest root marker and `scout` gets no server.
+pub const Route = enum { navigate, scout };
+
+/// The scout answer for several installed servers and no kept choice.
+pub const SCOUT_AMBIGUOUS = "multiple installed language servers; scout did not probe root " ++
+    "markers; choose a server with explicit lsp navigation";
 
 /// One row: a place and its text.
 pub const Item = struct {
@@ -176,7 +186,9 @@ pub const Answer = struct {
     /// Who answered: the language server, the definition finder, or nobody.
     source: Source = .none,
     outcome: Outcome = .answered,
-    /// Unavailable: why no server answers, in a few words.
+    /// Unavailable: the servers that would take the file and what each misses
+    /// (`lsp: no language server for …`); empty when no server would take it.
+    /// Diagnostics: why no server answers, in a few words.
     reason: []const u8 = "",
     /// The file to suggest for syntax-only navigation, on eligible server failures only.
     fallback_path: []const u8 = "",
@@ -300,6 +312,25 @@ pub const Client = struct {
         return answer;
     }
 
+    /// The server `ask` picks for `path` when the call names none: the session's kept choice,
+    /// else the one installed server, else the nearest root marker. Null: no installed server
+    /// takes the file, or the nearest markers tie. A path outside the workspace has a server too.
+    pub fn server_of(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        assert(path.len > 0);
+        const absolute = try client.absolute_of(arena, path);
+        client.mutex.lockUncancelable(client.options.io);
+        defer client.mutex.unlock(client.options.io);
+        return switch (try client.select_probe(arena, table, absolute, "", .navigate)) {
+            .probe => |probe| probe.config.server,
+            .refused, .missing => null,
+        };
+    }
+
     fn ask_until(
         client: *Client,
         arena: Allocator,
@@ -311,10 +342,8 @@ pub const Client = struct {
             return client.ask_workspace(arena, table, request, deadline);
         if (is_positional(request.kind) and request.path.len == 0)
             return client.ask_file(arena, table, request, "", .document, deadline);
-        const absolute = try client.resolve(
-            arena,
-            request.path,
-        ) orelse return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
+        // A file outside the workspace is asked of its own server, with the root of its project.
+        const absolute = try client.absolute_of(arena, request.path);
         const io = client.options.io;
         const stat = Io.Dir.cwd().statFile(io, absolute, .{}) catch null;
         if (stat) |info| {
@@ -358,7 +387,9 @@ pub const Client = struct {
             else => return fail(arena, "lsp: cannot read {s}: {t}", .{ request.path, err }),
         };
         const path = if (absolute.len > 0) absolute else try client.infer_workspace_path(arena, table) orelse return no_workspace_server();
-        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+        const selection =
+            try client.select_probe(arena, table, path, request.server, request.route);
+        const probe = switch (selection) {
             .probe => |selected| selected,
             .refused => |answer| return answer,
             .missing => |absence| {
@@ -641,8 +672,7 @@ pub const Client = struct {
         request: Request,
         navigation_deadline: u64,
     ) Allocator.Error!Answer {
-        const absolute = try client.resolve(arena, request.path) orelse
-            return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
+        const absolute = try client.absolute_of(arena, request.path);
         const stat = Io.Dir.cwd().statFile(client.options.io, absolute, .{}) catch null;
         if (stat == null and request.path.len > 0) return client.no_file(arena, absolute);
         const use_workspace = request.path.len == 0 or (stat != null and stat.?.kind == .directory);
@@ -650,7 +680,9 @@ pub const Client = struct {
             try client.infer_workspace_path(arena, table) orelse return no_workspace_server()
         else
             absolute;
-        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+        const selection =
+            try client.select_probe(arena, table, path, request.server, request.route);
+        const probe = switch (selection) {
             .probe => |selected| selected,
             .refused => |answer| return answer,
             .missing => |absence| return client.unavailable(arena, table, request, path, null, absence),
@@ -718,15 +750,14 @@ pub const Client = struct {
         table: *const languages.Table,
         path: []const u8,
         want: []const u8,
+        route: Route,
     ) Allocator.Error!Selection {
         if (want.len > 0) return client.explicit_probe(arena, table, path, want);
         const workspace = client.options.workspace;
         const io = client.options.io;
         const extension = std.fs.path.extension(path);
         const preferred = client.preferences.get(extension) orelse "";
-        var best: ?Probe = null;
-        var nearest: usize = 0;
-        var tied: std.ArrayList([]const u8) = .empty;
+        var installed: std.ArrayList(Probe) = .empty;
         var absence: Absence = .{};
         for (try config_module.candidates(arena, table, path)) |candidate| {
             const config = candidate.config;
@@ -738,9 +769,40 @@ pub const Client = struct {
                 try absence.missing.append(arena, .{ .server = config.server, .detail = config.command[0] });
                 continue;
             };
+            try installed.append(
+                arena,
+                .{ .config = config, .program = program, .root = workspace },
+            );
+        }
+        for (installed.items) |*probe| {
+            if (!std.mem.eql(u8, probe.config.server, preferred)) continue;
+            probe.root = try root_of(arena, io, workspace, path, probe.config.markers);
+            return .{ .probe = probe.* };
+        }
+        if (installed.items.len > 1) switch (route) {
+            .navigate => {},
+            // A kept choice that is not installed here is still the choice.
+            .scout => {
+                if (preferred.len > 0) return client.explicit_probe(arena, table, path, preferred);
+                return .{ .refused = .{
+                    .text = SCOUT_AMBIGUOUS,
+                    .failed = true,
+                    .outcome = .unavailable,
+                    .reason = SCOUT_AMBIGUOUS,
+                } };
+            },
+        };
+        var best: ?Probe = null;
+        var nearest: usize = 0;
+        var tied: std.ArrayList([]const u8) = .empty;
+        for (installed.items) |installed_probe| {
+            var probe = installed_probe;
+            const config = probe.config;
             const marker = try marked_root(arena, io, workspace, path, config.markers);
-            const probe: Probe = .{ .config = config, .program = program, .root = marker orelse workspace };
-            if (std.mem.eql(u8, config.server, preferred)) return .{ .probe = probe };
+            probe.root = if (marker) |folder|
+                folder
+            else
+                try root_of(arena, io, workspace, path, config.markers);
             // All roots are ancestors of the same path. No marker ranks below any marker.
             const marker_rank = if (marker) |dir| dir.len else 0;
             if (best == null or marker_rank > nearest) {
@@ -763,17 +825,9 @@ pub const Client = struct {
     }
 
     fn skipped_folder(workspace: []const u8, path: []const u8, skip: []const []const u8) ?[]const u8 {
-        if (skip.len == 0) return null;
-        assert(inside(path, workspace));
-        const relative = path[workspace.len..];
-        const parent = std.fs.path.dirname(relative) orelse return null;
-        var parts = std.mem.tokenizeAny(u8, parent, if (IS_WINDOWS) "/\\" else "/");
-        while (parts.next()) |part| {
-            for (skip) |folder| {
-                if (std.mem.eql(u8, part, folder)) return part;
-            }
-        }
-        return null;
+        // A path outside the workspace is tested whole.
+        const relative = if (inside(path, workspace)) path[workspace.len..] else path;
+        return config_module.skipped_folder(relative, skip);
     }
 
     fn unavailable(
@@ -786,18 +840,9 @@ pub const Client = struct {
         absence: Absence,
     ) Allocator.Error!Answer {
         const miss = try client.no_installed_text(arena, path, absence);
-        // Keep the short detail used by the semantic receiver for a single missing program.
-        const reason = if (absence.missing.items.len == 1 and absence.skipped.items.len == 0)
-            try arena.print("the language server {s} is not installed ({s} is not on PATH)", .{
-                absence.missing.items[0].server, absence.missing.items[0].detail,
-            })
-        else if (miss.len > 0)
-            miss["lsp: ".len..]
-        else
-            "";
         if (source) |data| {
             if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
-                if (try outline_fallback(arena, request, path, client.shown_path(path), data, reason)) |answer|
+                if (try outline_fallback(arena, request, path, client.shown_path(path), data, miss)) |answer|
                     return answer;
             }
         }
@@ -811,7 +856,7 @@ pub const Client = struct {
                 if (request.path.len > 0) request.path else ".",
             },
         );
-        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = reason };
+        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = miss };
     }
 
     fn no_installed_text(client: *Client, arena: Allocator, path: []const u8, absence: Absence) Allocator.Error![]const u8 {
@@ -967,15 +1012,13 @@ pub const Client = struct {
         return best;
     }
 
-    /// The absolute path of a request path inside the workspace, or null.
-    fn resolve(client: *Client, arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+    /// The absolute path of a request path; a relative one is below the workspace.
+    fn absolute_of(client: *Client, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
         const joined = if (std.fs.path.isAbsolute(path))
             path
         else
             try std.fs.path.join(arena, &.{ client.options.workspace, path });
-        const absolute = try std.fs.path.resolve(arena, &.{joined});
-        if (!inside(absolute, client.options.workspace)) return null;
-        return absolute;
+        return std.fs.path.resolve(arena, &.{joined});
     }
 
     const StartupNotes = struct {
@@ -2098,7 +2141,8 @@ pub fn path_of(arena: Allocator, uri: []const u8) Allocator.Error!?[]const u8 {
 }
 
 /// The nearest folder from the file's up to the workspace that holds one of `markers`; the
-/// workspace when none does. A marker with a '*' is a pattern and is not looked for.
+/// workspace when none does. A marker with a '*' is a pattern and is not looked for. A file
+/// outside the workspace gets the root of its own project (`outside_root`).
 pub fn root_of(
     arena: Allocator,
     io: Io,
@@ -2106,9 +2150,13 @@ pub fn root_of(
     file: []const u8,
     markers: []const []const u8,
 ) Allocator.Error![]const u8 {
+    const folder = std.fs.path.dirname(file) orelse return workspace;
+    if (!inside(folder, workspace)) return outside_root(arena, io, folder, markers);
     return try marked_root(arena, io, workspace, file, markers) orelse workspace;
 }
 
+/// The nearest folder from the file's that holds one of `markers`, up to the workspace. A file
+/// outside the workspace tests its own folder only.
 fn marked_root(
     arena: Allocator,
     io: Io,
@@ -2119,17 +2167,69 @@ fn marked_root(
     if (markers.len == 0) return null;
     var folder = std.fs.path.dirname(file) orelse return null;
     var depth: u32 = 0;
-    while (depth < ROOT_DEPTH_MAX and inside(folder, workspace)) : (depth += 1) {
-        for (markers) |marker| {
-            if (marker.len == 0 or std.mem.findScalar(u8, marker, '*') != null) continue;
-            const candidate = try std.fs.path.join(arena, &.{ folder, marker });
-            _ = Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
-            return folder;
-        }
+    while (depth < ROOT_DEPTH_MAX) : (depth += 1) {
+        if (try has_marker(arena, io, folder, markers)) return folder;
         if (folder.len <= workspace.len) break;
         folder = std.fs.path.dirname(folder) orelse break;
+        if (!inside(folder, workspace)) break;
     }
     return null;
+}
+
+/// The root of a file outside the workspace: its own project, never the workspace, so that the
+/// folders of two projects do not mix in one server. With a git folder above `folder`: the
+/// nearest folder up to it that holds a marker, else the git folder. Without one: the nearest
+/// folder above that holds a marker, else `folder`.
+fn outside_root(
+    arena: Allocator,
+    io: Io,
+    folder: []const u8,
+    markers: []const []const u8,
+) Allocator.Error![]const u8 {
+    const git = try git_root(arena, io, folder);
+    var current = folder;
+    var depth: u32 = 0;
+    while (depth < ROOT_DEPTH_MAX) : (depth += 1) {
+        if (try has_marker(arena, io, current, markers)) return current;
+        if (git) |boundary| {
+            if (std.mem.eql(u8, current, boundary)) break;
+        }
+        const up = std.fs.path.dirname(current) orelse break;
+        if (git) |boundary| {
+            if (!inside(up, boundary)) break;
+        }
+        current = up;
+    }
+    return git orelse folder;
+}
+
+/// The nearest folder from `folder` up that holds `.git`, the file system root left out.
+fn git_root(arena: Allocator, io: Io, folder: []const u8) Allocator.Error!?[]const u8 {
+    var current = folder;
+    var depth: u32 = 0;
+    while (depth < ROOT_DEPTH_MAX) : (depth += 1) {
+        if (try has_marker(arena, io, current, &.{".git"})) return current;
+        const up = std.fs.path.dirname(current) orelse return null;
+        if (up.len <= 1) return null;
+        current = up;
+    }
+    return null;
+}
+
+/// `folder` holds one of `markers`; a marker with a '*' is a pattern and is not looked for.
+fn has_marker(
+    arena: Allocator,
+    io: Io,
+    folder: []const u8,
+    markers: []const []const u8,
+) Allocator.Error!bool {
+    for (markers) |marker| {
+        if (marker.len == 0 or std.mem.findScalar(u8, marker, '*') != null) continue;
+        const candidate = try std.fs.path.join(arena, &.{ folder, marker });
+        _ = Io.Dir.cwd().statFile(io, candidate, .{}) catch continue;
+        return true;
+    }
+    return false;
 }
 
 const Position = definition_snapshot.Position;

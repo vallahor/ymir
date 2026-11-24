@@ -999,6 +999,13 @@ pub fn run(
         worker_run,
         oracle_source_of(arena, root, session_id) != null,
     );
+    var parts_feed: PartsFeed = .{
+        .io = io,
+        .clock = system_clock.clock(),
+        .launch = launch,
+        .home = folders.home,
+        .answer = workspace_trust,
+    };
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -1018,6 +1025,7 @@ pub fn run(
             .instructions = loads.instructions,
             .untrusted_root = loads.untrusted_root,
         },
+        .parts_source = parts_feed.source(),
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(
             EnvSwitch,
@@ -1148,6 +1156,7 @@ pub fn run(
         .home = folders.home,
         .skills = &skills,
         .models = &models,
+        .parts = &parts_feed,
         .harness = &session_tools.harness,
         .codemode = &session_catalog.codemode,
         .note_sources = &note_sources,
@@ -1341,12 +1350,6 @@ pub fn run(
         var timeout: ?u64 = if (runner.wants_step())
             0
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
-        if (timeout == null and !runner.busy()) {
-            if (models.active()) |native| if (native.keepwarm_due_ms()) |due| {
-                const wait_ms = @max(due - system_clock.clock().wall_ms(), 0);
-                timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
-            };
-        }
         // A user's shell line streams its output: poll it.
         if (runner.command_runs()) timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         // An idle main watches its mail too: the same period.
@@ -1361,9 +1364,6 @@ pub fn run(
         // A wake or the poll timeout: pull again; an empty pull waits again.
         runner.agent_woke();
         try publish_grammar_notices(gpa, &runner, &session_catalog.store);
-        if (!runner.busy()) {
-            if (models.active()) |native| _ = native.keepwarm_fire(system_clock.clock().wall_ms());
-        }
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             // The runner already sent the failure as an error status.
@@ -2115,6 +2115,7 @@ const TrustFeed = struct {
     home: []const u8,
     skills: *SkillSession,
     models: *Models,
+    parts: *PartsFeed,
     harness: *Harness,
     codemode: *AgentTool,
     note_sources: *NoteSources,
@@ -2157,6 +2158,7 @@ const TrustFeed = struct {
         parts.skills = catalog;
         parts.untrusted_root = loads.untrusted_root;
         feed.models.set_parts(parts);
+        feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
         if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
@@ -2164,6 +2166,37 @@ const TrustFeed = struct {
         feed.sandbox.tree_trusted.store(true, .release);
         feed.claude.trust_tree();
         return loads.checks_files;
+    }
+};
+
+/// The instruction files and the date of each request (the agent's `PartsSource`): an edit of
+/// an instruction file reaches the next request. After the user trusts the tree, its files join.
+const PartsFeed = struct {
+    io: std.Io,
+    clock: Clock,
+    launch: []const u8,
+    home: []const u8,
+    /// The trust when the session started.
+    answer: trust.Answer,
+    /// The user trusted the tree during the session.
+    trusted: std.atomic.Value(bool) = .init(false),
+
+    fn source(feed: *PartsFeed) Native.PartsSource {
+        return .{ .context = feed, .fresh_fn = fresh };
+    }
+
+    fn fresh(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        parts: *prompt.Parts,
+    ) error{OutOfMemory}!void {
+        const feed: *PartsFeed = @ptrCast(@alignCast(context));
+        var answer = feed.answer;
+        if (feed.trusted.load(.acquire)) answer = .{ .trusted = true, .root = "" };
+        parts.instructions = try instructions_of(arena, feed.io, feed.launch, feed.home, answer);
+        var date_buffer: [24]u8 = undefined;
+        const stamp = session.rfc3339_ms(&date_buffer, feed.clock.wall_ms());
+        parts.date = try arena.dupe(u8, stamp[0..10]);
     }
 };
 
@@ -4714,6 +4747,14 @@ const CatalogReceiver = struct {
     calls: u8 = 0,
     valid: bool = true,
 
+    fn exchange(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: plugin.service.WebSocket,
+    ) plugin.service.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
+    }
+
     fn send(
         context: *anyopaque,
         _: std.mem.Allocator,
@@ -4755,7 +4796,11 @@ test "provider catalog: model/list uses the enabled native catalog and keeps the
         .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
         .services = .{
-            .transport = .{ .context = &receiver, .send_fn = CatalogReceiver.send },
+            .transport = .{
+                .context = &receiver,
+                .send_fn = CatalogReceiver.send,
+                .exchange_fn = CatalogReceiver.exchange,
+            },
             .credentials = .of_environ(&env),
         },
     });
@@ -9365,6 +9410,19 @@ test "runner process: the trust feed loads the tree's instructions, project chec
 
     var skills: SkillSession = .init(gpa, io, &.{});
     defer skills.deinit();
+    var parts_feed: PartsFeed = .{
+        .io = io,
+        .clock = clock.clock(),
+        .launch = root,
+        .home = "",
+        .answer = .{ .trusted = false, .root = root },
+    };
+    const parts_source = parts_feed.source();
+    var before = models.base.parts;
+    try parts_source.fresh_fn(parts_source.context, arena, &before);
+    // The test folder is in this repository: its own instruction files are above the tree.
+    for (before.instructions) |instruction|
+        try testing.expect(std.mem.find(u8, instruction.text, "TRUSTED-RULES-517") == null);
     var feed: TrustFeed = .{
         .arena = arena,
         .io = io,
@@ -9374,6 +9432,7 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .home = "",
         .skills = &skills,
         .models = &models,
+        .parts = &parts_feed,
         .harness = &harness,
         .codemode = &codemode,
         .note_sources = &note_sources,
@@ -9394,6 +9453,12 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try prompt.write_tail(&tail.writer, models.base.parts);
     try testing.expect(std.mem.find(u8, tail.written(), "TRUSTED-RULES-517") != null);
     try testing.expect(std.mem.find(u8, tail.written(), "<workspace_trust>") == null);
+    // Each later request reads the tree's instructions too.
+    var after = models.base.parts;
+    try parts_source.fresh_fn(parts_source.context, arena, &after);
+    try testing.expectEqual(before.instructions.len + 1, after.instructions.len);
+    const last = after.instructions[after.instructions.len - 1];
+    try testing.expectEqualStrings("TRUSTED-RULES-517", last.text);
     // The tree's notes give codemode lines and project hints.
     try testing.expect(codemode.notes);
     try testing.expectEqualStrings(root, note_sources.project_hints.root);
