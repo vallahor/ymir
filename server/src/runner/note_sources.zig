@@ -15,6 +15,7 @@ const sqlite = @import("../store/sqlite.zig");
 const worker_db = @import("../workers/db.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
+const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 
 project_hints: project_notes.Source,
 lesson_hints: Hints,
@@ -67,6 +68,7 @@ const VTABLE: notes.Sources.VTable = .{
     .status = status,
     .focus = focus_note,
     .take_steers = take_steers,
+    .take_mail = take_mail,
     .fold_anchor = fold_anchor,
 };
 
@@ -133,6 +135,30 @@ fn take_steers(context: *anyopaque, arena: Allocator) Allocator.Error![]const []
         }
     }
     return texts;
+}
+
+const SESSION_MAIL_MAX = 64;
+
+/// A session's unread mail, not its calls, as one notice: a mail that comes while the turn
+/// is busy joins its next request, not a new turn. A worker's mail waits for its next turn.
+fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const workers = if (from(context).workers) |*workers| workers else return "";
+    const me = workers.push.me;
+    if (!std.mem.startsWith(u8, me, SESSION_PREFIX)) return "";
+    const mail = worker_db.notice_take(workers.db, arena, me, SESSION_MAIL_MAX) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |other| {
+                std.log.warn("the session mail was not read: {t}", .{other});
+                return "";
+            },
+        };
+    var text: std.Io.Writer.Allocating = .init(arena);
+    for (mail, 0..) |*message, index| {
+        if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
+        message.write_notice(&text.writer) catch return error.OutOfMemory;
+    }
+    return text.written();
 }
 
 fn fold_anchor(context: *anyopaque) []const u8 {

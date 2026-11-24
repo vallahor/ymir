@@ -257,6 +257,17 @@ pub const Mail = struct {
         try writer.print(":\n{s}", .{mail.text});
     }
 
+    /// The mail as a part of a session's notice: the host's own mail is its text, other mail
+    /// has its `write_prompt` head.
+    pub fn write_notice(mail: *const Mail, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (mail.kind()) {
+            .notice, .copy => try writer.writeAll(mail.text),
+            .message, .call, .reply, .finding, .decision, .approval => {
+                try mail.write_prompt(writer);
+            },
+        }
+    }
+
     pub fn deinit(mail: *Mail, gpa: std.mem.Allocator) void {
         for ([_][]const u8{
             mail.sender,
@@ -331,9 +342,15 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
     return take_mail(db, gpa, recipient, limit, .all);
 }
 
+/// Takes the unread rows of `recipient` that are not calls: a busy session's next request
+/// gets them. Its calls stay unread for the mail watch and the oracle.
+pub fn notice_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {
+    return take_mail(db, gpa, recipient, limit, .no_call);
+}
+
 pub const STEER_PREFIX = "[ymir steer from ";
 const STEER_SQL = "urgent = 1 AND call = 0 AND instr(text, '" ++ STEER_PREFIX ++ "') = 1";
-const MailSelection = enum { all, steer };
+const MailSelection = enum { all, steer, no_call };
 
 /// Waits leave these rows unread. The agent takes them at its next request boundary.
 pub fn steer_pending(db: Db, recipient: []const u8) Error!bool {
@@ -375,6 +392,7 @@ fn take_mail(
             " = 0" ++ (switch (selection) {
             .all => "",
             .steer => " AND " ++ STEER_SQL,
+            .no_call => " AND call = 0",
         }) ++ " ORDER BY urgent DESC, id LIMIT ?2");
         defer statement.finalize();
         try statement.bind_text(1, recipient);

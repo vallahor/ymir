@@ -4101,7 +4101,7 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
     try testing.expect(count(reply, "this runner has no plugins") == 1);
 }
 
-test "runner mail: an idle main takes its mail into a turn; a busy main leaves it" {
+test "runner mail: an idle main takes its mail into a turn; a busy main's watch leaves it" {
     const worker_db = @import("../workers/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -4124,7 +4124,8 @@ test "runner mail: an idle main takes its mail into a turn; a busy main leaves i
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(!main.busy());
-    // Busy: the mail waits.
+    // Busy: the watch starts no turn. The running turn's next request takes the notice
+    // (agent test "busy session mail joins the next provider request").
     try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"" ++
         "session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
     const notice = try worker_db.mail_send(

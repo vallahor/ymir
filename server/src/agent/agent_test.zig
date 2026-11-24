@@ -456,6 +456,77 @@ test "running worker steer reaches the next provider request" {
     try testing.expectEqual(0, try worker_db.mail_unread(sender.db, "yw_steer"));
 }
 
+/// Mails main while its call runs: a worker's end notice and a call.
+const NoticeTool = struct {
+    db: @import("../store/sqlite.zig").Db,
+
+    fn run(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        _: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const self: *NoticeTool = @ptrCast(@alignCast(context));
+        const worker_db = @import("../workers/db.zig");
+        for ([_]worker_db.Mail{
+            .{ .sender = "ymir", .recipient = "sup:s_1", .text = "[ymir_worker completed] wa" },
+            .{ .sender = "yw_a", .recipient = "sup:s_1", .text = "which db?", .call = true },
+        }) |mail| {
+            _ = worker_db.mail_send(self.db, mail, 10_000) catch
+                return .{ .text = "could not mail", .is_error = true };
+        }
+        return .{ .text = "waited" };
+    }
+};
+
+test "busy session mail joins the next provider request; its calls stay unread" {
+    const NoteSources = @import("../runner/note_sources.zig");
+    const store = @import("../store/store.zig");
+    const worker_db = @import("../workers/db.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var clock: FakeClock = .{ .wall = 10_000 };
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, ":memory:", .read_write, &refusal);
+    defer db.close();
+    var planner_db = try store.open(.planner, ":memory:", .read_write, &refusal);
+    defer planner_db.close();
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
+        .workers = .init(gpa, clock.clock(), db, planner_db, "sup:s_1"),
+    };
+    defer sources.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: NoticeTool = .{ .db = db };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = NoticeTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Wait for the worker" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    // The reference sends the result and the notice in one request: no request of its own.
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    const notice = "[ymir_worker completed] wa";
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[0], notice) == null);
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[1], notice) != null);
+    // The host's own notice has no mail head.
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[1], "from ymir") == null);
+    try testing.expect(std.mem.find(u8, h.server.bodies.items[1], "which db?") == null);
+    try testing.expectEqual(1, try worker_db.mail_unread(db, "sup:s_1"));
+}
+
 const TWO_CALLS =
     "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index" ++
     "\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\"," ++
