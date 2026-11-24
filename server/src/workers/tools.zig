@@ -930,11 +930,12 @@ fn start_with_options(
     }
     const check_base = args.worktree orelse (args.of.len == 0);
     const base = if (check_base) try coordinator.worktree_base(arena) else null;
-    const policy_text = if (args.policy) |value| try std.json.Stringify.valueAlloc(
-        arena,
-        value,
-        .{},
-    ) else "";
+    // The start's own policy: an object, or a string that holds one; any other value is none.
+    const policy_text = if (args.policy) |value| switch (value) {
+        .object => try std.json.Stringify.valueAlloc(arena, value, .{}),
+        .string => |text| text,
+        else => "",
+    } else "";
     var chain_diagnostics: policy_layers.ChainDiagnostics = .{};
     const chain = coordinator.worker_chain(arena, policy_text, &chain_diagnostics) catch |err|
         switch (err) {

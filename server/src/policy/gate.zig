@@ -1237,7 +1237,9 @@ test "policy_chain: a worker takes the caller's denies and asks; its own allows 
     // A start's own policy that does not parse is refused.
     const bad = "{\"rules\":[{\"allow\":\"Bash(x)\"}]}";
     try testing.expectError(error.OwnPolicy, parent.worker_chain(arena, bad, &diagnostics));
-    try testing.expectEqualStrings("unparsable rule: Bash(x)", diagnostics.why);
+    try testing.expectEqualStrings("worker start: unparsable rule: Bash(x)", diagnostics.why);
+    try testing.expectError(error.OwnPolicy, parent.worker_chain(arena, "{nope", &diagnostics));
+    try testing.expectEqualStrings("worker start : not JSON", diagnostics.why);
     // The worker: its session allows all three; the chain is its worker layer.
     const allows = "{\"rules\":[{\"allow\":\"exec git push *\"},{\"allow\":\"exec rm *\"}," ++
         "{\"allow\":\"exec curl *\"}]}";

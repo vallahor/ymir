@@ -464,6 +464,24 @@ fn parse_failure_text(
     };
 }
 
+/// A policy's parse failure under the name of its source: "project : not JSON", or for a
+/// rule "project: unparsable rule: <rule>".
+fn failure_message(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    err: ParseError,
+    diagnostics: ParseDiagnostics,
+) std.mem.Allocator.Error![]const u8 {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnparsableRule => arena.print(
+            "{s}: unparsable rule: {s}",
+            .{ name, diagnostics.rule },
+        ),
+        else => |e| arena.print("{s} : {s}", .{ name, parse_failure_text(e) }),
+    };
+}
+
 /// Why a start's own policy gives no worker chain.
 pub const ChainDiagnostics = struct { why: []const u8 = "" };
 
@@ -505,14 +523,7 @@ pub fn worker_chain(
     if (own.len > 0) {
         var parse_diagnostics: ParseDiagnostics = .{};
         if (builder.parse(.worker_chain, own, &parse_diagnostics)) |_| {} else |err| {
-            diagnostics.why = switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.UnparsableRule => try arena.print(
-                    "unparsable rule: {s}",
-                    .{parse_diagnostics.rule},
-                ),
-                else => |e| parse_failure_text(e),
-            };
+            diagnostics.why = try failure_message(arena, "worker start", err, parse_diagnostics);
             return error.OwnPolicy;
         }
     }
@@ -735,16 +746,7 @@ const Builder = struct {
         if (builder.parse(layer_id, text, &diagnostics)) |_| {} else |err| {
             builder.escalations.shrinkRetainingCapacity(escalations_start);
             const name = action.layer_name(layer_id);
-            // The layer's name, then the failure: "project : not JSON", or for a rule
-            // "project: unparsable rule: <rule>".
-            const message = switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.UnparsableRule => try builder.arena.print(
-                    "{s}: unparsable rule: {s}",
-                    .{ name, diagnostics.rule },
-                ),
-                else => |e| try builder.arena.print("{s} : {s}", .{ name, parse_failure_text(e) }),
-            };
+            const message = try failure_message(builder.arena, name, err, diagnostics);
             builder.rules.shrinkRetainingCapacity(start);
             builder.closed.insert(layer_id);
             try builder.errors.append(builder.arena, message);
