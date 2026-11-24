@@ -4107,6 +4107,65 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
     try testing.expectEqual(2, reopened.turns);
 }
 
+test "runner restart delivers a saved worker completion once to the parent provider" {
+    const worker_db = @import("../workers/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var h: Harness = undefined;
+    try h.start(&.{.{ .script = .{ .text = "received" } }}, false);
+    defer h.close();
+    var before = seam.FakeAgent.init(gpa);
+    defer before.deinit();
+    var options: Runner.Options = .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = before.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    };
+    const parent = "sup:s_test";
+    const notice = "[ymir_worker completed] **worker** (runId `yw_saved`, exit 0)";
+    {
+        var runner = try Runner.open(gpa, io, &out.writer, options);
+        defer runner.close();
+        _ = try worker_db.mail_send(runner.project_db, .{
+            .sender = worker_db.SENDER_YMIR,
+            .recipient = parent,
+            .text = notice,
+        }, h.clock.clock().wall_ms());
+        try testing.expectEqual(1, try worker_db.mail_unread(runner.project_db, parent));
+    }
+    options.agent = h.native.agent();
+    var runner = try Runner.open(gpa, io, &out.writer, options);
+    defer runner.close();
+    try runner.mail_watch();
+    try testing.expect(runner.busy());
+    for (0..10_000) |_| {
+        if (runner.waits_for_agent()) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            runner.agent_woke();
+        }
+        if (!runner.wants_step()) break;
+        try runner.step();
+    }
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, try worker_db.mail_unread(runner.project_db, parent));
+    h.clock.advance_ns(std.time.ns_per_s);
+    try runner.mail_watch();
+    try testing.expect(!runner.busy());
+    try h.finish();
+    try testing.expectEqual(1, h.server.bodies.items.len);
+    try testing.expectEqual(1, std.mem.count(u8, h.server.bodies.items[0], notice));
+}
+
 /// A log in memory: row `n` is `rows[n - 1]`.
 const MemoryLog = struct {
     rows: std.ArrayList([]u8) = .empty,

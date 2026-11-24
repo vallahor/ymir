@@ -212,8 +212,10 @@ local RESTART_TASK = "RESTART-WORKER: one effect"
 -- the effect: tool_effects 1 and parent_notices 1 on each binary.
 add("cost", "supervisor_restart", {
   ('local r = start{task = %q, name = "restart worker", scout_skip = "parity"}\n'):format(RESTART_TASK) ..
-    'store("w", r.run)\ntext(r.text)',
-  'pcall(wait, {ids = {load("w")}, seconds = 30})\ntext(query{from = "runs", select = {"id", "state"}}.text)' },
+    'text(r.text)',
+  'local r = query{from = "runs", where = {name = "restart worker"}, select = {"id", "state"}}\n' ..
+    'assert(r.count == 1, r.text)\nwait_workers{ids = {r.rows[1].id}, seconds = 30}\n' ..
+    'text(query{from = "runs", select = {"id", "state"}}.text)' },
   { kind = "cost", restart = true, wire = { [1] = "restart" }, rules = { "user\tRESTART-WORKER\tcodemode\t" ..
     json.encode({ language = "lua", code = 'text(tools.bash{command = "echo x >> \\"$TMPDIR/effect.txt\\""})' }) } })
 -- The cost scenario: main discovers once, starts a worker with the scout evidence, the worker runs a focused test and
@@ -573,8 +575,14 @@ local function run_arm(bin, case, dir)
       return argv
     end
     guard(repo, rules, log)
-    local fake = assert(pty.spawn(cmd(fake_bin, "--rules", rules, "--log", log, "--text", "done"),
-      { cols = 200, rows = 5, cwd = repo }))
+    local fake_args = cmd(fake_bin, "--rules", rules, "--log", log, "--text", "done")
+    if case.restart then
+      -- The first answer delta must not finish the worker before the log poll sees its result.
+      for _, arg in ipairs({ "--deltas", "2", "--delay", "250" }) do
+        fake_args[#fake_args + 1] = arg
+      end
+    end
+    local fake = assert(pty.spawn(fake_args, { cols = 200, rows = 5, cwd = repo }))
     handles[#handles + 1] = fake
     if not fake:wait_for("/v1", READY_MS) then return nil, "the fake provider did not start: " .. fake:screen() end
     local url = assert(fake:screen():match("http://127%.0%.0%.1:%d+/v1"))
@@ -696,13 +704,19 @@ local function run_arm(bin, case, dir)
     if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
     if case.kind == "cost" then
       local m = cost_of(log, effect)
-      m.logical_turns = turns
       local failed = {}
       if case.restart then
+        -- The notice can start its own parent turn if the resumed turn already ended.
+        local deadline = time.now() + READY_MS / 1000
+        while m.parent_notices == 0 and time.now() < deadline do
+          time.sleep(0.05)
+          m = cost_of(log, effect)
+        end
         for _, key in ipairs({ "tool_effects", "parent_notices" }) do
           if m[key] ~= 1 then failed[#failed + 1] = ("%s: wanted 1, got %d"):format(key, m[key]) end
         end
       end
+      m.logical_turns = turns
       return { text = json.encode(m), cost = m, is_error = false, failed = failed }
     end
     if case.kind == "description" then
