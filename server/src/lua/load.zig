@@ -29,6 +29,9 @@ const STORE_KEY_MAX = 1024;
 /// The longest JSON text store keeps.
 const STORE_VALUE_MAX = 1 << 20;
 const MISSING_KEY = "no stored key of that name; as a Lua chunk: ";
+/// The prelude lines of the store and load helpers: their argument errors name them.
+const PRELUDE_LINE_STORE = 878;
+const PRELUDE_LINE_LOAD = 879;
 /// lua.h LUA_SIGNATURE: a binary chunk starts with it; this engine's dumps add the version byte.
 const DUMP_SIG = "\x1bLua";
 const DUMP_HEAD = DUMP_SIG ++ "T";
@@ -243,7 +246,12 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             );
             name = src;
         },
-        else => return lib.type_error(ev, args, 0, "load", "string"),
+        // One argument that no chunk reading takes is the load helper's key.
+        else => if (args.len <= 1) return eval.prelude_error(
+            ev,
+            PRELUDE_LINE_LOAD,
+            try key_type_text(ev, "ld", v),
+        ) else return lib.type_error(ev, args, 0, "load", "string"),
     }
     const cn = lib.arg(args, 1);
     if (cn.kind == .string) name = value.as_str(&ev.o, cn);
@@ -274,19 +282,34 @@ fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     // The JSON encoder reports its caller, which is the prelude's store wrapper.
     if (v.kind == .function) return eval.prelude_error(
         ev,
-        878,
+        PRELUDE_LINE_STORE,
         "json.encode: function is not a JSON value",
     );
     const text = try ev.arena.dupe(u8, try json.encode(ev, &.{v}));
-    if (lib.arg(args, 0).kind != .string) return lib.type_error(ev, args, 0, "store", "string");
+    const key = lib.arg(args, 0);
+    if (key.kind != .string) return eval.prelude_error(
+        ev,
+        PRELUDE_LINE_STORE,
+        try key_type_text(ev, "st", key),
+    );
     if (text.len > STORE_VALUE_MAX) return eval.throw_at_caller(ev, "value exceeds 1 MiB");
     const keep = ev.host.vtable.store orelse return eval.throw_at_caller(
         ev,
         "store: this run keeps no values",
     );
     const refused = try keep(ev.host.ctx, value.as_str(&ev.o, lib.arg(args, 0)), text);
-    if (refused.len > 0) return eval.throw_at_caller(ev, refused);
+    // The store's refusal is the message alone, as error(msg, 0) gives it.
+    if (refused.len > 0) return eval.throw(ev, refused);
     return &.{};
+}
+
+/// The prelude's argument error for a key that is not a string: `name` is the prelude's
+/// local name of the helper.
+fn key_type_text(ev: *Eval, name: []const u8, key: Value) Error![]const u8 {
+    return ev.arena.print(
+        "bad argument #1 to '{s}' (string expected, got {s})",
+        .{ name, value.type_name(key) },
+    );
 }
 
 /// string.dump.

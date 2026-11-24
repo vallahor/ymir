@@ -1272,6 +1272,44 @@ test "codemode agent tool: a fold keeps stored values but drops the kept run" {
     try testing.expectEqualStrings("7", kept.text);
 }
 
+test "codemode store: the budget refusal is the message alone; a key that is no string names the helper" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const arena = r.arena.allocator();
+    const cases = [_]struct { code: []const u8, head: []const u8 }{
+        .{
+            .code = "for i = 1, 5 do store('b' .. i, string.rep('x', 1000000)) end",
+            .head = "[script error]\nstore budget exceeded",
+        },
+        .{
+            .code = "store(1, 2)",
+            .head = "[script error]\n[string \"ymir-prelude\"]:878: bad argument #1 to 'st' " ++
+                "(string expected, got number)",
+        },
+        .{
+            .code = "return load({})",
+            .head = "[script error]\n[string \"ymir-prelude\"]:879: bad argument #1 to 'ld' " ++
+                "(string expected, got table)",
+        },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const call: agent_tools.Call = .{ .id = "store", .name = "codemode", .args_json = args };
+        const result = tools.run(arena, call, &r.stop);
+        try testing.expect(result.is_error);
+        const head = result.text[0..@min(case.head.len, result.text.len)];
+        try testing.expectEqualStrings(case.head, head);
+        try testing.expect(std.mem.find(u8, result.text, "[string \"codemode\"]") == null);
+    }
+}
+
 test "codemode: each run of bytes that are not UTF-8 becomes one U+FFFD in the text, the print lines and the return" {
     var r: Run = .init();
     defer r.deinit();
