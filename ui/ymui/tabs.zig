@@ -5,6 +5,7 @@ const context = @import("context.zig");
 const element = @import("element.zig");
 const command = @import("command.zig");
 const id_file = @import("id.zig");
+const menu = @import("menu.zig");
 const metrics = @import("metrics.zig");
 const radio = @import("radio.zig");
 const scroll = @import("scroll.zig");
@@ -19,8 +20,48 @@ const assert = std.debug.assert;
 
 pub const ITEMS_MAX = radio.items_max;
 const TAG_BYTES_MAX = 64;
+const CONTENT_GAP: metrics.Space = .md;
 
 pub const Variant = enum(u8) { underline, pill };
+
+pub const SlotPosition = enum { prefix, suffix };
+
+pub const SlotContext = struct {
+    index: u32,
+    position: SlotPosition,
+    color: command.ColorToken,
+    selected: bool,
+    disabled: bool,
+};
+
+/// A caller-drawn part of the tab. Keep it non-interactive so the whole tab handles input.
+pub const Slot = struct {
+    /// Width in the frame's unit, not including the gap to the label.
+    width: f32,
+    draw: *const fn (*Context, SlotContext) Error!void,
+};
+
+pub const Content = struct {
+    prefix: ?Slot = null,
+    suffix: ?Slot = null,
+
+    fn has_slots(content: Content) bool {
+        return content.prefix != null or content.suffix != null;
+    }
+
+    fn width(content: Content, gap: f32, close: bool) f32 {
+        const prefix = extent(content.prefix, gap);
+        const suffix = extent(content.suffix, gap);
+        return prefix + suffix + (if (close and content.has_slots()) gap else 0);
+    }
+
+    fn extent(slot: ?Slot, gap: f32) f32 {
+        const value = slot orelse return 0;
+        assert(std.math.isFinite(value.width));
+        assert(value.width >= 0);
+        return value.width + gap;
+    }
+};
 
 pub const TabsOptions = struct {
     key: Key = .none,
@@ -34,12 +75,31 @@ pub const TabsOptions = struct {
     /// If present, each flag slice has one entry per item.
     disabled_items: ?[]const bool = null,
     closable_items: ?[]const bool = null,
+    /// When supplied, one entry per item. The label is still the accessible tab name.
+    content: ?[]const Content = null,
+    /// One item slice per tab; an empty slice gives that tab no menu.
+    menus: ?[]const []const menu.Item = null,
+
+    fn menu_at(options: TabsOptions, index: u32, count: u32) []const menu.Item {
+        if (options.disabled or index >= count) return &.{};
+        if (flag(options.disabled_items, index)) return &.{};
+        const menus = options.menus orelse return &.{};
+        return menus[index];
+    }
+
+    fn content_at(options: TabsOptions, index: u32) Content {
+        const content = options.content orelse return .{};
+        return content[index];
+    }
 };
+
+pub const MenuPick = struct { tab: u32, item: u32 };
 
 pub const Result = struct {
     changed: bool = false,
     /// A request to remove an item. The caller owns the list and repairs its selection.
     closed: ?u32 = null,
+    menu_pick: ?MenuPick = null,
 };
 
 const ScrollState = struct {
@@ -48,6 +108,7 @@ const ScrollState = struct {
     selected: ?u32 = null,
     viewport_width: f32 = 0,
     strip_width: f32 = 0,
+    menu_tab: ?u32 = null,
 };
 
 fn flag(flags: ?[]const bool, index: u32) bool {
@@ -58,7 +119,8 @@ fn flag(flags: ?[]const bool, index: u32) bool {
 /// the selected tab if it has a close button. A horizontal wheel (or Shift + wheel) scrolls
 /// the strip without changing `selected`. Changing the selection reveals it again.
 /// A selection outside `items` shows no active tab. With a tag, items are `TAG.N` and
-/// close buttons are `TAG.N.close`.
+/// close buttons are `TAG.N.close`. Right press opens a tab menu without selecting the tab.
+/// Shift+F10 opens the focused tab menu. The caller handles a menu pick separately from Close.
 pub fn tabs(
     ctx: *Context,
     src: SourceLocation,
@@ -69,6 +131,8 @@ pub fn tabs(
     assert(items.len <= ITEMS_MAX);
     if (options.disabled_items) |flags| assert(flags.len == items.len);
     if (options.closable_items) |flags| assert(flags.len == items.len);
+    if (options.content) |content| assert(content.len == items.len);
+    if (options.menus) |menus| assert(menus.len == items.len);
     const count: u32 = @intCast(items.len);
     const id = try ctx.make_id(src, options.key);
     const enabled = if (count > 0)
@@ -83,7 +147,6 @@ pub fn tabs(
     });
     const before = selected.*;
     var result: Result = .{};
-    if (hit.focused) read_keys(ctx, src, selected, count, options, &result);
     try element.box_open(ctx, id, .{
         .tag = options.tag,
         .width = options.width,
@@ -94,6 +157,11 @@ pub fn tabs(
 
     const strip = try ctx.state(ScrollState, id, 0, .{});
     const strip_box = ctx.box_of(id);
+    const focus_index = focus_item(selected.*, count, enabled, options);
+    result.menu_pick = try read_menu(ctx, src, id, strip, count, focus_index, options);
+    if (hit.focused and strip.menu_tab == null) {
+        read_keys(ctx, src, selected, count, options, &result);
+    }
     var faces: [ITEMS_MAX]Face = undefined;
     var strip_width: f32 = 0;
     for (items, 0..) |text, index| {
@@ -103,7 +171,7 @@ pub fn tabs(
             try ctx.make_id(@src(), .{ .number = index })
         else
             .none;
-        const item_id = try ctx.make_id(@src(), .{ .number = index });
+        const item_id = try ctx.make_id(tab_source(), .{ .number = index });
         const close_hit: element.Interaction = if (!off and close_id != .none)
             pointer_hit(ctx, src, close_id, strip_box)
         else
@@ -114,16 +182,15 @@ pub fn tabs(
             .{ .id = item_id };
         if (close_hit.clicked) result.closed = number;
         if (item_hit.clicked) selected.* = number;
-        const width = item_width(ctx, text, close_id != .none, options.size);
+        const close = close_id != .none;
+        const extra = options.content_at(number).width(ctx.metrics.gap(CONTENT_GAP), close);
+        const width = item_width(ctx, text, close, options.size) + extra;
         faces[index] = .{ .item = item_hit, .close = close_hit, .x = strip_width, .width = width };
         strip_width += width;
     }
     result.changed = before != selected.*;
     const selected_index: ?u32 = if (selected.* < count) selected.* else null;
-    const ring_index = if (selected_index) |index|
-        if (flag(options.disabled_items, index)) enabled else selected_index
-    else
-        enabled;
+    const ring_index = focus_item(selected.*, count, enabled, options);
     const viewport_width = if (strip_box) |box| box.width else switch (options.width) {
         .fixed => |width| width,
         else => strip_width,
@@ -155,6 +222,91 @@ const Face = struct {
     x: f32,
     width: f32,
 };
+
+fn tab_source() SourceLocation {
+    return @src();
+}
+
+fn tab_id(strip: Id, index: u32) Id {
+    return id_file.make(strip, tab_source(), .{ .number = index });
+}
+
+fn focus_item(selected: u32, count: u32, enabled: ?u32, options: TabsOptions) ?u32 {
+    if (selected < count and !flag(options.disabled_items, selected)) return selected;
+    return enabled;
+}
+
+fn read_menu(
+    ctx: *Context,
+    src: SourceLocation,
+    id: Id,
+    strip: *ScrollState,
+    count: u32,
+    focus_index: ?u32,
+    options: TabsOptions,
+) Error!?MenuPick {
+    var origin: ?metrics.Point = null;
+    if (strip.menu_tab == null and options.menus != null and !options.disabled) {
+        if (menu_trigger(ctx, src, id, count, focus_index, options)) |trigger| {
+            strip.menu_tab = trigger.tab;
+            origin = trigger.origin;
+            ctx.focus = id;
+            ctx.drop_presses(src);
+        }
+    }
+    const index = strip.menu_tab orelse return null;
+    const items = options.menu_at(index, count);
+    var open = items.len > 0;
+    const response = try menu.menu(ctx, @src(), tab_id(id, index), &open, items, .{
+        .origin = origin,
+    });
+    if (!open) strip.menu_tab = null;
+    const item = response.picked orelse return null;
+    return .{ .tab = index, .item = item };
+}
+
+const MenuTrigger = struct { tab: u32, origin: ?metrics.Point = null };
+
+fn menu_trigger(
+    ctx: *Context,
+    src: SourceLocation,
+    id: Id,
+    count: u32,
+    focus_index: ?u32,
+    options: TabsOptions,
+) ?MenuTrigger {
+    const events = ctx.frame_events();
+    assert(events.len <= ctx.options.events_max);
+    assert(count <= ITEMS_MAX);
+    for (events) |*event| {
+        if (event.handled) continue;
+        switch (event.data) {
+            .key => |key| {
+                if (ctx.focus != id) continue;
+                if (key.code != .f10 or !key.mods.eql(.{ .shift = true })) continue;
+                const index = focus_index orelse continue;
+                if (options.menu_at(index, count).len == 0) continue;
+                const anchor = tab_id(id, index);
+                if (ctx.box_of(anchor) == null) continue;
+                ctx.handle(event, src);
+                return .{ .tab = index };
+            },
+            .mouse => |mouse| {
+                if (mouse.button != .right or mouse.action != .press) continue;
+                for (0..count) |number| {
+                    const index: u32 = @intCast(number);
+                    if (options.menu_at(index, count).len == 0) continue;
+                    const target = ctx.target_of(tab_id(id, index)) orelse continue;
+                    if (ctx.match(event, target, src) != .yes) continue;
+                    ctx.handle(event, src);
+                    return .{ .tab = index, .origin = mouse.position };
+                }
+            },
+            else => {},
+        }
+    }
+    return null;
+}
 
 fn read_keys(
     ctx: *Context,
@@ -304,19 +456,36 @@ fn draw_tab(
     });
     defer ctx.close();
     const underline = options.variant == .underline and states.on and !states.disabled;
-    _ = try element.box_begin(ctx, @src(), .{
-        .width = .grow,
-        .height = .grow,
-        .align_y = .center,
-        .padding_x = .md,
-    });
-    _ = try element.label(ctx, @src(), text, .{
-        .color = look.text(),
-        .mods = .{ .underline = !pixel and (underline or states.focus) },
-        .wrap = .none,
-    });
-    if (face.close.id != .none) try draw_close(ctx, face.close, tag, options, states.disabled);
-    ctx.close();
+    {
+        const content = options.content_at(index);
+        const rich = content.has_slots();
+        _ = try element.box_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_y = .center,
+            .padding_x = .md,
+            .gap = if (rich) CONTENT_GAP else .none,
+        });
+        defer ctx.close();
+        var slot_context: SlotContext = .{
+            .index = index,
+            .position = .prefix,
+            .color = look.text(),
+            .selected = states.on,
+            .disabled = states.disabled,
+        };
+        if (content.prefix) |slot| try draw_slot(ctx, slot, slot_context);
+        _ = try element.label(ctx, @src(), text, .{
+            .color = look.text(),
+            .mods = .{ .underline = !pixel and (underline or states.focus) },
+            .wrap = .none,
+        });
+        slot_context.position = .suffix;
+        if (content.suffix) |slot| try draw_slot(ctx, slot, slot_context);
+        if (face.close.id != .none) {
+            try draw_close(ctx, face.close, tag, options, states.disabled, rich);
+        }
+    }
     if (pixel and underline) {
         _ = try element.box_begin(ctx, @src(), .{
             .width = .grow,
@@ -327,12 +496,26 @@ fn draw_tab(
     }
 }
 
+fn draw_slot(ctx: *Context, slot: Slot, slot_context: SlotContext) Error!void {
+    _ = try element.box_begin(ctx, @src(), .{
+        .key = .{ .number = @backingInt(slot_context.position) },
+        .width = .{ .fixed = slot.width },
+        .height = .grow,
+        .align_y = .center,
+        .clip_x = true,
+        .clip_y = true,
+    });
+    defer element.box_end(ctx);
+    try slot.draw(ctx, slot_context);
+}
+
 fn draw_close(
     ctx: *Context,
     hit: element.Interaction,
     tab_tag: []const u8,
     options: TabsOptions,
     disabled: bool,
+    rich: bool,
 ) Error!void {
     const close: command.Icon = .close;
     var tag_bytes: [TAG_BYTES_MAX]u8 = undefined;
@@ -347,7 +530,8 @@ fn draw_close(
         .accessible_label = "Close tab",
         .width = .{ .fixed = ctx.metrics.control_height(options.size) },
         .height = .grow,
-        .align_x = .center,
+        // Keep the hit target wide, but put the glyph one gap after the content.
+        .align_x = if (rich) .start else .center,
         .align_y = .center,
     });
     _ = try element.label(ctx, @src(), close.glyph(), .{

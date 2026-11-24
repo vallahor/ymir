@@ -187,7 +187,7 @@ pub fn sidebar_item(
         _ = try element.box_begin(ctx, @src(), .{ .width = .{ .fixed = depth * step } });
         ctx.close();
     }
-    _ = try element.label(ctx, @src(), options.icon.glyph(), .{
+    const icon = try element.label(ctx, @src(), options.icon.glyph(), .{
         .icon = options.icon,
         .color = look.text(),
         .mods = if (frame.collapsed) look.focus_mark(&ctx.metrics) else .{},
@@ -205,11 +205,12 @@ pub fn sidebar_item(
         _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
         {
             defer ctx.close();
-            _ = try element.label(ctx, @src(), label, .{
+            const title = try element.label(ctx, @src(), label, .{
                 .color = look.text(),
                 .mods = look.focus_mark(&ctx.metrics),
                 .wrap = .none,
             });
+            ctx.align_icon_to_label(icon, title);
         }
         if (options.badge.len > 0) try badges.badge(ctx, @src(), options.badge, .{
             .tone = options.badge_tone,

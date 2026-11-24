@@ -117,6 +117,14 @@ pub const TagOptions = struct {
     remove_label: []const u8 = "Remove tag",
 };
 
+const TAG_REMOVE_KEY: Key = .{ .number = 1 };
+
+/// The close button's focus target before the tag is drawn.
+pub fn tag_remove_id(parent: id_file.Id, src: SourceLocation, key: Key) id_file.Id {
+    const tag_id = id_file.make(parent, src, key);
+    return id_file.make(tag_id, src, TAG_REMOVE_KEY);
+}
+
 /// A chip whose close button requests removal. The caller owns the tag and removes it.
 pub fn tag(ctx: *Context, src: SourceLocation, text: []const u8, options: TagOptions) Error!bool {
     std.debug.assert(text.len > 0);
@@ -140,7 +148,7 @@ pub fn tag(ctx: *Context, src: SourceLocation, text: []const u8, options: TagOpt
     _ = try element.label(ctx, src, text, .{ .role = .small, .color = look.text(), .wrap = .none });
     if (!options.removable) return false;
     return @import("buttons.zig").icon_only(ctx, src, .close, .{
-        .key = .{ .number = 1 },
+        .key = TAG_REMOVE_KEY,
         .tag = options.remove_tag,
         .size = .compact,
         .accessible_label = options.remove_label,

@@ -123,6 +123,8 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try testing.expect(app.is_current(0));
     const session = app.current().?;
 
+    // This test checks the timeline, not the host's OS sandbox.
+    try set_sandbox(&client, arena, session, .off);
     _ = try client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = "hello" } });
     var ended = false;
     for (0..MESSAGES_MAX) |_| {
@@ -146,6 +148,9 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try testing.expectEqual(wire.SessionStatus.idle, app.session_status(0));
     try testing.expect(app.is_current(0));
 
+    // Restore the default access setting before checking the frame.
+    try set_sandbox(&client, arena, session, .on);
+    _ = try next_event(&app, &client, arena, .@"settings.updated");
     // A narrow frame: the timeline takes the whole width, and its frame has no random id.
     t.frame_metrics = .cells(80, 16);
     _ = try t.settle(ctx, &app);
@@ -291,8 +296,12 @@ test "app: settings/schema of a real host has every key of the status settings, 
             .boolean => .boolean,
         };
         try testing.expectEqual(wanted, entry.type);
-        // The palette writes at the session layer.
-        try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, .session) != null);
+        const layer: wire.SettingLayer = switch (setting.scope) {
+            .session => .session,
+            .project => .project,
+            .global => .global,
+        };
+        try testing.expect(std.mem.findScalar(wire.SettingLayer, entry.scopes, layer) != null);
     }
 }
 
@@ -416,6 +425,22 @@ fn open_command(t: *Testing, ctx: *Context, app: *App, command: []const u8) !voi
     return error.CommandTitleNotVisible;
 }
 
+const Sandbox = enum { on, off };
+
+fn set_sandbox(
+    client: *Client,
+    arena: std.mem.Allocator,
+    session: []const u8,
+    setting: Sandbox,
+) !void {
+    _ = try client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .session,
+        .key = "sandbox",
+        .value = .{ .string = @tagName(setting) },
+    });
+}
+
 fn shell_context(frame_metrics: ymui.Metrics) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -433,6 +458,8 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
     const project: link.Project = .{ .id = hello.host.?.projects[0].id };
     const created = try client.call(arena, .@"session/create", .{ .project = project.id });
     const session = created.session.id;
+    // Test the policy card and command context independently of the OS sandbox.
+    try set_sandbox(&client, arena, session, .off);
     const policy = try std.json.parseFromSliceLeaky(wire.Value, arena,
         \\{"rules":[{"ask":"exec printf *"}]}
     , .{});
@@ -563,16 +590,21 @@ fn files_click(t: *Testing, app: *App, ctx: *Context, tag: []const u8) !void {
     _ = try t.settle(ctx, app);
 }
 
-test "Files list: Refresh finds a new path without closing the pane" {
+test "Files list: plain folder click opens text and Refresh finds a new path" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var fixture: Fixture = .{};
     defer fixture.stop(io);
     try fixture.start(gpa, io, &.{ "--text", "ok" });
-    var dir = try std.Io.Dir.cwd().openDir(io, fixture.project(), .{});
+    var path_buffer: [256]u8 = undefined;
+    const folder = try std.mem.print(&path_buffer, "{s}/workspace/plain", .{fixture.root()});
+    const parent = try std.Io.Dir.openDirAbsolute(io, fixture.root(), .{});
+    defer parent.close(io);
+    try parent.createDirPath(io, "workspace/plain");
+    const dir = try std.Io.Dir.openDirAbsolute(io, folder, .{});
     defer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = "alpha.zig", .data = "" });
+    try dir.writeFile(io, .{ .sub_path = "plain-file.txt", .data = "plain text marker\n" });
 
     var client: Client = try .init(gpa, io, .{ .name = "files-test", .timeout_ms = TIMEOUT_MS });
     defer client.deinit();
@@ -580,9 +612,9 @@ test "Files list: Refresh finds a new path without closing the pane" {
     defer memory.deinit();
     const arena = memory.allocator();
     try client.connect(fixture.host.?.socket_path());
-    const hello = try client.handshake(arena);
-    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
-    const created = try client.call(arena, .@"session/create", .{ .project = project.id });
+    _ = try client.handshake(arena);
+    const project: link.Project = .{ .root = folder };
+    const created = try client.call(arena, .@"session/create", .{ .root = folder });
     var app: App = .init(gpa);
     defer app.deinit();
     try link.load_sessions(&app, &client, arena, project);
@@ -598,20 +630,39 @@ test "Files list: Refresh finds a new path without closing the pane" {
     try testing.expect(!files_label(ctx, "No project files found"));
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
-    try testing.expect(files_label(ctx, "Up to 12 paths"));
-    try testing.expect(files_label(ctx, "alpha.zig"));
+    try testing.expect(files_label(ctx, "plain-file.txt"));
     try testing.expect(!files_label(ctx, "later.txt"));
+    try files_click(&t, &app, ctx, "files_path");
+    try testing.expect(files_label(ctx, "Loading file…"));
+    try link.perform(&app, &client, arena, project);
+    _ = try t.settle(ctx, &app);
+    try testing.expect(files_label(ctx, "plain text marker"));
+    try files_click(&t, &app, ctx, "files_back");
+    try testing.expect(files_label(ctx, "plain-file.txt"));
+    try testing.expect(!files_label(ctx, "plain text marker"));
+    try testing.expectError(error.Remote, client.call(arena, .@"fs/read", .{
+        .session = created.session.id,
+        .path = "../plain/plain-file.txt",
+    }));
+    try testing.expect(client.last_error.kind == .invalid_params);
+    try dir.symLink(io, "../plain/plain-file.txt", "link.txt", .{});
+    try testing.expectError(error.Remote, client.call(arena, .@"fs/read", .{
+        .session = created.session.id,
+        .path = "link.txt",
+    }));
+    try testing.expect(client.last_error.kind == .forbidden);
+    try dir.deleteFile(io, "link.txt");
     const pane = ctx.find_tag("files_view") orelse return error.RegionMissing;
     try dir.writeFile(io, .{ .sub_path = "later.txt", .data = "" });
     _ = try t.settle(ctx, &app);
-    try testing.expect(files_label(ctx, "alpha.zig"));
+    try testing.expect(files_label(ctx, "plain-file.txt"));
     try testing.expect(!files_label(ctx, "later.txt"));
     try files_click(&t, &app, ctx, "files_refresh");
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(pane, ctx.find_tag("files_view") orelse return error.RegionMissing);
     try testing.expect(files_label(ctx, "later.txt"));
-    try testing.expect(files_label(ctx, "alpha.zig"));
+    try testing.expect(files_label(ctx, "plain-file.txt"));
     // Check laid-out regions, not just the chosen view in app state.
     const regions = [_][]const u8{
         "title",     "side_search", "timeline", "status", "prompt", "files_refresh", "surf_plus",
@@ -626,6 +677,19 @@ test "Files list: Refresh finds a new path without closing the pane" {
     try files_click(&t, &app, ctx, "view_diff");
     try testing.expect(ctx.find_tag("diff_toolbar") != null);
     try testing.expect(ctx.find_tag("files_refresh") == null);
+
+    try parent.createDirPath(io, "replacement/plain");
+    try parent.writeFile(io, .{
+        .sub_path = "replacement/plain/plain-file.txt",
+        .data = "another folder's text",
+    });
+    try std.Io.Dir.rename(parent, "workspace", parent, "saved", io);
+    try parent.symLink(io, "replacement", "workspace", .{ .is_directory = true });
+    const pinned = try client.call(arena, .@"fs/read", .{
+        .session = created.session.id,
+        .path = "plain-file.txt",
+    });
+    try testing.expectEqualStrings("plain text marker\n", pinned.text orelse "");
 }
 
 test "app: shell context at a real host in cells" {

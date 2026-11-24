@@ -101,6 +101,96 @@ const Harness = struct {
     }
 };
 
+const Textarea = struct {
+    buffer: *text_input.TextBuffer,
+    wrap_width: ?f32 = null,
+    lines: text_input.AutoGrow = .{ .min_lines = 2, .max_lines = 4 },
+
+    pub fn run(screen: Textarea, ctx: *Context) Error!void {
+        _ = try text_input.textarea(ctx, @src(), screen.buffer, .{
+            .input = .{
+                .tag = "textarea",
+                .wrap_width = screen.wrap_width,
+                .width = .{ .fixed = ctx.metrics.line * 12 },
+                .focus = true,
+            },
+            .auto_grow = screen.lines,
+            .counter = .{ .limit = 4 },
+        });
+    }
+};
+
+fn textarea_height(ctx: *const Context) !f32 {
+    const id = ctx.find_tag("textarea") orelse return error.TextareaNotFound;
+    const box = ctx.box_of(id) orelse return error.TextareaNotFound;
+    return box.height;
+}
+
+fn textarea_text(frame: *const @import("command.zig").Frame, label: []const u8) ?u8 {
+    for (frame.commands) |item| {
+        if (item.kind != .text) continue;
+        if (std.mem.eql(u8, label, frame.bytes(item.kind.text.text))) return item.kind.text.color.r;
+    }
+    return null;
+}
+
+test "ymui textarea: hard rows grow to the cap and shrink after deletion" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, .cells(40, 16));
+    defer view.deinit();
+    var storage: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    const screen: Textarea = .{ .buffer = &buffer };
+    _ = try view.settle(ctx, screen);
+    const minimum = try textarea_height(ctx);
+    try buffer.set("a\nb\nc");
+    _ = try view.settle(ctx, screen);
+    try testing.expectEqual(minimum + 1, try textarea_height(ctx));
+    try buffer.set("a\nb\nc\nd\ne");
+    const overflow = try renderer.run_frame(ctx, &view, screen);
+    try testing.expectEqual(minimum + 2, try textarea_height(ctx));
+    try testing.expectEqual(null, textarea_text(&overflow, "a"));
+    try testing.expect(textarea_text(&overflow, "e") != null);
+    try view.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .ctrl = true },
+    } });
+    try view.push(.{ .key = .{ .code = .backspace } });
+    const cleared = try renderer.run_frame(ctx, &view, screen);
+    try testing.expectEqualStrings("", buffer.text());
+    try testing.expectEqual(minimum, try textarea_height(ctx));
+    try testing.expect(textarea_text(&cleared, "0 / 4") != null);
+}
+
+test "ymui textarea: wrapped rows fit the width and count Unicode code points" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, .pixels(.{ .width = 480, .height = 320 }, 2));
+    defer view.deinit();
+    var storage: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    var screen: Textarea = .{ .buffer = &buffer, .wrap_width = 16 };
+    try buffer.set("éééé");
+    const before = try renderer.run_frame(ctx, &view, screen);
+    const initial = try textarea_height(ctx);
+    const at_limit = textarea_text(&before, "4 / 4") orelse return error.CounterNotFound;
+    try view.type_char('é');
+    const after = try renderer.run_frame(ctx, &view, screen);
+    const over_limit = textarea_text(&after, "5 / 4") orelse return error.CounterNotFound;
+    try testing.expect(at_limit != over_limit);
+    const grown = try textarea_height(ctx);
+    try testing.expect(grown > initial);
+    try buffer.set("éééééééééé");
+    _ = try view.settle(ctx, screen);
+    try testing.expectApproxEqAbs(grown + (grown - initial), try textarea_height(ctx), 0.01);
+    screen.wrap_width = 80;
+    _ = try view.settle(ctx, screen);
+    try testing.expectEqual(initial, try textarea_height(ctx));
+    try testing.expectEqualStrings("éééééééééé", buffer.text());
+}
+
 const Case = struct {
     caret: u32,
     code: KeyCode,

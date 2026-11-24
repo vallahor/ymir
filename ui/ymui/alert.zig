@@ -71,11 +71,14 @@ pub fn alert(ctx: *Context, src: SourceLocation, options: AlertOptions) Error!Re
         .overlay_border = true,
     });
     defer ctx.close();
-    if (icon != .none) _ = try element.label(ctx, @src(), icon.glyph(), .{
-        .icon = icon,
-        .color = tone,
-        .wrap = .none,
-    });
+    const icon_id = if (icon != .none)
+        try element.label(ctx, @src(), icon.glyph(), .{
+            .icon = icon,
+            .color = tone,
+            .wrap = .none,
+        })
+    else
+        null;
     var result: Result = .{};
     {
         _ = try element.box_begin(ctx, @src(), .{
@@ -84,16 +87,17 @@ pub fn alert(ctx: *Context, src: SourceLocation, options: AlertOptions) Error!Re
             .gap = .sm,
         });
         defer ctx.close();
-        if (options.title.len > 0) _ = try element.label(ctx, @src(), options.title, .{
-            .role = .bold,
-            .color = tone,
-        });
-        if (options.description.len > 0) _ = try element.label(
-            ctx,
-            @src(),
-            options.description,
-            .{ .color = look.text() },
-        );
+        const title = if (options.title.len > 0)
+            try element.label(ctx, @src(), options.title, .{ .role = .bold, .color = tone })
+        else
+            null;
+        const description = if (options.description.len > 0)
+            try element.label(ctx, @src(), options.description, .{ .color = look.text() })
+        else
+            null;
+        if (icon_id) |mark| {
+            if (title orelse description) |line| ctx.align_icon_to_label(mark, line);
+        }
         if (options.action.len > 0) {
             result.action = try buttons.button(ctx, @src(), options.action, .{
                 .tag = options.action_tag,
