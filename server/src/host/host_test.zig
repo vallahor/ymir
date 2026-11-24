@@ -686,7 +686,15 @@ fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void
     try testing.expect(std.mem.find(u8, result, "AFTER-WRITE") != null);
     try testing.expect(std.mem.find(u8, result, "Blocked by a hard lock: writes to .git/") != null);
     try testing.expect(std.mem.find(u8, result, "AFTER-RETRIES") != null);
-    try testing.expect(std.mem.find(u8, result, "the user denied it") != null);
+    // The two retries after the denial and the last edit give the mode's refusal.
+    const refused = "Blocked by ymir's ask mode (the user did not allow it).";
+    try testing.expect(std.mem.find(
+        u8,
+        result,
+        "\n" ++ refused ++ "\n" ++ refused ++ "\nAFTER-RETRIES\n\n[tool error: edit]\n" ++
+            refused ++ "\nsummary: call 6 failed (line 10): edit out.txt;",
+    ) != null);
+    try testing.expect(std.mem.find(u8, result, "the user denied it") == null);
     try testing.expect(std.mem.find(u8, result, "AFTER-EDIT") == null);
 }
 

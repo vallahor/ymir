@@ -355,7 +355,7 @@ fn decide_locked(
         // Record a closed denial, not an ask that will never receive an answer.
         outcome.decision = .deny;
         _ = try gate.write_audit(arena, call, &outcome);
-        return .{ .result = .{ .deny = agent_module.FakeAgent.USER_DENIED } };
+        return .{ .result = .{ .deny = try gate.ask_refused(arena, outcome.verdict) } };
     }
     if (outcome.decision == .allow) return .{ .result = .allow };
     if (outcome.verdict.layer == .inline_code) {
@@ -412,7 +412,24 @@ fn decide_locked(
         .policy = policy_line,
         .audit_id = audit_id,
         .asked = asked.items,
+        .refused = try gate.ask_refused(arena, outcome.verdict),
     } } };
+}
+
+/// The model's text of an ask that did not get an allow: the mode's, else the rule's.
+fn ask_refused(
+    gate: *const PolicyGate,
+    arena: std.mem.Allocator,
+    verdict: check_module.Verdict,
+) std.mem.Allocator.Error![]const u8 {
+    if (verdict.layer == .mode) return arena.print(
+        "Blocked by ymir's {s} mode (the user did not allow it).",
+        .{gate.policy.mode.text()},
+    );
+    return arena.print(
+        "Blocked: the user did not allow it (the {s} policy rule \"{s}\").",
+        .{ action.layer_name(verdict.layer), verdict.rule },
+    );
 }
 
 /// Posts the ask for the worker's parent and waits for the answer: allow runs the call,
@@ -719,6 +736,10 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     try testing.expectEqualStrings("git push origin", asked.ask.what);
     try testing.expectEqualStrings("The global policy asks: ask exec git push *", asked.ask.policy);
     try testing.expectEqualStrings("exec git push origin\x00", asked.ask.asked);
+    try testing.expectEqualStrings(
+        "Blocked: the user did not allow it (the global policy rule \"ask exec git push *\").",
+        asked.ask.refused,
+    );
     var statement = try db.prepare("SELECT count(*) FROM policy_event");
     defer statement.finalize();
     try testing.expect(try statement.step());
@@ -970,6 +991,10 @@ test "policy gate: the mode's ask has no rule line; what is command, else path, 
     try testing.expectEqualStrings("write", asked.ask.tool);
     try testing.expectEqualStrings("out.txt", asked.ask.what);
     try testing.expectEqualStrings("", asked.ask.policy);
+    try testing.expectEqualStrings(
+        "Blocked by ymir's ask mode (the user did not allow it).",
+        asked.ask.refused,
+    );
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
