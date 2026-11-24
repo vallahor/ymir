@@ -358,28 +358,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         &profile,
         inputs.read_only_files,
         protected.items,
-        false,
     );
-    return profile;
-}
-
-/// Add protection for a roots file selected after the session started.
-/// All startup denials stay in force, including the target allowed to run resolvers.
-pub fn with_protected_file(
-    base: Profile,
-    arena: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-) BuildError!Profile {
-    assert(std.fs.path.isAbsolute(path));
-    var profile = base;
-    const real = try bash.real_path(arena, io, path);
-    if (base.write_rules.len == LIST_MAX) return error.TooManyEntries;
-    var rules: std.ArrayList(Rule) = .empty;
-    try rules.appendSlice(arena, base.write_rules);
-    try rules.append(arena, .{ .path = real, .write = false });
-    profile.write_rules = rules.items;
-    try protect_file_entries(arena, io, &profile, &.{path}, &.{real}, true);
     return profile;
 }
 
@@ -491,7 +470,6 @@ fn protect_file_entries(
     profile: *Profile,
     given: []const []const u8,
     canonical: []const []const u8,
-    seal_missing_ancestor: bool,
 ) BuildError!void {
     var guarded: std.ArrayList([]const u8) = .empty;
     try guarded.appendSlice(arena, profile.protected_entries);
@@ -506,8 +484,8 @@ fn protect_file_entries(
     while (index < pending.items.len) : (index += 1) {
         if (pending.items.len > LIST_MAX) return error.TooManyEntries;
         const path = pending.items[index];
-        var seal_parent = !exists(io, path);
-        var pin_parents = !seal_parent;
+        const missing = !exists(io, path);
+        var pin_parents = !missing;
         var entry = path;
         var depth: u32 = 0;
         while (depth < DEPTH_MAX) : (depth += 1) {
@@ -518,7 +496,7 @@ fn protect_file_entries(
                 try append_unique(arena, &guarded, real_parent);
                 // bwrap cannot mount a symlink or a missing leaf. If its directory
                 // exists, seal that directory without creating anything in the host.
-                const seal = link or (seal_parent and is_folder(io, real_parent));
+                const seal = link or (depth == 0 and missing and is_folder(io, real_parent));
                 if (pin_parents or seal) {
                     try append_mount(arena, &mounts, .{
                         .path = real_parent,
@@ -536,7 +514,6 @@ fn protect_file_entries(
                 try queue_link_target(arena, io, &pending, name, path[entry.len..]);
             }
             if (parent.len <= 1) break;
-            if (pin_parents or !seal_missing_ancestor) seal_parent = false;
             entry = parent;
         }
         if (depth == DEPTH_MAX) return error.TooManyEntries;

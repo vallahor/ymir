@@ -5660,6 +5660,19 @@ fn store_settings(
             .text = "no settings file of this scope here",
         } };
     };
+    for (pairs) |pair| {
+        if (!std.mem.eql(u8, pair.key, "roots_file")) continue;
+        const text = pair.value orelse continue;
+        const file = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+        if (!try runner.policy.allows_roots_file(arena, file)) return .{ .refused = .{
+            .kind = .forbidden,
+            .text = agent_module.PolicySink.ROOTS_FILE_REFUSAL,
+        } };
+    }
     switch (try files.write_checked(
         arena,
         runner.io,

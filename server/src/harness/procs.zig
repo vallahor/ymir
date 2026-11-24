@@ -43,14 +43,6 @@ io: Io,
 clock: Clock,
 guard: Guard,
 profiles: []const ?Profile,
-/// Set by the runner under mutex. A shell of an old revision cannot take a new command.
-protected_file: [std.fs.max_path_bytes]u8 = undefined,
-protected_file_len: usize = 0,
-protection_revision: u64 = 0,
-/// The last revision whose old shells the thread has reaped.
-protection_retired: u64 = 0,
-protection_changed: Io.Condition = .init,
-thread_ended: bool = false,
 /// Points into the harness that owns both; the harness does not move (it is allocated
 /// once) and outlives this thread.
 proxy: ?*Proxy,
@@ -415,8 +407,6 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
 const Slot = struct {
     phase: Phase = .free,
     profile: u8 = 0,
-    protection_revision: u64 = 0,
-    extra_protection: bool = false,
     job: bool = false,
     /// See `Request.plain`.
     plain: bool = false,
@@ -661,10 +651,8 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
 /// Ends every shell and job and stops the thread. No call may be open.
 pub fn deinit(procs: *Procs) void {
     if (procs.thread) |thread| {
-        procs.mutex.lockUncancelable(procs.io);
         procs.quit.store(true, .release);
-        if (!procs.thread_ended) procs.wake();
-        procs.mutex.unlock(procs.io);
+        procs.wake();
         thread.join();
     }
     for (&procs.slots) |*slot| slot.command.deinit(procs.gpa);
@@ -709,27 +697,6 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
     procs.wake();
 }
 
-/// Set the next sandboxed command's extra read-only file. An empty path clears it.
-/// The runner must not publish the setting until the thread has reaped the old shells.
-pub fn set_protected_file(procs: *Procs, path: []const u8) void {
-    assert(path.len == 0 or std.fs.path.isAbsolute(path));
-    procs.mutex.lockUncancelable(procs.io);
-    defer procs.mutex.unlock(procs.io);
-    const size = @min(path.len, procs.protected_file.len);
-    if (procs.protected_file_len != path.len or
-        !std.mem.eql(u8, procs.protected_file[0..size], path[0..size]))
-    {
-        @memcpy(procs.protected_file[0..size], path[0..size]);
-        procs.protected_file_len = path.len;
-        procs.protection_revision +%= 1;
-        if (!procs.thread_ended) procs.wake();
-    }
-    // Each old child is killed; the exit watcher and bounded drain finish the slot.
-    while (procs.protection_retired != procs.protection_revision and !procs.thread_ended) {
-        procs.protection_changed.waitUncancelable(procs.io, &procs.mutex);
-    }
-}
-
 /// Hands a command to the thread. A warm shell of the request's profile takes it when one
 /// waits.
 pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemory})!SlotId {
@@ -751,9 +718,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     // A warm shell has the old environment while a new one waits.
     for (procs.slots, 0..) |slot, index| {
         if (plain) break;
-        if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile and
-            slot.protection_revision == procs.protection_revision)
-        {
+        if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile) {
             chosen = index;
             break;
         }
@@ -989,10 +954,6 @@ fn thread_main(procs: *Procs) void {
     for (0..SLOTS_MAX) |index| procs.release(index);
     // A caller still waiting would never wake: release its wait (the contract says none).
     for (&procs.slots) |*slot| slot.done.set(procs.io);
-    procs.mutex.lockUncancelable(procs.io);
-    procs.thread_ended = true;
-    procs.protection_changed.broadcast(procs.io);
-    procs.mutex.unlock(procs.io);
     procs.loop.deinit();
 }
 
@@ -1047,7 +1008,6 @@ fn service(procs: *Procs) void {
     var sends: [SLOTS_MAX]bool = @splat(false);
     var cancels: [SLOTS_MAX]outcome.Stop = @splat(.none);
     var releases: [SLOTS_MAX]bool = @splat(false);
-    var stale: [SLOTS_MAX]bool = @splat(false);
     procs.mutex.lockUncancelable(procs.io);
     if (procs.env_next) |next| {
         procs.env = next;
@@ -1057,48 +1017,24 @@ fn service(procs: *Procs) void {
             if (slot.phase == .warm) slot.phase = .releasing;
         }
     }
-    const revision = procs.protection_revision;
-    const retiring = revision != procs.protection_retired;
     for (&procs.slots, 0..) |*slot, index| {
-        const outdated = slot.protection_revision != revision;
         switch (slot.phase) {
-            .warm => if (outdated) {
-                slot.phase = .releasing;
-                releases[index] = true;
-            },
             .start_pending => {
                 slot.phase = .running;
                 starts[index] = true;
             },
             .command_pending => {
                 slot.phase = .running;
-                sends[index] = !outdated;
-                starts[index] = outdated;
-                stale[index] = outdated;
+                sends[index] = true;
             },
             .running => {
-                if (outdated) {
-                    stale[index] = true;
-                } else if (slot.cancel != .none and slot.stop == .none) {
-                    cancels[index] = slot.cancel;
-                }
+                if (slot.cancel != .none and slot.stop == .none) cancels[index] = slot.cancel;
             },
             .releasing => releases[index] = true,
             else => {},
         }
     }
     procs.mutex.unlock(procs.io);
-    // Stop old active shells before any newly admitted command starts.
-    for (stale, 0..) |outdated, index| {
-        if (!outdated) continue;
-        const slot = &procs.slots[index];
-        if (starts[index]) {
-            procs.release(index);
-        } else if (slot.child_live and slot.child.end == null) {
-            slot.stop = .kill;
-            slot.child.kill();
-        }
-    }
     for (0..SLOTS_MAX) |index| {
         if (releases[index]) {
             procs.release(index);
@@ -1116,20 +1052,7 @@ fn service(procs: *Procs) void {
         }
         procs.check_end(index);
     }
-    if (retiring) procs.acknowledge_retirement(revision);
     procs.refill();
-}
-
-fn acknowledge_retirement(procs: *Procs, revision: u64) void {
-    procs.mutex.lockUncancelable(procs.io);
-    defer procs.mutex.unlock(procs.io);
-    if (revision != procs.protection_revision or revision == procs.protection_retired) return;
-    // This service pass released stale warm shells. Stale commands still need an exit.
-    for (&procs.slots) |*slot| {
-        if (slot.phase == .running and slot.protection_revision != revision) return;
-    }
-    procs.protection_retired = revision;
-    procs.protection_changed.broadcast(procs.io);
 }
 
 fn set_phase(procs: *Procs, index: usize, phase: Phase) void {
@@ -1147,8 +1070,6 @@ fn refill(procs: *Procs) void {
         const chosen = blk: {
             procs.mutex.lockUncancelable(procs.io);
             defer procs.mutex.unlock(procs.io);
-            // Rebuild the extra file rules for each command, not an idle shell.
-            if (procs.protected_file_len != 0) break :blk null;
             var free: u32 = 0;
             var first_free: ?usize = null;
             for (procs.slots, 0..) |slot, index| {
@@ -1202,31 +1123,11 @@ fn start_shell(procs: *Procs, index: usize) void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var file: [std.fs.max_path_bytes]u8 = undefined;
-    procs.mutex.lockUncancelable(procs.io);
-    slot.protection_revision = procs.protection_revision;
-    const file_len = if (slot.plain) 0 else procs.protected_file_len;
-    if (file_len <= file.len) @memcpy(file[0..file_len], procs.protected_file[0..file_len]);
-    procs.mutex.unlock(procs.io);
-    slot.extra_protection = file_len != 0;
-    const base_profile = if (slot.plain) null else procs.profiles[slot.profile];
     var profile_copy: Profile = undefined;
     var profile: ?*const Profile = null;
-    if (file_len > file.len or (slot.extra_protection and base_profile == null)) {
-        slot.fail_start(.access_denied);
-        return;
-    }
+    const base_profile = if (slot.plain) null else procs.profiles[slot.profile];
     if (base_profile) |base| {
-        profile_copy = if (slot.extra_protection)
-            base.with_protected_file(arena, procs.io, file[0..file_len]) catch |err| {
-                slot.fail_start(switch (err) {
-                    error.OutOfMemory => .system_resources,
-                    error.TooManyEntries => .access_denied,
-                });
-                return;
-            }
-        else
-            base;
+        profile_copy = base;
         if (procs.proxy) |proxy| {
             if (base.net.mode == .allowlist and base.net.http_port != 0) {
                 if (proxy.add_token(procs.io)) |added| {
@@ -1343,8 +1244,7 @@ fn spawn(
 ) void {
     const slot = &procs.slots[index];
     var missing: Capabilities = .empty;
-    const inherit = profile != null and procs.guard.nested and procs.allow_inherited_sandbox and
-        !slot.extra_protection;
+    const inherit = profile != null and procs.guard.nested and procs.allow_inherited_sandbox;
     const accepted: Capabilities = if (inherit) .full else procs.accepted;
     const prepared = guard_module.prepare(arena, &procs.guard, .{
         .profile = profile,

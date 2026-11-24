@@ -1114,6 +1114,7 @@ pub fn run(
         .section_on = section_on,
         .grammars = &session_catalog.store,
         .catalog = &session_catalog,
+        .session_tools = &session_tools,
         .search = &session_tools.harness.search,
     };
     // A worker's session events go to its session.db only; its stdout has the end line.
@@ -2050,11 +2051,23 @@ const PolicyFeed = struct {
     grammars: ?*Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
     catalog: ?*SessionCatalog = null,
+    /// The shells' startup protection: it decides which roots file may go live.
+    session_tools: ?*const SessionTools = null,
     /// grep's and find's backends: they get the new `search` order.
     search: ?*Searcher = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
-        return .{ .context = feed, .swap_fn = swap };
+        return .{ .context = feed, .swap_fn = swap, .roots_file_fn = allows_roots_file };
+    }
+
+    fn allows_roots_file(
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+    ) error{OutOfMemory}!bool {
+        const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
+        const session_tools = feed.session_tools orelse return true;
+        return session_tools.allows_roots_file(arena, feed.gate.io, feed.gate.roots, path);
     }
 
     fn swap(
@@ -2069,7 +2082,12 @@ const PolicyFeed = struct {
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
-        const roots_file = try settings_layers.library_roots_file(scratch.allocator(), stack);
+        const roots_setting = try settings_layers.library_roots_file(scratch.allocator(), stack);
+        // A hand-edited file that the shells did not protect at start stays out of use.
+        const roots_file = if (try allows_roots_file(context, scratch.allocator(), roots_setting))
+            roots_setting
+        else
+            "";
         const thinking = try settings_layers.thinking_level_with_parent(
             scratch.allocator(),
             stack,
@@ -2082,7 +2100,6 @@ const PolicyFeed = struct {
         errdefer tools_settings.arena.deinit();
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
-        const roots_paths = try policy_check.library_roots_paths(scratch.allocator(), &next);
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
         errdefer feed.models.gpa.free(block);
         const settings: ?claude_settings.Settings = if (feed.claude != null)
@@ -2091,10 +2108,6 @@ const PolicyFeed = struct {
             null;
         errdefer comptime unreachable;
         const mode = next.mode;
-        if (feed.catalog) |catalog| {
-            // Reap the old shells before the new resolver file can run commands.
-            if (catalog.harness.shells()) |shells| shells.set_protected_file(roots_paths[4]);
-        }
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
         feed.models.set_effort_escalate(effort);
@@ -2759,6 +2772,9 @@ const SessionTools = struct {
     proxy: Proxy,
     proxy_on: bool,
     profiles: [1]?Profile,
+    /// The roots files and folder that `profiles[0]` protects from shell start, as named.
+    /// `read_only_targets` of the profile holds their final paths.
+    protected_roots: ProtectedRoots,
     /// The user's `sandbox` switch; the shells ask it at each command.
     sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
@@ -2829,9 +2845,21 @@ const SessionTools = struct {
         }
         errdefer if (session_tools.proxy_on) session_tools.proxy.deinit(io);
         const roots_paths = try policy_check.library_roots_paths(arena, inputs.policy);
+        const base = inputs.policy.roots.workspace;
+        const roots_folder = try std.fs.path.join(arena, &.{ base, ".ymir", "roots.d" });
+        // A project-local clear brings back the global file: protect it from the start too.
+        var global = settings_layers.empty_stack();
+        global.set(.global, inputs.stack.get(.global));
+        const global_file = try settings_layers.library_roots_file(arena, &global);
+        const fallback = if (global_file.len == 0)
+            ""
+        else
+            try paths.tool_path(arena, base, inputs.policy.roots.home, global_file);
+        session_tools.protected_roots = roots_paths ++ [2][]const u8{ roots_folder, fallback };
+        const protected = &session_tools.protected_roots;
         const profile = try Profile.build(arena, io, .{
             .write = &.{inputs.root},
-            .read_only_files = &roots_paths,
+            .read_only_files = protected,
             .home = inputs.home,
             .temp = inputs.temp,
             .deny = try deny_of(arena, inputs.policy),
@@ -2877,12 +2905,49 @@ const SessionTools = struct {
             .sandbox = session_tools.sandbox.procs_switch(),
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
-                roots_file.len == 0 and !has_roots_file(io, &roots_paths),
+                roots_file.len == 0 and !has_roots_file(io, protected),
         });
-        if (session_tools.harness.shells()) |shells| shells.set_protected_file(roots_paths[4]);
         const roots = &session_tools.harness.library_roots;
         roots.options.command_file = command_file;
         roots.configure(roots_file, inputs.tree_trusted);
+    }
+
+    const ProtectedRoots = [7][]const u8;
+    const ROOTS_FOLDER_INDEX = 5;
+
+    /// True when every shell protects the roots file at `setting` from its start: a startup
+    /// roots file with the same name and target, or a regular file in `.ymir/roots.d` with
+    /// one link. Then no shell started before a settings switch can change it.
+    fn allows_roots_file(
+        session_tools: *const SessionTools,
+        arena: std.mem.Allocator,
+        io: std.Io,
+        roots: PolicyGate.Roots,
+        setting: []const u8,
+    ) error{OutOfMemory}!bool {
+        if (setting.len == 0) return true;
+        const profile = session_tools.profiles[0] orelse return true;
+        const targets = profile.read_only_targets;
+        std.debug.assert(targets.len == session_tools.protected_roots.len);
+        const named = try paths.tool_path(arena, roots.workspace, roots.home, setting);
+        const real = paths.real_path(arena, io, named) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        for (session_tools.protected_roots, targets) |file, target| {
+            if (file.len == 0 or target.len == 0) continue;
+            if (paths.equal(.native, file, named) and paths.equal(.native, target, real))
+                return true;
+        }
+        const folder = session_tools.protected_roots[ROOTS_FOLDER_INDEX];
+        const folder_target = targets[ROOTS_FOLDER_INDEX];
+        if (folder_target.len == 0) return false;
+        if (!paths.is_inside(.native, named, folder)) return false;
+        if (!paths.is_inside(.native, real, folder_target)) return false;
+        const stat = std.Io.Dir.cwd().statFile(io, named, .{ .follow_symlinks = false }) catch
+            return false;
+        // A second hard link could live outside the protected folder.
+        return stat.kind == .file and stat.nlink == 1;
     }
 
     fn has_roots_file(io: std.Io, files_to_protect: []const []const u8) bool {
@@ -3805,6 +3870,7 @@ test "runner process: settings write and clear switch the live roots file" {
     try tmp.dir.createDirPath(io, "project/default");
     try tmp.dir.createDirPath(io, "project/alternate");
     try tmp.dir.createDirPath(io, "home/.ymir");
+    try tmp.dir.createDirPath(io, "project/.ymir/roots.d");
     const default_bytes = "from the default roots file\n";
     const alternate_bytes = "from the configured roots file\n";
     try tmp.dir.writeFile(io, .{ .sub_path = "project/default/data.txt", .data = default_bytes });
@@ -3817,8 +3883,14 @@ test "runner process: settings write and clear switch the live roots file" {
         .data = "{\"roots\":{\"fixture\":\"default\"}}",
     });
     try tmp.dir.symLink(io, "../default-roots.json", "home/.ymir/roots.json", .{});
-    const configured_file = try std.fs.path.join(arena, &.{ root, "alternate-roots.json" });
+    const configured_name = ".ymir/roots.d/alternate.json";
+    const configured_file = try std.fs.path.join(arena, &.{ root, configured_name });
     const original_config = "{\"roots\":{\"fixture\":\"alternate\"}}";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/" ++ configured_name,
+        .data = original_config,
+    });
+    // The shells did not protect this file at start: a live switch to it is refused.
     try tmp.dir.writeFile(io, .{
         .sub_path = "project/alternate-roots.json",
         .data = original_config,
@@ -3891,6 +3963,7 @@ test "runner process: settings write and clear switch the live roots file" {
         .models = &models,
         .section_on = false,
         .catalog = &catalog,
+        .session_tools = &session_tools,
     };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -3921,13 +3994,28 @@ test "runner process: settings write and clear switch the live roots file" {
     };
     const stop: std.atomic.Value(bool) = .init(false);
     const bash_args =
-        \\{"command":"file=alternate-roots.json; printf ' ' >> \"$file\"","timeout":5}
+        \\{"command":"file=.ymir/roots.d/alternate.json; printf ' ' >> \"$file\"","timeout":5}
     ;
+    const unprotected_file = try std.fs.path.join(arena, &.{ root, "alternate-roots.json" });
+    const refused_offset = out.written().len;
+    try runner.handle_line(try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"settings/write\",\"params\":" ++
+            "{{\"session\":\"s_1\",\"scope\":\"project\",\"key\":\"roots_file\"," ++
+            "\"value\":{f}}}}}",
+        .{std.json.fmt(unprotected_file, .{})},
+    ));
+    const refused = out.written()[refused_offset..];
+    errdefer std.debug.print("refused write: {s}\n", .{refused});
+    try testing.expect(std.mem.find(u8, refused, "\"error\":") != null);
+    try testing.expect(std.mem.find(u8, refused, ".ymir/roots.d") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "project/local.json", .{}));
     for (values, expected_bytes, expected_writes, 0..) |value, expected, expected_write, index| {
         if (index == 1 and shell_effect) {
-            const command = "touch ready; for ((i=0;i<200;i++)); do " ++
-                "if [ -e release ]; then file=alternate-roots.json; " ++
-                "printf 'old shell' >> \"$file\"; break; fi; sleep .05; done";
+            // `set -m` puts the loop in its own process group: it outlives the job's shell.
+            const command = "set -m; (for ((i=0;i<200;i++)); do " ++
+                "if [ -e release ]; then file=.ymir/roots.d/alternate.json; " ++
+                "printf 'old shell' >> \"$file\"; touch attempted; break; fi; " ++
+                "sleep .05; done) & touch ready";
             const args = try std.json.Stringify.valueAlloc(arena, .{
                 .background = true,
                 .command = command,
@@ -3945,7 +4033,6 @@ test "runner process: settings write and clear switch the live roots file" {
                 break true;
             } else false;
             try testing.expect(ready);
-            try testing.expect(harness.shells().?.jobs_running());
         }
         if (value) |json| {
             const offset = out.written().len;
@@ -3959,19 +4046,25 @@ test "runner process: settings write and clear switch the live roots file" {
             try testing.expect(std.mem.find(u8, out.written()[offset..], "\"result\":") != null);
         }
         if (index == 1 and shell_effect) {
-            const retired = !harness.shells().?.jobs_running();
             try tmp.dir.writeFile(io, .{ .sub_path = "project/release", .data = "" });
-            const job_args = "{\"job\":1,\"wait\":5}";
-            const ended = harness.run(arena, .bash, job_args, false, &stop, .script);
-            try testing.expect(retired);
-            try testing.expect(ended.failed);
+            const attempted = for (0..500) |_| {
+                tmp.dir.access(io, "project/attempted", .{}) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        try io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break true;
+            } else false;
+            try testing.expect(attempted);
             const after_switch = try tmp.dir.readFileAlloc(
                 io,
-                "project/alternate-roots.json",
+                "project/" ++ configured_name,
                 arena,
                 .limited(128),
             );
-            try testing.expectEqualStrings(original_config ++ " ", after_switch);
+            try testing.expectEqualStrings(original_config, after_switch);
         }
         const read = harness.run(
             arena,
@@ -3992,17 +4085,14 @@ test "runner process: settings write and clear switch the live roots file" {
                 "Bash after settings step {d}: {s}\n",
                 .{ index, result.text },
             );
-            try testing.expectEqual(index == 1, result.failed);
+            try testing.expect(result.failed);
             const bytes = try tmp.dir.readFileAlloc(
                 io,
-                "project/alternate-roots.json",
+                "project/" ++ configured_name,
                 arena,
                 .limited(128),
             );
-            try testing.expectEqualStrings(if (index < 2)
-                original_config ++ " "
-            else
-                original_config ++ "  ", bytes);
+            try testing.expectEqualStrings(original_config, bytes);
         }
     }
 }
