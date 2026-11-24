@@ -1290,6 +1290,7 @@ fn walk_until(
                 if (kept.excluded(path)) continue;
                 forced = glob_matches(kept.glob, path);
             }
+            if (!forced and is_hidden(name)) continue;
             if (!forced and ruled and ignore.ignored_by(
                 here,
                 try join_relative(arena, from_top, name),
@@ -1368,7 +1369,7 @@ fn search_files(
     var result: Walk = .{ .truncated = found.truncated, .backend = found.backend };
     try result.files.ensureTotalCapacity(arena, found.paths.len);
     for (found.paths) |path| {
-        if (in_skipped_folder(path)) continue;
+        if (walk_leaves_out(path)) continue;
         result.files.appendAssumeCapacity(path);
     }
     std.mem.sort([]const u8, result.files.items, {}, walk_order);
@@ -1424,7 +1425,7 @@ fn fff_covered(
     // The index holds each path once: a count equal to the walk's means the same set.
     var kept: usize = 0;
     for (indexed) |file| {
-        if (in_skipped_folder(file.path)) continue;
+        if (walk_leaves_out(file.path)) continue;
         if (!walked.contains(file.path)) return false;
         kept += 1;
         if (file.binary and !grep_skips(io, try std.fs.path.join(arena, &.{ start, file.path })))
@@ -1479,7 +1480,7 @@ pub fn ranked_files(
             if (!try fff_covers(arena, io, searcher, root, root, search.stop)) break :covered;
             var kept: std.ArrayList([]const u8) = try .initCapacity(arena, paths.len);
             for (paths) |path| {
-                if (!in_skipped_folder(path)) kept.appendAssumeCapacity(path);
+                if (!walk_leaves_out(path)) kept.appendAssumeCapacity(path);
             }
             return .{
                 .paths = try plain_files(arena, io, root, kept.items, search.stop),
@@ -1521,15 +1522,22 @@ fn plain_files(
     return kept.items;
 }
 
-/// A folder of `relative` (a file path with `/` separators) is one a walk never enters.
-fn in_skipped_folder(relative: []const u8) bool {
+/// A walk never lists `relative` (a file path with `/` separators): its name is hidden, or a
+/// folder on its path is one a walk never enters.
+fn walk_leaves_out(relative: []const u8) bool {
     var parts = std.mem.splitScalar(u8, relative, '/');
     while (parts.next()) |part| {
         // The last part is the file.
-        if (parts.index == null) return false;
+        if (parts.index == null) return is_hidden(part);
         if (skipped_folder(part)) return true;
     }
     return false;
+}
+
+/// A name with a leading dot. A walk leaves such files out, as rg does without `--hidden`; the
+/// reference walk does the same (a0301b53d:src/harness/search_walk.odin:24, 319).
+fn is_hidden(name: []const u8) bool {
+    return name.len > 0 and name[0] == '.';
 }
 
 /// The order of grep's files and find's paths: by part, so `a/b` comes before `a-b` (`/` sorts
@@ -3997,7 +4005,8 @@ test "harness files: grep and find give the walk's answer from fff and from rg" 
         ) else try fixture.search(grep, call.args, false);
         walk_text.* = result.text;
     }
-    try testing.expectEqualStrings("README.md:1:no main here\nsrc/.dot:1:main\nsrc/a.zig:1:fn " ++
+    // src/.dot is hidden: no walk lists it.
+    try testing.expectEqualStrings("README.md:1:no main here\nsrc/a.zig:1:fn " ++
         "main() void {}\nsrc/a.zig:2:const x = main;\nsrc/b.txt:1:main here\nsrc/deep/d.zig:1:" ++
         "pub fn main() void {}\n", walk_texts[0]);
     // Neither rg nor fff here: the walk's answer above is all this test checks.
@@ -4557,10 +4566,11 @@ test "harness files: a backend's files get the walk's order and folder rules" {
     try testing.expectEqualStrings("src/c.zig", files[3]);
     try testing.expectEqualStrings("src/b/c.zig", files[4]);
     try testing.expectEqualStrings("src/deep/d.zig", files[5]);
-    try testing.expect(in_skipped_folder(".git/config"));
-    try testing.expect(in_skipped_folder("src/node_modules/x.js"));
-    try testing.expect(!in_skipped_folder(".env"));
-    try testing.expect(!in_skipped_folder("src/a.zig"));
+    try testing.expect(walk_leaves_out(".git/config"));
+    try testing.expect(walk_leaves_out("src/node_modules/x.js"));
+    try testing.expect(walk_leaves_out(".env"));
+    try testing.expect(walk_leaves_out("src/.env"));
+    try testing.expect(!walk_leaves_out("src/a.zig"));
 }
 
 test "harness files: grep rows carry a role and an enclosing definition, find and ls group their names" {
@@ -4871,13 +4881,13 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
         .{
             .find = true,
             .args = "{\"pattern\":\"!*.log\"}",
-            .text = "summary: 3 files in 2 folders\n\"./\"[1]: .gitignore\n" ++
-                "\"src/\"[2]: .env,main.zig\n",
+            .text = "summary: 1 file in 1 folder\n\"src/\"[1]: main.zig\n",
         },
         .{
             .find = true,
             .args = "{\"pattern\":\"!src\"}",
-            .text = "summary: 1 file in 1 folder\n\"./\"[1]: .gitignore\n",
+            .text = "No files. find skips hidden and ignored folders; here it skipped .hidden/, " ++
+                ".ymir/, build/. List one with tools.ls{path=\".hidden\"} or read a direct path.",
         },
         .{
             .find = false,
@@ -4896,7 +4906,18 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
         .{
             .find = false,
             .args = "{\"pattern\":\"word\",\"expand\":\"none\"}",
-            .text = "src/.env:1:word\nsrc/main.zig:1:word\n",
+            .text = "src/main.zig:1:word\n",
+        },
+        // A hidden start folder or file is searched; a hidden name under it stays out.
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"path\":\".ymir\",\"expand\":\"none\"}",
+            .text = ".ymir/local/project.json:1:word\n.ymir/settings.json:1:word\n",
+        },
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"path\":\"src/.env\",\"expand\":\"none\"}",
+            .text = "1:word\n",
         },
     };
     for (cases) |case| {
