@@ -13,6 +13,7 @@ const helpers_module = @import("../codemode/helpers.zig");
 const clock_module = @import("../clock.zig");
 const store = @import("../store/store.zig");
 const db_module = @import("../workers/db.zig");
+const NoteSources = @import("note_sources.zig");
 const Bell = @import("../workers/bell.zig");
 const Bus = @import("../workers/bus.zig");
 const requests = @import("../workers/requests.zig");
@@ -1429,7 +1430,7 @@ const WaitArgs = struct { ids: ?std.json.Value = null, mail: bool = false, secon
 /// wait{ids, seconds?}: waits for each run (id or name) to end, `seconds` each (30 by
 /// default), and gives {[id]={id, state, status, text}}. Mail that comes while it waits
 /// ends the wait: `notice` says so and the later runs get their state without a wait.
-/// wait{mail=true, seconds?, call?} or no ids: the first mail (or the reply to call
+/// wait{mail=true, seconds?, call?} or no ids: the unread mail (or the reply to call
 /// `call`), taken; when none comes in time, its outcome is timeout: nil and the text.
 /// A stop of the codemode run (the user's Stop, the script time limit) ends the wait
 /// within one slice.
@@ -3700,20 +3701,20 @@ fn wait_mail(
     const deadline = coordination.clock.wall_ms() + wait_ms;
     while (true) {
         if (try coordination.steer_pending()) return .{ .text = STEER_NOTE, .failed = true };
-        var mail: ?db_module.Mail = null;
-        if (call != 0) {
-            mail = try db_module.reply_take(coordination.db, gpa, call);
-        } else {
+        if (call == 0) {
+            // All the unread mail, as the next request would give it: the host's notices
+            // without a mail head.
             const mails = try db_module.mail_take(
                 coordination.db,
-                gpa,
+                arena,
                 coordination.coordinator.caller.id,
-                1,
+                NoteSources.MAIL_MAX,
             );
-            defer gpa.free(mails);
-            if (mails.len > 0) mail = mails[0];
-        }
-        if (mail) |*got| {
+            if (mails.len > 0) return .{
+                .text = try NoteSources.mail_delivery(arena, coordination.io, mails),
+            };
+        } else if (try db_module.reply_take(coordination.db, gpa, call)) |reply| {
+            var got = reply;
             defer got.deinit(gpa);
             var text: std.Io.Writer.Allocating = .init(arena);
             got.write_prompt(&text.writer) catch return error.OutOfMemory;
@@ -5440,6 +5441,63 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
     );
     const reviewed_text = "yw_reviewed" ++ line ++ review_line ++ "\n\nall done\n";
     try testing.expectEqualStrings(reviewed_text, reviewed.text);
+}
+
+test "runner coordination: wait{mail=true} takes all the unread mail; a host notice has no mail head" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_w", .session = "s_1", .cwd = "/p", .policy = "" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const notice_text = "[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\nall done";
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = "yw_w",
+        .text = notice_text,
+    }, 1000);
+    const second = try db_module.mail_send(coordination.db, .{
+        .sender = "sup:s_1",
+        .recipient = "yw_w",
+        .text = "and the docs",
+    }, 1001);
+    const waited = try Coordination.helper_call(
+        &coordination,
+        arena_state.allocator(),
+        .wait,
+        "{\"mail\":true,\"seconds\":0}",
+        &stop,
+    );
+    var expected_buffer: [256]u8 = undefined;
+    const expected = try std.mem.print(
+        &expected_buffer,
+        notice_text ++ "\n\n#{d} from sup:s_1:\nand the docs",
+        .{second},
+    );
+    try testing.expectEqualStrings(expected, waited.text);
 }
 
 test "worker status: the run's line, next, cleanup and worktree; a wait that times out says so" {

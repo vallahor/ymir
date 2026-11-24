@@ -192,7 +192,7 @@ fn take_steers(context: *anyopaque, arena: Allocator) Allocator.Error![]const []
 }
 
 /// The most mail one delivery takes.
-const MAIL_MAX = 64;
+pub const MAIL_MAX = 64;
 /// The longest oracle handler id that `take_mail` reads.
 const HANDLER_BYTES_MAX = 128;
 
