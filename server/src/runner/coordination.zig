@@ -1107,21 +1107,41 @@ fn worker_start(
     if (plan_id != 0 or object.contains("step")) {
         coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
     }
-    if (object.get("skills")) |skills| {
-        const names = skills == .array and for (skills.array.items) |item| {
-            if (item != .string) break false;
-        } else true;
-        if (!names) return .{
-            .text = "worker start: skills must be an array of skill names",
+    if (object.get("skills")) |skills| if (skills != .null) {
+        if (try skill_names_problem(coordination, arena, skills)) |problem| return .{
+            .text = try arena.print("worker start: {s}", .{problem}),
             .failed = true,
         };
-    }
+    };
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{ "task", "name", "step", "of", "model", "effort", "worktree", "group", "scout", "scout_skip", "lessons" }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
     const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});
     return coordination.coordinator.worker_start(arena, payload, options);
+}
+
+/// A skills field names only skills the user selected. The new worker inherits every selected
+/// skill, dormant (`SkillSession.inherited`), so the named ones reach it with the others.
+fn skill_names_problem(
+    coordination: *Coordination,
+    arena: Allocator,
+    skills: std.json.Value,
+) Allocator.Error!?[]const u8 {
+    const shape = "skills must be an array of skill names";
+    if (skills != .array) return shape;
+    if (skills.array.items.len > planner.STEP_SKILLS_MAX) {
+        return try arena.print("skills: at most {d} names", .{planner.STEP_SKILLS_MAX});
+    }
+    for (skills.array.items) |item| {
+        if (item != .string) return shape;
+        const session = coordination.coordinator.skills orelse return try arena.print(
+            "no skill {f}. Close names: none installed",
+            .{std.json.fmt(item.string, .{})},
+        );
+        if (try session.name_problem(arena, item.string)) |problem| return problem;
+    }
+    return null;
 }
 
 /// The worker argument reader reports the token's position in the compact tool arguments.
@@ -5051,6 +5071,113 @@ test "runner coordination: start{} writes a request row and gets the host's repl
     defer stored.deinit(gpa);
     try testing.expectEqual(.xhigh, stored.thinking);
     try testing.expectEqual(.worker_start, stored.thinking_from);
+}
+
+test "runner coordination: worker start names only selected skills; the worker inherits them" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var host: TestHost = .{ .db = try store.open(
+        .project,
+        project_db,
+        .read_write,
+        &refusal,
+    ), .bell = try Bell.open(io) };
+    defer host.db.close();
+    defer host.bell.close(io);
+    try db_module.bell_put(host.db, host.bell.port(), requests.SCHEDULER_BELL, own_pid());
+    host.scheduler = .init(gpa, host.db, system_clock.clock(), .{
+        .runners = .{ .context = &host.context, .vtable = &.{
+            .spawn = TestHost.spawn,
+            .kill = TestHost.kill,
+        } },
+        .preparer = .{ .context = &host.context, .begin_fn = TestHost.begin },
+        .ring = .{ .context = &host, .ring_fn = TestHost.ring },
+    });
+    defer host.scheduler.deinit();
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+        .reply_timeout_ms = 10_000,
+    });
+    defer coordination.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const entries = [_]@import("skills.zig").Entry{
+        .{
+            .info = .{ .name = "other", .path = "/s/o", .on = true },
+            .hidden = false,
+            .sub = false,
+        },
+        .{
+            .info = .{ .name = "sample", .path = "/s/s", .on = true },
+            .hidden = false,
+            .sub = false,
+        },
+    };
+    var session: @import("skill_session.zig") = .init(gpa, io, &entries);
+    defer session.deinit();
+    coordination.coordinator.skills = &session;
+    // The user selects sample; other stays unselected.
+    try testing.expect(!(try session.call(arena.allocator(), "{\"select\":\"sample\"}")).failed);
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const thread = try std.Thread.spawn(.{}, TestHost.serve, .{&host});
+    var joined = false;
+    defer if (!joined) {
+        host.stop.store(true, .release);
+        thread.join();
+    };
+    const result = try codemode.run(gpa, arena.allocator(), tools_catalog,
+        \\local function e(s) local _, err = pcall(tools.worker, {action='start', task='t',
+        \\  scout_skip='p', skills=s}) return tostring(err) end
+        \\local r = {e({'simple'}), e({'other'}), e({'a', 'b', 'c', 'd', 'e'}), e({1}), e('x')}
+        \\r[6] = tools.worker{action='start', task='t', name='w', scout_skip='p',
+        \\  skills={' sample', 'sample'}}
+        \\return table.concat(r, '\n')
+    , .{ .stop = &stop });
+    host.stop.store(true, .release);
+    thread.join();
+    joined = true;
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings(
+        "worker start: no skill \"simple\". Close names: sample\n" ++
+            "worker start: skill other is not selected by the user; plan and worker " ++
+            "metadata cannot select it\n" ++
+            "worker start: skills: at most 4 names\n" ++
+            "worker start: skills must be an array of skill names\n" ++
+            "worker start: skills must be an array of skill names\n",
+        result.text[0 .. std.mem.findLast(u8, result.text, "\n").? + 1],
+    );
+    // Only the started worker reaches the scheduler: it inherits the selected skill, dormant.
+    try testing.expectEqual(@as(usize, 1), host.scheduler.actor.entries.items.len);
+    const run = host.scheduler.actor.get(0);
+    try testing.expectEqualStrings("w", run.name);
+    try testing.expectEqualStrings("sample", run.skills);
 }
 
 test "runner coordination: done{} gives git facts and red-green evidence to the model" {

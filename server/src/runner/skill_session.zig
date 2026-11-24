@@ -366,6 +366,29 @@ pub fn inherited(session: *SkillSession, arena: Allocator) Allocator.Error![]con
     return out.items;
 }
 
+/// Why a skills field cannot name `raw`: no skill has the name, or the user did not select it.
+/// Null: the user selected it, loaded or dormant.
+pub fn name_problem(
+    session: *SkillSession,
+    arena: Allocator,
+    raw: []const u8,
+) Allocator.Error!?[]const u8 {
+    session.mutex.lockUncancelable(session.io);
+    defer session.mutex.unlock(session.io);
+    const name = std.mem.trim(u8, raw, " \t\r\n\x0b\x0c");
+    const entry = session.find(name) orelse return try arena.print(
+        "no skill {f}. Close names: {s}",
+        .{ std.json.fmt(raw, .{}), try session.close_names(arena, raw) },
+    );
+    if (session.lookup(entry.info.name)) |index| {
+        if (session.names.items[@backingInt(index)].selected) return null;
+    }
+    return try arena.print(
+        "skill {s} is not selected by the user; plan and worker metadata cannot select it",
+        .{entry.info.name},
+    );
+}
+
 /// A new worker inherits authorization, not text. A resumed worker keeps its history.
 pub fn inherit(session: *SkillSession, arena: Allocator, names: []const u8) ChangeError!void {
     session.mutex.lockUncancelable(session.io);
