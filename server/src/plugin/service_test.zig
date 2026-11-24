@@ -158,6 +158,7 @@ fn credential_get(context: *const anyopaque, name: []const u8) ?[]const u8 {
 const Route = enum {
     ok,
     s404,
+    setup,
     fail,
     timeout,
     limit,
@@ -281,6 +282,7 @@ const Fixture = struct {
                 .body = path,
             },
             .s404 => .{ .status = 404, .body = path },
+            .setup => error.Setup,
             .fail => error.Transport,
             .timeout => error.Timeout,
             .limit => error.Limit,
@@ -544,6 +546,12 @@ const CASES = [_]Case{
         .name = "a transport failure on request 2 of 3",
         .args = http(get("/ok") ++ "," ++ get("/fail") ++ "," ++ get("/ok")),
         .text = Failure.transport.text(),
+        .sends = 2,
+    },
+    .{
+        .name = "a transport setup failure on request 2 of 3",
+        .args = http(get("/ok") ++ "," ++ get("/setup") ++ "," ++ get("/ok")),
+        .text = "plugin service: service transport setup failed",
         .sends = 2,
     },
     .{

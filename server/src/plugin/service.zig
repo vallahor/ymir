@@ -38,11 +38,15 @@ pub const Failure = enum {
     /// The `key_env` variable is not set or is empty.
     no_credential,
     invalid_credential,
+    /// The descriptor's base is not one exact HTTP(S) origin; nothing was sent.
+    invalid_origin,
     /// The envelope failed a check; nothing was sent.
     invalid_request,
     websocket_unavailable,
     cancelled,
     timeout,
+    /// The transport could not build a request before any byte went out.
+    transport_setup,
     transport,
     /// A response body, all bodies or the response callback input is over 1 MiB.
     response_limit,
@@ -54,10 +58,12 @@ pub const Failure = enum {
             .request_transform => "plugin service request transform failed",
             .no_credential => "plugin service credential is not configured",
             .invalid_credential => "plugin service: invalid service credential",
+            .invalid_origin => "plugin service: invalid service origin",
             .invalid_request => "plugin service: invalid service request",
             .websocket_unavailable => "plugin service: service websocket unavailable",
             .cancelled => "plugin service: service cancelled",
             .timeout => "plugin service: service timeout",
+            .transport_setup => "plugin service: service transport setup failed",
             .transport => "plugin service: service transport failed",
             .response_limit => "plugin service: service response limit exceeded",
             .response_transform => "plugin service response transform failed",
@@ -116,7 +122,8 @@ pub const Transport = struct {
     context: *anyopaque,
     send_fn: *const fn (context: *anyopaque, arena: Allocator, send: Send) Error!Response,
 
-    pub const Error = error{ OutOfMemory, Transport, Timeout, Limit };
+    /// `Setup`: the request could not be built, before any byte went out.
+    pub const Error = error{ OutOfMemory, Setup, Transport, Timeout, Limit };
 
     pub fn send(transport: Transport, arena: Allocator, request: Send) Error!Response {
         return transport.send_fn(transport.context, arena, request);
@@ -505,6 +512,7 @@ pub fn call(
         return failed(.request_transform);
     const secret = services.credentials.get(service.key_env) orelse "";
     if (secret.len == 0) return failed(.no_credential);
+    const origin = origin_of(service.base) orelse return failed(.invalid_origin);
     check_credential(secret) catch return failed(.invalid_credential);
     const envelope = switch (try parse_envelope(arena, built.text)) {
         .envelope => |envelope| envelope,
@@ -518,14 +526,15 @@ pub fn call(
         if (stopped(stop)) return failed(.cancelled);
         response.* = services.transport.send(arena, .{
             .method = request.method,
-            .origin = service.base,
-            .url = try std.mem.concat(arena, u8, &.{ service.base, request.path }),
+            .origin = origin,
+            .url = try std.mem.concat(arena, u8, &.{ origin, request.path }),
             .headers = request.headers,
             .body = request.body,
             .authorization = authorization,
             .timeout_ms = envelope.timeout_ms,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Setup => return failed(.transport_setup),
             error.Transport => return failed(.transport),
             error.Timeout => return failed(.timeout),
             error.Limit => return failed(.response_limit),
@@ -629,7 +638,7 @@ pub const HttpTransport = struct {
         };
         const uri = std.Uri.parse(request.url) catch {
             client.connection_pool.release(connection, io);
-            return error.Transport;
+            return error.Setup;
         };
         var extra: [HEADERS_MAX]std.http.Header = undefined;
         assert(request.headers.len <= HEADERS_MAX);
@@ -656,8 +665,9 @@ pub const HttpTransport = struct {
             .extra_headers = extra[0..request.headers.len],
             .connection = connection,
         }) catch {
+            // With a connection given, only the URI scheme or the CA bundle load can fail.
             client.connection_pool.release(connection, io);
-            return error.Transport;
+            return error.Setup;
         };
         abort.attach(io, connection.stream_reader.stream);
         defer {
@@ -828,6 +838,25 @@ test "plugin service: a WebSocket operation is refused" {
     try expect_refused(
         "{\"kind\":\"websocket\",\"path\":\"/events\",\"messages\":[],\"receive\":1}",
     );
+}
+
+test "plugin service: a base that is not one exact origin fails before any send" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var plugin: FakeService = .{ .envelope = TWO_GETS };
+    var transport: FakeTransport = .{ .statuses = &.{ 200, 200 } };
+    const credentials: FakeCredentials = .{ .value = "k1" };
+    const outcome = try call(
+        arena.allocator(),
+        plugin.plugin(),
+        "t",
+        .{ .base = "ftp://h", .key_env = "KEY" },
+        "{}",
+        .{ .transport = transport.transport(), .credentials = credentials.credentials() },
+        null,
+    );
+    try testing.expect(outcome.is_error and transport.sent == 0);
+    try testing.expectEqualStrings("plugin service: invalid service origin", outcome.text);
 }
 
 test "plugin service: a credential with a space or a control byte is refused" {
