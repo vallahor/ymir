@@ -3883,6 +3883,21 @@ test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then
         PROVIDER_END_NEXT });
 }
 
+test "runner process: a dead provider fails the worker at once with libcurl's text; no retry" {
+    try test_worker_provider_end(.{
+        .reply = null,
+        .cause = .provider,
+        .status = 0,
+        .text = "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+            "server [transient: gave up after 4 retries]",
+        .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+            "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+            "server [transient: gave up after 4 retries]) · cause provider\n" ++
+            PROVIDER_END_USAGE ++ "30 s active" ++ PROVIDER_END_COST ++
+            "\n\nStatus: failed: provider (provider)\n" ++ PROVIDER_END_NEXT,
+    });
+}
+
 const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
 const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
     "(excludes summaries and keepwarm)";
@@ -3905,8 +3920,12 @@ test "runner process: the receiver tells the parent of a quota end and does not 
 }
 
 const WorkerProviderCase = struct {
-    reply: @import("../providers/fake.zig").Reply,
+    /// Null: no server listens on the provider's port.
+    reply: ?@import("../providers/fake.zig").Reply,
     cause: worker_run_module.EndCause,
+    /// The status and text of a transient end, with the port as `@`.
+    status: u16 = 503,
+    text: []const u8 = "HTTP 503: busy [transient: gave up after 4 retries]",
     delays: []const i64 = &.{},
     reset_ms: i64 = 0,
     /// The end notice the parent gets after the last attempt.
@@ -3924,9 +3943,12 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     const io = testing.io;
     const Scheduler = @import("../workers/scheduler.zig");
     const Server = @import("../providers/fake.zig").Server;
-    const requests_per_turn: u32 = if (case.cause == .quota) 1 else 5;
+    const requests_per_turn: u32 = if (case.reply == null)
+        0
+    else if (case.cause == .quota) 1 else 5;
     const all_requests = requests_per_turn * (case.delays.len + 1);
-    var replies: [15]@import("../providers/fake.zig").Reply = @splat(case.reply);
+    var replies: [15]@import("../providers/fake.zig").Reply = undefined;
+    for (&replies) |*reply| reply.* = case.reply orelse break;
     var server = try Server.init(io, 0, replies[0..all_requests]);
     defer server.deinit(io, gpa);
     var serving = try io.concurrent(Server.serve, .{ &server, io, gpa });
@@ -3935,9 +3957,16 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
         else => |other| @panic(@errorName(other)),
     };
     var url: [64]u8 = undefined;
+    var port = server.port;
+    if (case.reply == null) {
+        // A port that was free a moment ago: nothing listens there.
+        var gone = try Server.init(io, 0, &.{});
+        port = gone.port;
+        gone.deinit(io, gpa);
+    }
     const descriptor: descriptor_module.Descriptor = .{
         .id = "fake",
-        .base_url = server.url(&url),
+        .base_url = try std.mem.print(&url, "http://127.0.0.1:{d}/v1", .{port}),
         .auth = .bearer,
         .wire = .chat,
     };
@@ -3968,7 +3997,7 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
         try testing.expectEqual(attempt + 1, worker.attempts);
         // Each attempt is a new runner whose turn calls the provider again.
         try testing.expectEqual(attempt + 1, runners.spawned);
-        try test_worker_provider_turn(&scheduler, index, &descriptor, &clock, root, case);
+        try test_worker_provider_turn(&scheduler, index, &descriptor, &clock, root, case, port);
         try testing.expectEqual(requests_per_turn * (attempt + 1), fake_served(&server, io));
         try testing.expectEqual(.failed, worker.state);
         try testing.expectEqual(case.cause, worker.cause);
@@ -3998,15 +4027,30 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     // The time left to a quota reset comes from the system clock: the test leaves it out.
     var shown: std.ArrayList(u8) = .empty;
     defer shown.deinit(gpa);
-    const text = mails[0].text;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const text = try test_transfer_text(arena_state.allocator(), mails[0].text, port);
     if (std.mem.find(u8, text, " (in ")) |at| {
         const close = std.mem.findScalarPos(u8, text, at, ')') orelse return error.NoClose;
         try shown.appendSlice(gpa, text[0..at]);
         try shown.appendSlice(gpa, text[close + 1 ..]);
     } else try shown.appendSlice(gpa, text);
     try testing.expectEqualStrings(case.notice, shown.items);
+    if (all_requests == 0) return;
     try serving.await(io);
     try testing.expectEqual(all_requests, server.served);
+}
+
+/// `text` with the port as `@` and the milliseconds of a connect failure as 0: both differ
+/// from run to run.
+fn test_transfer_text(arena: std.mem.Allocator, text: []const u8, port: u16) ![]const u8 {
+    const port_text = try arena.print("127.0.0.1:{d} ", .{port});
+    const ported = try std.mem.replaceOwned(u8, arena, text, port_text, "127.0.0.1:@ ");
+    const after = std.mem.find(u8, ported, " after ") orelse return ported;
+    const digits_end = std.mem.findNonePos(u8, ported, after + " after ".len, "0123456789") orelse
+        return ported;
+    if (!std.mem.startsWith(u8, ported[digits_end..], " ms:")) return ported;
+    return arena.print("{s}0{s}", .{ ported[0 .. after + " after ".len], ported[digits_end..] });
 }
 
 /// The requests the fake provider took so far.
@@ -4037,6 +4081,7 @@ fn test_worker_provider_turn(
     clock: *@import("../clock.zig").FakeClock,
     root: []const u8,
     case: WorkerProviderCase,
+    port: u16,
 ) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -4092,12 +4137,12 @@ fn test_worker_provider_turn(
         try testing.expect(std.mem.startsWith(u8, line.text, "HTTP 429: busy [quota:"));
     } else {
         try testing.expectEqual(.transient, ended.class);
-        try testing.expectEqual(503, ended.status);
+        try testing.expectEqual(case.status, ended.status);
         try testing.expectEqual(4, ended.tried);
         try testing.expect(ended.exhausted);
         try testing.expectEqualStrings(
-            "HTTP 503: busy [transient: gave up after 4 retries]",
-            line.text,
+            case.text,
+            try test_transfer_text(arena_state.allocator(), line.text, port),
         );
     }
     scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{

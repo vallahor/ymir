@@ -785,7 +785,13 @@ fn attempt(
                 error.Timeout => .timeout,
                 else => if (times.lookup_failed) .resolve else .connect,
             };
-            return transport_failure(arena, "connect", err);
+            const target: Target = .of(client, uri);
+            return transport_failure(arena, .connect, err, .{
+                .host = target.host(),
+                .port = target.port,
+                .ms = elapsed(io, attempt_start) / std.time.ns_per_ms,
+                .lookup_failed = times.lookup_failed,
+            });
         },
     };
     if (!times.reused) {
@@ -818,7 +824,14 @@ fn attempt(
         client.connection_pool.release(connection, io);
         return switch (err) {
             error.Canceled => error.Canceled,
-            else => transport_failure(arena, "connect", err),
+            else => {
+                const target: Target = .of(client, uri);
+                return transport_failure(arena, .connect, err, .{
+                    .host = target.host(),
+                    .port = target.port,
+                    .ms = elapsed(io, attempt_start) / std.time.ns_per_ms,
+                });
+            },
         };
     };
     // Redirects are not allowed: the request keeps this connection to the end.
@@ -835,7 +848,7 @@ fn attempt(
     http_request.sendBodyComplete(body) catch |err| {
         if (abort.is_set()) return cancel_early(sink, outcome);
         http.rc = .send;
-        return transport_failure(arena, "send", err);
+        return transport_failure(arena, .send, err, .{});
     };
     var redirect_buffer: [0]u8 = undefined;
     var response = http_request.receiveHead(&redirect_buffer) catch |err| {
@@ -844,10 +857,11 @@ fn attempt(
         return switch (err) {
             error.ReadFailed => transport_failure(
                 arena,
-                "receive",
+                .receive,
                 connection.getReadError() orelse error.ReadFailed,
+                .{},
             ),
-            else => transport_failure(arena, "receive", err),
+            else => transport_failure(arena, .receive, err, .{}),
         };
     };
     if (outcome.head_ns == 0) outcome.head_ns = elapsed(io, start);
@@ -891,8 +905,12 @@ fn attempt(
             error.ReadFailed => {
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
                 http.rc = .receive;
-                const cause = response.bodyErr() orelse error.ReadFailed;
-                return transport_failure(arena, "read", cause);
+                // Without a body error, the connection's read failed and keeps its error.
+                const cause: TransportError = if (response.bodyErr()) |body_error|
+                    body_error
+                else
+                    connection.getReadError() orelse error.ReadFailed;
+                return transport_failure(arena, .read, cause, .{});
             },
         };
         if (outcome.first_frame_ns == 0) outcome.first_frame_ns = @max(1, elapsed(io, start));
@@ -1349,18 +1367,150 @@ const TransportError = ConnectFailure || std.Io.Writer.Error ||
     std.http.Client.Request.ReceiveHeadError ||
     std.http.Client.Connection.ReadError || std.http.Reader.BodyError;
 
+/// The step of an attempt that failed.
+const Step = enum { connect, send, receive, read };
+
+/// Where a connect failed, for its text.
+const Place = struct {
+    host: []const u8 = "",
+    port: u16 = 0,
+    /// Milliseconds from the attempt's start to the failure.
+    ms: u64 = 0,
+    lookup_failed: bool = false,
+};
+
+/// The failure's class follows from its text, as an HTTP failure's does from its body.
 fn transport_failure(
     arena: std.mem.Allocator,
-    step: []const u8,
+    step: Step,
     err: TransportError,
+    place: Place,
 ) std.mem.Allocator.Error!Attempt {
+    const message = try transfer_text(arena, step, err, place);
     return .{ .failure = .{
-        .class = .transient,
-        .message = try arena.print("transport failure ({s}): {t}", .{ step, err }),
+        .class = try recover.classify(arena, 0, message, .{}),
+        .message = message,
     } };
 }
 
+/// The text of a transfer failure: libcurl's code and error-buffer words for the same failure
+/// (libcurl 8.23, the `curl: (N) why` form). The parent of a worker reads this text, and the
+/// worker's end cause and the retry class come from its words. A failure that libcurl words
+/// from its TLS library or its own parser details gets the code and the std error's name.
+fn transfer_text(
+    arena: std.mem.Allocator,
+    step: Step,
+    err: TransportError,
+    place: Place,
+) std.mem.Allocator.Error![]const u8 {
+    switch (step) {
+        .connect => {
+            if (place.lookup_failed)
+                return arena.print("curl: (6) Could not resolve host: {s}", .{place.host});
+            return switch (err) {
+                error.Timeout => arena.print(
+                    "curl: (28) Connection timed out after {d} milliseconds",
+                    .{place.ms},
+                ),
+                error.TlsInitializationFailed, error.CertificateBundleLoadFailure => arena.print(
+                    "curl: (35) TLS connect error: {t}",
+                    .{err},
+                ),
+                else => arena.print(
+                    "curl: (7) Failed to connect to {s}:{d} after {d} ms: " ++
+                        "Could not connect to server",
+                    .{ place.host, place.port, place.ms },
+                ),
+            };
+        },
+        .send, .receive, .read => return switch (err) {
+            error.HttpConnectionClosing,
+            error.HttpRequestTruncated,
+            => "curl: (52) Empty reply from server",
+            error.HttpChunkTruncated,
+            => "curl: (18) transfer closed with outstanding read data remaining",
+            error.HttpHeadersInvalid => "curl: (1) Received HTTP/0.9 when not allowed",
+            error.ConnectionResetByPeer => "curl: (56) Recv failure: Connection reset by peer",
+            else => arena.print("curl: (56) Recv failure: {t}", .{err}),
+        },
+    }
+}
+
 const testing = std.testing;
+
+test "providers transport: a transfer failure reads as libcurl's; the code gives the class" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct {
+        step: Step,
+        err: TransportError,
+        place: Place = .{},
+        text: []const u8,
+        class: types.FailClass = .transient,
+    };
+    const refused: Place = .{ .host = "127.0.0.1", .port = 9 };
+    const cases = [_]Case{
+        .{
+            .step = .connect,
+            .err = error.ConnectionRefused,
+            .place = refused,
+            .text = "curl: (7) Failed to connect to 127.0.0.1:9 after 0 ms: " ++
+                "Could not connect to server",
+        },
+        .{
+            .step = .connect,
+            .err = error.NetworkUnreachable,
+            .place = .{ .host = "api.example", .port = 443, .ms = 12 },
+            .text = "curl: (7) Failed to connect to api.example:443 after 12 ms: " ++
+                "Could not connect to server",
+        },
+        .{
+            .step = .connect,
+            .err = error.UnknownHostName,
+            .place = .{ .host = "nonexistent-host.invalid", .lookup_failed = true },
+            .text = "curl: (6) Could not resolve host: nonexistent-host.invalid",
+        },
+        .{
+            .step = .connect,
+            .err = error.Timeout,
+            .place = .{ .host = "10.255.255.1", .port = 80, .ms = 20001 },
+            .text = "curl: (28) Connection timed out after 20001 milliseconds",
+        },
+        .{
+            .step = .connect,
+            .err = error.TlsInitializationFailed,
+            .text = "curl: (35) TLS connect error: TlsInitializationFailed",
+        },
+        .{
+            .step = .receive,
+            .err = error.HttpConnectionClosing,
+            .text = "curl: (52) Empty reply from server",
+        },
+        .{
+            .step = .receive,
+            .err = error.ConnectionResetByPeer,
+            .text = "curl: (56) Recv failure: Connection reset by peer",
+        },
+        .{
+            .step = .read,
+            .err = error.HttpChunkTruncated,
+            .text = "curl: (18) transfer closed with outstanding read data remaining",
+        },
+        .{
+            .step = .receive,
+            .err = error.HttpHeadersInvalid,
+            .text = "curl: (1) Received HTTP/0.9 when not allowed",
+            .class = .permanent,
+        },
+    };
+    for (cases) |case| {
+        const failed = try transport_failure(arena, case.step, case.err, case.place);
+        try testing.expectEqualStrings(case.text, failed.failure.message);
+        try testing.expectEqual(case.class, failed.failure.class);
+        try testing.expectEqual(0, failed.failure.status);
+    }
+}
 
 /// A resolver that waits until `release`, then fails: a stalled system resolver.
 const StallResolver = struct {

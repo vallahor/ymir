@@ -85,6 +85,12 @@ const TRANSIENT_TEXTS = [_][]const u8{
     "stream ended",  "fetch failed", "unexpected eof", "api_error",
 };
 
+/// The transfer failures (`curl: (N)`, see transport `transfer_text`) that pass.
+const CURL_TRANSIENT_CODES = [_][]const u8{
+    "curl: (6)",  "curl: (7)",  "curl: (16)", "curl: (18)", "curl: (28)",
+    "curl: (35)", "curl: (52)", "curl: (55)", "curl: (56)", "curl: (92)",
+};
+
 /// The class of an HTTP failure from its status, its body and its limits. A status alone says
 /// little: a 401 can be a passing refusal of a subscription, a 429 a rate limit or a spent plan.
 pub fn classify(
@@ -113,6 +119,8 @@ fn retryable(status: u16, lower: []const u8) bool {
         408, 409, 425, 429, 500, 502, 503, 504, 520...529 => return true,
         else => {},
     }
+    // libcurl's own transfer failures: DNS, connect, TLS, a connection cut mid-answer.
+    if (has_any(lower, &CURL_TRANSIENT_CODES)) return true;
     // The request itself is wrong.
     if (status >= 400 and status < 500) return false;
     return has_any(lower, &TRANSIENT_TEXTS);

@@ -122,10 +122,7 @@ pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
             const fallback: EndCause = switch (failure.status) {
                 429, 529 => .overload,
                 502, 503, 504 => .connection,
-                else => if (std.mem.startsWith(u8, failure.message, "transport failure ("))
-                    .connection
-                else
-                    .provider,
+                else => .provider,
             };
             // Neither class tells us which transient cause or which permanent cause it is.
             return cause_of_text(failure.message, fallback);
@@ -217,6 +214,25 @@ pub fn cause_of_death(why: []const u8) EndCause {
         .other, .tool, .context_limit => .crash,
         else => |cause| cause,
     };
+}
+
+test "workers run: a transfer failure's cause comes from its words, else provider" {
+    const Case = struct { message: []const u8, cause: EndCause };
+    const cases = [_]Case{
+        .{ .message = "curl: (7) Failed to connect to 127.0.0.1:9 after 0 ms: Could not " ++
+            "connect to server [transient: gave up after 4 retries]", .cause = .provider },
+        .{ .message = "curl: (6) Could not resolve host: api.example", .cause = .provider },
+        .{
+            .message = "curl: (28) Connection timed out after 20001 milliseconds",
+            .cause = .connection,
+        },
+        .{ .message = "curl: (56) Recv failure: Connection reset by peer", .cause = .connection },
+        .{ .message = "curl: (52) Empty reply from server", .cause = .provider },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.cause, cause_of_failure(.{
+        .class = .transient,
+        .message = case.message,
+    }));
 }
 
 test "workers run: end causes from a text follow the match order; a death keeps crash" {
