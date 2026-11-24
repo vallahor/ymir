@@ -339,7 +339,7 @@ fn dispatch(
         .plan => coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
         .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
         .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
-        .msg => coordinator.msg(arena, try parse(MsgArgs, arena, args_json)),
+        .msg => coordinator.dispatch_msg(arena, args_json),
         .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
         .query => query_module.run(
             coordinator.query_place(),
@@ -971,6 +971,36 @@ const MsgArgs = struct {
     reply: i64 = 0,
     urgent: bool = false,
 };
+
+fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
+    const input = try parse(std.json.Value, arena, args_json);
+    const Action = enum { read };
+    if (input == .object) {
+        if (input.object.get("action")) |action| {
+            if (action == .string and std.meta.stringToEnum(Action, action.string) == .read) {
+                if (input.object.count() != 1) return error.UnknownField;
+                return coordinator.read_inbox(arena);
+            }
+        }
+    }
+    return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+}
+
+/// Take only the caller's unread mail. An oracle can take only the questions it handles.
+fn read_inbox(coordinator: *Coordinator, arena: Allocator) CallError!Result {
+    const caller = coordinator.caller;
+    const mails = if (caller.role == .oracle)
+        try db_module.oracle_take(coordinator.db, arena, caller.id, caller.session, db_module.ROWS_MAX)
+    else
+        try db_module.mail_take(coordinator.db, arena, caller.id, db_module.ROWS_MAX);
+    if (mails.len == 0) return .{ .text = "No unread messages." };
+    var text: std.Io.Writer.Allocating = .init(arena);
+    for (mails, 0..) |*mail, index| {
+        if (index > 0) try text.writer.writeAll("\n\n");
+        try mail.write_prompt(&text.writer);
+    }
+    return .{ .text = text.written() };
+}
 
 fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
     var to = args.to;

@@ -5901,6 +5901,25 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     try testing.expectEqualStrings("project.db", reply.text);
 }
 
+test "runner process: native msg reads only the caller's unread mail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_1", .text = "first" }, 1);
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_3", .recipient = "yw_1", .text = "second" }, 2);
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_3", .text = "other" }, 3);
+    const output = try rig.run(
+        \\assert(tools.msg{action='read'} == '#1 from yw_2:\nfirst\n\n#2 from yw_3:\nsecond')
+        \\assert(tools.msg{action='read'} == 'No unread messages.')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqual(1, try worker_db.mail_unread(db, "yw_3"));
+}
+
 test "runner process: msg refuses unresolved recipients and foreign replies in codemode" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
