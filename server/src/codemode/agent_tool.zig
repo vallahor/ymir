@@ -274,6 +274,11 @@ fn settle_stream(
             else
                 false;
             admit_owner(slot, call, same, stop);
+            // A run that outlives its answer shows now, not after the join: the client
+            // sees a running call.
+            if (call.show) |show| {
+                if (same and !stop.load(.acquire) and s.running()) show.show_fn(show.context, call);
+            }
             s.join(same, stop);
         }
         return null;

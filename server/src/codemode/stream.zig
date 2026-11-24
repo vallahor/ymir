@@ -570,6 +570,14 @@ fn run_main(stream: *Stream) void {
     stream.changed.broadcast(io);
 }
 
+/// True while the run's thread has not ended its script.
+pub fn running(stream: *Stream) bool {
+    if (stream.thread == null) return false;
+    stream.mutex.lockUncancelable(stream.io);
+    defer stream.mutex.unlock(stream.io);
+    return !stream.finished;
+}
+
 /// The calls of the `on` run, in run order, after `finish`; they live until `destroy`.
 pub fn recorded_calls(stream: *const Stream) []const Recorded {
     assert(stream.thread == null);

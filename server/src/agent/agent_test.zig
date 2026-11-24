@@ -3278,6 +3278,7 @@ const StreamProof = struct {
     const Catalog = @import("../codemode/catalog.zig");
     first_ms: ?i64 = null,
     count: u32 = 0,
+    wait_ms: u32 = 60,
 
     fn catalog(proof: *StreamProof) Catalog.Catalog {
         return .{ .context = proof, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -3300,8 +3301,13 @@ const StreamProof = struct {
         return @fromBackingInt(proof.count);
     }
 
-    fn wait(_: *anyopaque, _: Catalog.CallId, _: std.mem.Allocator) error{OutOfMemory}!Catalog.Result {
-        testing.io.sleep(.fromMilliseconds(60), .awake) catch |err| switch (err) {
+    fn wait(
+        context: *anyopaque,
+        _: Catalog.CallId,
+        _: std.mem.Allocator,
+    ) error{OutOfMemory}!Catalog.Result {
+        const proof: *StreamProof = @ptrCast(@alignCast(context));
+        testing.io.sleep(.fromMilliseconds(proof.wait_ms), .awake) catch |err| switch (err) {
             error.Canceled => return .{ .text = "interrupted", .failed = true },
         };
         return .{ .text = "" };
@@ -3435,6 +3441,48 @@ test "agent core: codemode overlap on Anthropic starts during argument deltas" {
 
 test "agent core: codemode overlap off keeps execution after the answer" {
     try expect_stream_proof(.responses, "0", false);
+}
+
+test "agent core: a streamed run past its answer shows before the join: one start, one end" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const replies = try proof_frames(arena, .responses);
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .responses;
+    // The script's call waits past the end of the answer.
+    var proof: StreamProof = .{ .wait_ms = 400 };
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .mode = .on,
+        .outcome = .{},
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(.all);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run the proof" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const lines = out.written();
+    errdefer std.debug.print("outputs:\n{s}\n", .{lines});
+    try testing.expectEqual(1, proof.count);
+    // The answer's end waits for the join: the call shows before it, then its nested call.
+    const start = std.mem.find(u8, lines, "tool codemode ").?;
+    const answer_end = std.mem.find(u8, lines, "\nend ").?;
+    const nested = std.mem.find(u8, lines, "tool proof {} in call_proof as call_proof/1").?;
+    const result = std.mem.find(u8, lines, "result stream proof").?;
+    try testing.expect(start < answer_end);
+    try testing.expect(start < nested);
+    try testing.expect(nested < result);
+    try testing.expectEqual(1, std.mem.count(u8, lines, "tool codemode "));
+    try testing.expectEqual(1, std.mem.count(u8, lines, "result stream proof"));
 }
 
 const CutProof = enum { nested_call, held, store };
