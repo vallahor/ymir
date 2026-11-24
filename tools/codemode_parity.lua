@@ -1,7 +1,8 @@
 -- The codemode parity run: the same codemode scripts through two ymir-server binaries, end to end, and a comparison
 -- of the codemode tool result text that each one gives the model.
 --
---   ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]
+--   ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [--known FILE]
+--     [--record-known DECISION] [FILTER...]
 --
 -- REF is the reference ymir-server, ZIG the ymir-server under test. Run the script from the repository root. The
 -- inputs are the existing cases: the codemode text golden file (its tree and its 40 scripts), the 60 scripts of the
@@ -20,10 +21,18 @@
 -- Both texts are normalized as in server/src/runner/codemode_text_golden_test.zig: the repository folder becomes
 -- ROOT, a duration " DIGITS ms" becomes " N ms" and a word that holds "/ymir-out/" becomes SPILL. Prints per case
 -- `same`, `differs` with the first different byte and a window of each text, or `not run` with the reason; then the
--- counts per set. --out DIR keeps both texts of each case that is not the same. Exit 0 when all cases are the same,
--- 1 when one differs or did not run, 2 on a usage error. The approved policy differences are not in this suite.
+-- counts per set. --out DIR keeps both texts of each case that is not the same. Exit 0 when all cases are the same
+-- or known, 1 when one differs or did not run, 2 on a usage error. The approved policy differences are not in this
+-- suite.
+--
+-- Known: an approved difference has a record in the known file (--known FILE, default
+-- tools/codemode_parity_known.jsonl): the case id, the decision that approves it and both texts and is_error values.
+-- The case is `known` only when both arms give exactly the recorded texts; any other output differs, also when the
+-- two arms now agree (then remove the record). A known case never counts as same. --record-known DECISION writes a
+-- record with that decision for each selected case that is not the same; select only the approved cases.
 
-local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]\n"
+local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [--known FILE]" ..
+  " [--record-known DECISION] [FILTER...]\n"
 
 local function absolute(p)
   if p:sub(1, 1) == "/" then return p end
@@ -38,16 +47,21 @@ end
 ref, zig = absolute(ref), absolute(zig)
 local fake_bin = path.join(path.dir(ref), "fake_provider")
 local out_dir
+local known_file = absolute("tools/codemode_parity_known.jsonl")
+local record_decision
 local filters = {}
 local at = 3
 while arg[at] do
   local a = arg[at]
-  if a == "--fake" or a == "--out" then
+  if a == "--fake" or a == "--out" or a == "--known" or a == "--record-known" then
     if not arg[at + 1] then
       io.stderr:write(USAGE)
       os.exit(2)
     end
-    if a == "--fake" then fake_bin = absolute(arg[at + 1]) else out_dir = absolute(arg[at + 1]) end
+    if a == "--fake" then fake_bin = absolute(arg[at + 1])
+    elseif a == "--out" then out_dir = absolute(arg[at + 1])
+    elseif a == "--known" then known_file = absolute(arg[at + 1])
+    else record_decision = arg[at + 1] end
     at = at + 2
   else
     filters[#filters + 1] = a
@@ -846,12 +860,23 @@ local function compare_rows(id, ref, zig)
   return ok
 end
 
+-- The known records by case id.
+local known = {}
+if fs.exists(known_file) then
+  for _, line in ipairs(lines_of(known_file)) do
+    local v = json.decode(line)
+    assert(v.id and v.decision and v.ref and v.zig, known_file .. ": a record needs id, decision, ref and zig")
+    known[v.id] = v
+  end
+end
+local recorded = 0
+
 local counts = {}
 local sets = {}
 local bad = 0
 for index, case in ipairs(cases) do
   if not counts[case.set] then
-    counts[case.set] = { same = 0, differs = 0, not_run = 0, expected = 0 }
+    counts[case.set] = { same = 0, differs = 0, not_run = 0, known = 0 }
     sets[#sets + 1] = case.set
   end
   local count = counts[case.set]
@@ -878,6 +903,7 @@ for index, case in ipairs(cases) do
     if case.kind == "cost" then
       print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
     end
+    local agree = rows_ok and not at and got.ref.is_error == got.zig.is_error
     if #got.ref.failed + #got.zig.failed > 0 then
       count.differs = count.differs + 1
       bad = bad + 1
@@ -887,9 +913,35 @@ for index, case in ipairs(cases) do
       end
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
-    elseif rows_ok and not at and got.ref.is_error == got.zig.is_error then
+    elseif agree and not known[id] then
       count.same = count.same + 1
       print("same     " .. id)
+    elseif record_decision and not agree then
+      known[id] = { id = id, decision = record_decision, ref = got.ref.text, zig = got.zig.text,
+        ref_is_error = got.ref.is_error, zig_is_error = got.zig.is_error }
+      recorded = recorded + 1
+      count.known = count.known + 1
+      print(("known    %s: recorded (%s)"):format(id, record_decision))
+    elseif known[id] and got.ref.text == known[id].ref and got.zig.text == known[id].zig
+      and got.ref.is_error == known[id].ref_is_error and got.zig.is_error == known[id].zig_is_error then
+      count.known = count.known + 1
+      print(("known    %s (%s)"):format(id, known[id].decision))
+    elseif known[id] then
+      count.differs = count.differs + 1
+      bad = bad + 1
+      print(("differs  %s: the output is not the known record (%s)"):format(id, known[id].decision))
+      for _, arm in ipairs({ "ref", "zig" }) do
+        local was = first_difference(known[id][arm], got[arm].text)
+        if was then
+          print(("  %s record: %q"):format(arm, window(known[id][arm], was)))
+          print(("  %s now:    %q"):format(arm, window(got[arm].text, was)))
+        elseif got[arm].is_error ~= known[id][arm .. "_is_error"] then
+          print(("  %s is_error: record %s now %s"):format(arm, tostring(known[id][arm .. "_is_error"]),
+            tostring(got[arm].is_error)))
+        end
+      end
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
     else
       count.differs = count.differs + 1
       bad = bad + 1
@@ -906,9 +958,18 @@ for index, case in ipairs(cases) do
 end
 assert(safe_root.check(real_base, nil))
 assert(fs.remove_tree(real_base))
+if recorded > 0 then
+  local ids = {}
+  for id in pairs(known) do ids[#ids + 1] = id end
+  table.sort(ids)
+  local out = {}
+  for i, id in ipairs(ids) do out[i] = json.encode(known[id]) .. "\n" end
+  assert(fs.write(known_file, table.concat(out)))
+  print(("codemode_parity: %d known records written to %s"):format(recorded, known_file))
+end
 for _, set in ipairs(sets) do
   local c = counts[set]
-  print(("codemode_parity %s: %d same, %d expected, %d differ, %d not run"):format(set, c.same, c.expected, c.differs,
+  print(("codemode_parity %s: %d same, %d known, %d differ, %d not run"):format(set, c.same, c.known, c.differs,
     c.not_run))
 end
 os.exit(bad == 0 and 0 or 1)
