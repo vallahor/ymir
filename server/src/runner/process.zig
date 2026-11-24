@@ -3883,7 +3883,7 @@ test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then
         10_000, 60_000,
     }, .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
         "HTTP 503: busy [transient: gave up after 4 retries]) · attempt 3 · cause " ++
-        "connection, 2 automatic retries spent\n" ++ PROVIDER_END_USAGE ++ "30 s active" ++
+        "connection, 2 automatic retries spent\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
         PROVIDER_END_COST ++ "\n\nStatus: failed: provider (connection)\n" ++
         PROVIDER_END_NEXT });
 }
@@ -3898,11 +3898,13 @@ test "runner process: a dead provider fails the worker at once with libcurl's te
         .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
             "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
             "server [transient: gave up after 4 retries]) · cause provider\n" ++
-            PROVIDER_END_USAGE ++ "30 s active" ++ PROVIDER_END_COST ++
+            PROVIDER_END_USAGE ++ "0 s active" ++ PROVIDER_END_COST ++
             "\n\nStatus: failed: provider (provider)\n" ++ PROVIDER_END_NEXT,
     });
 }
 
+// The test sends no tick while a turn runs, and the end of a run counts no active time
+// after its last tick, as the reference: each end notice has 0 s active.
 const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
 const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
     "(excludes summaries and keepwarm)";
