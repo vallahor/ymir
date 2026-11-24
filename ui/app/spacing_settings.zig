@@ -6,10 +6,22 @@ const Spacing = @import("spacing.zig");
 const Context = ymui.Context;
 const Error = ymui.context.Error;
 
-const Range = struct { default: i32, min: i32, max: i32 };
+const Range = struct {
+    default: i32,
+    min: i32,
+    max: i32,
+    interface_font: bool = false,
+};
 const STEPPER_WIDTH = 136;
 
-pub fn draw(ctx: *Context, spacing: *Spacing, code_font: *i32) Error!void {
+pub fn draw(ctx: *Context, spacing: *Spacing, ui_font: *i32, code_font: *i32) Error!void {
+    try controls.section_header(ctx, @src(), "Fonts", .{});
+    try number_row(ctx, @src(), .none, "Interface font size", "pt", ui_font, .{
+        .default = Spacing.UI_FONT_DEFAULT,
+        .min = Spacing.UI_FONT_MIN,
+        .max = Spacing.UI_FONT_MAX,
+        .interface_font = true,
+    });
     try number_row(ctx, @src(), .none, "Code font size", "pt", code_font, .{
         .default = Spacing.CODE_FONT_DEFAULT,
         .min = Spacing.CODE_FONT_MIN,
@@ -84,10 +96,19 @@ fn number_row(
     });
     defer controls.settings_row_end(ctx);
     if (row.reset) value.* = range.default;
-    if (try ymui.button(ctx, @src(), "−", .{
-        .tag = "spacing_less",
-        .disabled = value.* <= range.min,
-    })) value.* -= 1;
+    const less = if (range.interface_font)
+        try ymui.icon_button(ctx, @src(), .chevron_down, .{
+            .accessible_label = "Decrease interface font size",
+            .tip = "Decrease interface font size",
+            .tag = "interface_font_less",
+            .disabled = value.* <= range.min,
+        })
+    else
+        try ymui.button(ctx, @src(), "−", .{
+            .tag = "spacing_less",
+            .disabled = value.* <= range.min,
+        });
+    if (less) value.* -= 1;
     // The number has at most two digits, a space and a two-letter unit.
     var buffer: [5]u8 = undefined;
     const label = std.mem.print(&buffer, "{d} {s}", .{ value.*, unit }) catch unreachable;
@@ -98,9 +119,18 @@ fn number_row(
     });
     _ = try ymui.label(ctx, @src(), label, .{ .wrap = .none });
     ymui.row_end(ctx);
-    if (try ymui.button(ctx, @src(), "+", .{
-        .tag = "spacing_more",
-        .disabled = value.* >= range.max,
-    })) value.* += 1;
+    const more = if (range.interface_font)
+        try ymui.icon_button(ctx, @src(), .chevron_up, .{
+            .accessible_label = "Increase interface font size",
+            .tip = "Increase interface font size",
+            .tag = "interface_font_more",
+            .disabled = value.* >= range.max,
+        })
+    else
+        try ymui.button(ctx, @src(), "+", .{
+            .tag = "spacing_more",
+            .disabled = value.* >= range.max,
+        });
+    if (more) value.* += 1;
     if (value.* != initial) ctx.refresh(@src());
 }

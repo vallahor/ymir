@@ -5,7 +5,6 @@ real_reconnect: right pane: no host strip and no Restart host flow
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
 a11y_keys_menus: needs host state: workers
-a11y_keys_palette: menus: the Actions menu: does not draw "Actions" (line 7)
 a11y_keys_skills: menus: the Actions menu: does not draw "Actions" (line 11)
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
@@ -158,6 +157,7 @@ sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (lin
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)
 sidebar_layout_followup: needs host state: workers
 sidebar_menus: sidebar: the session context menu: does not draw "Rename" (line 7)
+# Skills Settings: install from a Git link and check for Git updates are not covered.
 skills: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
 skills_auto: the session … menu: does not draw "<Ellipsis>" (line 6)
 spend_alert: needs host state: usage

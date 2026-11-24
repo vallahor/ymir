@@ -895,8 +895,20 @@ const Runner = struct {
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
+        runner.screen.inner.fonts.set_interface_size(runner.app.ui_font);
         runner.screen.inner.fonts.set_code_size(runner.app.code_font);
+        const session_path = @import("session_path.zig");
+        if (runner.real != null) {
+            session_path.find(runner.app, runner.io, .{ .project = runner.project_root });
+        } else if (runner.options.fixture) |path| {
+            session_path.find(runner.app, runner.io, .{ .fixture = path });
+        }
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
+        if (@import("skill_install.zig").perform(
+            runner.app,
+            runner.io,
+            runner.options.environ_map.get("HOME"),
+        )) runner.ctx.refresh(@src());
         // As the window does after drawing: save the rich block the frame asked for, and log
         // the toast text, which names the file.
         const export_request = runner.app.view.take_rich_export();
@@ -1039,11 +1051,17 @@ const Runner = struct {
         return .{ .command = .prompt };
     }
 
+    fn log_compact(runner: *Runner) !Asked {
+        try runner.log_sent(.compact, "{\"type\":\"compact\"}");
+        return .{ .command = .compact };
+    }
+
     /// Logs the frame's intent as the agent command it stands for. Null: it sends none.
     fn log_intent(runner: *Runner) !Asked {
         const arena = runner.arena_state.allocator();
         const app = runner.app;
         switch (app.intent) {
+            .compact => return runner.log_compact(),
             .submit => {
                 const typed = app.composer.text();
                 if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return .{};
@@ -1057,10 +1075,7 @@ const Runner = struct {
                     return .{ .command = .bash };
                 }
                 if (app.composer.editing != .none) return .{};
-                if (link.is_compact(typed)) {
-                    try runner.log_sent(.compact, "{\"type\":\"compact\"}");
-                    return .{ .command = .compact };
-                }
+                if (link.is_compact(typed)) return runner.log_compact();
                 const steer = app.turn_running() and app.intent.submit == .steer;
                 if (app.turn_running() and !steer) return .{};
                 return runner.log_prompt(typed, steer);
@@ -1249,7 +1264,7 @@ const Runner = struct {
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             // The scripted host, as the server, does not serve `skills/set`.
-            .interrupt, .trust, .remove_skill => {},
+            .interrupt, .compact, .trust, .remove_skill => {},
             .load_diff => if (runner.project_patch) |bytes| {
                 const limit = ymir_app.diff_view.FILES_MAX;
                 const files = try ymir_client.diff.files(arena, bytes, limit);
@@ -2390,7 +2405,9 @@ pub fn run(
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }
-    try app.window_themes.start(gpa, io, options.environ_map.get("HOME"));
+    const home = options.environ_map.get("HOME");
+    app.install_skills.available = home != null;
+    try app.window_themes.start(gpa, io, home);
     try persistence.restore(&app, project_root);
     try persistence.restore_workers(io, &app);
     // The window starts with the keys in the prompt.

@@ -192,6 +192,18 @@ pub const Fonts = struct {
         return fonts.faces.getPtrConst(face);
     }
 
+    /// Shift the interface roles by the requested size change. Code keeps its own setting.
+    pub fn set_interface_size(fonts: *Fonts, size: i32) void {
+        assert(size >= 11);
+        assert(size <= 20);
+        const new_size: f32 = @floatFromInt(size);
+        const difference = new_size - ROLES_DEFAULT.get(.ui).size;
+        for (std.enums.values(TextRole)) |role| {
+            if (role == .mono) continue;
+            fonts.roles.getPtr(role).size = ROLES_DEFAULT.get(role).size + difference;
+        }
+    }
+
     /// Set the code size in logical pixels before the next measure and paint.
     pub fn set_code_size(fonts: *Fonts, size: i32) void {
         assert(size >= 10);
