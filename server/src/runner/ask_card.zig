@@ -65,8 +65,6 @@ pub const DISMISSED = "The user dismissed the questions without answering. Do no
 pub const TIMED_OUT = "The user did not answer within 24 h; the card closed. Go on with what " ++
     "you can, or say what you need.";
 pub const BUSY = "ask_user: another question card is open; wait for its answer.";
-pub const UNREADABLE =
-    "ask_user: the questions could not be read (each needs question and options or a kind)";
 pub const NO_CARD =
     "ask_user: this run has no user card; a worker asks its parent: msg{call=true, text=...}";
 pub const DELEGATED = "(left to you: choose, and say what you chose and why)";
@@ -429,26 +427,21 @@ pub const Question = struct {
     recommended: []const bool = &.{},
 };
 
-/// One question as the card needs it; null: no question text, or no options and no kind.
-pub fn read_question(arena: Allocator, value: std.json.Value) Allocator.Error!?Question {
-    if (value != .object) return null;
-    const object = value.object;
-    const asked = object.get("question") orelse return null;
-    if (asked != .string) return null;
-    const text = std.mem.trim(u8, asked.string, " \t\r\n");
-    if (text.len == 0) return null;
-    const kind_value = object.get("kind");
+/// One question as the card needs it. Each value is a question: a field that is absent or
+/// of another type is empty, and with no options the user's own text answers it.
+pub fn read_question(arena: Allocator, value: std.json.Value) Allocator.Error!Question {
+    const text = std.mem.trim(u8, string_of(field_of(value, "question")), " \t\r\n");
+    const kind_value = field_of(value, "kind");
     const has_kind = kind_value != null and kind_value.? == .string;
-    const options: []const std.json.Value = if (object.get("options")) |list| (if (list == .array)
-        list.array.items
+    const options: []const std.json.Value = if (field_of(value, "options")) |list|
+        (if (list == .array) list.array.items else &.{})
     else
-        &.{}) else &.{};
-    if (!has_kind and options.len == 0) return null;
+        &.{};
     var kind: Kind = if (has_kind)
         std.meta.stringToEnum(Kind, kind_value.?.string) orelse .choice
     else
         .choice;
-    const multi = bool_of(object.get("multi"));
+    const multi = bool_of(field_of(value, "multi"));
     const count = @min(options.len, OPTIONS_MAX);
     var labels: std.ArrayList([]const u8) = try .initCapacity(arena, @max(count, 2));
     var recommended: std.ArrayList(bool) = try .initCapacity(arena, @max(count, 2));
@@ -474,9 +467,9 @@ pub fn read_question(arena: Allocator, value: std.json.Value) Allocator.Error!?Q
     if (kind == .rank and labels.items.len < 2) kind = .choice;
     return .{
         .text = text,
-        .key = std.mem.trim(u8, string_of(object.get("key")), " \t\r\n"),
+        .key = std.mem.trim(u8, string_of(field_of(value, "key")), " \t\r\n"),
         .kind = kind,
-        .unit = std.mem.trim(u8, string_of(object.get("unit")), " \t\r\n"),
+        .unit = std.mem.trim(u8, string_of(field_of(value, "unit")), " \t\r\n"),
         .labels = labels.items,
         .recommended = recommended.items,
     };
@@ -611,6 +604,12 @@ fn index_of(item: std.json.Value, len: usize) ?usize {
     return @intCast(index);
 }
 
+/// The field `name` of an object; null: absent, or `value` is not an object.
+fn field_of(value: std.json.Value, name: []const u8) ?std.json.Value {
+    if (value != .object) return null;
+    return value.object.get(name);
+}
+
 fn string_of(value: ?std.json.Value) []const u8 {
     const given = value orelse return "";
     return if (given == .string) given.string else "";
@@ -662,9 +661,7 @@ pub fn ask_user(
     if (list.len > QUESTIONS_MAX)
         return .{ .text = "ask_user: at most 20 questions on one card", .failed = true };
     var questions: std.ArrayList(Question) = try .initCapacity(arena, list.len);
-    for (list) |value| questions.appendAssumeCapacity(
-        try read_question(arena, value) orelse return .{ .text = UNREADABLE, .failed = true },
-    );
+    for (list) |value| questions.appendAssumeCapacity(try read_question(arena, value));
     // The user answered these in the backlog already: no card asks them again.
     var known: std.Io.Writer.Allocating = .init(arena);
     var asked_values: std.ArrayList(std.json.Value) = try .initCapacity(arena, list.len);
@@ -834,27 +831,40 @@ fn questions_of_text(arena: Allocator, json: []const u8) ![]Question {
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
     const list = questions_of(value).?;
     const out = try arena.alloc(Question, list.len);
-    for (list, out) |item, *question| question.* = (try read_question(arena, item)).?;
+    for (list, out) |item, *question| question.* = try read_question(arena, item);
     return out;
 }
 
-test "ask card: a question needs its text and options or a kind; confirm, rank and radio defaults" {
+test "ask card: each value is a question; confirm, rank and radio defaults" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const none: std.json.Value = .null;
-    try testing.expectEqual(@as(?Question, null), try read_question(arena, none));
-    const bad = try std.json.parseFromSliceLeaky(
+    // Not an object: an empty choice with no options.
+    const none = try read_question(arena, .null);
+    try testing.expectEqualStrings("", none.text);
+    try testing.expectEqual(Kind.choice, none.kind);
+    try testing.expectEqual(@as(usize, 0), none.labels.len);
+    const loose = try std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
         "[{\"question\":\"  \",\"kind\":\"text\"},{\"question\":\"Why?\"}," ++
-            "{\"question\":\"Why?\",\"options\":[]}]",
+            "{\"question\":\"Why?\",\"options\":[]},{\"question\":7,\"kind\":\"bogus\"}]",
         .{},
     );
-    for (bad.array.items) |item| try testing.expectEqual(
-        @as(?Question, null),
-        try read_question(arena, item),
-    );
+    const empty = try read_question(arena, loose.array.items[0]);
+    try testing.expectEqualStrings("", empty.text);
+    try testing.expectEqual(Kind.text, empty.kind);
+    // No options and no kind: a choice the user's own text answers.
+    for (loose.array.items[1..3]) |item| {
+        const free = try read_question(arena, item);
+        try testing.expectEqualStrings("Why?", free.text);
+        try testing.expectEqual(Kind.choice, free.kind);
+        try testing.expectEqual(@as(usize, 0), free.labels.len);
+    }
+    // A question that is not a string is empty; an unknown kind is a choice.
+    const odd = try read_question(arena, loose.array.items[3]);
+    try testing.expectEqualStrings("", odd.text);
+    try testing.expectEqual(Kind.choice, odd.kind);
 
     const questions = try questions_of_text(arena,
         \\{"questions":[
@@ -1137,7 +1147,6 @@ test "ask card: a second card while one is open, a run with no card and bad ques
     const cases = [_]struct { args: []const u8, text: []const u8 }{
         .{ .args = "nope", .text = "ask_user: arguments are not JSON" },
         .{ .args = "{\"questions\":[]}", .text = "ask_user: no questions" },
-        .{ .args = "{\"questions\":[{\"question\":\"Why?\"}]}", .text = UNREADABLE },
     };
     for (cases) |case| {
         const result = try ask_user(arena, place, case.args, &stop);

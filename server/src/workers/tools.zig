@@ -71,6 +71,7 @@ pub const Name = enum {
     claim,
     decisions,
     worker,
+    ask_user,
 };
 
 const START_FIELDS = [_][]const u8{
@@ -195,83 +196,38 @@ const PLAN_DESCRIPTION =
     "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
     "generation, plan, first, last, budget 1-32}.";
 
+/// The plan tool's schema, in the bytes the model reads.
 const PLAN_SCHEMA =
-    \\{
-    \\  "properties": {
-    \\    "accept": {"items":{"type":"string"},"type":"array"},
-    \\    "action": {
-    \\      "enum": ["create","step","entry","decide","show","list","drop","continuation"],
-    \\      "type": "string"
-    \\    },
-    \\    "after": {"description":"show step=N: entries after this id (next: N)","type":"integer"},
-    \\    "all": {"description":"show step=N: every entry","type":"boolean"},
-    \\    "brief": {"description":"at most 3 lines / 500 chars","type":"string"},
-    \\    "checks": {
-    \\      "items": {
-    \\        "properties": {
-    \\          "n": {"description":"criterion number, not text","type":"integer"},
-    \\          "note": {"type":"string"},
-    \\          "pass": {"type":"boolean"}
-    \\        },
-    \\        "required": ["n","pass"],
-    \\        "type": "object"
-    \\      },
-    \\      "type": "array"
-    \\    },
-    \\    "decision": {"type":"integer"},
-    \\    "evidence": {"type":"string"},
-    \\    "kind": {"enum":["task","report","review","fix"],"type":"string"},
-    \\    "needs": {"items":{"type":"integer"},"type":"array"},
-    \\    "notes": {"description":"step: the step's notes","type":"string"},
-    \\    "plan": {"description":"its number (default: the current plan)","type":"integer"},
-    \\    "result": {"type":"string"},
-    \\    "skills": {
-    \\      "description":
-    \\        "installed skill names (at most 4): loaded for the step's owner while it is active",
-    \\      "items": {"type":"string"},
-    \\      "type": "array"
-    \\    },
-    \\    "state": {"enum":["todo","active","done","skipped","blocked"],"type":"string"},
-    \\    "step": {"description":"1-based; append: default the next","type":"integer"},
-    \\    "steps": {
-    \\      "items": {
-    \\        "anyOf": [
-    \\          {"type":"string"},
-    \\          {
-    \\            "properties": {
-    \\              "accept": {"items":{"type":"string"},"type":"array"},
-    \\              "design": {"type":"boolean"},
-    \\              "needs": {"items":{"type":"integer"},"type":"array"},
-    \\              "skills": {"items":{"type":"string"},"type":"array"},
-    \\              "summary": {"type":"string"},
-    \\              "title": {"type":"string"},
-    \\              "uses": {"items":{"type":"integer"},"type":"array"},
-    \\              "who": {"type":"string"}
-    \\            },
-    \\            "required": ["title"],
-    \\            "type": "object"
-    \\          }
-    \\        ]
-    \\      },
-    \\      "type": "array"
-    \\    },
-    \\    "summary": {"type":"string"},
-    \\    "text": {"description":"entry body","type":"string"},
-    \\    "title": {"type":"string"},
-    \\    "uses": {"items":{"type":"integer"},"type":"array"},
-    \\    "verdict": {
-    \\      "description": "required for review entries only",
-    \\      "enum": ["approve","changes"],
-    \\      "type": "string"
-    \\    },
-    \\    "what": {"type":"string"},
-    \\    "who": {"type":"string"},
-    \\    "why": {"type":"string"}
-    \\  },
-    \\  "required": ["action"],
-    \\  "type": "object"
-    \\}
-;
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":" ++
+    "\"string\",\"enum\":[\"create\",\"step\",\"entry\",\"decide\",\"show\",\"list\",\"dr" ++
+    "op\",\"continuation\"]},\"what\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}" ++
+    ",\"evidence\":{\"type\":\"string\"},\"result\":{\"type\":\"string\"},\"decision\":{" ++
+    "\"type\":\"integer\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string" ++
+    "\"},\"kind\":{\"type\":\"string\",\"enum\":[\"task\",\"report\",\"review\",\"fix\"]}" ++
+    ",\"text\":{\"type\":\"string\",\"description\":\"entry body\"},\"verdict\":{\"type\"" ++
+    ":\"string\",\"enum\":[\"approve\",\"changes\"],\"description\":\"required for review" ++
+    " entries only\"},\"steps\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"str" ++
+    "ing\"},{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"who\":" ++
+    "{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"design\":{\"type\":\"boole" ++
+    "an\"},\"needs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"ty" ++
+    "pe\":\"array\",\"items\":{\"type\":\"integer\"}},\"accept\":{\"type\":\"array\",\"it" ++
+    "ems\":{\"type\":\"string\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"st" ++
+    "ring\"}}},\"required\":[\"title\"]}]}},\"plan\":{\"type\":\"integer\",\"description" ++
+    "\":\"its number (default: the current plan)\"},\"step\":{\"type\":\"integer\",\"desc" ++
+    "ription\":\"1-based; append: default the next\"},\"accept\":{\"type\":\"array\",\"it" ++
+    "ems\":{\"type\":\"string\"}},\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"ob" ++
+    "ject\",\"required\":[\"n\",\"pass\"],\"properties\":{\"n\":{\"type\":\"integer\",\"d" ++
+    "escription\":\"criterion number, not text\"},\"pass\":{\"type\":\"boolean\"},\"note" ++
+    "\":{\"type\":\"string\"}}}},\"state\":{\"type\":\"string\",\"enum\":[\"todo\",\"acti" ++
+    "ve\",\"done\",\"skipped\",\"blocked\"]},\"brief\":{\"type\":\"string\",\"description" ++
+    "\":\"at most 3 lines / 500 chars\"},\"who\":{\"type\":\"string\"},\"needs\":{\"type" ++
+    "\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"type\":\"array\",\"items" ++
+    "\":{\"type\":\"integer\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"stri" ++
+    "ng\"},\"description\":\"installed skill names (at most 4): loaded for the step's own" ++
+    "er while it is active\"},\"notes\":{\"type\":\"string\",\"description\":\"step: the " ++
+    "step's notes\"},\"all\":{\"type\":\"boolean\",\"description\":\"show step=N: every e" ++
+    "ntry\"},\"after\":{\"type\":\"integer\",\"description\":\"show step=N: entries after" ++
+    " this id (next: N)\"}}}";
 
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
@@ -342,10 +298,11 @@ pub const TOOLS = [_]Tool{
         .name = "consult",
         .description = "Ask a read-only consultant one question; its answer is this call's " ++
             "result. Blocks until it ends or you are stopped. No recursion.",
-        .schema_json = schema_of(Coordinator.ConsultArgs),
+        .schema_json = CONSULT_SCHEMA,
         .effect = .agents,
         .fields = &.{ "question", "handoff", "context", "model" },
-        .strict = true,
+        // Not a harness tool: an unknown field is ignored and a missing question is empty.
+        .strict = false,
     },
     .{
         .name = "query",
@@ -360,7 +317,7 @@ pub const TOOLS = [_]Tool{
         .description = "Claim shared writes in this checkout (paths, folders ending /, globs). " ++
             "Busy claims notify when granted. Release when done; no paths releases all; " ++
             "run end releases claims.",
-        .schema_json = schema_of(ClaimArgs),
+        .schema_json = CLAIM_SCHEMA,
         .effect = .write,
         .fields = &.{ "action", "paths", "priority" },
         .strict = true,
@@ -369,7 +326,7 @@ pub const TOOLS = [_]Tool{
         .name = "decisions",
         .description = "Search prior user answers before asking again; may be stale. " ++
             "Page with id/offset.",
-        .schema_json = schema_of(DecisionsArgs),
+        .schema_json = DECISIONS_SCHEMA,
         .effect = .read,
         .fields = &.{ "query", "limit", "id", "offset" },
         .strict = true,
@@ -399,7 +356,32 @@ pub const TOOLS = [_]Tool{
         .fields = &.{ "id", "answer", "note" },
         .strict = true,
     },
+    .{
+        .name = "ask_user",
+        .description = "Ask a blocking user decision; give concise options and recommend one " ++
+            "with a reason. If the user leaves the choice to you, decide and explain.",
+        .schema_json = ASK_SCHEMA,
+        .effect = .agents,
+        .fields = &.{"questions"},
+        // Not a harness tool: the card reads each question as it can.
+        .strict = false,
+    },
 };
+
+/// The ask_user tool's schema, in the bytes the model reads.
+const ASK_SCHEMA = "{\"type\":\"object\",\"required\":[\"questions\"],\"properties\":{" ++
+    "\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":" ++
+    "\"object\",\"required\":[\"question\"],\"properties\":{\"question\":{\"type\":\"string\"}," ++
+    "\"header\":{\"type\":\"string\",\"description\":\"1-3 words\"},\"context\":{\"type\":" ++
+    "\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"choice\",\"confirm\",\"number\"," ++
+    "\"rank\",\"text\"]},\"multi\":{\"type\":\"boolean\"},\"allow_other\":{\"type\":" ++
+    "\"boolean\"},\"recommendation\":{\"type\":\"string\"},\"min\":{\"type\":\"number\"}," ++
+    "\"max\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"options\":{\"type\":" ++
+    "\"array\",\"maxItems\":500,\"items\":{\"type\":\"object\",\"required\":[\"label\"]," ++
+    "\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"}," ++
+    "\"recommended\":{\"type\":\"boolean\"},\"preview\":{\"type\":\"object\",\"properties\":" ++
+    "{\"kind\":{\"type\":\"string\",\"enum\":[\"code\",\"diff\",\"command\",\"text\"]}," ++
+    "\"text\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"}}}}}}}}}}}";
 
 /// The JSON schema of the arguments struct `T`: one property per field, and a field with no
 /// default is required.
@@ -498,6 +480,14 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    /// Asks the user on the question card and waits for the answer or `stop`.
+    ask_user_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+    ) Allocator.Error!Result = null,
+
     fn start_model(
         control: Control,
         arena: Allocator,
@@ -584,6 +574,7 @@ pub fn call(
         .claim,
         .decisions,
         .worker,
+        .ask_user,
         => null,
     };
     if (form) |start_form| {
@@ -648,7 +639,7 @@ fn dispatch(
             arena,
             try parse(query_module.Args, arena, args_json),
         ),
-        .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
+        .consult => coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json)),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
         .claim => if (coordinator.control.claim_fn) |claim|
             claim(coordinator.control.context, arena, args_json)
@@ -662,8 +653,15 @@ fn dispatch(
             read(coordinator.control.context, arena, args_json)
         else
             .{ .text = "Decision records unavailable.", .failed = true },
+        .ask_user => if (coordinator.control.ask_user_fn) |ask|
+            ask(coordinator.control.context, arena, args_json, coordinator.stop orelse &NO_STOP)
+        else
+            .{ .text = "ask_user: not available in this server yet", .failed = true },
     };
 }
+
+/// The stop flag of a call that has none: it never stops.
+const NO_STOP: std.atomic.Value(bool) = .init(false);
 
 /// Refuses a start of workers by a caller that may not start them.
 fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
@@ -689,6 +687,16 @@ pub const ClaimArgs = struct {
     priority: i64 = 0,
 };
 
+/// The claim tool's schema, in the bytes the model reads.
+const CLAIM_SCHEMA = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+    "{\"type\":\"string\",\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":\"array\"," ++
+    "\"items\":{\"type\":\"string\"}},\"priority\":{\"type\":\"integer\"}}}";
+
+/// The decisions tool's schema, in the bytes the model reads.
+const DECISIONS_SCHEMA = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}," ++
+    "\"limit\":{\"type\":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"},\"offset\":" ++
+    "{\"type\":\"integer\",\"minimum\":0}}}";
+
 pub const DecisionsArgs = struct {
     query: []const u8 = "",
     limit: i64 = 0,
@@ -696,8 +704,17 @@ pub const DecisionsArgs = struct {
     offset: i64 = 0,
 };
 
+/// The consult tool's schema, in the bytes the model reads.
+const CONSULT_SCHEMA = "{\"properties\":{\"context\":{\"description\":\"full: it starts from " ++
+    "your context; default handoff\",\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"}," ++
+    "\"handoff\":{\"description\":\"what it needs: decisions, constraints, paths and lines, " ++
+    "what you tried; a few thousand tokens at most\",\"type\":\"string\"},\"model\":" ++
+    "{\"description\":\"provider/id[:thinking]; default: yours at thinking high\",\"type\":" ++
+    "\"string\"},\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]," ++
+    "\"type\":\"object\"}";
+
 const ConsultArgs = struct {
-    question: []const u8,
+    question: []const u8 = "",
     handoff: []const u8 = "",
     context: []const u8 = "",
     model: []const u8 = "",
@@ -730,6 +747,12 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
             "consult: context is handoff or full, not \"{s}\"",
             .{args.context},
         );
+    const model = std.mem.trim(u8, args.model, " \t\r\n");
+    if (model.len > 0 and !requests.valid_model(model)) return coordinator.refuse(
+        arena,
+        "consult: model: {f} is not provider/id",
+        .{std.json.fmt(model, .{})},
+    );
     const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(
         arena,
         "consult: no host to wait on here",
@@ -767,7 +790,8 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
         .cwd = coordinator.caller.cwd,
         .task = task.written(),
         .agent = .consultant,
-        .model = args.model,
+        // No model given: the caller's own.
+        .model = try coordinator.control.start_model(arena, model),
         .policy = coordinator.caller.policy,
         .security = .read_only,
         // A death is the answer's failure, not a resume this wait would not see.
@@ -2035,6 +2059,17 @@ fn parse(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T 
         arena,
         text,
         .{ .ignore_unknown_fields = false, .allocate = .alloc_always },
+    );
+}
+
+/// `parse` for a tool that ignores an unknown field, as the consult tool does.
+fn parse_lenient(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T {
+    const text = if (args_json.len == 0) "{}" else args_json;
+    return std.json.parseFromSliceLeaky(
+        T,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
     );
 }
 

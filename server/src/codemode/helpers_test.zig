@@ -1396,6 +1396,8 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
                 "structured=true gives all)",
         },
         .{ .source = "return tostring(where{text='none'})", .text = "No matches" },
+        // where("text") is where{text="text"}.
+        .{ .source = "return tostring(where('none'))", .text = "No matches" },
         .{
             .source = "return select(2, pcall(where, {text=''}))",
             .text = "where{text=\"no such file\", path=\"src\"}: text is the literal text to find",
@@ -1797,6 +1799,13 @@ test "codemode helpers: steps runs each command until one fails" {
             .source = "return tostring(steps{{name='n', run='make'}})",
             .text = "steps: ok (1 steps)\nn ok · exit 0 · ?",
         },
+        // cmd= is a command too; command= comes before run= and cmd=.
+        .{
+            .source = "return tostring(steps{{name='n', cmd='make'}, " ++
+                "{name='m', cmd='a', run='b', command='make lint'}})",
+            .text = "steps: ok (2 steps)\nn ok · exit 0 · ?\nm ok · exit 0 · ?",
+            .calls = "bash {\"command\":\"make\"}\nbash {\"command\":\"make lint\"}\n",
+        },
         .{ .source = "return select(2, pcall(steps, {}))", .text = STEPS_USAGE },
         .{
             .source = "local s = {'make', zzz=1} return select(2, pcall(steps, s))",
@@ -2178,12 +2187,12 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .start => "{task='build it'}",
             .review => "{verdict='approve'}",
             .query => "{from='runs'}",
-            .brief_of => "{id='w0'}",
+            .brief_of, .worker => "{id='w0'}",
             .worker_start => "{task='build it'}",
             .plan_create => "{title='parity',steps={'one'}}",
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
-            .done => "{status='pass'}",
+            .done, .report => "{status='pass'}",
             else => "{}",
         };
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
@@ -2445,6 +2454,171 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
         },
     };
     for (cases) |c| {
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+    }
+}
+
+test "codemode helpers: report, worker and db take the reference forms and refusal texts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
+        "red_green, red_green_verify\nform: report{status=\"pass\"|\"issues\"|\"blocked\", " ++
+        "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
+        "{\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
+    const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
+        "args, limit, schema";
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
+        .{
+            .source = "local ok = pcall(report, {status='pass', red_green_verify=true}) " ++
+                "return tostring(ok)",
+            .text = "true",
+            .seen = "report {\"red_green_verify\":true,\"status\":\"pass\"}",
+        },
+        .{
+            .source = "return select(2, pcall(report, {summary='s'}))",
+            .text = "report: status is required; " ++ report_fields,
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(report, {status='pass', zz=1}))",
+            .text = "report: unknown field zz; " ++ report_fields,
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(worker, {cancel=true}))",
+            .text = "worker: id is required; fields: id, cancel, model, effort, brief",
+            .seen = "",
+        },
+        .{
+            .source = "pcall(db, {'SELECT 1', db='ymir'})",
+            .text = "(no output)",
+            .seen = "db {\"name\":\"ymir\",\"sql\":\"SELECT 1\"}",
+        },
+        .{
+            .source = "pcall(db, {q='SELECT 2', params={1}})",
+            .text = "(no output)",
+            .seen = "db {\"args\":[1],\"sql\":\"SELECT 2\"}",
+        },
+        .{
+            .source = "return select(2, pcall(db, true))",
+            .text = "attempt to index a boolean value (local 'a')",
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(db, 5))",
+            .text = "attempt to index a number value (local 'a')",
+            .seen = "",
+        },
+        .{ .source = "return select(2, pcall(db, false))", .text = db_needs_sql, .seen = "" },
+    };
+    for (cases) |c| {
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+    }
+}
+
+test "codemode helpers: gate, tests, headless and transcript take the reference argument texts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['unit-run'], format: 'lines'}], " ++
+            "gate: ['make', 'tests']}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
+    const checks: checks_config.Config = .{ .io = testing.io, .files = &.{path} };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const cases = [_]struct { source: []const u8, text: []const u8, call: []const u8 }{
+        // A command step needs a number; a job given first is waited for.
+        .{
+            .source = "return select(2, pcall(gate, {seconds='x'}))",
+            .text = "attempt to perform arithmetic on a non-number value (field 'seconds')",
+            .call = "",
+        },
+        .{
+            .source = "return select(2, pcall(gate, {job='j1', wait='x'}))",
+            .text = "bad argument #1 to 'min' (number expected, got string)",
+            .call = "",
+        },
+        // A numeric string is a command's seconds; a runner keeps its own timeout (1800).
+        .{ .source = "pcall(gate, {seconds='30'})", .text = "", .call = "\"timeout\":1830" },
+        .{ .source = "pcall(gate, {seconds=30})", .text = "", .call = "\"timeout\":60" },
+        .{ .source = "pcall(gate, {seconds=false})", .text = "", .call = "\"timeout\":2400" },
+        .{
+            .source = "return select(2, pcall(tests, 5))",
+            .text = "attempt to index a number value (local 'a')",
+            .call = "",
+        },
+        .{
+            .source = "return select(2, pcall(headless, true))",
+            .text = "attempt to index a boolean value (local 'a')",
+            .call = "",
+        },
+        .{ .source = "pcall(tests, false)", .text = "", .call = "unit-run" },
+    };
+    for (cases) |c| {
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .checks = checks, .log_dir = root },
+        );
+        if (c.text.len > 0) try testing.expectEqualStrings(c.text, result.text);
+        if (c.call.len > 0) try testing.expect(std.mem.find(u8, fake.calls.items, c.call) != null);
+    }
+    const limit_error = "attempt to perform arithmetic on a {s} value (local 'limit')";
+    const transcript_cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
+        .{
+            .source = "return select(2, pcall(transcript, {last=true}))",
+            .text = std.fmt.comptimePrint(limit_error, .{"boolean"}),
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(transcript, {limit='x'}))",
+            .text = std.fmt.comptimePrint(limit_error, .{"string"}),
+            .seen = "",
+        },
+        // A numeric string or a whole float is a count; a false last is no last.
+        .{
+            .source = "pcall(transcript, {limit='10', last=false})",
+            .text = "(no output)",
+            .seen = "transcript {\"limit\":10}",
+        },
+        .{
+            .source = "pcall(transcript, {last=5.0})",
+            .text = "(no output)",
+            .seen = "transcript {\"last\":5}",
+        },
+    };
+    for (transcript_cases) |c| {
         var desk: Desk = .{ .arena = arena };
         var fake: Fake = .{ .arena = arena };
         const result = try codemode.run(
