@@ -898,7 +898,8 @@ fn run_query(
                     sources[index].defs orelse continue,
                     span.first,
                 ) orelse continue;
-                const key = try arena.print("{s}:{s}:{d}", .{ span.path, d.name, d.first });
+                const first = d.first -| d.doc;
+                const key = try arena.print("{s}:{s}:{d}", .{ span.path, d.name, first });
                 if (seen.contains(key)) continue;
                 try seen.put(arena, key, {});
                 try candidates.append(
@@ -907,7 +908,7 @@ fn run_query(
                         .path = span.path,
                         .name = d.name,
                         .kind = d.kind,
-                        .first = d.first,
+                        .first = first,
                         .last = d.last,
                     },
                 );
@@ -1079,16 +1080,18 @@ fn run_query(
             var matches = names.items.len == 0;
             for (names.items) |name| matches = matches or std.mem.eql(u8, d.name, name);
             if (!matches) continue;
+            // A symbol's lines start at the comment that documents it.
+            const first = d.first -| d.doc;
             if (q.from.len > 0) {
                 matches = false;
                 for (candidates.items) |c| matches = matches or (std.mem.eql(
                     u8,
                     c.path,
                     source.path,
-                ) and std.mem.eql(u8, c.name, d.name) and c.first == d.first);
+                ) and std.mem.eql(u8, c.name, d.name) and c.first == first);
                 if (!matches) continue;
             }
-            if (!target_allows(q.target, source.path, d.name, d.first)) continue;
+            if (!target_allows(q.target, source.path, d.name, first)) continue;
             const paged = count >= q.offset and count - q.offset < q.limit;
             if (q.op == .references or q.op == .definition or paged) {
                 const g = try r.group(arena, source.path);
@@ -1099,7 +1102,7 @@ fn run_query(
                         .path = source.path,
                         .name = d.name,
                         .kind = d.kind,
-                        .first = d.first,
+                        .first = first,
                         .last = d.last,
                     },
                 );
@@ -1107,7 +1110,7 @@ fn run_query(
                     const body = try excerpt(
                         arena,
                         source.data,
-                        d.first,
+                        first,
                         d.last,
                         scan.bounds.packet_bytes_max,
                     );
@@ -1116,7 +1119,7 @@ fn run_query(
                         .{
                             .path = source.path,
                             .name = d.name,
-                            .first = d.first,
+                            .first = first,
                             .last = body.last,
                             .text = body.text,
                         },

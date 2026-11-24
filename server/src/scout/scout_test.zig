@@ -274,6 +274,25 @@ test "scout query: a literal hit in a doc comment names the declaration below it
     ) != null);
 }
 
+test "scout query: a symbol's lines start at its doc comment" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const out = try run(state.allocator(), &.{.{ .path = "main.go", .data =
+        \\package main
+        \\
+        \\// parse_args reads the flags.
+        \\func parse_args() int { return 0 }
+    }},
+        \\{"path":".","view":"full","queries":[{"id":"s","op":"symbols"},{"id":"b","op":"body","symbol":"parse_args"}]}
+    , .{});
+    const symbol = out.result.packet.queries.items[0].groups.items[0].symbols.items[0];
+    try testing.expectEqualStrings("parse_args", symbol.name);
+    try testing.expectEqual(@as(u32, 3), symbol.first);
+    try testing.expectEqual(@as(u32, 4), symbol.last);
+    try testing.expect(std.mem.find(u8, out.text, "function parse_args:3-4\n") != null);
+    try testing.expect(std.mem.find(u8, out.text, "\n3: // parse_args reads the flags.\n") != null);
+}
+
 test "scout query: a body from occurrences takes the enclosing definitions of the hits" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
