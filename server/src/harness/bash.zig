@@ -950,6 +950,7 @@ pub fn run(
     const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
         .status_export = export_line,
+        .keep_group = !background,
         .command = command,
         // A foreground command's limit is `wait_foreground`'s: it reads the stack first.
         .timeout_ns = @intFromFloat(job_limit_s * std.time.ns_per_s),
