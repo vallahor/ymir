@@ -2070,11 +2070,17 @@ test "agent recovery: a terminal request failure does not replay a completed edi
 
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    try testing.expectEqualStrings(
-        "tool edit {\"path\":\"a.zig\"}\nresult ran {\"path\":\"a.zig\"}\n" ++
-            "failure HTTP 400: request rejected\n",
+    // The call shows as asked before it starts, and its end carries the text that the model
+    // gets: the result and the guide line after the edit.
+    try testing.expect(std.mem.startsWith(
+        u8,
         out.written(),
-    );
+        "asked edit {\"path\":\"a.zig\"}\ntool edit {\"path\":\"a.zig\"}\n" ++
+            "result ran {\"path\":\"a.zig\"}\n[ymir guide] Changed since the last " ++
+            "verification: a.zig. Next, one call",
+    ));
+    const failure = "\nfailure HTTP 400: request rejected\n";
+    try testing.expect(std.mem.endsWith(u8, out.written(), failure));
     const bodies = try h.finish_recovery();
     try testing.expectEqual(2, bodies.len);
     const result = "\"role\":\"tool\",\"tool_call_id\":\"c1\"";
