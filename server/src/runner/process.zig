@@ -997,6 +997,13 @@ pub fn run(
         worker_run,
         oracle_source_of(arena, root, session_id) != null,
     );
+    var parts_feed: PartsFeed = .{
+        .io = io,
+        .clock = system_clock.clock(),
+        .launch = launch,
+        .home = folders.home,
+        .answer = workspace_trust,
+    };
     var models: Models = .init(gpa, io, system_clock.clock(), &keys.env, wants_fake, .{
         .descriptor = undefined,
         .model = "",
@@ -1016,6 +1023,7 @@ pub fn run(
             .instructions = loads.instructions,
             .untrusted_root = loads.untrusted_root,
         },
+        .parts_source = parts_feed.source(),
         .policy_block = try policy_section.text(arena, &gate.policy, section_on),
         .keepwarm = std.meta.stringToEnum(
             EnvSwitch,
@@ -1145,6 +1153,7 @@ pub fn run(
         .home = folders.home,
         .skills = &skills,
         .models = &models,
+        .parts = &parts_feed,
         .harness = &session_tools.harness,
         .codemode = &session_catalog.codemode,
         .note_sources = &note_sources,
@@ -2103,6 +2112,7 @@ const TrustFeed = struct {
     home: []const u8,
     skills: *SkillSession,
     models: *Models,
+    parts: *PartsFeed,
     harness: *Harness,
     codemode: *AgentTool,
     note_sources: *NoteSources,
@@ -2144,6 +2154,7 @@ const TrustFeed = struct {
         parts.skills = catalog;
         parts.untrusted_root = loads.untrusted_root;
         feed.models.set_parts(parts);
+        feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
         if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
@@ -2151,6 +2162,37 @@ const TrustFeed = struct {
         feed.sandbox.tree_trusted.store(true, .release);
         feed.claude.trust_tree();
         return loads.checks_files;
+    }
+};
+
+/// The instruction files and the date of each request (the agent's `PartsSource`): an edit of
+/// an instruction file reaches the next request. After the user trusts the tree, its files join.
+const PartsFeed = struct {
+    io: std.Io,
+    clock: Clock,
+    launch: []const u8,
+    home: []const u8,
+    /// The trust when the session started.
+    answer: trust.Answer,
+    /// The user trusted the tree during the session.
+    trusted: std.atomic.Value(bool) = .init(false),
+
+    fn source(feed: *PartsFeed) Native.PartsSource {
+        return .{ .context = feed, .fresh_fn = fresh };
+    }
+
+    fn fresh(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        parts: *prompt.Parts,
+    ) error{OutOfMemory}!void {
+        const feed: *PartsFeed = @ptrCast(@alignCast(context));
+        var answer = feed.answer;
+        if (feed.trusted.load(.acquire)) answer = .{ .trusted = true, .root = "" };
+        parts.instructions = try instructions_of(arena, feed.io, feed.launch, feed.home, answer);
+        var date_buffer: [24]u8 = undefined;
+        const stamp = session.rfc3339_ms(&date_buffer, feed.clock.wall_ms());
+        parts.date = try arena.dupe(u8, stamp[0..10]);
     }
 };
 

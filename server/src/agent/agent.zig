@@ -302,6 +302,13 @@ pub const ModelControl = struct {
     read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
 };
 
+/// The parts of the system text that each request reads again: the instruction files as they
+/// are on disk now and today's date. A changed file adopts a fresh prefix at the next request.
+pub const PartsSource = struct {
+    context: *anyopaque,
+    fresh_fn: *const fn (*anyopaque, Allocator, *prompt.Parts) error{OutOfMemory}!void,
+};
+
 const provider_hook = @import("../plugin/provider_hook.zig");
 
 pub const Config = struct {
@@ -316,6 +323,8 @@ pub const Config = struct {
     /// The session id: the cache key and the pin's key.
     session: []const u8,
     parts: prompt.Parts,
+    /// Null: `parts` as they are.
+    parts_source: ?PartsSource = null,
     head: []const u8 = prompt.HEAD_MAIN,
     /// The policy text (H18): after the pin, at the end of the system tail. Empty: 0 bytes.
     policy_block: []const u8 = "",
@@ -1679,8 +1688,10 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
             }
         }
     }
+    var parts = native.config.parts;
+    if (native.config.parts_source) |source| try source.fresh_fn(source.context, arena, &parts);
     var tail: Writer.Allocating = .init(arena);
-    prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
+    prompt.write_tail(&tail.writer, parts) catch return error.OutOfMemory;
     const offered = native.tools.schemas();
     const mode = native.tools_mode.load(.acquire);
     const own = schemas_for(offered, mode);
@@ -1695,8 +1706,8 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
         .thinking = if (level == .adaptive) "" else @tagName(level),
-        .user = prompt.user_digest(native.config.parts),
-        .parts = prompt.user_parts_of(native.config.parts),
+        .user = prompt.user_digest(parts),
+        .parts = prompt.user_parts_of(parts),
         .head = native.config.head,
         .tail = tail.written(),
         .tools = schemas,

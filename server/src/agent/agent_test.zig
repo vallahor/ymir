@@ -3432,6 +3432,69 @@ test "agent core: the provider gets the system text of each role byte-equal to t
     }
 }
 
+test "agent core: each request reads the instruction files again; a change adopts a prefix" {
+    const Source = struct {
+        text: []const u8 = "rule one",
+
+        fn fresh(
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            parts: *prompt.Parts,
+        ) error{OutOfMemory}!void {
+            const source: *@This() = @ptrCast(@alignCast(context));
+            const list = try arena.alloc(prompt.Instruction, 1);
+            list[0] = .{ .path = "/p/AGENTS.md", .text = try arena.dupe(u8, source.text) };
+            parts.instructions = list;
+            parts.date = "2027-02-03";
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "a" } },
+        .{ .script = .{ .text = "b" } },
+        .{ .script = .{ .text = "c" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var source: Source = .{};
+    h.native.config.parts_source = .{ .context = &source, .fresh_fn = Source.fresh };
+    h.native.config.run_stats = try arena.print(".zig-cache/tmp/{s}/run_stats.jsonl", .{
+        tmp.sub_path,
+    });
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for ([_][]const u8{ "one", "two", "three" }, 0..) |text, index| {
+        if (index == 2) source.text = "rule two";
+        try h.native.agent().prompt(.{ .text = text });
+        try pull(&h.native, &out, null);
+    }
+    try h.finish();
+    try testing.expectEqual(@as(usize, 3), h.server.bodies.items.len);
+    const first = try system_text_of(arena, h.server.bodies.items[0]);
+    const kept = try system_text_of(arena, h.server.bodies.items[1]);
+    const changed = try system_text_of(arena, h.server.bodies.items[2]);
+    try testing.expect(std.mem.find(u8, first, "\nDate: 2027-02-03\n") != null);
+    try testing.expect(std.mem.find(u8, first, "rule one") != null);
+    try testing.expectEqualStrings(first, kept);
+    try testing.expect(std.mem.find(u8, changed, "rule two") != null);
+    try testing.expect(std.mem.find(u8, changed, "rule one") == null);
+    const stats = try json_lines(arena, tmp.dir, "run_stats.jsonl");
+    var whys: std.ArrayList([]const u8) = .empty;
+    for (stats) |line| {
+        if (!std.mem.eql(u8, line.get("type").?.string, "call_stats")) continue;
+        try whys.append(arena, line.get("cacheWhy").?.string);
+    }
+    try testing.expectEqual(@as(usize, 3), whys.items.len);
+    try testing.expectEqualStrings("new", whys.items[0]);
+    try testing.expectEqualStrings("", whys.items[1]);
+    try testing.expectEqualStrings("instructions", whys.items[2]);
+}
+
 test "agent core: an eager mention reaches the provider expanded; a refused read gives no body" {
     const DenyRead = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
