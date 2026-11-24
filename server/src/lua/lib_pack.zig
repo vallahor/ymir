@@ -37,6 +37,7 @@ fn wrapped(comptime name: []const u8, comptime inner: Inner) value.Builtin {
             const first = [1]Value{NIL};
             return inner(ev, if (args.len > 0) args else &first) catch |err| {
                 if (err != error.LuaError or ev.err.kind != .string) return err;
+                if (!ev.prelude_sites) return err;
                 const text = value.as_str(&ev.o, ev.err);
                 var msg = text;
                 if (std.mem.cutPrefix(u8, text, eval.runtime_chunk(ev))) |rest| {

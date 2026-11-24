@@ -370,8 +370,14 @@ fn ipairs_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn ipairs_fn_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
     const state = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    // The native iterator stands for the callback at line 1851 of the prelude.
-    const r = try eval.call_function_at_prelude(ev, state[0].u.func, &.{}, 1851);
+    // The native iterator stands for the callback at line 1851 of the prelude. With no prelude,
+    // the step stands for the loop's own call: error(msg, 2) gets the loop line.
+    const r = if (ev.prelude_sites)
+        try eval.call_function_at_prelude(ev, state[0].u.func, &.{}, 1851)
+    else loop: {
+        ev.lua_call = ev.builtin_lua;
+        break :loop try eval.call_function(ev, state[0].u.func, &.{});
+    };
     const v = if (r.len > 0) r[0] else NIL;
     if (v.kind == .nil) return ret1(ev, NIL);
     // resolved again: the call may have added functions
