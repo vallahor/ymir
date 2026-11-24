@@ -2249,7 +2249,7 @@ pub fn grep(
     arena: std.mem.Allocator,
     context: *const Context,
     args: Args,
-    structured: bool,
+    structured_asked: bool,
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path", "glob" })) |failed| return failed;
@@ -2280,6 +2280,9 @@ pub fn grep(
     }
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     if (form != .plain and args.boolean("body")) form = .body;
+    // json=true with the bodies: the text is the structured result's JSON.
+    const json_text = !structured_asked and form == .body and args.boolean("json");
+    const structured = structured_asked or json_text;
     const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
     const limit = search_limit(args, default_limit, SHOWN_MAX) orelse
         return fail(arena, LIMIT_INVALID, .{});
@@ -2454,7 +2457,7 @@ pub fn grep(
                 text = try arena.print(NO_MATCHES ++ ". {s}", .{hint});
             }
         }
-        const details = if (structured)
+        const details = if (structured_asked)
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
             "";
@@ -2520,6 +2523,7 @@ pub fn grep(
                 .{ .emit_null_optional_fields = false },
             ) catch return error.OutOfMemory;
     }
+    if (json_text) return .{ .text = details };
     return .{
         .text = text,
         .details_json = details,

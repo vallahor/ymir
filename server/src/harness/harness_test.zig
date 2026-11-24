@@ -18,6 +18,7 @@ const Profile = @import("../sandbox/profile.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
 const languages = @import("../settings/languages.zig");
+const TreeFinder = @import("../syntax/tree_finder.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -1339,7 +1340,6 @@ const NAV_PY = "class Box:\n    def get(self):\n        return 1\n\ndef top(a):\
 const GrepCase = struct { args: []const u8, want: []const []const u8, not: []const []const u8 };
 
 test "harness: grep with no expand names each hit's definition; expand turns it on or off" {
-    const TreeFinder = @import("../syntax/tree_finder.zig");
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -1937,6 +1937,10 @@ test "harness: grep expand=definition names the definition of a match; body=true
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
+    // A session reads definitions with the grammars, as the session catalog sets its finder.
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    fixture.harness.context.finder = trees.finder();
     try put_file(fixture.root, "a.odin", "package p\n\n// Doc of helper.\n" ++
         "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
     try put_file(fixture.root, "lib/m.py", "import os\n\n# Doc of top.\ndef top(a):\n" ++
@@ -1950,6 +1954,7 @@ test "harness: grep expand=definition names the definition of a match; body=true
         "int sum(int a, int b) {\n\treturn a + b;\n}\n\nstruct point {\n\tint x;\n};\n\n" ++
         "static void helper(void) {}\n");
     const Case = struct { args: []const u8, failed: bool, want: []const u8 };
+    var failures: u32 = 0;
     for ([_]Case{
         .{
             .args = "{\"pattern\":\"return n\",\"path\":\"a.odin\",\"expand\":\"definition\"}",
@@ -1976,11 +1981,40 @@ test "harness: grep expand=definition names the definition of a match; body=true
             .failed = false,
             .want = "lib/m.c:5:\treturn a + b;\n",
         },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.c:5:\treturn a + b;  [in sum 4-6: int sum(int a, int b)]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.py:5:    return a  [in top 4-5: def top(a):]\n" ++
+                "lib/m.py:12:        return 1  [in Box.get 11-12: def get(self):]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.ts:3:  return a + b;  [in add 2-4: function add(a: number, b: " ++
+                "number): number]\nlib/m.ts:8:    return 0;  [in Shape.area 7-9: area(): number]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"Doc of\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "lib/m.c:3:// Doc of sum.  [in sum 4-6: int sum(int a, int b)]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"x\",\"path\":\"lib/m.c\",\"expand\":\"definition\"," ++
+                "\"body\":true}",
+            .failed = false,
+            .want = "point.x · lib/m.c:9-9 · 1 line\n     9\t\tint x;\n",
+        },
     }) |case| {
         const got = fixture.harness.run(arena, .grep, case.args, false, &fixture.no_stop, .direct);
-        errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
-        try testing.expectEqual(case.failed, got.failed);
-        try testing.expect(std.mem.find(u8, got.text, case.want) != null);
+        if (case.failed != got.failed or std.mem.find(u8, got.text, case.want) == null) {
+            std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
+            failures += 1;
+        }
     }
     const once = fixture.harness.run(
         arena,
@@ -1991,6 +2025,49 @@ test "harness: grep expand=definition names the definition of a match; body=true
         .direct,
     );
     try testing.expectEqual(1, std.mem.count(u8, once.text, "add · lib/m.ts:2-4"));
+    // The cases whose texts hold several parts in order.
+    const Ordered = struct { args: []const u8, want: []const []const u8 };
+    for ([_]Ordered{
+        .{
+            .args = "{\"pattern\":\"return|import\",\"path\":\"lib\",\"expand\":\"definition\"," ++
+                "\"body\":true}",
+            .want = &.{
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3\t// Doc of sum.\n",
+                "top · lib/m.py:4-5",
+                "Box.get · lib/m.py:11-12",
+                "add · lib/m.ts:2-4",
+                "Shape.area · lib/m.ts:7-9",
+                "[1 matches outside every definition]\nlib/m.py:1:import os\n",
+            },
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib/m.py\",\"expand\":\"definition\"," ++
+                "\"body\":true,\"json\":true}",
+            .want = &.{
+                "{\"items\":[{\"path\":\"lib/m.py\",\"name\":\"top\"",
+                "\"text\":\"# Doc of top.\\ndef top(a):\\n    return a\"",
+                "\"name\":\"get\"",
+                "\"outside\":[]}",
+            },
+        },
+    }) |case| {
+        const got = fixture.harness.run(arena, .grep, case.args, false, &fixture.no_stop, .direct);
+        var at: usize = 0;
+        var holds = !got.failed;
+        for (case.want) |want| {
+            if (!holds) break;
+            const found = std.mem.find(u8, got.text[at..], want) orelse {
+                holds = false;
+                break;
+            };
+            at += found + want.len;
+        }
+        if (!holds) {
+            std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
+            failures += 1;
+        }
+    }
+    try testing.expectEqual(0, failures);
 }
 
 test "harness: a missing path names the nearest folder and its close names" {
