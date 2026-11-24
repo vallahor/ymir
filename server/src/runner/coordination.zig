@@ -32,6 +32,7 @@ const backlog = @import("../workers/backlog.zig");
 const risk_review = @import("../workers/risk_review.zig");
 const git_facts = @import("../workers/git_facts.zig");
 const red_green = @import("../workers/red_green.zig");
+const Status = @import("../workers/status.zig");
 const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
@@ -1472,28 +1473,43 @@ fn wait_helper(
                 .failed = true,
             },
         };
+        // After mail ended a wait, the later runs get their status without a wait.
+        const view: WorkerView = if (notice.len == 0) .wait else .status;
         const ended = coordination.wait_run(arena, id, if (notice.len == 0)
             wait_ms
         else
             0, &notice, stop) catch |err| return failed(arena, "wait", err);
         if (ended.steered) return .{ .text = STEER_NOTE, .failed = true };
-        const known = ended.state orelse return .{
+        if (ended.state == null) return .{
             .text = try arena.print("worker: no worker {s}", .{id}),
             .failed = true,
         };
-        const state: []const u8 = @tagName(known);
+        const shown = coordination.worker_text(
+            arena,
+            &ended,
+            view,
+            @divTrunc(wait_ms, 1000),
+            if (view == .wait) notice else "",
+        ) catch |err| return failed(arena, "wait", err);
+        const report: ?[]const u8 = if (shown.ended) report: {
+            const cut = std.mem.find(u8, shown.text, "\n\n") orelse break :report "";
+            break :report shown.text[cut + 2 ..];
+        } else null;
         if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
         std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
         out.writer.writeByte(':') catch return error.OutOfMemory;
-        std.json.Stringify.value(
-            .{ .id = ended.id, .state = state, .status = state, .text = ended.text },
-            .{},
-            &out.writer,
-        ) catch return error.OutOfMemory;
-        text.writer.print(
-            "{s} {s}{s}{s}\n",
-            .{ ended.id, state, if (ended.text.len > 0) ": " else "", ended.text },
-        ) catch return error.OutOfMemory;
+        std.json.Stringify.value(.{
+            .id = ended.id,
+            .state = shown.state,
+            .status = shown.state,
+            .phase = @tagName(shown.status.phase),
+            .reason = @tagName(shown.status.reason),
+            .next = if (shown.next.len > 0) shown.next else null,
+            .since = shown.since,
+            .text = shown.text,
+            .report = report,
+        }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
+        text.writer.print("{s}\n", .{shown.text}) catch return error.OutOfMemory;
     }
     if (notice.len > 0) {
         out.writer.writeAll(",\"notice\":") catch return error.OutOfMemory;
@@ -2133,21 +2149,9 @@ fn worker(
             .{},
         ) };
     }
-    const cleanup = if (found.deleted_why) |why|
-        deleted_status(arena, coordination.db, found.id, why) catch |err| switch (err) {
-            error.WriteFailed => return error.OutOfMemory,
-            else => |store_error| return failed(arena, "worker", store_error),
-        }
-    else if (found.retained_status) |retained_status|
-        try arena.print("\ncleanup {t}, waiting: {s}", .{
-            retained_status.cleanup, retained_status.refusal.cleanup_text(),
-        })
-    else
-        "";
-    const text = try arena.print(
-        "{s} · {t}{s}{s}{s}",
-        .{ found.id, state, cleanup, if (found.text.len > 0) "\n\n" else "", found.text },
-    );
+    const shown = coordination.worker_text(arena, &found, .status, 0, "") catch |err|
+        return failed(arena, "worker", err);
+    const text = shown.text;
     return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
         arena,
         .{ .id = found.id, .state = state, .text = text },
@@ -3103,9 +3107,10 @@ fn backlog_result(
 const RunState = struct {
     id: []const u8,
     state: ?run_module.State,
-    text: []const u8,
-    deleted_why: ?[]const u8 = null,
-    retained_status: ?struct { cleanup: run_module.Cleanup, refusal: retained_tree.Refusal } = null,
+    /// The run's row; null when no run has that id or name.
+    run: ?run_module.Run = null,
+    /// Its whole answer.
+    answer: []const u8 = "",
     held: bool = false,
     steered: bool = false,
 };
@@ -3151,88 +3156,297 @@ fn wait_run(
 /// notice waits for its risk review gives `risk_review.HELD`; a finished review follows
 /// the first line.
 fn run_state(coordination: *Coordination, arena: Allocator, name: []const u8) !RunState {
-    var statement = try coordination.db.prepare("SELECT id, state, answer, json_extract(data, " ++
-        "'$.risk_review_state'), json_extract(data, '$.told'), json_extract(data, '$.risk_review" ++
-        "'), coalesce(json_extract(data, '$.cleanup'), ''), " ++
-        "coalesce(json_extract(data, '$.cleanup_why'), '') FROM run " ++
+    var statement = try coordination.db.prepare("SELECT id, state, answer, data FROM run " ++
         "WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC LIMIT 1");
     defer statement.finalize();
     try statement.bind_text(1, name);
     try statement.bind_text(2, coordination.coordinator.caller.id);
-    if (!try statement.step()) return .{ .id = name, .state = null, .text = "no such run" };
-    const answer = statement.column_text(2);
+    if (!try statement.step()) return .{ .id = name, .state = null };
     const state = std.meta.stringToEnum(
         run_module.State,
         statement.column_text(1),
     ) orelse return error.BadRow;
-    const first = try arena.dupe(
-        u8,
-        answer[0 .. std.mem.findScalar(u8, answer, '\n') orelse answer.len],
-    );
-    const review_state = std.meta.stringToEnum(
-        run_module.RiskReview,
-        statement.column_text(3),
-    ) orelse .none;
-    const held = switch (review_state) {
-        .pending, .running => state == .done and statement.column_int(4) == 0,
+    const run = try run_module.Run.decode(arena, statement.column_text(3));
+    const held = switch (run.risk_review_state) {
+        .pending, .running => state == .done and !run.told,
         .none, .done, .failed => false,
     };
-    const text: []const u8 = switch (review_state) {
-        .none => first,
-        .pending, .running => if (held) risk_review.HELD else first,
-        .done, .failed => with_review: {
-            const finished = risk_review.Review.decode(
-                arena,
-                statement.column_text(5),
-            ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.BadReview => break :with_review first,
-            };
-            break :with_review try arena.print(
-                "{s}\n{s}",
-                .{ first, try risk_review.notice_text(arena, review_state, &finished) },
-            );
-        },
-    };
-    const cleanup = std.meta.stringToEnum(run_module.Cleanup, statement.column_text(6)) orelse
-        .none;
-    const cleanup_why = statement.column_text(7);
-    const refusal = if (state.terminal() and cleanup == .approved)
-        retained_tree.cleanup_refusal(cleanup_why)
-    else
-        null;
     return .{
         .id = try arena.dupe(u8, statement.column_text(0)),
         .state = state,
-        .text = text,
+        .run = run,
+        .answer = try arena.dupe(u8, statement.column_text(2)),
         .held = held,
-        .deleted_why = if (cleanup == .deleted) try arena.dupe(u8, cleanup_why) else null,
-        .retained_status = if (refusal) |reason| .{ .cleanup = cleanup, .refusal = reason } else null,
     };
 }
 
-fn deleted_status(
+/// What reads a run's text: worker{} status, or one entry of wait{}.
+const WorkerView = enum { status, wait };
+
+const WorkerText = struct {
+    text: []const u8,
+    status: Status,
+    next: []const u8,
+    /// When its phase began (ms): its end, else its start, else its creation.
+    since: i64,
+    /// wait{}'s word for it: ended, timeout, waiting or running.
+    state: []const u8,
+    /// The wait got its end: the text holds its answer.
+    ended: bool,
+};
+
+/// The text a parent reads for run `found`: its line, then what the parent can do next;
+/// (status) its cleanup, worktree, branch and last events; report{}'s line and its risk
+/// review once it ended; then its answer once it ended, or why the wait ended before
+/// it. `notice`: the mail that ended this wait; `wait_s`: the wait's length.
+fn worker_text(
+    coordination: *Coordination,
     arena: Allocator,
-    db: db_module.Db,
-    id: []const u8,
-    why: []const u8,
-) (db_module.Error || std.Io.Writer.Error)![]const u8 {
-    var text: std.Io.Writer.Allocating = .init(arena);
-    try text.writer.writeAll("\ncleanup deleted");
-    if (why.len != 0) {
-        try text.writer.writeAll(": ");
-        try write_status_line(&text.writer, why);
+    found: *const RunState,
+    view: WorkerView,
+    wait_s: i64,
+    notice: []const u8,
+) (db_module.Error || Allocator.Error)!WorkerText {
+    const run = &found.run.?;
+    // A wait does not end while the review of a done run holds its end notice.
+    const end = run.state.terminal() and !(found.held and view == .wait);
+    const status = Status.status_of(run, .{});
+    const next = Status.next(status.reason);
+    const tree = try tree_usage(coordination.db, run.id);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    run_line_write(w, run, status, tree, coordination.clock.wall_ms()) catch
+        return error.OutOfMemory;
+    if (next.len > 0) w.print("\nnext: {s}", .{next}) catch return error.OutOfMemory;
+    if (view == .status) {
+        w.writeByte('\n') catch return error.OutOfMemory;
+        try coordination.status_lines_write(w, arena, run);
     }
-    // The most recent five events, displayed in the order they occurred.
-    var events = try db.prepare("SELECT kind, text FROM (SELECT seq, kind, text FROM event " ++
-        "WHERE run=?1 ORDER BY seq DESC LIMIT 5) ORDER BY seq");
+    if (run.state.terminal() and run.report_red_green.len > 0) {
+        const report = std.json.parseFromSliceLeaky(
+            red_green.Report,
+            arena,
+            run.report_red_green,
+            .{ .ignore_unknown_fields = true },
+        ) catch null;
+        if (report) |given| {
+            if (given.line.len > 0) w.print("\nresult: {s}", .{given.line}) catch
+                return error.OutOfMemory;
+        }
+    }
+    if (run.risk_review_state != .none and run.risk_review.len > 0) {
+        const recorded = risk_review.Review.decode(arena, run.risk_review) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.BadReview => null,
+            };
+        if (recorded) |given| w.print("\n{s}", .{
+            try risk_review.notice_text(arena, run.risk_review_state, &given),
+        }) catch return error.OutOfMemory;
+    }
+    const still = "\n\nStill going: you get a message when it ends.";
+    if (end and found.answer.len > 0) {
+        w.print("\n\n{s}", .{found.answer}) catch return error.OutOfMemory;
+    } else if (!end and notice.len > 0) {
+        w.print("{s} {s}", .{ still, notice }) catch return error.OutOfMemory;
+    } else if (!end and found.held and view == .wait) {
+        w.print("\n\n{s}", .{risk_review.HELD}) catch return error.OutOfMemory;
+    } else if (!end and view == .wait) {
+        w.print("\n\nNo end after {d} s: you get a message when it ends.", .{wait_s}) catch
+            return error.OutOfMemory;
+    }
+    const since = if (run.ended_ms > 0)
+        run.ended_ms
+    else if (run.started_ms > 0)
+        run.started_ms
+    else
+        run.created_ms;
+    const state: []const u8 = if (end)
+        "ended"
+    else if (view == .wait and notice.len == 0)
+        "timeout"
+    else if (run.state == .sleeping)
+        "waiting"
+    else
+        "running";
+    return .{
+        .text = out.written(),
+        .status = status,
+        .next = next,
+        .since = since,
+        .state = state,
+        .ended = end,
+    };
+}
+
+/// The tree a run's usage counts: its children, their children, ... at most this deep.
+const TREE_DEPTH_MAX = 64;
+
+/// The tokens (in `input`) and the reported cost of run `id` and every run under it.
+fn tree_usage(db: db_module.Db, id: []const u8) db_module.Error!run_module.Usage {
+    var statement = try db.prepare("WITH RECURSIVE tree(id, depth) AS (SELECT ?1, 0 UNION " ++
+        "SELECT run.id, tree.depth + 1 FROM run JOIN tree ON run.parent = tree.id WHERE " ++
+        "tree.depth < ?2) SELECT coalesce(sum(coalesce(json_extract(data, '$.input'), 0) + " ++
+        "coalesce(json_extract(data, '$.output'), 0)), 0), printf('%.17g', coalesce(sum(" ++
+        "json_extract(data, '$.cost')), 0)) FROM run WHERE id IN (SELECT id FROM tree)");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    try statement.bind_int(2, TREE_DEPTH_MAX);
+    if (!try statement.step()) return .{};
+    return .{
+        .input = statement.column_int(0),
+        .cost = std.fmt.parseFloat(f64, statement.column_text(1)) catch 0,
+    };
+}
+
+/// One line for run `run`: its id and name, agent, state, status, cost, usage, what it waits
+/// for, its result line, its error, then its task's first line (80 bytes at most).
+fn run_line_write(
+    w: *std.Io.Writer,
+    run: *const run_module.Run,
+    status: Status,
+    tree: run_module.Usage,
+    now: i64,
+) std.Io.Writer.Error!void {
+    const task_line = run.task[0 .. std.mem.findScalar(u8, run.task, '\n') orelse run.task.len];
+    const task_max = 80;
+    try w.writeAll(run.id);
+    if (run.name.len > 0) try w.print(" ({s})", .{run.name});
+    try w.print(" · {t} · {t} · ", .{ run.agent, run.state });
+    try Status.write_text(w, run, status);
+    try w.writeAll(" · answer cost own: ");
+    try Scheduler.cost_text(w, run.cost);
+    try w.writeAll("; subtree: ");
+    try Scheduler.cost_text(w, tree.cost);
+    try w.writeAll(" (excludes summaries and keepwarm)");
+    const active_ms = if (run.started_ms == 0)
+        0
+    else if (run.state == .running)
+        @max(now - run.started_ms, 0)
+    else
+        @max(run.ended_ms - run.started_ms, 0);
+    try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
+        run.turns, run.input + run.output, @divTrunc(active_ms, 1000), tree.input,
+    });
+    if (run.stalled) try w.writeAll(" · stalled");
+    if (run.state == .sleeping) {
+        try w.print(" · waits for {t} {s}", .{ run.wait_kind, run.wait_arg });
+    }
+    if (run.result.len > 0) {
+        try w.writeAll(" · ");
+        try std.json.Stringify.value(run.result, .{}, w);
+    }
+    if (run.@"error".len > 0) try w.print(" · {s}", .{run.@"error"});
+    if (task_line.len > task_max) {
+        try w.print(" · {s}…", .{task_line[0..task_max]});
+    } else try w.print(" · {s}", .{task_line});
+}
+
+/// What worker{} status adds to a run's line: its cleanup state and why, its worktree and
+/// branch, whether the branch is in its base, its last events. One item per line; reads git,
+/// changes nothing. A path under the caller's folder shows relative to it.
+fn status_lines_write(
+    coordination: *Coordination,
+    w: *std.Io.Writer,
+    arena: Allocator,
+    run: *const run_module.Run,
+) (db_module.Error || Allocator.Error)!void {
+    status_head_write(coordination, w, arena, run) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |other| return other,
+    };
+    // The most recent events, displayed in the order they occurred.
+    var events = try coordination.db.prepare("SELECT kind, text FROM (SELECT seq, kind, text " ++
+        "FROM event WHERE run=?1 ORDER BY seq DESC LIMIT ?2) ORDER BY seq");
     defer events.finalize();
-    try events.bind_text(1, id);
+    try events.bind_text(1, run.id);
+    try events.bind_int(2, STATUS_EVENTS);
     while (try events.step()) {
-        try text.writer.print("\nevent {s}: ", .{events.column_text(0)});
-        try write_status_line(&text.writer, events.column_text(1));
+        w.print("\nevent {s}: ", .{events.column_text(0)}) catch return error.OutOfMemory;
+        write_status_line(w, events.column_text(1)) catch return error.OutOfMemory;
     }
-    return text.written();
+}
+
+/// The events worker{} status shows.
+const STATUS_EVENTS = 5;
+
+fn status_head_write(
+    coordination: *Coordination,
+    w: *std.Io.Writer,
+    arena: Allocator,
+    run: *const run_module.Run,
+) (std.Io.Writer.Error || Allocator.Error)!void {
+    const NEEDS_YOU = run_module.CleanupWhy.NEEDS_YOU;
+    const cwd = coordination.coordinator.caller.cwd;
+    switch (run.cleanup) {
+        .none => try w.writeAll("cleanup: none"),
+        .done, .deleted => {
+            try w.print("cleanup {t}", .{run.cleanup});
+            if (std.mem.trim(u8, run.cleanup_why, &std.ascii.whitespace).len > 0) {
+                try w.writeAll(": ");
+                try write_status_line(w, run.cleanup_why);
+            }
+        },
+        .waiting, .approved, .asked => {
+            const for_you = std.mem.startsWith(u8, run.cleanup_why, NEEDS_YOU);
+            try w.print("cleanup {t}, {s}: ", .{
+                run.cleanup, if (for_you) "waiting for the user" else "waiting",
+            });
+            try write_status_line(w, if (for_you)
+                run.cleanup_why[NEEDS_YOU.len..]
+            else
+                run.cleanup_why);
+        },
+    }
+    if (run.wt_path.len > 0) {
+        try w.print("\nworktree: {s}", .{path_display(cwd, run.wt_path)});
+    } else if (run.wt_saved_path.len > 0) {
+        try w.print("\nworktree: removed (was {s})", .{path_display(cwd, run.wt_saved_path)});
+    } else if (run.worktree) {
+        try w.writeAll("\nworktree: requested, made when it starts");
+    } else {
+        try w.print("\nworktree: none (worktree=false), works in {s}", .{
+            path_display(cwd, run.cwd),
+        });
+    }
+    if (run.wt_branch.len == 0 and run.wt_base.len == 0) return;
+    const io = coordination.io;
+    const there = run.wt_path.len > 0 and
+        if (std.Io.Dir.cwd().access(io, run.wt_path, .{})) true else |_| false;
+    const dir = if (there) run.wt_path else if (run.wt_repo.len > 0) run.wt_repo else run.cwd;
+    var tip: []const u8 = "";
+    if (run.wt_branch.len > 0 and !std.mem.eql(u8, run.wt_branch, "HEAD")) {
+        const ref = try arena.print("refs/heads/{s}^{{commit}}", .{run.wt_branch});
+        const got = try risk_review.git(arena, io, dir, &.{ "rev-parse", "--verify", "-q", ref });
+        tip = std.mem.trim(u8, got orelse "", &std.ascii.whitespace);
+    }
+    if (tip.len == 0) tip = run.wt_tip;
+    var merged: []const u8 = "unknown";
+    // rev-list tells "no" from a git failure (a missing base, an unreadable repository).
+    if (tip.len > 0 and run.wt_base.len > 0 and !std.mem.eql(u8, run.wt_base, "HEAD")) {
+        const range = try arena.print("refs/heads/{s}..{s}", .{ run.wt_base, tip });
+        if (try risk_review.git(arena, io, dir, &.{ "rev-list", "--count", range })) |count| {
+            const n = std.mem.trim(u8, count, &std.ascii.whitespace);
+            merged = if (std.mem.eql(u8, n, "0")) "yes" else "no";
+        }
+    }
+    try w.print("\nbranch: {s} · base {s} · merged into base: {s}", .{
+        if (run.wt_branch.len > 0) run.wt_branch else "(deleted)",
+        if (run.wt_base.len > 0) run.wt_base else "unknown",
+        merged,
+    });
+}
+
+/// `path` as a tool shows it: relative to `cwd` inside it ("." for `cwd` itself), else as
+/// it is.
+fn path_display(cwd: []const u8, path: []const u8) []const u8 {
+    const given = std.mem.trim(u8, path, &std.ascii.whitespace);
+    if (given.len == 0 or cwd.len == 0) return path;
+    const root = std.mem.trimEnd(u8, cwd, "/");
+    if (std.mem.eql(u8, given, root)) return ".";
+    if (root.len > 0 and std.mem.startsWith(u8, given, root) and given.len > root.len and
+        given[root.len] == '/') return given[root.len + 1 ..];
+    return given;
 }
 
 fn write_status_line(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
@@ -3974,10 +4188,12 @@ const RetainedFixture = struct {
             \\return got.text
         , .{original.id}), .{ .stop = &stop_flag, .coordination = fixture.runner.helpers() });
         try testing.expect(!result.failed);
-        try testing.expectEqualStrings(try arena.print(
-            "{s} · done\ncleanup approved, waiting: {s}\n\nkept answer",
-            .{ original.id, expected },
-        ), result.text);
+        try testing.expect(std.mem.startsWith(u8, result.text, original.id));
+        const cleanup_line = try arena.print("\ncleanup approved, waiting: {s}\n", .{expected});
+        try testing.expect(std.mem.find(u8, result.text, cleanup_line) != null);
+        // An ended run's status ends with its whole answer.
+        const answer = "\n\nkept answer\nafter the first line";
+        try testing.expect(std.mem.endsWith(u8, result.text, answer));
     }
 
     fn git_line(arena: Allocator, root: []const u8, args: []const []const u8) ![]const u8 {
@@ -4750,7 +4966,12 @@ test "runner coordination: a stop ends wait{} at once" {
         &stop,
     );
     try testing.expect(clock.wall_ms() - run_started < Coordination.WAIT_SLICE_MS);
-    try testing.expectEqualStrings("yw_c running\n", run_wait.text);
+    try testing.expect(std.mem.startsWith(u8, run_wait.text, "yw_c · worker · running · "));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        run_wait.text,
+        "\n\nNo end after 3600 s: you get a message when it ends.\n",
+    ));
 
     // A wait on a run that is not there fails and names it.
     const none = try Coordination.helper_call(
@@ -4818,7 +5039,12 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
         "{\"ids\":[\"yw_held\"],\"seconds\":0}",
         &stop,
     );
-    try testing.expectEqualStrings("yw_held done: " ++ risk_review.HELD ++ "\n", held.text);
+    const line = " · worker · done · done: answered · answer cost own: cost unknown; " ++
+        "subtree: cost unknown (excludes summaries and keepwarm) · usage own: 0 turns, " ++
+        "0 tokens, 0 s active; subtree: 0 tokens · ";
+    const review_line = "\nRisk review (security: src/policy.zig) by m2:\nVerdict: approve";
+    try testing.expectEqualStrings("yw_held" ++ line ++ review_line ++ "\n\n" ++
+        risk_review.HELD ++ "\n", held.text);
     try db_module.run_put(coordination.db, gpa, &.{
         .id = "yw_reviewed",
         .parent = "yw_w",
@@ -4834,8 +5060,87 @@ test "risk review: wait{} on a done worker says its review runs; a finished revi
         "{\"ids\":[\"yw_reviewed\"]}",
         &stop,
     );
-    try testing.expectEqualStrings("yw_reviewed done: all done\nRisk review (security: src/" ++
-        "policy.zig) by m2:\nVerdict: approve\n", reviewed.text);
+    const reviewed_text = "yw_reviewed" ++ line ++ review_line ++ "\n\nall done\n";
+    try testing.expectEqualStrings(reviewed_text, reviewed.text);
+}
+
+test "worker status: the run's line, next, cleanup and worktree; a wait that times out says so" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var fake_clock: clock_module.FakeClock = .{ .wall = 1000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, fake_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "yw_w", .session = "s_1", .cwd = "/p", .policy = "" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_idle",
+        .parent = "yw_w",
+        .name = "fixer",
+        .cwd = "/p",
+        .task = "fix it\nthen more",
+        .state = .sleeping,
+        .wait_kind = .message,
+        .wait_arg = "yw_w",
+        .turns = 1,
+        .input = 3,
+        .output = 2,
+    }, "s_1", "");
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_kid",
+        .parent = "yw_idle",
+        .state = .running,
+        .input = 10,
+        .output = 5,
+    }, "s_1", "");
+    const line = "yw_idle (fixer) · worker · sleeping · idle: waiting_message · answer cost " ++
+        "own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm) · usage " ++
+        "own: 1 turns, 5 tokens, 0 s active; subtree: 20 tokens · waits for message yw_w · " ++
+        "fix it\nnext: a message wakes it (msg send)";
+    const status = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .worker,
+        "{\"id\":\"yw_idle\"}",
+        &stop,
+    );
+    try testing.expectEqualStrings(line ++ "\ncleanup: none\nworktree: none (worktree=false), " ++
+        "works in .", status.text);
+    const waited = try Coordination.helper_call(
+        &coordination,
+        arena,
+        .wait,
+        "{\"ids\":[\"yw_idle\"],\"seconds\":0}",
+        &stop,
+    );
+    try testing.expectEqualStrings(line ++ "\n\nNo end after 0 s: you get a message when it " ++
+        "ends.\n", waited.text);
+    try testing.expect(std.mem.find(u8, waited.details_json, "\"state\":\"timeout\"") != null);
+    try testing.expect(std.mem.find(u8, waited.details_json, "\"reason\":\"waiting_message\"") !=
+        null);
 }
 
 /// The host's side of a held review, on its own thread: after a pause, the reviewer starts,
@@ -4952,7 +5257,10 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
         "{\"ids\":[\"yw_c\"],\"seconds\":0}",
         &stop,
     );
-    try testing.expectEqualStrings("yw_c done: " ++ risk_review.HELD ++ "\n", early.text);
+    const head = "yw_c · worker · done · done: pass · ";
+    try testing.expect(std.mem.startsWith(u8, early.text, head));
+    try testing.expect(std.mem.endsWith(u8, early.text, " by m2:\nreview pending\n\n" ++
+        risk_review.HELD ++ "\n"));
 
     // Held, with time left: the wait ends at the release, with the verdict.
     const thread = try std.Thread.spawn(.{}, review_later, .{ &host, c });
@@ -4969,8 +5277,9 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
     thread.join();
     joined = true;
     try testing.expect(clock.wall_ms() - started >= 100);
-    try testing.expectEqualStrings("yw_c done: all done\nRisk review (security: src/policy.zig) " ++
-        "by m2:\nno findings\nVerdict: approve\n", released.text);
+    try testing.expect(std.mem.startsWith(u8, released.text, head));
+    try testing.expect(std.mem.endsWith(u8, released.text, "\nRisk review (security: " ++
+        "src/policy.zig) by m2:\nno findings\nVerdict: approve\n\nall done\n"));
     try testing.expect(host.scheduler.actor.get(c).told);
     // The end notice with the verdict is the caller's mail.
     const mails = try db_module.mail_take(coordination.db, gpa, "sup:s_1", 10);
