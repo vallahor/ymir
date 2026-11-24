@@ -40,8 +40,6 @@ pub const NAMES_MAX: u32 = 64;
 const NEAREST_MAX: u32 = 8;
 /// Nesting levels the parent names track; a deeper definition gets the deepest tracked parent.
 const DEPTH_MAX: u32 = 32;
-/// Indent levels an outline row shows.
-const INDENT_MAX: u32 = 8;
 /// Bytes of one signature.
 const SIGNATURE_BYTES_MAX: usize = 160;
 
@@ -691,10 +689,11 @@ fn keep_kinds(
     return kept.items;
 }
 
+/// One row per definition in line order, each at the same indent: the parent of a nested one
+/// is not shown.
 fn write_rows(w: *Writer, entries: []const Entry) Writer.Error!void {
     for (entries) |entry| {
         try w.writeAll("  ");
-        for (0..@min(entry.depth, INDENT_MAX)) |_| try w.writeAll("  ");
         try w.print("{d}-{d},{t},", .{ entry.first, entry.last, entry.kind });
         try model_text.cell(w, entry.name);
         try w.writeByte('\n');
@@ -2606,7 +2605,7 @@ const Fixture = struct {
     }
 };
 
-test "read defs: outline=true lists a file's definitions, nested by depth" {
+test "read defs: outline=true lists a file's definitions, a nested one at the same indent" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2618,7 +2617,7 @@ test "read defs: outline=true lists a file's definitions, nested by depth" {
         \\  1-1,variable,std
         \\  3-5,function,run
         \\  7-11,struct,S
-        \\    8-10,method,go
+        \\  8-10,method,go
         \\
     , result.text);
 }
@@ -2669,7 +2668,7 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         \\  1-1,variable,std
         \\  3-5,function,run
         \\  7-11,struct,S
-        \\    8-10,method,go
+        \\  8-10,method,go
         \\"src/b.zig"[1]:
         \\  1-3,function,caller
         \\
