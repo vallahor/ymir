@@ -1617,21 +1617,8 @@ fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
     const listed = value.raw_get_str(&ev.o, table, name);
     if (listed.kind != .function or listed.u.func != global.u.func) return;
-    const catalog_wait = for (runner_of(ev).tools) |tool| {
-        if (std.mem.eql(u8, tool.name, "wait")) break true;
-    } else false;
-    if (helpers.helper_of(name) != .wait or !catalog_wait) {
-        try value.raw_set_str(&ev.o, ev.arena, table, name, f);
-        return;
-    }
-    // With a catalog wait tool, tools.wait is its own function: its call adds no effect row,
-    // as the reference's catalog route; the wait global keeps its row.
-    const routed = try lib.builtin(ev, name, lua_entry);
-    const routed_vals = try ev.arena.alloc(Value, 3);
-    @memcpy(routed_vals[0..2], vals);
-    routed_vals[2] = value.TRUE;
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(routed.u.func))] = routed_vals;
-    try value.raw_set_str(&ev.o, ev.arena, table, name, routed);
+    // tools.wait is set again after this (lua_wait_any).
+    try value.raw_set_str(&ev.o, ev.arena, table, name, f);
 }
 
 /// Report the helper's own outcome, not those of the calls it uses to make its result.
@@ -1670,7 +1657,6 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             if (index) |i| {
                 if (result) |out| {
                     t.entry_end(i, entry_failed(ev, helper, out));
-                    if (vals.len > 2) t.hide_unchanged(i);
                 } else |_| {
                     t.entry_end(i, true);
                 }
@@ -3159,6 +3145,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
+    else if (helper == .wait_workers and runner.catalog.find("wait") != null)
+        // The catalog's wait takes the ids too: it serves wait_workers{} (tools.wait{ids=...}).
+        try call_catalog(ev, runner, "wait", call_json, true)
     else
         return eval.throw(
             ev,
