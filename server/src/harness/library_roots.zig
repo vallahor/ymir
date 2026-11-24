@@ -410,6 +410,7 @@ const PYTHON_MARKERS: []const []const u8 = &.{
     "pyproject.toml", "setup.py", "requirements.txt", "*.py",
 };
 const BUILTINS: []const struct { name: []const u8, entry: Entry } = &.{
+    .{ .name = "odin", .entry = .{ .markers = &.{"*.odin"}, .command = &.{ "odin", "root" } } },
     .{ .name = "go", .entry = .{
         .markers = &.{"go.mod"},
         .command = &.{ "go", "env", "GOROOT" },

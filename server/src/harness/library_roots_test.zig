@@ -298,6 +298,48 @@ test "library roots: glob and listing stop at an aggregate entry limit" {
     try has(list.details_json, "\"total\":4000,\"truncated\":true");
 }
 
+test "library roots: a language marker runs its built-in resolver" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("lib/item.txt", "from the resolver\n");
+    try fixture.tmp.dir.createDirPath(testing.io, "bin");
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "bin/odin",
+        .data = "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = root ] && " ++
+            "printf '%s\\n' \"$PWD/../lib\"\n",
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const path = try fixture.path("bin");
+    const entry = try fixture.arena().dupeSentinel(u8, try fixture.arena().print("PATH={s}", .{
+        path,
+    }), 0);
+    const env = [_:null]?[*:0]const u8{entry};
+    var threaded: Io.Threaded = .init(testing.allocator, .{
+        .environ = .{ .block = .{ .slice = &env } },
+    });
+    defer threaded.deinit();
+    const roots = &fixture.harness.library_roots;
+    roots.options.io = threaded.io();
+    try testing.expect((try roots.snapshot(fixture.arena())).list.len == 0);
+    try fixture.put("project/example.odin", "// marker\n");
+    // A new config stamp triggers discovery again with the marker present.
+    try fixture.put("project/.ymir/roots.json", "{}");
+    roots.configure("", true);
+    const listed = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(!listed.failed);
+    const folder = try @import("../platform/paths.zig").real_path(
+        fixture.arena(),
+        testing.io,
+        try fixture.path("lib"),
+    );
+    try has(listed.text, try fixture.arena().print("odin: {s} (built-in)\n", .{folder}));
+    const read = fixture.call(.read, "{\"path\":\"odin:item.txt\",\"raw\":true}");
+    try testing.expect(!read.failed);
+    try testing.expectEqualStrings("from the resolver\n", read.text);
+}
+
 test "library roots: a built-in root and the current folder have exact list bytes" {
     var fixture: Fixture = undefined;
     try fixture.init(false);
