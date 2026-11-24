@@ -3626,7 +3626,7 @@ fn start_catalog(
     const id = runner.catalog.start_with(
         name,
         args_json,
-        .{ .structured = structured, .bash_purpose = runner.bash_purpose },
+        .{ .structured = structured, .bash_purpose = runner.bash_purpose, .script = true },
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,

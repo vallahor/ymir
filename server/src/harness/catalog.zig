@@ -58,6 +58,8 @@ pub const BashPurpose = enum(u8) { tool, test_runner, git_query, stack_query };
 pub const StartOptions = struct {
     structured: bool = false,
     bash_purpose: BashPurpose = .tool,
+    /// The call comes from a codemode script, not straight from the model.
+    script: bool = false,
 };
 
 pub const Catalog = struct {

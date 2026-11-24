@@ -51,6 +51,9 @@ skills: ?*@import("../runner/skill_session.zig") = null,
 workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
+/// The current call comes from a codemode script: its texts name the script's helpers, and
+/// msg send takes an array `to`.
+in_script: bool = false,
 /// The caller's policy in force, which a worker's chain takes its denies and asks from.
 /// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
 policy: ?policy_layers.ChainSource = null,
@@ -1526,7 +1529,7 @@ fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const 
             }
             if (coordinator.control.msg_fn) |native| {
                 const to = input.object.get("to") orelse .null;
-                if (verb == .send and to == .array) {
+                if (verb == .send and to == .array and coordinator.in_script) {
                     return send_each(coordinator, arena, native, input, to.array.items);
                 }
                 return native(coordinator.control.context, arena, args_json);
@@ -1789,8 +1792,11 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     }
     if (args.call) return text_result(arena, try arena.print(
         "Call #{d} sent to {s} ({s}). Keep working: the answer comes as mail. Only if you " ++
-            "cannot go on without it: wait_mail{{call={d}}}.",
-        .{ id, who_name(recipients[0]), state, id },
+            "cannot go on without it: {s}.",
+        .{ id, who_name(recipients[0]), state, if (coordinator.in_script)
+            try arena.print("wait_mail{{call={d}}}", .{id})
+        else
+            try arena.print("msg read id={d}", .{id}) },
     ));
     // "Sent to <names>:" comes first: the app reads the recipient from it.
     var names: std.Io.Writer.Allocating = .init(arena);
@@ -2163,6 +2169,7 @@ pub const CoordCatalog = struct {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
             coord.coordinator.stop = stop;
+            coord.coordinator.in_script = options.script;
             slot.result = if (stop.load(.acquire))
                 .{ .text = "interrupted", .failed = true }
             else
