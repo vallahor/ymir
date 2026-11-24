@@ -114,6 +114,135 @@ fn expect_runner_ended(fixture: *const Fixture, result: []const u8) !void {
     try testing.expect(!(closed.ended orelse false));
 }
 
+const CloseCase = enum { dropped, canceled, late_event, output_error };
+const Stream = std.Io.net.Stream;
+const Listener = std.Io.net.Server;
+const WireCall = struct { method: []const u8, id: i64 = 0, params: ymir_client.wire.Value };
+
+fn ready(fd: std.posix.fd_t, timeout: i32) bool {
+    var poll: std.c.pollfd = .{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 };
+    return std.c.poll(@ptrCast(&poll), 1, timeout) == 1;
+}
+
+// Read exactly one line: initialized and the following request can share one packet.
+fn next_call(peer: Stream, arena: std.mem.Allocator) !WireCall {
+    var buffer: [4096]u8 = undefined;
+    for (&buffer, 0..) |*byte, i| {
+        if (!ready(peer.socket.handle, 3000)) return error.WireTimeout;
+        if (std.c.read(peer.socket.handle, @ptrCast(byte), 1) != 1) return error.PeerClosed;
+        if (byte.* == '\n') return std.json.parseFromSliceLeaky(WireCall, arena, buffer[0..i], .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_always,
+        });
+    }
+    return error.LongLine;
+}
+
+fn send_result(peer: Stream, call: WireCall, json: []const u8) !void {
+    var out = peer.writer(testing.io, &.{});
+    try out.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ call.id, json });
+}
+
+fn serve_close(listener: *Listener) !void {
+    const io = testing.io;
+    if (!ready(listener.socket.handle, 5000)) return error.NoCloseConnection;
+    const peer = try listener.accept(io);
+    defer peer.close(io);
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const init = try next_call(peer, arena);
+    try testing.expectEqualStrings("initialize", init.method);
+    try send_result(peer, init, "{\"protocol_version\":1,\"server_info\":{\"name\":\"test\",\"version\":\"1\"}," ++
+        "\"client\":{\"id\":\"c\",\"level\":\"drive\"},\"capabilities\":{\"methods\":[\"session/close\"]}}");
+    try testing.expectEqualStrings("initialized", (try next_call(peer, arena)).method);
+    const close = try next_call(peer, arena);
+    try testing.expectEqualStrings("session/close", close.method);
+    const id = close.params.object.get("session") orelse return error.NoSession;
+    try testing.expectEqualStrings("s_created", id.string);
+    const force = close.params.object.get("force") orelse return error.NoForce;
+    try testing.expectEqual(false, force.bool);
+    try send_result(peer, close, "{\"closed\":true}");
+    try testing.expectError(error.PeerClosed, next_call(peer, arena));
+}
+
+fn close_client(client: *Client, out: *std.Io.Writer) !Exit {
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    return oneshot.run(testing.allocator, client, .{ .prompt = "test", .format = .json }, .{ .root = "." }, out, &discard.writer);
+}
+
+test "one-shot session close: one fresh connection on dropped subscribe, cancel, late event and output failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try ymir_client.fixture.safe_root.create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err| std.log.warn("fixture: {t}", .{err});
+    const path = try std.fs.path.join(arena, &.{ root, "wire.sock" });
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    for (std.enums.values(CloseCase)) |case| {
+        var client: Client = try .init(testing.allocator, io, .{ .timeout_ms = 3000 });
+        defer client.deinit();
+        try client.connect(path);
+        const peer = try listener.accept(io);
+        var open = true;
+        defer if (open) peer.close(io);
+        var bytes: [2048]u8 = undefined;
+        var out = std.Io.Writer.fixed(if (case == .output_error) &.{} else &bytes);
+        var run = try io.concurrent(close_client, .{ &client, &out });
+        defer _ = run.cancel(io) catch null;
+        const create = try next_call(peer, arena);
+        try testing.expectEqualStrings("session/create", create.method);
+        try send_result(peer, create, "{\"session\":\"s_created\"}");
+        const sub = try next_call(peer, arena);
+        try testing.expectEqualStrings("session/subscribe", sub.method);
+        if (case == .dropped) {
+            peer.close(io);
+            open = false;
+        } else if (case != .canceled) {
+            try send_result(peer, sub, "{\"last_seq\":0}");
+            const turn = try next_call(peer, arena);
+            try testing.expectEqualStrings("turn/start", turn.method);
+            var events = peer.writer(io, &.{});
+            const end = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_created\"," ++
+                "\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n";
+            try events.interface.writeAll(end);
+            try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
+            for (0..20) |_| {
+                const call = try next_call(peer, arena);
+                const method = std.meta.stringToEnum(ymir_client.wire.Method, call.method) orelse
+                    return error.UnexpectedRequest;
+                switch (method) {
+                    .@"session/stats", .@"workers/list" => try send_result(peer, call, "{}"),
+                    .@"session/unsubscribe" => {
+                        try events.interface.writeAll(end);
+                        try send_result(peer, call, "{}");
+                        break;
+                    },
+                    else => return error.UnexpectedRequest,
+                }
+            } else return error.NoUnsubscribe;
+        }
+        var responder = try io.concurrent(serve_close, .{&listener});
+        defer responder.cancel(io) catch {};
+        const ended = if (case == .canceled) run.cancel(io) else run.await(io);
+        try responder.await(io);
+        switch (case) {
+            .dropped, .canceled => try testing.expectEqual(Exit.failed, try ended),
+            .output_error => try testing.expectError(error.WriteFailed, ended),
+            .late_event => {
+                try testing.expectEqual(Exit.done, try ended);
+                const json = try std.json.parseFromSliceLeaky(struct { turns: u32 }, arena, out.buffered(), .{ .ignore_unknown_fields = true });
+                try testing.expectEqual(2, json.turns);
+            },
+        }
+        try testing.expect(!ready(listener.socket.handle, 0));
+    }
+}
+
 test "one-shot session close releases the completed runner" {
     var fixture: Fixture = .{};
     defer fixture.stop(testing.io);
@@ -415,6 +544,69 @@ fn expect_start_folder(case: FolderCase) !void {
         .{project},
     );
     try testing.expectEqual(case != .git_root, std.mem.find(u8, body, root_line) != null);
+}
+
+test "one-shot invocation trust: cold and warm print load instructions only with the flag" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: Fixture = .{ .capture_body = true };
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "ok" });
+    const cwd = std.Io.Dir.cwd();
+    const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+    const marker = "project instructions 318721";
+    try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}/AGENTS.md", .{project}), .data = marker });
+    const body_path = try arena.print("{s}/" ++ Fixture.BODY_FILE, .{fixture.root()});
+    const cold_state = try arena.print("{s}/cold", .{fixture.root()});
+    const home = try arena.print("{s}/h", .{fixture.root()});
+    try ymir_client.fixture.safe_root.require(arena, io, .{
+        .root = fixture.root(),
+        .project = project,
+        .paths = &.{ home, cold_state, body_path },
+    });
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("TMPDIR", fixture.root());
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("YMIR_CALL_BODY", body_path);
+    try env.put("YMIR_PROVIDER_FAKE_MODELS", "m");
+    try env.put("YMIR_MODEL", "fake/m");
+    try env.put("YMIR_STATE_DIR", cold_state);
+    // The detached cold host's lifeline is the private provider. End both on every return.
+    var provider = try std.process.spawn(io, .{
+        .argv = &.{ fixture.server_path(), "fake-provider", "--text", "ok" },
+        .environ_map = &env,
+        .cwd = .{ .path = project },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer provider.kill(io);
+    var line: [ymir_client.discover.LINE_BYTES_MAX]u8 = undefined;
+    const url = try ymir_client.discover.wait_line(io, provider.stdout.?, "listening on ", &line, ymir_client.discover.timeout_of(io, TIMEOUT_MS));
+    try env.put("YMIR_PROVIDER_FAKE_URL", url);
+    try env.put(ymir_client.fixture.HARNESS_ENV, try arena.print("{d}", .{provider.id.?}));
+    for ([_][]const u8{ cold_state, fixture.state_dir() }) |state| {
+        try env.put("YMIR_STATE_DIR", state);
+        for ([_]bool{ true, false }) |trusted| {
+            const cmd = try std.process.run(arena, io, .{
+                .argv = if (trusted) &.{ fixture.server_path(), "--trust", project, "-p", "hello" } else &.{ fixture.server_path(), "-p", "hello" },
+                .environ_map = &env,
+                .cwd = .{ .path = project },
+                .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+            });
+            if (!cmd.term.success()) std.log.err("print: {s}", .{cmd.stderr});
+            try testing.expect(cmd.term.success());
+            const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
+            try testing.expectEqual(trusted, std.mem.find(u8, body, marker) != null);
+            try cwd.deleteFile(io, body_path);
+            try testing.expectError(error.FileNotFound, cwd.access(io, try arena.print("{s}/trust.db", .{state}), .{}));
+        }
+    }
 }
 
 test "one-shot invocation trust: a warm host trusts only the fresh session" {
