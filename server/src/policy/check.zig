@@ -2332,6 +2332,69 @@ test "one check: a file only its owner can read is a secret for every tool outsi
     }
 }
 
+test "one check: the shells' writable trees and the tool caches are never secret" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const Profile = @import("../sandbox/profile.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A private fake home: an owner-only tool cache folder and an owner-only dot folder.
+    try tmp.dir.createDirPath(io, "home/proj");
+    try tmp.dir.createDirPath(io, "home/.cache/tool");
+    try tmp.dir.createDirPath(io, "home/.priv");
+    try tmp.dir.createDirPath(io, "t");
+    const open: std.Io.File.Permissions = .fromMode(0o755);
+    try tmp.dir.setFilePermissions(io, "home", open, .{});
+    try tmp.dir.setFilePermissions(io, "home/.cache", open, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.cache/tool/k", .data = "cached" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.priv/b.txt", .data = "private" });
+    const folder_owner_only: std.Io.File.Permissions = .fromMode(0o700);
+    try tmp.dir.setFilePermissions(io, "home/.cache/tool", folder_owner_only, .{});
+    try tmp.dir.setFilePermissions(io, "home/.priv", folder_owner_only, .{});
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    const cwd = try std.fs.path.join(a, &.{ home, "proj" });
+    const cached = try std.fs.path.join(a, &.{ home, ".cache", "tool", "k" });
+    const priv = try std.fs.path.join(a, &.{ home, ".priv" });
+    const private_file = try std.fs.path.join(a, &.{ priv, "b.txt" });
+    var policy = try lock_policy_in(cwd, home);
+    defer policy.deinit();
+    // The session's set keeps the profile's writable trees, as the session start does.
+    const profile = try Profile.build(a, io, .{ .write = &.{cwd}, .home = home });
+    const keep = try std.mem.concat(a, []const u8, &.{ profile.write_roots, &.{cwd} });
+    var set: secrets_module.Set = .init(testing.allocator, io, home, keep);
+    defer set.deinit();
+    const resolver: Resolver = .{ .io = io, .secrets = try set.policy(a) };
+    // The tool cache: no card, for the in-process tools and the bash words.
+    for ([_][2][]const u8{ .{ "read", cached }, .{ "bash", "cat ../.cache/tool/k" } }) |case| {
+        const reason = try lock_reason(a, &policy, resolver, case[0], case[1]);
+        errdefer std.debug.print("{s} {s} (cache): \"{s}\"\n", .{ case[0], case[1], reason });
+        try testing.expectEqualStrings("", reason);
+    }
+    // The owner-only dot folder outside them stays hidden, with its card.
+    const reason = try lock_reason(a, &policy, resolver, "read", private_file);
+    try testing.expectEqualStrings(priv, secrets_module.grant_path(reason));
+    // The walk skips the kept trees too.
+    const stop: std.atomic.Value(bool) = .init(false);
+    var found = try secrets_module.scan(testing.allocator, io, home, keep, &stop);
+    defer found.deinit();
+    for (found.items.items) |item| {
+        errdefer std.debug.print("walked: {s}\n", .{item.path});
+        try testing.expect(std.mem.find(u8, item.path, ".cache") == null);
+    }
+    // macOS: the folder above the temp folder is writable (T/ and C/); here it holds the home.
+    if (@import("builtin").os.tag != .macos) return;
+    const temp = try tmp.dir.realPathFileAlloc(io, "t", a);
+    const wide = try Profile.build(a, io, .{ .write = &.{cwd}, .home = home, .temp = temp });
+    var wide_set: secrets_module.Set = .init(testing.allocator, io, home, wide.write_roots);
+    defer wide_set.deinit();
+    const wide_resolver: Resolver = .{ .io = io, .secrets = try wide_set.policy(a) };
+    const kept = try lock_reason(a, &policy, wide_resolver, "read", private_file);
+    try testing.expectEqualStrings("", kept);
+}
+
 test "one check: symlinks are followed: a project through a link, a link into ~/.ssh" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

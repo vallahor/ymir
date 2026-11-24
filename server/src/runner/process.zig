@@ -3242,12 +3242,16 @@ const SessionTools = struct {
         session_tools.guard = inputs.guard;
         const roots_file = inputs.policy.library_roots_file;
         const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
-        // The project is never a secret to its own session, as named and as it resolves.
+        // The project is never a secret to its own session, as named and as it resolves; nor
+        // are the shells' writable trees (the temp folders and the tool caches).
         const real_root = paths.real_path(arena, io, inputs.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => inputs.root,
         };
-        const keep = try arena.dupe([]const u8, &.{ inputs.root, real_root });
+        const keep = try std.mem.concat(arena, []const u8, &.{
+            profile.write_roots,
+            &.{ inputs.root, real_root },
+        });
         session_tools.secret_set = .init(gpa, io, inputs.home, keep);
         errdefer session_tools.secret_set.deinit();
         try session_tools.secret_set.set_allow(
