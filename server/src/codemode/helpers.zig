@@ -3575,7 +3575,7 @@ fn run_runner(
         },
     );
     const b = try c.call_tool_with("bash", value.table_value(bash_args), .test_runner);
-    const ran = try runner_report(c, kind, r, command, b);
+    const ran = try runner_report(c, kind, r, command, b, items);
     if (c.context.outcome_note) |note_of| {
         if (ran.parsed) {
             const text = try text_of(ev, try get_field(ev, value.table_value(ran.table), "text"));
@@ -3756,6 +3756,7 @@ fn runner_report(
     r: *const checks_config.Runner,
     command: []const u8,
     b: Value,
+    items: []const []const u8,
 ) LuaFailure!Ran {
     const ev = c.ev;
     const arena = ev.arena;
@@ -3810,6 +3811,10 @@ fn runner_report(
         .{ .io = c.context.checks.io, .outer = ev.host },
     );
     if (timed_out) report.timed_out = true;
+    if (kind == .tests and report.cached > 0) {
+        const cached = if (report.cached_items.len > 0) report.cached_items else items;
+        try cached_check(c, r.dirs, cached, &report);
+    }
     if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
         const cause: []const u8 = if (!timed_out) "" else if (std.mem.eql(u8, killed, "timeout"))
             test_report.TIMED_OUT
@@ -3928,6 +3933,92 @@ fn runner_report(
         ),
     );
     return .{ .table = out, .ok = ok, .failures = report.failures, .scripts = report.scripts };
+}
+
+/// A cached pass is the runner's result for the files as they were when it passed. The
+/// project's check of the cached packages' dirs tells whether the current code still compiles:
+/// each error is a "build" failure, so a stale cache entry never reads as a pass.
+fn cached_check(
+    c: Call,
+    dirs: []const []const u8,
+    names: []const []const u8,
+    report: *test_report.Report,
+) LuaFailure!void {
+    const ev = c.ev;
+    const arena = ev.arena;
+    const io = c.context.checks.io orelse return;
+    const root = std.mem.trimEnd(u8, c.context.root, "/");
+    if (root.len == 0 or !c.has_tool("check")) return;
+    var paths: std.ArrayList([]const u8) = .empty;
+    var of: std.ArrayList([]const u8) = .empty;
+    const list = try new_list(ev);
+    for (names) |name| {
+        const dir = try runner_dir(arena, io, root, dirs, name);
+        if (dir.len == 0) continue;
+        try paths.append(arena, dir);
+        try of.append(arena, name);
+        try set_at(ev, list, @intCast(paths.items.len), try value.str_copy(&ev.o, arena, dir));
+    }
+    if (paths.items.len == 0) return;
+    const args = try paths_table(ev, value.table_value(list));
+    const r = try c.call_tool_with("check", args, .structured);
+    const text = try text_of(ev, try get_field(ev, r, "text"));
+    var failures: std.ArrayList(test_report.Failure) = .empty;
+    try failures.appendSlice(arena, report.failures);
+    var bad: std.StringHashMapUnmanaged(void) = .empty;
+    for (try check_items.parse(arena, text)) |item| {
+        if (!std.mem.eql(u8, item.severity, "error")) continue;
+        var path = item.path;
+        if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') {
+            path = path[root.len + 1 ..];
+        }
+        var pkg: []const u8 = "";
+        for (paths.items, of.items) |dir, name| {
+            if (path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/') {
+                pkg = name;
+            }
+        }
+        try failures.append(arena, .{
+            .name = "build",
+            .pkg = pkg,
+            .path = path,
+            .line = std.math.cast(u32, item.line orelse 0) orelse 0,
+            .message = item.message,
+            .log_excerpt = "cached pass; the project's check of the current code fails",
+        });
+        if (!bad.contains(pkg)) report.failed +|= 1;
+        try bad.put(arena, pkg, {});
+    }
+    report.failures = failures.items;
+}
+
+/// The dir of a runner's package: the first of `dirs` that exists with {arg} = name; "." (the
+/// default package) takes the first dir without {arg}. No dirs: the name itself. "": none exists.
+fn runner_dir(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    dirs: []const []const u8,
+    name: []const u8,
+) Allocator.Error![]const u8 {
+    const default = std.mem.eql(u8, name, ".");
+    if (dirs.len == 0) {
+        if (default or name.len == 0) return "";
+        return if (try is_dir(arena, io, root, name)) name else "";
+    }
+    for (dirs) |dir| {
+        if ((std.mem.find(u8, dir, "{arg}") != null) == default) continue;
+        const named = try std.mem.replaceOwned(u8, arena, dir, "{arg}", name);
+        const folder = std.mem.trimEnd(u8, named, "/");
+        if (try is_dir(arena, io, root, folder)) return folder;
+    }
+    return "";
+}
+
+fn is_dir(arena: Allocator, io: std.Io, root: []const u8, path: []const u8) Allocator.Error!bool {
+    const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
+    const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch return false;
+    return stat.kind == .directory;
 }
 
 /// The failures whose test body a report gets.
@@ -4742,6 +4833,7 @@ fn gate_row(
         r,
         try checks_config.words(ev.arena, r, &.{}, &.{}),
         value.table_value(b),
+        &.{},
     )).table;
     try put_text(ev, row, "runner", s.kind);
     const FIELDS = [_][2][]const u8{

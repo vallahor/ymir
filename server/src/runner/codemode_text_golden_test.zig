@@ -1029,6 +1029,36 @@ test "tests helper: a failure has its body, the last commit and the code of its 
     try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
 }
 
+test "tests helper: a cached pass of a package that no longer compiles is a failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try runner_tree(arena, &.{
+        .{ ".ymir/checks.json", "{\"checks\":[{\"id\":\"pk\",\"include\":[\"*.pk\"]," ++
+            "\"run\":[\"sh\",\"chk.sh\",\"{dir}\"],\"per\":\"dir\"}]," ++
+            RUNNER_CHECKS[1..] ++ "}" },
+        .{ "chk.sh", "case \"$1\" in *src/pk*) " ++
+            "echo 'src/pk/p.pk:3:6: error: Undeclared name: undefined_x'; exit 1;; esac\n" },
+        .{ "src/pk/p.pk", "a\nb\nc := undefined_x\n" },
+        .{ "src/ok/o.pk", "fine\n" },
+        .{ "out.txt", "cached pk\ncached ok\n" },
+        .{ "rc.txt", "0\n" },
+    });
+    const got = try run_configured_case(arena, tree,
+        \\local t=tests{packages={'pk','ok'}}
+        \\local f=t.failures[1] or {}
+        \\text('ok='..tostring(t.ok)..' exit='..tostring(t.exit_code)..' cached='..t.cached..
+        \\  ' failed='..t.failed..' failures='..#t.failures..'\n'..tostring(f.pkg)..' '..
+        \\  tostring(f.path)..':'..tostring(f.line)..' '..tostring(f.message))
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    errdefer std.debug.print("got: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    const want = "ok=false exit=0 cached=2 failed=1 failures=1\n" ++
+        "pk src/pk/p.pk:3 Undeclared name: undefined_x\n";
+    try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
+}
+
 test "write_edit_string_validation: a wrong write or edit argument names its field" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
