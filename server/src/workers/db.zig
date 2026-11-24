@@ -685,6 +685,15 @@ pub fn reply_take(db: Db, gpa: std.mem.Allocator, call_id: i64) Error!?Mail {
     return mail;
 }
 
+/// Marks mail `id` read; its first delivery time stays.
+pub fn mail_mark(db: Db, id: i64) Error!void {
+    var statement = try db.prepare("UPDATE mail SET read = 1, " ++ DELIVERED_NOW ++
+        " WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    _ = try statement.step();
+}
+
 /// Marks a mail row failed with its reason (an unknown recipient, an ended run).
 pub fn mail_fail(db: Db, id: i64, reason: []const u8) Error!void {
     var statement = try db.prepare("UPDATE mail SET failed = ?2, read = 1 WHERE id = ?1");

@@ -547,7 +547,7 @@ const CONSULT_SLICE_MS: i64 = 500;
 pub const ORACLE_PREFIX = "[ymir oracle] ";
 /// msg's refusal of an approval's wake mail or its prefix.
 pub const MSG_APPROVAL_REFUSED =
-    "msg refused: ymir answers approvals in code; a message is never an approval";
+    "msg: a policy approval is ymir's: its code answers it, a message cannot";
 
 /// A text that a model could take for ymir's approval mail (a wake or an item): its head is
 /// `[ymir approval` in any case, after any leading white space.
@@ -1575,41 +1575,329 @@ fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallErr
     };
 }
 
-const MsgArgs = struct {
+pub const MsgArgs = struct {
     to: []const u8 = "",
     text: []const u8,
     call: bool = false,
     reply: i64 = 0,
     urgent: bool = false,
+    /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
+    direct: bool = false,
 };
+
+/// The fields of a direct msg call as it reads them: an unknown field is ignored; a value of
+/// another type makes the arguments no JSON.
+const MsgToolArgs = struct {
+    action: []const u8 = "",
+    to: []const u8 = "",
+    text: []const u8 = "",
+    urgent: bool = false,
+    id: i64 = 0,
+    timeout: f64 = 0,
+};
+
+const MsgAction = enum { progress, send, call, reply, read, forward, sent };
+
+/// The head of ymir's approval mail: a msg text that starts with it is refused.
+const MAIL_APPROVAL_PREFIX = "[ymir approval] ";
+const MSG_SPACE = " \t\r\n\x0b\x0c";
 
 fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
     const input = try parse(std.json.Value, arena, args_json);
-    const Action = enum { read, send, call, reply, progress, forward, sent };
-    if (input == .object) {
-        if (input.object.get("action")) |action| {
-            if (action != .string) return error.UnexpectedToken;
-            const verb = std.meta.stringToEnum(Action, action.string) orelse
-                return error.InvalidEnumTag;
-            switch (verb) {
-                .read => if (input.object.count() == 1) return coordinator.read_inbox(arena),
-                .sent => return coordinator.sent(
-                    arena,
-                    try std.json.parseFromValueLeaky(SentArgs, arena, input, .{}),
-                ),
-                .send, .call, .reply, .progress, .forward => {},
-            }
-            if (coordinator.control.msg_fn) |native| {
-                const to = input.object.get("to") orelse .null;
-                if (verb == .send and to == .array and coordinator.in_script) {
-                    return send_each(coordinator, arena, native, input, to.array.items);
-                }
-                return native(coordinator.control.context, arena, args_json);
-            }
-            return coordinator.refuse(arena, "msg: {t} is not available here", .{verb});
+    if (input != .object) return coordinator.msg_action(arena, input);
+    // The msg{} helper of a script with no coordination has no action: the catalog's msg
+    // serves it (codemode helpers).
+    const action = input.object.get("action") orelse
+        return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+    const to = input.object.get("to") orelse .null;
+    const send = action == .string and std.mem.eql(u8, action.string, "send");
+    if (send and to == .array and coordinator.in_script) {
+        return send_each(coordinator, arena, input, to.array.items);
+    }
+    return coordinator.msg_action(arena, input);
+}
+
+/// The msg{} helper's send, call or reply (runner/coordination.zig msg).
+pub fn helper_msg(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args: MsgArgs,
+) Allocator.Error!Result {
+    return coordinator.msg(arena, args) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
+        else => .{ .text = try arena.print("msg failed: {t}", .{err}), .failed = true },
+    };
+}
+
+/// A direct msg call: its arguments read in the order of the reference msg tool.
+fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value) CallError!Result {
+    const args = std.json.parseFromValueLeaky(MsgToolArgs, arena, input, .{
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return coordinator.refuse(arena, "msg: the arguments are not JSON", .{}),
+    };
+    // A list of numbers reads as text: only a string is one.
+    for ([_][]const u8{ "action", "to", "text" }) |key| {
+        const field = input.object.get(key) orelse continue;
+        if (field != .string) {
+            return coordinator.refuse(arena, "msg: the arguments are not JSON", .{});
         }
     }
-    return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+    const action = std.meta.stringToEnum(MsgAction, args.action);
+    const head = std.mem.trimStart(u8, args.text, MSG_SPACE);
+    if (action != .read and std.mem.startsWith(u8, head, MAIL_APPROVAL_PREFIX)) {
+        return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
+    }
+    const me = coordinator.caller.id;
+    switch (action orelse return coordinator.refuse(arena, "{s}", .{
+        try unknown_action(arena, "msg", args.action),
+    })) {
+        .sent => return coordinator.sent(arena, .{ .action = "sent", .id = args.id }),
+        .read => {
+            if (args.id != 0) {
+                const asked = try db_module.mail_get(coordinator.db, arena, args.id);
+                const mine = if (asked) |m| m.call and std.mem.eql(u8, m.sender, me) else false;
+                if (!mine) return coordinator.refuse(
+                    arena,
+                    "msg read: #{d} is not a call of yours",
+                    .{args.id},
+                );
+            } else if (input.object.get("timeout") == null) {
+                return coordinator.read_inbox(arena);
+            }
+            return coordinator.msg_native(arena, input);
+        },
+        .reply => {
+            const mail = try db_module.mail_get(coordinator.db, arena, args.id);
+            const mine = if (mail) |m| std.mem.eql(u8, m.recipient, me) else false;
+            if (!mine) return coordinator.refuse(
+                arena,
+                "msg reply: no message #{d} of yours",
+                .{args.id},
+            );
+            if (std.mem.startsWith(u8, mail.?.text, MAIL_APPROVAL_PREFIX)) {
+                return coordinator.refuse(arena, MSG_APPROVAL_REFUSED, .{});
+            }
+            if (coordinator.caller.role != .oracle) {
+                if (try handle_error(coordinator.db, args.id)) |why| {
+                    return coordinator.refuse(arena, "msg reply: {s}", .{why});
+                }
+            }
+            return coordinator.msg_native(arena, input);
+        },
+        .forward => return coordinator.forward(arena, args),
+        .progress => if (args.urgent or args.id != 0) return coordinator.refuse(
+            arena,
+            "msg progress: urgent and reply id are not supported; use send/call/reply for " ++
+                "actionable messages",
+            .{},
+        ),
+        .send, .call => {},
+    }
+    if (std.mem.trim(u8, args.text, MSG_SPACE).len == 0) {
+        return coordinator.refuse(arena, "msg: the text is empty", .{});
+    }
+    const resolved = try resolve_to(coordinator.db, arena, me, args.to);
+    const recipients: []const []const u8 = if (resolved) |to|
+        try msg_recipients(coordinator.db, arena, coordinator.caller, to)
+    else
+        &.{};
+    if (recipients.len == 0 or (action.? == .call and recipients.len > 1)) {
+        if (std.mem.trim(u8, args.to, MSG_SPACE).len == 0) return coordinator.refuse(
+            arena,
+            "msg {s}: to is required: \"supervisor\", parent(), a worker id or name, \"*\" " ++
+                "(your tree) or an array of these",
+            .{args.action},
+        );
+        return coordinator.refuse(
+            arena,
+            "msg: nobody to {s} as {f} (\"supervisor\", parent(), a live worker's id or name, " ++
+                "\"*\" or an array of these)",
+            .{ args.action, std.json.fmt(args.to, .{}) },
+        );
+    }
+    if (action.? == .progress) return coordinator.progress(arena, resolved.?, args.text);
+    var one = input;
+    try one.object.put(arena, "to", .{ .string = resolved.? });
+    return coordinator.msg_native(arena, one);
+}
+
+/// A checked send, call, reply or read: the runner's msg when it has one, else this
+/// coordinator's own.
+fn msg_native(coordinator: *Coordinator, arena: Allocator, input: std.json.Value) CallError!Result {
+    if (coordinator.control.msg_fn) |native| return native(
+        coordinator.control.context,
+        arena,
+        try std.json.Stringify.valueAlloc(arena, input, .{}),
+    );
+    const args = std.json.parseFromValueLeaky(MsgToolArgs, arena, input, .{
+        .ignore_unknown_fields = true,
+    }) catch return coordinator.refuse(arena, "msg: the arguments are not JSON", .{});
+    const action = std.meta.stringToEnum(MsgAction, args.action) orelse unreachable;
+    return switch (action) {
+        .send, .call, .reply => coordinator.msg(arena, .{
+            .to = args.to,
+            .text = args.text,
+            .call = action == .call,
+            .reply = if (action == .reply) args.id else 0,
+            .urgent = args.urgent,
+            .direct = true,
+        }),
+        .read, .progress, .forward, .sent => coordinator.refuse(
+            arena,
+            "msg: {t} is not available here",
+            .{action},
+        ),
+    };
+}
+
+/// Why call `id` cannot be answered now: it has an answer, or it went to another handler.
+fn handle_error(db: db_module.Db, id: i64) CallError!?[]const u8 {
+    var buffer: [512]u8 = undefined;
+    const original = if (try db_module.forward_get(db, &buffer, id)) |f| f.original else id;
+    if (try db_module.answer_of(db, original) != null) return "already answered";
+    if (try db_module.route_get(db, &buffer, id) != null) return "routed to another handler";
+    return null;
+}
+
+/// Where a msg to `to` goes: a run id (by id or a live run's name), a session address, `*`;
+/// "supervisor" is the caller's parent. null: nobody.
+fn resolve_to(
+    db: db_module.Db,
+    arena: Allocator,
+    me: []const u8,
+    to: []const u8,
+) CallError!?[]const u8 {
+    if (std.mem.eql(u8, to, SUPERVISOR)) {
+        if (std.mem.startsWith(u8, me, SESSION_PREFIX)) return null;
+        return parent_of(db, arena, me);
+    }
+    if (std.mem.eql(u8, to, EVERYONE)) return to;
+    if (std.mem.startsWith(u8, to, SESSION_PREFIX)) return to;
+    var statement = try db.prepare(
+        "SELECT id FROM run WHERE id = ?1 OR " ++
+            "(name = ?1 AND state IN ('queued', 'running', 'sleeping')) " ++
+            "ORDER BY id = ?1 DESC, created DESC LIMIT 1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, to);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
+}
+
+/// msg progress: history rows for the recipients; nobody is woken.
+fn progress(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    to: []const u8,
+    text: []const u8,
+) CallError!Result {
+    const now = coordinator.clock.wall_ms();
+    const recipients = try msg_recipients(coordinator.db, arena, coordinator.caller, to);
+    for (recipients) |recipient| {
+        _ = try db_module.mail_send(coordinator.db, .{
+            .sender = coordinator.caller.id,
+            .recipient = recipient,
+            .text = text,
+            .read = true,
+        }, now);
+    }
+    return .{ .text = "Progress recorded in history; no recipient notified." };
+}
+
+/// msg forward: mail `id` of the caller goes to its supervisor as a call whose answer goes
+/// to the mail's writer; the caller gets a copy of the answer.
+fn forward(coordinator: *Coordinator, arena: Allocator, args: MsgToolArgs) CallError!Result {
+    const db = coordinator.db;
+    const me = coordinator.caller.id;
+    const mail = (try db_module.mail_get(db, arena, args.id)) orelse
+        return coordinator.refuse(arena, "msg forward: no message #{d} of yours", .{args.id});
+    if (!std.mem.eql(u8, mail.recipient, me)) {
+        return coordinator.refuse(arena, "msg forward: no message #{d} of yours", .{args.id});
+    }
+    if (try handle_error(db, args.id)) |why| {
+        return coordinator.refuse(arena, "msg forward: {s}", .{why});
+    }
+    const up = (try resolve_to(db, arena, me, SUPERVISOR)) orelse return coordinator.refuse(
+        arena,
+        "msg forward: you have no supervisor; decide it yourself or ask the user",
+        .{},
+    );
+    var original = mail.id;
+    var origin = mail.sender;
+    var buffer: [512]u8 = undefined;
+    if (try db_module.forward_get(db, &buffer, mail.id)) |f| {
+        original = f.original;
+        origin = try arena.dupe(u8, f.origin);
+    }
+    var text = try arena.print(
+        "Forwarded by {s} from {s}; your reply goes straight to {s}.\n{s}",
+        .{ who_name(me), who_name(origin), who_name(origin), mail.text },
+    );
+    if (std.mem.trim(u8, args.text, MSG_SPACE).len > 0) {
+        text = try arena.print("{s}\n\nNote from {s}: {s}", .{ text, who_name(me), args.text });
+    }
+    const now = coordinator.clock.wall_ms();
+    const id = try db_module.mail_send(db, .{
+        .sender = me,
+        .recipient = up,
+        .text = text,
+        .urgent = args.urgent,
+        .call = true,
+    }, now);
+    try db_module.forward_put(db, id, .{ .original = original, .by = me, .origin = origin });
+    try db_module.route_put(db, mail.id, .{ .forward = id });
+    try db_module.mail_mark(db, mail.id);
+    if (coordinator.ring) |ring| ring(up);
+    return .{ .text = try arena.print(
+        "Forwarded #{d} to {s} as #{d}; the answer goes to {s}, you get a copy.",
+        .{ mail.id, who_name(up), id, who_name(origin) },
+    ) };
+}
+
+/// The refusal of an unknown action: the tool's actions, and the tool that has the action.
+fn unknown_action(
+    arena: Allocator,
+    tool: []const u8,
+    action: []const u8,
+) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.print("{s}: unknown action {f}.", .{ tool, std.json.fmt(action, .{}) }) catch
+        return error.OutOfMemory;
+    for (TOOLS) |t| if (std.mem.eql(u8, t.name, tool)) {
+        w.writeAll(" Actions:") catch return error.OutOfMemory;
+        for (try actions_of(arena, t.schema_json), 0..) |name, i| {
+            w.print("{s} {s}", .{ if (i > 0) "," else "", name }) catch return error.OutOfMemory;
+        }
+        w.writeByte('.') catch return error.OutOfMemory;
+    };
+    for (TOOLS) |t| if (!std.mem.eql(u8, t.name, tool)) {
+        for (try actions_of(arena, t.schema_json)) |name| if (std.mem.eql(u8, name, action)) {
+            w.print(" {s} is a {s} action: call {s} with action={f}.", .{
+                action, t.name, t.name, std.json.fmt(action, .{}),
+            }) catch return error.OutOfMemory;
+        };
+    };
+    return out.written();
+}
+
+/// The `action` enum of a tool schema; empty when it has none.
+fn actions_of(arena: Allocator, schema_json: []const u8) Allocator.Error![]const []const u8 {
+    const schema = std.json.parseFromSliceLeaky(std.json.Value, arena, schema_json, .{}) catch
+        return &.{};
+    if (schema != .object) return &.{};
+    const properties = schema.object.get("properties") orelse return &.{};
+    if (properties != .object) return &.{};
+    const field = properties.object.get("action") orelse return &.{};
+    if (field != .object) return &.{};
+    const values = field.object.get("enum") orelse return &.{};
+    if (values != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (values.array.items) |v| if (v == .string) try out.append(arena, v.string);
+    return out.items;
 }
 
 const MsgFn = *const fn (
@@ -1623,7 +1911,6 @@ const MsgFn = *const fn (
 fn send_each(
     coordinator: *Coordinator,
     arena: Allocator,
-    native: MsgFn,
     input: std.json.Value,
     ids: []const std.json.Value,
 ) CallError!Result {
@@ -1639,11 +1926,10 @@ fn send_each(
             continue;
         }
         try one.object.put(arena, "to", id);
-        const line = try native(
-            coordinator.control.context,
-            arena,
-            try std.json.Stringify.valueAlloc(arena, one, .{}),
-        );
+        const line: Result = coordinator.msg_action(arena, one) catch |err| switch (err) {
+            error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
+            else => |rest| return rest,
+        };
         try text.writer.print("{s}: {s}", .{ id.string, line.text });
         if (line.failed) failed = true;
     }
@@ -1762,7 +2048,7 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         );
     }
     // A send to an ended child of the caller resumes it with the text (04: msg).
-    if (!args.call and args.reply == 0 and try ended_child(
+    if (!args.direct and !args.call and args.reply == 0 and try ended_child(
         coordinator.db,
         arena,
         to,
@@ -1795,6 +2081,32 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             .reply_to = args.reply,
             .urgent = args.urgent,
         };
+        // A forwarded call: the answer goes to its writer; the forwarder gets a copy.
+        var buffer: [512]u8 = undefined;
+        if (try db_module.forward_get(coordinator.db, &buffer, args.reply)) |f| {
+            const origin = try arena.dupe(u8, f.origin);
+            const by = try arena.dupe(u8, f.by);
+            var answer = mail;
+            answer.recipient = origin;
+            answer.reply_to = f.original;
+            _ = try db_module.mail_send(coordinator.db, answer, now);
+            _ = try db_module.mail_send(coordinator.db, .{
+                .sender = coordinator.caller.id,
+                .recipient = by,
+                .text = try arena.print(
+                    "Answered {s}'s forwarded #{d} directly: {s}",
+                    .{ who_name(origin), f.original, args.text },
+                ),
+                .read = true,
+            }, now);
+            try db_module.mail_mark(coordinator.db, args.reply);
+            try db_module.mail_mark(coordinator.db, f.original);
+            if (coordinator.ring) |ring| ring(origin);
+            return text_result(arena, try arena.print(
+                "Answered #{d} (to {s}, who wrote it; {s} has a copy).",
+                .{ args.reply, who_name(origin), who_name(by) },
+            ));
+        }
         // An oracle answers only the calls it handles: a newer oracle owns them.
         if (coordinator.caller.role == .oracle) {
             const session = coordinator.caller.session;
@@ -1924,6 +2236,8 @@ pub const EVERYONE = "*";
 
 /// Who a msg goes to, read: "supervisor" for a session's address.
 fn who_name(to: []const u8) []const u8 {
+    if (std.mem.eql(u8, to, EVERYONE)) return "everyone";
+    if (std.mem.eql(u8, to, SUPERVISOR)) return "supervisor";
     return if (std.mem.startsWith(u8, to, SESSION_PREFIX)) "supervisor" else to;
 }
 
@@ -2065,7 +2379,7 @@ pub fn call_of(
     recipient: []const u8,
 ) db_module.Error!?Call {
     var statement = try db.prepare(
-        "SELECT sender, text FROM mail WHERE id = ?1 AND call = 1 AND recipient = ?2",
+        "SELECT sender, text FROM mail WHERE id = ?1 AND recipient = ?2",
     );
     defer statement.finalize();
     try statement.bind_int(1, call_id);

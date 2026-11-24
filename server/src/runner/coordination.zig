@@ -419,6 +419,8 @@ const MsgArgs = struct {
     call: bool = false,
     reply: i64 = 0,
     urgent: bool = false,
+    /// A direct msg call: a send to an ended child is undeliverable mail, no resume.
+    direct: bool = false,
 };
 
 fn native_msg(
@@ -454,6 +456,7 @@ fn native_msg(
                 .call = args.action == .call,
                 .reply = if (args.action == .reply) args.id else 0,
                 .urgent = args.urgent,
+                .direct = true,
             };
             return coordination.msg(arena, try std.json.Stringify.valueAlloc(arena, shaped, .{}));
         },
@@ -495,7 +498,7 @@ fn msg(
             ),
             .failed = true,
         };
-        if (!args.call) {
+        if (!args.call and !args.direct) {
             const ended = coordination.ended_child(args.to) catch |err|
                 return failed(arena, "msg", err);
             if (ended) {
@@ -521,11 +524,14 @@ fn msg(
             }
         }
     }
-    const result = try coordination.coordinator.call(
-        arena,
-        .msg,
-        try std.json.Stringify.valueAlloc(arena, args, .{}),
-    );
+    const result = try coordination.coordinator.helper_msg(arena, .{
+        .to = args.to,
+        .text = args.text.string,
+        .call = args.call,
+        .reply = args.reply,
+        .urgent = args.urgent,
+        .direct = args.direct,
+    });
     if (result.failed) return result;
     // A reply goes to the caller of call `reply`.
     const recipients: []const []const u8 = if (args.reply != 0) reply: {
