@@ -1287,25 +1287,25 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
     });
 }
 
-/// check's false that no outcome field read: the note at the end of the run.
-const CHECK_MISS = "\n\n[outcome] line 1: check failed (expected ok)";
+/// check's false that no outcome field read: the last printed text, before the returned value.
+const CHECK_MISS = "[outcome] line 1: check failed (expected ok)\n\n[returned]\n";
 
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
         .{
             .source = "local ok, t, items = check{paths={'a.zig'}} " ++
                 "return tostring(ok)..' '..t..' '..#items",
-            .text = "false 1 error 1" ++ CHECK_MISS,
+            .text = CHECK_MISS ++ "false 1 error 1",
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
             .source = "local ok = check('a.zig') return tostring(ok)",
-            .text = "false" ++ CHECK_MISS,
+            .text = CHECK_MISS ++ "false",
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
             .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)",
-            .text = "false" ++ CHECK_MISS,
+            .text = CHECK_MISS ++ "false",
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
         },
         .{

@@ -3624,20 +3624,17 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     const code_bytes = source.len;
     const arena = runner.arena;
     var w: std.ArrayList(u8) = .empty;
-    const texts = runner.texts.items;
+    var texts = runner.texts.items;
+    const miss = runner.miss;
+    // The unread failure is the run's last printed text: one line feed after the others.
+    if (miss.set and !(miss.implicit and miss.handled)) {
+        const line = try arena.print("[outcome] line {d}: {s}", .{ miss.line, miss.text });
+        texts = if (texts.len > 0) try std.mem.concat(arena, u8, &.{ texts, "\n", line }) else line;
+    }
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
     try part(&w, arena, "", texts);
     try part(&w, arena, "console", console);
     try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
-    const miss = runner.miss;
-    if (miss.set and !(miss.implicit and miss.handled)) {
-        try part(
-            &w,
-            arena,
-            "",
-            try arena.print("[outcome] line {d}: {s}", .{ miss.line, miss.text }),
-        );
-    }
     var line: u32 = 0;
     var open: u32 = 0;
     var ending: Trace.Ending = .{ .why = why_not_run(end) };

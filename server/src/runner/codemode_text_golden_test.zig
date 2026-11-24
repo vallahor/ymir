@@ -416,7 +416,7 @@ test "codemode check: eight units overlap and the report follows input order" {
     try code.appendSlice(arena, "}}; text(tostring(ok)); for _, item in ipairs(items) do text(item.message) end");
     const got = try run_case(arena, tree, code.items, "/usr/bin:/bin:/usr/sbin:/sbin");
     try testing.expect(!got.is_error);
-    const answer = got.text[0..(std.mem.find(u8, got.text, "\n\n") orelse got.text.len)];
+    const answer = got.text[0..(std.mem.find(u8, got.text, "\n[outcome]") orelse got.text.len)];
     try testing.expectEqualStrings("false\nunit 1\nunit 2\nunit 3\nunit 4\nunit 5\nunit 6\nunit 7\nunit 8\nunit 9", answer);
 }
 
@@ -628,7 +628,7 @@ fn check_rows(got: Got, passed: bool) ![]const u8 {
     try testing.expectEqualStrings(if (passed) "true" else "false", flag);
     const start = std.mem.find(u8, report, "\nlsp ") orelse return error.MissingDiagnostic;
     const rows = report[start + 1 ..];
-    const end = std.mem.find(u8, rows, "\n\n[outcome]") orelse
+    const end = std.mem.find(u8, rows, "\n[outcome]") orelse
         std.mem.find(u8, rows, "\n\ntrace[") orelse rows.len;
     return rows[0..end];
 }
@@ -645,7 +645,7 @@ fn expect_check_report(actual: []const u8, expected: []const u8) !void {
         return error.MissingDuration;
     _ = try std.fmt.parseInt(u32, whole, 10);
     try testing.expect(fraction.len == 1 and std.ascii.isDigit(fraction[0]));
-    const annotations = std.mem.find(u8, rest, "\n\n[outcome]") orelse
+    const annotations = std.mem.find(u8, rest, "\n[outcome]") orelse
         std.mem.find(u8, rest, "\n\ntrace[") orelse rest.len;
     try testing.expectEqualStrings(suffix[" s)".len..], rest[0..annotations]);
 }
