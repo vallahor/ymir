@@ -346,6 +346,56 @@ test "ymui gallery content: the input add-ons keep independent actions" {
     }
 }
 
+test "ymui gallery choices: multi-pick, filter and footer are independent" {
+    const m: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m.with_density(density));
+        defer t.deinit();
+        var choices: ChatGallery = .{ .page = .choices };
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Items: 2");
+        try t.click_tag(ctx, "combo_plants");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Trees");
+        _ = try label_box(ctx, "Flowers");
+        try t.click_tag(ctx, "combo_plants.1");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(!choices.choice_selection.isSet(1));
+        try t.press_key(.down, .{});
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(choices.choice_selection.isSet(2));
+        try std.testing.expectEqual(3, choices.choice_selection.count());
+        try std.testing.expect(ctx.find_tag("combo_plants.list") != null);
+        try t.click_tag(ctx, "combo_plants.2");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(!choices.choice_selection.isSet(2));
+        try t.write_text("rose");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Flowers");
+        try std.testing.expect(ctx.find_tag("combo_plants.0") == null);
+        try std.testing.expect(ctx.find_tag("combo_plants.3") != null);
+        const before = choices.choice_selection;
+        try t.click_tag(ctx, "combo_plants.footer");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(choices.choice_done);
+        try std.testing.expectEqual(before, choices.choice_selection);
+        try std.testing.expect(ctx.find_tag("combo_plants.list") == null);
+        try std.testing.expectEqual(ctx.find_tag("combo_plants").?, ctx.focus);
+        try t.click_tag(ctx, "combo_plants");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_query_len);
+        try t.click_tag(ctx, "combo_plants.clear");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_selection.count());
+        try std.testing.expect(ctx.find_tag("combo_plants.clear") == null);
+        try std.testing.expect(ctx.find_tag("combo_plants.list") == null);
+        _ = try label_box(ctx, "Items: 0");
+    }
+}
+
 test "ymui gallery forms: the email text and caret share the field center" {
     const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
     for ([_]f32{ 1, 2 }) |density| {
