@@ -389,7 +389,8 @@ fn deliver_end(scheduler: *Scheduler, index: u32, output: []const u8, end: wire.
     } });
     const row = scheduler.actor.get(index);
     try testing.expectEqual(.done, row.state);
-    try testing.expectEqual(1, row.turns);
+    // A turn is one assistant message: one per model call.
+    try testing.expectEqual(calls, row.turns);
     try testing.expectEqual(calls, row.calls);
     try testing.expectEqualStrings(Case.ANSWER, row.result);
 
