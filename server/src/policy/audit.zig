@@ -155,66 +155,84 @@ pub const LogRow = struct {
 
 const LOG_POLICY =
     \\SELECT 0, id, at, run, call_id, tool, action, decision, rule, layer, answer, answered_by,
-    \\ answered_at, note FROM policy_event
+    \\ answered_at, note FROM policy_event ORDER BY id DESC LIMIT ?1
 ;
 const LOG_BYPASS =
-    \\ UNION ALL SELECT 1, id, at, '', item, '', command, '', '', '', '', author, 0, exit
-    \\ FROM user_bypass
+    \\SELECT 1, id, at, '', item, '', command, '', '', '', '', author, 0, exit
+    \\ FROM user_bypass ORDER BY id DESC LIMIT ?1
 ;
-/// Newest first; at the same time, policy_event rows first, then the higher id.
-const LOG_ORDER = " ORDER BY 3 DESC, 1, 2 DESC LIMIT ?1";
 
-/// The newest `limit` rows of `policy_event` and of `user_bypass` (when the session has it),
-/// merged by time, newest first. The texts are in `arena`.
+/// Preserve newest insertion first within each source, even if the clock went backwards.
+/// Merge the two heads by time; a policy event wins a tie.
 pub fn read_log(
     arena: std.mem.Allocator,
     db: sqlite.Db,
     limit: u32,
 ) (sqlite.Error || error{OutOfMemory})![]LogRow {
     assert(limit <= READ_LIMIT_MAX);
-    const has_bypass = has_table: {
+    const count = if (limit == 0) READ_LIMIT_DEFAULT else limit;
+    var policy = try db.prepare(LOG_POLICY);
+    defer policy.finalize();
+    try policy.bind_int(1, count);
+    var has_policy = try policy.step();
+    const has_table = has_table: {
         var statement = try db.prepare(
             "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'user_bypass'",
         );
         defer statement.finalize();
         break :has_table try statement.step();
     };
-    var statement = try db.prepare(if (has_bypass) LOG_POLICY ++ LOG_BYPASS ++
-        LOG_ORDER else LOG_POLICY ++ LOG_ORDER);
-    defer statement.finalize();
-    const count = if (limit == 0) READ_LIMIT_DEFAULT else limit;
-    try statement.bind_int(1, count);
+    var bypass: ?sqlite.Statement = if (has_table) try db.prepare(LOG_BYPASS) else null;
+    defer if (bypass) |*statement| statement.finalize();
+    var has_bypass = false;
+    if (bypass) |statement| {
+        try statement.bind_int(1, count);
+        has_bypass = try statement.step();
+    }
     var rows: std.ArrayList(LogRow) = .empty;
-    while (rows.items.len < count and try statement.step()) {
-        const bypass = statement.column_int(0) == 1;
-        const decision: LogDecision = if (bypass)
-            .user_bypass
-        else
-            decision_of(std.meta.stringToEnum(Decision, statement.column_text(7)) orelse {
-                std.log.warn("audit: a policy_event row has an unknown decision", .{});
-                continue;
-            });
-        const note = if (bypass) try std.json.Stringify.valueAlloc(arena, .{
-            .author = statement.column_text(11),
-            .exit = if (statement.column_type(13) == .integer) statement.column_int(13) else null,
-        }, .{}) else try arena.dupe(u8, statement.column_text(13));
-        try rows.append(arena, .{
-            .id = statement.column_int(1),
-            .at = statement.column_int(2),
-            .run = try arena.dupe(u8, statement.column_text(3)),
-            .call_id = try arena.dupe(u8, statement.column_text(4)),
-            .tool = try arena.dupe(u8, statement.column_text(5)),
-            .action = try arena.dupe(u8, statement.column_text(6)),
-            .decision = decision,
-            .rule = try arena.dupe(u8, statement.column_text(8)),
-            .layer = try arena.dupe(u8, statement.column_text(9)),
-            .answer = try arena.dupe(u8, statement.column_text(10)),
-            .answered_by = if (bypass) "" else try arena.dupe(u8, statement.column_text(11)),
-            .answered_at = statement.column_int(12),
-            .note = note,
-        });
+    while (rows.items.len < count and (has_policy or has_bypass)) {
+        if (has_policy and (!has_bypass or policy.column_int(2) >= bypass.?.column_int(2))) {
+            if (try log_row(arena, policy, false)) |row| try rows.append(arena, row);
+            has_policy = try policy.step();
+        } else {
+            if (try log_row(arena, bypass.?, true)) |row| try rows.append(arena, row);
+            has_bypass = try bypass.?.step();
+        }
     }
     return rows.items;
+}
+
+fn log_row(
+    arena: std.mem.Allocator,
+    statement: sqlite.Statement,
+    bypass: bool,
+) std.mem.Allocator.Error!?LogRow {
+    const decision: LogDecision = if (bypass)
+        .user_bypass
+    else
+        decision_of(std.meta.stringToEnum(Decision, statement.column_text(7)) orelse {
+            std.log.warn("audit: a policy_event row has an unknown decision", .{});
+            return null;
+        });
+    const note = if (bypass) try std.json.Stringify.valueAlloc(arena, .{
+        .author = statement.column_text(11),
+        .exit = if (statement.column_type(13) == .integer) statement.column_int(13) else null,
+    }, .{}) else try arena.dupe(u8, statement.column_text(13));
+    return .{
+        .id = statement.column_int(1),
+        .at = statement.column_int(2),
+        .run = try arena.dupe(u8, statement.column_text(3)),
+        .call_id = try arena.dupe(u8, statement.column_text(4)),
+        .tool = try arena.dupe(u8, statement.column_text(5)),
+        .action = try arena.dupe(u8, statement.column_text(6)),
+        .decision = decision,
+        .rule = try arena.dupe(u8, statement.column_text(8)),
+        .layer = try arena.dupe(u8, statement.column_text(9)),
+        .answer = try arena.dupe(u8, statement.column_text(10)),
+        .answered_by = if (bypass) "" else try arena.dupe(u8, statement.column_text(11)),
+        .answered_at = statement.column_int(12),
+        .note = note,
+    };
 }
 
 fn decision_of(decision: Decision) LogDecision {
@@ -398,7 +416,7 @@ test "policy log: a new session file has the table; reads are newest first with 
     try testing.expectEqualStrings("c2", newest[1].call_id);
     try testing.expectEqual(3, (try read_log(arena, db, 0)).len);
     try db.exec("UPDATE policy_event SET at=2 WHERE call_id='c1'");
-    try testing.expectEqualStrings("c1", (try read_log(arena, db, 1))[0].call_id);
+    try testing.expectEqualStrings("c3", (try read_log(arena, db, 1))[0].call_id);
     for (0..READ_LIMIT_DEFAULT) |_| {
         _ = try write(db, .{
             .at_ms = 1,

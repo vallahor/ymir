@@ -3649,9 +3649,8 @@ fn provider_usage(
 /// ask rows and the `!!` lines (decision `user_bypass`), merged by time.
 fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.PolicyLogParams, arena, message) orelse return;
-    const asked = params.limit orelse audit.READ_LIMIT_DEFAULT;
-    if (asked < 1) return runner.reply_kind(message.id, .invalid_params, "limit: at least 1");
-    const limit: u32 = @intCast(@min(asked, audit.READ_LIMIT_MAX));
+    const asked = params.limit orelse 0;
+    const limit: u32 = @intCast(std.math.clamp(asked, 0, audit.READ_LIMIT_MAX));
     const rows = try audit.read_log(arena, runner.writer.db, limit);
     const events = try arena.alloc(protocol.PolicyEvent, rows.len);
     for (rows, events) |row, *out| out.* = .{

@@ -4733,6 +4733,55 @@ test "runner: session/policy_log merges the user_bypass rows with the policy row
     try testing.expectEqual(@as(i64, 0), statement.column_int(0));
 }
 
+test "runner: policy log accepts zero and merges both insertion sequences at equal times" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var runner = try fixture.open();
+    defer runner.close();
+    const db = runner.writer.db;
+    const audit = @import("../policy/audit.zig");
+    const store = @import("../store/store.zig");
+    for ([_][]const u8{ "c1", "c2", "c3" }, [_]i64{ 10, 1, 3 }) |id, at| {
+        _ = try audit.write(db, .{
+            .at_ms = at,
+            .call_id = id,
+            .tool = "bash",
+            .action = "exec x",
+            .decision = .deny,
+        });
+    }
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.user_bypass, &refusal);
+    for ([_][]const u8{ "b1", "b2" }, [_]i64{ 100, 3 }) |id, at| {
+        _ = try audit.write_bypass(db, .{
+            .at_ms = at,
+            .item = id,
+            .author = "user",
+            .client = "local",
+            .cwd = fixture.root,
+            .command = "echo x",
+        });
+    }
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/policy_log\",\"params\":" ++
+        "{\"session\":\"s_1\",\"limit\":";
+    for ([_][]const u8{ "0", "-1", "2" }, [_]usize{ 5, 5, 2 }) |limit, size| {
+        var buf: [256]u8 = undefined;
+        const line = try std.mem.print(&buf, "{s}{s}}}}}", .{ request, limit });
+        const reply = try send(fixture, &runner, line);
+        defer testing.allocator.free(reply);
+        const decoded = try std.json.parseFromSlice(struct {
+            result: protocol.PolicyLogResult,
+        }, testing.allocator, reply, .{ .ignore_unknown_fields = true });
+        defer decoded.deinit();
+        const events = decoded.value.result.events;
+        try testing.expectEqual(size, events.len);
+        const sequence = [_][]const u8{ "c3", "b2", "b1", "c2", "c1" };
+        for (events, sequence[0..size]) |event, id| {
+            try testing.expectEqualStrings(id, event.call_id);
+        }
+    }
+}
+
 /// Sends `line` and expects `needle` `times` in the output.
 fn send_free(
     fixture: *Fixture,
