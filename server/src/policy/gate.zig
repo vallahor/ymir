@@ -1242,6 +1242,56 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
 }
 
+test "policy gate: a deny row has the call, the rule and the action; a preview writes none" {
+    var clock: FakeClock = .{ .wall = 7 };
+    const policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"exec rm *\",\"why\":\"no deletes\"},{\"deny\":\"exec curl *\"}]}",
+    }, .{ .workspace = "/p", .project = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const seam = gate.agent_gate();
+    _ = seam.check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm -f x.txt\"}" }).deny;
+    // A preview and an allowed call write no row.
+    try testing.expect(!seam.allows_early(.{
+        .id = "c2",
+        .name = "bash",
+        .args = "{\"command\":\"rm -f y.txt\"}",
+    }));
+    try testing.expect(seam.check(.{
+        .id = "c3",
+        .name = "bash",
+        .args = "{\"command\":\"printf a\"}",
+    }) == .allow);
+    // A secret in the command is not stored.
+    _ = seam.check(.{
+        .id = "c4",
+        .name = "bash",
+        .args = "{\"command\":\"curl -H 'Authorization: Bearer " ++ "abcdefghijklmnop1234' x\"}",
+    }).deny;
+    var rows = try db.prepare("SELECT at, run, call_id, tool, action, decision, rule, layer, " ++
+        "answer, answered_by, answered_at FROM policy_event ORDER BY id");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqual(@as(i64, 7), rows.column_int(0));
+    for ([_][]const u8{
+        "", "c1", "bash", "exec rm -f x.txt", "deny", "deny exec rm *", "global", "", "",
+    }, 1..) |expected, column| {
+        try testing.expectEqualStrings(expected, rows.column_text(@intCast(column)));
+    }
+    try testing.expectEqual(@as(i64, 0), rows.column_int(10));
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("c4", rows.column_text(2));
+    try testing.expect(std.mem.find(u8, rows.column_text(4), "[redacted]") != null);
+    try testing.expect(std.mem.find(u8, rows.column_text(4), "abcdefghijklmnop1234") == null);
+    try testing.expect(!try rows.step());
+}
+
 test "policy gate: fold file reads skip denied paths and paths that require approval" {
     var clock: FakeClock = .{};
     const policy = try Policy.load(testing.allocator, &.{

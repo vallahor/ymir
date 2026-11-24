@@ -3755,6 +3755,15 @@ fn input_problem(arena: std.mem.Allocator, input: protocol.Input) !?[]const u8 {
     return null;
 }
 
+test "runner: each approval decision gives the answer of its audit row" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("allow_once", audit.answer_text(audit_answer(.once)));
+    try testing.expectEqualStrings("allow_session", audit.answer_text(audit_answer(.session)));
+    try testing.expectEqualStrings("allow_project", audit.answer_text(audit_answer(.project)));
+    try testing.expectEqualStrings("deny", audit.answer_text(audit_answer(.deny)));
+    try testing.expectEqualStrings("deny", audit.answer_text(audit_answer(.cancel)));
+}
+
 test "image input: enforce the count and decoded byte limits" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

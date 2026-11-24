@@ -76,6 +76,76 @@ test "claude settings: overridden: a global deny that a session allow can undo i
     try testing.expect(!try has(settings, "deny", "Bash(curl:*)"));
 }
 
+/// The `list` ("deny" or "ask") of the settings, joined with "\n"; "" when the key is absent.
+fn list_of(arena: std.mem.Allocator, settings: claude_settings.Settings, list: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, settings.text, .{});
+    const value = parsed.object.get("permissions").?.object.get(list) orelse return "";
+    var items: std.ArrayList([]const u8) = .empty;
+    for (value.array.items) |item| try items.append(arena, item.string);
+    return std.mem.join(arena, "\n", items.items);
+}
+
+fn listed(list: []const u8, entry: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, entry)) return true;
+    }
+    return false;
+}
+
+test "claude settings: a mixed policy: each deny and ask, the floor, a local allow, no ask" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rules = "{\"rules\":[{\"deny\":\"exec git push *\"}," ++
+        "{\"deny\":\"exec npm|pnpm publish\"}," ++
+        "{\"deny\":\"exec make *.o\"},{\"deny\":\"exec *\"},{\"deny\":\"file.write secret/**\"}," ++
+        "{\"deny\":\"file.read ~/.aws2/**\"},{\"deny\":\"file.read src/[ab].key\"}," ++
+        "{\"deny\":\"mcp srv/tool\"},{\"ask\":\"exec curl *\"},{\"ask\":\"file.write docs/**\"}," ++
+        "{\"allow\":\"exec git status\"}]}";
+    var mixed = try settings_of(rules, null);
+    defer mixed.deinit(testing.allocator);
+    const deny = try list_of(arena, mixed, "deny");
+    // A prefix, one entry per alternative, every command, real paths, `~/` under the home; the
+    // floor: the secrets, ymir's state and each session's settings file.
+    for ([_][]const u8{
+        "Bash(git push:*)",
+        "Bash(npm publish)",
+        "Bash(pnpm publish)",
+        "Bash",
+        "Edit(//p/secret/**)",
+        "Read(//h/.aws2/**)",
+        "Read(//h/.ssh/**)",
+        "Edit(//h/.ymir/**)",
+        "Edit(//p/.ymir/local/sessions/*/settings.json)",
+    }) |entry| try testing.expect(listed(deny, entry));
+    // Not Claude's syntax: a glob inside a word, a class, mcp; an allow is never written.
+    for ([_][]const u8{ "make", "[ab]", "srv", "status" }) |word| {
+        try testing.expect(std.mem.find(u8, deny, word) == null);
+    }
+    const ask = try list_of(arena, mixed, "ask");
+    try testing.expectEqualStrings("Bash(curl:*)\nEdit(//p/docs/**)", ask);
+    try testing.expect(mixed.bypass_off);
+    // A more local allow may undo part of a deny: those denies and the asks of its kinds are
+    // left to the check.
+    var local = try settings_of(
+        rules,
+        "{\"rules\":[{\"allow\":\"exec git push origin *\"},{\"allow\":\"file.write docs/a.md\"}]}",
+    );
+    defer local.deinit(testing.allocator);
+    const local_deny = try list_of(arena, local, "deny");
+    try testing.expect(!listed(local_deny, "Bash(git push:*)"));
+    try testing.expect(!listed(local_deny, "Bash"));
+    try testing.expect(listed(local_deny, "Read(//h/.aws2/**)"));
+    try testing.expectEqualStrings("", try list_of(arena, local, "ask"));
+    // No ask rule: the bypass stays and the ask list is empty.
+    var plain = try settings_of("{\"rules\":[{\"deny\":\"exec rm *\"}]}", null);
+    defer plain.deinit(testing.allocator);
+    try testing.expect(!plain.bypass_off);
+    try testing.expectEqualStrings("", try list_of(arena, plain, "ask"));
+    try testing.expect(listed(try list_of(arena, plain, "deny"), "Bash(rm:*)"));
+}
+
 /// The settings text of an empty policy with `attribution`.
 fn attribution_text(attribution: claude_settings.Attribution) !claude_settings.Settings {
     var policy = try Policy.load(testing.allocator, &.{ null, null, null, null }, ROOTS);
