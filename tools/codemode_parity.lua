@@ -413,6 +413,7 @@ local function normal(text, roots)
   -- A table's address and the random nonce of a notice differ on each run.
   text = text:gsub("table: 0x%x+", "table: ADDR")
   text = text:gsub("%[ymir #%x+%]", "[ymir #NONCE]"):gsub("without #%x+ ", "without #NONCE ")
+  text = text:gsub("(%[ymir %a+ #)%x+%]", "%1NONCE]")
   local parts, rest = {}, text
   for _ = 1, #text do
     local k = rest:find("/ymir-out/", 1, true)
