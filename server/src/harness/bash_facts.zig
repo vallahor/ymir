@@ -16,6 +16,11 @@ const EXIT_NOT_FOUND: i64 = 127;
 pub const TIMEOUT_S_DEFAULT: u32 = 120;
 /// Past the sleeps of a command with no timeout (`plain_sleeps`): room for what else it runs.
 pub const SLEEP_ROOM_S: f64 = 60;
+/// The most changed files the `[changed: ...]` line names.
+const CHANGED_SHOWN_MAX: usize = 30;
+/// A script's call: the lines and bytes of the output's tail in its details.
+pub const TAIL_LINES: u32 = 30;
+pub const TAIL_BYTES: u32 = 2048;
 
 /// How ymir ended the command before its own end.
 pub const Stop = enum { none, timeout, cancel };
@@ -64,6 +69,8 @@ pub const Facts = struct {
     command: []const u8 = "",
     /// The command's stderr, for the hint of a codemode call run as a shell command.
     stderr: []const u8 = "",
+    /// The files the command changed (`ChangedFiles.since`), sorted.
+    files: []const []const u8 = &.{},
 
     /// The call failed: an exit that is not 0 and not benign, a stop of ymir or a shell that
     /// ended.
@@ -187,6 +194,14 @@ pub fn write_trailer(writer: *std.Io.Writer, facts: Facts) std.Io.Writer.Error!v
             "hint: tools.NAME{...} is Lua: run it with the codemode tool, not bash.\n",
         );
     }
+    if (facts.files.len > 0) {
+        try writer.writeAll("[changed: ");
+        for (facts.files[0..@min(facts.files.len, CHANGED_SHOWN_MAX)], 0..) |path, index| {
+            if (index > 0) try writer.writeAll(", ");
+            try writer.writeAll(path);
+        }
+        try writer.writeAll("]\n");
+    }
     if (facts.stop == .timeout) {
         if (facts.default_limit) {
             try writer.print("hint: no timeout was given, so the default of {d} s applied; " ++
@@ -234,6 +249,107 @@ pub fn write_time(writer: *std.Io.Writer, ms: u64) std.Io.Writer.Error!void {
     if (ms < std.time.ms_per_min)
         return writer.print("{d:.1} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
     return writer.print("{d}m {d}s", .{ ms / std.time.ms_per_min, ms / std.time.ms_per_s % 60 });
+}
+
+/// The details of a foreground command: what a script's structured call and the app read.
+pub const Details = struct {
+    facts: Facts,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    /// The command ran in a shell of the pool.
+    warm: bool,
+    /// The lines of the whole output: stdout, a line end, `[stderr]`, stderr.
+    lines: u64,
+    /// The file with the whole output when the text was cut; "" none.
+    spill: []const u8 = "",
+    /// A script's call: the end of the whole output (`text_tail`); null none.
+    tail: ?[]const u8 = null,
+    /// The folder the command ended in; "" unknown.
+    cwd: []const u8 = "",
+};
+
+/// The details as one JSON object, its keys in a fixed order. `extra`: more members, written
+/// as they are before the end (each starts with a comma).
+pub fn write_details(
+    writer: *std.Io.Writer,
+    details: Details,
+    extra: []const u8,
+) std.Io.Writer.Error!void {
+    assert(extra.len == 0 or extra[0] == ',');
+    const facts = details.facts;
+    const bytes = details.stdout_bytes + details.stderr_bytes;
+    try writer.print(
+        "{{\"exit\":{d},\"ms\":{d},\"stdout_bytes\":{d},\"stderr_bytes\":{d},\"warm\":{}," ++
+            "\"lines\":{d},\"bytes\":{d}",
+        .{
+            facts.code,   facts.ms,      details.stdout_bytes, details.stderr_bytes,
+            details.warm, details.lines, bytes,
+        },
+    );
+    if (details.spill.len > 0) try write_member(writer, "spill", details.spill);
+    if (details.tail) |tail| try write_member(writer, "tail", tail);
+    if (details.cwd.len > 0) try write_member(writer, "cwd", details.cwd);
+    switch (facts.stop) {
+        .none => {},
+        .timeout => try writer.writeAll(",\"killed\":\"timeout\""),
+        .cancel => try writer.writeAll(",\"killed\":\"cancelled\""),
+    }
+    switch (facts.shell_end) {
+        .none => {},
+        .signal => |signal| try writer.print(",\"shell_ended\":\"signal {d}\"", .{signal}),
+        .unknown => try writer.writeAll(",\"shell_ended\":\"?\""),
+    }
+    try writer.writeAll(",\"files\":[");
+    for (facts.files, 0..) |path, index| {
+        if (index > 0) try writer.writeByte(',');
+        try write_string(writer, path);
+    }
+    // The error lines of the output come with the known-command table.
+    try writer.writeAll("],\"errors\":[]");
+    try writer.writeAll(extra);
+    try writer.writeByte('}');
+}
+
+fn write_member(writer: *std.Io.Writer, key: []const u8, text: []const u8) !void {
+    try writer.print(",\"{s}\":", .{key});
+    try write_string(writer, text);
+}
+
+/// A JSON string: `"`, `\`, a line end, a tab and a carriage return by their short escapes,
+/// another control byte as `\u00XX`, every other byte as it is.
+pub fn write_string(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    try writer.writeByte('"');
+    for (text) |byte| switch (byte) {
+        '"' => try writer.writeAll("\\\""),
+        '\\' => try writer.writeAll("\\\\"),
+        '\n' => try writer.writeAll("\\n"),
+        '\t' => try writer.writeAll("\\t"),
+        '\r' => try writer.writeAll("\\r"),
+        0...0x08, 0x0b, 0x0c, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{byte}),
+        else => try writer.writeByte(byte),
+    };
+    try writer.writeByte('"');
+}
+
+/// The last `lines_max` lines of `text`, at most `bytes_max` bytes: cut at a line start, or,
+/// when the last line alone is longer, at the start of a character. A view of `text`.
+pub fn text_tail(text: []const u8, lines_max: u32, bytes_max: u32) []const u8 {
+    const body = std.mem.trimEnd(u8, text, "\n");
+    var start = body.len;
+    var kept: u32 = 0;
+    while (kept < lines_max and start > 0) : (kept += 1) {
+        const before = if (start < body.len) body[0 .. start - 1] else body;
+        const line_end = std.mem.findScalarLast(u8, before, '\n');
+        const line_start = if (line_end) |at| at + 1 else 0;
+        if (body.len - line_start > bytes_max) break;
+        start = line_start;
+        if (line_end == null) break;
+    }
+    if (start == body.len and body.len > 0) {
+        start = body.len -| bytes_max;
+        while (start < body.len and (body[start] & 0xC0) == 0x80) start += 1;
+    }
+    return body[start..];
 }
 
 fn expect_trailer(expected: []const u8, facts: Facts) !void {
@@ -339,6 +455,57 @@ test "bash facts: a timeout at the default limit says how to rerun; a wait says 
     });
     try testing.expectEqualStrings("[exit 127 · 5 ms]\nhint: tools.NAME{...} is Lua: run it " ++
         "with the codemode tool, not bash.\n", writer.buffered());
+}
+
+test "bash facts: the changed files line and the details in the reference order" {
+    const testing = std.testing;
+    var names: [32][]const u8 = undefined;
+    for (&names, 0..) |*name, index| name.* = if (index < 2) "a.txt" else "b";
+    try expect_trailer(
+        "[exit 2 · 5 ms]\n[changed: a.txt, b.txt]\n",
+        .{ .code = 2, .ms = 5, .files = &.{ "a.txt", "b.txt" } },
+    );
+    // At most 30 names.
+    var buffer: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try write_trailer(&writer, .{ .code = 0, .ms = 5, .files = &names });
+    try testing.expectEqual(29, std.mem.count(u8, writer.buffered(), ", "));
+
+    writer = .fixed(&buffer);
+    try write_details(&writer, .{
+        .facts = .{ .code = 2, .ms = 7, .files = &.{"made.txt"} },
+        .stdout_bytes = 3,
+        .stderr_bytes = 4,
+        .warm = true,
+        .lines = 3,
+    }, "");
+    const want = "{\"exit\":2,\"ms\":7,\"stdout_bytes\":3,\"stderr_bytes\":4," ++
+        "\"warm\":true,\"lines\":3,\"bytes\":7,\"files\":[\"made.txt\"],\"errors\":[]}";
+    try testing.expectEqualStrings(want, writer.buffered());
+    writer = .fixed(&buffer);
+    try write_details(&writer, .{
+        .facts = .{ .code = 137, .ms = 1, .stop = .timeout, .shell_end = .{ .signal = 9 } },
+        .stdout_bytes = 0,
+        .stderr_bytes = 0,
+        .warm = false,
+        .lines = 0,
+        .spill = "/s/x.log",
+        .tail = "a\"b\x01",
+        .cwd = "/r",
+    }, ",\"x\":1");
+    try testing.expectEqualStrings("{\"exit\":137,\"ms\":1,\"stdout_bytes\":0," ++
+        "\"stderr_bytes\":0,\"warm\":false,\"lines\":0,\"bytes\":0,\"spill\":\"/s/x.log\"," ++
+        "\"tail\":\"a\\\"b\\u0001\"," ++
+        "\"cwd\":\"/r\",\"killed\":\"timeout\",\"shell_ended\":\"signal 9\",\"files\":[]," ++
+        "\"errors\":[],\"x\":1}", writer.buffered());
+
+    try testing.expectEqualStrings("c\nd", text_tail("a\nb\nc\nd\n", 2, 100));
+    try testing.expectEqualStrings("a\nb", text_tail("a\nb", 30, 100));
+    try testing.expectEqualStrings("d", text_tail("abc\nd", 30, 2));
+    try testing.expectEqualStrings("fgh", text_tail("abcdefgh", 30, 3));
+    try testing.expectEqualStrings("", text_tail("", 30, 3));
+    // A cut inside a character moves to its start.
+    try testing.expectEqualStrings("b", text_tail("a\xc3\xa9b", 30, 2));
 }
 
 test "bash facts: exit 1 of a search, a diff or a test is an answer, not a failure" {

@@ -3574,7 +3574,8 @@ fn run_runner(
     if (c.context.coordination) |coordination| {
         if (coordination.test_record) |record| {
             const exit = try get_field(ev, b, "exit");
-            if (exit.kind == .int) {
+            const stopped = value.truthy(try get_field(ev, b, "killed"));
+            if (exit.kind == .int and !stopped) {
                 const red_green = @import("../workers/red_green.zig");
                 const failed = try arena.alloc([]const u8, ran.failures.len);
                 for (ran.failures, failed) |item, *id| {
@@ -3733,8 +3734,9 @@ fn runner_report(
     {
         try put_text(ev, out, "log", try save_test_log(c, output));
     }
-    const timed_out = exit_value.kind != .int;
-    const exit_code: i64 = if (exit_value.kind == .int) exit_value.u.i else -1;
+    // A stopped command has the exit of its kill, not its own.
+    const timed_out = exit_value.kind != .int or value.truthy(try get_field(ev, b, "killed"));
+    const exit_code: i64 = if (!timed_out) exit_value.u.i else -1;
     const format_name = runner_format(kind, r);
     if (std.mem.eql(u8, format_name, "junit") and r.report.len > 0) {
         const file = try c.context.read_file(ev, r.report);
@@ -4727,7 +4729,11 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             } else {
                 const timed_out = run_state(state) == .timed_out;
                 try put(ev, row, "ok", try get_field(ev, r, "ok"));
-                try put(ev, row, "exit", either(exit, value.int_value(-1)));
+                const stopped = value.truthy(try get_field(ev, r, "killed"));
+                try put(ev, row, "exit", if (stopped) value.int_value(-1) else either(
+                    exit,
+                    value.int_value(-1),
+                ));
                 try put(ev, row, "ms", try get_field(ev, r, "ms"));
                 try put(ev, row, "timed_out", bool_value(timed_out));
                 try put(ev, row, "spill", try get_field(ev, r, "spill"));
@@ -4992,7 +4998,8 @@ fn lua_wait_for(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Va
     // The loop's last command can end nonzero (no such log, no such pid): its whole text, the
     // exit line included, is the wait's evidence. A call that ran no command fails with its text.
     var output = try text_of(ev, try get_field(ev, r, "text"));
-    const exited = (try get_field(ev, r, "exit")).kind != .nil;
+    const exited = (try get_field(ev, r, "exit")).kind != .nil and
+        !value.truthy(try get_field(ev, r, "killed"));
     if (!value.truthy(try get_field(ev, r, "ok")) and !exited) return c.fail(output);
     const spill = try get_field(ev, r, "spill");
     if (spill.kind == .string) {

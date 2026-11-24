@@ -3,6 +3,7 @@
 //! reads (a cleaned preview of the output, the spill file of a cut output, the end).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
@@ -12,6 +13,7 @@ const cap = @import("cap.zig");
 const Spill = @import("spill.zig").Spill;
 const Procs = @import("procs.zig");
 const bash_facts = @import("bash_facts.zig");
+const ChangedFiles = @import("changed_files.zig");
 
 const Result = catalog.Result;
 const Args = files.Args;
@@ -77,6 +79,8 @@ const Preview = struct {
     text: []const u8,
     /// The text is not the whole output.
     cut: bool,
+    /// When `cut`: the file with the whole output; "" none.
+    spill: []const u8 = "",
 };
 
 /// The whole output when it fits the tool cap; else its head and its end around the cut
@@ -110,12 +114,12 @@ fn preview_of(
         return .{ .text = try arena.print(
             "(binary output: {d} bytes)",
             .{parts.total},
-        ), .cut = true };
+        ), .cut = true, .spill = path };
     return .{ .text = try std.mem.concat(
         arena,
         u8,
         &.{ head.text, kept.note, tail.text },
-    ), .cut = true };
+    ), .cut = true, .spill = path };
 }
 
 fn parts_of(finished: Procs.Finished) cap.Parts {
@@ -231,6 +235,7 @@ fn preview_split(
     return .{
         .text = try std.mem.concat(arena, u8, &.{ out_shown, shown_sep, "[stderr]\n", err_shown }),
         .cut = over,
+        .spill = path,
     };
 }
 
@@ -340,6 +345,7 @@ fn command_end(
     structured: bool,
     base: []const u8,
     presentation: Presentation,
+    changed: []const []const u8,
 ) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
@@ -355,6 +361,7 @@ fn command_end(
         finished.err.output;
     facts.command = command;
     facts.stderr = stderr;
+    facts.files = changed;
     facts.benign = bash_facts.exit1_benign(
         command,
         facts.code,
@@ -371,25 +378,74 @@ fn command_end(
             writer.writeByte('\n') catch return error.OutOfMemory;
         bash_facts.write_trailer(writer, facts) catch return error.OutOfMemory;
     }
-    var details: []const u8 = "";
-    if (structured) {
-        const result = try outcome.of(arena, .{
-            .end = finished.end,
-            .stop = finished.stop,
-            .timeout_s = @intFromFloat(@ceil(limit.seconds)),
-            .machine = finished.machine,
-            .output = finished.output,
-        }, NO_COUNTS);
-        details = try json(arena, .{
-            .exit = if (finished.end == .exited) finished.end.exited else null,
-            .state = @tagName(result.state),
-            .ms = finished.ms,
-            .output = preview.text,
-            .truncated = preview.cut,
-            .spill = if (finished.spill.len > 0) finished.spill else null,
-        });
-    }
+    const details = if (structured)
+        try details_of(arena, finished, facts, preview, limit, presentation)
+    else
+        "";
     return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
+}
+
+/// The details JSON of a foreground command. After the fields of the reference shape come
+/// `state`, `output` and `truncated`, which the codemode helpers still read.
+fn details_of(
+    arena: std.mem.Allocator,
+    finished: Procs.Finished,
+    facts: bash_facts.Facts,
+    preview: Preview,
+    limit: Limit,
+    presentation: Presentation,
+) error{OutOfMemory}![]const u8 {
+    // The notice about the outer sandbox is the end of stderr.
+    const notice = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
+    const err_total = finished.err.total + notice.len;
+    const has_err = err_total > 0;
+    const sep = if (has_err) stderr_sep(parts_of(finished)) else "";
+    const err_head = if (has_err) "[stderr]\n" else "";
+    const newlines = finished.newlines + sep.len + @intFromBool(has_err) +
+        finished.err.newlines + std.mem.count(u8, notice, "\n");
+    const last: ?u8 = if (notice.len > 0) notice[notice.len - 1] else if (has_err)
+        finished.err.output[finished.err.output.len - 1]
+    else if (finished.total > 0)
+        finished.output[finished.output.len - 1]
+    else
+        null;
+    var tail: ?[]const u8 = null;
+    if (presentation == .script and last != null) {
+        const end = try model_text.clean(arena, try std.mem.concat(arena, u8, &.{
+            finished.output, sep, err_head, finished.err.output, notice,
+        }));
+        if (!end.binary) tail = bash_facts.text_tail(
+            end.text,
+            bash_facts.TAIL_LINES,
+            bash_facts.TAIL_BYTES,
+        );
+    }
+    const state = (try outcome.of(arena, .{
+        .end = finished.end,
+        .stop = finished.stop,
+        .timeout_s = @intFromFloat(@ceil(limit.seconds)),
+        .machine = finished.machine,
+        .output = finished.output,
+    }, NO_COUNTS)).state;
+    var extra: std.Io.Writer.Allocating = .init(arena);
+    const extra_writer = &extra.writer;
+    extra_writer.print(",\"state\":\"{t}\",\"output\":", .{state}) catch
+        return error.OutOfMemory;
+    bash_facts.write_string(extra_writer, preview.text) catch return error.OutOfMemory;
+    extra_writer.print(",\"truncated\":{}", .{preview.cut}) catch return error.OutOfMemory;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    bash_facts.write_details(&out.writer, .{
+        .facts = facts,
+        .stdout_bytes = finished.total,
+        .stderr_bytes = err_total,
+        // Every POSIX command runs in a shell of the pool: a warm one, or one started for it.
+        .warm = builtin.os.tag != .windows,
+        .lines = newlines + @intFromBool(last != null and last.? != '\n'),
+        .spill = if (preview.cut) preview.spill else "",
+        .tail = tail,
+        .cwd = finished.cwd,
+    }, extra.written()) catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// An ended background job as a result: `job N ended`, its output, then the end when it is not
@@ -505,6 +561,7 @@ pub fn run(
     structured: bool,
     stop: *const std.atomic.Value(bool),
     presentation: Presentation,
+    changed: *ChangedFiles,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
     if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
@@ -519,6 +576,11 @@ pub fn run(
         return files.fail(arena, "command is empty", .{});
     const limit: Limit = .of(args, command);
     const background = args.boolean("background");
+    const repository = if (background or ChangedFiles.looks_only(command))
+        null
+    else
+        try ChangedFiles.git_root(arena, changed.io, shells.root);
+    const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
         .command = command,
         .timeout_ns = if (background) 0 else limit.ns(),
@@ -552,6 +614,10 @@ pub fn run(
     }
     if (!shells.wait(id, stop, null, true)) return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
+    const changed_files = if (repository) |root|
+        try changed.since(arena, root, started)
+    else
+        &.{};
     return command_end(
         arena,
         spill,
@@ -562,6 +628,7 @@ pub fn run(
         structured,
         shells.root,
         presentation,
+        changed_files,
     );
 }
 
@@ -587,7 +654,7 @@ pub fn user_end(
     assert(timeout_s > 0);
     const limit: Limit = .{ .seconds = @floatFromInt(timeout_s) };
     const result =
-        try command_end(arena, spill, "user", "", finished, limit, false, base, .direct);
+        try command_end(arena, spill, "user", "", finished, limit, false, base, .direct, &.{});
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
 }

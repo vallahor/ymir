@@ -184,6 +184,70 @@ test "harness bash: output, exit, time limit and structured details" {
     try testing.expectEqualStrings("command is empty", missing.text);
 }
 
+test "harness bash: the changed files line and the details of a command in a repository" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const init = fixture.bash(
+        \\{"command":"git init -q"}
+    );
+    if (init.failed) return error.SkipZigTest;
+    const made = fixture.bash(
+        \\{"command":"echo hi > made.txt; echo 'k.c:2:1: error: boom' >&2; exit 2"}
+    );
+    try testing.expect(made.failed);
+    try testing.expect(std.mem.find(u8, made.text, "]\n[changed: made.txt]\n") != null);
+    const details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        made.details_json,
+        .{},
+    );
+    defer details.deinit();
+    const fields = details.value.object;
+    try expect_keys(&.{
+        "exit",   "ms",        "stdout_bytes", "stderr_bytes", "warm",   "lines",
+        "bytes",  "tail",      "cwd",          "files",        "errors", "state",
+        "output", "truncated",
+    }, fields);
+    try testing.expectEqual(@as(i64, 2), fields.get("exit").?.integer);
+    try testing.expectEqual(@as(i64, 0), fields.get("stdout_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 21), fields.get("stderr_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 21), fields.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, 2), fields.get("lines").?.integer);
+    try testing.expect(fields.get("warm").?.bool);
+    try testing.expectEqualStrings("[stderr]\nk.c:2:1: error: boom", fields.get("tail").?.string);
+    try testing.expectEqualStrings("made.txt", fields.get("files").?.array.items[0].string);
+    // A command that only looks runs no git status; a direct call has no tail.
+    const look = fixture.bash_as(
+        \\{"command":"ls"}
+    , .direct);
+    try testing.expect(std.mem.find(u8, look.text, "[changed: ") == null);
+    const looked = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        look.details_json,
+        .{},
+    );
+    defer looked.deinit();
+    try testing.expectEqual(@as(usize, 0), looked.value.object.get("files").?.array.items.len);
+    try testing.expect(looked.value.object.get("tail") == null);
+    // A timeout names how the command was stopped.
+    const timed = fixture.bash(
+        \\{"command":"sleep 30","timeout":0.3}
+    );
+    const timed_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        timed.details_json,
+        .{},
+    );
+    defer timed_details.deinit();
+    try testing.expectEqualStrings("timeout", timed_details.value.object.get("killed").?.string);
+}
+
 /// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.
 fn expect_facts(text: []const u8, before: []const u8, after: []const u8) !void {
     if (!std.mem.startsWith(u8, text, before) or !std.mem.endsWith(u8, text, after)) {
