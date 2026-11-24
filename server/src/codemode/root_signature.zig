@@ -10,7 +10,7 @@ pub fn of(name: []const u8) []const u8 {
             .read, .grep, .find, .ls => HINT,
             .write, .edit, .bash => "",
         },
-        .scout => @embedFile("scout_recipes.txt") ++ HINT,
+        .scout => @import("scout_recipes.zig").TEXT ++ HINT,
         .mcp, .other => "",
     };
 }

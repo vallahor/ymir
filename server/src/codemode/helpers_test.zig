@@ -1298,7 +1298,7 @@ test "library roots: signature shows exact suffixes without changing contracts" 
         "(read-only, e.g. \"lib:pkg/file\"); results show that form; " ++
         "ls{path=\":\"} lists the roots.";
     const read = "tools.read{offset?:integer, path:string}: Read a file.";
-    const recipes = @embedFile("scout_recipes.txt");
+    const recipes = @import("scout_recipes.zig").TEXT;
     try expect_cases(&.{
         .{ .source = "return signature('read')", .text = read ++ hint },
         .{ .source = "return signature('tools.read')", .text = read ++ hint },
