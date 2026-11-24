@@ -152,6 +152,85 @@ pub fn cap_text(
     return std.mem.concat(arena, u8, &.{ result.head, result.note, result.tail });
 }
 
+/// The first words of the end marker of a script's cut text: json.decode and a script's line
+/// loop look for them.
+pub const SCRIPT_CUT = "[ymir: output cut here;";
+
+/// The size of a whole text: its bytes and its lines (a last line with no '\n' counts).
+pub const Size = struct {
+    bytes: u64,
+    lines: u64,
+
+    pub fn of_text(text: []const u8) Size {
+        return .{ .bytes = text.len, .lines = Parts.of_text(text).lines() };
+    }
+
+    pub fn over(size: Size) bool {
+        return size.bytes > OUT_MAX or size.lines > OUT_LINES;
+    }
+};
+
+/// A script's cut text: the kept head (it ends with a line end) and the end marker.
+pub const ScriptCut = struct { kept: []const u8, mark: []const u8 };
+
+/// A codemode script's tool text past the tool cap: its head (at a line end when one is near)
+/// and a marker line that ends the text. A middle cut would hide lines while the text still
+/// reads whole, so only the head is kept. `text`: the whole text, or its head when memory kept
+/// no more; `size`: the whole text's size. `spill`: the file the caller wrote the whole text to
+/// ("": none was saved). Null: the text fits.
+pub fn script_cut(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    size: Size,
+    spill: []const u8,
+) error{OutOfMemory}!?ScriptCut {
+    assert(text.len <= size.bytes);
+    if (!size.over()) return null;
+    var head: usize = @intCast(@min(OUT_MAX, line_end(text, OUT_LINES), text.len));
+    if (head == OUT_MAX) {
+        if (std.mem.findScalarLast(u8, text[0..head], '\n')) |newline| {
+            if (newline >= head / 2) head = newline + 1;
+        }
+    }
+    while (head > 0 and head < text.len and (text[head] & 0xC0) == 0x80) head -= 1;
+    const ends_line = head > 0 and text[head - 1] == '\n';
+    var mark: std.Io.Writer.Allocating = .init(arena);
+    write_script_mark(&mark.writer, .{
+        .kept = head,
+        .total = size.bytes,
+        .lines_kept = std.mem.count(u8, text[0..head], "\n") + @intFromBool(!ends_line),
+        .lines = size.lines,
+        .spill = spill,
+    }) catch return error.OutOfMemory;
+    const kept = if (head == 0 or ends_line)
+        text[0..head]
+    else
+        try std.mem.concat(arena, u8, &.{ text[0..head], "\n" });
+    return .{ .kept = kept, .mark = mark.written() };
+}
+
+const ScriptMark = struct {
+    kept: u64,
+    total: u64,
+    lines_kept: u64,
+    lines: u64,
+    /// The file with the whole output; "": none was kept.
+    spill: []const u8,
+};
+
+fn write_script_mark(writer: *std.Io.Writer, mark: ScriptMark) std.Io.Writer.Error!void {
+    try writer.writeAll(SCRIPT_CUT ++ " this text is incomplete: ");
+    try write_thousands(writer, mark.kept);
+    try writer.writeAll(" of ");
+    try write_thousands(writer, mark.total);
+    try writer.print(" bytes, lines 1–{d} of {d}; ", .{ mark.lines_kept, mark.lines });
+    if (mark.spill.len > 0) {
+        try writer.print("whole output: {s}; read that file, not this text]\n", .{mark.spill});
+    } else {
+        try writer.writeAll("the whole output was not saved]\n");
+    }
+}
+
 /// 41234 as "41,234".
 pub fn write_thousands(writer: *std.Io.Writer, value: u64) std.Io.Writer.Error!void {
     var buffer: [24]u8 = undefined;
@@ -163,7 +242,7 @@ pub fn write_thousands(writer: *std.Io.Writer, value: u64) std.Io.Writer.Error!v
 }
 
 /// The offset after the first `count` lines of `text` (its length when it has fewer).
-pub fn line_end(text: []const u8, count: u64) u64 {
+fn line_end(text: []const u8, count: u64) u64 {
     var at: usize = 0;
     var seen: u64 = 0;
     while (seen < count) : (seen += 1) {
@@ -244,4 +323,42 @@ test "harness cap: a head and a tail of a longer text cut like the whole text" {
     try testing.expectEqualStrings(whole.head, split.head);
     try testing.expectEqualStrings(whole.note, split.note);
     try testing.expectEqualStrings(whole.tail, split.tail);
+}
+
+test "harness cap: a script's text past the cap keeps its head and gets the end marker" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var numbered: std.Io.Writer.Allocating = .init(arena);
+    for (1..6001) |line| try numbered.writer.print("{d:0>9}\n", .{line});
+    const lines = numbered.written();
+    try testing.expectEqual(@as(?ScriptCut, null), try script_cut(
+        arena,
+        lines[0..100],
+        .of_text(lines[0..100]),
+        "/s/x.txt",
+    ));
+    // 6,000 lines of 10 bytes: the line cap keeps 2,000 lines, at a line end.
+    const cut_lines = (try script_cut(arena, lines, .of_text(lines), "/s/x.txt")).?;
+    try testing.expectEqualStrings(lines[0..20_000], cut_lines.kept);
+    const expected_mark = SCRIPT_CUT ++ " this text is incomplete: 20,000 of 60,000 bytes, " ++
+        "lines 1–2000 of 6000; whole output: /s/x.txt; read that file, not this text]\n";
+    try testing.expectEqualStrings(expected_mark, cut_lines.mark);
+    // No spill file: the marker says the whole text was not saved.
+    const unsaved = (try script_cut(arena, lines, .of_text(lines), "")).?;
+    try testing.expect(std.mem.endsWith(u8, unsaved.mark, "the whole output was not saved]\n"));
+    // One line of 3- and 2-byte runes: the head stops before a rune and gets a line end.
+    var runes: std.Io.Writer.Allocating = .init(arena);
+    for (0..6000) |_| try runes.writer.writeAll("日本語é");
+    const wide = (try script_cut(arena, runes.written(), .of_text(runes.written()), "")).?;
+    try testing.expect(std.unicode.utf8ValidateSlice(wide.kept));
+    try testing.expect(std.mem.endsWith(u8, wide.kept, "\n"));
+    try testing.expect(wide.kept.len <= OUT_MAX + 1);
+    try testing.expect(std.mem.find(u8, wide.mark, "bytes, lines 1–1 of 1;") != null);
+    // A head that memory kept: the size of the whole text counts.
+    const big: Size = .{ .bytes = 1_000_000, .lines = 100_000 };
+    const kept_head = (try script_cut(arena, lines, big, "/s/y.txt")).?;
+    try testing.expectEqualStrings(lines[0..20_000], kept_head.kept);
+    try testing.expect(std.mem.find(u8, kept_head.mark, "20,000 of 1,000,000 bytes, lines " ++
+        "1–2000 of 100000;") != null);
 }

@@ -241,23 +241,18 @@ fn preview_split(
     };
 }
 
-/// The first words of the end marker of a script's cut text: json.decode and a script's line
-/// loop look for them.
-const SCRIPT_CUT = "[ymir: output cut here;";
-
 /// A script's output and the end marker of its cut ("" when it is whole).
-const ScriptCut = struct { preview: Preview, mark: []const u8 };
+const ScriptOutput = struct { preview: Preview, mark: []const u8 };
 
-/// The output of a script's call. Past the tool cap: its head (at a line end when one is near)
-/// and a marker that ends the whole text. A middle cut would hide lines while the text still
-/// reads whole, so only the head is kept. The marker names the spill file with the whole
-/// output. A stream that memory did not keep whole counts its bytes and lines as written.
-fn script_cut(
+/// The output of a script's call: whole, or past the tool cap its head and the marker of
+/// `cap.script_cut`. The spill file gets the whole output first, so the marker can name it.
+/// A stream that memory did not keep whole counts its bytes and lines as written.
+fn script_output(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
     finished: Procs.Finished,
-) error{OutOfMemory}!ScriptCut {
+) error{OutOfMemory}!ScriptOutput {
     const out = parts_of(finished);
     const err = stream_parts(finished.err);
     const has_err = err.total > 0;
@@ -268,24 +263,14 @@ fn script_cut(
     const text = if (finished.cut) out_text else try std.mem.concat(arena, u8, &.{
         out_text, sep, err_head, try whole_text(arena, err.head),
     });
-    const total: u64 = if (whole_here) text.len else out.total + sep.len + err_head.len +
-        err.total;
-    const lines: u64 = if (whole_here)
-        line_count(.of_text(text))
-    else
-        line_count(out) + line_count(err) + @intFromBool(has_err);
-    if (total <= cap.OUT_MAX and lines <= cap.OUT_LINES) return .{
+    const size: cap.Size = if (whole_here) .of_text(text) else .{
+        .bytes = out.total + sep.len + err_head.len + err.total,
+        .lines = line_count(out) + line_count(err) + @intFromBool(has_err),
+    };
+    if (!size.over()) return .{
         .preview = try preview_split(arena, spill, kind, finished),
         .mark = "",
     };
-    var head: usize = @intCast(@min(cap.OUT_MAX, cap.line_end(text, cap.OUT_LINES), text.len));
-    if (head == cap.OUT_MAX) {
-        if (std.mem.findScalarLast(u8, text[0..head], '\n')) |newline| {
-            if (newline >= head / 2) head = newline + 1;
-        }
-    }
-    while (head > 0 and head < text.len and (text[head] & 0xC0) == 0x80) head -= 1;
-    const ends_line = head > 0 and text[head - 1] == '\n';
     var path = finished.spill;
     if (path.len == 0 and whole_here) {
         const raw = if (has_err)
@@ -294,41 +279,8 @@ fn script_cut(
             out.head;
         path = (try spill.write(arena, kind, raw)) orelse "";
     }
-    var mark: std.Io.Writer.Allocating = .init(arena);
-    write_script_mark(&mark.writer, .{
-        .kept = head,
-        .total = total,
-        .lines_kept = std.mem.count(u8, text[0..head], "\n") + @intFromBool(!ends_line),
-        .lines = lines,
-        .spill = path,
-    }) catch return error.OutOfMemory;
-    const kept = if (head == 0 or ends_line)
-        text[0..head]
-    else
-        try std.mem.concat(arena, u8, &.{ text[0..head], "\n" });
-    return .{ .preview = .{ .text = kept, .cut = true, .spill = path }, .mark = mark.written() };
-}
-
-const ScriptMark = struct {
-    kept: u64,
-    total: u64,
-    lines_kept: u64,
-    lines: u64,
-    /// The file with the whole output; "": none was kept.
-    spill: []const u8,
-};
-
-fn write_script_mark(writer: *std.Io.Writer, mark: ScriptMark) std.Io.Writer.Error!void {
-    try writer.writeAll(SCRIPT_CUT ++ " this text is incomplete: ");
-    try cap.write_thousands(writer, mark.kept);
-    try writer.writeAll(" of ");
-    try cap.write_thousands(writer, mark.total);
-    try writer.print(" bytes, lines 1–{d} of {d}; ", .{ mark.lines_kept, mark.lines });
-    if (mark.spill.len > 0) {
-        try writer.print("whole output: {s}; read that file, not this text]\n", .{mark.spill});
-    } else {
-        try writer.writeAll("the whole output was not saved]\n");
-    }
+    const cut = (try cap.script_cut(arena, text, size, path)).?;
+    return .{ .preview = .{ .text = cut.kept, .cut = true, .spill = path }, .mark = cut.mark };
 }
 
 /// The folder a command ended in as its exit line shows it: null when it is unknown or the
@@ -444,7 +396,7 @@ fn command_end(
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
     const script = if (presentation == .script)
-        try script_cut(arena, spill, kind, finished)
+        try script_output(arena, spill, kind, finished)
     else
         null;
     const preview = if (script) |cut| cut.preview else try preview_split(
