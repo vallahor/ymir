@@ -7759,7 +7759,11 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
         \\local a = wait{ids={'yw_c1'}}
         \\local b = wait{ids={'fixer'}, seconds=5}
         \\assert(b.fixer.text:find('came for you; It joins your conversation', 1, true))
-        \\local m = wait{mail=true}
+        \\local ok, e = pcall(wait, {mail=true})
+        \\local refused = 'a wait in this script already ended for mail: end the script to '
+        \\  .. 'read it, then wait again'
+        \\assert(not ok and e == refused, tostring(e))
+        \\local m = wait{mail=true, seconds=0}
         \\local n, why = wait{mail=true, seconds=0}
         \\return a.yw_c1.state .. ' ' .. a.yw_c1.report .. '|' .. b.fixer.id .. ' ' .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|' .. tostring(n) .. ' ' .. why
     ;
@@ -7767,12 +7771,15 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     // An ended child answers at once with its whole answer. A live child, named: the mail
-    // from main ends the wait at once and the wait names it. wait{mail=true} takes the mail;
-    // then no mail comes: nil and the text. Each wait{} keeps its effect row.
+    // from main ends the wait at once and the wait names it. A later waiting wait{mail=true}
+    // raises (the reference refuses a positive wait after one ended for mail); a seconds=0
+    // wait{mail=true} takes the mail; then no mail comes: nil and the text. Each wait{} that
+    // ran keeps its effect row.
     try testing.expectEqualStrings("ended all good\nmore|yw_c2 running A message from " ++
         "supervisor|" ++
         "#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,ok,-\n  5,wait,ok,-"), output.text);
+        comptime trace_tail(5, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,failed,-\n" ++
+            "  8,wait,ok,-\n  9,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
