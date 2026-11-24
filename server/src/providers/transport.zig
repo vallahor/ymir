@@ -1562,10 +1562,20 @@ fn transfer_text(
             => "curl: (18) transfer closed with outstanding read data remaining",
             error.HttpHeadersInvalid => "curl: (1) Received HTTP/0.9 when not allowed",
             error.ConnectionResetByPeer => "curl: (56) Recv failure: Connection reset by peer",
+            // A TLS record that the peer cut, without its close_notify.
+            error.TlsConnectionTruncated => SSL_READ ++
+                "error:0A000126:SSL routines::unexpected eof while reading, errno 0",
+            error.TlsBadRecordMac => SSL_READ ++
+                "error:0A000119:SSL routines::decryption failed or bad record mac, errno 0",
             else => arena.print("curl: (56) Recv failure: {t}", .{err}),
         },
     }
 }
+
+/// libcurl's start of a TLS read failure, with the reference's OpenSSL. Measured with the
+/// libcurl that the reference links (8.23.0, OpenSSL 4.1.0) and a TLS server killed in a
+/// record. The bad record mac reason is OpenSSL's text for its code (`openssl errstr`).
+const SSL_READ = "curl: (56) OpenSSL SSL_read: OpenSSL/4.1.0: ";
 
 const testing = std.testing;
 
@@ -1622,6 +1632,18 @@ test "providers transport: a transfer failure reads as libcurl's; the code gives
             .step = .receive,
             .err = error.ConnectionResetByPeer,
             .text = "curl: (56) Recv failure: Connection reset by peer",
+        },
+        .{
+            .step = .read,
+            .err = error.TlsConnectionTruncated,
+            .text = "curl: (56) OpenSSL SSL_read: OpenSSL/4.1.0: " ++
+                "error:0A000126:SSL routines::unexpected eof while reading, errno 0",
+        },
+        .{
+            .step = .receive,
+            .err = error.TlsBadRecordMac,
+            .text = "curl: (56) OpenSSL SSL_read: OpenSSL/4.1.0: " ++
+                "error:0A000119:SSL routines::decryption failed or bad record mac, errno 0",
         },
         .{
             .step = .read,
