@@ -185,15 +185,15 @@ pub const TOOLS = [KIND_COUNT]Tool{
         .name = "grep",
         .description = "Search file contents with a regex (RE2-like) or a literal. path: a file " ++
             "or folder; glob: file filter; limit: matches shown; context: lines around each " ++
-            "match; expand=\"definition\": each match's enclosing definition.",
+            "match; expand=\"definition\": each match's enclosing definition; body=true reads it.",
         .schema_json = "{\"type\":\"object\"," ++
             "\"properties\":{\"pattern\":{\"type\":\"string\"}," ++
             "\"path\":{\"type\":\"string\"},\"glob\":{\"type\":\"string\"}," ++
-            "\"literal\":{\"type\":\"boolean\"}," ++
-            "\"ignore_case\":{\"type\":\"boolean\"}," ++
-            "\"limit\":{\"type\":\"integer\"}," ++
-            "\"context\":{\"type\":\"integer\"}," ++
-            "\"list\":{\"type\":\"boolean\"},\"expand\":{\"type\":\"string\"," ++
+            "\"literal\":{\"type\":\"boolean\",\"description\":\"plain text, not regex\"}," ++
+            "\"ignoreCase\":{\"type\":\"boolean\"}," ++
+            "\"limit\":{\"type\":\"integer\",\"description\":\"max output lines (100)\"}," ++
+            "\"context\":{\"type\":\"integer\",\"description\":\"lines around each match (0)\"}," ++
+            "\"body\":{\"type\":\"boolean\"},\"expand\":{\"type\":\"string\"," ++
             "\"enum\":[\"definition\",\"none\"]}}," ++
             "\"required\":[\"pattern\"]}",
         .effect = .read,
@@ -202,10 +202,10 @@ pub const TOOLS = [KIND_COUNT]Tool{
             "path",
             "glob",
             "literal",
-            "ignore_case",
+            "ignoreCase",
             "limit",
             "context",
-            "list",
+            "body",
             "expand",
         },
         .path_scoped = true,

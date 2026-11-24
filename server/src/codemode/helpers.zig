@@ -2144,7 +2144,7 @@ fn window_count(ev: *Eval, v: Value, comptime before: bool) LuaFailure!Value {
     return eval.throw_at_caller(ev, msg);
 }
 
-/// Grep one file in list mode. Only a numeric prefix before the first colon names a hit.
+/// Grep one file without expansion. Only a numeric prefix before the first colon names a hit.
 fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
     const given = lib.arg(args, 0);
@@ -2160,6 +2160,7 @@ fn lua_around(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     const grep_args = try new_table(ev);
     try put_text(ev, grep_args, "expand", "none");
     try put(ev, grep_args, "limit", either(get(ev, t, "max"), value.int_value(20)));
+    // Keep the legacy request field so field validation reports its removal.
     try put(ev, grep_args, "list", value.TRUE);
     try put(ev, grep_args, "path", path);
     try put(ev, grep_args, "pattern", pattern);
@@ -3035,10 +3036,10 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
         try report.append(arena, '}');
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");
-    // The read form and return modes describe the call without its provider summary.
-    const ToolInfo = enum { read, scout, plan };
+    // Read and grep forms describe the call without the provider summary.
+    const ToolInfo = enum { read, grep, scout, plan };
     const info = std.meta.stringToEnum(ToolInfo, tool.name);
-    if (info == .scout or (tool.strict and info != .read)) {
+    if (info == .scout or (tool.strict and info != .read and info != .grep)) {
         try report.print(arena, "\n{s}", .{tool.description});
     }
     if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);

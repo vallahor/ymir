@@ -15,7 +15,7 @@ const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 
 const READ_SCHEMA =
-    \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"}},"required":["path"]}
+    \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}
 ;
 
 const TOOLS = [_]Tool{
@@ -1244,7 +1244,7 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return signature('read'):match('^[^\\n]+'):match('^[^|]+')",
-            .text = "tools.read(args:{offset?:integer, path:string}, " ++
+            .text = "tools.read(args:{limit?:integer, offset?:integer, path:string}, " ++
                 "options?:{structured?:boolean}) -> string (default) ",
         },
         .{
@@ -1291,7 +1291,7 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.args.variants[1].fields, ',')..' '..table.concat(c.args.variants[1].required, ',')",
-            .text = "tool read offset,path path",
+            .text = "tool read limit,offset,path path",
         },
         .{
             .source = "return select(2, pcall(contract))",

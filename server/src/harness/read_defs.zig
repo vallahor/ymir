@@ -1036,22 +1036,28 @@ fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Erro
     if (last >= first) assert(last <= end);
     var line = first;
     while (line <= last) : (line += 1) {
-        const text = std.mem.trimEnd(u8, source.lines[line - 1], "\r");
-        try w.print("{d:>6}\t", .{line});
-        if (text.len > files.LINE_BYTES_MAX) {
-            try w.print(
-                "{s}… [line cut: {d} of {d} bytes shown]\n",
-                .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), files.LINE_BYTES_MAX, text.len },
-            );
-        } else try w.print("{s}\n", .{text});
+        try write_body_line(w, source.lines[line - 1], line);
     }
-    if (last < end) {
-        try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; " ++
-            "read on with offset={d}]\n", .{
-            files.READ_TEXT_MAX / 1024, first, last, end - last, end - first + 1, last + 1,
-        });
-    }
+    if (last < end) try write_body_cut(w, first, last, end);
     return last;
+}
+
+fn write_body_line(w: *Writer, raw: []const u8, line: u32) Writer.Error!void {
+    const text = std.mem.trimEnd(u8, raw, "\r");
+    try w.print("{d:>6}\t", .{line});
+    if (text.len > files.LINE_BYTES_MAX) {
+        try w.print(
+            "{s}… [line cut: {d} of {d} bytes shown]\n",
+            .{ files.utf8_prefix(text, files.LINE_BYTES_MAX), files.LINE_BYTES_MAX, text.len },
+        );
+    } else try w.print("{s}\n", .{text});
+}
+
+fn write_body_cut(w: *Writer, first: u32, last: u32, end: u32) Writer.Error!void {
+    try w.print("[cut at the {d} KB read cap: lines {d}-{d} shown, {d} of {d} left out; " ++
+        "read on with offset={d}]\n", .{
+        files.READ_TEXT_MAX / 1024, first, last, end - last, end - first + 1, last + 1,
+    });
 }
 
 fn many_head(w: *Writer, miss: Miss) Writer.Error!void {
@@ -1395,6 +1401,145 @@ pub fn file_defs(
         0,
     ), .lines = try line_finder.split_lines(scratch, data) };
 }
+
+/// Keep only the outermost definitions hit in one file, in the order matches find them.
+pub fn keep_grep_body(arena: Allocator, picks: *std.ArrayList(Entry), entry: Entry) Allocator.Error!void {
+    var index: usize = 0;
+    while (index < picks.items.len) {
+        const prior = picks.items[index];
+        if (prior.first <= entry.first and entry.last <= prior.last) return;
+        if (entry.first <= prior.first and prior.last <= entry.last) {
+            _ = picks.orderedRemove(index);
+        } else {
+            index += 1;
+        }
+    }
+    try picks.append(arena, entry);
+}
+
+/// Render each file's selected definitions before its source arena is freed.
+pub const GrepBodies = struct {
+    report: Io.Writer.Allocating,
+    items: std.ArrayList(BodyItem) = .empty,
+    more: std.ArrayList(BodyItem) = .empty,
+    remaining: usize = files.READ_TEXT_MAX,
+    shown: u32 = 0,
+
+    const BodyItem = struct {
+        path: []const u8,
+        name: []const u8,
+        kind: DefKind,
+        first: u32,
+        last: u32,
+        line: u32,
+        signature: []const u8,
+        parent: ?[]const u8,
+        depth: u32,
+        text: ?[]const u8 = null,
+    };
+
+    pub fn add(
+        bodies: *GrepBodies,
+        arena: Allocator,
+        scratch: Allocator,
+        path: []const u8,
+        lines: []const []const u8,
+        picks: []const Entry,
+        structured: bool,
+    ) Allocator.Error!void {
+        for (picks) |found| {
+            var entry = found;
+            entry.path = path;
+            const first = entry.first - @min(entry.doc, entry.first -| 1);
+            var item: BodyItem = .{
+                .path = path,
+                .name = try arena.dupe(u8, entry.name),
+                .kind = entry.kind,
+                .first = first,
+                .last = entry.last,
+                .line = entry.first,
+                .signature = try arena.dupe(u8, signature(lines, entry.first)),
+                .parent = if (entry.parent.len > 0) try arena.dupe(u8, entry.parent) else null,
+                .depth = entry.depth,
+            };
+            var one: Io.Writer.Allocating = .init(scratch);
+            defer one.deinit();
+            if (bodies.more.items.len == 0) {
+                render(&one, lines, entry, first, bodies.remaining, structured) catch
+                    return error.OutOfMemory;
+                if (bodies.shown == 0 or one.written().len <= bodies.remaining) {
+                    if (structured) {
+                        if (one.written().len > 0) item.text = try arena.dupe(u8, one.written());
+                        try bodies.items.append(arena, item);
+                    } else {
+                        if (bodies.shown > 0) {
+                            bodies.report.writer.writeByte('\n') catch return error.OutOfMemory;
+                        }
+                        bodies.report.writer.writeAll(one.written()) catch return error.OutOfMemory;
+                    }
+                    bodies.shown += 1;
+                    bodies.remaining -|= one.written().len;
+                    continue;
+                }
+            }
+            try bodies.more.append(arena, item);
+        }
+    }
+
+    /// Count the rendered bytes. The first body can go over the cap by one line.
+    fn render(
+        out: *Io.Writer.Allocating,
+        lines: []const []const u8,
+        entry: Entry,
+        first: u32,
+        budget: usize,
+        structured: bool,
+    ) Writer.Error!void {
+        const w = &out.writer;
+        if (!structured) {
+            try write_head(w, entry);
+            try w.writeByte('\n');
+        }
+        const end: u32 = @intCast(@min(entry.last, lines.len));
+        var last = first - 1;
+        while (last < end and out.written().len <= budget) {
+            last += 1;
+            const raw = lines[last - 1];
+            if (structured) {
+                if (last > first) try w.writeByte('\n');
+                try w.writeAll(std.mem.trimEnd(u8, raw, "\r"));
+            } else try write_body_line(w, raw, last);
+        }
+        if (!structured and last < end) try write_body_cut(w, first, last, end);
+    }
+
+    pub fn write(bodies: *const GrepBodies, w: *Writer) Writer.Error!void {
+        try w.writeAll(bodies.report.writer.buffered());
+        if (bodies.more.items.len == 0) return;
+        try w.print("\n[{d} more definitions over the {d} KB read cap: read them with " ++
+            "symbols=[...] or offset/limit]\n", .{ bodies.more.items.len, files.READ_TEXT_MAX / 1024 });
+        for (bodies.more.items) |item| {
+            try write_entry(w, .{
+                .path = item.path,
+                .name = item.name,
+                .parent = item.parent orelse "",
+                .kind = item.kind,
+                .first = item.line,
+                .last = item.last,
+                .depth = item.depth,
+            });
+            try w.writeByte('\n');
+        }
+    }
+
+    pub fn json(bodies: *const GrepBodies, arena: Allocator, outside: []const []const u8) Allocator.Error![]const u8 {
+        return to_json(arena, .{
+            .items = bodies.items.items,
+            .more = if (bodies.more.items.len > 0) bodies.more.items else null,
+            .outside = outside,
+        });
+    }
+};
 
 /// The largest file whose references refs reads.
 pub const REFS_FILE_BYTES_MAX: u64 = 4 << 20;
@@ -1941,6 +2086,55 @@ test "read defs: callers=true follows the doc formats for the top level, no call
         "candidate files support call references; candidate/reference limits or missing call " ++
         "captures can hide callers; outlines alone cannot prove callers absent; use a " ++
         "configured LSP for semantic navigation\n") != null);
+}
+
+test "read defs: grep body uses ignoreCase, removes repeats and keeps outside matches" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/bodies.zig",
+        \\// needle outside
+        \\
+        \\const S = struct {
+        \\    fn run() void {
+        \\        // needle once
+        \\        // needle again
+        \\    }
+        \\}; // needle outer
+        \\
+    );
+    const arguments =
+        \\{"path":"src/bodies.zig","pattern":"NEEDLE","ignoreCase":true,"body":true}
+    ;
+    const plain = try fixture.grep(arguments, false);
+    try testing.expect(!plain.failed);
+    try testing.expectEqualStrings(
+        "S · src/bodies.zig:3-8 · 6 lines\n" ++
+            "     3\tconst S = struct {\n     4\t    fn run() void {\n" ++
+            "     5\t        // needle once\n     6\t        // needle again\n" ++
+            "     7\t    }\n     8\t}; // needle outer\n\n" ++
+            "[1 matches outside every definition]\nsrc/bodies.zig:1:// needle outside\n",
+        plain.text,
+    );
+    const output = try fixture.grep(arguments, true);
+    try testing.expect(!output.failed);
+    const arena = fixture.arena_state.allocator();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, output.details_json, .{});
+    const items = value.object.get("items").?.array.items;
+    try testing.expectEqual(1, items.len);
+    try testing.expectEqualStrings("S", items[0].object.get("name").?.string);
+    try testing.expectEqual(3, items[0].object.get("line").?.integer);
+    try testing.expectEqualStrings("const S = struct", items[0].object.get("signature").?.string);
+    try testing.expectEqualStrings(
+        "src/bodies.zig:1:// needle outside",
+        value.object.get("outside").?.array.items[0].string,
+    );
+    const off = try fixture.grep(
+        \\{"path":"src/bodies.zig","pattern":"needle","body":true,"expand":"none","limit":1}
+    , false);
+    try testing.expect(!off.failed);
+    try testing.expect(std.mem.find(u8, off.text, "1:// needle outside\n") != null);
+    try testing.expect(std.mem.find(u8, off.text, "outside every definition") == null);
 }
 
 test "read defs: grep expand=definition ends each row with its enclosing definition" {
