@@ -178,11 +178,11 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    const refused = try rig.go("return tools.start({task=\"build it\"}, {expect=\"fail\"})");
+    const refused = try rig.go("return start({task=\"build it\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, refused.text, "without a step needs a name") != null);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     const ok = try rig.go(
-        "return tools.start{task='build it', name='builder', scout_skip='no files'}",
+        "return start{task='build it', name='builder', scout_skip='no files'}.text",
     );
     try testing.expect(!ok.failed);
     try testing.expect(std.mem.find(u8, ok.text, "Scout skipped:") != null);
@@ -215,7 +215,7 @@ test "workers tools: start refuses invalid scout recipes before admission" {
     };
     for (cases) |case| {
         const script = try rig.arena.allocator().print(
-            "local ok, why = pcall(tools.start, {{task='x', name='builder', scout={s}}}); " ++
+            "local ok, why = pcall(start, {{task='x', name='builder', scout={s}}}); " ++
                 "assert(not ok); return why",
             .{case.expression},
         );
@@ -234,14 +234,14 @@ test "workers tools: start refuses unknown fields without starting a child" {
     const fields = "task, step, plan, of, scout, scout_skip, name, model, effort, " ++
         "worktree, lessons";
     const budget = try rig.go(
-        "local ok, why = pcall(tools.start, {task='x', name='builder', " ++
+        "local ok, why = pcall(start, {task='x', name='builder', " ++
             "scout_skip='no files', budget=3}); assert(not ok); return why",
     );
     try testing.expectEqualStrings("start: unknown field budget; fields: " ++ fields, budget.text);
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 
     const copier = try rig.go(
-        "local ok, why = pcall(tools.start, {task='x', name='copier', " ++
+        "local ok, why = pcall(start, {task='x', name='copier', " ++
             "scout_skip='no files', copy={'local.env'}}); assert(not ok); return why",
     );
     try testing.expectEqualStrings("start: unknown field copy; fields: " ++ fields, copier.text);
@@ -283,15 +283,20 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     try testing.expectEqualStrings("why?", mails[0].text);
     // `tsak` for start's required `task`.
     const started = try rig.go(
-        "return tools.start{tsak='build it', name='builder', scout_skip='no files'}",
+        "return start{tsak='build it', name='builder', scout_skip='no files'}",
     );
     try testing.expect(!started.failed);
     try testing.expectEqualStrings("build it", rig.scheduler.actor.get(0).task);
-    // A missing required field fails before the call, and names the field.
+    // A missing required field fails before the call and names the cause. (The runner's
+    // review helper refuses first, with "plan: entry text is empty".)
     const missing = try rig.go(
-        "return tools.review({verdict=\"approve\", step=1}, {expect=\"fail\"})",
+        "return review({verdict=\"approve\", step=1}, {expect=\"fail\"})",
     );
-    try testing.expect(std.mem.find(u8, missing.text, "review: text is required") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        missing.text,
+        "review refused: bad arguments (MissingField)",
+    ) != null);
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
 }
 
@@ -511,7 +516,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     const nested = try rig.go("return tools.consult({question=\"x\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, nested.text, "no recursion") != null);
     const consultant_start = try rig.go(
-        "return tools.start({task=\"x\", name=\"y\"}, {expect=\"fail\"})",
+        "return start({task=\"x\", name=\"y\"}, {expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(
         u8,
@@ -520,7 +525,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     ) != null);
     rig.coordinator.caller.role = .main;
     // A start's own policy that does not parse: the text names the source "worker start".
-    const bad_rule = try rig.go("return tools.worker_start({task=\"x\", name=\"y\", " ++
+    const bad_rule = try rig.go("return start({task=\"x\", name=\"y\", " ++
         "scout_skip=\"no code\", " ++
         "policy={rules={{allow=\"Bash(x)\"}}}}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(
@@ -528,7 +533,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
         bad_rule.text,
         "worker start: policy: worker start: unparsable rule: Bash(x)",
     ) != null);
-    const bad_json = try rig.go("return tools.worker_start({task=\"x\", name=\"y\", " ++
+    const bad_json = try rig.go("return start({task=\"x\", name=\"y\", " ++
         "scout_skip=\"no code\", " ++
         "policy=\"{nope\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(
@@ -583,7 +588,7 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     try testing.expectEqual(@as(u32, 1), notices);
 }
 
-test "workers tools: start, worker_start and plan steps pass the same policy; the worker refuses what it denies" {
+test "workers tools: start and plan steps pass the same policy; the worker refuses what it denies" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
@@ -591,14 +596,12 @@ test "workers tools: start, worker_start and plan steps pass the same policy; th
         \\{"rules":[{"deny":"exec rm *"}]}
     ;
     _ = try rig.go(
-        \\tools.start{task="a", name="one", scout_skip="no files",
-        \\  policy={rules={{deny="exec git push *"}}}}
-        \\tools.worker_start{task="b", name="two", scout_skip="no files",
+        \\start{task="a", name="one", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}
         \\tools.plan{title="P", steps={{title="s1", task="c", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}}}
     );
-    try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
     const roots: policy_module.Roots = .{
         .home = "/h",
         .project = "/p",
@@ -629,8 +632,8 @@ test "workers tools: start, worker_start and plan steps pass the same policy; th
         arena.allocator(),
         rig.coordinator.caller.plan,
     )).?;
-    try testing.expectEqualStrings(rig.scheduler.actor.get(2).id, plan.steps[0].who);
-    try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(2).step);
+    try testing.expectEqualStrings(rig.scheduler.actor.get(1).id, plan.steps[0].who);
+    try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(1).step);
 }
 
 test "workers tools: decisions is a tool, not a global helper" {
@@ -812,17 +815,17 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     const created = try rig.go("return tools.plan{title=\"Ship\", steps={{title=\"build\", " ++
         "accept={\"tests pass\"}}, {title=\"docs\", needs={1}}}}");
     try testing.expect(std.mem.find(u8, created.text, "P1 \"Ship\" (open, 0/2 done)") != null);
-    const unchecked = try rig.go("return tools.close({step=1}, {expect=\"fail\"})");
+    const unchecked = try rig.go("return close({step=1}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, unchecked.text, "unchecked") != null);
     const early = try rig.go("return tools.plan({step=2, state=\"active\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, early.text, "needs_first") != null);
-    const review = try rig.go("return tools.review{verdict=\"approve\", text=\"good\", step=1}");
+    const review = try rig.go("return review{verdict=\"approve\", text=\"good\", step=1}");
     try testing.expect(std.mem.find(u8, review.text, "approve") != null);
     const bad_verdict = try rig.go(
-        "return tools.review({verdict=\"maybe\", text=\"x\", step=1}, {expect=\"fail\"})",
+        "return review({verdict=\"maybe\", text=\"x\", step=1}, {expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(u8, bad_verdict.text, "approve or changes") != null);
-    const closed = try rig.go("return tools.close{step=1, checks={{n=1, pass=true}}}");
+    const closed = try rig.go("return close{step=1, checks={{n=1, pass=true}}}");
     try testing.expect(std.mem.find(u8, closed.text, "closed") != null);
     const shown = try rig.go("return tools.plan{}");
     try testing.expect(std.mem.find(u8, shown.text, "2 docs [active]") != null);
@@ -834,7 +837,7 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    _ = try rig.go("return tools.start{task='build it', name='builder', scout_skip='no files'}");
+    _ = try rig.go("return start{task='build it', name='builder', scout_skip='no files'}");
     const id = try rig.arena.allocator().dupe(u8, rig.scheduler.actor.get(0).id);
     const script = try rig.arena.allocator().print(
         "return tools.msg{{action=\"send\", to=\"{s}\", text=\"one more line\"}}",
@@ -1380,17 +1383,17 @@ test "workers tools: start defaults to a managed tree only in a checkout with a 
     if (try git(arena, io, root, &.{ "init", "-q", "-b", "seed" }) == null) {
         return error.TestUnexpectedResult;
     }
-    _ = try rig.go("return tools.start{task='a',name='unborn',scout_skip='no files'}");
+    _ = try rig.go("return start{task='a',name='unborn',scout_skip='no files'}");
     try testing.expect(!rig.scheduler.actor.get(0).worktree);
     const commit = try git(arena, io, root, &.{
         "-c",     "user.name=test", "-c",            "user.email=t@t",
         "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
     });
     try testing.expect(commit != null);
-    _ = try rig.go("return tools.start{task='a',name='default tree',scout_skip='no files'}");
+    _ = try rig.go("return start{task='a',name='default tree',scout_skip='no files'}");
     try testing.expect(rig.scheduler.actor.get(1).worktree);
     _ = try rig.go(
-        "return tools.start{task='a',name='shared tree',worktree=false,scout_skip='no files'}",
+        "return start{task='a',name='shared tree',worktree=false,scout_skip='no files'}",
     );
     try testing.expect(!rig.scheduler.actor.get(2).worktree);
 }
@@ -1421,6 +1424,54 @@ test "coordination tools: each description and schema equals the reference text"
     try testing.expectEqual(6, seen);
 }
 
+test "coordination tools: a script sees the reference names and flags; helpers keep the rest" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const got = try rig.go(
+        \\local want = {ask_user=1, decisions=1, worker=1, msg=1, claim=1, plan=1, consult=1,
+        \\  start=1, worker_start=1, close=1, review=1, wait=1, query=1}
+        \\local all, rows = {}, {}
+        \\for _, n in ipairs(ALL_TOOLS) do if want[n] then all[#all + 1] = n end end
+        \\for _, t in ipairs(TOOL_CATALOG) do
+        \\  if want[t.name] then
+        \\    rows[#rows + 1] = t.name .. ' ' .. tostring(t.strict) .. ' ' .. tostring(t.fields)
+        \\  end
+        \\end
+        \\local kinds = {}
+        \\for _, n in ipairs({'start', 'close', 'review', 'query', 'worker_start', 'wait'}) do
+        \\  kinds[#kinds + 1] = n .. '=' .. type(tools[n])
+        \\end
+        \\return table.concat(all, ' ') .. '\n' .. table.concat(rows, ',') .. '\n' ..
+        \\  table.concat(kinds, ' ')
+    );
+    try testing.expectEqualStrings(
+        "ask_user decisions worker msg claim plan consult\n" ++
+            "ask_user false false,decisions true false,worker true false,msg true false," ++
+            "claim true false,plan true false,consult false false\n" ++
+            "start=nil close=nil review=nil query=function worker_start=function " ++
+            "wait=function",
+        got.text,
+    );
+    // An unlisted tool is a nil field; the helpers of query and worker_start still reach theirs.
+    const calls = try rig.go("local o = {} for _, n in ipairs({'start', 'close', 'review', " ++
+        "'query', 'worker_start'}) do local ok, e = pcall(function() return tools[n]{} end) " ++
+        "o[#o + 1] = n .. ': ' .. tostring(e) end return table.concat(o, '\\n')");
+    try testing.expectEqualStrings(
+        "start: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
+            "close: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
+            "review: [string \"codemode\"]:1: attempt to call a nil value (field '?')\n" ++
+            "query: query: from is required; fields: from, where, select, order, limit, " ++
+            "count, group, of\n" ++
+            "worker_start: worker_start: task is required; fields: task, name, model, effort, " ++
+            "plan, step, worktree, of, agent, group, strategy, priority, restart, " ++
+            "display_title, display_description, metadata, scout, scout_skip, lessons",
+        calls.text,
+    );
+    const signature = try rig.go("return signature('close')");
+    try testing.expect(std.mem.startsWith(u8, signature.text, "close{step:integer (required)"));
+}
+
 test "coordination tools: the nested TOOL_CATALOG entry of plan, worker, msg and claim is the direct one" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1437,9 +1488,9 @@ test "coordination tools: the nested TOOL_CATALOG entry of plan, worker, msg and
     var want: std.ArrayList(u8) = .empty;
     defer want.deinit(testing.allocator);
     var seen: u32 = 0;
-    for (Coordinator.TOOLS) |tool| {
-        const Nested = enum { plan, worker, msg, claim };
-        if (std.meta.stringToEnum(Nested, tool.name) == null) continue;
+    // TOOL_CATALOG keeps the reference order.
+    for ([_][]const u8{ "worker", "msg", "claim", "plan" }) |name| {
+        const tool = tool_named(name) orelse return error.TestUnexpectedResult;
         if (seen > 0) try want.append(testing.allocator, '\n');
         try want.print(testing.allocator, "{s} true {s}", .{ tool.name, tool.description });
         seen += 1;

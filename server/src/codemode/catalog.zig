@@ -57,6 +57,9 @@ pub const Tool = struct {
     strict: bool = false,
     /// Why codemode does not call this tool from a script (null: it may).
     nested_refusal: ?[]const u8 = null,
+    /// False: only a helper of the same name calls the tool; a script does not see it
+    /// (tools.NAME, ALL_TOOLS, TOOL_CATALOG).
+    listed: bool = true,
 };
 
 /// A script's empty table comes as an empty object ({}), as json.encode writes it. A field

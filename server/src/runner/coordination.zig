@@ -5003,7 +5003,7 @@ test "runner coordination: start{} writes a request row and gets the host's repl
         gpa,
         arena.allocator(),
         tools_catalog,
-        "return tools.start({task='t', name='late', scout_skip='no files'}, {expect=\"fail\"})",
+        "return start({task='t', name='late', scout_skip='no files'}, {expect=\"fail\"})",
         .{ .stop = &stop },
     );
     try testing.expect(std.mem.find(u8, lost.text, "NoReply") != null);

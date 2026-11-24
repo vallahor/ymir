@@ -615,6 +615,66 @@ fn prerun_refusal(
     return check.check(check.context, arena, known.items);
 }
 
+/// The tool order of ALL_TOOLS and TOOL_CATALOG, as the model reads it.
+const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
+    .{ "read", 0 },          .{ "write", 1 },            .{ "edit", 2 },
+    .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
+    .{ "ls", 6 },            .{ "scout", 7 },            .{ "ask_user", 8 },
+    .{ "decisions", 9 },     .{ "codemode", 10 },        .{ "worker", 11 },
+    .{ "msg", 12 },          .{ "claim", 13 },           .{ "plan", 14 },
+    .{ "read_link", 15 },    .{ "consult", 16 },         .{ "checkpoint", 17 },
+    .{ "rewind", 18 },       .{ "check", 19 },           .{ "lsp", 20 },
+    .{ "skill", 21 },        .{ "test_run", 22 },        .{ "git_state", 23 },
+    .{ "code_outline", 24 }, .{ "search_index", 25 },    .{ "lesson_store", 26 },
+    .{ "proc_stack", 27 },   .{ "worker_look", 28 },     .{ "db_query", 29 },
+    .{ "coord", 30 },        .{ "reload_settings", 31 },
+});
+
+/// The tools a script sees: the listed ones, in SCRIPT_ORDER; a tool with no place there
+/// (a plugin or MCP tool) keeps its catalog order after them.
+fn script_tools(arena: Allocator, catalog: Catalog) Allocator.Error![]const Tool {
+    const all = catalog.list();
+    const out = try arena.alloc(Tool, all.len);
+    var count: usize = 0;
+    for (all) |tool| {
+        if (!tool.listed) continue;
+        out[count] = tool;
+        count += 1;
+    }
+    std.sort.insertion(Tool, out[0..count], {}, script_before);
+    return out[0..count];
+}
+
+/// The tools of a run: the ones a script sees (script_tools), then the unlisted ones, which only
+/// the helper of the same name calls.
+fn run_tools(arena: Allocator, catalog: Catalog) Allocator.Error![]const Tool {
+    const all = catalog.list();
+    const listed = try script_tools(arena, catalog);
+    const out = try arena.alloc(Tool, all.len);
+    @memcpy(out[0..listed.len], listed);
+    var count = listed.len;
+    for (all) |tool| {
+        if (tool.listed) continue;
+        out[count] = tool;
+        count += 1;
+    }
+    assert(count == all.len);
+    return out;
+}
+
+/// The part of a run's tools (run_tools) that a script sees.
+fn seen_tools(tools: []const Tool) []const Tool {
+    for (tools, 0..) |tool, index| {
+        if (!tool.listed) return tools[0..index];
+    }
+    return tools;
+}
+
+fn script_before(_: void, a: Tool, b: Tool) bool {
+    const last: u8 = SCRIPT_ORDER.kvs.len;
+    return (SCRIPT_ORDER.get(a.name) orelse last) < (SCRIPT_ORDER.get(b.name) orelse last);
+}
+
 fn has_tool(tools: []const Tool, name: []const u8) bool {
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, name)) return true;
@@ -639,7 +699,7 @@ fn run_parsed(
     options: Options,
     kept: ?*resume_module.Kept,
 ) Allocator.Error!Result {
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     if (try static_check.check(arena, &parser.ast, tools)) |problems| {
         return read_ahead(
             arena,
@@ -660,7 +720,7 @@ fn run_parsed(
         .arena = arena,
         .catalog = catalog,
         .options = options,
-        .tools = tools,
+        .tools = try run_tools(arena, catalog),
         .catalog_global = names_catalog(source),
         .trace = trace_of(options),
         .clock = .start(options),
@@ -736,7 +796,7 @@ fn resume_run(
             code_bytes,
         ),
     };
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     if (try static_check.check(arena, &parser.ast, tools)) |problems| {
         return keep_refused(
             arena,
@@ -768,7 +828,7 @@ fn resume_run(
         .arena = arena,
         .catalog = catalog,
         .options = options,
-        .tools = tools,
+        .tools = try run_tools(arena, catalog),
         .catalog_global = names_catalog(ready.source),
         .trace = trace_of(options),
         .clock = .start(options),
@@ -901,8 +961,9 @@ pub fn repairs_streamed(
 /// The name check of a whole script after the setup: its problem, then the note that no code ran.
 fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Error!?[]const u8 {
     const runner = runner_of(ev);
-    const names = try ev.arena.alloc([]const u8, runner.tools.len);
-    for (runner.tools, names) |tool, *name| name.* = tool.name;
+    const seen = seen_tools(runner.tools);
+    const names = try ev.arena.alloc([]const u8, seen.len);
+    for (seen, names) |tool, *name| name.* = tool.name;
     const problem = try name_check.check(
         ev.arena,
         tree,
@@ -984,7 +1045,7 @@ pub fn stream_run(
     hold: ?Hold,
     s: *Streamed,
 ) Allocator.Error!void {
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
     s.* = .{
@@ -992,7 +1053,7 @@ pub fn stream_run(
             .arena = arena,
             .catalog = catalog,
             .options = options,
-            .tools = tools,
+            .tools = try run_tools(arena, catalog),
             .trace = trace_of(options),
             .clock = .start(options),
             .revert = .{ .gpa = gpa, .files = options.files },
@@ -1054,7 +1115,7 @@ fn stream_verdict(
         arena,
         batch.tree,
         batch.first_node,
-        s.runner.tools,
+        seen_tools(s.runner.tools),
     )) |found| {
         s.stop_line = source_lines(batch.tree.source);
         return .{ .stop = try arena.print(
@@ -1378,7 +1439,8 @@ fn runner_of(ev: *Eval) *Runner {
 
 // ---- the tools table
 
-/// Installs `tools`: one built-in per catalog tool.
+/// Installs `tools`: one built-in per listed catalog tool. The helpers call the catalog tools
+/// through their own table, which also holds the unlisted ones.
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
@@ -1388,11 +1450,14 @@ fn setup(ev: *Eval) LuaFailure!void {
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
     try lib.set_fn(ev, ev.globals, "parallel", lua_parallel);
+    const helper_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     for (runner.tools, 0..) |tool, index| {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@intCast(index));
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+        try value.raw_set_str(&ev.o, ev.arena, helper_tools, tool.name, f);
+        if (!tool.listed) continue;
         const begin = try lib.builtin(ev, tool.name, lua_begin_tool);
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(begin.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, handle_tools, tool.name, begin);
@@ -1428,6 +1493,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try helpers.setup(
         ev,
         table,
+        helper_tools,
         runner.tools,
         read_file,
         read_page,
@@ -1597,7 +1663,7 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
         return lib.ret1(ev, f);
     }
     const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
-    for (runner_of(ev).tools) |tool| {
+    for (seen_tools(runner_of(ev).tools)) |tool| {
         if (std.mem.eql(u8, tool.name, base)) return lib.ret1(
             ev,
             value.raw_get_str(&ev.o, t.u.t, base),
@@ -3344,6 +3410,15 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try value.str_copy(&ev.o, ev.arena, result.details_json),
         );
         if (details.kind == .table and textual(helper)) {
+            // The catalog tool's details may hold only data ({run}): the text comes with it.
+            const text_field = value.raw_get_str(&ev.o, details.u.t, "text");
+            if (text_field.kind == .nil) try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                details.u.t,
+                "text",
+                try value.str_copy(&ev.o, ev.arena, result.text),
+            );
             return lib.ret1(ev, helpers.text_result(ev, details.u.t));
         }
         return lib.ret1(ev, details);
@@ -4180,7 +4255,7 @@ fn part(
 
 /// The names `tools.NAME` may use.
 fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []const u8 {
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
     return names;

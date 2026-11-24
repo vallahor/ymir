@@ -255,10 +255,11 @@ const MSG_DESCRIPTION =
 
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
-/// before the call (codemode/tool_fields.zig).
+/// before the call (codemode/tool_fields.zig). An unlisted tool serves the helper of its name.
 pub const TOOLS = [_]Tool{
     .{
         .name = "start",
+        .listed = false,
         .description = "Start a worker run. Without a step it needs a name.",
         .schema_json = schema_of(Coordinator.StartArgs),
         .effect = .agents,
@@ -267,6 +268,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "worker_start",
+        .listed = false,
         .description = "Start a worker run (the agent tool form of start).",
         .schema_json = schema_of(Coordinator.StartArgs),
         .effect = .agents,
@@ -288,6 +290,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "close",
+        .listed = false,
         .description = "Close a step with one check per criterion.",
         .schema_json = schema_of(Coordinator.CloseArgs),
         .effect = .agents,
@@ -296,6 +299,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "review",
+        .listed = false,
         .description = "Write a review verdict on a step.",
         .schema_json = schema_of(Coordinator.ReviewArgs),
         .effect = .agents,
@@ -312,6 +316,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "wait",
+        .listed = false,
         .description = "End the turn and wait for workers or mail.",
         .schema_json = schema_of(Coordinator.WaitArgs),
         .effect = .agents,
@@ -330,6 +335,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "query",
+        .listed = false,
         .description = "Read Ymir's data by entity and field, with no SQL.",
         .schema_json = schema_of(query_module.Args),
         .effect = .read,

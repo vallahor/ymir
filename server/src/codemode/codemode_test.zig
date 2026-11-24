@@ -349,7 +349,7 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
         .{
             .source = "local c = TOOL_CATALOG[5] return c.name..' '..tostring(c.nested)..' " ++
                 "'..c.reason..' '..c.description..'|'..tostring(c.strict)..' '..tostring(c.fields)",
-            .text = "plan false plan is a direct call only |false false",
+            .text = "plan false plan is a direct call only |true false",
         },
         // _G reaches it too.
         .{ .source = "return type(_G['TOOL_CATALOG'])", .text = "table" },

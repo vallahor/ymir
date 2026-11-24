@@ -725,6 +725,7 @@ const HelperBash = *const fn (
 /// file's exact bytes and re.find. One per run, in the run arena; each helper holds it as its
 /// built-in state.
 const Context = struct {
+    /// The catalog tools by name, the unlisted ones too: the helpers call them here.
     tools: TableId,
     catalog: []const catalog_module.Tool,
     read_file: ReadFile,
@@ -825,6 +826,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 pub fn setup(
     ev: *Eval,
     tools: TableId,
+    helper_tools: TableId,
     catalog_tools: []const catalog_module.Tool,
     read_file: ReadFile,
     read_page: ReadPage,
@@ -844,7 +846,7 @@ pub fn setup(
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
-        .tools = tools,
+        .tools = helper_tools,
         .catalog = catalog_tools,
         .read_file = read_file,
         .read_page = read_page,
@@ -871,9 +873,7 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    for (std.enums.values(Helper)) |helper| {
-        if (helper == .parallel) continue;
-        const name = @tagName(helper);
+    for (TOOL_ALIASES) |name| {
         if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
         const global = value.raw_get_str(&ev.o, ev.globals, name);
         if (global.kind == .function) try value.raw_set_str(&ev.o, ev.arena, tools, name, global);
@@ -881,9 +881,24 @@ pub fn setup(
     try catalog_globals(ev, catalog_tools, with_catalog);
 }
 
+/// The helpers that `tools.NAME` also names when no tool has the name.
+const TOOL_ALIASES = [_][]const u8{
+    "lessons",         "lesson",       "steps",        "gate",      "pick",        "read_lines",
+    "plan_create",     "worker_start", "wait_workers", "step_done", "decision",    "wait_mail",
+    "claim",           "check",        "around",       "outline",   "region",      "refs",
+    "where",           "read_all",     "read_json",    "jsonl",     "replace_all", "edit_files",
+    "search",          "me",           "parent",       "children",  "siblings",    "workers",
+    "worker_activity", "brief_of",     "report",       "db",        "query",       "transcript",
+    "tests",           "headless",     "git",          "git_data",  "stacks",      "tail",
+    "wait_for",        "procs",        "store",        "load",
+};
+
+/// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
+const StrictTool = enum { worker, msg, plan, claim, read_link, decisions };
+
 /// ALL_TOOLS: the names of the tools a script may call, in catalog order. TOOL_CATALOG (when
-/// `with_catalog`: the script names it): one table per catalog tool, {name, description, schema,
-/// nested, reason, strict, fields}, its schema decoded once for the run.
+/// `with_catalog`: the script names it): one table per listed catalog tool, {name, description,
+/// schema, nested, reason, strict, fields}, its schema decoded once for the run.
 fn catalog_globals(
     ev: *Eval,
     catalog_tools: []const catalog_module.Tool,
@@ -892,6 +907,7 @@ fn catalog_globals(
     const all = try new_list(ev);
     var n: i64 = 0;
     for (catalog_tools) |t| {
+        if (!t.listed) continue;
         if (t.nested_refusal != null) continue;
         n += 1;
         try set_at(ev, all, n, try value.str_copy(&ev.o, ev.arena, t.name));
@@ -899,7 +915,10 @@ fn catalog_globals(
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ALL_TOOLS", value.table_value(all));
     if (!with_catalog) return;
     const list = try new_list(ev);
-    for (catalog_tools, 1..) |t, i| {
+    var count: i64 = 0;
+    for (catalog_tools) |t| {
+        if (!t.listed) continue;
+        count += 1;
         const row = try new_table(ev);
         try put_text(ev, row, "name", t.name);
         try put_text(ev, row, "description", t.description);
@@ -911,9 +930,12 @@ fn catalog_globals(
         try put(ev, row, "schema", schema);
         try put(ev, row, "nested", bool_value(t.nested_refusal == null));
         try put_text(ev, row, "reason", t.nested_refusal orelse "");
-        try put(ev, row, "strict", bool_value(t.strict));
-        try put(ev, row, "fields", bool_value(t.fields.len > 0));
-        try set_at(ev, list, @intCast(i), value.table_value(row));
+        const strict = std.meta.stringToEnum(StrictTool, t.name) != null;
+        try put(ev, row, "strict", bool_value(strict));
+        // A native file tool checks its fields before the call; scout checks its own.
+        const native = @import("../harness/catalog.zig").kind_of(t.name) != null;
+        try put(ev, row, "fields", bool_value(native));
+        try set_at(ev, list, count, value.table_value(row));
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "TOOL_CATALOG", value.table_value(list));
 }
