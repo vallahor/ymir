@@ -170,6 +170,35 @@ pub fn fail(
     return .{ .text = try arena.print(format, args), .failed = true };
 }
 
+/// The failure of a search whose `fields` hold a NUL byte: C strings and process arguments
+/// cannot keep one, so the search stops before any path, file or backend is used.
+fn nul_failure(
+    arena: std.mem.Allocator,
+    args: Args,
+    fields: []const []const u8,
+) error{OutOfMemory}!?Result {
+    for (fields) |field| {
+        const text = args.string(field) orelse continue;
+        if (std.mem.findScalar(u8, text, 0) != null)
+            return try fail(arena, "{s} must not contain NUL bytes", .{field});
+    }
+    return null;
+}
+
+/// A search's limit: `fallback` when missing, else an integer in 1..2^32-1 cut to `max`; null
+/// when it is not such an integer.
+fn search_limit(args: Args, fallback: u32, max: u32) ?u32 {
+    const value = args.get("limit") orelse return fallback;
+    const n = switch (value) {
+        .integer => |n| n,
+        else => return null,
+    };
+    if (n < 1 or n > std.math.maxInt(u32)) return null;
+    return @intCast(@min(n, max));
+}
+
+const LIMIT_INVALID = "limit must be an integer from 1 to 4294967295";
+
 /// A count argument: `fallback` when missing, else clamped into 1..`max`.
 fn count_arg(args: Args, name: []const u8, fallback: u32, max: u32) u32 {
     const n = args.int(name) orelse return fallback;
@@ -1875,6 +1904,7 @@ pub fn grep(
     structured: bool,
     search: Search,
 ) error{OutOfMemory}!Result {
+    if (try nul_failure(arena, args, &.{ "pattern", "path", "glob" })) |failed| return failed;
     const pattern = args.string("pattern") orelse return fail(arena, "grep needs pattern", .{});
     if (pattern.len == 0) return fail(arena, "grep needs a pattern that is not empty", .{});
     const glob = args.string("glob");
@@ -1899,7 +1929,8 @@ pub fn grep(
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     if (form != .plain and args.boolean("body")) form = .body;
     const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
-    const limit = count_arg(args, "limit", default_limit, SHOWN_MAX);
+    const limit = search_limit(args, default_limit, SHOWN_MAX) orelse
+        return fail(arena, LIMIT_INVALID, .{});
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
     if (nav) form = .plain;
@@ -2156,8 +2187,10 @@ pub fn find(
     structured: bool,
     search: Search,
 ) error{OutOfMemory}!Result {
+    if (try nul_failure(arena, args, &.{ "pattern", "path" })) |failed| return failed;
     const pattern = args.string("pattern") orelse return fail(arena, "find needs pattern", .{});
-    const limit = count_arg(args, "limit", FIND_SHOWN_DEFAULT, SHOWN_MAX);
+    const limit = search_limit(args, FIND_SHOWN_DEFAULT, SHOWN_MAX) orelse
+        return fail(arena, LIMIT_INVALID, .{});
     const full = try resolve(arena, context, args.string("path") orelse ".");
     switch (try search_root(arena, context, full, true)) {
         .kind => {},
@@ -3429,6 +3462,68 @@ test "harness files: grep treats hashes in regex alternatives as text" {
     try testing.expectEqual(2, items.len);
     try testing.expectEqualStrings("## Integration", items[0].object.get("text").?.string);
     try testing.expectEqualStrings("## Branch", items[1].object.get("text").?.string);
+}
+
+test "harness files: grep and find refuse a NUL in a text field and a limit out of 1 to 2^32-1" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/lower.zig", "lower\n");
+    const Case = struct { find: bool, field: []const u8, args: []const u8 };
+    const nul_cases = [_]Case{
+        .{ .find = false, .field = "pattern", .args =
+        \\{"pattern":"lower\u0000missing"}
+        },
+        .{ .find = false, .field = "pattern", .args =
+        \\{"pattern":"lower\u0000missing","literal":true}
+        },
+        .{ .find = false, .field = "path", .args =
+        \\{"pattern":"lower","path":".\u0000missing"}
+        },
+        .{ .find = false, .field = "glob", .args =
+        \\{"pattern":"lower","glob":"*.zig\u0000missing"}
+        },
+        .{ .find = true, .field = "pattern", .args =
+        \\{"pattern":"*.zig\u0000missing"}
+        },
+        .{ .find = true, .field = "path", .args =
+        \\{"pattern":"*.zig","path":".\u0000missing"}
+        },
+    };
+    for (nul_cases) |case| {
+        const result = if (case.find)
+            try fixture.search(find, case.args, false)
+        else
+            try fixture.search(grep, case.args, false);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(
+            try arena.print("{s} must not contain NUL bytes", .{case.field}),
+            result.text,
+        );
+    }
+    const bad = [_][]const u8{ "0", "-1", "4294967296", "9223372036854775807", "1.5", "1e100" } ++
+        [_][]const u8{ "null", "\"2\"" };
+    for ([_]bool{ false, true }) |is_find| {
+        for (bad) |value| {
+            const args = try arena.print("{{\"pattern\":\"lower\",\"limit\":{s}}}", .{value});
+            const result = if (is_find)
+                try fixture.search(find, args, false)
+            else
+                try fixture.search(grep, args, false);
+            try testing.expect(result.failed);
+            try testing.expectEqualStrings(
+                "limit must be an integer from 1 to 4294967295",
+                result.text,
+            );
+        }
+        const top = "{\"pattern\":\"lower\",\"limit\":4294967295}";
+        const result = if (is_find)
+            try fixture.search(find, top, false)
+        else
+            try fixture.search(grep, top, false);
+        try testing.expect(!result.failed);
+    }
 }
 
 test "harness files: grep with no match gives an empty items list; a context out of 0 to 2^32-1 fails" {
