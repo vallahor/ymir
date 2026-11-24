@@ -77,9 +77,10 @@ const MemoryTree = struct {
     ) Allocator.Error!tree_module.Read {
         _ = arena;
         const memory: *MemoryTree = @ptrCast(@alignCast(context));
-        memory.reads += 1;
         for (memory.files) |f| {
             if (!std.mem.eql(u8, f.path, path)) continue;
+            // A probe for a missing file (an ignore file) reads no source.
+            memory.reads += 1;
             if (f.data.len > bytes_max) return .{ .too_big = true };
             if (memory.edit) |file| if (std.mem.eql(u8, file.path, path)) {
                 file.data = memory.edit_data;
@@ -505,15 +506,61 @@ test "scout query: orient shows folders, files and the head of a readme; files m
         \\{"path":".","queries":[{"id":"o","op":"orient"},{"id":"f","op":"files","pattern":"util"}]}
     , .{});
     const o = out.result.packet.queries.items[0];
-    try testing.expectEqualStrings("README.md", o.groups.items[0].path);
+    // The scanned folder comes first, as in the reference scan.
+    try testing.expectEqualStrings(".", o.groups.items[0].path);
+    try testing.expectEqualStrings("README.md", o.groups.items[1].path);
     try testing.expectEqualStrings(
         "# Demo\n\nA small project.",
-        o.groups.items[0].ranges.items[0].text,
+        o.groups.items[1].ranges.items[0].text,
     );
     for (o.groups.items) |g| try testing.expect(!std.mem.startsWith(u8, g.path, ".git"));
     const f = out.result.packet.queries.items[1];
     try testing.expectEqual(@as(usize, 2), f.groups.items.len);
     try testing.expectEqual(@as(u32, 4), f.searched);
+}
+
+test "scout query: ignore files leave paths out and draw on the source bound" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{ .path = ".git/HEAD", .data = "ref: refs/heads/main\n" },
+        .{ .path = ".git/info/exclude", .data = "excluded.py\n" },
+        .{ .path = ".gitignore", .data = "hidden.py\ngen/\n" },
+        .{ .path = ".ignore", .data = "other.py\n" },
+        .{ .path = ".rgignore", .data = "rg.py\n" },
+        .{ .path = "sub/.gitignore", .data = "local.py\n" },
+        .{ .path = "hidden.py", .data = "x = 1\n" },
+        .{ .path = "excluded.py", .data = "x = 1\n" },
+        .{ .path = "other.py", .data = "x = 1\n" },
+        .{ .path = "rg.py", .data = "x = 1\n" },
+        .{ .path = "visible.py", .data = "x = 1\n" },
+        .{ .path = "gen/out.py", .data = "x = 1\n" },
+        .{ .path = "node_modules/x.py", .data = "x = 1\n" },
+        .{ .path = ".hidden/h.py", .data = "x = 1\n" },
+        .{ .path = "sub/local.py", .data = "x = 1\n" },
+        .{ .path = "sub/keep.py", .data = "x = 1\n" },
+    };
+    const request =
+        \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"x = 1"}]}
+    ;
+    const out = try run(arena, &files, request, .{});
+    const q = out.result.packet.queries.items[0];
+    try testing.expect(!q.partial);
+    var listed: std.ArrayList(u8) = .empty;
+    for (q.groups.items) |g| try listed.print(arena, "{s};", .{g.path});
+    // Depth first: a folder's files come before the next name of its parent.
+    try testing.expectEqualStrings("sub/keep.py;visible.py;", listed.items);
+    // A path under the scanned folder takes the rules of the folders above it.
+    const scoped = try run(arena, &files,
+        \\{"path":"sub","queries":[{"id":"h","op":"occurrences","pattern":"x = 1"}]}
+    , .{});
+    const sub = scoped.result.packet.queries.items[0];
+    try testing.expectEqual(@as(usize, 1), sub.groups.items.len);
+    try testing.expectEqualStrings("sub/keep.py", sub.groups.items[0].path);
+    // The ignore files draw on the source bound: one that does not fit makes the scan partial.
+    const small = try run(arena, &files, request, .{ .source_bytes_max = 8 });
+    try testing.expect(small.result.packet.queries.items[0].partial);
 }
 
 test "scout query: bounds stop a scan, mark it partial and name the bound" {
