@@ -61,6 +61,8 @@ forms_email: [64]u8 = undefined,
 forms_email_len: u32 = 0,
 forms_notes: [256]u8 = undefined,
 forms_notes_len: u32 = 0,
+forms_password: [32]u8 = "sample-access".* ++ @as([19]u8, @splat(0)),
+forms_password_len: u32 = "sample-access".len,
 
 // values: sliders and number inputs.
 values_level: f32 = 0.4,
@@ -307,6 +309,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         });
     }
 
+    try kit.forms_password_field(ctx);
     try kit.forms_textarea(ctx);
     try settings.section_header(ctx, @src(), "Validation", .{});
     const form_field = try field.field_begin(ctx, @src(), .{
@@ -329,6 +332,26 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     if (result.changed) ctx.refresh(@src());
     kit.forms_email_len = buffer.len;
+}
+
+fn forms_password_field(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Password", .{});
+    const pixel = ctx.metrics.unit == .pixel;
+    var buffer: text_input.TextBuffer = .{
+        .bytes = &kit.forms_password,
+        .len = kit.forms_password_len,
+    };
+    _ = try text_input.text_input(ctx, @src(), &buffer, .{
+        .tag = "forms_password",
+        .accessible_label = "Password",
+        .placeholder = "Enter a password",
+        .width = .fit,
+        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
+        .presentation = .password_with_reveal,
+        .clear_button = true,
+        .escape = .clear,
+    });
+    kit.forms_password_len = buffer.len;
 }
 
 fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {

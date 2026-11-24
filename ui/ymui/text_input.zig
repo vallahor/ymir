@@ -12,6 +12,7 @@ const event_file = @import("event.zig");
 const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
+const buttons = @import("buttons.zig");
 const text_wrap = @import("text_wrap.zig");
 const text_edit = @import("text_edit.zig");
 
@@ -306,6 +307,7 @@ const Edit = struct {
     trailing: bool = false,
     /// Pointer events refer to the layout from the preceding frame.
     previous_wrap_width: ?f32 = null,
+    previous_masked: bool = false,
     /// The first line in view (many lines).
     top_line: u32 = 0,
     /// One line: the first byte in view, on a codepoint edge of the caret's line.
@@ -338,6 +340,15 @@ pub const EnterKey = enum(u8) {
     submit,
 };
 
+pub const Presentation = enum(u8) {
+    plain,
+    /// Hide the value. Password fields do not copy or cut, even when revealed.
+    password,
+    password_with_reveal,
+};
+
+pub const EscapeKey = enum(u8) { deselect, clear };
+
 pub const InputOptions = struct {
     accessible_label: ?[]const u8 = null,
     key: Key = .none,
@@ -350,6 +361,7 @@ pub const InputOptions = struct {
     /// Available text width after insets and the caret. Null keeps hard lines.
     wrap_width: ?f32 = null,
     enter: EnterKey = .new_line,
+    escape: EscapeKey = .deselect,
     /// Many lines: Up on the first line and Down on the last line stay for the caller, which
     /// steps a history with them.
     history_keys: bool = false,
@@ -370,6 +382,12 @@ pub const InputOptions = struct {
     placeholder_focused: bool = false,
     fill: ?command.ColorToken = null,
     disabled: bool = false,
+    /// Allow focus, movement, selection and copy, but not user edits.
+    read_only: bool = false,
+    /// Password presentation applies to a single line without chips.
+    presentation: Presentation = .plain,
+    /// Show Clear next to a nonempty, editable single line.
+    clear_button: bool = false,
     /// The value is not valid: the field shows the invalid look (a form field's error).
     invalid: bool = false,
     tab_index: u16 = 0,
@@ -475,6 +493,7 @@ pub const InputResult = struct {
                 moved(options);
             },
             .clear, .replace_selection => {
+                if (options.read_only or options.disabled) return;
                 const from, const to = edit.selection();
                 const start = if (change == .clear) 0 else from;
                 const end = if (change == .clear) buffer.len else to;
@@ -505,7 +524,95 @@ pub fn text_input(
     buffer: *TextBuffer,
     options: InputOptions,
 ) Error!InputResult {
-    return draw_input(ctx, src, buffer, options, null);
+    if (options.presentation == .password_with_reveal or options.clear_button) {
+        return draw_accessory_input(ctx, src, buffer, options);
+    }
+    return draw_input(ctx, src, buffer, options, .{});
+}
+
+const Accessory = enum { reveal, clear };
+const InputFrame = struct {
+    grow: ?AutoGrow = null,
+    hit: ?element.Interaction = null,
+    revealed: bool = false,
+    clear: bool = false,
+};
+
+fn accessory_hit(
+    ctx: *Context,
+    action: Accessory,
+    options: InputOptions,
+) Error!element.Interaction {
+    const id = try ctx.make_id(@src(), .{ .number = @backingInt(action) });
+    return element.interact(ctx, @src(), id, .{
+        .tab_index = options.tab_index,
+        .disabled = options.disabled,
+    });
+}
+
+fn draw_accessory_input(
+    ctx: *Context,
+    src: SourceLocation,
+    buffer: *TextBuffer,
+    options: InputOptions,
+) Error!InputResult {
+    assert(!options.multiline);
+    const row = try element.box_begin(ctx, src, .{
+        .key = options.key,
+        .width = options.width,
+        .gap = .xs,
+        .align_y = .center,
+    });
+    defer element.box_end(ctx);
+    var field = options;
+    field.key = .none;
+    if (options.width != .fit) field.width = .grow;
+    var hit = try input_hit(ctx, src, field);
+    const reveal = options.presentation == .password_with_reveal;
+    const show = try ctx.state(bool, row, 0, false);
+    const reveal_hit = if (reveal) try accessory_hit(ctx, .reveal, options) else null;
+    if (reveal_hit) |action| {
+        if (action.fired()) show.* = !show.*;
+    }
+    if (options.disabled or !reveal) show.* = false;
+    const clear_hit = if (options.clear_button and !options.read_only and buffer.len > 0)
+        try accessory_hit(ctx, .clear, options)
+    else
+        null;
+    const cleared = if (clear_hit) |action| action.fired() else false;
+    if (cleared) ctx.focus = hit.id;
+    hit.focused = !options.disabled and ctx.focus == hit.id;
+    const result = try draw_input(ctx, src, buffer, field, .{
+        .hit = hit,
+        .revealed = show.*,
+        .clear = cleared,
+    });
+    if (reveal_hit) |action| {
+        const label = if (show.*) "Hide password" else "Show password";
+        _ = try buttons.icon_only(ctx, @src(), if (show.*) .eye_off else .eye, .{
+            .tag = "input_reveal",
+            .accessible_label = label,
+            .tooltip_text = label,
+            .variant = .secondary,
+            .size = .medium,
+            .disabled = options.disabled,
+            .interaction = action,
+        });
+    }
+    if (clear_hit) |action| {
+        if (buffer.len > 0) {
+            _ = try buttons.icon_only(ctx, @src(), .close, .{
+                .tag = "input_clear",
+                .accessible_label = "Clear text",
+                .tooltip_text = "Clear text",
+                .variant = .secondary,
+                .size = .medium,
+                .disabled = options.disabled,
+                .interaction = action,
+            });
+        } else ctx.refresh(src);
+    } else if (options.clear_button and !options.read_only and result.changed) ctx.refresh(src);
+    return result;
 }
 
 pub const AutoGrow = struct {
@@ -541,7 +648,7 @@ pub fn textarea(
         assert(input.height == null);
     }
     const counter = options.counter orelse
-        return draw_input(ctx, src, buffer, input, options.auto_grow);
+        return draw_input(ctx, src, buffer, input, .{ .grow = options.auto_grow });
     _ = try element.box_begin(ctx, src, .{
         .key = input.key,
         .direction = .column,
@@ -549,7 +656,7 @@ pub fn textarea(
     });
     defer element.box_end(ctx);
     if (input.width != .fit) input.width = .grow;
-    const result = try draw_input(ctx, src, buffer, input, options.auto_grow);
+    const result = try draw_input(ctx, src, buffer, input, .{ .grow = options.auto_grow });
     try draw_counter(ctx, buffer.text(), counter, input.disabled);
     return result;
 }
@@ -594,12 +701,29 @@ fn fitted_lines(
     return @max(count, grow.min_lines);
 }
 
+fn input_hit(ctx: *Context, src: SourceLocation, options: InputOptions) Error!element.Interaction {
+    const id = try ctx.make_id(src, options.key);
+    if (options.focus) |wanted| {
+        if (wanted) {
+            ctx.focus = id;
+        } else if (ctx.focus == id) {
+            ctx.focus = .none;
+        }
+    }
+    return element.interact(ctx, src, id, .{
+        .tab = .field,
+        .tab_index = options.tab_index,
+        .disabled = options.disabled,
+        .click = false,
+    });
+}
+
 fn draw_input(
     ctx: *Context,
     src: SourceLocation,
     buffer: *TextBuffer,
     options: InputOptions,
-    grow: ?AutoGrow,
+    frame: InputFrame,
 ) Error!InputResult {
     assert(options.lines > 0);
     if (!options.multiline) assert(options.lines == 1);
@@ -612,20 +736,13 @@ fn draw_input(
         assert(code.folds.len <= CodeLook.FOLDS_MAX);
         assert(code.decorations.len <= CodeLook.DECORATIONS_MAX);
     }
-    const id = try ctx.make_id(src, options.key);
-    if (options.focus) |wanted| {
-        if (wanted) {
-            ctx.focus = id;
-        } else if (ctx.focus == id) {
-            ctx.focus = .none;
-        }
+    if (options.presentation != .plain) {
+        assert(!options.multiline);
+        assert(options.chips == null);
     }
-    const hit = try element.interact(ctx, src, id, .{
-        .tab = .field,
-        .tab_index = options.tab_index,
-        .disabled = options.disabled,
-        .click = false,
-    });
+    const hit = frame.hit orelse try input_hit(ctx, src, options);
+    const id = hit.id;
+    const masked = options.presentation != .plain and !frame.revealed;
     const edit = try ctx.state(Edit, id, 0, .{ .caret = buffer.len, .anchor = buffer.len });
     if (buffer.caret_to) |at| {
         edit.move(@min(at, buffer.len), false);
@@ -654,10 +771,18 @@ fn draw_input(
         };
         var previous = options;
         previous.wrap_width = edit.previous_wrap_width;
+        previous.presentation = if (edit.previous_masked) .password else .plain;
         pointer(ctx, src, target, buffer.text(), edit, origin, line_height, previous);
     }
     edit.previous_wrap_width = options.wrap_width;
-    if (hit.focused or (!options.disabled and options.drop_hook != null)) {
+    if (edit.previous_masked != masked) edit.scroll_x = 0;
+    edit.previous_masked = masked;
+    if (frame.clear) {
+        if (clear_text(ctx, buffer, edit, options)) {
+            result.changed = true;
+            result.prefix_since = @intCast(ctx.frame_events().len);
+        }
+    } else if (hit.focused or (!options.disabled and options.drop_hook != null)) {
         result = keys(ctx, src, buffer, edit, options, hit.focused);
         if (result.changed) gutter = gutter_width(ctx, options, buffer);
     }
@@ -667,7 +792,10 @@ fn draw_input(
     result.caret = edit.caret;
     // The view follows the caret.
     var view = if (result.changed) unfolded(options) else options;
-    if (grow) |bounds| view.lines = fitted_lines(ctx, buffer.text(), view, bounds, edit.caret);
+    if (!masked) view.presentation = .plain;
+    if (frame.grow) |bounds| {
+        view.lines = fitted_lines(ctx, buffer.text(), view, bounds, edit.caret);
+    }
     const lines = view.lines;
     const visual = if (view.wrap_width != null or has_folds(view))
         locate(ctx, buffer.text(), edit.*, view)
@@ -704,6 +832,7 @@ fn draw_input(
             .scroll_x = edit.scroll_x,
             .inner = inner,
             .caret_width = caret_width,
+            .masked = masked,
         });
         edit.first = start + first;
     } else {
@@ -761,7 +890,7 @@ fn draw_input(
             caret_inset = .{ .x = 0, .y = 0 };
         }
     } else {
-        const composition = if (hit.focused) ctx.composition()[0] else "";
+        const composition = if (hit.focused and !options.read_only) ctx.composition()[0] else "";
         const caret_row = try draw_lines(ctx, src, buffer.text(), edit.*, .{
             .focused = hit.focused,
             .color = resolved.text(),
@@ -783,9 +912,10 @@ fn draw_input(
         const text = buffer.text();
         const start = if (visual) |v| v.piece.start else line_start(text, edit.caret);
         const composition, const composition_cursor = ctx.composition();
-        // The caret stands at the IME's cursor in the composition.
-        const prefix = ctx.text_size(options.role, text[start..edit.caret]).width +
-            ctx.text_size(options.role, composition[0..composition_cursor]).width;
+        // The caret stands at the IME's cursor in the displayed composition.
+        const preedit = if (options.read_only) "" else composition[0..composition_cursor];
+        const prefix = display_width(ctx, options.role, text[start..edit.caret], masked) +
+            display_width(ctx, options.role, preedit, masked);
         ctx.set_caret(caret_owner, .{ .role = options.role, .box = .{
             .x = caret_inset.x + gutter + prefix - edit.scroll_x,
             .y = caret_inset.y,
@@ -804,6 +934,7 @@ const Follow = struct {
     /// The width for the text in the box.
     inner: f32,
     caret_width: f32,
+    masked: bool,
 };
 
 /// The view of one line after the caret moved: the first byte in view and the width before it.
@@ -816,14 +947,15 @@ fn follow_caret(
     follow: Follow,
 ) struct { u32, f32 } {
     assert(follow.caret <= line.len);
-    const total = ctx.text_size(role, line).width;
+    const total = display_width(ctx, role, line, follow.masked);
     if (total + follow.caret_width <= follow.inner) return .{ 0, 0 };
-    const caret_x = ctx.text_size(role, line[0..follow.caret]).width;
+    const caret_x = display_width(ctx, role, line[0..follow.caret], follow.masked);
     const lowest = @max(0, caret_x + follow.caret_width - follow.inner);
     const highest = @max(lowest, @min(caret_x, total + follow.caret_width - follow.inner));
     const wanted = std.math.clamp(follow.scroll_x, lowest, highest);
     // The first codepoint edge at or after `wanted`, not past the caret: a grapheme is never cut
     // at the left edge. Each step passes at least one byte.
+    if (follow.masked) return mask_edge(ctx, role, line[0..follow.caret], wanted, .up);
     var at: u32 = 0;
     var width: f32 = 0;
     while (at < follow.caret and width < wanted) {
@@ -831,6 +963,59 @@ fn follow_caret(
         width = ctx.text_size(role, line[0..at]).width;
     }
     return .{ at, width };
+}
+
+// A dot per code point keeps the value hidden without changing the edit buffer.
+const MASK_GLYPH = "•";
+const MASK_POINTS_PER_LABEL = 128;
+const MASK_LABEL = label: {
+    var bytes: [MASK_POINTS_PER_LABEL * MASK_GLYPH.len]u8 = undefined;
+    for (0..MASK_POINTS_PER_LABEL) |index| {
+        @memcpy(bytes[index * MASK_GLYPH.len ..][0..MASK_GLYPH.len], MASK_GLYPH);
+    }
+    break :label bytes;
+};
+
+fn display_width(ctx: *Context, role: metrics.TextRole, bytes: []const u8, masked: bool) f32 {
+    if (!masked) return ctx.text_size(role, bytes).width;
+    return ctx.text_advance(role, MASK_GLYPH) * @as(f32, @floatFromInt(codepoints(bytes)));
+}
+
+const MaskRound = enum { up, nearest };
+
+fn mask_edge(
+    ctx: *Context,
+    role: metrics.TextRole,
+    bytes: []const u8,
+    x: f32,
+    rounding: MaskRound,
+) struct { u32, f32 } {
+    const unit = ctx.text_advance(role, MASK_GLYPH);
+    if (unit <= 0) return .{ 0, 0 };
+    const offset = @max(0, x) / unit;
+    const rounded = if (rounding == .up) @ceil(offset) else @floor(offset + 0.5);
+    const count = codepoints(bytes);
+    const column: u32 = if (rounded >= @as(f32, @floatFromInt(count)))
+        count
+    else
+        @intFromFloat(rounded);
+    return .{ at_column(bytes, 0, column), unit * @as(f32, @floatFromInt(column)) };
+}
+
+fn draw_mask(
+    ctx: *Context,
+    src: SourceLocation,
+    count: u32,
+    part: usize,
+    label: element.LabelOptions,
+) Error!void {
+    assert(part < 3);
+    for (0..@divCeil(count, MASK_POINTS_PER_LABEL)) |chunk| {
+        const points = @min(count - chunk * MASK_POINTS_PER_LABEL, MASK_POINTS_PER_LABEL);
+        var look = label;
+        look.key = .{ .number = (@as(u64, part) << 32) | chunk };
+        _ = try element.label(ctx, src, MASK_LABEL[0 .. points * MASK_GLYPH.len], look);
+    }
 }
 
 const LinesLook = struct {
@@ -907,6 +1092,7 @@ fn draw_lines(
             // With no selection the line is one text.
             const a = if (show_selection) std.math.clamp(selection_start, from, end) else end;
             const b = if (show_selection) std.math.clamp(selection_end, from, end) else end;
+            const masked = options.presentation != .plain;
             const parts = if (caret_here)
                 [3][]const u8{ text[from..edit.caret], look.composition, text[edit.caret..end] }
             else
@@ -914,7 +1100,7 @@ fn draw_lines(
             const starts = [3]u32{ from, a, b };
             for (parts, 0..) |part, index| {
                 if (part.len == 0) continue;
-                if (index == 1 and caret_here) {
+                if (!masked and index == 1 and caret_here) {
                     _ = try element.label(ctx, src, part, .{
                         .key = .{ .number = index },
                         .role = options.role,
@@ -934,7 +1120,20 @@ fn draw_lines(
                         .fill = .text_selection,
                     });
                 }
-                if (options.code != null and !look.changed and !caret_here) {
+                if (masked) {
+                    try draw_mask(ctx, src, codepoints(part), index, .{
+                        .role = options.role,
+                        .type_style = options.type_style,
+                        .ink_anchor = switch (look.ink_anchor) {
+                            .input => |id| .{ .input_mask = id },
+                            else => look.ink_anchor,
+                        },
+                        .color = color,
+                        .mods = .{ .underline = index == 1 and caret_here },
+                        .text_width = .advance,
+                        .wrap = .none,
+                    });
+                } else if (options.code != null and !look.changed and !caret_here) {
                     try draw_code_part(ctx, part, starts[index], color, options);
                 } else {
                     const chips = if (caret_here) null else options.chips;
@@ -1145,6 +1344,10 @@ fn nearest(
     const role = options.role;
     const start = piece.start;
     const end = piece.end;
+    if (options.presentation != .plain) {
+        const at, _ = mask_edge(ctx, role, text[start..end], x, .nearest);
+        return start + at;
+    }
     var at = start;
     while (at < end) {
         const next = if (options.wrap_width != null)
@@ -1246,16 +1449,19 @@ fn keys(
         };
         defer {
             const next: ?u8 = if (buffer.len > 0) buffer.bytes[0] else null;
-            if (first != next or (replaces_selection and inserts_text and event.handled)) {
+            if (first != next or (replaces_selection and inserts_text and event.handled and
+                !options.read_only))
+            {
                 result.prefix_since = @intCast(index + 1);
             }
         }
         switch (event.data) {
             .compose => |compose| {
-                composing = compose.text.len > 0;
+                composing = !options.read_only and compose.text.len > 0;
                 ctx.handle(event, src);
             },
             .drop => |drop| {
+                if (options.read_only) continue;
                 const hook = options.drop_hook orelse continue;
                 var start = edit.caret;
                 var end = edit.caret;
@@ -1286,6 +1492,10 @@ fn keys(
                 ctx.handle(event, src);
             },
             .paste => |paste| {
+                if (options.read_only) {
+                    ctx.handle(event, src);
+                    continue;
+                }
                 const raw = ctx.event_text(paste.text);
                 const hooked = if (options.paste_hook) |hook| hook.function(
                     hook.context,
@@ -1302,7 +1512,7 @@ fn keys(
                 ctx.handle(event, src);
             },
             .key => |key| {
-                if (composing) {
+                if (composing and !options.read_only) {
                     if (key.text.len == 0) {
                         ctx.handle(event, src);
                         continue;
@@ -1347,6 +1557,14 @@ fn record(
 
 fn moved(options: InputOptions) void {
     if (options.undo) |undo| undo.moved();
+}
+
+fn clear_text(ctx: *Context, buffer: *TextBuffer, edit: *Edit, options: InputOptions) bool {
+    if (options.disabled or options.read_only or buffer.len == 0) return false;
+    record(ctx, buffer, edit, options, .step, true);
+    _ = buffer.replace(0, buffer.len, "");
+    edit.move(0, false);
+    return true;
 }
 
 fn insert(buffer: *TextBuffer, edit: *Edit, text: []const u8) void {
@@ -1537,6 +1755,7 @@ fn key_edit(
         }
         const new_line_mods: event_file.Modifiers = .{ .shift = mods.shift, .alt = mods.alt };
         if (!mods.eql(new_line_mods)) return false;
+        if (options.read_only) return true;
         type_text(ctx, buffer, edit, options, "\n");
         result.changed = true;
         return true;
@@ -1550,6 +1769,7 @@ fn key_edit(
         .codepoint => {
             const typed = ctx.event_text(key.text);
             if (typed.len == 0) return false;
+            if (options.read_only) return true;
             type_text(ctx, buffer, edit, options, typed);
             result.changed = true;
         },
@@ -1559,6 +1779,7 @@ fn key_edit(
                 return true;
             }
             if (extend) return false;
+            if (options.read_only) return true;
             type_text(ctx, buffer, edit, options, "\n");
             result.changed = true;
         },
@@ -1607,6 +1828,10 @@ fn key_edit(
             moved(options);
         },
         .escape => {
+            if (options.escape == .clear and clear_text(ctx, buffer, edit, options)) {
+                result.changed = true;
+                return true;
+            }
             if (!edit.selected()) return false;
             edit.anchor = edit.caret;
         },
@@ -1637,6 +1862,10 @@ fn run_command(
     options: InputOptions,
     result: *InputResult,
 ) bool {
+    if (options.read_only) switch (edit_command) {
+        .delete_back, .delete_forward, .kill_line, .cut, .undo, .redo => return true,
+        else => {},
+    };
     const text = buffer.text();
     const caret = edit.caret;
     switch (edit_command) {
@@ -1724,6 +1953,7 @@ fn run_command(
             moved(options);
         },
         .copy, .cut => {
+            if (options.presentation != .plain) return true;
             const start, const end = edit.selection();
             if (start == end) return false;
             ctx.copy(text[start..end]) catch return false;
