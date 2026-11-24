@@ -22,6 +22,16 @@ pub const IDENT_BYTES_MAX = 48;
 
 const OS = builtin.os.tag;
 const STAT_BYTES_MAX = 1024;
+/// The largest PTHREAD_STACK_MIN of the supported C libraries: glibc on aarch64. glibc on
+/// x86_64 and macOS ask for 16 KiB, musl for 2 KiB.
+const PTHREAD_STACK_MIN_MAX = 128 * 1024;
+/// The lifeline thread's stack: the std default (reserved, not committed). glibc refuses a
+/// stack that cannot hold the static TLS, with the std signal stack, plus PTHREAD_STACK_MIN.
+const STACK_SIZE = std.Thread.SpawnConfig.default_stack_size;
+comptime {
+    const signal_stack = std.options.signal_stack_size orelse 0;
+    std.debug.assert(STACK_SIZE >= signal_stack + PTHREAD_STACK_MIN_MAX);
+}
 
 /// A process: its pid and its start time (0: the pid alone).
 pub const Ident = struct {
@@ -179,7 +189,7 @@ pub fn watch(io: std.Io, owners: Owners, on_gone: OnGone) std.Thread.SpawnError!
     if (owners.gone) return on_gone();
     if (owners.count == 0) return;
     const thread = try std.Thread.spawn(
-        .{ .stack_size = 64 * 1024 },
+        .{ .stack_size = STACK_SIZE },
         poll,
         .{ io, owners, on_gone },
     );
@@ -220,6 +230,13 @@ test "lifeline: the start of a /proc stat line" {
     ) == null);
     try testing.expect(stat_start("5 (short) S 1") == null);
 }
+
+test "lifeline: the C library accepts the lifeline thread's stack" {
+    const thread = try std.Thread.spawn(.{ .stack_size = STACK_SIZE }, noop, .{});
+    thread.join();
+}
+
+fn noop() void {}
 
 test "lifeline: this process is alive; another start or a gone owner is not" {
     const me = self(testing.io) orelse return error.SkipZigTest;
