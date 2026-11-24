@@ -1562,6 +1562,40 @@ test "lsp check: two marker roots start two servers, one per server id and root"
     try testing.expectEqual(@as(u32, 2), fixture.servers.count());
 }
 
+test "lsp check: a tie between servers adds no lsp line until server= keeps one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = try arena.print(
+        \\ [{{"id":"route-a","extensions":[".fk"],"lsp":{{"id":"first","markers":["first.json"],
+        \\   "command":[{f},"serve"]}}}},
+        \\  {{"id":"route-b","extensions":[".fk"],"lsp":{{"id":"second","markers":["second.json"],
+        \\   "command":[{f},"serve"]}}}}]
+    , .{ fake, fake }) }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    try fixture.write("ws/sub/a.fk", SOURCE);
+    try fixture.write("ws/sub/first.json", "{}");
+    try fixture.write("ws/sub/second.json", "{}");
+    const text = try check_text(&fixture,
+        \\local ok, report = check{paths={"sub/a.fk"}}
+        \\text(tostring(ok))
+        \\text(report)
+        \\lsp{action="hover", path="sub/a.fk", line=1, column=4, server="second"}
+        \\ok, report = check{paths={"sub/a.fk"}, expect="any"}
+        \\text(report)
+    );
+    try testing.expectEqualStrings("true\n" ++
+        "no check for: sub/a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "no check for: sub/a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "lsp second: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+        "sub/a.fk:2:3: warning: fake warning v1", text);
+}
+
 test "lsp scout E01: the semantic deadline gives its own timeout row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

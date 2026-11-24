@@ -297,6 +297,25 @@ pub const Client = struct {
         return answer;
     }
 
+    /// The server `ask` picks for `path` when the call names none: the session's kept choice,
+    /// else the one installed server, else the nearest root marker. Null: no installed server
+    /// takes the file, the nearest markers tie, or the path is outside the workspace.
+    pub fn server_of(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        assert(path.len > 0);
+        const absolute = try client.resolve(arena, path) orelse return null;
+        client.mutex.lockUncancelable(client.options.io);
+        defer client.mutex.unlock(client.options.io);
+        return switch (try client.select_probe(arena, table, absolute, "")) {
+            .probe => |probe| probe.config.server,
+            .refused, .missing => null,
+        };
+    }
+
     fn ask_until(
         client: *Client,
         arena: Allocator,
