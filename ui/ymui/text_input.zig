@@ -758,16 +758,21 @@ fn draw_input(
     const label_type: metrics.LabelType = .{ .role = options.role, .style = options.type_style };
     const label_height = ctx.label_size(label_type, " ").height;
     const line_height = @max(options.min_line_height, label_height);
-    const padding: f32 = if (options.embedded)
-        @floatFromInt(ctx.metrics.space(options.embedded_padding))
+    const padding_y = if (options.embedded) options.embedded_padding else .text_pad;
+    // Keep the side inset when the value is revealed. The border and line height do not move.
+    const padding_x = if (!options.embedded and options.presentation != .plain)
+        .password_pad
     else
-        @floatFromInt(element.box_padding(&ctx.metrics, .text_pad, .hairline));
+        padding_y;
+    const border: metrics.BorderKind = if (options.embedded) .none else .hairline;
+    const inset_x: f32 = @floatFromInt(element.box_padding(&ctx.metrics, padding_x, border));
+    const inset_y: f32 = @floatFromInt(element.box_padding(&ctx.metrics, padding_y, border));
     const caret_width: f32 = @floatFromInt(ctx.metrics.border(.thin));
     var gutter = gutter_width(ctx, options, buffer);
     if (hit.target) |target| {
         const origin: Point = .{
-            .x = target.box.x + padding + gutter,
-            .y = target.box.y + padding,
+            .x = target.box.x + inset_x + gutter,
+            .y = target.box.y + inset_y,
         };
         var previous = options;
         previous.wrap_width = edit.previous_wrap_width;
@@ -826,7 +831,7 @@ fn draw_input(
         const text = buffer.text();
         const start = line_start(text, edit.caret);
         const line = text[start..line_end(text, edit.caret)];
-        const inner = target.box.width - padding * 2;
+        const inner = target.box.width - inset_x * 2;
         const first, edit.scroll_x = follow_caret(ctx, options.role, line, .{
             .caret = edit.caret - start,
             .scroll_x = edit.scroll_x,
@@ -848,14 +853,15 @@ fn draw_input(
         .invalid = options.invalid,
     });
     if (options.fill) |fill| resolved.look.fill = fill;
-    const height = line_height * @as(f32, @floatFromInt(lines)) + padding * 2;
+    const height = line_height * @as(f32, @floatFromInt(lines)) + inset_y * 2;
     const box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = .text_field,
         .states = resolved.states,
         .accessible_label = options.accessible_label orelse options.placeholder,
         .direction = .column,
-        .padding = if (options.embedded) options.embedded_padding else .text_pad,
+        .padding_x = padding_x,
+        .padding_y = padding_y,
         .width = options.width,
         .height = options.height orelse .{ .fixed = height },
         .align_y = if (lines == 1) .center else .start,
@@ -874,7 +880,7 @@ fn draw_input(
     const ink_anchor: command.InkAnchor = if (ctx.options.form_ink_alignment and
         lines == 1 and options.code == null) .{ .input = id } else .none;
     var caret_owner = id;
-    var caret_inset: Point = .{ .x = padding, .y = padding + row * line_height + leading };
+    var caret_inset: Point = .{ .x = inset_x, .y = inset_y + row * line_height + leading };
     if (buffer.len == 0 and options.placeholder.len > 0 and
         (!hit.focused or (options.placeholder_focused and ctx.composition()[0].len == 0)))
     {

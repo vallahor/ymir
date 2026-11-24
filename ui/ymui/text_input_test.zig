@@ -599,6 +599,38 @@ test "ymui text: password masks Unicode, uses mask columns and does not copy or 
     }
 }
 
+test "ymui text: a password field scales both side insets" {
+    const Metrics = @import("metrics.zig").Metrics;
+    const logical: Metrics = .pixels(.{ .width = 320, .height = 100 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var storage: [16]u8 = undefined;
+        var buffer: text_input.TextBuffer = .init(&storage);
+        try buffer.set("sample");
+        var result: text_input.InputResult = undefined;
+        const probe: InputProbe = .{
+            .buffer = &buffer,
+            .result = &result,
+            .options = .{ .width = .fit, .presentation = .password },
+        };
+        _ = try setup.settle(ctx, probe);
+        const frame = try renderer.run_frame(ctx, &setup, probe);
+        const border = for (frame.commands) |item| {
+            if (item.kind == .border) break item.box;
+        } else return error.FieldBorderNotFound;
+        const value = for (frame.commands) |item| {
+            if (item.kind == .text) break item.box;
+        } else return error.PasswordMaskNotFound;
+        const left = (value.x - border.x) * density;
+        const right = (border.x + border.width - value.x - value.width) * density;
+        try testing.expectEqual(6 * density, left);
+        try testing.expectApproxEqAbs(6 * density, right, 0.01);
+    }
+}
+
 test "ymui text: Reveal and Clear take effect in the frame that activates them" {
     const ctx = try Context.create(gpa, .{});
     defer ctx.destroy(gpa);
