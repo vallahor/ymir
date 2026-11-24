@@ -95,6 +95,15 @@ const SCRIPTED_HOST: wire.ServerInfo = .{
     .version = "scripted",
     .build = ymir_client.client.BUILD_ID,
 };
+/// The scripted agent's normal catalog. A response or backend fixture takes precedence.
+const SCRIPTED_MODELS: []const wire.ModelInfo = &.{
+    .{ .provider = "fake", .id = "fake-model", .name = "Fake Model" },
+    .{ .provider = "fake", .id = "fake-model-2", .name = "Fake Model" },
+    .{ .provider = "fake", .id = "fake-mini", .name = "Fake Mini" },
+    .{ .provider = "other", .id = "other-large", .name = "Other Large" },
+    .{ .provider = "other", .id = "other-small", .name = "Other Small" },
+};
+
 /// Settings served by the scripted link. The setting choices stay in the app.
 const SCRIPTED_SETTINGS = settings: {
     @setEvalBranchQuota(2000);
@@ -1139,7 +1148,9 @@ const Runner = struct {
         if (write.value != .string) return .{};
         const value = write.value.string;
         const arena = runner.arena_state.allocator();
-        if (std.mem.eql(u8, write.key, "model")) {
+        const Key = enum { model, thinking, mode };
+        const key = std.meta.stringToEnum(Key, write.key) orelse return .{};
+        if (key == .model) {
             if (runner.moves(write.scope, value)) return .{ .move = true };
             const provider, const id = std.mem.cutScalar(u8, value, '/') orelse return .{};
             const line = try arena.print("{f}", .{std.json.fmt(.{
@@ -1150,7 +1161,7 @@ const Runner = struct {
             try runner.log_sent(.set_model, line);
             return .{ .command = .set_model };
         }
-        if (std.mem.eql(u8, write.key, "thinking")) {
+        if (key == .thinking) {
             const line = try arena.print("{f}", .{std.json.fmt(.{
                 .type = "set_thinking",
                 .level = value,
@@ -1158,7 +1169,15 @@ const Runner = struct {
             try runner.log_sent(.set_thinking, line);
             return .{ .command = .set_thinking };
         }
-        return .{};
+        // The script's agent oracle speaks in prompt records; the app writes a setting.
+        const message = try arena.print("/ymir-mode {s}", .{value});
+        const line = try arena.print("{f}", .{std.json.fmt(.{
+            .type = "prompt",
+            .message = message,
+            .streamingBehavior = "steer",
+        }, .{})});
+        try runner.log_sent(.prompt, line);
+        return .{ .command = .prompt };
     }
 
     /// A pending steer the agent gave back, as after `queue/cancel`: Edit and Back to queue
@@ -1220,8 +1239,8 @@ const Runner = struct {
             .check, .install, .previous => app.settings_window.fff.accept(null),
         };
         // A prompt starts the launch session's first turn: from now on it cannot move.
-        if (asked.command == .prompt and runner.backend == .claude_code_cold and
-            runner.launch_backends() != null)
+        if (app.intent == .submit and asked.command == .prompt and
+            runner.backend == .claude_code_cold and runner.launch_backends() != null)
         {
             runner.backend = .claude_code;
         }
@@ -1534,6 +1553,8 @@ const Runner = struct {
             };
         } else if (runner.models_event) |event| {
             models = try models_of(arena, list.text(list.get(event).response.data));
+        } else if (runner.scripted_current() != null) {
+            models.models = SCRIPTED_MODELS;
         }
         var commands: wire.CommandsListResult = .{};
         if (runner.commands_event) |event| {
