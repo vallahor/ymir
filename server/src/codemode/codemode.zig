@@ -436,6 +436,9 @@ const Runner = struct {
     filed: []const u8 = "",
     /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
+    /// A wait for workers ended for mail: the script's later waits raise, so the mail is not
+    /// delayed by a wait loop.
+    wait_interrupted: bool = false,
     /// The file changes the script can undo (mark, revert).
     revert: Revert,
     /// The change of the last call when it was an edit or write; null: another call.
@@ -3140,6 +3143,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     var call_json = args_json;
     const waits = helper == .wait or helper == .wait_workers;
     if (waits) {
+        if (runner.wait_interrupted) return eval.throw(ev, WAIT_INTERRUPTED);
         const cap_ms = runner.options.script_wait_cap_ms;
         if (runner.waited_ms >= cap_ms) {
             const cap_text = try duration_text(ev.arena, cap_ms);
@@ -3169,6 +3173,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         runner.clock.add_untimed(took_ms);
     }
     if (waits) runner.waited_ms += took_ms;
+    if (waits and !result.failed and try has_notice(ev.arena, result.details_json)) {
+        runner.wait_interrupted = true;
+    }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
@@ -3271,6 +3278,26 @@ fn textual(helper: helpers.Helper) bool {
         .plan, .start, .close, .review, .msg, .worker, .db, .query, .transcript => true,
         else => false,
     };
+}
+
+const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the script to " ++
+    "read it, then wait again";
+
+/// The details of a wait hold a nonempty `notice`: mail ended the wait.
+fn has_notice(arena: Allocator, details_json: []const u8) Allocator.Error!bool {
+    if (details_json.len == 0) return false;
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        details_json,
+        .{},
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (parsed != .object) return false;
+    const notice = parsed.object.get("notice") orelse return false;
+    return notice == .string and notice.string.len > 0;
 }
 
 /// REPORT_FILED and the line of a filed report's result; empty when the details have none.

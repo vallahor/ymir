@@ -541,6 +541,8 @@ const Desk = struct {
     seen: []const u8 = "",
     wait_timeout: bool = false,
     native_wait: bool = false,
+    /// wait_workers ends for mail: its details hold a notice.
+    wait_notice: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
         return .{ .context = desk, .call = call, .native_wait = desk.native_wait };
@@ -572,6 +574,11 @@ const Desk = struct {
                 .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
             };
         }
+        if (helper == .wait_workers and desk.wait_notice) return .{
+            .text = "kid running",
+            .details_json = "{\"kid\":{\"id\":\"kid\",\"state\":\"running\"}," ++
+                "\"notice\":\"A call from kid2 came while you waited.\"}",
+        };
         if (helper == .wait and desk.wait_timeout) return .{
             .text = "No mail after 1 s.",
             .details_json = "{\"outcome\":\"timeout\"}",
@@ -2326,6 +2333,38 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
         try testing.expectEqualStrings(case.text, body);
         try testing.expectEqualStrings(case.seen, desk.seen);
     }
+}
+
+test "codemode helpers: after a wait ended for mail, a later wait in the script raises" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    var desk: Desk = .{ .arena = arena, .wait_notice = true };
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        \\local w = wait_workers{ids={"kid"}, seconds=1}
+        \\text(w.notice)
+        \\local ok, e = pcall(wait_workers, {ids={"kid"}, seconds=1})
+        \\text(tostring(ok) .. " " .. tostring(e))
+        \\local ok2, e2 = pcall(wait, {mail=true, seconds=1})
+        \\text(tostring(ok2) .. " " .. tostring(e2))
+    ,
+        .{ .stop = &stop, .coordination = desk.coordination() },
+    );
+    const raised = "a wait in this script already ended for mail: end the script to read it, " ++
+        "then wait again";
+    errdefer std.debug.print("got: {s}\nseen: {s}\n", .{ result.text, desk.seen });
+    try testing.expect(std.mem.startsWith(
+        u8,
+        result.text,
+        "A call from kid2 came while you waited.\nfalse " ++ raised ++ "\nfalse " ++ raised,
+    ));
+    // The raising waits did not reach the coordination interface.
+    try testing.expect(std.mem.startsWith(u8, desk.seen, "wait_workers "));
 }
 
 test "codemode helpers: an empty mail wait keeps its effect row; tools.wait gives none" {
