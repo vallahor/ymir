@@ -1068,6 +1068,10 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         .@"participants/list" => return participants(h, ref, session, id),
         .@"session/close" => {
             const force = members_module.find(params, "force");
+            if (force) |value| switch (value.kind) {
+                .true, .false => {},
+                else => return reply_error(h, ref, id, .invalid_params, "force: a boolean"),
+            };
             return close_session(h, ref, session, id, force != null and force.?.kind == .true);
         },
         // Admission comes before any database read. A reader never starts a runner.

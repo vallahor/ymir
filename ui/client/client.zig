@@ -400,6 +400,15 @@ pub const Client = struct {
         return error.Backlog;
     }
 
+    /// Only events and requests queued before the last synchronous reply. No socket read.
+    pub fn queued_message(client: *Client, arena: Allocator) Error!?Message {
+        for (0..PENDING_LINES_MAX) |_| {
+            const line = client.pop_pending() orelse return null;
+            if (try client.take_message(arena, line)) |message| return message;
+        }
+        return null;
+    }
+
     /// The next event or server request when one is ready, else null: it never waits. It
     /// reads the socket at most once, the bytes that came up to the free space of the read
     /// buffer; a partial line stays in the buffer for the next call. A frame loop calls it

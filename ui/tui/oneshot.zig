@@ -533,6 +533,7 @@ pub fn run(
     const created = client.call(arena, .@"session/create", project) catch |err|
         return call_failed(client, err_out, "session/create", err);
     const session = created.session.id;
+    defer close_created(client, arena, session);
     _ = client.subscribe(arena, .{ .session = session, .snapshot = .none }) catch |err|
         return call_failed(client, err_out, "session/subscribe", err);
     if (options.mode) |mode| {
@@ -632,15 +633,28 @@ pub fn run(
 
     _ = pass_state.reset(.retain_capacity);
     if (!host_closed) host_closed = try end_session(&state, client, pass_state.allocator());
+    // Each synchronous call queues events before its reply, including unsubscribe.
+    for (0..ymir_client.client.PENDING_LINES_MAX) |_| {
+        const message = (try client.queued_message(pass_state.allocator())) orelse break;
+        if (message == .event and std.mem.eql(u8, message.event.session, session)) {
+            _ = try take_event(&state, pass_state.allocator(), options.format, out, message.event);
+        }
+    }
     if (host_closed) try state.set(&state.failure, HOST_CLOSED);
     // The last turn's cost went over the cap as it ended.
     if (!state.capped and state.over_cap()) state.capped = true;
     try write_result(&state, options.format, out, err_out);
-    // Closing an idle runner releases its writer lock. Never force a busy runner to end,
-    // and do not change the reported turn result if the host cannot close it.
-    _ = client.call(arena, .@"session/close", .{ .session = session, .force = false }) catch
-        return state.exit();
     return state.exit();
+}
+
+fn close_created(client: *const Client, arena: Allocator, session: []const u8) void {
+    const protection = client.io.swapCancelProtection(.blocked);
+    defer _ = client.io.swapCancelProtection(protection);
+    var closer = Client.init(client.gpa, client.io, client.config) catch return;
+    defer closer.deinit();
+    closer.connect(client.socket_path()) catch return;
+    _ = closer.handshake(arena) catch return;
+    _ = closer.call(arena, .@"session/close", .{ .session = session, .force = false }) catch return;
 }
 
 /// Reads what the host sent, with no wait: at most MESSAGES_PER_PASS_MAX messages. Each event

@@ -1549,6 +1549,13 @@ test "host: project/sessions lists the rows of session/create and the runner's a
     try expect_listed(&client, &line, 100, all_params, "\"title\":\"hello\"");
     try expect_listed(&client, &line, 200, all_params, "\"status\":\"idle\"");
 
+    for ([_][]const u8{ "null", "1", "\"false\"" }, 0..) |value, i| {
+        const malformed = try std.mem.print(&params, "{{\"session\":\"{s}\",\"force\":{s}}}", .{
+            session, value,
+        });
+        const refused = try send_request(&client, &line, @intCast(290 + i), "session/close", malformed);
+        try testing.expect(std.mem.find(u8, refused, "\"code\":-32602") != null);
+    }
     // The runner's end writes its last seq; the end is no activity.
     const closing = try std.mem.print(
         &params,
