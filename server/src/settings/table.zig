@@ -268,7 +268,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .tools_mode = .{
             .kind = .choice,
             .choices = &TOOLS_MODES,
-            .default = "\"codemode\"",
+            .default = "\"all\"",
             .layers = ALL,
             .effect = "The tools the provider gets: all sends every tool and codemode, codemode " ++
                 "sends codemode alone. The environment variable YMIR_TOOLS overrides it.",
