@@ -1264,7 +1264,7 @@ test "providers transport: a cut after a text delta sends the same request again
     try testing.expectEqualStrings(
         "text_delta \"cut\"\n" ++
             "retry_start 1/4 2000ms transient " ++
-            "\"transport failure (read): HttpChunkTruncated\"\n" ++
+            "\"curl: (18) transfer closed with outstanding read data remaining\"\n" ++
             STREAMS[3].events ++ "retry_end ok 1 transient\n",
         collector.out.written(),
     );

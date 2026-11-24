@@ -696,6 +696,7 @@ const Builder = struct {
     fn finish(builder: *Builder, layer_id: Layer, start: u32) void {
         const end: u32 = @intCast(builder.rules.items.len);
         const slice = builder.rules.items[start..end];
+        for (slice, 0..) |*rule, position| rule.source_position = @intCast(position);
         std.sort.block(Rule, slice, {}, struct {
             fn less(_: void, a: Rule, b: Rule) bool {
                 return @backingInt(a.kind) < @backingInt(b.kind);

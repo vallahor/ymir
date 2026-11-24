@@ -299,7 +299,7 @@ pub const SessionCatalog = struct {
         session.* = undefined;
     }
 
-    /// The agent's tools: the harness and MCP tools, the plugin tools, then codemode.
+    /// The agent's tools: built-in tools, plugin tools, then MCP tools.
     pub fn tools(session: *SessionCatalog) Tools {
         return session.agent_tools.tools();
     }
@@ -462,9 +462,8 @@ const HarnessView = struct {
     }
 };
 
-/// The agent's tool seam, in the order of 08-plugins §5.2: the harness tools, the published
-/// plugin tools `plugin__<plugin>__<tool>`, the MCP tools, then the codemode tool. The plugin
-/// tools follow the host's published set: the schemas are
+/// The agent's tool seam: built-in tools, then plugin and MCP tools. Plugin tools use a
+/// short name when it is unique and does not conflict with a reserved name. The schemas are
 /// made again when its generation changes. Only the agent asks for the schemas, before a
 /// request, and a reload happens at an idle point, so no request holds the old list.
 const AgentTools = struct {
@@ -605,7 +604,7 @@ const AgentTools = struct {
         };
     }
 
-    /// The harness schemas, the plugin tools of `entries`, the MCP schemas, then codemode's.
+    /// Built-in schemas first, then plugin tools and MCP schemas.
     /// The pin holds `PIN_TOOLS_MAX` tools at most: plugin tools past it are left out.
     fn make_schemas(
         agent_tools: *AgentTools,
@@ -636,29 +635,56 @@ const AgentTools = struct {
             );
         };
         out.appendAssumeCapacity(model_tools.extra(.scout));
+        assert(last.len == 1);
+        var codemode_schema = last[0];
+        if (agent_tools.codemode_text.len > 0) {
+            codemode_schema.description = agent_tools.codemode_text;
+        }
+        out.appendAssumeCapacity(codemode_schema);
+        out.appendAssumeCapacity(model_tools.extra(.check));
+        out.appendAssumeCapacity(model_tools.extra(.lsp));
         var plugin_tools: usize = 0;
         for (entries) |entry| {
             if (entry.descriptor != .tool) continue;
             if (plugin_tools == room) break;
             const tool = entry.descriptor.tool;
+            const route = try Registry.tool_name(arena, entry.plugin, tool.id);
+            const alias = can_alias(tool.id, entries, inner);
             out.appendAssumeCapacity(.{
-                .name = try Registry.tool_name(arena, entry.plugin, tool.id),
+                .name = if (alias) try arena.dupe(u8, tool.id) else route,
+                .route_name = if (alias) route else "",
                 .description = try arena.dupe(u8, tool.description),
                 .schema = try arena.dupe(u8, tool.input_schema),
             });
             plugin_tools += 1;
         }
         out.appendSliceAssumeCapacity(inner[mcp_at..]);
-        out.appendSliceAssumeCapacity(last);
-        assert(last.len == 1);
-        if (agent_tools.codemode_text.len > 0)
-            out.items[out.items.len - 1].description = agent_tools.codemode_text;
-        out.appendAssumeCapacity(model_tools.extra(.check));
-        out.appendAssumeCapacity(model_tools.extra(.lsp));
         errdefer comptime unreachable;
         agent_tools.memory.deinit();
         agent_tools.memory = next;
         agent_tools.schemas = out.items;
+    }
+
+    fn can_alias(
+        name: []const u8,
+        entries: []const Registry.Entry,
+        inner: []const types.ToolSchema,
+    ) bool {
+        if (mcp.names.is_mcp(name)) return false;
+        if (std.mem.startsWith(u8, name, Registry.TOOL_PREFIX)) return false;
+        if (harness_catalog.kind_of(name) != null) return false;
+        if (@import("../agent/rewind.zig").name_of(name) != null) return false;
+        if (std.meta.stringToEnum(OwnTool, name) != null) return false;
+        if (std.meta.stringToEnum(model_tools.Extra, name) != null) return false;
+        for (inner) |schema| if (std.mem.eql(u8, schema.name, name)) return false;
+        var found = false;
+        for (entries) |entry| {
+            if (entry.descriptor != .tool) continue;
+            if (!std.mem.eql(u8, entry.descriptor.tool.id, name)) continue;
+            if (found) return false;
+            found = true;
+        }
+        return found;
     }
 
     fn tools(agent_tools: *AgentTools) Tools {
@@ -1576,7 +1602,7 @@ test "session catalog: tool order: the codemode catalog lists harness, then plug
         "plugin__demo__fetch mcp__files__write mcp__web__fetch ", names.items);
 }
 
-test "session catalog: model tool order keeps plugin and MCP tools before codemode" {
+test "session catalog: model tool order puts extensions after built-in tools" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1610,8 +1636,7 @@ test "session catalog: model tool order keeps plugin and MCP tools before codemo
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, host);
     defer agent_tools.deinit(testing.allocator);
     try testing.expectEqualStrings(
-        "read scout plugin__demo__greet plugin__demo__write plugin__demo__fetch " ++
-            "mcp__notes__list codemode check lsp ",
+        "read scout codemode check lsp greet plugin__demo__write fetch mcp__notes__list ",
         try schema_names(arena, agent_tools.tools().schemas()),
     );
 }
@@ -1699,22 +1724,27 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     const before = try schema_names(arena, tools.schemas());
     try testing.expectEqualStrings("scout codemode check lsp ", before);
 
-    // The reload that publishes the plugin adds its tools before codemode.
+    // The reload that publishes the plugin adds its tools after the built-in tools.
     try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
     try host.set(arena, "demo", .trust, null);
     try host.set(arena, "demo", .enable, null);
     try host.reload(arena, null);
     try testing.expectEqualStrings(
-        "scout plugin__demo__greet plugin__demo__write plugin__demo__fetch codemode check lsp ",
+        "scout codemode check lsp greet plugin__demo__write fetch ",
         try schema_names(arena, tools.schemas()),
     );
 
     var stop: std.atomic.Value(bool) = .init(false);
     const agent_gate = gate.agent_gate();
     // Allow: the call runs with the arguments the gate checked.
+    const offered = tools.schemas();
+    try testing.expectEqualStrings("greet", offered[4].name);
+    try testing.expectEqualStrings("plugin__demo__greet", offered[4].route_name);
+    try testing.expectEqualStrings("plugin__demo__write", offered[5].name);
+    try testing.expectEqualStrings("", offered[5].route_name);
     const greet: tools_module.Call = .{
         .id = "d1",
-        .name = "plugin__demo__greet",
+        .name = try arena.dupe(u8, offered[4].route_name),
         .args_json = "{\"name\":\"Ada\"}",
     };
     try testing.expect(agent_gate.check(.{
@@ -1753,7 +1783,8 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     });
     try testing.expectEqualStrings("mcp demo/write\x00", asked.ask.asked);
     // Deny: the rule's reason.
-    const denied = agent_gate.check(.{ .id = "d3", .name = "plugin__demo__fetch", .args = "{}" });
+    try testing.expectEqualStrings("fetch", offered[6].name);
+    const denied = agent_gate.check(.{ .id = "d3", .name = offered[6].route_name, .args = "{}" });
     try testing.expect(std.mem.find(u8, denied.deny, "no web tools") != null);
     // A direct call never reaches codemode's catalog.
     try testing.expectEqual(@as(u32, 0), echo.count);

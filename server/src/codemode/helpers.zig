@@ -680,6 +680,14 @@ pub const Amend = *const fn (
     text: []const u8,
     failed: bool,
 ) LuaFailure!void;
+/// The outcome pieces' note at the end of a tests{} or headless{} report text, for a report
+/// that passed (`ok`) or not; `places`: the PATH:LINE lines of its failures, then its text.
+/// Empty: no note.
+pub const OutcomeNote = *const fn (
+    ev: *Eval,
+    ok: bool,
+    places: []const u8,
+) LuaFailure![]const u8;
 /// Raises the failure of a catalog call a helper made as the script's tool error: the report
 /// names the tool and the call, as for a plain tools.NAME call that failed.
 pub const ToolErrorSource = enum { read, test_run };
@@ -713,8 +721,12 @@ const Context = struct {
     checks: checks_config.Config,
     /// Where a gate runner step writes its log; "": nowhere (codemode.Options.log_dir).
     log_dir: []const u8,
+    /// The project folder of the frames of a failure's log; "": the frames stay out.
+    root: []const u8,
     /// Null: the guide has no record of the calls.
     amend: ?Amend,
+    /// Null: the reports of tests{} and headless{} get no outcome note.
+    outcome_note: ?OutcomeNote,
     /// search{}, lessons{} and lesson{} call it; null: they raise "not available in this
     /// server yet".
     coordination: ?Coordination,
@@ -802,9 +814,11 @@ pub fn setup(
     step_runners: StepRunners,
     helper_bash: HelperBash,
     amend: ?Amend,
+    outcome_note: ?OutcomeNote,
     with_catalog: bool,
     checks: checks_config.Config,
     log_dir: []const u8,
+    root: []const u8,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
     stop: *const std.atomic.Value(bool),
@@ -822,7 +836,9 @@ pub fn setup(
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
+        .root = root,
         .amend = amend,
+        .outcome_note = outcome_note,
         .coordination = coordination,
         .git_finder = git_finder,
         .stop = stop,
@@ -3531,6 +3547,16 @@ fn run_runner(
     );
     const b = try c.call_tool_with("bash", value.table_value(bash_args), .test_runner);
     const ran = try runner_report(c, kind, r, command, b);
+    if (c.context.outcome_note) |note_of| {
+        if (ran.parsed) {
+            const text = try text_of(ev, try get_field(ev, value.table_value(ran.table), "text"));
+            const note = try note_of(ev, ran.ok, try report_places(arena, ran, text));
+            if (note.len > 0) {
+                const noted = try std.mem.concat(arena, u8, &.{ text, note });
+                try put_text(ev, ran.table, "text", noted);
+            }
+        }
+    }
     if (c.context.coordination) |coordination| {
         if (coordination.test_record) |record| {
             const exit = try get_field(ev, b, "exit");
@@ -3571,7 +3597,7 @@ fn run_runner(
         const kept = ran.failures[0..@min(ran.failures.len, GUIDE_FAILURES_MAX)];
         const report_json = try std.json.Stringify.valueAlloc(
             arena,
-            .{ .ok = ran.ok, .failures = kept },
+            .{ .ok = ran.ok, .failures = kept, .command = command },
             .{},
         );
         try amend(ev, 1, @tagName(kind), args_json, report_json, !ran.ok);
@@ -3590,7 +3616,38 @@ const RunnerCall = struct {
 };
 
 /// A runner's report: its result table, and for the guide whether it passed and its failures.
-const Ran = struct { table: TableId, ok: bool, failures: []const test_report.Failure = &.{} };
+const Ran = struct {
+    table: TableId,
+    ok: bool,
+    failures: []const test_report.Failure = &.{},
+    scripts: []const test_report.ScriptResult = &.{},
+    /// False: bash did not run the command, so no parser read an output.
+    parsed: bool = true,
+};
+
+/// A report's places as PATH:LINE lines (each listed failure's, then its frames; each failed
+/// script's), then `text`.
+fn report_places(arena: Allocator, ran: Ran, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const listed = test_report.FAILURES_SHOWN_MAX;
+    for (ran.failures[0..@min(ran.failures.len, listed)]) |failure| {
+        if (failure.path.len > 0 and failure.line > 0) {
+            try out.print(arena, "{s}:{d}\n", .{ failure.path, failure.line });
+        }
+        for (failure.frames) |frame| {
+            if (frame.path.len > 0 and frame.line > 0) {
+                try out.print(arena, "{s}:{d}\n", .{ frame.path, frame.line });
+            }
+        }
+    }
+    for (ran.scripts[0..@min(ran.scripts.len, listed)]) |script| {
+        if (!script.ok and script.script.len > 0 and script.line > 0) {
+            try out.print(arena, "{s}:{d}\n", .{ script.script, script.line });
+        }
+    }
+    try out.appendSlice(arena, text);
+    return out.items;
+}
 
 /// Bash spills large results itself. Save a complete inline result in the same private folder.
 fn save_test_log(c: Call, output: []const u8) Allocator.Error![]const u8 {
@@ -3647,7 +3704,7 @@ fn runner_report(
         try put(ev, out, "leaks", value.table_value(try new_list(ev)));
         try put_text(ev, out, "error", why);
         try put_text(ev, out, "text", try std.mem.concat(arena, u8, &.{ "FAIL: ", why }));
-        return .{ .table = out, .ok = false };
+        return .{ .table = out, .ok = false, .parsed = false };
     }
     var output = try text_of(
         ev,
@@ -3714,7 +3771,14 @@ fn runner_report(
     if (report.not_ran.len > 0) try put_text(ev, out, "not_ran", report.not_ran);
     try put(ev, out, "ran", value.int_value(@as(i64, report.passed) + report.failed));
     const failures = try new_list(ev);
-    const listed = report.failures[0..@min(report.failures.len, test_report.FAILURES_SHOWN_MAX)];
+    const all = try arena.dupe(test_report.Failure, report.failures);
+    const listed = all[0..@min(all.len, test_report.FAILURES_SHOWN_MAX)];
+    var line_counts: std.StringHashMapUnmanaged(u32) = .empty;
+    for (listed) |*failure| {
+        if (failure.frames.len > 0) continue;
+        failure.frames = try project_frames(c, r.dirs, failure.*, &line_counts);
+    }
+    report.failures = all;
     for (listed, 1..) |failure, i| {
         const row = try new_table(ev);
         try put_text(ev, row, "name", failure.name);
@@ -3782,8 +3846,95 @@ fn runner_report(
             test_report.FAILURES_SHOWN_MAX,
         ),
     );
-    return .{ .table = out, .ok = ok, .failures = report.failures };
+    return .{ .table = out, .ok = ok, .failures = report.failures, .scripts = report.scripts };
 }
+
+/// The frames of a failure's log inside the project, for a parser that gave none: each path
+/// relative to the root (a bare file name in one of the runner's `dirs`), kept when its file
+/// has that line.
+fn project_frames(
+    c: Call,
+    dirs: []const []const u8,
+    failure: test_report.Failure,
+    line_counts: *std.StringHashMapUnmanaged(u32),
+) Allocator.Error![]const test_report.Frame {
+    const arena = c.ev.arena;
+    const io = c.context.checks.io orelse return &.{};
+    const root = std.mem.trimEnd(u8, c.context.root, "/");
+    if (root.len == 0) return &.{};
+    var out: std.ArrayList(test_report.Frame) = .empty;
+    next: for (try test_report.log_frames(arena, failure.log_excerpt)) |frame| {
+        const path = try project_path(arena, io, root, frame.path, failure.pkg, dirs);
+        if (frame.line > try line_count(arena, io, root, path, line_counts)) continue;
+        for (out.items) |x| {
+            if (x.line == frame.line and std.mem.eql(u8, x.path, path)) continue :next;
+        }
+        try out.append(arena, .{ .path = path, .line = frame.line, .symbol = frame.symbol });
+    }
+    return out.items;
+}
+
+/// A printed path as the project names it: an absolute one under the root without the root,
+/// a bare file name found in one of the runner's dirs ({arg}: the failure's package) with
+/// that dir; else as printed.
+fn project_path(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    file: []const u8,
+    pkg: []const u8,
+    dirs: []const []const u8,
+) Allocator.Error![]const u8 {
+    if (std.fs.path.isAbsolute(file)) {
+        const under = file.len > root.len + 1 and std.mem.startsWith(u8, file, root) and
+            file[root.len] == '/';
+        return if (under) file[root.len + 1 ..] else file;
+    }
+    if (file.len == 0 or std.mem.findScalar(u8, file, '/') != null) return file;
+    for (dirs) |dir| {
+        const with_arg = std.mem.find(u8, dir, "{arg}") != null;
+        if (with_arg and pkg.len == 0) continue;
+        const folder = std.mem.trimEnd(u8, if (with_arg)
+            try std.mem.replaceOwned(u8, arena, dir, "{arg}", pkg)
+        else
+            dir, "/");
+        const rel = try std.mem.concat(arena, u8, &.{ folder, "/", file });
+        const full = try std.mem.concat(arena, u8, &.{ root, "/", rel });
+        if (std.Io.Dir.cwd().statFile(io, full, .{})) |_| return rel else |_| {}
+    }
+    return file;
+}
+
+/// The lines of a project file (its newlines + 1); 0: outside the project, unreadable or
+/// bigger than FRAME_FILE_BYTES_MAX.
+fn line_count(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    path: []const u8,
+    line_counts: *std.StringHashMapUnmanaged(u32),
+) Allocator.Error!u32 {
+    if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.find(u8, path, "..") != null) {
+        return 0;
+    }
+    if (line_counts.get(path)) |count| return count;
+    const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
+    const data = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        full,
+        arena,
+        .limited(FRAME_FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const count: u32 = if (data) |bytes| @intCast(std.mem.countScalar(u8, bytes, '\n') + 1) else 0;
+    try line_counts.put(arena, path, count);
+    return count;
+}
+
+/// The bytes of a file whose lines a frame may name at most.
+const FRAME_FILE_BYTES_MAX = 8 << 20;
 
 /// The rows of a headless run's scripts. A failed one with a line also gets that line of the
 /// script (`expected`) and the last `shot FILE` at or before it (`screenshot`).

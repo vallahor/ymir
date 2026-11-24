@@ -93,7 +93,7 @@ const Lines = struct {
                 lines.rule_index = 0;
                 continue;
             }
-            const rule = &list[lines.rule_index];
+            const rule = at(list, lines.rule_index);
             const before: Lines = .{
                 .policy = lines.policy,
                 .layer_index = lines.layer_index,
@@ -111,13 +111,22 @@ const Lines = struct {
         for (action.TEXT_LAYERS[0 .. end.layer_index + 1], 0..) |layer, index| {
             const list = end.policy.layer_rules(layer);
             const count = if (index == end.layer_index) end.rule_index else list.len;
-            for (list[0..count]) |*earlier| {
+            for (list) |*earlier| {
+                if (earlier.source_position >= count) continue;
                 if (!std.mem.eql(u8, earlier.text, rule.text)) continue;
                 if (!std.mem.eql(u8, earlier.why, rule.why)) continue;
                 if (effective(end.policy, layer, earlier)) return true;
             }
         }
         return false;
+    }
+
+    /// The rule at `position` in its layer's source order (the storage order differs).
+    fn at(list: []const rules.Rule, position: u32) *const rules.Rule {
+        for (list) |*rule| {
+            if (rule.source_position == position) return rule;
+        }
+        unreachable;
     }
 };
 

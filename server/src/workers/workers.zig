@@ -21,6 +21,7 @@ pub const Push = @import("status_push.zig");
 pub const cleanup = @import("cleanup.zig");
 pub const wire = @import("wire.zig");
 pub const oracle = @import("oracle.zig");
+pub const resume_note = @import("resume_note.zig");
 
 test {
     _ = Bus;
@@ -34,6 +35,7 @@ test {
     _ = cleanup;
     _ = wire;
     _ = oracle;
+    _ = resume_note;
     _ = @import("metrics_test.zig");
     _ = Coordinator;
     _ = @import("tools_test.zig");

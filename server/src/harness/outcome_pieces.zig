@@ -4,7 +4,7 @@
 //!   expect:    the expect= and always= fields of codemode calls: a failure the script does not
 //!              read stops the run; the description's Outcomes line; the guide's why clause
 //!   ctx:       source lines around the failures of a verification (no producer in this server)
-//!   pass:      a verification passed after the last change says so (no producer here)
+//!   pass:      a tests{} or headless{} run that passed after a change says so
 //!   tpl:       the verify-and-read template line without the guide (no producer here)
 //!   dedupe:    a range already shown is named, not sent again (no producer here)
 //!   revert:    mark{}, revert(m) and e:revert() in codemode; on with composite too
@@ -33,6 +33,11 @@ pub const Piece = enum {
     composite,
 };
 pub const Pieces = std.EnumSet(Piece);
+
+/// The pass piece's line: a tests{} or headless{} run passed after an edit or write of the
+/// session.
+pub const PASS_LINE = "Passed after the last change: no further verification of these files " ++
+    "is needed here.";
 
 /// The bench's switch of the pieces: a comma list of words in order. A piece name turns it on,
 /// "-piece" turns it off (a list that starts with one starts from the default pieces),

@@ -70,10 +70,13 @@ pub const Sources = struct {
         ) Allocator.Error![]const u8,
         /// The supervisor steers that arrived before this request boundary.
         take_steers: TakeSteers = none_steers,
+        /// The other unread mail as one delivery's text; "" when none.
+        take_mail: TakeMail = none_mail,
         /// The live task anchor, borrowed until the next focus update.
         fold_anchor: *const fn (context: *anyopaque) []const u8 = none_anchor,
 
         const TakeSteers = *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8;
+        const TakeMail = *const fn (*anyopaque, Allocator) Allocator.Error![]const u8;
     };
 
     pub const none: Sources = .{
@@ -110,6 +113,10 @@ fn none_focus(_: *anyopaque, _: Allocator, _: []const Call) Allocator.Error![]co
 
 fn none_steers(_: *anyopaque, _: Allocator) Allocator.Error![]const []const u8 {
     return &.{};
+}
+
+fn none_mail(_: *anyopaque, _: Allocator) Allocator.Error![]const u8 {
+    return "";
 }
 
 fn none_anchor(_: *anyopaque) []const u8 {

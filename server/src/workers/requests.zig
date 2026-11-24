@@ -59,7 +59,7 @@ pub const Request = struct {
     run: ?Run = null,
     /// cancel, resume: the run id.
     id: []const u8 = "",
-    /// resume: the text.
+    /// resume: the text; cancel: the reason (empty: "cancelled by" the sender).
     text: []const u8 = "",
     /// cleanup: the decision on run `id`.
     how: ?run_module.CleanupHow = null,
@@ -261,7 +261,11 @@ fn handle(
             // A done run's held end notice goes at once: its waiters are released.
             if (request.kind == .cancel) {
                 _ = try risk_review.cancel(scheduler, arena, index);
-                try scheduler.send(.{ .cancel = .{ .run = index } });
+                const reason = if (request.text.len != 0)
+                    request.text
+                else
+                    try arena.print("cancelled by {s}", .{sender});
+                try scheduler.send(.{ .cancel = .{ .run = index, .reason = reason } });
             } else scheduler.send(.{ .@"resume" = .{
                 .run = index,
                 .text = request.text,

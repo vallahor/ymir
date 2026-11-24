@@ -81,6 +81,7 @@ const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const limit_module = @import("../workers/limit.zig");
 const worker_run_module = @import("../workers/run.zig");
+const resume_note = @import("../workers/resume_note.zig");
 const WorkerRun = worker_run_module.Run;
 const WorkerAgent = worker_run_module.Agent;
 const Status = @import("../workers/status.zig");
@@ -238,16 +239,27 @@ fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?W
     return null;
 }
 
-/// A worker's prompt: what woke or resumed it (else its task), then its unread mail, which
-/// is taken (marked read) here. Mail that cannot be read stays for the next turn.
-fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun) ![]const u8 {
+/// A worker's prompt: what woke or resumed it (else its task) with the resume note `note`,
+/// then its unread mail, which is taken (marked read) here. Mail that cannot be read stays for
+/// the next turn.
+fn worker_prompt(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    run_row: WorkerRun,
+    note: []const u8,
+) ![]const u8 {
     const first = run_row.resume_text.len == 0;
     const task = if (first and run_row.wt_notice.len > 0)
         try arena.print("{s}\n\n" ++ WORKTREE_NOTICE_PREFIX ++
             "{s}", .{ run_row.task, run_row.wt_notice })
     else
         run_row.task;
-    const head = if (first) task else run_row.resume_text;
+    const head = if (first)
+        task
+    else if (note.len > 0)
+        try arena.print("{s}\n\n{s}", .{ run_row.resume_text, note })
+    else
+        run_row.resume_text;
     const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
     const path_z = try arena.dupeSentinel(u8, path, 0);
     var refusal: store.Refusal = undefined;
@@ -950,6 +962,7 @@ pub fn run(
     defer note_sources.deinit();
     if (coordinated) note_sources.workers = .init(
         gpa,
+        io,
         system_clock.clock(),
         coordination.db,
         coordination.planner_db,
@@ -1063,6 +1076,7 @@ pub fn run(
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
+    models.worker = worker_run != null;
     models.worker_model = worker_model;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
@@ -1285,7 +1299,11 @@ pub fn run(
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
         defer models.halt();
-        const first_prompt = try worker_prompt(arena, root, run_row);
+        const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
+            try resume_note.text(arena, io, &run_row, log)
+        else
+            "";
+        const first_prompt = try worker_prompt(arena, root, run_row, note);
         if (run_row.resume_text.len == 0) {
             const start_context = @import("../workers/start_context.zig");
             const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
@@ -1423,6 +1441,7 @@ fn worker_turn(
     // An agent wrote the task: a text that only the user may send is refused.
     try line.writer.writeAll("},\"author\":{\"id\":\"" ++ Runner.AGENT_VIA ++
         "\",\"name\":\"\",\"via\":\"" ++ Runner.AGENT_VIA ++ "\"}}}");
+    const failed_before = runner.failed_calls;
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
@@ -1451,6 +1470,9 @@ fn worker_turn(
     };
     try send_calls(runner, &sent, out);
     if (drift) |lines| try lines.send(runner.io, out);
+    // A call that ended in an error is a turn of the run too: the end notice counts it.
+    const failed = runner.failed_calls - failed_before;
+    if (failed > 0) try worker_wire.write_usage(out, .{ .calls = failed });
     const end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
@@ -1806,6 +1828,30 @@ fn no_model_text(
         },
     }
     return text.written();
+}
+
+/// The failure text of a worker's turn that no model can run, in one line: the parent model
+/// reads it in the end notice, so it names the cause and not the client's controls.
+fn worker_no_model_text(
+    arena: std.mem.Allocator,
+    reason: NoModel,
+    full: []const u8,
+    descriptor: ?descriptor_module.Descriptor,
+) error{OutOfMemory}![]const u8 {
+    std.debug.assert(reason != .claude_code);
+    const slash = std.mem.findScalar(u8, full, '/');
+    if (reason == .no_key) {
+        const found = descriptor.?;
+        const name = if (found.name.len > 0) found.name else found.id;
+        return arena.print("no key for {s}: connect it in Settings → Providers", .{name});
+    }
+    if (reason == .no_provider) {
+        if (slash) |at| {
+            return arena.print("ymir has no client for provider \"{s}\"", .{full[0..at]});
+        }
+    }
+    return "no model is set up: add an API key or sign in in Settings → Providers, then " ++
+        "pick a model";
 }
 
 /// The environment of a custom provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and `_MODELS` (a
@@ -2248,6 +2294,8 @@ const Models = struct {
     env: *const std.process.Environ.Map,
     /// `--backend fake`: the fake agent answers with any model set.
     fake_only: bool,
+    /// A worker's runner: a failure text goes to its parent model in the end notice.
+    worker: bool = false,
     worker_model: []const u8 = "",
     /// The native agent's config without its model.
     base: Native.Config,
@@ -2563,13 +2611,24 @@ const Models = struct {
             provider_available(models.fold_plugins, config.descriptor.id) and can_use(config)
         else
             false;
-        const guide: []u8 = if (usable) &.{} else try models.gpa.dupe(u8, try no_model_text(
-            next_arena.allocator(),
-            no_model_of(full, found),
-            full,
-            if (found) |config| config.descriptor.key_env else "",
-            models.env,
-        ));
+        const reason = no_model_of(full, found);
+        const guide: []u8 = if (usable)
+            &.{}
+        else if (models.worker and reason != .claude_code)
+            try models.gpa.dupe(u8, try worker_no_model_text(
+                next_arena.allocator(),
+                reason,
+                full,
+                if (found) |config| config.descriptor else null,
+            ))
+        else
+            try models.gpa.dupe(u8, try no_model_text(
+                next_arena.allocator(),
+                reason,
+                full,
+                if (found) |config| config.descriptor.key_env else "",
+                models.env,
+            ));
         const fallback = if (usable) try models.handoff_route(
             next_arena.allocator(),
             entries,
@@ -3815,17 +3874,41 @@ test "runner process: a worker turn writes one usage line per model call before 
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
 }
 
-test "runner process: the receiver resumes a 503 storm after 10 s and 60 s" {
+test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then tells the parent" {
     const busy: @import("../providers/fake.zig").Reply = .{ .status = .{
         .code = 503,
         .body = "{\"error\":{\"message\":\"busy\"}}",
     } };
     try test_worker_provider_end(.{ .reply = busy, .cause = .connection, .delays = &.{
         10_000, 60_000,
-    } });
+    }, .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+        "HTTP 503: busy [transient: gave up after 4 retries]) · attempt 3 · cause " ++
+        "connection, 2 automatic retries spent\n" ++ PROVIDER_END_USAGE ++ "30 s active" ++
+        PROVIDER_END_COST ++ "\n\nStatus: failed: provider (connection)\n" ++
+        PROVIDER_END_NEXT });
 }
 
-test "runner process: the receiver does not resume a quota end before or after its reset" {
+test "runner process: a dead provider fails the worker at once with libcurl's text; no retry" {
+    try test_worker_provider_end(.{
+        .reply = null,
+        .cause = .provider,
+        .status = 0,
+        .text = "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+            "server [transient: gave up after 4 retries]",
+        .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+            "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+            "server [transient: gave up after 4 retries]) · cause provider\n" ++
+            PROVIDER_END_USAGE ++ "30 s active" ++ PROVIDER_END_COST ++
+            "\n\nStatus: failed: provider (provider)\n" ++ PROVIDER_END_NEXT,
+    });
+}
+
+const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
+const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
+    "(excludes summaries and keepwarm)";
+const PROVIDER_END_NEXT = "Next: fix the provider (login, quota, network), then worker resume\n\n";
+
+test "runner process: the receiver tells the parent of a quota end and does not resume it" {
     try test_worker_provider_end(.{
         .reply = .{ .status = .{
             .code = 429,
@@ -3834,14 +3917,24 @@ test "runner process: the receiver does not resume a quota end before or after i
         } },
         .cause = .quota,
         .reset_ms = 1_800_000_000_000,
+        .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+            "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC]) " ++
+            "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
+            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++ PROVIDER_END_NEXT,
     });
 }
 
 const WorkerProviderCase = struct {
-    reply: @import("../providers/fake.zig").Reply,
+    /// Null: no server listens on the provider's port.
+    reply: ?@import("../providers/fake.zig").Reply,
     cause: worker_run_module.EndCause,
+    /// The status and text of a transient end, with the port as `@`.
+    status: u16 = 503,
+    text: []const u8 = "HTTP 503: busy [transient: gave up after 4 retries]",
     delays: []const i64 = &.{},
     reset_ms: i64 = 0,
+    /// The end notice the parent gets after the last attempt.
+    notice: []const u8,
 };
 
 fn worker_test_wait(context: ?*anyopaque, ms: u32) void {
@@ -3853,11 +3946,14 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const Actor = @import("../workers/actor.zig");
+    const Scheduler = @import("../workers/scheduler.zig");
     const Server = @import("../providers/fake.zig").Server;
-    const requests_per_turn: u32 = if (case.cause == .quota) 1 else 5;
+    const requests_per_turn: u32 = if (case.reply == null)
+        0
+    else if (case.cause == .quota) 1 else 5;
     const all_requests = requests_per_turn * (case.delays.len + 1);
-    var replies: [15]@import("../providers/fake.zig").Reply = @splat(case.reply);
+    var replies: [15]@import("../providers/fake.zig").Reply = undefined;
+    for (&replies) |*reply| reply.* = case.reply orelse break;
     var server = try Server.init(io, 0, replies[0..all_requests]);
     defer server.deinit(io, gpa);
     var serving = try io.concurrent(Server.serve, .{ &server, io, gpa });
@@ -3866,9 +3962,16 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
         else => |other| @panic(@errorName(other)),
     };
     var url: [64]u8 = undefined;
+    var port = server.port;
+    if (case.reply == null) {
+        // A port that was free a moment ago: nothing listens there.
+        var gone = try Server.init(io, 0, &.{});
+        port = gone.port;
+        gone.deinit(io, gpa);
+    }
     const descriptor: descriptor_module.Descriptor = .{
         .id = "fake",
-        .base_url = server.url(&url),
+        .base_url = try std.mem.print(&url, "http://127.0.0.1:{d}/v1", .{port}),
         .auth = .bearer,
         .wire = .chat,
     };
@@ -3877,55 +3980,118 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    var actor: Actor = .init(gpa, .{});
-    defer actor.deinit();
-    var row: WorkerRun = .{};
-    const id = "yw_provider";
-    try row.set(gpa, "id", id);
-    var effects: Actor.Effects = .{};
-    try actor.receive(.{ .admit = row }, clock.wall, &effects);
-    const index = actor.find(id).?;
+    var db = try worker_db.TestDb.init();
+    defer db.deinit();
+    var runners: WorkerProviderRunners = .{};
+    var scheduler: Scheduler = .init(gpa, db.db, clock.clock(), .{
+        .runners = .{ .context = &runners, .vtable = &.{
+            .spawn = WorkerProviderRunners.spawn,
+            .kill = WorkerProviderRunners.kill,
+        } },
+        .preparer = .{ .context = &runners, .begin_fn = WorkerProviderRunners.begin },
+    });
+    defer scheduler.deinit();
+    var row: WorkerRun = .{ .worktree = false, .report = .pass };
+    try row.set(gpa, "id", "yw_provider");
+    try row.set(gpa, "parent", "sup:s1");
+    try row.set(gpa, "task", "work");
+    const index = try scheduler.start(row);
     for (0..case.delays.len + 1) |attempt| {
-        const worker = actor.get(index);
+        const worker = scheduler.actor.get(index);
         try testing.expectEqual(.running, worker.state);
         try testing.expectEqual(attempt + 1, worker.attempts);
-        try test_worker_provider_turn(&actor, index, &descriptor, &clock, root, case);
+        // Each attempt is a new runner whose turn calls the provider again.
+        try testing.expectEqual(attempt + 1, runners.spawned);
+        try test_worker_provider_turn(&scheduler, index, &descriptor, &clock, root, case, port);
+        try testing.expectEqual(requests_per_turn * (attempt + 1), fake_served(&server, io));
         try testing.expectEqual(.failed, worker.state);
         try testing.expectEqual(case.cause, worker.cause);
         if (attempt == case.delays.len) break;
+        // The parent hears nothing while a retry is left.
+        try testing.expectEqual(0, try worker_db.mail_unread(db.db, "sup:s1"));
         const due = clock.wall + case.delays[attempt];
-        effects = .{};
         clock.set_wall_ms(due - 1);
-        try actor.receive(.tick, clock.wall, &effects);
+        try scheduler.send(.tick);
         try testing.expectEqual(.failed, worker.state);
+        try testing.expectEqual(attempt + 1, runners.spawned);
         clock.set_wall_ms(due);
-        effects = .{};
-        try actor.receive(.tick, clock.wall, &effects);
+        try scheduler.send(.tick);
         try testing.expectEqual(.running, worker.state);
         try testing.expectEqual(due, worker.started_ms);
     }
     for ([_]i64{ @max(clock.wall, case.reset_ms) - 1, clock.wall + 3_600_000 }) |later| {
-        effects = .{};
-        try actor.receive(.tick, later, &effects);
-        try testing.expectEqual(.failed, actor.get(index).state);
+        clock.set_wall_ms(later);
+        try scheduler.send(.tick);
+        try testing.expectEqual(.failed, scheduler.actor.get(index).state);
     }
-    try testing.expectEqual(case.delays.len + 1, actor.get(index).attempts);
+    try testing.expectEqual(case.delays.len + 1, scheduler.actor.get(index).attempts);
+    try testing.expectEqual(case.delays.len + 1, runners.spawned);
+    const mails = try worker_db.mail_take(db.db, gpa, "sup:s1", 10);
+    defer worker_db.Mail.free_all(gpa, mails);
+    try testing.expectEqual(1, mails.len);
+    // The time left to a quota reset comes from the system clock: the test leaves it out.
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const text = try test_transfer_text(arena_state.allocator(), mails[0].text, port);
+    if (std.mem.find(u8, text, " (in ")) |at| {
+        const close = std.mem.findScalarPos(u8, text, at, ')') orelse return error.NoClose;
+        try shown.appendSlice(gpa, text[0..at]);
+        try shown.appendSlice(gpa, text[close + 1 ..]);
+    } else try shown.appendSlice(gpa, text);
+    try testing.expectEqualStrings(case.notice, shown.items);
+    if (all_requests == 0) return;
     try serving.await(io);
     try testing.expectEqual(all_requests, server.served);
 }
 
+/// `text` with the port as `@` and the milliseconds of a connect failure as 0: both differ
+/// from run to run.
+fn test_transfer_text(arena: std.mem.Allocator, text: []const u8, port: u16) ![]const u8 {
+    const port_text = try arena.print("127.0.0.1:{d} ", .{port});
+    const ported = try std.mem.replaceOwned(u8, arena, text, port_text, "127.0.0.1:@ ");
+    const after = std.mem.find(u8, ported, " after ") orelse return ported;
+    const digits_end = std.mem.findNonePos(u8, ported, after + " after ".len, "0123456789") orelse
+        return ported;
+    if (!std.mem.startsWith(u8, ported[digits_end..], " ms:")) return ported;
+    return arena.print("{s}0{s}", .{ ported[0 .. after + " after ".len], ported[digits_end..] });
+}
+
+/// The requests the fake provider took so far.
+fn fake_served(server: *@import("../providers/fake.zig").Server, io: std.Io) u32 {
+    server.mutex.lockUncancelable(io);
+    defer server.mutex.unlock(io);
+    return server.served;
+}
+
+/// Counts the runner starts of the scheduler; the test runs each turn itself.
+const WorkerProviderRunners = struct {
+    spawned: u32 = 0,
+
+    fn spawn(context: *anyopaque, _: *const WorkerRun) void {
+        const runners: *WorkerProviderRunners = @ptrCast(@alignCast(context));
+        runners.spawned += 1;
+    }
+
+    fn kill(_: *anyopaque, _: *const WorkerRun) void {}
+
+    fn begin(_: *anyopaque, _: u32, _: *const WorkerRun) void {}
+};
+
 fn test_worker_provider_turn(
-    actor: *@import("../workers/actor.zig"),
+    scheduler: *@import("../workers/scheduler.zig"),
     index: u32,
     descriptor: *const descriptor_module.Descriptor,
     clock: *@import("../clock.zig").FakeClock,
     root: []const u8,
     case: WorkerProviderCase,
+    port: u16,
 ) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const id = actor.get(index).id;
+    const id = scheduler.actor.get(index).id;
     var native: Native = .init(gpa, io, clock.clock(), .{
         .descriptor = descriptor,
         .credential = .{ .secret = "test-key" },
@@ -3961,6 +4127,12 @@ fn test_worker_provider_turn(
     defer arena_state.deinit();
     const line = worker_wire.find_end(arena_state.allocator(), out.written()).?;
     try testing.expectEqual(.failed, line.status);
+    // Each failed request is a turn of the run: one usage line counts them before the end.
+    const failed_calls: u32 = if (case.cause == .quota) 1 else 5;
+    const usage = try arena_state.allocator().print("{{\"type\":\"usage\",\"usage\":{{" ++
+        "\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0," ++
+        "\"calls\":{d}}}}}\n", .{failed_calls});
+    try testing.expectStringStartsWith(out.written(), usage);
     const ended = line.provider_end orelse return error.MissingProviderEnd;
     if (case.cause == .quota) {
         try testing.expectEqual(.quota, ended.class);
@@ -3970,19 +4142,18 @@ fn test_worker_provider_turn(
         try testing.expect(std.mem.startsWith(u8, line.text, "HTTP 429: busy [quota:"));
     } else {
         try testing.expectEqual(.transient, ended.class);
-        try testing.expectEqual(503, ended.status);
+        try testing.expectEqual(case.status, ended.status);
         try testing.expectEqual(4, ended.tried);
         try testing.expect(ended.exhausted);
         try testing.expectEqualStrings(
-            "HTTP 503: busy [transient: gave up after 4 retries]",
-            line.text,
+            case.text,
+            try test_transfer_text(arena_state.allocator(), line.text, port),
         );
     }
-    var effects: @import("../workers/actor.zig").Effects = .{};
-    try actor.receive(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
+    scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
         .cause = line.cause(),
         .@"error" = line.text,
-    } } } }, clock.wall, &effects);
+    } } } });
 }
 
 test "runner process: arguments" {
@@ -4173,11 +4344,13 @@ test "runner process: the model in force picks the agent and its provider model"
     try testing.expectEqualStrings("nowhere/x", try agent.selected(testing.allocator));
 }
 
-/// The text of the failure that ends the next turn of `models`; each line fits 80 columns.
+/// The text of the failure that ends the next turn of `models`; for a client each line fits
+/// 80 columns, a worker's one line goes to its parent model.
 fn guide_of(models: *Models) ![]const u8 {
     const agent = models.agent();
     try agent.prompt(.{ .text = "hello" });
     const text = agent.next().?.failure.text;
+    if (models.worker) return text;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(line.len <= 80);
     return text;
@@ -4237,6 +4410,26 @@ test "runner process: a turn with no usable model fails with the next step, and 
     try testing.expect(std.mem.find(u8, claude, "claude must be on PATH") != null);
 
     // A key in the environment: the guide of no model names it, and its model runs natively.
+    // A worker's guide is one line for its parent model.
+    models.worker = true;
+    try agent.select_model("");
+    try testing.expectEqualStrings("no model is set up: add an API key or sign in in " ++
+        "Settings → Providers, then pick a model", try guide_of(&models));
+    try agent.select_model("sonnet");
+    try testing.expectEqualStrings("no model is set up: add an API key or sign in in " ++
+        "Settings → Providers, then pick a model", try guide_of(&models));
+    try agent.select_model("nowhere/x");
+    try testing.expectEqualStrings(
+        "ymir has no client for provider \"nowhere\"",
+        try guide_of(&models),
+    );
+    try agent.select_model("anthropic/claude-x");
+    try testing.expectEqualStrings(
+        "no key for Anthropic: connect it in Settings → Providers",
+        try guide_of(&models),
+    );
+    models.worker = false;
+
     try env.put("ANTHROPIC_API_KEY", "fake-key");
     try env.put("OPENAI_API_KEY", "fake-key");
     try agent.select_model("");
@@ -5506,7 +5699,7 @@ test "runner process: consult first input carries handoff and only full restores
         native.log = log.log();
 
         // This scope tests the task/history handoff, not workspace evidence or tools.
-        const input = try worker_prompt(arena, root, consultant);
+        const input = try worker_prompt(arena, root, consultant, "");
         try testing.expectEqualStrings(consultant.task, input);
         var loop = try Loop.init(gpa, io, clock.clock(), .{});
         defer loop.deinit();
@@ -5579,8 +5772,22 @@ fn seed_consult_test_history(arena: std.mem.Allocator, target: sqlite.Db) !void 
     try target.commit();
 }
 
-// A crash that the scheduler can restart gives the next provider call the recovery notice.
 test "runner process: the next provider request gets the crash resume text" {
+    try expect_worker_resume_request(.crash, "You were interrupted (your process stopped). " ++
+        "Go on with the task from where you were; do not redo finished steps.\n\n" ++
+        "[resume note] Your last run ended: died (crash): the agent exited (code 7) before " ++
+        "finishing.\nCheck these claims on the worktree before you go on; do not redo finished " ++
+        "work.");
+}
+
+test "runner process: the next provider request gets the report nudge" {
+    try expect_worker_resume_request(.report, "[ymir report] Your turn ended without report{}. " ++
+        "Call report{status, summary, checks} in codemode now (status \"pass\", \"issues\" or " ++
+        "\"blocked\"; a pass needs its checks with their exits, unless the run changed no " ++
+        "files). Do not redo the work. Then end your turn with a short final answer.");
+}
+
+fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const u8) !void {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -5597,55 +5804,20 @@ test "runner process: the next provider request gets the crash resume text" {
     var effects: Actor.Effects = .{};
     var run_row: WorkerRun = .{};
     try run_row.set(arena, "id", "yw_1");
-    try run_row.set(arena, "task", "first brief");
+    try run_row.set(arena, "task", switch (kind) {
+        .crash => "first brief",
+        .report => "Inspect the file and use report{}.",
+    });
     try actor.receive(.{ .admit = run_row }, 1_000, &effects);
     effects = .{};
-    try actor.receive(.{ .exited = .{ .run = 0, .code = 7 } }, 1_001, &effects);
-    try expect_resume_request(arena, root, actor.get(0).*, "You were interrupted (your " ++
-        "process stopped). Go on with the task from where you were; do not redo finished steps.");
-}
-
-// A turn that ends without report{} while one is expected: the next provider call is the nudge.
-test "runner process: the next provider request gets the report nudge" {
-    const testing = std.testing;
-    const io = testing.io;
-    const Actor = @import("../workers/actor.zig");
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var actor: Actor = .init(arena, .{});
-    defer actor.deinit();
-    var effects: Actor.Effects = .{};
-    var run_row: WorkerRun = .{};
-    try run_row.set(arena, "id", "yw_1");
-    try run_row.set(arena, "task", "fix it, then report{}");
-    try actor.receive(.{ .admit = run_row }, 1_000, &effects);
-    effects = .{};
-    const ended: Actor.Msg = .{ .turn_ended = .{ .run = 0, .end = .{ .done = "fixed" } } };
-    try actor.receive(ended, 1_001, &effects);
-    try expect_resume_request(arena, root, actor.get(0).*, "[ymir report] Your turn ended " ++
-        "without report{}. Call report{status, summary, checks} in codemode now (status " ++
-        "\"pass\", \"issues\" or \"blocked\"; a pass needs its checks with their exits, unless " ++
-        "the run changed no files). Do not redo the work. Then end your turn with a short " ++
-        "final answer.");
-}
-
-/// The prompt of `run`'s next start goes to a fake provider: its last user message is
-/// `expected`.
-fn expect_resume_request(
-    arena: std.mem.Allocator,
-    root: []const u8,
-    worker_run: WorkerRun,
-    expected: []const u8,
-) !void {
-    const testing = std.testing;
-    const io = testing.io;
-    const gpa = testing.allocator;
+    try actor.receive(switch (kind) {
+        .crash => .{ .exited = .{ .run = 0, .code = 7 } },
+        .report => .{ .turn_ended = .{ .run = 0, .end = .{ .done = "Done." } } },
+    }, 1_001, &effects);
+    const row = actor.get(0);
+    const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none) else "";
+    const resume_prompt = try worker_prompt(arena, root, row.*, note);
     const fake = @import("../providers/fake.zig");
-    const resume_prompt = try worker_prompt(arena, root, worker_run);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
     var provider = try fake.Server.init(io, 0, &replies);
@@ -6072,7 +6244,10 @@ test "runner process: first request gets receiver git; resumed request gets the 
         "You were interrupted (your process stopped). " ++
             "Go on with the task from where you were; do not redo finished steps. " ++
             "Your last command (bash) was interrupted when your process died; " ++
-            "its output so far: first\nlast line. It was not run again.",
+            "its output so far: first\nlast line. It was not run again.\n\n" ++
+            "[resume note] Your last run ended: died (crash): the agent exited (code -1) " ++
+            "before finishing.\n- Last tool call: bash; its output ended: last line.\n" ++
+            "Check these claims on the worktree before you go on; do not redo finished work.",
         message.content,
     );
 }
@@ -6188,6 +6363,15 @@ const CoordinationRig = struct {
     }
 
     fn run_scripts(rig: *CoordinationRig, scripts: []const []const u8, output: []Output) !void {
+        try rig.run_scripts_capture(scripts, output, null);
+    }
+
+    fn run_scripts_capture(
+        rig: *CoordinationRig,
+        scripts: []const []const u8,
+        output: []Output,
+        bodies: ?*[]const []const u8,
+    ) !void {
         const testing = std.testing;
         std.debug.assert(scripts.len == output.len);
         const io = testing.io;
@@ -6219,9 +6403,21 @@ const CoordinationRig = struct {
             .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
             .spill_run = 1,
             .guard = .{ .kind = .passthrough, .available = false },
-            .bash = rig.bash,
+            .bash = if (bodies != null) "/bin/bash" else rig.bash,
         });
         defer session_tools.deinit(gpa, io);
+        var checks = checks_config.Config{};
+        if (bodies != null) {
+            // This fixture executes only stock commands in its private tree.
+            session_tools.sandbox.on_now = false;
+            const path = try std.fs.path.join(arena, &.{ rig.root, ".ymir", "checks.json" });
+            const check_files = try arena.dupe([]const u8, &.{path});
+            checks = (try checks_config.load(arena, io, check_files)).config;
+            checks.io = io;
+            checks.files = check_files;
+            checks.launch = rig.root;
+            session_tools.harness.checks = checks;
+        }
         var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
         var session_catalog: SessionCatalog = undefined;
         try session_catalog.start(.{
@@ -6239,6 +6435,7 @@ const CoordinationRig = struct {
             .profile = null,
             .session = rig.session_id,
             .coordination = &rig.coordination,
+            .checks = checks,
         });
         defer session_catalog.deinit();
 
@@ -6305,8 +6502,60 @@ const CoordinationRig = struct {
             }
         }
         if (ended != output.len) return error.NoToolEnd;
+        if (bodies) |capture| {
+            const copies = try arena.alloc([]const u8, provider.bodies.items.len);
+            for (copies, provider.bodies.items) |*copy, body| copy.* = try arena.dupe(u8, body);
+            capture.* = copies;
+        }
     }
 };
+
+// Match only the guide suffix of the tool message in the loopback provider request.
+test "runner process: guide bytes match the receiver captures" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const Case = struct { code: []const u8, guide: []const u8, checks: []const u8 };
+    const fixture = @embedFile("testdata/model_request/chat_guide.json.txt");
+    const raw = try std.mem.replaceOwned(u8, arena, fixture, "\n", "");
+    const cases = try std.json.parseFromSliceLeaky([]const Case, arena, raw, .{});
+    const Message = struct {
+        role: enum { system, user, assistant, tool },
+        content: ?[]const u8 = null,
+    };
+    const Body = struct { messages: []const Message };
+    for (cases) |case| {
+        var rig: CoordinationRig = undefined;
+        try rig.init(.{ .id = "s_guide", .agent = .worker });
+        defer rig.deinit();
+        rig.coordination.coordinator.caller.role = .main;
+        if (case.checks.len > 0) try rig.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "root/.ymir/checks.json",
+            .data = case.checks,
+        });
+        var results: [1]CoordinationRig.Output = undefined;
+        var bodies: []const []const u8 = undefined;
+        try rig.run_scripts_capture(&.{case.code}, &results, &bodies);
+        try testing.expectEqual(2, bodies.len);
+        const body = try std.json.parseFromSliceLeaky(Body, arena, bodies[1], .{
+            .ignore_unknown_fields = true,
+        });
+        const message = body.messages[body.messages.len - 1];
+        try testing.expectEqual(.tool, message.role);
+        const result = message.content orelse return error.TestUnexpectedResult;
+        const marker = "\n[ymir guide]";
+        const at = std.mem.find(u8, result, marker) orelse {
+            std.debug.print("guide missing for {s}:\n{s}\n", .{ case.code, result });
+            return error.TestUnexpectedResult;
+        };
+        if (!std.mem.eql(u8, case.guide, result[at + 1 ..])) {
+            std.debug.print("guide differs for {s}:\n{s}\n", .{ case.code, result[0..at] });
+        }
+        try testing.expectEqualStrings(case.guide, result[at + 1 ..]);
+    }
+}
 
 test "runner process: store and load share values across scripts in only one session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -6871,12 +7120,12 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     // An ended child answers at once with its whole answer. A live child, named: the mail
-    // from main ends the wait at once and the wait names it. wait{mail=true} takes the mail; then no mail
-    // comes: nil and the text. An empty wait leaves no effect row.
+    // from main ends the wait at once and the wait names it. wait{mail=true} takes the mail;
+    // then no mail comes: nil and the text. Each wait{} keeps its effect row.
     try testing.expectEqualStrings("ended all good\nmore|yw_c2 running A message from " ++
         "supervisor|" ++
         "#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(3, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,ok,-"), output.text);
+        comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
@@ -8449,7 +8698,49 @@ test "bench request: all instructions and tools equal the capture" {
     try expect_bench_request(.all, @embedFile("testdata/model_request/all.json.txt"));
 }
 
+test "bench request: all chat bytes after instruction and skill discovery" {
+    const capture = @embedFile("testdata/model_request/chat_all.json.txt");
+    try expect_model_request(.all, .chat, capture, .none);
+}
+
+test "bench request: codemode chat bytes after instruction and skill discovery" {
+    const capture = @embedFile("testdata/model_request/chat_codemode.json.txt");
+    try expect_model_request(.codemode, .chat, capture, .none);
+}
+
+test "bench request: chat bytes with a plugin system contribution" {
+    const capture = @embedFile("testdata/model_request/chat_context.json.txt");
+    try expect_model_request(.all, .chat, capture, .context);
+}
+
+test "bench request: chat bytes with a plugin tool" {
+    const capture = @embedFile("testdata/model_request/chat_plugin.json.txt");
+    try expect_model_request(.all, .chat, capture, .tool);
+}
+
+test "bench request: chat bytes with a discovered MCP tool" {
+    const capture = @embedFile("testdata/model_request/chat_mcp.json.txt");
+    try expect_model_request(.all, .chat, capture, .mcp_tool);
+}
+
+test "bench request: chat bytes on a worker's first request" {
+    const capture = @embedFile("testdata/model_request/chat_worker.json.txt");
+    try expect_model_request(.all, .chat, capture, .worker);
+}
+
+const RequestExtension = enum { none, context, tool, mcp_tool, worker };
+const REQUEST_WORKER = "yw_0000000000000001";
+
 fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
+    try expect_model_request(mode, .responses, capture, .none);
+}
+
+fn expect_model_request(
+    mode: tools_module.Mode,
+    wire: descriptor_module.Wire,
+    capture: []const u8,
+    extension: RequestExtension,
+) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -8470,8 +8761,17 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .sub_path = "repo/main.lua",
         .data = "local function twice(n) return n + n end\nreturn twice(2)\n",
     });
-    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = if (wire == .chat) try std.fs.path.join(arena, &.{ base, "h" }) else base;
+    if (wire == .chat) try write_chat_request_tree(tmp.dir, io);
     const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const worker = extension == .worker;
+    const launch = if (worker)
+        try request_worker_checkout(arena, io, home, root)
+    else if (wire == .chat)
+        try std.fs.path.join(arena, &.{ root, "src" })
+    else
+        root;
     const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
     const store_path = try std.fs.path.join(arena, &.{ state, trust.STORE_FILE });
     const checks = try std.fs.path.join(arena, &.{ state, "checks.json" });
@@ -8483,13 +8783,15 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     const before = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(!before.trusted);
     const denied = try tree_loads(arena, io, checks, root, root, home, before);
-    try testing.expectEqual(1, denied.instructions.len);
+    try testing.expectEqual(if (wire == .chat) @as(usize, 2) else 1, denied.instructions.len);
     // The explicit grant that the private bench launcher records with --trust.
     _ = try trust.trust(arena, io, store_path, root, 1);
     const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(answer.trusted);
-    const loads = try tree_loads(arena, io, checks, root, root, home, answer);
-    try testing.expectEqual(2, loads.instructions.len);
+    const loads = try tree_loads(arena, io, checks, root, launch, home, answer);
+    const instruction_count: usize = if (worker) 3 else if (wire == .chat) 4 else 2;
+    try testing.expectEqual(instruction_count, loads.instructions.len);
+    const discovered = try skill_catalog.discover(arena, io, launch, home);
 
     var clock: SystemClock = .init(io);
     var stack = settings_layers.empty_stack();
@@ -8520,7 +8822,28 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .bash = "/bin/bash",
     });
     defer harness.deinit(gpa, io);
-    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), &.{});
+    const with_plugin = extension == .context or extension == .tool;
+    var host: ?plugin.Host = if (with_plugin) try .init(gpa, io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .root = root,
+    }) else null;
+    defer if (host) |*active| active.deinit();
+    if (host) |*active| try setup_request_plugin(arena, io, tmp.dir, base, active, extension);
+
+    var servers: mcp.Servers = undefined;
+    const with_mcp = extension == .mcp_tool;
+    const fake_mcp = @import("test_options").fake_mcp;
+    var stop: std.atomic.Value(bool) = .init(false);
+    if (with_mcp) try servers.start(gpa, io, clock.clock(), &.{.{
+        .id = "notes",
+        .transport = .stdio,
+        .argv = &.{ fake_mcp, "serve" },
+    }}, null, .{ .timeout_ms = 2_000 }, 5_000, &stop);
+    defer if (with_mcp) servers.deinit();
+    if (with_mcp) try testing.expect(servers.failure() == null);
+    const listed = if (with_mcp) try servers.listed(arena) else &.{};
+    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), listed);
     var catalog: SessionCatalog = undefined;
     try catalog.start(.{
         .gpa = gpa,
@@ -8536,18 +8859,25 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .guard = guard,
         .profile = null,
         .session = "s_request",
+        .plugins = if (host) |*active| active else null,
     });
     defer catalog.deinit();
-    const code_tooling = try catalog.tooling_block(arena, root);
-    try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
+    const code_tooling = try catalog.tooling_block(arena, launch);
+    try catalog.describe(.{
+        .form = if (worker) .worker else .main,
+        .tools_only = tools_mode == .codemode,
+    });
 
     const fake = @import("../providers/fake.zig");
     const response = "event: response.output_text.delta\ndata: " ++
         "{\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n" ++
         "event: response.completed\ndata: " ++
         "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-    const replies: []const fake.Reply = &.{.{ .recorded = response }};
-    var provider = try fake.Server.init(io, 0, replies);
+    const reply: fake.Reply = if (wire == .chat)
+        .{ .script = .{ .text = "Done." } }
+    else
+        .{ .recorded = response };
+    var provider = try fake.Server.init(io, 0, &.{reply});
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
@@ -8556,32 +8886,50 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .id = "fixture",
         .base_url = provider.url(&url),
         .auth = .bearer,
-        .wire = .responses,
+        .wire = wire,
     };
     {
         var native: Native = .init(gpa, io, clock.clock(), .{
             .descriptor = &descriptor,
             .credential = .{ .secret = "fixture-only" },
             .model = "m",
-            .session = "s_request",
+            .session = if (worker) REQUEST_WORKER else "s_request",
+            .head = if (worker)
+                prompt.head_of(.worker, outcome_pieces.DEFAULT)
+            else
+                prompt.HEAD_MAIN,
             .parts = .{
-                .cwd = root,
-                .project_root = root,
+                .cwd = launch,
+                .project_root = if (worker) launch else root,
                 .date = "2026-11-24",
                 .instructions = loads.instructions,
+                .skills = try skill_catalog.prompt(arena, discovered),
             },
             .keepwarm = false,
             .tools_mode = tools_mode,
         });
         defer native.deinit();
         native.tools = catalog.tools();
+        native.fold_plugins = if (host) |*active| active else null;
         try native.set_tooling_block(code_tooling);
         const agent = native.agent();
-        try agent.prompt(.{ .text = "Reply with Done." });
+        if (worker) {
+            const row: WorkerRun = .{ .id = REQUEST_WORKER, .task = "Inspect the fixture file." };
+            const brief = try worker_prompt(arena, root, row, "");
+            const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
+            const notice = try worker_start_notice(arena, brief, row, &catalog.codemode, null, git);
+            try agent.send_notice(.{ .text = notice, .literal = true });
+            try agent.prompt(.{ .text = brief });
+        } else {
+            try agent.prompt(.{ .text = if (wire == .chat) "PARITY-GO" else "Reply with Done." });
+        }
         for (0..5000) |_| {
             switch (agent.next() orelse return error.TestUnexpectedResult) {
                 .done => break,
-                .failure => return error.TestUnexpectedResult,
+                .failure => |failure| {
+                    std.debug.print("request fixture failed: {s}\n", .{failure.text});
+                    return error.TestUnexpectedResult;
+                },
                 .pending => try io.sleep(.fromMilliseconds(1), .awake),
                 else => {},
             }
@@ -8591,13 +8939,139 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     try testing.expectEqual(1, provider.bodies.items.len);
     const actual = provider.bodies.items[0];
     const unwrapped = try std.mem.replaceOwned(u8, arena, capture, "\n", "");
-    const expected = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", home);
+    const paths_restored = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", base);
+    const expected = if (worker)
+        try std.mem.replaceOwned(u8, arena, paths_restored, "@WORKER@", REQUEST_WORKER)
+    else
+        paths_restored;
+    if (wire == .chat) return testing.expectEqualStrings(expected, actual);
     const Body = struct { instructions: []const u8 };
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const want = try std.json.parseFromSliceLeaky(Body, arena, expected, options);
     const got = try std.json.parseFromSliceLeaky(Body, arena, actual, options);
     try testing.expectEqualStrings(want.instructions, got.instructions);
     try testing.expectEqualStrings(try request_tools(expected), try request_tools(actual));
+}
+
+fn setup_request_plugin(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    base: []const u8,
+    host: *plugin.Host,
+    extension: RequestExtension,
+) !void {
+    try dir.createDirPath(io, "source");
+    try dir.writeFile(io, .{ .sub_path = "source/plugin.json", .data =
+        \\{"id":"probe","version":"1","contract":1,"experimental":true,
+        \\"runtime":"lua","entry":"plugin.lua","roles":"server"}
+    });
+    const tool =
+        \\return function(operation)
+        \\  assert(operation == "register")
+        \\  return ymir.json.encode(ymir.json.array({{
+        \\    kind = "tool", id = "read_note", description = "Read a note.",
+        \\    input_schema = '{"type":"object","properties":{}}'
+        \\  }}))
+        \\end
+    ;
+    const context =
+        \\return function(operation, input)
+        \\  if operation == "register" then return '[{"kind":"context","id":"before_request"}]' end
+        \\  assert(operation == "context.before_request")
+        \\  local req = ymir.json.decode(input)
+        \\  assert(req.hook == 'before_request' and req.model == 'fixture/m')
+        \\  assert(req.message_count == 1 and req.fold_count == 0)
+        \\  assert(#req.system > 1000 and req.messages[1].content[1].text == 'PARITY-GO')
+        \\  return ymir.json.encode({append_system = "\nFixture context.\n"})
+        \\end
+    ;
+    try dir.writeFile(io, .{
+        .sub_path = "source/plugin.lua",
+        .data = switch (extension) {
+            .none, .mcp_tool, .worker => unreachable,
+            .context => context,
+            .tool => tool,
+        },
+    });
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
+    try host.set(arena, "probe", .trust, null);
+    try host.set(arena, "probe", .enable, null);
+    try host.reload(arena, null);
+}
+
+const WriteRequestTreeError = std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError;
+
+fn write_chat_request_tree(dir: std.Io.Dir, io: std.Io) WriteRequestTreeError!void {
+    try dir.createDirPath(io, "h/.ymir");
+    try dir.createDirPath(io, "h/repo/.git");
+    try dir.createDirPath(io, "h/repo/src");
+    try dir.createDirPath(io, "h/repo/.agents/skills/probe");
+    try dir.writeFile(io, .{ .sub_path = "h/.ymir/AGENTS.md", .data = "User rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/CLAUDE.md", .data = "Parent rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/AGENTS.md", .data = "Project rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/CLAUDE.md", .data = "Shadowed rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/src/AGENTS.md", .data = "Project rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/src/main.lua", .data = "return 1\n" });
+    try dir.writeFile(io, .{
+        .sub_path = "h/repo/.agents/skills/probe/SKILL.md",
+        .data = "---\nname: probe\ndescription: Check one file.\n---\nCheck the file once.\n",
+    });
+}
+
+/// Use the capture's commit metadata so the checked-out head has the same object name.
+fn request_worker_checkout(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    root: []const u8,
+) ![]const u8 {
+    const checkout = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", REQUEST_WORKER },
+    );
+    const commands: []const []const []const u8 = &.{
+        &.{ "init", "-q", "--template=", "-b", "main" },
+        &.{ "add", "-A" },
+        &.{
+            "-c",                 "user.name=Fixture",
+            "-c",                 "user.email=fixture@example.test",
+            "-c",                 "commit.gpgsign=false",
+            "commit",             "-qm",
+            "Set up the fixture",
+        },
+        &.{ "worktree", "add", "-q", "-b", "ymir/" ++ REQUEST_WORKER, checkout, "HEAD" },
+    };
+    const prefix = &.{
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/bin:/bin",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_DATE=1795489699 -0300",
+        "GIT_COMMITTER_DATE=1795489699 -0300",
+        try arena.print("HOME={s}", .{home}),
+        try arena.print("TMPDIR={s}", .{home}),
+        try arena.print("YMIR_STATE_DIR={s}", .{home}),
+        "git",
+        "-C",
+        root,
+    };
+    for (commands) |command| {
+        const result = try std.process.run(arena, io, .{
+            .argv = try std.mem.concat(arena, []const u8, &.{ prefix, command }),
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+            .timeout = .{ .deadline = .fromNow(io, .{
+                .raw = .fromSeconds(10),
+                .clock = .awake,
+            }) },
+        });
+        if (!result.term.success()) {
+            std.debug.print("fixture git: {s}{s}\n", .{ result.stdout, result.stderr });
+            return error.TestUnexpectedResult;
+        }
+    }
+    return checkout;
 }
 
 fn request_tools(body: []const u8) error{MissingTools}![]const u8 {

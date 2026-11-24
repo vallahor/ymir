@@ -506,13 +506,14 @@ test "codemode: the script library's fs.zip is not there" {
 test "codemode: discovery follows the helper binding in the tools table" {
     var r: Run = .init();
     defer r.deinit();
-    // No check tool: tools.check is the helper. A catalog wait does not hide tools.wait.
+    // No check tool: tools.check is the helper. With a catalog wait, tools.wait is its own
+    // route to the wait helper (no effect row), so it is not the wait global.
     const catalog = Fake.TOOLS ++ [_]Tool{
         .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
     };
     r.fake.tools = &catalog;
-    try r.go("return tostring(tools.check == check and tools.wait == wait)", r.opts());
-    try testing.expectEqualStrings("true", r.result.text);
+    try r.go("return tostring(tools.check == check)..' '..tostring(tools.wait == wait)", r.opts());
+    try testing.expectEqualStrings("true false", r.result.text);
     try r.go("return signature('tools.check')", r.opts());
     try testing.expectEqualStrings(
         "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the enclosing definition of an error; source: the checker or language server); diagnostics do not raise.",
@@ -2237,6 +2238,37 @@ const AllThere = struct {
         return path;
     }
 };
+
+test "codemode: a stop during the gate's approval wait leaves the call unfinished" {
+    const Stopper = struct {
+        stop: *std.atomic.Value(bool),
+        fn check(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            _: []const u8,
+        ) std.mem.Allocator.Error![]const u8 {
+            const stopper: *@This() = @ptrCast(@alignCast(context));
+            stopper.stop.store(true, .release);
+            return "interrupted";
+        }
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    var all: AllThere = .{};
+    var stopper: Stopper = .{ .stop = &r.stop };
+    var o = r.opts();
+    o.files = all.files();
+    o.gate = .{ .context = &stopper, .check = Stopper.check };
+    try r.go("tools.write{path='made.txt', content='x'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        "[stopped]\ncancelled\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+            "  1,write made.txt,not finished,-\nnet: no file changed\nverified: none in this run",
+        r.result.text,
+    );
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
 
 test "codemode notes: a script that rewrote 2 existing files whole gets the replace_all note once per session" {
     var r: Run = .init();

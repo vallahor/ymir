@@ -49,6 +49,7 @@ const Host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
+const NoteSources = @import("note_sources.zig");
 const Continuation = @import("continuation.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
@@ -210,6 +211,9 @@ last_call: protocol.UsageCount = .{
     .calls = 0,
 },
 call_reports: u32 = 0,
+/// The model calls that ended in an error: each retried attempt and each failed turn. The
+/// usage events leave them out; a worker's end notice counts them as turns.
+failed_calls: u32 = 0,
 /// A limit `hold` ended a turn: the next turn asks the limit again before its first call.
 limit_held: bool = false,
 turn_started_ms: i64 = 0,
@@ -1313,15 +1317,12 @@ pub fn mail_watch(runner: *Runner) !void {
     };
     defer worker_db.Mail.free_all(runner.gpa, mails);
     if (mails.len == 0) return;
-    var text: std.Io.Writer.Allocating = .init(runner.gpa);
-    defer text.deinit();
-    for (mails, 0..) |*mail, index| {
-        if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
-        mail.write_prompt(&text.writer) catch return error.OutOfMemory;
-    }
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const text = try NoteSources.mail_delivery(arena_state.allocator(), runner.io, mails);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
-    try runner.begin_turn(user_id, .{ .text = text.written() }, .steer, LOCAL_AUTHOR);
+    try runner.begin_turn(user_id, .{ .text = text }, .steer, LOCAL_AUTHOR);
 }
 
 /// The running turn has output to pull: call `step`. An open approval waits for its answer.
@@ -1994,11 +1995,17 @@ pub fn step(runner: *Runner) !void {
             .code = "notify",
         }),
         .compaction => |compaction| try runner.publish_compaction(compaction),
-        .retry_start => |retry| try runner.publish_retry(retry),
+        .retry_start => |retry| {
+            runner.failed_calls += 1;
+            try runner.publish_retry(retry);
+        },
         .retry_end => |end| try runner.publish_retry_end(end),
         .failure, .ended => {
             const text = if (output == .failure) output.failure.text else output.ended;
-            if (output == .failure) runner.last_provider_end = output.failure.provider_end;
+            if (output == .failure) {
+                runner.last_provider_end = output.failure.provider_end;
+                runner.failed_calls += 1;
+            }
             runner.last_text.clearRetainingCapacity();
             try runner.last_text.appendSlice(runner.gpa, text);
             if (runner.message_id.items.len == 0) {

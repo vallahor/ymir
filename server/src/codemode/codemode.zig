@@ -45,6 +45,7 @@ const project_notes = @import("../harness/project_notes.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const checks_context = @import("../checks/context.zig");
 const Finder = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
@@ -188,6 +189,9 @@ pub const Options = struct {
     /// Set once a result said that its script rewrote existing files whole: the note comes
     /// once per session. Null: no note.
     rewrite_noted: ?*std.atomic.Value(bool) = null,
+    /// Set once an edit or write of the session's scripts passed: a tests{} or headless{} run
+    /// that passes then gets the pass line. Null: no pass line.
+    outcome_changed: ?*std.atomic.Value(bool) = null,
     /// The session's stored values. Null keeps values only for this script.
     session_store: ?*SessionStore = null,
     /// The session's allocator; required with session_store.
@@ -376,6 +380,9 @@ const Runner = struct {
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
+    /// The tests{} and headless{} calls in progress: the bash call that runs their runner gets
+    /// no hint lines, as a helper's command with its log in the spill folder gets none.
+    runner_depth: u32 = 0,
     bash_purpose: catalog_module.BashPurpose = .tool,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
@@ -1302,9 +1309,11 @@ fn setup(ev: *Eval) LuaFailure!void {
         step_runners,
         call_helper_bash,
         amend_record,
+        outcome_note,
         runner.catalog_global,
         runner.options.checks,
         runner.options.log_dir,
+        runner.options.root,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,
         runner.options.stop,
@@ -1355,9 +1364,22 @@ fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
     const listed = value.raw_get_str(&ev.o, table, name);
-    if (listed.kind == .function and listed.u.func == global.u.func) {
+    if (listed.kind != .function or listed.u.func != global.u.func) return;
+    const catalog_wait = for (runner_of(ev).tools) |tool| {
+        if (std.mem.eql(u8, tool.name, "wait")) break true;
+    } else false;
+    if (helpers.helper_of(name) != .wait or !catalog_wait) {
         try value.raw_set_str(&ev.o, ev.arena, table, name, f);
+        return;
     }
+    // With a catalog wait tool, tools.wait is its own function: its call adds no effect row,
+    // as the reference's catalog route; the wait global keeps its row.
+    const routed = try lib.builtin(ev, name, lua_entry);
+    const routed_vals = try ev.arena.alloc(Value, 3);
+    @memcpy(routed_vals[0..2], vals);
+    routed_vals[2] = value.TRUE;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(routed.u.func))] = routed_vals;
+    try value.raw_set_str(&ev.o, ev.arena, table, name, routed);
 }
 
 /// Report the helper's own outcome, not those of the calls it uses to make its result.
@@ -1381,19 +1403,22 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             t.inner += 1;
         }
     }
+    const runs_runner = if (helper) |h| switch (h) {
+        .tests, .headless => true,
+        else => false,
+    } else false;
+    if (runs_runner) runner.runner_depth += 1;
     runner.helper_depth += 1;
     const result = call(ev, given, inner);
     runner.helper_depth -= 1;
+    if (runs_runner) runner.runner_depth -= 1;
     if (traced) {
         if (runner.trace) |*t| {
             t.inner -= 1;
             if (index) |i| {
                 if (result) |out| {
                     t.entry_end(i, entry_failed(ev, helper, out));
-                    // An empty mail wait returns nil and a message, but changes nothing.
-                    if (helper == .wait and out.len == 2 and out[0].kind == .nil) {
-                        t.hide_unchanged(i);
-                    }
+                    if (vals.len > 2) t.hide_unchanged(i);
                 } else |_| {
                     t.entry_end(i, true);
                 }
@@ -1908,6 +1933,8 @@ fn begin_nested(
     );
     // A write and an edit always make their details: the record keeps their patch.
     const job = try start_catalog(runner, ev.arena, name, args_json, structured or target.is_patch());
+    // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
+    if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
     runner.observed = number;
     return .{
         .job = job,
@@ -2126,6 +2153,9 @@ fn record_nested(
     );
     try runner.revert.after(runner.arena, call.change);
     runner.last_change = call.change;
+    if (target.is_patch() and !result.failed and runner.options.outcome.contains(.pass)) {
+        if (runner.options.outcome_changed) |changed| changed.store(true, .release);
+    }
     if (UNTIMED.has(name)) {
         runner.clock.add_untimed(runner.clock.untimed_mark() - call.untimed_from);
     }
@@ -2137,7 +2167,7 @@ fn record_nested(
         if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
-    if (result.nav.len > 0) try keep_nav(runner, result.nav);
+    if (result.nav.len > 0 and runner.runner_depth == 0) try keep_nav(runner, result.nav);
     if (runner.options.root.len > 0 and runner.options.notes) {
         if (runner.options.io) |io| try keep_hints(
             runner,
@@ -2238,6 +2268,28 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
         .patch_omitted = kept_patch.len < call.patch.len,
         .created_plan = call.created_plan,
     });
+}
+
+/// The pass line of a tests{} or headless{} report that passed after an edit or write of the
+/// session; for one that failed, the source around the first places it names
+/// (helpers.OutcomeNote).
+fn outcome_note(ev: *Eval, ok: bool, places: []const u8) LuaFailure![]const u8 {
+    const runner = runner_of(ev);
+    if (!ok) {
+        if (!runner.options.outcome.contains(.ctx) or runner.options.root.len == 0) return "";
+        const io = runner.options.checks.io orelse return "";
+        const gate: ?checks_context.ScriptGate = if (runner.options.gate) |g| .{
+            .context = g.context,
+            .check = g.check,
+        } else null;
+        const block = try checks_context.of_text(ev.arena, io, runner.options.root, gate, places);
+        if (block.len == 0) return "";
+        return std.mem.concat(ev.arena, u8, &.{ "\n\n", block });
+    }
+    if (!runner.options.outcome.contains(.pass)) return "";
+    const changed = runner.options.outcome_changed orelse return "";
+    if (!changed.load(.acquire)) return "";
+    return "\n" ++ outcome_pieces.PASS_LINE;
 }
 
 /// A helper's call in place of the last `replaced` bash calls it made (helpers.Amend); it stops
@@ -3932,20 +3984,17 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     const code_bytes = source.len;
     const arena = runner.arena;
     var w: std.ArrayList(u8) = .empty;
-    const texts = runner.texts.items;
+    var texts = runner.texts.items;
+    const miss = runner.miss;
+    // The unread failure is the run's last printed text: one line feed after the others.
+    if (miss.set and !(miss.implicit and miss.handled)) {
+        const line = try arena.print("[outcome] line {d}: {s}", .{ miss.line, miss.text });
+        texts = if (texts.len > 0) try std.mem.concat(arena, u8, &.{ texts, "\n", line }) else line;
+    }
     const console = std.mem.trimEnd(u8, runner.console.items, "\n");
     try part(&w, arena, "", texts);
     try part(&w, arena, "console", console);
     try part(&w, arena, if (texts.len > 0 or console.len > 0) "returned" else "", runner.returned);
-    const miss = runner.miss;
-    if (miss.set and !(miss.implicit and miss.handled)) {
-        try part(
-            &w,
-            arena,
-            "",
-            try arena.print("[outcome] line {d}: {s}", .{ miss.line, miss.text }),
-        );
-    }
     var line: u32 = 0;
     var open: u32 = 0;
     var ending: Trace.Ending = .{ .why = why_not_run(end) };
