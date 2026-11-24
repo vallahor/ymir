@@ -5559,8 +5559,19 @@ fn seed_consult_test_history(arena: std.mem.Allocator, target: sqlite.Db) !void 
     try target.commit();
 }
 
-// A crash that the scheduler can restart gives the next provider call the recovery notice.
 test "runner process: the next provider request gets the crash resume text" {
+    try expect_worker_resume_request(.crash, "You were interrupted (your process stopped). " ++
+        "Go on with the task from where you were; do not redo finished steps.");
+}
+
+test "runner process: the next provider request gets the report nudge" {
+    try expect_worker_resume_request(.report, "[ymir report] Your turn ended without report{}. " ++
+        "Call report{status, summary, checks} in codemode now (status \"pass\", \"issues\" or " ++
+        "\"blocked\"; a pass needs its checks with their exits, unless the run changed no " ++
+        "files). Do not redo the work. Then end your turn with a short final answer.");
+}
+
+fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const u8) !void {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -5578,10 +5589,16 @@ test "runner process: the next provider request gets the crash resume text" {
     var effects: Actor.Effects = .{};
     var run_row: WorkerRun = .{};
     try run_row.set(arena, "id", "yw_1");
-    try run_row.set(arena, "task", "first brief");
+    try run_row.set(arena, "task", switch (kind) {
+        .crash => "first brief",
+        .report => "Inspect the file and use report{}.",
+    });
     try actor.receive(.{ .admit = run_row }, 1_000, &effects);
     effects = .{};
-    try actor.receive(.{ .exited = .{ .run = 0, .code = 7 } }, 1_001, &effects);
+    try actor.receive(switch (kind) {
+        .crash => .{ .exited = .{ .run = 0, .code = 7 } },
+        .report => .{ .turn_ended = .{ .run = 0, .end = .{ .done = "Done." } } },
+    }, 1_001, &effects);
     const resume_prompt = try worker_prompt(arena, root, actor.get(0).*);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
@@ -5624,11 +5641,7 @@ test "runner process: the next provider request gets the crash resume text" {
     const request = try codec.decode(Request, arena, provider.bodies.items[0], null);
     const message = request.messages[request.messages.len - 1];
     try testing.expectEqualStrings("user", message.role);
-    try testing.expectEqualStrings(
-        "You were interrupted (your process stopped). " ++
-            "Go on with the task from where you were; do not redo finished steps.",
-        message.content,
-    );
+    try testing.expectEqualStrings(expected, message.content);
 }
 
 test "runner process: first request gets receiver git; resumed request gets the interrupted command and its output" {
