@@ -3957,13 +3957,7 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
         else => |other| @panic(@errorName(other)),
     };
     var url: [64]u8 = undefined;
-    var port = server.port;
-    if (case.reply == null) {
-        // A port that was free a moment ago: nothing listens there.
-        var gone = try Server.init(io, 0, &.{});
-        port = gone.port;
-        gone.deinit(io, gpa);
-    }
+    const port = if (case.reply == null) try test_closed_port(io) else server.port;
     const descriptor: descriptor_module.Descriptor = .{
         .id = "fake",
         .base_url = try std.mem.print(&url, "http://127.0.0.1:{d}/v1", .{port}),
@@ -4039,6 +4033,21 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     if (all_requests == 0) return;
     try serving.await(io);
     try testing.expectEqual(all_requests, server.served);
+}
+
+/// A port that was free a moment ago: nothing listens there. Its digits hold no status that
+/// gives an end cause (a port 50312 reads as a 503).
+fn test_closed_port(io: std.Io) !u16 {
+    const Server = @import("../providers/fake.zig").Server;
+    for (0..32) |_| {
+        var gone = try Server.init(io, 0, &.{});
+        const port = gone.port;
+        gone.deinit(io, std.testing.allocator);
+        var digits: [8]u8 = undefined;
+        const text = std.mem.print(&digits, "{d}", .{port}) catch unreachable;
+        if (worker_run_module.cause_of_text(text, .provider) == .provider) return port;
+    }
+    return error.NoClosedPort;
 }
 
 /// `text` with the port as `@` and the milliseconds of a connect failure as 0: both differ
