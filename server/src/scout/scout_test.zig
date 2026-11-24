@@ -276,6 +276,31 @@ test "scout query: occurrences hide test files and hidden folders, and name the 
     try testing.expectEqual(@as(usize, 0), named.result.packet.queries.items[0].tests.items.len);
 }
 
+test "scout query: an occurrence line drops one CR before its LF and keeps the others" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const out = try run(state.allocator(), &.{.{
+        .path = "a.txt",
+        .data = "ab ab ab\nab\r\nxab\r\r\n\nab\rab\r",
+    }},
+        \\{"path":".","view":"full","queries":[{"id":"h","op":"occurrences","pattern":"ab"}]}
+    , .{});
+    const q = out.result.packet.queries.items[0];
+    try testing.expectEqual(@as(u32, 4), q.hits);
+    const ranges = q.groups.items[0].ranges.items;
+    try testing.expectEqual(@as(usize, 4), ranges.len);
+    const want = [_]struct { line: u32, text: []const u8 }{
+        .{ .line = 1, .text = "ab ab ab" },
+        .{ .line = 2, .text = "ab" },
+        .{ .line = 3, .text = "xab\r" },
+        .{ .line = 5, .text = "ab\rab" },
+    };
+    for (want, ranges) |expected, range| {
+        try testing.expectEqual(expected.line, range.first);
+        try testing.expectEqualStrings(expected.text, range.text);
+    }
+}
+
 test "scout query: a literal hit in a doc comment names the declaration below it" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

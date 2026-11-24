@@ -1034,7 +1034,8 @@ fn run_query(
                 var number: u32 = 0;
                 while (it.next()) |raw| {
                     number += 1;
-                    const line = std.mem.trimEnd(u8, raw, "\r");
+                    // One CR before the LF ends the line; another CR is line text.
+                    const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
                     if (std.mem.find(u8, line, pattern) == null) continue;
                     file_hits += 1;
                     if (hidden) continue;
