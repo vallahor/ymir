@@ -826,8 +826,9 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     var reply = (try db_module.reply_take(rig.db, testing.allocator, 1)).?;
     defer reply.deinit(testing.allocator);
     try testing.expectEqualStrings("because", reply.text);
-    const waited = try rig.go("return tools.wait({ids={\"yw_a\"}}, {structured=true}).wait.kind");
-    try testing.expectEqualStrings("worker", waited.text);
+    // tools.wait in a script routes ids to the wait_workers helper; the wait tool is direct.
+    const waited = try rig.coordinator.call(rig.arena.allocator(), .wait, "{\"ids\":[\"yw_a\"]}");
+    try testing.expect(std.mem.startsWith(u8, waited.text, "waiting: worker"));
     const request = try requests.send(rig.db, testing.allocator, "yw_x", .{ .kind = .cancel }, 1);
     _ = try db_module.mail_send(rig.db, .{
         .sender = requests.HOST,
