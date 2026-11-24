@@ -48,8 +48,9 @@ turn: std.StringArrayHashMapUnmanaged(TurnFile) = .empty,
 taken: u32 = 0,
 failures: u32 = 0,
 failure_logged: bool = false,
-/// The store's prune ran (once per agent, after its first turn that took a snapshot, when
-/// the turn's end went out: no turn waits for it).
+/// The store's prune ran or is not wanted (once per agent, after its first turn that took a
+/// snapshot, when the turn's end went out: no turn waits for it). A store that this agent's
+/// first snapshot makes is not pruned by this agent: a new store has nothing old to prune.
 pruned: bool = false,
 
 /// A batch with a call that may change files: a catalog tool outside the read lane (write,
@@ -458,7 +459,10 @@ fn add_batch(
 
 /// The work tree's state now; null: the snapshot failed (noted).
 fn take(undo: *Undo, scratch: std.mem.Allocator) ?TreeId {
-    const tree = undo.store.?.take(scratch) catch |err| {
+    const store = &undo.store.?;
+    // The prune is decided at the agent's first snapshot, before it makes the store.
+    if (undo.taken == 0 and !store.made(scratch)) undo.pruned = true;
+    const tree = store.take(scratch) catch |err| {
         undo.note_failure(err);
         return null;
     };
@@ -1239,16 +1243,26 @@ test "file undo: the prune runs after the turn's end, not in a turn's hooks" {
     var f: UndoFixture = undefined;
     try f.init();
     defer f.deinit();
+    const stamp = ".ymir/local/snapshots/pruned";
+    const no_stop: std.atomic.Value(bool) = .init(false);
+    {
+        // The agent whose first snapshot makes the store does not prune it.
+        var first = try f.undo(f.agent());
+        defer first.deinit();
+        try write_batch(&f, &first, &.{.{ "a.txt", "0\n" }});
+        end_turn(&first);
+        const first_hooks = first.hooks();
+        first_hooks.vtable.idle(first_hooks.context, &no_stop);
+        try testing.expect(!f.exists(stamp));
+    }
     var undo = try f.undo(f.agent());
     defer undo.deinit();
-    const stamp = ".ymir/local/snapshots/pruned";
     try write_batch(&f, &undo, &.{.{ "a.txt", "1\n" }});
     end_turn(&undo);
     try testing.expectEqual(2, undo.taken);
     try testing.expect(!undo.pruned);
     try testing.expect(!f.exists(stamp));
     const turn_hooks = undo.hooks();
-    const no_stop: std.atomic.Value(bool) = .init(false);
     turn_hooks.vtable.idle(turn_hooks.context, &no_stop);
     try testing.expect(undo.pruned);
     try testing.expect(f.exists(stamp));

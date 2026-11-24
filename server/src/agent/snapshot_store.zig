@@ -647,7 +647,7 @@ pub fn prune_due(
 }
 
 /// The store exists: its git folder has a HEAD.
-fn made(store: *const Store, scratch: Allocator) bool {
+pub fn made(store: *const Store, scratch: Allocator) bool {
     const head = std.fs.path.join(scratch, &.{ store.git_dir, "HEAD" }) catch return false;
     Io.Dir.cwd().access(store.io, head, .{}) catch return false;
     return true;
