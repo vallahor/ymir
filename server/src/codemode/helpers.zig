@@ -914,7 +914,6 @@ const NamedForm = struct {
     field_text: []const u8,
     required: ?[]const Required = null,
     custom_fields: bool = false,
-    lenient: bool = false,
 };
 
 fn check_named_form(
@@ -971,7 +970,6 @@ fn check_named_form(
     var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
     var taken_count: usize = 0;
     var problems: std.ArrayList([]const u8) = .empty;
-    var ignored: std.ArrayList([]const u8) = .empty;
     for (unknown[0..unknown_count]) |k| {
         const field = tool_fields.typo_of(k, fields, &.{}, true);
         const given = field.len > 0 and (get(ev, t.u.t, field).kind != .nil or for (
@@ -990,8 +988,6 @@ fn check_named_form(
                     .{ k, field },
                 ),
             );
-        } else if (form.lenient) {
-            try ignored.append(ev.arena, k);
         } else {
             try problems.append(ev.arena, try ev.arena.print("unknown field {s}", .{k}));
         }
@@ -1009,6 +1005,9 @@ fn check_named_form(
             try ev.arena.print("{s} is required", .{required.field}));
     }
     if (problems.items.len > 0) {
+        if (helper == .search and taken_count == 0 and !search_has_query(ev, t.u.t)) {
+            return fail_at(ev, helper, from_lua, SEARCH_NEEDS_QUERY, .{});
+        }
         const joined = try std.mem.join(ev.arena, "; ", problems.items);
         return fail_at(
             ev,
@@ -1018,15 +1017,7 @@ fn check_named_form(
             .{ @tagName(helper), joined, form.field_text },
         );
     }
-    const ignored_note = if (ignored.items.len == 0) "" else try ev.arena.print(
-        "(ignored unknown field{s} {s}; fields: {s})",
-        .{
-            if (ignored.items.len > 1) "s" else "",
-            try std.mem.join(ev.arena, ", ", ignored.items),
-            form.field_text,
-        },
-    );
-    if (taken_count == 0) return .{ .table = t.u.t, .note = ignored_note };
+    if (taken_count == 0) return .{ .table = t.u.t };
     const copy = try new_table(ev);
     key = NIL;
     while (value.table_next(&ev.o, t.u.t, key)) |next| {
@@ -1045,11 +1036,7 @@ fn check_named_form(
     );
     return .{
         .table = copy,
-        .note = try ev.arena.print("(took {s}){s}{s}", .{
-            try std.mem.join(ev.arena, ", ", took.items),
-            if (ignored_note.len == 0) "" else "\n",
-            ignored_note,
-        }),
+        .note = try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}),
     };
 }
 
@@ -6568,23 +6555,27 @@ fn list_of(ev: *Eval, v: Value) LuaFailure!Value {
     return value.table_value(list);
 }
 
+const SEARCH_NEEDS_QUERY = "search: query is required (q= and text= work too); fields: " ++
+    "query, q, text, in, limit, k, n";
+
+fn search_query(ev: *Eval, t: TableId) Value {
+    return either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
+}
+
+fn search_has_query(ev: *Eval, t: TableId) bool {
+    const query = search_query(ev, t);
+    return query.kind == .string and query.n > 0;
+}
+
 /// search{query=, in=, limit=} (or search("query")): the ranked hits of the project's search
 /// index over its lessons, plan entries and worker reports, as {items, text}. q= and text=
 /// are query, k= and n= limit; in= a string is a list of one.
 fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const input = try wrapped(ev, lib.arg(args, 0), "query", null);
-    const named = try check_named_form(ev, .search, input, c.from_lua, .{
-        .fields = SPECS.get(.search).fields.?,
-        .field_text = FIELD_TEXT.get(.search),
-        .lenient = true,
-    });
+    const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), "query", null));
     const t = named.table;
-    const query = either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
-    if (query.kind != .string or query.n == 0) return c.fail(
-        "search: query is required (q= and text= work too); fields: query, q, text, in, limit, " ++
-            "k, n",
-    );
+    const query = search_query(ev, t);
+    if (!search_has_query(ev, t)) return c.fail(SEARCH_NEEDS_QUERY);
     const out = try new_table(ev);
     try put(ev, out, "query", query);
     try put(ev, out, "in", try list_of(ev, get(ev, t, "in")));

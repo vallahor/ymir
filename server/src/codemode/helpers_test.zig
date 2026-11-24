@@ -2826,6 +2826,11 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
             .calls = "",
         },
         .{
+            .source = "return select(2, pcall(search, {query='x', zz=1}))",
+            .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n",
+            .calls = "",
+        },
+        .{
             .source = "return select(2, pcall(lessons, 'about'))",
             .text = "lessons: not available in this server yet",
             .calls = "",
@@ -2870,11 +2875,6 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
             .seen = "search {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}",
         },
         .{ .source = "return search('q').id", .text = "3", .seen = "search {\"query\":\"q\"}" },
-        .{
-            .source = "return search{query='x', zz=1}.text",
-            .text = "(ignored unknown field zz; fields: query, q, text, in, limit, k, n)\nsent",
-            .seen = "search {\"query\":\"x\"}",
-        },
         // lessons: a string is about, a number id; path= is file, a number since= days
         .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
         .{
