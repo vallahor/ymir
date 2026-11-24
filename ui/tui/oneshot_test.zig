@@ -94,6 +94,36 @@ fn expect_result(expected: []const u8, line: []const u8) !void {
     try testing.expectEqualStrings(expected, normal);
 }
 
+/// Closing a second time acknowledges the close but cannot end an already absent runner.
+fn expect_runner_ended(fixture: *const Fixture, result: []const u8) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const Session = struct { session_id: []const u8 };
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const session = try std.json.parseFromSliceLeaky(Session, arena, result, options);
+    var client: Client = try .init(testing.allocator, testing.io, .{ .name = "close-test" });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    _ = try client.handshake(arena);
+    const listed = try client.call(arena, .@"project/sessions", .{ .root = fixture.project() });
+    try testing.expectEqual(1, listed.sessions.len);
+    try testing.expectEqualStrings(session.session_id, listed.sessions[0].id);
+    const closed = try client.call(arena, .@"session/close", .{ .session = session.session_id });
+    try testing.expect(closed.closed);
+    try testing.expect(!(closed.ended orelse false));
+}
+
+test "one-shot session close releases the completed runner" {
+    var fixture: Fixture = .{};
+    defer fixture.stop(testing.io);
+    try fixture.start(testing.allocator, testing.io, &.{ "--text", "ok" });
+    var result = try run_in(&fixture, .{ .prompt = "hello", .format = .json });
+    defer result.deinit();
+    try testing.expectEqual(Exit.done, result.exit);
+    try expect_runner_ended(&fixture, result.out);
+}
+
 test "oneshot: a pass prints the answer on stdout and exits 0" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var ran = try run_alone(&.{ "--text", "t ", "--deltas", "3" }, .{ .prompt = "hello" });
@@ -171,9 +201,13 @@ test "oneshot: a turn that fails exits 1 with the provider's error on stderr" {
     try testing.expect(std.mem.startsWith(u8, text.err, "ymir -p: "));
     try testing.expect(std.mem.find(u8, text.err, "boom") != null);
 
-    var json = try run_alone(&.{ "--replay", replay.path() }, .{ .prompt = "hello", .format = .json });
+    var fixture: Fixture = .{};
+    defer fixture.stop(testing.io);
+    try fixture.start(testing.allocator, testing.io, &.{ "--replay", replay.path() });
+    var json = try run_in(&fixture, .{ .prompt = "hello", .format = .json });
     defer json.deinit();
     try testing.expectEqual(Exit.failed, json.exit);
+    try expect_runner_ended(&fixture, json.out);
     try testing.expect(std.mem.find(u8, json.out, "\"is_error\":true") != null);
     try testing.expect(std.mem.find(u8, json.out, "boom") != null);
 }
@@ -191,9 +225,13 @@ test "oneshot: past --max-cost the run interrupts its turn and exits 3" {
         head ++ "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         head ++ "\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":12,\"total_tokens\":112,\"cost\":0.6}}\n\n" ++
         "data: [DONE]\n\n");
-    var ran = try run_alone(&.{ "--replay", replay.path() }, .{ .prompt = "loop", .format = .json, .max_cost = 1.0 });
+    var fixture: Fixture = .{};
+    defer fixture.stop(testing.io);
+    try fixture.start(testing.allocator, testing.io, &.{ "--replay", replay.path() });
+    var ran = try run_in(&fixture, .{ .prompt = "loop", .format = .json, .max_cost = 1.0 });
     defer ran.deinit();
     try testing.expectEqual(Exit.capped, ran.exit);
+    try expect_runner_ended(&fixture, ran.out);
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, ran.out, .{});
     defer parsed.deinit();
     const result = parsed.value.object;

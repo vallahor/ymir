@@ -636,6 +636,10 @@ pub fn run(
     // The last turn's cost went over the cap as it ended.
     if (!state.capped and state.over_cap()) state.capped = true;
     try write_result(&state, options.format, out, err_out);
+    // Closing an idle runner releases its writer lock. Never force a busy runner to end,
+    // and do not change the reported turn result if the host cannot close it.
+    _ = client.call(arena, .@"session/close", .{ .session = session, .force = false }) catch
+        return state.exit();
     return state.exit();
 }
 
@@ -759,7 +763,7 @@ fn read_workers(
 }
 
 /// `session/stats` and `workers/list` into the run, then `session/unsubscribe`; the session
-/// stays on the host. True when the host closed the link.
+/// can then close after the result is printed. True when the host closed the link.
 fn end_session(
     state: *Run,
     client: *Client,
