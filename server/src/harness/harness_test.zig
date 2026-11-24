@@ -2334,6 +2334,46 @@ test "harness: a moved path lists its candidates, reads its one match and edit n
         "gui/only.odin; it may be one of: src/three/only.odin (give the full path)", nested.text);
 }
 
+test "harness: a read of an image names its type and size; the details name the file" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    try put_file(root, "image.png", "\x89PNG\r\n\x1a\n");
+    const want = "image.png is an image (image/png, 8 bytes), not text. Look at a headless " ++
+        "frame as text with dump and expect; crop a shot with shot F x y w h (scale <= 1) and " ++
+        "compare files with cmp; or ask the user to look.";
+    const details = try arena.print("{{\"image\":\"{s}/image.png\",\"mime\":\"image/png\"," ++
+        "\"bytes\":8}}", .{root});
+    for ([_][]const u8{ "./image.png", try arena.print("{s}/image.png", .{root}) }) |path| {
+        const modes =
+            [_][]const u8{ "", ",\"raw\":true", ",\"raw\":true,\"offset\":1", ",\"whole\":true" };
+        for (modes) |mode| {
+            const args = try arena.print("{{\"path\":\"{s}\"{s}}}", .{ path, mode });
+            const got = fixture.harness.run(arena, .read, args, false, &fixture.no_stop, .direct);
+            errdefer std.debug.print("CASE {s}\n---\n{s}\n{s}\n===\n", .{
+                args,
+                got.text,
+                got.details_json,
+            });
+            try testing.expect(got.failed);
+            try testing.expectEqualStrings(want, got.text);
+            try testing.expectEqualStrings(details, got.details_json);
+        }
+    }
+    // read_all's form takes the bytes of any file.
+    const whole = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"image.png\",\"whole\":true,\"byte\":0}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(std.mem.find(u8, whole.text, "is an image") == null);
+}
+
 test "harness: the scratch folder and ymir's state stay out of find and grep" {
     var fixture: Fixture = undefined;
     try fixture.init();
