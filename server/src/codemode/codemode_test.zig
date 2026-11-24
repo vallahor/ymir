@@ -816,6 +816,39 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
 }
 
+fn refuse_tools(
+    _: *anyopaque,
+    arena: std.mem.Allocator,
+    calls: []const prerun_module.LiteralCall,
+) std.mem.Allocator.Error![]const u8 {
+    for (calls) |call| {
+        if (call.native) return arena.print("{s} its tools.{s}{{...}} call.", .{
+            prerun_module.REFUSED,
+            call.name,
+        });
+    }
+    return "";
+}
+
+test "codemode: a call of a tool that does not exist gets the name check, not the pre-run check" {
+    var r: Run = .init();
+    defer r.deinit();
+    var context: u8 = 0;
+    var options = r.opts();
+    options.prerun = .{ .context = &context, .check = refuse_tools };
+    try r.go("text(tools.raed{path='a'})", options);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n"));
+    try testing.expect(std.mem.find(u8, r.result.text, "there is no tool \"raed\"") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "no code ran: the check before the run found it") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, prerun_module.REFUSED) == null);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    // A tool of the catalog still meets the pre-run check.
+    try r.go("text(tools.read{path='a'})", options);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, prerun_module.REFUSED));
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
 test "codemode: a refused nested test runner never reaches its handler" {
     const Probe = struct {
         fn refuse(

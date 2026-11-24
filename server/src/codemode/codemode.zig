@@ -586,6 +586,29 @@ pub fn run(
     return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), options.prefetched);
 }
 
+/// The pre-run check of the literal calls that can run: a call of a tool the catalog does not
+/// have fails at its call, and the name check before the run names it.
+fn prerun_refusal(
+    arena: Allocator,
+    check: Prerun,
+    calls: []const prerun_module.LiteralCall,
+    tools: []const Tool,
+) Allocator.Error![]const u8 {
+    var known: std.ArrayList(prerun_module.LiteralCall) = try .initCapacity(arena, calls.len);
+    for (calls) |call| {
+        if (call.native and !has_tool(tools, call.name)) continue;
+        known.appendAssumeCapacity(call);
+    }
+    return check.check(check.context, arena, known.items);
+}
+
+fn has_tool(tools: []const Tool, name: []const u8) bool {
+    for (tools) |tool| {
+        if (std.mem.eql(u8, tool.name, name)) return true;
+    }
+    return false;
+}
+
 /// `text` in the kept run's memory when the run may be kept, else `text` itself.
 fn keep_text(kept: ?*resume_module.Kept, text: []const u8) Allocator.Error![]const u8 {
     const k = kept orelse return text;
@@ -613,7 +636,7 @@ fn run_parsed(
     }
     if (options.prerun) |check| {
         const calls = try prerun_module.literal_calls(arena, &parser.ast);
-        const refused = try check.check(check.context, arena, calls);
+        const refused = try prerun_refusal(arena, check, calls, tools);
         if (refused.len > 0) return read_ahead(
             arena,
             try refusal(arena, "", refused, source.len),
@@ -713,7 +736,7 @@ fn resume_run(
     }
     if (options.prerun) |check| {
         const calls = try prerun_module.literal_calls(arena, &parser.ast);
-        const refused = try check.check(check.context, arena, calls);
+        const refused = try prerun_refusal(arena, check, calls, tools);
         if (refused.len > 0) return keep_refused(arena, slot, k, "", refused, ready.source.len);
     }
     const names = try arena.alloc([]const u8, tools.len);
@@ -1041,7 +1064,7 @@ fn stream_verdict(
     if (s.runner.options.stop.load(.acquire)) return .{ .stop = "cancelled" };
     if (s.runner.options.prerun) |check| {
         const calls = try prerun_module.literal_calls_from(arena, batch.tree, batch.first_node);
-        const refused = try check.check(check.context, arena, calls);
+        const refused = try prerun_refusal(arena, check, calls, s.runner.tools);
         if (refused.len > 0) {
             s.runner.failure_head = "refused: the held statements did not run";
             return .{ .stop = refused };
