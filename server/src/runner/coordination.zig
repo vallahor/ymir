@@ -1202,12 +1202,7 @@ fn worker(
             "worker cancel: {s}",
             .{reply.@"error"},
         ), .failed = true };
-        const text = try arena.print("Done: cancel {s}.", .{found.id});
-        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .id = found.id, .state = "cancelled", .text = text },
-            .{},
-        ) };
+        return .{ .text = try arena.print("Done: cancel {s}.", .{found.id}) };
     }
     if (args.model != null or args.effort != null) {
         switch (coordination.coordinator.caller.role) {
