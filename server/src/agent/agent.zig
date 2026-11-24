@@ -1835,6 +1835,8 @@ fn request_of(
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
     var out = native.config.transport;
     out.mode = mode;
+    // The retry series and a usage limit's reset text read the agent's clock.
+    if (out.clock == null) out.clock = native.clock;
     if (native.active_route) |route| {
         out.base_url = null;
         out.provider = route.provider;

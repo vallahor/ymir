@@ -3913,7 +3913,8 @@ test "runner process: the receiver tells the parent of a quota end and does not 
         .cause = .quota,
         .reset_ms = 1_800_000_000_000,
         .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
-            "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC]) " ++
+            "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC " ++
+            "(in 16 min)]) " ++
             "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
             PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++ PROVIDER_END_NEXT,
     });
@@ -4018,18 +4019,10 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     const mails = try worker_db.mail_take(db.db, gpa, "sup:s1", 10);
     defer worker_db.Mail.free_all(gpa, mails);
     try testing.expectEqual(1, mails.len);
-    // The time left to a quota reset comes from the system clock: the test leaves it out.
-    var shown: std.ArrayList(u8) = .empty;
-    defer shown.deinit(gpa);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const text = try test_transfer_text(arena_state.allocator(), mails[0].text, port);
-    if (std.mem.find(u8, text, " (in ")) |at| {
-        const close = std.mem.findScalarPos(u8, text, at, ')') orelse return error.NoClose;
-        try shown.appendSlice(gpa, text[0..at]);
-        try shown.appendSlice(gpa, text[close + 1 ..]);
-    } else try shown.appendSlice(gpa, text);
-    try testing.expectEqualStrings(case.notice, shown.items);
+    try testing.expectEqualStrings(case.notice, text);
     if (all_requests == 0) return;
     try serving.await(io);
     try testing.expectEqual(all_requests, server.served);
@@ -4143,7 +4136,8 @@ fn test_worker_provider_turn(
         try testing.expectEqual(case.reset_ms, ended.reset_ms);
         try testing.expectEqual(0, ended.tried);
         try testing.expect(!ended.exhausted);
-        try testing.expect(std.mem.startsWith(u8, line.text, "HTTP 429: busy [quota:"));
+        try testing.expectEqualStrings("HTTP 429: busy [quota: usage limit reached, " ++
+            "resets 2027-01-15 08:00 UTC (in 16 min)]", line.text);
     } else {
         try testing.expectEqual(.transient, ended.class);
         try testing.expectEqual(case.status, ended.status);
