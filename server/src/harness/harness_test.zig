@@ -249,6 +249,34 @@ test "harness bash: the facts line in each presentation, the stop texts and an e
             " · the shell ended (signal 9), not a cancel]\n",
         );
     }
+    // Exit 1 of a search with no match is an answer: a script's call gets no text and no
+    // error; a direct call says why its exit 1 is not a failure.
+    const no_match = fixture.bash_as(
+        \\{"command":"grep -q needle /dev/null"}
+    , .script);
+    try testing.expect(!no_match.failed);
+    try testing.expectEqualStrings("", no_match.text);
+    const test_false = fixture.bash_as(
+        \\{"command":"test -f nope"}
+    , .script);
+    try testing.expect(!test_false.failed);
+    try testing.expectEqualStrings("", test_false.text);
+    const said = fixture.bash_as(
+        \\{"command":"grep -q needle /dev/null"}
+    , .direct);
+    try testing.expect(!said.failed);
+    try expect_facts(said.text, "(no output)\n(exit 1: no match)\n[exit 1 · ", "]\n");
+    // A direct call: test exit 1 stays an error.
+    const direct_test = fixture.bash_as(
+        \\{"command":"test -f nope"}
+    , .direct);
+    try testing.expect(direct_test.failed);
+    try expect_facts(direct_test.text, "(no output)\n[exit 1 · ", "]\n");
+    const other = fixture.bash_as(
+        \\{"command":"grep -q x /dev/null || exit 1"}
+    , .script);
+    try testing.expect(other.failed);
+    try expect_facts(other.text, "(no output)\n[exit 1 · ", "]\n");
     // A limit that is not a number above 0 is the default, not an error.
     for ([_][]const u8{
         \\{"command":"echo ok","timeout":0}

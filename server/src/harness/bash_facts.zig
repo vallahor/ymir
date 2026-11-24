@@ -14,6 +14,24 @@ pub const EXIT_UNKNOWN: i64 = -1;
 /// How ymir ended the command before its own end.
 pub const Stop = enum { none, timeout, cancel };
 
+/// An exit 1 that is an answer, not a failure: a search with no match, files that differ, a test
+/// that is false.
+pub const Benign = enum {
+    none,
+    no_match,
+    files_differ,
+    false_test,
+
+    fn text(benign: Benign) []const u8 {
+        return switch (benign) {
+            .none => unreachable,
+            .no_match => "no match",
+            .files_differ => "the files differ",
+            .false_test => "false",
+        };
+    }
+};
+
 /// The shell that ran the command ended in the middle of it, not by a stop of ymir.
 pub const ShellEnd = union(enum) {
     none,
@@ -33,19 +51,107 @@ pub const Facts = struct {
     ended_in: ?[]const u8 = null,
     /// stdout and stderr are both empty.
     no_output: bool = false,
+    benign: Benign = .none,
 
-    /// The call failed: an exit that is not 0, a stop of ymir or a shell that ended.
+    /// The call failed: an exit that is not 0 and not benign, a stop of ymir or a shell that
+    /// ended.
     pub fn failed(facts: Facts) bool {
         if (facts.stop != .none) return true;
         if (facts.shell_end != .none) return true;
-        return facts.code != 0;
+        return facts.code != 0 and facts.benign == .none;
     }
 };
+
+const SPACE = " \t\r\n\x0b\x0c";
+
+/// Exit 1 that is an answer, not a failure: the last pipeline of the command ends with
+/// grep or rg (no match) or diff or cmp (the files differ), and stderr is empty. A script's call
+/// (`script`) counts test and `[` (false) too, and its stderr may hold text when the last
+/// pipeline is the whole command: grep, diff, cmp and test give 2 for an error, not 1. With an
+/// `&&` before it, stderr must be empty: an earlier command that failed with 1 says why there.
+/// pipefail, `set -e`, a `||` fallback, a background `&` or a `;;` keep the failure.
+pub fn exit1_benign(
+    command: []const u8,
+    code: i64,
+    stop: Stop,
+    stderr: []const u8,
+    script: bool,
+) Benign {
+    if (code != 1 or stop != .none) return .none;
+    const quiet = std.mem.trim(u8, stderr, SPACE).len == 0;
+    if (!quiet and !script) return .none;
+    const cmd = std.mem.trimEnd(u8, std.mem.trim(u8, command, SPACE), "; \t\n");
+    if (std.mem.find(u8, cmd, "pipefail") != null) return .none;
+    if (std.mem.find(u8, cmd, "set -e") != null) return .none;
+    // The last pipeline: after the last `;` or line end, quotes respected (a regex "a|b" is
+    // not a pipe).
+    var last: usize = 0;
+    var quote: u8 = 0;
+    var list = false;
+    var i: usize = 0;
+    while (i < cmd.len) : (i += 1) {
+        const c = cmd[i];
+        const next: u8 = if (i + 1 < cmd.len) cmd[i + 1] else 0;
+        if (quote != 0) {
+            if (c == '\\' and quote == '"') {
+                i += 1;
+            } else if (c == quote) {
+                quote = 0;
+            }
+        } else if (c == '\\') {
+            i += 1;
+        } else if (c == '\'' or c == '"') {
+            quote = c;
+        } else if (c == '|' and next == '|') {
+            list = true; // a fallback decides the exit
+            i += 1;
+        } else if (c == '&' and next == '&') {
+            // A condition: an earlier command may have given the 1.
+            if (!script or !quiet) list = true;
+            last = i + 2;
+            i += 1;
+        } else if (c == '&') {
+            // A background job; `2>&1` and `&>` are redirects.
+            if (i == 0) return .none;
+            const prev = cmd[i - 1];
+            if (prev != '>' and prev != '<' and next != '>') return .none;
+        } else if (c == ';' or c == '\n') {
+            if (next == ';') return .none; // `;;` of a case
+            last = i + 1;
+            list = false;
+        } else if (c == '|') {
+            last = i + 1;
+        }
+    }
+    if (list) return .none;
+    var words = std.mem.tokenizeAny(u8, cmd[@min(last, cmd.len)..], SPACE);
+    // VAR=x grep, command grep.
+    const word = while (words.next()) |word| {
+        const assignment = std.mem.findScalar(u8, word, '=') != null and word[0] != '-';
+        if (!assignment and !std.mem.eql(u8, word, "command")) break word;
+    } else return .none;
+    if (std.mem.eql(u8, word, "!")) return .none;
+    var name = word[if (std.mem.findScalarLast(u8, word, '/')) |at| at + 1 else 0..];
+    if (std.mem.eql(u8, name, "git")) {
+        const sub = words.next() orelse return .none;
+        if (!std.mem.eql(u8, sub, "grep")) return .none;
+        name = "grep";
+    }
+    const Program = enum { grep, egrep, fgrep, rg, ag, diff, cmp, @"test", @"[", @"[[" };
+    const program = std.meta.stringToEnum(Program, name) orelse return .none;
+    return switch (program) {
+        .grep, .egrep, .fgrep, .rg, .ag => .no_match,
+        .diff, .cmp => .files_differ,
+        .@"test", .@"[", .@"[[" => if (script) .false_test else .none,
+    };
+}
 
 /// The trailer: `(no output)` for a silent command, then the facts line.
 pub fn write_trailer(writer: *std.Io.Writer, facts: Facts) std.Io.Writer.Error!void {
     if (facts.stop == .timeout) assert(facts.limit_s > 0);
+    if (facts.benign != .none) assert(facts.code == 1);
     if (facts.no_output) try writer.writeAll("(no output)\n");
+    if (facts.benign != .none) try writer.print("(exit 1: {s})\n", .{facts.benign.text()});
     try writer.print("[exit {d} · ", .{facts.code});
     try write_time(writer, facts.ms);
     switch (facts.stop) {
@@ -114,4 +220,67 @@ test "bash facts: the facts line on success, exit, timeout, cancel and a shell e
     try testing.expect((Facts{ .code = 1, .ms = 1 }).failed());
     try testing.expect((Facts{ .code = 0, .ms = 1, .stop = .cancel }).failed());
     try testing.expect((Facts{ .code = -1, .ms = 1, .shell_end = .unknown }).failed());
+    try testing.expect(!(Facts{ .code = 1, .ms = 1, .benign = .no_match }).failed());
+    try expect_trailer(
+        "(no output)\n(exit 1: no match)\n[exit 1 · 1 ms]\n",
+        .{ .code = 1, .ms = 1, .no_output = true, .benign = .no_match },
+    );
+}
+
+test "bash facts: exit 1 of a search, a diff or a test is an answer, not a failure" {
+    const testing = std.testing;
+    const Case = struct { command: []const u8, want: Benign };
+    const cases = [_]Case{
+        .{ .command = "grep -rn foo src", .want = .no_match },
+        .{ .command = "cat x | grep \"a|b\"", .want = .no_match },
+        .{ .command = "cd src && rg needle", .want = .none },
+        .{ .command = "make; grep x log", .want = .no_match },
+        .{ .command = "false\ngrep x y", .want = .no_match },
+        .{ .command = "cd src && make; grep -n x log | head", .want = .none },
+        .{ .command = "cd src && make; grep -n x log 2>&1", .want = .no_match },
+        .{ .command = "a && b; cat x | grep y", .want = .no_match },
+        .{ .command = "cd src; a && grep y", .want = .none },
+        .{ .command = "for f in a b; do grep x $f; done", .want = .none },
+        .{ .command = "grep x y; ", .want = .no_match },
+        .{ .command = "set -e; grep x y", .want = .none },
+        .{ .command = "sleep 1 & grep x y", .want = .none },
+        .{ .command = "grep foo src\n", .want = .no_match },
+        .{ .command = "cat x | sort | grep y", .want = .no_match },
+        .{ .command = "git grep foo", .want = .no_match },
+        .{ .command = "diff a b", .want = .files_differ },
+        .{ .command = "grep foo x || echo none", .want = .none },
+        .{ .command = "set -o pipefail; cat x | grep y", .want = .none },
+        .{ .command = "grep foo x | wc -l", .want = .none },
+        .{ .command = "make", .want = .none },
+        .{ .command = "test -f nope", .want = .none },
+    };
+    for (cases) |c| {
+        const got = exit1_benign(c.command, 1, .none, "", false);
+        if (got != c.want) std.debug.print("{s}: got {t}\n", .{ c.command, got });
+        try testing.expectEqual(c.want, got);
+    }
+    const nofile = "grep: nofile: No such file";
+    try testing.expectEqual(.none, exit1_benign("grep foo nofile", 1, .none, nofile, false));
+    try testing.expectEqual(.none, exit1_benign("grep x", 2, .none, "", false));
+    try testing.expectEqual(.none, exit1_benign("grep x", 1, .timeout, "", true));
+    // A script's call: test and [ count, and stderr may hold text for a whole command.
+    const ScriptCase = struct { command: []const u8, stderr: []const u8, want: Benign };
+    const script_cases = [_]ScriptCase{
+        .{ .command = "grep -n x a.txt", .stderr = "", .want = .no_match },
+        .{ .command = "cat a | grep x", .stderr = "", .want = .no_match },
+        .{ .command = "test -f nope", .stderr = "", .want = .false_test },
+        .{ .command = "[ -f nope ]", .stderr = "", .want = .false_test },
+        .{ .command = "cd src && grep x a", .stderr = "", .want = .no_match },
+        .{
+            .command = "grep x nope.txt",
+            .stderr = "grep: nope.txt: No such file\n",
+            .want = .no_match,
+        },
+        .{ .command = "cd src && grep x a", .stderr = "cd: no\n", .want = .none },
+        .{ .command = "make", .stderr = "", .want = .none },
+        .{ .command = "grep x a || echo none", .stderr = "", .want = .none },
+    };
+    for (script_cases) |c| {
+        try testing.expectEqual(c.want, exit1_benign(c.command, 1, .none, c.stderr, true));
+    }
 }

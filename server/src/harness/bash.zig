@@ -324,6 +324,7 @@ fn command_end(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
+    command: []const u8,
     finished: Procs.Finished,
     limit: Limit,
     structured: bool,
@@ -336,7 +337,17 @@ fn command_end(
     const shown = try with_notice(arena, preview, finished);
     const no_output = finished.total == 0 and finished.err.total == 0 and
         !finished.inherited_sandbox;
-    const facts = facts_of(finished, limit, base, no_output);
+    var facts = facts_of(finished, limit, base, no_output);
+    // The notice about the outer sandbox is a part of stderr.
+    const stderr =
+        if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else finished.err.output;
+    facts.benign = bash_facts.exit1_benign(
+        command,
+        facts.code,
+        facts.stop,
+        stderr,
+        presentation == .script,
+    );
     const plain = presentation == .script and !facts.failed();
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
@@ -531,6 +542,7 @@ pub fn run(
         arena,
         spill,
         "out",
+        command,
         finished,
         limit,
         structured,
@@ -560,7 +572,8 @@ pub fn user_end(
 ) error{OutOfMemory}!UserEnd {
     assert(timeout_s > 0);
     const limit: Limit = .{ .seconds = @floatFromInt(timeout_s) };
-    const result = try command_end(arena, spill, "user", finished, limit, false, base, .direct);
+    const result =
+        try command_end(arena, spill, "user", "", finished, limit, false, base, .direct);
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
 }
