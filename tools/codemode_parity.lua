@@ -10,7 +10,8 @@
 --
 -- Each case runs once per binary in the same fresh folder under a short /tmp root: a git repository with the golden
 -- tree in one commit, a private HOME, TMPDIR and state folder, and a host started with a clean environment (`env -i`),
--- so nothing of the user's ~/.ymir is read or written. The model is a fake provider on 127.0.0.1 (FILE, default
+-- so nothing of the user's ~/.ymir is read or written. The processes an arm leaves end
+-- before the next arm starts. The model is a fake provider on 127.0.0.1 (FILE, default
 -- `fake_provider` next to REF): a rule makes its first answer one codemode call with the case's code, and its log
 -- keeps each request body. The client connects to the host's socket, creates a session on the repository and starts
 -- one turn. The provider text of the call is the tool message of the request after the call; is_error is the state
@@ -624,6 +625,39 @@ local function mark(i)
   return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
 end
 
+-- The processes whose command line names `dir`: { pid, pgid } each.
+local function procs_in(dir)
+  local ps = proc.run({ "/bin/ps", "-axo", "pid=,pgid=,command=" }, { timeout = 15 })
+  local found = {}
+  for line in (ps.stdout or ""):gmatch("[^\n]+") do
+    local pid, pgid, command = line:match("^%s*(%d+)%s+(%d+)%s+(.*)$")
+    if pid and command:find(dir .. "/", 1, true) then
+      found[#found + 1] = { pid = pid, pgid = pgid }
+    end
+  end
+  return found
+end
+
+-- Ends the processes an arm left in `dir`. A host's workers run in their own process groups, so the
+-- host's kill does not end them. Left running, the first arm's workers write .ymir/local/project.db
+-- into the next arm's new repository in the same folder: its first commit then holds those files,
+-- and their later writes show as changes. Nil and why when one still runs after KILL_WAIT_S.
+local KILL_WAIT_S = 5
+local function end_leftovers(dir)
+  for _, p in ipairs(procs_in(dir)) do
+    local target = p.pid == p.pgid and ("-" .. p.pgid) or p.pid
+    proc.run({ "/bin/kill", "-KILL", "--", target }, { timeout = 15 })
+  end
+  local deadline = time.now() + KILL_WAIT_S
+  local left = procs_in(dir)
+  while #left > 0 and time.now() < deadline do
+    time.sleep(0.05)
+    left = procs_in(dir)
+  end
+  if #left > 0 then return nil, ("%d processes of the arm still run"):format(#left) end
+  return true
+end
+
 -- One case on one binary in `dir`: { text, is_error } or nil and why it did not run.
 local function run_arm(bin, case, dir)
   local home, state, repo, tmp = path.join(dir, "h"), path.join(dir, "s"), path.join(dir, "r"), path.join(dir, "t")
@@ -876,6 +910,8 @@ local function run_arm(bin, case, dir)
     return { text = text, is_error = is_error, failed = failed }
   end)
   stop()
+  local ended, left = end_leftovers(dir)
+  if not ended then return nil, left end
   if not ok then return nil, tostring(result) end
   return result, why
 end
