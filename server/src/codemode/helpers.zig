@@ -558,6 +558,8 @@ pub const WAIT_DEFAULT_MS: i64 = 30_000;
 /// one (no project coordination) raises "not available in this server yet" for each helper.
 pub const Coordination = struct {
     context: *anyopaque,
+    /// The native wait tools belong to the same caller as this helper set.
+    native_wait: bool = false,
     /// `stop` is the codemode run's stop: a call that waits (wait{}) ends when it is set.
     call: *const fn (
         context: *anyopaque,

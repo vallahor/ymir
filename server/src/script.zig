@@ -55,7 +55,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, er
         gpa,
         w.host(),
         source,
-        .{ .chunk = chunk, .setup = script_lib.setup, .lib_ctx = &ctx },
+        .{
+            .chunk = chunk,
+            .setup = script_lib.setup,
+            .lib_ctx = &ctx,
+            .prelude_sites = false,
+        },
     );
     return switch (end) {
         .done => 0,

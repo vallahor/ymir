@@ -226,6 +226,9 @@ pub const Eval = struct {
     host: host.Host,
     /// The embedder's library state (the script library's), or null.
     lib_ctx: ?*anyopaque = null,
+    /// Errors of the codemode prelude wrappers name their prelude site; off (a script file):
+    /// they name the caller's site, as plain Lua does.
+    prelude_sites: bool = true,
     /// print's line, reused.
     line_buf: std.ArrayList(u8) = .empty,
     /// Bytes and outputs out() sent.
@@ -304,6 +307,7 @@ pub fn str_at_prelude(ev: *Eval, line: u16, msg: []const u8) Error!Value {
 }
 
 pub fn prelude_error(ev: *Eval, line: u16, msg: []const u8) Error {
+    if (!ev.prelude_sites) return throw_at_caller(ev, msg);
     ev.err = try str_at_prelude(ev, line, msg);
     return error.LuaError;
 }
