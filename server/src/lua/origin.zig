@@ -74,6 +74,24 @@ pub fn method_errorf(
     return e;
 }
 
+/// A builtin's argument `argi` failed (store(k, f)): the note names it, found as the argument
+/// of the only call of `callee` on the current line. Call it after the error is set.
+pub fn call_arg(ev: *Eval, callee: []const u8, argi: usize, v: Value) Allocator.Error!void {
+    if (!ev.notes or ev.protected > 0 or ev.cs.top == .none or ev.code == .none) return;
+    const c = ev.cur();
+    const line = eval.current_line(ev);
+    var arg: NodeId = 0;
+    for (1..c.nodes.len) |idx| {
+        const n = eval_ast.full(c, @intCast(idx));
+        if (n.kind != .call or n.line != line or n.list.len <= argi) continue;
+        if (!std.mem.eql(u8, try expr_text(ev.arena, c, n.a), callee)) continue;
+        // Two such calls on the line: which one failed is not known.
+        if (arg != 0) return;
+        arg = eval_ast.kids(c, n.list)[argi];
+    }
+    if (arg != 0) try make(ev, line, arg, v, false);
+}
+
 /// The run's error text: the message, and its note when the note is the message's.
 pub fn with_note(ev: *Eval, msg: []const u8) Allocator.Error![]const u8 {
     if (ev.note.text.len == 0 or !std.mem.eql(u8, msg, ev.note.for_err)) return msg;

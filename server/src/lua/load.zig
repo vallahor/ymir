@@ -12,6 +12,7 @@ const eval = @import("eval.zig");
 const eval_ast = @import("eval_ast.zig");
 const lib = @import("lib.zig");
 const json = @import("json.zig");
+const origin = @import("origin.zig");
 const close = @import("close.zig");
 const Parser = @import("parser.zig");
 const chunk_id = @import("parser.zig").chunk_id;
@@ -280,12 +281,21 @@ fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const v = lib.arg(args, 1);
     // The JSON encoder reports its caller, which is the prelude's store wrapper.
-    if (v.kind == .function) return eval.prelude_error(
-        ev,
-        PRELUDE_LINE_STORE,
-        "json.encode: function is not a JSON value",
-    );
-    const text = try ev.arena.dupe(u8, try json.encode(ev, &.{v}));
+    if (v.kind == .function) {
+        const e = eval.prelude_error(
+            ev,
+            PRELUDE_LINE_STORE,
+            "json.encode: function is not a JSON value",
+        );
+        // After the error: the note belongs to its message.
+        try origin.call_arg(ev, "store", 1, v);
+        return e;
+    }
+    const encoded = json.encode(ev, &.{v}) catch |e| {
+        if (e == error.LuaError) try origin.call_arg(ev, "store", 1, v);
+        return e;
+    };
+    const text = try ev.arena.dupe(u8, encoded);
     const key = lib.arg(args, 0);
     if (key.kind != .string) return eval.prelude_error(
         ev,

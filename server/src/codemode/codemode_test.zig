@@ -392,6 +392,14 @@ test "codemode: a type error that ends the run gets its note; a caught one gets 
                 "(method 'runn')\nm has no method 'runn' (did you mean 'run'?); m has fields " ++
                 "run\nm is a table: set at line 1\n>    2 | m:runn()\n       | ^^^^^^",
         },
+        // A store argument JSON cannot hold: the note names the argument of the store call.
+        .{
+            .source = "local t = {}\nt[1] = 1\nt[3] = 3\nstore(\"k\", t)",
+            .text = "[script error]\nsparse JSON array\nt is a table: set at line 1\n>    4 | " ++
+                "store(\"k\", t)\n       |            ^\nhint: a list for JSON has no holes " ++
+                "(no nil between t[1] and t[#t]): fill it in order, or use text keys " ++
+                "(t[tostring(i)]) for keys such as t[i + 10].",
+        },
         // Inside pcall: no note; the error that ends the run is error()'s own, with the excerpt.
         .{
             .source = "local ok, e = pcall(function() local t = nil return t.x end)\nerror(e, 0)",
