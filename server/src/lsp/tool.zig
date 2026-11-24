@@ -25,8 +25,14 @@ pub const DESCRIPTION = "Navigate before reading or editing: definition (docs, b
     "line=); without a symbol, line and column (1-based) give the place.";
 
 pub const SCHEMA =
-    \\{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"query":{"type":"string","description":"Search project symbols by name"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"},"server":{"type":"string","description":"when a result asks"}}}
-;
+    "{\"type\":\"object\",\"required\":[\"action\"]," ++
+    "\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"definition\",\"references\"," ++
+    "\"hover\",\"symbols\",\"diagnostics\"]},\"path\":{\"type\":\"string\"}," ++
+    "\"query\":{\"type\":\"string\",\"description\":\"symbols: project search\"}," ++
+    "\"line\":{\"type\":\"integer\",\"description\":\"1-based (default: symbol's line)\"}," ++
+    "\"symbol\":{\"type\":\"string\"},\"column\":{\"type\":\"integer\",\"description\":\"1-based," ++
+    " without symbol\"},\"server\":{\"type\":\"string\",\"description\":\"when a result " ++
+    "asks\"}}}";
 
 pub const TOOL: Tool = .{
     .name = NAME,

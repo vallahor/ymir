@@ -19,6 +19,7 @@ const READ_SCHEMA =
 ;
 
 const TOOLS = [_]Tool{
+    @import("../lsp/tool.zig").TOOL,
     .{
         .name = "read",
         .description = "Read a file.",
@@ -1311,6 +1312,22 @@ test "codemode helpers: fmt, signature and contract" {
             .text = "contract(\"read\"): give a tool or helper name",
         },
     });
+}
+
+test "codemode helpers: LSP discovery gives the model the complete signature" {
+    try expect_cases(&.{.{
+        .source = "return signature('lsp')",
+        .text = "tools.lsp(args:{action:\"definition\" | \"references\" | \"hover\" | \"symbols\" | " ++
+            "\"diagnostics\", column?:integer (1-based, without symbol), line?:integer " ++
+            "(1-based (default: symbol's line)), path?:string, query?:string (symbols: " ++
+            "project search), server?:string (when a result asks), symbol?:string}, " ++
+            "options?:{structured?:boolean}) -> string (default) | {text:string, " ++
+            "metadata?:{outcome?:string, count?:integer, task_id?:string|integer, " ++
+            "mail_id?:string|integer, reply_to?:string|integer, plan?:integer}, " ++
+            "navigation?:{items:{path:string, line:integer, column?:integer, name?:string," ++
+            " stale?:boolean}[], truncated:boolean}} (structured=true); errors raise.\nAs " ++
+            "data (fields, required ones, return modes): contract(\"lsp\").",
+    }});
 }
 
 test "codemode helpers: signature and contract name an unknown tool with the exact discovery text" {
