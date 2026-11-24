@@ -126,6 +126,8 @@ pub const Options = struct {
     notes: bool = false,
     /// A failed main chunk leaves its locals in `Eval.kept_slots` (codemode's resume).
     keep: bool = false,
+    /// Given as `Eval.prelude_sites`: off for a script file, which has no codemode prelude.
+    prelude_sites: bool = true,
 };
 
 /// Runs `source` as one chunk. Text, console lines and the returned value go to the host as
@@ -181,6 +183,7 @@ pub fn run_tree_at(
     }
     try ev.init(arena, h);
     ev.lib_ctx = options.lib_ctx;
+    ev.prelude_sites = options.prelude_sites;
     ev.notes = options.notes;
     ev.keep = options.keep;
     // the suspended coroutines' threads end before the run arena goes
@@ -223,6 +226,7 @@ pub fn resume_tree(
     defer @import("coroutine.zig").shutdown(ev);
     ev.host = h;
     ev.lib_ctx = options.lib_ctx;
+    ev.prelude_sites = options.prelude_sites;
     ev.keep = options.keep;
     ev.kept_slots = null;
     // The state of one run starts again.
@@ -402,6 +406,7 @@ pub fn run_streamed(
     var ev: Eval = undefined;
     try ev.init(arena, h);
     ev.lib_ctx = options.lib_ctx;
+    ev.prelude_sites = options.prelude_sites;
     ev.notes = options.notes;
     // the suspended coroutines' threads end before the run arena goes
     defer @import("coroutine.zig").shutdown(&ev);

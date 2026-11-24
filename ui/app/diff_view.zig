@@ -365,6 +365,7 @@ pub const DiffView = struct {
 pub const DrawOptions = struct {
     width: f32,
     code_font: i32,
+    project_open: bool = false,
     terminals: ?*TerminalTabs = null,
 };
 
@@ -400,7 +401,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
         });
         ymui.column_end(ctx);
         break :empty .none;
-    } else try draw_files(view, ctx, sizes, options.code_font);
+    } else try draw_files(view, ctx, sizes, options);
     if (view.tree and view.count > 0) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
@@ -1048,7 +1049,8 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
     _ = try label_button(ctx, @src(), sizes, "base", view.base(), .small);
 }
 
-fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Error!Action {
+fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions) Error!Action {
+    const code_font = options.code_font;
     const list = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_list",
         .width = .grow,
@@ -1056,7 +1058,7 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
         .clip_x = true,
         .clip_y = true,
     });
-    if (view.count == 0 and ctx.metrics.unit == .pixel) {
+    if (options.project_open and view.count == 0 and ctx.metrics.unit == .pixel) {
         _ = try ymui.column_begin(ctx, @src(), .{
             .width = .grow,
             .height = .grow,

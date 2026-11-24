@@ -1279,6 +1279,7 @@ pub const App = struct {
                     break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
                         .width = cards.right,
                         .code_font = app.code_font,
+                        .project_open = app.project_root_len > 0,
                         .terminals = &app.terminals,
                     });
                 },
@@ -2166,7 +2167,7 @@ pub const App = struct {
     ) void {
         const workspace_page = page == .github or page == .appearance or
             (page == .skills and app.install_skills.available);
-        if (!workspace_page and app.active_worker_tab() != null) {
+        if (!workspace_page and (app.current() == null or app.active_worker_tab() != null)) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
