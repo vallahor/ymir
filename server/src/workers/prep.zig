@@ -1454,7 +1454,7 @@ fn retained_restore_fixture(scenario: RestoreCase) !void {
     try h.scheduler.send(.{ .@"resume" = .{ .run = index, .text = "work again" } });
     try testing.expectEqual(run_module.State.queued, h.scheduler.actor.get(index).state);
     try testing.expectEqual(@as(usize, 1), h.inline_executor.count);
-    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[0]);
+    try finish_refused(&h, h.inline_executor.tokens[0], scenario == .refuse_intent);
     switch (scenario) {
         .incomplete,
         .changed_ref,
@@ -1516,7 +1516,7 @@ fn retained_restore_fixture(scenario: RestoreCase) !void {
         else => null,
     };
     defer if (denied) |guard| guard.reset(io);
-    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[1]);
+    try finish_refused(&h, h.inline_executor.tokens[1], scenario == .refuse_owner);
     const owner = try restore_row(receiver.db, arena, source.id);
     if (scenario == .refuse_owner) {
         try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), "could not recreate requested worktree: restored owner identity could not be saved");
@@ -1543,7 +1543,7 @@ fn retained_restore_fixture(scenario: RestoreCase) !void {
     }
     const unlocked = try git_run(io, arena, repo, &.{ "worktree", "list", "--porcelain" }, OUTPUT_MAX);
     try testing.expect(std.mem.find(u8, unlocked.succeeded, "locked ymir restore ") == null);
-    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[2]);
+    try finish_refused(&h, h.inline_executor.tokens[2], scenario == .refuse_completion);
     const completed = try restore_row(receiver.db, arena, source.id);
     if (scenario == .refuse_completion) {
         try expect_restore_refusal(&receiver, arena, h.scheduler.actor.get(index), "could not recreate requested worktree: restoration completion could not be saved");
@@ -1558,6 +1558,16 @@ fn retained_restore_fixture(scenario: RestoreCase) !void {
     try h.prep.finish(&h.scheduler, h.inline_executor.tokens[3]);
     try testing.expectEqual(run_module.State.running, h.scheduler.actor.get(index).state);
     try testing.expectEqualStrings(tip, h.scheduler.actor.get(index).wt_tip);
+}
+
+/// Finishes a prep step. When `refused`, the fixture's trigger refuses the step's row write,
+/// which logs one warning (Constraint); the caller asserts the refusal. Errors still reach the
+/// test output.
+fn finish_refused(h: *Harness, token: Token, refused: bool) Scheduler.Error!void {
+    const level = testing.log_level;
+    if (refused) testing.log_level = .err;
+    defer testing.log_level = level;
+    try h.prep.finish(&h.scheduler, token);
 }
 
 const PermissionGuard = struct {
