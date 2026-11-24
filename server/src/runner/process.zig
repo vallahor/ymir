@@ -4838,7 +4838,10 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     // A reviewer gets its recipe's evidence the same way.
     const review_task = "Review the assignment.";
     // A real first provider request carries the signature cap, even when it cuts a rune.
-    const signature_head = "tools.inspect{}: ";
+    const signature_head = "tools.inspect(args:{}, options?:{structured?:boolean}) -> " ++
+        "string (default) | {text:string, metadata?:{outcome?:string, count?:integer, " ++
+        "task_id?:string|integer, mail_id?:string|integer, reply_to?:string|integer, " ++
+        "plan?:integer}} (structured=true); errors raise.\n";
     const signature_data: [2047 - signature_head.len]u8 = @splat('x');
     const signature_context = try @import("../workers/start_context.zig").notice(arena, .{
         .io = io,
@@ -4850,6 +4853,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
             .description = try std.mem.concat(arena, u8, &.{ &signature_data, "éunshown" }),
             .schema_json = "{\"type\":\"object\",\"properties\":{}}",
             .effect = .read,
+            .strict = true,
         }},
     }, "{\"signatures\":{\"reviewer\":[\"inspect\"]}}");
     const review_notice = try worker_start_notice(arena, review_task, .{
@@ -5236,7 +5240,9 @@ test "runner process: first request gets receiver git; resumed request gets the 
             .setting =
             \\{"signatures":{"worker":["fmt","none_here"],"reviewer":["parallel"]}}
             ,
-            .lines = "signature(\"fmt\"):\nfmt(format, ...) -> string.format of the values\n" ++
+            .lines = "signature(\"fmt\"):\nfmt(format, ...) -> string; string.format is the same: " ++
+                "%s %d %i %f %g %e %x %X %o %c %q %%, with flags, width and precision; " ++
+                "%v is %s of any value (a table as JSON).\n" ++
                 "signature(\"none_here\"): not available: [script error]?unknown tool: " ++
                 "none_here; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
                 "schemas. This is a runtime discovery miss; do not replay…\n",
@@ -5857,8 +5863,10 @@ test "runner process: streamed outcome stop skips the next write and runs cleanu
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
+    rig.bash = "/bin/bash";
+    // A read error raises. A structured Bash exit returns an unread failed outcome.
     const script =
-        \\local r = tools.read({path='missing.txt'}, {structured=true})
+        \\local r = tools.bash({command='exit 3'}, {structured=true})
         \\tools.write{path='skipped.txt', content='bad'}
         \\tools.write{path='restored.txt', content='ok', always=true}
         \\print(type(pick({items={}, always=true}, 'path')))

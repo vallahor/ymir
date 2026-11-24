@@ -15,8 +15,11 @@ const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 
 const READ_SCHEMA =
-    \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}
-;
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+    "\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}," ++
+    "\"region\":{\"type\":\"integer\"},\"outline\":{\"type\":\"boolean\"}," ++
+    "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"path\"]}";
 
 const TOOLS = [_]Tool{
     .{
@@ -1257,7 +1260,8 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return signature('read'):match('^[^\\n]+'):match('^[^|]+')",
-            .text = "tools.read(args:{limit?:integer, offset?:integer, path:string}, " ++
+            .text = "tools.read(args:{kinds?:(string)[], limit?:integer, offset?:integer, " ++
+                "outline?:boolean, path:string, region?:integer, symbols?:(string)[]}, " ++
                 "options?:{structured?:boolean}) -> string (default) ",
         },
         .{
@@ -1304,7 +1308,7 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.args.variants[1].fields, ',')..' '..table.concat(c.args.variants[1].required, ',')",
-            .text = "tool read limit,offset,path path",
+            .text = "tool read kinds,limit,offset,outline,path,region,symbols path",
         },
         .{
             .source = "return select(2, pcall(contract))",
@@ -2076,9 +2080,9 @@ test "codemode helpers: an empty list of a helper is [], a plain empty table is 
         },
         // in tool arguments an empty table is an empty list; the script's table does not change
         .{
-            .source = "local a = {} tools.read{path='z', steps={{accept=a}}} return json.encode(a)",
+            .source = "local a = {} tools.read{path='z', symbols=a} return json.encode(a)",
             .text = "{}",
-            .calls = "read {\"path\":\"z\",\"steps\":[{\"accept\":[]}]}\n",
+            .calls = "read {\"path\":\"z\",\"symbols\":[]}\n",
         },
     });
 }
