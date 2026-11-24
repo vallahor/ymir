@@ -2522,7 +2522,8 @@ fn run_batch(native: *Native) TurnError!bool {
         for (slots[0..count_calls]) |*slot| try native.push_tool_start(slot, true);
     }
     // The tree before the batch: a change no edit explains shows after it.
-    if (!native.stream_ready) try native.guide.begin(native.io, native.config.parts.cwd);
+    const first_batch = native.guide.print == null;
+    try native.guide.begin(native.io, native.config.parts.cwd);
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
     for (plan.items()) |step| {
@@ -2544,6 +2545,12 @@ fn run_batch(native: *Native) TurnError!bool {
                 native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
                 native.stream_ready = false;
                 try ran;
+                if (first_batch and order[0] == 0 and slots[0].result.streamed) {
+                    // The first streamed script belongs to the answer. Its tree is the
+                    // batch baseline, but its explicit edits still count from its call rows.
+                    native.guide.print = null;
+                    try native.guide.begin(native.io, native.config.parts.cwd);
+                }
             },
             .reads => try native.run_reads(slots[0..count_calls], order),
         }
@@ -2561,6 +2568,7 @@ fn run_batch(native: *Native) TurnError!bool {
             .text = made.text,
             .failed = made.failed,
             .refused = made.refused,
+            .structured = made.structured,
         };
         guide_calls[index] = .{
             .name = slot.call.name,
@@ -3332,7 +3340,7 @@ const Collect = struct {
         };
     }
 
-    fn start_stream(collect: *Collect) error{OutOfMemory}!void {
+    fn start_stream(collect: *Collect) void {
         const native = collect.native;
         if (!collect.stream or native.config.descriptor.wire == .custom) return;
         if (!native.gate.allows_codemode_stream() or native.stopped()) return;
@@ -3343,7 +3351,6 @@ const Collect = struct {
         collect.early = true;
         native.config.secrets_refresh.run();
         native.hooks.vtable.before_writes(native.hooks.context, &.{call});
-        try native.guide.begin(native.io, native.config.parts.cwd);
     }
 
     fn feed_stream(collect: *Collect, bytes: []const u8) error{OutOfMemory}!void {
@@ -3447,7 +3454,7 @@ const Collect = struct {
                     .name = try arena.dupe(u8, start.name),
                 };
                 collect.call_count += 1;
-                if (collect.call_count == 1) try collect.start_stream();
+                if (collect.call_count == 1) collect.start_stream();
             },
             .tool_args_delta => |delta| {
                 if (collect.early and collect.calls[0].index == delta.index) {

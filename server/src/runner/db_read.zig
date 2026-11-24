@@ -54,7 +54,7 @@ const TranscriptArgs = struct {
     role: []const u8 = "",
     tool: []const u8 = "",
     grep: []const u8 = "",
-    from: i64 = 0,
+    from: std.json.Value = .{ .integer = 0 },
     last: ?i64 = null,
     limit: i64 = 50,
 };
@@ -69,14 +69,20 @@ pub fn db(
     return read_db(place, io, arena, args_json, stop) catch |err| refusal(arena, "db", err);
 }
 
+pub const TranscriptOptions = struct {
+    /// The last row visible before the current model request. Other sessions have no cutoff.
+    through: ?i64 = null,
+};
+
 pub fn transcript(
     place: Query.Place,
     io: std.Io,
     arena: Allocator,
     args_json: []const u8,
     stop: Stop,
+    options: TranscriptOptions,
 ) Allocator.Error!Result {
-    return read_transcript(place, io, arena, args_json, stop) catch |err|
+    return read_transcript(place, io, arena, args_json, stop, options) catch |err|
         refusal(arena, "transcript", err);
 }
 
@@ -536,7 +542,7 @@ const TRANSCRIPT_SQL =
     \\     WHEN 'toolCall' THEN 'call '||json_extract(c.value,'$.name')||' '||
     \\       coalesce(json_extract(c.value,'$.arguments'), '') END END, char(10))
     \\   FROM json_each(m.data,'$.content') c), '') AS text
-    \\ FROM main.agent_message m WHERE m.n>=?1
+    \\ FROM main.agent_message m WHERE m.n>=?1 AND m.n<=?6
     \\) WHERE (?2='' OR role=?2) AND (?3='' OR instr(','||tool||',', ','||?3||',')>0)
     \\ AND (?4='' OR instr(text,?4)>0)
 ;
@@ -555,8 +561,20 @@ fn read_transcript(
     arena: Allocator,
     json: []const u8,
     stop: Stop,
+    options: TranscriptOptions,
 ) Error!Result {
     const args = try parse_args(TranscriptArgs, arena, json);
+    if (args.id.len != 0 and !std.mem.eql(u8, args.id, "session") and !Query.valid_id(args.id)) {
+        // Reject names outside the ID namespace without searching any other user's sessions.
+        const state = std.fs.path.dirname(place.project.filename()) orelse return error.OutsideTree;
+        return .{
+            .text = try arena.print(
+                "db: no session or run {q} in {s} (names: project, session, planner, an id, or a .db path)",
+                .{ args.id, state },
+            ),
+            .failed = true,
+        };
+    }
     const path = try session_path(place, arena, args.id);
     var connection = try open_file(io, arena, path);
     var budget: Budget = .{ .stop = stop };
@@ -567,10 +585,16 @@ fn read_transcript(
     if (!try ordinary_table(connection, "main", "agent_message")) {
         return transcript_result(arena, &.{}, false, false);
     }
-    return select_messages(connection, arena, args);
+    const through = if (std.mem.eql(u8, path, place.session)) options.through else null;
+    return select_messages(connection, arena, args, through orelse std.math.maxInt(i64));
 }
 
-fn select_messages(connection: sqlite.Db, arena: Allocator, args: TranscriptArgs) Error!Result {
+fn select_messages(
+    connection: sqlite.Db,
+    arena: Allocator,
+    args: TranscriptArgs,
+    through: i64,
+) Error!Result {
     const last = args.last != null;
     const limit = row_limit(args.last orelse args.limit, 50);
     var statement = try connection.prepare(if (last)
@@ -578,11 +602,19 @@ fn select_messages(connection: sqlite.Db, arena: Allocator, args: TranscriptArgs
     else
         TRANSCRIPT_SQL ++ " ORDER BY n LIMIT ?5");
     defer statement.finalize();
-    try statement.bind_int(1, args.from);
+    switch (args.from) {
+        .integer => |n| try statement.bind_int(1, n),
+        .float => |n| try statement.bind_float(1, n),
+        .string => |s| try statement.bind_text(1, s),
+        .bool => |yes| try statement.bind_int(1, @intFromBool(yes)),
+        .null => try statement.bind_int(1, 0),
+        else => return error.BadArguments,
+    }
     try statement.bind_text(2, args.role);
     try statement.bind_text(3, args.tool);
     try statement.bind_text(4, args.grep);
     try statement.bind_int(5, limit + 1);
+    try statement.bind_int(6, through);
     var items: std.ArrayList(Message) = .empty;
     var bytes: usize = 0;
     var more = false;
@@ -712,18 +744,34 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
         \\{"sql":"SELECT key FROM kv ORDER BY key"}
     , &stop);
     try testing.expectEqualStrings("key\nbus\nread:yw_1\n(2 rows)", keys.text);
-    const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop);
+    const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop, .{});
     try testing.expect(foreign.failed);
     try testing.expect(std.mem.find(u8, foreign.text, "not of your session tree") != null);
-    const own = try transcript(place, testing.io, arena, "{\"last\":2,\"tool\":\"read\"}", &stop);
+    const invalid = try transcript(place, testing.io, arena, "{\"id\":\"w0\"}", &stop, .{});
+    try testing.expect(invalid.failed);
+    const state = std.fs.path.dirname(place.project.filename()).?;
+    try testing.expectEqualStrings(try arena.print(
+        "db: no session or run \"w0\" in {s} (names: project, session, planner, an id, or a .db path)",
+        .{state},
+    ), invalid.text);
+    const own = try transcript(place, testing.io, arena, "{\"last\":2,\"tool\":\"read\"}", &stop, .{});
     try testing.expect(!own.failed);
     try testing.expectEqualStrings(
         "#2 assistant [read]: ok call read {\"path\":\"src.zig\"}\n#3 toolResult [read]: file",
         own.text,
     );
-    const first = try transcript(place, testing.io, arena, "{\"limit\":1}", &stop);
+    const first = try transcript(place, testing.io, arena, "{\"limit\":1}", &stop, .{});
     try testing.expectEqualStrings("#1 user: hello there\n… more (from=2)", first.text);
     try testing.expect(std.mem.find(u8, first.details_json, "\"tool\"") == null);
+    const before_call = TranscriptOptions{ .through = 1 };
+    for ([_][]const u8{ "{}", "{\"last\":1}", "{\"limit\":1}" }) |args| {
+        const prior = try transcript(place, testing.io, arena, args, &stop, before_call);
+        try testing.expectEqualStrings("#1 user: hello there", prior.text);
+    }
+    const hidden = try transcript(place, testing.io, arena, "{\"grep\":\"call read\"}", &stop, before_call);
+    try testing.expectEqualStrings("(no messages match)", hidden.text);
+    const from_text = try transcript(place, testing.io, arena, "{\"from\":\"runs\"}", &stop, .{});
+    try testing.expectEqualStrings("(no messages match)", from_text.text);
 
     for ([_][]const u8{
         "\"SELECT password FROM run\"",

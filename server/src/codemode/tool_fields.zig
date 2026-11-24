@@ -123,10 +123,20 @@ const Fields = struct {
     }
 };
 
+// The native inbox read is separate from the send and reply helper form.
+const MSG_READ_SCHEMA =
+    \\{"type":"object","properties":{"action":{"enum":["read"]}},"required":["action"]}
+;
+
 /// Checks and fixes the fields of `t` (null: no table, as {}) for the strict tool `name`.
 /// Raises the problems as one error, after the fixes went into `t`.
 pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
-    const schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
+    const intent_tool = std.meta.stringToEnum(Intent, name);
+    const action = if (t) |table| value.raw_get_str(&ev.o, table, "action") else NIL;
+    const reads_mail = intent_tool == .msg and action.kind == .string and
+        std.mem.eql(u8, value.as_str(&ev.o, action), "read");
+    const schema = try helpers.schema_fields(ev.arena, if (reads_mail) MSG_READ_SCHEMA else schema_json) orelse
+        return .{};
     var fields: Fields = .{};
     if (t) |table| {
         try positional(ev, table, schema);
@@ -151,14 +161,18 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     }
     const original = fields;
     var problems: std.ArrayList([]const u8) = try .initCapacity(ev.arena, PROBLEMS_MAX);
-    const intent_tool = std.meta.stringToEnum(Intent, name);
     if (intent_tool) |tool| try intent(ev, tool, &fields, &problems);
     var taken: std.ArrayList([]const u8) = .empty;
     var ignored: std.ArrayList([]const u8) = .empty;
     const StartTool = enum { start, worker_start };
     const starting = std.meta.stringToEnum(StartTool, name) != null;
-    const lenient = intent_tool != .plan and !starting;
-    try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
+    const lenient = intent_tool != .plan and !starting and !reads_mail;
+    const Transport = enum { read };
+    const transport_fields: []const []const u8 = if (std.meta.stringToEnum(Transport, name) == .read)
+        &.{ "raw", "byte" }
+    else
+        &.{};
+    try check_fields(ev.arena, &fields, schema, transport_fields, lenient, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = if (starting)
         @import("start_fields.zig").TEXT
@@ -229,6 +243,7 @@ fn check_fields(
     arena: Allocator,
     fields: *Fields,
     schema: helpers.SchemaFields,
+    transport_fields: []const []const u8,
     lenient: bool,
     problems: *std.ArrayList([]const u8),
     taken: *std.ArrayList([]const u8),
@@ -237,7 +252,8 @@ fn check_fields(
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
     for (fields.items[0..fields.len]) |e| {
-        if (contains(schema.names, e.key)) continue;
+        // The read paging protocol is not part of its model-facing schema.
+        if (contains(schema.names, e.key) or contains(transport_fields, e.key)) continue;
         unknown[unknown_count] = e.key;
         unknown_count += 1;
     }

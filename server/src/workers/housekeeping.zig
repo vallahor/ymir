@@ -27,7 +27,6 @@ const Dirty = enum { clean, build, ignored, source, unknown };
 const Decision = enum { delete, deleted, refused };
 
 pub const Args = struct {
-    action: ?Action = null,
     id: []const u8 = "",
     ids: []const []const u8 = &.{},
     state: ?StateFilter = null,
@@ -52,6 +51,38 @@ pub const Args = struct {
             args.orphans or args.leftovers;
     }
 };
+
+pub const ParsedArgs = union(enum) {
+    args: Args,
+    refused: []const u8,
+};
+
+/// Tree and state have their own refusal text. Decode them before the other filters.
+pub fn decode_args(arena: Allocator, input: std.json.Value) std.json.ParseFromValueError!ParsedArgs {
+    if (input != .object) return .{ .refused = "the arguments are not an object" };
+    var fields = input.object;
+    const tree_text = filter_text(fields, "tree");
+    const tree: Tree = if (tree_text.len == 0) .me else std.meta.stringToEnum(Tree, tree_text) orelse
+        return .{ .refused = "tree is me (runs you command) or all (your whole session tree)" };
+    const state_text = filter_text(fields, "state");
+    const state: ?StateFilter = if (state_text.len == 0) null else std.meta.stringToEnum(StateFilter, state_text) orelse return .{ .refused = try arena.print(
+        "state {q} is one of queued, running, sleeping, done, failed, cancelled, died, live, ended",
+        .{state_text},
+    ) };
+    _ = fields.orderedRemove("tree");
+    _ = fields.orderedRemove("state");
+    var args = try std.json.parseFromValueLeaky(Args, arena, .{ .object = fields }, .{
+        .ignore_unknown_fields = true,
+    });
+    args.tree = tree;
+    args.state = state;
+    return .{ .args = args };
+}
+
+fn filter_text(fields: std.json.ObjectMap, key: []const u8) []const u8 {
+    const field = fields.get(key) orelse return "";
+    return if (field == .string) field.string else "";
+}
 
 pub const Delete = struct {
     cwd: []const u8,

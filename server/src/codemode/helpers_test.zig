@@ -15,11 +15,17 @@ const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 
 const READ_SCHEMA =
-    \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"}},"required":["path"]}
+    \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}
 ;
 
 const TOOLS = [_]Tool{
-    .{ .name = "read", .description = "Read a file.", .schema_json = READ_SCHEMA, .effect = .read },
+    .{
+        .name = "read",
+        .description = "Read a file.",
+        .schema_json = READ_SCHEMA,
+        .effect = .read,
+        .strict = true,
+    },
     .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
@@ -51,6 +57,7 @@ const Rule = struct {
 
 const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
+    .{ .name = "read", .has = "\"[exit 0]\"", .text = "no such file", .failed = true },
     .{
         .name = "read",
         .has = "\"bin.dat\"",
@@ -302,6 +309,13 @@ const RULES = [_]Rule{
     },
     .{
         .name = "bash",
+        .has = "'table'",
+        .text = "no such file: table\n[exit 2 · 3 ms]",
+        .details = "{\"exit\":2,\"output\":\"no such file: table\\n\"}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
         .has = "'gone.log'",
         .text = "no such file: gone.log\n[exit 2 · 3 ms]",
         .details = "{\"exit\":2,\"output\":\"no such file: gone.log\\n\"}",
@@ -458,9 +472,10 @@ const Fake = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
@@ -528,6 +543,15 @@ const Desk = struct {
                 .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
             };
         }
+        if (helper == .worker_activity) return .{
+            .text = "No running or sleeping workers.",
+            .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
+        };
+        if (helper == .brief_of) return .{ .text = "worker: no worker w0", .failed = true };
+        if (helper == .plan_create) return .{
+            .text = "P1 \"parity\" (open, 0/1 done)\n  [>] 1 one",
+            .details_json = "{\"plan\":1}",
+        };
         if (helper == .search) return .{
             .text = "sent",
             .details_json = "{\"id\":3,\"state\":\"queued\",\"text\":\"sent\"}",
@@ -773,6 +797,17 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
             .text = "lines(missing): missing: no such file",
         },
         .{
+            .source = "return select(2, pcall(lines, '[exit 0]'))",
+            .text = "read_all([exit 0]): this is the last line of a tools.bash result " ++
+                "(its exit and time), not a path: skip lines that start with \"[exit \"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(jsonl, '[exit 0]'))",
+            .text = "jsonl([exit 0]): no such file",
+            .calls = "read {\"path\":\"[exit 0]\",\"raw\":true,\"offset\":1}\n",
+        },
+        .{
             .source = "return select(2, pcall(lines, 5))",
             .text = "lines: a path string is required",
         },
@@ -859,6 +894,10 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
             .text = "read_lines: more than 400 lines; ask for fewer",
         },
         .{
+            .source = "return select(2, pcall(read_lines, {lines={1}}))",
+            .text = "read_lines: path is required; fields: path, lines",
+        },
+        .{
             .source = "return select(2, pcall(read_lines, {path='', lines=1}))",
             .text = "read_lines{path=\"src/a.c\", lines={12, \"40-45\"}}: path is a file",
         },
@@ -887,18 +926,19 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
             .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
                 "1): read missing; 0 ok; 0 not run",
         },
+        // The helper takes the failure before it returns. The later reads do not run.
         .{
             .source = "text(read_lines{path='missing', lines=1}) text(read_lines{path='a.txt', " ++
-                "lines=1})",
-            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
-                "1): read missing; 0 ok; 1 not run (1 read-only)",
+                "lines=1}) text(read_lines{path='missing', lines=2})",
+            .text = "[tool error: read]\nmissing: no such file\n" ++
+                "summary: call 1 failed (line 1): read missing; 0 ok; 2 not run (2 read-only)",
+            .calls = "read {\"path\":\"missing\",\"raw\":true}\n",
         },
-        // load and lines only read: their statements are counted, not listed
+        // A direct read failure still permits independent reads.
         .{
-            .source = "text(read_lines{path='missing', lines=1}) text(load('k')) " ++
-                "text(lines('a.txt'))",
-            .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
-                "1): read missing; 0 ok; 2 not run (2 read-only)",
+            .source = "tools.read{path='missing'} text(load('k')) text(lines('a.txt'))",
+            .text = "nil\n\n[tool error: read]\nmissing: no such file\n" ++
+                "summary: call 1 failed (line 1): read missing; 1 ok (1 read-only); 0 not run",
         },
         .{
             .source = "local t = {path='a.txt', lines=1, zz=1} return select(2, " ++
@@ -1149,39 +1189,96 @@ test "codemode helpers: fmt, signature and contract" {
     try expect_cases(&.{
         .{ .source = "return fmt('%d-%s', 1, 'a')", .text = "1-a" },
         .{
+            .source = "return signature('plan')",
+            .text = "plan{title:string, steps:(string|{title:string, accept?:string[], needs?:integer[], task?:string, scout_skip?:string})[], summary?} -> {plan:integer, starts:{step, run?|error?}[], text}: creates the plan and starts a worker on each step with task (each start has its own result). plan{step:integer, state?, brief?} -> {text}: changes a step (state=\"done\" is refused: close{}). plan{} -> {text}: shows it. plan=ID: another plan." ++
+                "\nAs data (fields, required ones, return modes): contract(\"plan\").",
+        },
+        .{
+            .source = "return contract('plan')",
+            .text =
+            \\plan args 1 (helper check): {title, summary?, steps, plan?}
+            \\plan args 2 (helper check): {step, state?, brief?, who?, needs?, uses?, accept?, notes?, skills?, plan?}
+            \\plan args 3 (helper check): {plan?}
+            \\plan returns: unknown (signature("plan") describes it)
+            ,
+        },
+        .{
             .source = "return signature('pick')",
-            .text = helpers.PICK_USAGE ++ " -> {items, shown, total?, truncated, path?, text}",
+            .text =
+            \\pick(r, fields:string[], max?:integer (200)) -> {items (each: the fields asked, plus path and line when the item has them), shown, total? (r's when known), truncated (r's truncated/more/partial, or true when max cut), path? (r's), text (one "path:line field=value" row each)}: a bounded projection of a structured result's items (or a list of item tables, or one record such as tests{}'s result as one row). A field no item has raises with the valid ones. Debug loop: locate evidence (where{}, refs{}, read_lines{}), state a hypothesis, make the smallest fix, check{} and tests{}, then review git{}.
+            \\As data (fields, required ones, return modes): contract("pick").
+            ,
         },
         .{
             .source = "return signature('replace_all')",
-            .text = "replace_all{find, with, glob or paths, regex?, expect?, dry?, kinds?} -> " ++
-                "{total, files, written, text}",
+            .text =
+            \\replace_all{find:string, with:string, glob?:string | paths?:string[], regex?:boolean (with: %1 or $1 captures; $$ is a $), expect?:integer, dry?:boolean, kinds?:string[] ("code", "comment", "string": only matches in that syntax, by the tree-sitter node or a line heuristic; the text says how many were skipped)} -> {total, files={{path, count, line, preview}}, written, text}. Claims the changed files (a file held by another run fails before any write), then writes each with tools.write; expect fails before any write when the total differs; dry only previews. A refactor that also adds an import or a declaration: edit_files.
+            ,
         },
         .{
             .source = "return signature('edit_files')",
-            .text = "edit_files{paths or glob, steps, expect?, dry?} -> " ++
-                "{total, files, missing, written, text}",
+            .text =
+            \\edit_files{paths?:string[] | glob?:string, steps:({find, with, regex?, kinds?} (as replace_all) | {insert, after?|before? (a regex), last?, unless? (a regex: no insert when it matches)} | {delete (a regex: each line that matches)})[], expect?:integer, dry?:boolean} -> {total, files={{path, replaced, inserted, deleted, line, preview}}, missing, steps, written, text}. For one change repeated in several files (a call replaced, plus the line it needs, such as an import): one call reads each file once, applies the steps in order and writes it once. An insert runs only where a find step replaced, and not when the file has that line already. expect counts the replacements; nothing is written when it differs or another run holds a file. Limit: an insert is a whole line after (or before) the statement of the first match (last=true: the last; no regex: the top of the file); a file without a match is not changed and is listed in missing.
+            \\local r = tools.grep({pattern="old_call(", path="src", literal=true}, {structured=true})
+            \\text(edit_files{paths=r.paths, steps={{find="old_call(", with="new_call("}, {insert="import new_lib", after="^import ", last=true}}})
+            ,
         },
         .{
             .source = "return signature('check')",
-            .text = "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items",
+            .text =
+            \\check{paths?:string[]} -> 3 values, not a table: local ok, report, items = check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the enclosing definition of an error; source: the checker or language server); diagnostics do not raise.
+            \\As data (fields, required ones, return modes): contract("check").
+            ,
         },
         .{
             .source = "return signature('tests')",
-            .text = "tests{packages?, names?, seconds?} -> " ++
-                "{ok, passed, failed, failures, leaks, log, text, ...}",
+            .text =
+            \\tests{packages?:string[], names?:string[], seconds?:integer} -> {ok, passed, failed, skipped, cached, uncounted? (packages that passed without printing a count), timed_out, exit_code (exit), log, text, failures:{name, pkg, path, line, message (the first error; a test's other errors follow as "(+N more errors: line L: ...)"), log_excerpt, frames:{path, line, col?, symbol?, signature?, text?}[] (symbol: the enclosing definition), body?, commit?}[], leaks:{name, pkg, path, line, kind, bytes}[], error?, stack? (a timeout: the stuck process)}; the project runner (checks.json). text: the summary, then the failures in fx2 rows per file of the top frame (line,test,message,in?,last_change?,code). body: the test proc of the first 3 failures; commit: the last commit of the file of the top frame.
+            \\As data (fields, required ones, return modes): contract("tests").
+            ,
         },
         .{
             .source = "return signature('headless')",
-            .text = "headless{scripts?, seconds?} -> {ok, results, failures, log, text, ...}",
+            .text =
+            \\headless{scripts?:string[], seconds?:integer} -> tests{} fields plus results:{script, ok, step, line, expected, got, screenshot}[].
+            \\As data (fields, required ones, return modes): contract("headless").
+            ,
         },
         .{
-            .source = "return signature('read')",
-            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+            .source = "return signature('worker_start')",
+            .text =
+            \\worker_start{task:string, name?, model?, effort?:"off"|"minimal"|"low"|"medium"|"high"|"xhigh" (wins over a model :suffix), plan?:integer, step?:integer, worktree?:boolean, of?, agent?, metadata?, scout_skip?:string (nonempty justification for known-target, non-source or other justified work instead of exploration; mandatory unless executable receiver-local scout recipes are provided), scout?:{{path?,paths?,queries?,run?,view?,pattern?,symbol?,mode?,depth?,offset?,limit?,json?,watch?}|{path,text}} (1..4 explicit scopes, 8 KiB input, 24 KiB framed handoff; queries run only in receiver checkout; pass selected scout to supervisors too), lessons?:string (lessons about-query, ≤512 bytes; the receiver adds its top 3 to its first notice as data; does not replace scout/scout_skip), ...} -> 2 values, not a table: local id, out = worker_start{...}. id:string (the run id), out:string. A failed start raises. No skills field: inherit only user-selected skills as dormant authorization; metadata or a brief cannot authorize new skills. In a git checkout it gets its own worktree (branch ymir/<id>) unless worktree=false or of= (a reviewer works in your tree).
+            \\As data (fields, required ones, return modes): contract("worker_start").
+            ,
         },
         .{
-            .source = "return signature('tools.read')",
-            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+            .source = "return signature('await')",
+            .text = "await is gone: call tools directly; independent calls already run in parallel.",
+        },
+        .{
+            .source = "return signature('read'):match('^[^\\n]+'):match('^[^|]+')",
+            .text = "tools.read(args:{limit?:integer, offset?:integer, path:string}, " ++
+                "options?:{structured?:boolean}) -> string (default) ",
+        },
+        .{
+            .source = "return signature('tools.read'):match('contract%(\"tools%.read\"%)')",
+            .text = "contract(\"tools.read\")",
+        },
+        .{
+            .source = "return signature('async.read') == signature('tools.read')",
+            .text = "true",
+        },
+        .{
+            .source = "return tostring(contract('fmt'))",
+            .text =
+            \\fmt args: unknown (signature("fmt") describes them)
+            \\fmt returns: unknown (signature("fmt") describes it)
+            ,
+        },
+        .{
+            .source = "return tostring(contract('db'))",
+            .text = "db args (helper check; required: unknown): {name, sql, args, limit, schema}\n" ++
+                "db returns: unknown (signature(\"db\") describes it)",
         },
         .{
             .source = "return select(2, pcall(signature, 5))",
@@ -1195,19 +1292,19 @@ test "codemode helpers: fmt, signature and contract" {
                 "effects.",
         },
         .{
-            .source = "local c = contract('tail') return c.kind..' '..table.concat(c.fields, " ++
-                "',')..' '..tostring(c.positional)",
+            .source = "local c = contract('tail') return c.kind..' '..table.concat(c.args.variants[1].fields, ',')..' '..tostring(c.args.lenient)",
             .text = "helper path,n,match,regex false",
         },
         .{
-            .source = "local c = contract('lines') return c.kind..' '..#c.fields..' " ++
-                "'..tostring(c.positional)",
-            .text = "helper 0 true",
+            .source = "return tostring(contract('lines'))",
+            .text =
+            \\lines args: unknown (signature("lines") describes them)
+            \\lines returns: unknown (signature("lines") describes it)
+            ,
         },
         .{
-            .source = "local c = contract('read') return c.kind..' '..c.name..' " ++
-                "'..table.concat(c.fields, ',')..' '..table.concat(c.required, ',')",
-            .text = "tool tools.read offset,path path",
+            .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.args.variants[1].fields, ',')..' '..table.concat(c.args.variants[1].required, ',')",
+            .text = "tool read limit,offset,path path",
         },
         .{
             .source = "return select(2, pcall(contract))",
@@ -1220,38 +1317,44 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
     try expect_cases(&.{
         // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
         .{
-            .source = "return signature('async.read')",
-            .text = "tools.read{offset?:integer, path:string}: Read a file.",
-        },
-        .{
             .source = "return select(2, pcall(signature, 'tools.nope'))",
             .text = "unknown tool: nope; ALL_TOOLS lists available tool names and TOOL_CATALOG " ++
                 "has their schemas. This is a runtime discovery miss; do not replay earlier " ++
                 "effects.",
         },
-        .{ .source = "return signature('tools.pick') == signature('pick')", .text = "true" },
-        .{ .source = "return contract('tools.pick').name", .text = "pick" },
-        .{ .source = "return contract('tools.check').kind", .text = "tool" },
+        .{ .source = "return signature('tools.pick') == signature('pick')", .text = "false" },
         .{
-            .source = "return type(wait_mail)..' '..select(2, pcall(contract, 'wait_mail'))",
-            .text = "nil contract: unknown tool or helper wait_mail; " ++
-                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+            .source = "return select(2, pcall(contract, 'tools.pick'))",
+            .text = "contract: unknown tool tools.pick; ALL_TOOLS lists the tools",
         },
         .{
-            .source = "return type(wait_workers)..' '..select(2, pcall(contract, 'wait_workers'))",
-            .text = "nil contract: unknown tool or helper wait_workers; " ++
-                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+            .source = "return contract('tools.check').kind",
+            .text = "tool",
         },
         .{
-            .source = "return type(step_done)..' '..select(2, pcall(contract, 'step_done'))",
-            .text = "nil contract: unknown tool or helper step_done; " ++
-                "ALL_TOOLS lists the tools, signature(NAME) the helpers",
+            .source = "return signature('async.pick') == signature('tools.pick')",
+            .text = "true",
         },
         .{
-            .source = "return select(2, pcall(signature, 'async.pick'))",
-            .text = "unknown tool: pick; ALL_TOOLS lists available tool names and " ++
-                "TOOL_CATALOG has their schemas. This is a runtime discovery miss; do " ++
-                "not replay earlier effects.",
+            .source = "return tostring(contract('wait_mail'))",
+            .text =
+            \\wait_mail args: unknown (signature("wait_mail") describes them)
+            \\wait_mail returns: unknown (signature("wait_mail") describes it)
+            ,
+        },
+        .{
+            .source = "return tostring(contract('wait_workers'))",
+            .text =
+            \\wait_workers args (helper check): {ids?, seconds?}
+            \\wait_workers returns map (always): {[id]={id, state, status, text, phase?, reason?, next?, since?, verdict?, verdict_by?, report?, result?}}
+            ,
+        },
+        .{
+            .source = "return tostring(contract('step_done'))",
+            .text =
+            \\step_done args (helper check): {step, plan?, brief?, checks?}
+            \\step_done returns values (always): state:table {ended, plan, next_step?, next_owner?}, text:string
+            ,
         },
         // A value that is no string shows as tostring gives it.
         .{
@@ -1268,6 +1371,13 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
                 "worker_start{model=\"provider/id\"} refuses an unknown id and names the " ++
                 "connected ones. This is a runtime discovery miss; do not replay earlier effects.",
         },
+        .{
+            .source = "return tostring(contract('read').args.strict) .. ' ' .. " ++
+                "tostring(contract('tools.read').args.strict) .. ' ' .. " ++
+                "tostring(contract('async.read').args.strict) .. ' ' .. " ++
+                "tostring(contract('probe').args.strict)",
+            .text = "false false false true",
+        },
         // contract has its own miss texts.
         .{
             .source = "return select(2, pcall(contract, 'nope'))",
@@ -1278,10 +1388,8 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
             .source = "return select(2, pcall(contract, 'async.nope'))",
             .text = "contract: unknown tool tools.nope; ALL_TOOLS lists the tools",
         },
-        // A contract's text is the signature.
         .{
-            .source = "return tostring(contract('read')) == signature('read') and " ++
-                "tostring(contract('tail')) == signature('tail')",
+            .source = "return tostring(contract('read')) == tostring(contract('tools.read')) and tostring(contract('read')) ~= signature('read')",
             .text = "true",
         },
     });
@@ -1292,6 +1400,16 @@ const CHECK_MISS = "\n\n[outcome] line 1: check failed (expected ok)";
 
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
+        .{
+            .source = "pcall(tests, {})\nheadless{}",
+            .text = "[tool error: test_run]\ntest_run: the project has no headless runner " ++
+                "in .ymir/checks.json: run the project's own test command with bash. " ++
+                "A runner can be added there (formats: tap, junit, lines, headless, " ++
+                "cargo, gotest, odin, pytest).\nsummary: call 2 failed (line 2): " ++
+                "test_run command; 0 ok; 0 not run\ncalls[1]{n,status,tool,arg:raw}:" ++
+                "\n  1,failed,test_run,command",
+            .calls = "",
+        },
         .{
             .source = "local ok, t, items = check{paths={'a.zig'}} " ++
                 "return tostring(ok)..' '..t..' '..#items",
@@ -1322,7 +1440,7 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .source = "return select(2, pcall(tests, {}))",
             .text = "test_run: the project has no tests runner in .ymir/checks.json: run the " ++
                 "project's own test command with bash. A runner can be added there (formats: " ++
-                "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
+                "tap, junit, lines, headless, cargo, gotest, odin, pytest).",
         },
         .{
             .source = "return select(2, pcall(gate, {}))",
@@ -1334,7 +1452,7 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .source = "return select(2, pcall(headless, {}))",
             .text = "test_run: the project has no headless runner in .ymir/checks.json: run the " ++
                 "project's own test command with bash. A runner can be added there (formats: " ++
-                "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
+                "tap, junit, lines, headless, cargo, gotest, odin, pytest).",
         },
     });
 }
@@ -1486,8 +1604,10 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
             .text = "tail: path is required; fields: path, n, match, regex",
         },
         .{
-            .source = "return select(2, pcall(tail, {path=5}))",
-            .text = "tail: path is a file path",
+            .source = "return select(2, pcall(tail, {path={}}))",
+            .text = "tail: no such file: table\n[exit 2 · 3 ms]",
+            .calls = "bash {\"command\":\"[ -f 'table' ] || { echo \\\"no such file: " ++
+                "\\\"'table'; exit 2; }; awk 'END{print NR}' 'table' && tail -n 30 'table'\"}\n",
         },
         // a key one edit from a field that is not given is taken as that field
         .{
@@ -1688,7 +1808,7 @@ test "codemode helpers: workers help matches the reference" {
     );
     const reference = @embedFile("testdata/workers_help.txt");
     const expected = try std.mem.replaceOwned(u8, arena, reference, "\n", "");
-    try testing.expectEqualStrings(expected, result.text);
+    try testing.expectEqualStrings(try arena.print("{s}{s}", .{ expected, "\nAs data (fields, required ones, return modes): contract(\"workers\")." }), result.text);
 }
 
 test "codemode helpers: the coordination helpers bind through the interface passed in" {
@@ -1709,6 +1829,13 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "claim",
         "worker",
         "workers",
+        "worker_activity",
+        "brief_of",
+        "worker_start",
+        "plan_create",
+        "decision",
+        "step_done",
+        "wait_workers",
         "done",
         "decide",
         "decisions",
@@ -1725,8 +1852,20 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         // msg is a tool of the fake: it serves the helper (below).
         if (std.mem.eql(u8, name, "msg")) continue;
         var fake: Fake = .{ .arena = arena };
-        // A valid db request reaches the binding, not the missing-SQL check.
-        const args = if (std.mem.eql(u8, name, "db")) "{schema=true}" else "{}";
+        // Valid requests reach the binding, not the missing-field checks.
+        const helper = helpers.helper_of(name).?;
+        const args = switch (helper) {
+            .db => "{schema=true}",
+            .start => "{task='build it'}",
+            .review => "{verdict='approve'}",
+            .query => "{from='runs'}",
+            .brief_of => "{id='w0'}",
+            .worker_start => "{task='build it'}",
+            .plan_create => "{title='parity',steps={'one'}}",
+            .decision => "{what='x',why='x',evidence='x'}",
+            .step_done => "{step=1}",
+            else => "{}",
+        };
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
         const result = try codemode.run(
             testing.allocator,
@@ -1791,6 +1930,83 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             "it\",\"worktree\":false}",
         desk.seen,
     );
+}
+
+test "codemode helpers: worker look checks its arguments and returns data or raises" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var desk: Desk = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena };
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
+        .{
+            .source = "local r = worker_activity{minutes=1}; assert(#r.workers == 0); return r",
+            .text = "No running or sleeping workers.",
+            .seen = "worker_activity {\"minutes\":1}",
+        },
+        .{
+            .source = "return select(2, pcall(brief_of, 'w0'))",
+            .text = "worker: no worker w0",
+            .seen = "brief_of {\"id\":\"w0\"}",
+        },
+        .{
+            .source = "return select(2, pcall(brief_of, {}))",
+            .text = "brief_of: id is required; fields: id",
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(worker_activity, {zz=1}))",
+            .text = "worker_activity: unknown field zz; fields: id, minutes",
+            .seen = "",
+        },
+    };
+    for (cases) |case| {
+        desk.seen = "";
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), case.source, .{
+            .stop = &stop,
+            .coordination = desk.coordination(),
+        });
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expectEqualStrings(case.seen, desk.seen);
+    }
+}
+
+test "codemode helpers: the plan verbs check the form before calling coordination" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var desk: Desk = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena };
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 = "" }{
+        .{
+            .source = "local id, t = plan_create{title='parity', steps={'one'}}; " ++
+                "assert(id == 1); return t",
+            .text = "P1 \"parity\" (open, 0/1 done)\n  [>] 1 one",
+            .seen = "plan_create {\"steps\":[\"one\"],\"title\":\"parity\"}",
+        },
+        .{
+            .source = "return select(2, pcall(decision, {result='x'}))",
+            .text = "decision: what is required; why is required; evidence is required; " ++
+                "fields: what, why, evidence, result, step, plan",
+        },
+        .{
+            .source = "return select(2, pcall(decision, {id=1, what='x'}))",
+            .text = "decision: unknown field what; result is required; fields: id, result, plan",
+        },
+    };
+    for (cases) |case| {
+        desk.seen = "";
+        const result = try codemode.run(testing.allocator, arena, fake.catalog(), case.source, .{
+            .stop = &stop,
+            .coordination = desk.coordination(),
+        });
+        // The trace also shows the plan verb, independently of its returned values.
+        const body = result.text[0 .. std.mem.find(u8, result.text, "\n\ntrace[") orelse result.text.len];
+        try testing.expectEqualStrings(case.text, body);
+        try testing.expectEqualStrings(case.seen, desk.seen);
+    }
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
@@ -1917,7 +2133,7 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
         },
         .{
             .source = "return select(2, pcall(stacks, 0))",
-            .text = "stacks: pid is a process id",
+            .text = "stacks: pid 0 is not a running process this agent started",
             .calls = "",
         },
     });
@@ -2076,6 +2292,53 @@ test "codemode helpers: git case 43 reads one private repository through public 
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
     }
+}
+
+test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -q --allow-empty -m init",
+    );
+    try testing.expect(!init.failed);
+    var workspace: @import("trace.zig").Workspace = .{ .io = testing.io, .root = root };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{ .stop = &stop, .files = workspace.files() };
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    const queries = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(git({})); text(git_data({}).text)",
+        options,
+    );
+    try testing.expect(std.mem.startsWith(u8, queries.text, "main @ "));
+    try testing.expect(std.mem.endsWith(u8, queries.text, "check: clean"));
+    try testing.expect(std.mem.find(u8, queries.text, "\ntrace[") == null);
+    try testing.expectEqual(2, fake.results.items.len);
+
+    const mixed = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(git({}))\ntext(tools.bash({command='printf shell'}, {structured=true}).output)",
+        options,
+    );
+    try testing.expect(std.mem.endsWith(
+        u8,
+        mixed.text,
+        "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,bash,ok,-\n" ++
+            "net: no file changed\nverified: none in this run",
+    ));
+    try testing.expectEqual(4, fake.results.items.len);
 }
 
 test "codemode helpers: git files bounds commit file lists" {

@@ -655,6 +655,33 @@ fn window(text: []const u8, at: usize) []const u8 {
     return text[from..@min(text.len, at + 120)];
 }
 
+test "codemode summary counts the outline of structured grep hits" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"src/main.zig":"fn value() void {}\n"}
+    , .{});
+    const path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
+    const got = try run_case(arena, fixture.object,
+        \\tools.read{path='missing'}
+        \\local g = tools.grep({pattern='value', path='src'}, {structured=true})
+        \\text(type(g.items))
+    , path_env);
+    try testing.expect(got.is_error);
+    try testing.expect(std.mem.startsWith(u8, got.text, "table\n\n[tool error: read]\n"));
+    try testing.expect(std.mem.find(u8, got.text, "; 2 ok (2 read-only); 0 not run") != null);
+    const no_outline = try run_case(arena, fixture.object,
+        \\tools.grep({pattern='absent', path='src'}, {structured=true})
+        \\tools.grep({pattern='value', path='src', body=true}, {structured=true})
+        \\tools.read{path='missing'}
+    , path_env);
+    try testing.expect(no_outline.is_error);
+    try testing.expect(std.mem.find(u8, no_outline.text, "summary: call 3 failed (line 3)") != null);
+    try testing.expect(std.mem.find(u8, no_outline.text, "; 2 ok (2 read-only); 0 not run") != null);
+}
+
 test "codemode text golden: each case gives the recorded provider text and is_error" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');

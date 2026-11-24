@@ -352,7 +352,7 @@ fn dispatch(
         .plan => coordinator.plan(arena, try parse(PlanArgs, arena, args_json)),
         .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
         .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
-        .msg => coordinator.msg(arena, try parse(MsgArgs, arena, args_json)),
+        .msg => coordinator.dispatch_msg(arena, args_json),
         .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
         .query => query_module.run(
             coordinator.query_place(),
@@ -513,6 +513,30 @@ const StartArgs = struct {
     lessons: []const u8 = "",
 };
 
+pub const WorkerStartOptions = struct {
+    strategy: run_module.Strategy = .one_for_all,
+    restart: run_module.Restart = .transient,
+    priority: i32 = 0,
+};
+
+/// Worker starts through codemode can leave the run unnamed outside a plan.
+pub fn worker_start(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args_json: []const u8,
+    options: WorkerStartOptions,
+) Allocator.Error!Result {
+    const args = parse(StartArgs, arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = "worker: the arguments are not JSON", .failed = true },
+    };
+    return coordinator.start_with_options(arena, args, options) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Refused => .{ .text = coordinator.last_refusal, .failed = true },
+        else => .{ .text = try arena.print("worker start failed: {t}", .{err}), .failed = true },
+    };
+}
+
 fn new_id(coordinator: *Coordinator, buffer: *[19]u8) []const u8 {
     coordinator.counter += 1;
     var hasher: std.hash.Wyhash = .init(coordinator.seed);
@@ -557,6 +581,15 @@ fn start_effort(value: std.json.Value) error{BadEffort}!?Thinking {
 }
 
 fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError!Result {
+    return coordinator.start_with_options(arena, args, null);
+}
+
+fn start_with_options(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    args: StartArgs,
+    options: ?WorkerStartOptions,
+) CallError!Result {
     const explicit = start_effort(args.effort) catch return .{
         .text = EFFORT_ERROR,
         .failed = true,
@@ -572,7 +605,7 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         args.task,
         " \t\r\n",
     ).len == 0) return coordinator.refuse(arena, "worker start: the task is empty", .{});
-    if (args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
+    if (options == null and args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
         return coordinator.refuse(
             arena,
             "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}",
@@ -617,6 +650,9 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         .worktree = args.worktree orelse (base != null),
         .worktree_base = base orelse "",
         .group = args.group,
+        .strategy = if (options) |extra| extra.strategy else .one_for_all,
+        .restart = if (options) |extra| extra.restart else .transient,
+        .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
         .agent = if (args.of.len != 0) .reviewer else .worker,
         .plan = if (args.step != 0) coordinator.caller.plan else 0,
@@ -666,7 +702,19 @@ fn check_start_step(
     if (n > current.steps.len) return "there is no such step";
     const step = current.steps[n - 1];
     if (planner.ended(step.state)) return "the step already ended";
-    if (current.waits_for(n) != 0) return "the step still needs other steps";
+    const waiting = current.waits_for(n);
+    if (waiting != 0) {
+        var response: std.ArrayList(u8) = .empty;
+        try response.print(arena, "step {d} needs step [", .{n});
+        var separator: []const u8 = "";
+        for (step.needs) |need| {
+            if (waiting & (@as(u32, 1) << @intCast(need)) == 0) continue;
+            try response.print(arena, "{s}{d}", .{ separator, need });
+            separator = ", ";
+        }
+        try response.appendSlice(arena, "] to end first");
+        return response.items;
+    }
     if (name.*.len == 0) name.* = step.title;
     return null;
 }
@@ -741,7 +789,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
         };
         coordinator.caller.plan = id;
-        return coordinator.start_steps(arena, id, args.steps);
+        return coordinator.start_steps(arena, id, args.summary, args.steps);
     }
     const id = coordinator.caller.plan;
     if (id == 0) return coordinator.refuse(
@@ -797,14 +845,45 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
 }
 
 const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
+fn write_plan_outline(out: *std.Io.Writer, plan_row: planner.Plan, summary: []const u8) std.Io.Writer.Error!void {
+    var done: u32 = 0;
+    for (plan_row.steps) |step| done += @intFromBool(planner.ended(step.state));
+    try out.print("P{d} {f} ({t}, {d}/{d} done)", .{
+        plan_row.id, std.json.fmt(plan_row.title, .{}), plan_row.state, done, plan_row.steps.len,
+    });
+    const clean = std.mem.trim(u8, summary, " \t\r\n");
+    if (clean.len > 0) try out.print("\n  {s}", .{clean});
+    for (plan_row.steps) |step| {
+        const mark: u8 = switch (step.state) {
+            .todo => ' ',
+            .active => '>',
+            .done => 'x',
+            .skipped => '-',
+            .blocked => '!',
+        };
+        try out.print("\n  [{c}] {d} {s}", .{ mark, step.n, step.title });
+        if (step.who.len > 0) try out.print(" · {s}", .{step.who});
+        for (step.needs, 0..) |need, index| {
+            try out.print("{s}{d}", .{ if (index == 0) " · needs " else ", ", need });
+        }
+        if (step.criteria.len > 0) {
+            var passed: u32 = 0;
+            for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
+            try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
+        }
+    }
+}
+
 fn start_steps(
     coordinator: *Coordinator,
     arena: Allocator,
     id: i64,
+    summary: []const u8,
     steps: []const StepArg,
 ) CallError!Result {
     var text: std.Io.Writer.Allocating = .init(arena);
-    try text.writer.print("created P{d} with {d} steps", .{ id, steps.len });
+    const created = (try planner.load(coordinator.planner_db, arena, id)) orelse return coordinator.refuse(arena, "plan: no plan P{d}.", .{id});
+    try write_plan_outline(&text.writer, created, summary);
     var items: [planner.PLAN_STEPS_MAX]PlanStart = undefined;
     var len: u32 = 0;
     for (steps, 1..) |input, index| {
@@ -906,6 +985,36 @@ const MsgArgs = struct {
     urgent: bool = false,
 };
 
+fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
+    const input = try parse(std.json.Value, arena, args_json);
+    const Action = enum { read };
+    if (input == .object) {
+        if (input.object.get("action")) |action| {
+            if (action == .string and std.meta.stringToEnum(Action, action.string) == .read) {
+                if (input.object.count() != 1) return error.UnknownField;
+                return coordinator.read_inbox(arena);
+            }
+        }
+    }
+    return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+}
+
+/// Take only the caller's unread mail. An oracle can take only the questions it handles.
+fn read_inbox(coordinator: *Coordinator, arena: Allocator) CallError!Result {
+    const caller = coordinator.caller;
+    const mails = if (caller.role == .oracle)
+        try db_module.oracle_take(coordinator.db, arena, caller.id, caller.session, db_module.ROWS_MAX)
+    else
+        try db_module.mail_take(coordinator.db, arena, caller.id, db_module.ROWS_MAX);
+    if (mails.len == 0) return .{ .text = "No unread messages." };
+    var text: std.Io.Writer.Allocating = .init(arena);
+    for (mails, 0..) |*mail, index| {
+        if (index > 0) try text.writer.writeAll("\n\n");
+        try mail.write_prompt(&text.writer);
+    }
+    return .{ .text = text.written() };
+}
+
 fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
     var to = args.to;
     var asked: ?Call = null;
@@ -916,7 +1025,8 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
             coordinator.db,
             arena,
             args.reply,
-        )) orelse return coordinator.refuse(arena, "no call {d}", .{args.reply});
+            coordinator.caller.id,
+        )) orelse return coordinator.refuse(arena, "msg reply: no message #{d} of yours", .{args.reply});
         if (approval_like(asked.?.text)) return coordinator.refuse(
             arena,
             MSG_APPROVAL_REFUSED,
@@ -1069,11 +1179,14 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
 
 const Call = struct { sender: []const u8, text: []const u8 };
 
-/// The call row `call_id`: who asked and what.
-fn call_of(db: db_module.Db, arena: Allocator, call_id: i64) db_module.Error!?Call {
-    var statement = try db.prepare("SELECT sender, text FROM mail WHERE id = ?1 AND call = 1");
+/// The call row `call_id`, if it belongs to the caller: who asked and what.
+fn call_of(db: db_module.Db, arena: Allocator, call_id: i64, recipient: []const u8) db_module.Error!?Call {
+    var statement = try db.prepare(
+        "SELECT sender, text FROM mail WHERE id = ?1 AND call = 1 AND recipient = ?2",
+    );
     defer statement.finalize();
     try statement.bind_int(1, call_id);
+    try statement.bind_text(2, recipient);
     if (!try statement.step()) return null;
     return .{
         .sender = try arena.dupe(u8, statement.column_text(0)),
@@ -1239,12 +1352,12 @@ pub const CoordCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const coord: *CoordCatalog = @ptrCast(@alignCast(context));
         const tool = std.meta.stringToEnum(Name, name) orelse {
-            const id = try coord.inner.start(name, args_json, structured, stop);
+            const id = try coord.inner.start_with(name, args_json, options, stop);
             std.debug.assert(@backingInt(id) & COORD_BIT == 0);
             return id;
         };

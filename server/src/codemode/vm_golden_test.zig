@@ -114,9 +114,10 @@ const Fake = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
@@ -205,9 +206,13 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
                     "\",\"report\":\"the report\\nline " ++
                     "2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}",
             },
-        .plan => if (has(args, "\"title\""))
-            .{ .text = "plan P7", .details_json = "{\"plan\":7}" }
-        else if (has(args, "\"state\""))
+        .plan => if (has(args, "\"title\"")) plan: {
+            if (!has(args, "\"steps\"")) break :plan .{
+                .text = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).",
+                .failed = true,
+            };
+            break :plan .{ .text = "plan P7", .details_json = "{\"plan\":7}" };
+        } else if (has(args, "\"state\""))
             .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"plan\":7}" }
         else
             .{ .text = "plan P7: t\n  1. s · open" },
@@ -672,6 +677,7 @@ const FILES_FAILED = [_]struct { []const u8, []const u8 }{
     .{ "gone", "gone.txt: no such file" },
     .{ "e.txt", "e.txt: read failed" },
     .{ "missing", "missing: no such file" },
+    .{ "[exit 0 · 3 ms]", "no such file" },
 };
 
 /// The lines of one raw page of the fake: small, so a case reads more than one page.

@@ -382,6 +382,10 @@ fn ipairs_fn_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value
     return ret2(ev, vals[1], v);
 }
 
+pub const IPAIRS_TEXT_ERROR =
+    "ipairs got text, not a table: tools.NAME returns text; loop with for l in " ++
+    "string.lines(s) do ... end, or take tools.NAME(args,{structured=true}).items";
+
 fn lib_ipairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const t = arg(args, 0);
@@ -392,8 +396,7 @@ fn lib_ipairs(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
         ),
         .string => return eval.throw_at_caller(
             ev,
-            "ipairs got text, not a table: tools.NAME returns text; loop with for l in " ++
-                "string.lines(s) do ... end, or take tools.NAME(args,{structured=true}).items",
+            IPAIRS_TEXT_ERROR,
         ),
         .function => {
             const step = try builtin(ev, "for iterator", ipairs_fn_step);

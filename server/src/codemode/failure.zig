@@ -74,6 +74,9 @@ pub const Stmt = struct {
     binds: u32 = 0,
     /// The names it reads, with the bodies of the script functions it calls.
     reads: []const u32 = &.{},
+    /// Bindings the statement defines, assigns, or changes through an index.
+    writes: []const u32 = &.{},
+    bindings_complete: bool = true,
 };
 
 /// A name the analysis follows: a local's VarId, or a global's NameId with GLOBAL_BIT.
@@ -82,7 +85,7 @@ pub const GLOBAL_BIT: u32 = 1 << 31;
 /// The most nodes the walk of one statement visits, with the bodies of the functions it calls;
 /// past it the statement counts as one with effects.
 pub const WALK_NODES_MAX: u32 = 1 << 16;
-/// The most names one statement records as read; past it the rest are not recorded.
+/// The most bindings of each kind a statement records. Past this limit, recovery stops.
 pub const READS_MAX: u32 = 256;
 
 /// Global functions of the base library and of the codemode globals that only compute.
@@ -111,6 +114,7 @@ pub const Call = struct {
     failed: bool,
     /// A call without effects: counted, not listed.
     read: bool = false,
+    outline_read: bool = false,
     /// The index of its top-level statement.
     stmt: u32 = 0,
     /// The run of its top-level statement, counted from 0 (a goto runs a statement again).
@@ -192,6 +196,8 @@ const Walk = struct {
     stack: std.ArrayList(Item) = .empty,
     walked: std.ArrayList(u32) = .empty,
     reads: std.ArrayList(u32) = .empty,
+    writes: std.ArrayList(u32) = .empty,
+    bindings_complete: bool = true,
     visits: u32 = 0,
     effect: Effect = .none,
 
@@ -262,6 +268,8 @@ const Walk = struct {
         walk.stack.clearRetainingCapacity();
         walk.walked.clearRetainingCapacity();
         walk.reads.clearRetainingCapacity();
+        walk.writes.clearRetainingCapacity();
+        walk.bindings_complete = true;
         walk.visits = 0;
         walk.effect = .none;
         const ast = walk.ast;
@@ -290,6 +298,8 @@ const Walk = struct {
         }
         st.effect = walk.effect;
         st.reads = try walk.arena.dupe(u32, walk.reads.items);
+        st.writes = try walk.arena.dupe(u32, walk.writes.items);
+        st.bindings_complete = walk.bindings_complete;
     }
 
     fn visit(walk: *Walk, item: Item) Allocator.Error!void {
@@ -297,10 +307,13 @@ const Walk = struct {
         const node = ast.full(item.node);
         switch (node.kind) {
             .function => if (!walk.bound.isSet(item.node)) try walk.body(@intCast(node.v)),
-            .local_function => {},
+            .local_decl, .local_function => {
+                for (ast.span_ids(node.vars)) |name| try walk.binding(&walk.writes, name);
+                try walk.push_list(node.list, item.proto);
+            },
             .local, .upvalue, .global => {
                 const name = walk.name_of(node, item.proto);
-                if (name != 0) try walk.read(name);
+                try walk.binding(&walk.reads, name);
                 if (node.kind == .global and node.a != 0) try walk.push(node.a, item.proto);
             },
             .call => {
@@ -317,10 +330,13 @@ const Walk = struct {
             .assign => {
                 // A plain name it assigns is written, not read.
                 for (ast.span_ids(node.list2)) |target| {
-                    const kind = ast.nodes.items(.kind)[target];
-                    if (kind == .local or kind == .upvalue) continue;
-                    if (kind == .global and ast.full(target).a == 0) continue;
-                    try walk.push(target, item.proto);
+                    const name = walk.name_of(ast.full(target), item.proto);
+                    if (name != 0) {
+                        try walk.binding(&walk.writes, name);
+                    } else {
+                        try walk.mutation(target, item.proto);
+                        try walk.push(target, item.proto);
+                    }
                 }
                 try walk.push_list(node.list, item.proto);
             },
@@ -448,12 +464,27 @@ const Walk = struct {
         for (walk.ast.span_ids(span)) |child| try walk.push(child, proto);
     }
 
-    fn read(walk: *Walk, name: u32) Allocator.Error!void {
-        if (walk.reads.items.len >= READS_MAX) return;
-        for (walk.reads.items) |seen| {
+    fn binding(walk: *Walk, names: *std.ArrayList(u32), name: u32) Allocator.Error!void {
+        if (name == 0) return;
+        for (names.items) |seen| {
             if (seen == name) return;
         }
-        try walk.reads.append(walk.arena, name);
+        if (names.items.len >= READS_MAX) {
+            walk.bindings_complete = false;
+            return;
+        }
+        try names.append(walk.arena, name);
+    }
+
+    /// An indexed assignment changes the binding at the base of the index chain.
+    fn mutation(walk: *Walk, target: u32, proto: u32) Allocator.Error!void {
+        var base = target;
+        for (0..WALK_NODES_MAX) |_| {
+            const node = walk.ast.full(base);
+            if (node.kind != .index) return walk.binding(&walk.writes, walk.name_of(node, proto));
+            base = node.a;
+        }
+        walk.bindings_complete = false;
     }
 
     fn note(walk: *Walk, effect: Effect) void {
@@ -572,11 +603,19 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     assert(f.failed <= f.calls.len);
     var ok: usize = 0;
     var ok_reads: usize = 0;
-    for (f.calls) |c| {
+    var outlines: usize = 0;
+    var outlines_before_failure: usize = 0;
+    for (f.calls, 1..) |c, number| {
         if (c.failed) continue;
         ok += 1;
         if (c.read) ok_reads += 1;
+        if (c.outline_read) {
+            outlines += 1;
+            if (number < f.failed) outlines_before_failure += 1;
+        }
     }
+    ok += outlines;
+    ok_reads += outlines;
     var not_run_reads: usize = 0;
     for (f.not_run) |st| {
         if (st.effect != .write) not_run_reads += 1;
@@ -584,15 +623,17 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     try w.writeAll("summary: ");
     if (f.failed > 0) {
         const c = f.calls[f.failed - 1];
-        try w.print("call {d} failed (line {d}): {s}", .{ f.failed, f.stopped, c.name });
+        const number = f.failed + outlines_before_failure;
+        try w.print("call {d} failed (line {d}): {s}", .{ number, f.stopped, c.name });
         if (c.what.len > 0) {
             try w.writeByte(' ');
             try model_text.raw(w, c.what);
         }
     } else {
+        const calls = f.calls.len + outlines;
         try w.print(
             "the script failed at line {d} after {d} {s}",
-            .{ f.stopped, f.calls.len, plural(f.calls.len, "call", "calls") },
+            .{ f.stopped, calls, plural(calls, "call", "calls") },
         );
     }
     try w.print("; {d} ok", .{ok});
@@ -607,10 +648,13 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
         const k = @min(rows, CALLS_SHOWN);
         try w.print("\ncalls[{d}]{{n,status,tool,arg:raw}}:", .{k});
         var n: usize = 0;
+        var number: usize = 0;
         for (f.calls, 0..) |c, i| {
+            number += 1;
+            defer number += @intFromBool(c.outline_read and !c.failed);
             if (!listed(f, i) or n == k) continue;
             n += 1;
-            try w.print("\n  {d},", .{i + 1});
+            try w.print("\n  {d},", .{number});
             try model_text.cell(w, if (c.failed) "failed" else "ok");
             try w.writeByte(',');
             try model_text.cell(w, c.name);

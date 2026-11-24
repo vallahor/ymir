@@ -2254,6 +2254,72 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
+test "agent core: streamed codemode guide starts from the first script's tree" {
+    const ShellScript = struct {
+        dir: std.Io.Dir,
+        streamed: bool,
+
+        fn schemas(_: *anyopaque) []const types.ToolSchema {
+            return &TestTools.SCHEMAS_CODEMODE;
+        }
+
+        fn run(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: tools_module.Call,
+            _: *const std.atomic.Value(bool),
+        ) tools_module.Result {
+            const script: *@This() = @ptrCast(@alignCast(context));
+            script.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "an effect" }) catch
+                return .{ .text = "could not write new.txt", .is_error = true };
+            return .{ .text = "shell result", .streamed = script.streamed };
+        }
+    };
+    for ([_]bool{ true, false }) |streamed| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        // The parent checkout ignores the test folder. Track changes in its own tree.
+        const git = std.process.run(testing.allocator, testing.io, .{
+            .argv = &.{ "git", "-C", root, "init", "-q" },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        }) catch return error.SkipZigTest;
+        defer testing.allocator.free(git.stdout);
+        defer testing.allocator.free(git.stderr);
+        try testing.expect(git.term.success());
+        var h: Harness = undefined;
+        try h.start(&.{
+            .{ .recorded = one_call("c1", "codemode", "{\\\"code\\\":\\\"shell\\\"}") },
+            .{ .script = .{ .text = "done" } },
+        }, false);
+        defer h.close();
+        h.native.config.parts.cwd = root;
+        var script: ShellScript = .{ .dir = tmp.dir, .streamed = streamed };
+        h.native.tools = .{ .context = &script, .vtable = &.{
+            .schemas = ShellScript.schemas,
+            .lane = TestTools.lane,
+            .run = ShellScript.run,
+        } };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "run a script" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(2, h.server.bodies.items.len);
+        const body = h.server.bodies.items[1];
+        const guide = if (streamed)
+            "[ymir guide] No change yet. Next: the remaining reads in one call."
+        else
+            "[ymir guide] Changed since the last verification: files a command changed.";
+        try testing.expect(std.mem.find(u8, body, "shell result") != null);
+        if (std.mem.find(u8, body, guide) == null) {
+            std.debug.print("streamed={}: expected {s} in {s}\n", .{ streamed, guide, body });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 /// A script catalog with no tools: a codemode run under it calls only helpers.
 const EmptyCatalog = struct {
     const Catalog = @import("../codemode/catalog.zig");
@@ -2265,7 +2331,7 @@ const EmptyCatalog = struct {
         _: *anyopaque,
         _: []const u8,
         _: []const u8,
-        _: bool,
+        _: Catalog.StartOptions,
         _: *const std.atomic.Value(bool),
     ) Catalog.StartError!Catalog.CallId {
         return error.UnknownTool;
@@ -2438,7 +2504,7 @@ const StreamProof = struct {
         context: *anyopaque,
         _: []const u8,
         _: []const u8,
-        _: bool,
+        _: Catalog.StartOptions,
         _: *const std.atomic.Value(bool),
     ) Catalog.StartError!Catalog.CallId {
         const proof: *StreamProof = @ptrCast(@alignCast(context));
@@ -4825,6 +4891,65 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
     defer reopened.close();
     try testing.expect(!reopened.wants_step());
     try testing.expectEqual(2, reopened.turns);
+}
+
+test "runner restart delivers a saved worker completion once to the parent provider" {
+    const worker_db = @import("../workers/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var h: Harness = undefined;
+    try h.start(&.{.{ .script = .{ .text = "received" } }}, false);
+    defer h.close();
+    var before = seam.FakeAgent.init(gpa);
+    defer before.deinit();
+    var options: Runner.Options = .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = before.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    };
+    const parent = "sup:s_test";
+    const notice = "[ymir_worker completed] **worker** (runId `yw_saved`, exit 0)";
+    {
+        var runner = try Runner.open(gpa, io, &out.writer, options);
+        defer runner.close();
+        _ = try worker_db.mail_send(runner.project_db, .{
+            .sender = worker_db.SENDER_YMIR,
+            .recipient = parent,
+            .text = notice,
+        }, h.clock.clock().wall_ms());
+        try testing.expectEqual(1, try worker_db.mail_unread(runner.project_db, parent));
+    }
+    options.agent = h.native.agent();
+    var runner = try Runner.open(gpa, io, &out.writer, options);
+    defer runner.close();
+    try runner.mail_watch();
+    try testing.expect(runner.busy());
+    for (0..10_000) |_| {
+        if (runner.waits_for_agent()) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            runner.agent_woke();
+        }
+        if (!runner.wants_step()) break;
+        try runner.step();
+    }
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, try worker_db.mail_unread(runner.project_db, parent));
+    h.clock.advance_ns(std.time.ns_per_s);
+    try runner.mail_watch();
+    try testing.expect(!runner.busy());
+    try h.finish();
+    try testing.expectEqual(1, h.server.bodies.items.len);
+    try testing.expectEqual(1, std.mem.count(u8, h.server.bodies.items[0], notice));
 }
 
 /// A log in memory: row `n` is `rows[n - 1]`.

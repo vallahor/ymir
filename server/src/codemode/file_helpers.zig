@@ -38,7 +38,7 @@ pub fn over_whole(arena: Allocator, path: []const u8, size: usize) Allocator.Err
 }
 
 pub const REPLACE_USAGE =
-    \\replace_all{find="old", with="new", glob="src/**/*.zig" or glob={"src/**/*.zig","docs/**/*.md"} or paths={...}, regex=false, expect=N, dry=false, kinds={"code"} (or "comment", "string")}
+    \\replace_all{find="old", with="new", glob="src/**/*.odin" or glob={"src/**/*.odin","docs/**/*.md"} or paths={...}, regex=false, expect=N, dry=false, kinds={"code"} (or "comment", "string")}
 ;
 pub const EDIT_FILES_USAGE =
     \\edit_files{paths={"a.txt","b.txt"} or glob="src/**/*.ts", steps={{find="old(", with="new(", regex=false, kinds={"code"}}, {insert="import new_lib", after="^import ", last=true}, {delete="^import old_lib$"}}, expect=N, dry=false}
@@ -636,12 +636,18 @@ fn glob_paths(
 fn listed_paths(
     arena: Allocator,
     paths: JsonValue,
-    name: []const u8,
+    comptime name: []const u8,
     usage: []const u8,
     list: *std.ArrayList([]const u8),
 ) Allocator.Error!?Outcome {
+    const is_replace = comptime std.mem.eql(u8, name, "replace_all");
     switch (paths) {
         .array => |a| for (a.items, 1..) |item, i| {
+            if (is_replace and item != .string) return try fail(
+                arena,
+                "replace_all: {s} is outside the project (use a relative path inside it)",
+                .{try text_of(arena, item)},
+            );
             if (item != .string) return try fail(
                 arena,
                 "{s}: paths item {d} is {s}, not a path; {s}",
@@ -656,7 +662,11 @@ fn listed_paths(
             }
             std.mem.sort([]const u8, list.items, {}, less_than);
         },
-        .string => return try fail(
+        .string => return if (is_replace) try fail(
+            arena,
+            "{s}",
+            .{@import("../lua/lib.zig").IPAIRS_TEXT_ERROR},
+        ) else try fail(
             arena,
             "{s}: paths is text, not a list: take tools.grep(args,{{structured=true}}).items; {s}",
             .{ name, usage },

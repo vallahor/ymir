@@ -73,9 +73,10 @@ const Fake = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         const fake: *Fake = @ptrCast(@alignCast(context));
         const call = try fake.gpa.print("{s} {s}", .{ name, args_json });
         errdefer fake.gpa.free(call);
@@ -310,7 +311,10 @@ test "codemode: ALL_TOOLS and TOOL_CATALOG describe the catalog; an unknown tool
         // A tool the script may not call: its signature says why.
         .{ .source = "return signature('tools.plan')", .text = "plan: plan is a direct call only" },
         // Case 56: read is listed here. A miss still has no position or excerpt.
-        .{ .source = "return signature('read')", .text = "tools.read{...}" },
+        .{
+            .source = "return signature('read'):match('^[^|]+')",
+            .text = "tools.read(args:unknown, options?:{structured?:boolean}) -> string (default) ",
+        },
         .{
             .source = "signature('nope')",
             .text = "[script error]\nunknown tool: nope; ALL_TOOLS lists available tool names " ++
@@ -511,11 +515,13 @@ test "codemode: discovery follows the helper binding in the tools table" {
     try testing.expectEqualStrings("true", r.result.text);
     try r.go("return signature('tools.check')", r.opts());
     try testing.expectEqualStrings(
-        "check{paths={\"src/a.zig\"}} -> ok:boolean, text:string, items",
+        "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the enclosing definition of an error; source: the checker or language server); diagnostics do not raise.",
         r.result.text,
     );
-    try r.go("return contract('tools.check').name..' '..contract('tools.wait').name", r.opts());
-    try testing.expectEqualStrings("check wait", r.result.text);
+    try r.go("return select(2, pcall(contract, 'tools.check'))", r.opts());
+    try testing.expectEqualStrings("contract: unknown tool tools.check; ALL_TOOLS lists the tools", r.result.text);
+    try r.go("return contract('tools.wait').name..' '..contract('tools.wait').kind", r.opts());
+    try testing.expectEqualStrings("wait tool", r.result.text);
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
@@ -544,7 +550,7 @@ test "codemode: tools.mcp__ymir__NAME and tools.ymir__NAME give the tool NAME" {
     try testing.expectEqualStrings("plan: plan is a direct call only", r.result.text);
 }
 
-test "codemode: await is an unknown name" {
+test "codemode: await is not callable but discovery explains its removal" {
     var r: Run = .init();
     defer r.deinit();
     // A call of await fails as the call of any unknown global: the hint names the near names.
@@ -557,17 +563,12 @@ test "codemode: await is an unknown name" {
         \\hint: there is no await; the closest: wait, claim, git. signature(name) shows a call's fields.
         \\>    1 | await(1)
     , r.result.text);
-    // signature gives the text of any unknown name, with this name in it.
-    const arena = r.arena.allocator();
-    try r.go("return select(2, pcall(signature, 'zzzzz'))", r.opts());
-    const unknown = try std.mem.replaceOwned(u8, arena, r.result.text, "zzzzz", "await");
-    try r.go("return select(2, pcall(signature, 'await'))", r.opts());
+    try r.go("return signature('await')", r.opts());
+    try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
-        "unknown tool: await; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
-            "schemas. This is a runtime discovery miss; do not replay earlier effects.",
+        "await is gone: call tools directly; independent calls already run in parallel.",
         r.result.text,
     );
-    try testing.expectEqualStrings(unknown, r.result.text);
 }
 
 test "codemode: a plain failure raises, pcall catches it, the report names the tool and the calls" {
@@ -602,12 +603,46 @@ test "codemode: a failed structured call raises its tool error; a structured bas
         \\local b = tools.bash({command="t", fail=true}, {structured=true})
         \\print(b.exit)
         \\local g = tools.read({path="x", fail=true}, {structured=true})
-        \\print("not reached")
+        \\print("not reached", g)
     , r.opts());
     errdefer std.debug.print("{s}\n", .{r.result.text});
     try testing.expect(r.result.failed);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "1\n\n[tool error: read]\n"));
     try testing.expect(std.mem.find(u8, r.result.text, "not reached") == null);
+    try testing.expectEqual(2, r.result.nested.len);
+    for (r.result.nested) |call| try testing.expect(call.structured);
+}
+
+test "codemode: failed calls include the note for an ignored field" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &.{.{
+        .name = "read",
+        .description = "",
+        .schema_json =
+        \\{"type":"object","properties":{"path":{"type":"string"},"fail":{"type":"boolean"}}}
+        ,
+        .effect = .read,
+        .strict = true,
+    }};
+    try r.go(
+        \\local ok, err = pcall(tools.read, {path="x", fail=true, colour="red"})
+        \\assert(not ok)
+        \\print(err)
+        \\tools.read({path="y", fail=true, colour="blue"}, {structured=true})
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        \\read {"fail":true,"path":"x"}
+        \\(ignored unknown field colour; fields: fail, path)
+        \\
+        \\[tool error: read]
+        \\read {"fail":true,"path":"y"}
+        \\(ignored unknown field colour; fields: fail, path)
+        \\summary: call 2 failed (line 4): read y; 0 ok; 0 not run
+        \\calls[1]{n,status,tool,arg:raw}:
+        \\  1,failed,read,x
+    , r.result.text);
 }
 
 test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
@@ -637,6 +672,8 @@ test "codemode: after an outcome stop only the statements that hold always=true 
     try testing.expect(std.mem.find(u8, r.fake.calls.items[1], "restored") != null);
     try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n" ++
         "line 1: bash failed (expected ok); tools.write{path=\"skipped\"} not run"));
+    try testing.expect(std.mem.find(u8, r.result.text, "1 ok; 1 not run") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "not_run[1]") != null);
 }
 
 test "codemode: a read outcome field handles the failure; expect fail and any" {
@@ -1381,6 +1418,12 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
         "write {\"path\":\"a.txt\",\"content\":\"new x\\n\"}",
         r.fake.calls.items[2],
     );
+    try r.go("text(select(2, pcall(replace_all, {expect='1'})))", r.opts());
+    try testing.expectEqualStrings(
+        "replace_all: expect is \"ok\", \"fail\" or \"any\", not \"1\"",
+        r.result.text,
+    );
+    try testing.expectEqual(4, r.fake.calls.items.len);
     // A helper error raises; the bad table names the usage.
     try r.go("edit_files{paths={'a.txt'}}", r.opts());
     try testing.expect(r.result.failed);
@@ -1534,7 +1577,7 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
     const tools = tool.tools();
     var observed: Observed = .{};
     defer observed.lines.deinit(testing.allocator);
-    const args = "{\"code\":\"tools.read{path='a'}\\n" ++ WRITE_LINE ++
+    const args = "{\"code\":\"tools.read({path='a'}, {structured=true})\\n" ++ WRITE_LINE ++
         "local n = 1\\nprint(n)\\n\"}";
     stream_in_pieces(tools, "o2", args);
     // Nothing reaches the observer before the call runs: the call's item has not started.
@@ -1548,8 +1591,11 @@ test "codemode stream on: the calls that ran while the arguments streamed reach 
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1", result.text);
     try testing.expectEqual(@as(usize, 2), r.fake.calls.items.len);
+    try testing.expectEqual(2, result.nested.len);
+    try testing.expect(result.nested[0].structured);
+    try testing.expect(!result.nested[1].structured);
     try testing.expectEqualStrings(
-        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} []\n" ++
+        "start 1 read {\"path\":\"a\"}\nend 1 read {\"path\":\"a\"} [{\"n\":1}]\n" ++
             "start 2 write {\"content\":\"x\",\"path\":\"b.txt\"}\n" ++
             "end 2 write {\"content\":\"x\",\"path\":\"b.txt\"} [{\"n\":1}]\n",
         observed.lines.items,
@@ -1916,6 +1962,68 @@ test "codemode streamed run: an unread failure stops before a later statement wi
         "line 1: bash failed (expected ok); tools.write{path='b.txt', content='x'} not run"));
 }
 
+test "codemode streamed run: keep the first read error and run only independent reads" {
+    var r: Run = .init();
+    defer r.deinit();
+    const first = "local unused, bad = 1, tools.read{path='first', fail=true}\n";
+    const source = first ++
+        \\local dependent = tools.read{path=bad}
+        \\text("dependent", dependent)
+        \\text(tools.read{path='independent'})
+        \\tools.read{path='second', fail=true}
+        \\text("still running")
+        \\tools.write{path='blocked'}
+        \\tools.read{path='later'}
+    ;
+    // The parser needs the token after the failed statement to run it in the first piece.
+    var pieces: Pieces = .{
+        .text = source,
+        .ends = &.{ first.len + "local ".len, source.len },
+        .fake = &r.fake,
+    };
+    var stream: codemode.Streamed = undefined;
+    const arena = r.arena.allocator();
+    try codemode.stream_run(
+        testing.allocator,
+        arena,
+        r.fake.catalog(),
+        pieces.source(),
+        r.opts(),
+        null,
+        &stream,
+    );
+    const result = try codemode.stream_report(&stream, arena, source);
+    try testing.expect(result.failed);
+    try testing.expectEqual(@as(usize, 1), pieces.calls_seen[1]);
+    try testing.expectEqual(@as(usize, 3), r.fake.calls.items.len);
+    try testing.expect(std.mem.find(u8, r.fake.calls.items[2], "\"path\":\"second\"") != null);
+    try testing.expectEqualStrings(try arena.print(
+        \\read {{"path":"independent"}}
+        \\still running
+        \\
+        \\[tool error: read]
+        \\{s}
+        \\summary: call 1 failed (line 1): read first; 1 ok (1 read-only); 3 not run (2 read-only)
+        \\calls[1]{{n,status,tool,arg:raw}}:
+        \\  3,failed,read,second
+        \\not_run[1]{{line,code:raw}}:
+        \\  7,tools.write{{path='blocked'}}
+    , .{r.fake.calls.items[0]}), result.text);
+}
+
+test "codemode: a read error also blocks an effect in a metamethod" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local t = setmetatable({}, {__index = function() tools.write{path='hidden'} end})
+        \\tools.read{path='first', fail=true}
+        \\text(t.x)
+    , r.opts());
+    try testing.expect(r.result.failed);
+    try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[tool error: read]\n"));
+}
+
 test "codemode: same_args leaves out expect, always and nulls, and compares numbers by value" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -2241,9 +2349,10 @@ const Disk = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         _ = stop;
         const disk: *Disk = @ptrCast(@alignCast(context));
         const failure = disk.apply(name, args_json) catch return error.OutOfMemory;
@@ -2723,7 +2832,7 @@ const Searches = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        _: bool,
+        _: catalog_module.StartOptions,
         _: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const searches: *Searches = @ptrCast(@alignCast(context));

@@ -93,7 +93,7 @@ pub fn format_names(
     parsers: []const checks_config.Parser,
 ) Allocator.Error![]const u8 {
     var extra: std.ArrayList([]const u8) = .empty;
-    try extra.appendSlice(arena, &.{ "cargo", "gotest", "odin", "pytest", "zig" });
+    try extra.appendSlice(arena, &.{ "cargo", "gotest", "odin", "pytest" });
     for (parsers) |parser| {
         const known = for (extra.items) |name| {
             if (std.mem.eql(u8, name, parser.name)) break true;
@@ -101,7 +101,7 @@ pub fn format_names(
         if (!known) try extra.append(arena, parser.name);
     }
     std.mem.sort([]const u8, extra.items, {}, less_than);
-    assert(extra.items.len >= 5);
+    assert(extra.items.len >= 4);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, "tap, junit, lines, headless");
     for (extra.items) |name| try out.print(arena, ", {s}", .{name});
@@ -637,7 +637,7 @@ test "lua parsers: a user's parser is a format, wins over a bundled one, never o
     };
     try testing.expect(std.mem.find(u8, try format_names(arena, &parsers), "mine") != null);
     try testing.expectEqualStrings(
-        "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig",
+        "tap, junit, lines, headless, cargo, gotest, odin, pytest",
         try format_names(arena, &.{}),
     );
     const mine = try parse(arena, &parsers, "mine", "GOOD a\nBAD b\n", .{});

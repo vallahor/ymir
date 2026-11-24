@@ -350,12 +350,12 @@ pub const RewindCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!catalog_module.CallId {
         const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
         const tool = rewind_module.name_of(name) orelse {
-            const id = try overlay.inner.start(name, args, structured, stop);
+            const id = try overlay.inner.start_with(name, args, options, stop);
             assert(@backingInt(id) & OWNER_BIT == 0);
             return id;
         };

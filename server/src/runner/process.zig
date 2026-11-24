@@ -5558,6 +5558,7 @@ const CoordinationRig = struct {
     home: []const u8,
     layout: paths.StateLayout,
     session_id: []const u8,
+    bash: []const u8,
     coordination: Coordination,
 
     /// The coordination of worker run `run_row`.
@@ -5585,6 +5586,7 @@ const CoordinationRig = struct {
             .settings_file = "",
         };
         rig.session_id = run_row.id;
+        rig.bash = "";
         if (!try open_coordination(
             &rig.coordination,
             testing.allocator,
@@ -5623,6 +5625,10 @@ const CoordinationRig = struct {
         const fake = @import("../providers/fake.zig");
         const arena = rig.arena_state.allocator();
         var stack = settings_layers.empty_stack();
+        // The shell test uses a private tree and needs no host sandbox capabilities.
+        if (rig.bash.len > 0) stack.set(.session, .{ .members = &.{
+            .{ .key = "sandbox", .value = "\"off\"" },
+        } });
         const roots: PolicyGate.Roots = .{
             .home = rig.home,
             .project = rig.root,
@@ -5643,7 +5649,7 @@ const CoordinationRig = struct {
             .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
             .spill_run = 1,
             .guard = .{ .kind = .passthrough, .available = false },
-            .bash = "",
+            .bash = rig.bash,
         });
         defer session_tools.deinit(gpa, io);
         var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
@@ -5755,6 +5761,28 @@ test "runner process: store and load share values across scripts in only one ses
     try testing.expectEqualStrings("nil", separate.text);
 }
 
+test "runner process: the nested catalog refuses recursive codemode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const result = try rig.run(
+        \\local args = {code='tools.write{path="recursive.txt", content="ran"}'}
+        \\for _, call in ipairs({tools.codemode, tools.mcp__ymir__codemode}) do
+        \\  local ok, reason = pcall(call, args)
+        \\  text(tostring(ok) .. ': ' .. tostring(reason))
+        \\end
+    );
+    try std.testing.expect(!result.failed);
+    const refusal = "false: codemode: recursive codemode is not supported";
+    try std.testing.expectEqualStrings(refusal ++ "\n" ++ refusal, result.text);
+    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.access(
+        std.testing.io,
+        "root/recursive.txt",
+        .{},
+    ));
+}
+
 test "runner process: streamed cleanup after an uncaught error runs once" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -5785,6 +5813,42 @@ test "runner process: streamed cleanup after an uncaught error runs once" {
         .limited(16),
     );
     try testing.expectEqualStrings("1", restored);
+}
+
+test "runner process: streamed cleanup bash reports its tree change" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    rig.bash = "/bin/bash";
+    // The test temp dir is inside the build tree, which git ignores. Give the fixture
+    // its own repo so the print sees its files.
+    const script =
+        \\tools.bash({command='exit 3'}, {structured=true})
+        \\tools.bash{command='echo skipped > skipped.txt'}
+        \\tools.bash{command='echo c >> cleanup.txt', always=true}
+    ;
+    var output: [2]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&.{ "tools.bash{command='git init -q'}", script }, &output);
+    if (output[0].failed) return error.SkipZigTest;
+    const stopped = output[1];
+    errdefer std.debug.print("codemode output:\n{s}\n", .{stopped.text});
+    try testing.expect(stopped.failed);
+    try testing.expect(std.mem.find(u8, stopped.text, "\n  3,bash,ok,tree changed\n") != null);
+    try testing.expect(std.mem.find(u8, stopped.text, "\ntree: changed by the bash or MCP calls at line 3\n") != null);
+    try testing.expectError(error.FileNotFound, rig.tmp.dir.access(
+        testing.io,
+        "root/skipped.txt",
+        .{},
+    ));
+    const cleanup = try rig.tmp.dir.readFileAlloc(
+        testing.io,
+        "root/cleanup.txt",
+        rig.arena_state.allocator(),
+        .limited(16),
+    );
+    try testing.expectEqualStrings("c\n", cleanup);
 }
 
 test "runner process: streamed outcome stop skips the next write and runs cleanup" {
@@ -5892,6 +5956,13 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
         "s_1",
         null,
     );
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_9", .name = "checker", .state = .running },
+        "s_1",
+        null,
+    );
     const asked = try worker_db.mail_send(
         db,
         .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true },
@@ -5900,7 +5971,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
 
     const SCRIPT =
         \\local a = msg{text='hello'}
-        \\local b = msg{to='yw_9', text='why?', call=true}
+        \\local b = msg{to='checker', text='why?', call=true}
         \\local c = msg{reply=ASKED, text='project.db'}
         \\local _, e = pcall(msg, {to='yw_9'})
         \\return a.text .. '|' .. b.text .. '|' .. c.state .. ' ' .. c.text .. '|' .. tostring(e)
@@ -5916,7 +5987,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued " ++
-        "reply 4 queued to yw_2|msg: text is required: msg{to=\"yw_...\", text=\"...\"}" ++
+        "reply 4 queued to yw_2|msg: text is required; fields: to, text, call, reply, urgent" ++
         comptime trace_tail(
             4,
             "  1,msg,ok,-\n  2,msg,ok,-\n  3,msg,ok,-\n  4,msg,failed,-",
@@ -5936,6 +6007,59 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("yw_2", reply.recipient);
     try testing.expectEqualStrings("project.db", reply.text);
+}
+
+test "runner process: native msg reads only the caller's unread mail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_1", .text = "first" }, 1);
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_3", .recipient = "yw_1", .text = "second" }, 2);
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_3", .text = "other" }, 3);
+    const output = try rig.run(
+        \\assert(tools.msg{action='read'} == '#1 from yw_2:\nfirst\n\n#2 from yw_3:\nsecond')
+        \\assert(tools.msg{action='read'} == 'No unread messages.')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqual(1, try worker_db.mail_unread(db, "yw_3"));
+}
+
+test "runner process: msg refuses unresolved recipients and foreign replies in codemode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    const asked = try worker_db.mail_send(
+        db,
+        .{ .sender = "yw_2", .recipient = "yw_3", .text = "which db?", .call = true },
+        1,
+    );
+    try testing.expectEqual(1, asked);
+    const output = try rig.run(
+        \\local function refused(args, want)
+        \\  local ok, line = pcall(msg, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\local way = [[ ("supervisor", parent(), a live worker's id or name, "*" or an array of these)]]
+        \\refused({text='hello'}, 'msg: nobody to send as "supervisor"'..way)
+        \\refused({text='hello', call=true}, 'msg: nobody to call as "supervisor"'..way)
+        \\refused({text='hello', to='x'}, 'msg: nobody to send as "x"'..way)
+        \\refused({text='hello', reply=1}, 'msg reply: no message #1 of yours')
+        \\refused({text='hello', reply=2}, 'msg reply: no message #2 of yours')
+        \\refused({text={}}, 'msg: the arguments are not JSON')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqual(0, try worker_db.mail_unread(db, "x"));
+    var reply = try worker_db.reply_take(db, testing.allocator, asked);
+    defer if (reply) |*mail| mail.deinit(testing.allocator);
+    try testing.expect(reply == null);
 }
 
 test "runner process: plan{}, start{}, review{} and close{} in a worker's codemode call keep a plan; a reviewer starts no workers" {
@@ -5972,7 +6096,9 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     // state. Approve does not close. Step 2 is the worker's own work. A failing command is no
     // check: the refusal names the open criteria. A passing one checks the one open criterion.
     try testing.expectEqualStrings(
-        \\1|created P1 with 2 steps|P1 "ship" (open)
+        \\1|P1 "ship" (open, 0/2 done)
+        \\  [>] 1 build · 0/1 criteria passed
+        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open)
         \\  1 build [active]  0/1 criteria passed
         \\  2 test [todo]  0/2 criteria passed
         \\|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
@@ -5987,6 +6113,48 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     const refused = try reviewer.run("local _, e = pcall(start, {task='x', name='y'}) return e");
     try testing.expectEqualStrings("start refused: a reviewer starts no workers; it reviews and " ++
         "reports" ++ comptime trace_tail(1, "  1,start,failed,-"), refused.text);
+}
+
+test "runner process: plan helper names missing plans before it changes selection" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const result = try rig.run(
+        \\assert(tostring(plan{}) == 'This project has no open plan.')
+        \\local function refuse(call, args, want)
+        \\  local ok, text = pcall(call, args)
+        \\  assert(not ok and text == want, text)
+        \\end
+        \\refuse(plan, {step=1}, 'plan: this project has no open plan (create one).')
+        \\refuse(plan, {plan=3}, 'plan: no plan P3.')
+        \\refuse(close, {step=1}, 'plan: this project has no open plan (create one).')
+        \\refuse(close, {step=1, plan=3}, 'plan: no plan P3.')
+        \\refuse(review, {verdict='approve', text=''}, 'plan: entry text is empty')
+        \\refuse(review, {verdict='approve', plan=3, text=''}, 'plan: no plan P3.')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    try testing.expectEqual(0, rig.coordination.coordinator.caller.plan);
+}
+
+test "runner process: plan accepts string steps and names unfinished dependencies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const created = try rig.run(
+        "local p = plan{title='short', plan=3, " ++
+            "steps={'one', {title='two', needs={1}, task='check', scout_skip='no files'}}}; " ++
+            "assert(p.plan == 1 and p.starts[1].step == 2); return p.text",
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{created.text});
+    try testing.expect(!created.failed);
+    try testing.expectEqualStrings("P1 \"short\" (open, 0/2 done)\n  [>] 1 one\n" ++
+        "  [ ] 2 two · needs 1\nstep 2: worker: not started: step 2 needs step [1] to end first" ++
+        comptime trace_tail(1, "  1,plan,ok,-"), created.text);
 }
 
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
@@ -6089,6 +6257,7 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
         \\local all = query{from='runs'}
         \\local done = query{from='runs', where={state='done'}, select='id'}
         \\local steps = query{from='steps', select={'plan.title', 'n'}}
+        \\assert(tostring(q) == q.text and #q.text > 0, 'query text')
         \\return table.concat({m.id, m.state, p.id, #c, c[1].name, c[1].plan, c[1].step,
         \\  #s, s[1].id, q.count, tostring(q.more), #q.rows, all.count, tostring(all.more),
         \\  done.rows[1].id, steps.count}, '|')
@@ -6099,6 +6268,51 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     // query reads the session tree, including siblings, then applies its filters.
     const expected = "yw_1|running|yw_p|1|fixer|1|2|1|yw_s|1|true|1|4|false|yw_s|0";
     try testing.expect(std.mem.startsWith(u8, output.text, expected));
+}
+
+test "runner process: coordination refuses invalid close, worker and wait fields" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local function refused(helper, args, want)
+        \\  local ok, line = pcall(helper, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\refused(close, {step={}}, [[close: step= is required (close acts on one step): close{step=N, checks={{n=1, pass=true}}}]])
+        \\refused(worker, {}, 'worker: id is required; fields: id, cancel, model, effort, brief')
+        \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
+        \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, effort, brief')
+        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, seconds')
+        \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
+        \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
+}
+
+test "runner process: worker filters give the reason for an invalid tree or state" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local function refused(helper, args, want)
+        \\  local ok, line = pcall(helper, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\local tree = 'tree is me (runs you command) or all (your whole session tree)'
+        \\local state = 'state "todo" is one of queued, running, sleeping, done, failed, cancelled, died, live, ended'
+        \\refused(workers, {tree='other', state='todo'}, 'worker find: ' .. tree)
+        \\refused(workers, {state='todo'}, 'worker find: ' .. state)
+        \\refused(worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
+        \\local rows, text = workers{tree='', state=''}
+        \\local default_rows, default_text = workers{}
+        \\assert(#rows == #default_rows and text == default_text)
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
 }
 
 test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
@@ -6149,8 +6363,8 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     // to the host as a request row.
     try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
-        "answer|worker: no worker yw_zz|worker: id is required: " ++
-        "worker{id=\"yw_...\", cancel=true}" ++ comptime trace_tail(
+        "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
+        "id, cancel, model, effort, brief" ++ comptime trace_tail(
         6,
         "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
             "\n  5,worker,failed,-\n  6,worker,failed,-",

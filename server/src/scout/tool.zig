@@ -510,12 +510,12 @@ pub const ScoutCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const scout_catalog: *ScoutCatalog = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, name, NAME)) {
-            const id = try scout_catalog.inner.start(name, args_json, structured, stop);
+            const id = try scout_catalog.inner.start_with(name, args_json, options, stop);
             assert(@backingInt(id) & SCOUT_BIT == 0);
             return id;
         }
@@ -525,7 +525,7 @@ pub const ScoutCatalog = struct {
             slot.result = if (stop.load(.acquire))
                 failure("interrupted")
             else
-                try scout_catalog.scout.call(slot.memory.allocator(), args_json, structured);
+                try scout_catalog.scout.call(slot.memory.allocator(), args_json, options.structured);
             slot.used = true;
             return @fromBackingInt(SCOUT_BIT | @as(u32, @intCast(index)));
         }

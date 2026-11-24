@@ -358,9 +358,12 @@ const Runner = struct {
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
+    failed_read_can_continue: bool = false,
+    kept_read_error: ?KeptReadError = null,
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
+    bash_purpose: catalog_module.BashPurpose = .tool,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
@@ -425,6 +428,19 @@ const Runner = struct {
     always_line: u32 = 0,
     /// The first cleanup error can also be the engine's final error; show it once.
     cleanup_error: []const u8 = "",
+};
+
+/// After a read fails, later reads can run without replacing the original failure.
+const KeptReadError = struct {
+    call: u32,
+    name: []const u8,
+    message: []const u8,
+    tainted: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    ran: std.AutoHashMapUnmanaged(u32, void) = .empty,
+
+    fn taint(kept: *KeptReadError, arena: Allocator, statement: *const failure_module.Stmt) Allocator.Error!void {
+        for (statement.writes) |binding| try kept.tainted.put(arena, binding, {});
+    }
 };
 
 /// The navigation lines one run shows.
@@ -1211,7 +1227,7 @@ fn runner_of(ev: *Eval) *Runner {
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
-    if (runner.options.outcome.contains(.expect)) ev.on_stmt_error = recover_cleanup;
+    ev.on_stmt_error = recover_statement;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
@@ -1259,7 +1275,8 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.tools,
         read_file,
         read_page,
-        tool_error,
+        helper_tool_error,
+        call_helper_bash,
         amend_record,
         runner.catalog_global,
         runner.options.checks,
@@ -1330,10 +1347,11 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const top = runner.helper_depth == 0;
     var form: CallForm = .{};
     const enabled = runner.options.outcome.contains(.expect);
-    const given = if (enabled) try entry_expect(ev, name, args, &form) else args;
+    const given = if (enabled) try entry_expect(ev, name, helper, args, &form) else args;
     var index: ?u32 = null;
     const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
     if (traced) {
+        try refuse_after_read_error(ev, runner);
         if (runner.trace) |*t| {
             index = try t.entry_start(runner.arena, at_of(ev), helper.?);
             t.inner += 1;
@@ -1367,6 +1385,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 fn entry_expect(
     ev: *Eval,
     name: []const u8,
+    helper: ?helpers.Helper,
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
@@ -1378,10 +1397,11 @@ fn entry_expect(
     if (e.kind == .string) {
         const text = value.as_str(&ev.o, e);
         form.expect = std.meta.stringToEnum(Expect, text) orelse {
-            return eval.throw_at_caller(ev, try ev.arena.print(
+            const msg = try ev.arena.print(
                 "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
                 .{ name, text },
-            ));
+            );
+            return if (helper == .replace_all) eval.throw(ev, msg) else eval.throw_at_caller(ev, msg);
         };
         form.explicit = true;
     }
@@ -1476,6 +1496,20 @@ fn entry_failed(ev: *Eval, helper: ?helpers.Helper, out: []const Value) bool {
 fn record_stmt(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     const k = ev.stmt_index;
+    if (runner.kept_read_error) |*kept| {
+        if (k >= runner.statements.len) return refuse_after_read_error(ev, runner);
+        const statement = &runner.statements[k];
+        if (statement.effect == .write or !statement.bindings_complete)
+            return refuse_after_read_error(ev, runner);
+        for (statement.reads) |binding| {
+            if (kept.tainted.contains(binding)) {
+                try kept.taint(runner.arena, statement);
+                ev.skip_stmt = true;
+                return;
+            }
+        }
+        try kept.ran.put(runner.arena, k, {});
+    }
     if (runner.gate_err.len == 0) try statement_gate(runner, k);
     if (runner.gate_err.len > 0) {
         // After an outcome stop only the statements that hold always=true run.
@@ -1499,11 +1533,51 @@ fn record_stmt(ev: *Eval) LuaFailure!void {
     );
 }
 
-/// Keep the first error and admit only later cleanup statements. A stream may not have
-/// the next cleanup in its current batch.
-fn recover_cleanup(ev: *Eval) LuaFailure!bool {
+/// Retain a read failure, or use the separate outcome cleanup path for other failures.
+fn recover_statement(ev: *Eval) LuaFailure!bool {
     const runner = runner_of(ev);
     if (host_stop(runner)) return false;
+    if (runner.gate_err.len == 0 and ev.stmt_index < runner.statements.len) {
+        const statement = &runner.statements[ev.stmt_index];
+        if (statement.bindings_complete and statement.effect != .write) {
+            if (runner.kept_read_error == null) runner.kept_read_error = failed_read(ev, runner);
+            if (runner.kept_read_error) |*kept| {
+                try kept.taint(runner.arena, statement);
+                runner.miss = .{};
+                return true;
+            }
+        }
+    }
+    if (runner.kept_read_error != null) return false;
+    if (!runner.options.outcome.contains(.expect)) return false;
+    return recover_cleanup(ev, runner);
+}
+
+fn failed_read(ev: *const Eval, runner: *const Runner) ?KeptReadError {
+    if (!runner.failed_read_can_continue or ev.err.kind != .string) return null;
+    if (!std.mem.eql(u8, value.as_str(&ev.o, ev.err), runner.failed_err)) return null;
+    var index = runner.calls.items.len;
+    while (index > 0) {
+        index -= 1;
+        const call = runner.calls.items[index];
+        if (call.stmt != ev.stmt_index) break;
+        if (!call.read or !call.failed) continue;
+        if (!std.mem.eql(u8, call.name, runner.failed_tool)) continue;
+        return .{ .call = @intCast(index + 1), .name = runner.failed_tool, .message = runner.failed_err };
+    }
+    return null;
+}
+
+/// Check again at dispatch: a name or a metamethod can resolve to a call with effects.
+fn refuse_after_read_error(ev: *Eval, runner: *const Runner) LuaFailure!void {
+    const kept = runner.kept_read_error orelse return;
+    ev.unsupported = true;
+    return eval.throw(ev, kept.message);
+}
+
+/// Keep the first error and admit only later cleanup statements. A stream may not have
+/// the next cleanup in its current batch.
+fn recover_cleanup(ev: *Eval, runner: *Runner) LuaFailure!bool {
     if (runner.gate_err.len == 0 and !runner.streamed) {
         if (!always_after(runner.statements, ev.stmt_index)) return false;
     }
@@ -1547,6 +1621,20 @@ fn lua_begin_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
 }
 
 const ToolReturn = enum { value, handle };
+
+fn call_helper_bash(
+    ev: *Eval,
+    bash: Value,
+    args: []const Value,
+    purpose: catalog_module.BashPurpose,
+) LuaFailure![]const Value {
+    assert(purpose != .tool);
+    const runner = runner_of(ev);
+    const previous = runner.bash_purpose;
+    runner.bash_purpose = purpose;
+    defer runner.bash_purpose = previous;
+    return eval.call_value(ev, bash, args);
+}
 
 fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFailure![]const Value {
     const runner = runner_of(ev);
@@ -1701,9 +1789,11 @@ const NestedCall = struct {
     run: u32,
     number: u32,
     traced: ?u32,
+    hide_unchanged_trace: bool,
     change: ?u32,
     untimed_from: i64,
     refused: bool,
+    structured: bool,
 };
 
 /// One catalog call of the script or of a helper, taken before the script goes on.
@@ -1741,7 +1831,10 @@ fn begin_nested(
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!NestedCall {
-    if (effect != .read) runner.effect_ran = true;
+    if (effect != .read) {
+        try refuse_after_read_error(ev, runner);
+        runner.effect_ran = true;
+    }
     try eval.check_stop(ev, 0);
     // A steer reaches a running script at its next call: the run stops with its output so far.
     if (runner.options.steered) |steered| {
@@ -1795,9 +1888,12 @@ fn begin_nested(
         .expect = expect,
         .number = number,
         .traced = traced,
+        .hide_unchanged_trace = target == .builtin and target.builtin == .bash and
+            runner.bash_purpose == .git_query,
         .change = change,
         .untimed_from = untimed_from,
         .refused = runner.gate_refused,
+        .structured = structured,
     };
 }
 
@@ -1999,6 +2095,7 @@ fn record_nested(
     if (call.traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
+        if (call.hide_unchanged_trace) t.hide_unchanged(i);
         // A helper's own calls take no expect of the script: their failure is a failure.
         if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
     }
@@ -2024,6 +2121,7 @@ fn record_nested(
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
         .read = read,
+        .outline_read = result.outline_read,
         .stmt = call.stmt,
         .run = call.run,
         .path = call.path,
@@ -2045,6 +2143,7 @@ fn record_nested(
         .text = kept_text,
         .failed = result.failed,
         .refused = call.refused,
+        .structured = call.structured,
         .number = call.number,
         .patch = patch,
     });
@@ -2095,6 +2194,7 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
         .text = try arena.dupe(u8, kept_text),
         .failed = call.failed,
         .refused = call.refused,
+        .structured = call.structured,
         .number = call.number,
         .patch = try arena.dupe(u8, kept_patch),
         .patch_omitted = kept_patch.len < call.patch.len,
@@ -2418,6 +2518,7 @@ fn run_revert(
     targets: []const Revert.Target,
     undone: *Revert.Report,
 ) LuaFailure!void {
+    try refuse_after_read_error(ev, runner);
     var traced: ?u32 = null;
     if (runner.trace) |*t| {
         traced = try t.label_start(runner.arena, at_of(ev), label);
@@ -2493,11 +2594,32 @@ fn revert_value(ev: *Eval, runner: *Runner, undone: *const Revert.Report) LuaFai
     return lib.ret1(ev, helpers.text_result(ev, t));
 }
 
+/// The runner lookup is local. Record its failed command request in the summary only.
+fn helper_tool_error(ev: *Eval, source: helpers.ToolErrorSource, text: []const u8) LuaFailure {
+    if (source == .test_run) {
+        const runner = runner_of(ev);
+        if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
+            runner.arena,
+            .{
+                .name = @tagName(source),
+                .what = "command",
+                .failed = true,
+                .stmt = ev.stmt_index,
+                .run = runner.top_started -| 1,
+            },
+        );
+    }
+    return tool_error(ev, @tagName(source), text);
+}
+
 /// A failed call of the tool `name` ends the run as its tool error, unless pcall catches it.
 fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
     const runner = runner_of(ev);
     runner.failed_tool = try runner.arena.dupe(u8, name);
     runner.failed_err = try runner.arena.dupe(u8, text);
+    // A helper takes its tool result before returning. Its own error does not enter
+    // the direct read recovery path, but the summary still names the failed tool.
+    runner.failed_read_can_continue = runner.helper_depth == 0;
     return eval.throw(ev, text);
 }
 
@@ -2579,7 +2701,7 @@ fn lua_lsp(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
 fn file_helper(
     ev: *Eval,
     args: []const Value,
-    helper: *const fn (
+    comptime helper: *const fn (
         Allocator,
         file_helpers.Files,
         std.json.Value,
@@ -2587,7 +2709,8 @@ fn file_helper(
     usage: []const u8,
 ) LuaFailure![]const Value {
     const fields = lib.arg(args, 0);
-    if (fields.kind != .table) return eval.throw_at_caller(ev, usage);
+    const raise = if (helper == file_helpers.replace_all) eval.throw else eval.throw_at_caller;
+    if (fields.kind != .table) return raise(ev, usage);
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -2596,11 +2719,11 @@ fn file_helper(
         .{},
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return eval.throw_at_caller(ev, usage),
+        else => return raise(ev, usage),
     };
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const outcome = try helper(ev.arena, link.files(), parsed);
-    if (outcome.failed) return eval.throw_at_caller(ev, outcome.text);
+    if (outcome.failed) return raise(ev, outcome.text);
     const result = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json));
     if (result.kind != .table) return lib.ret1(ev, result);
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));
@@ -2633,7 +2756,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         @intCast(ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0].u.i),
     );
     const name = @tagName(helper);
-    var fields = try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
+    var fields = if (helper == .wait_workers)
+        try helpers.wait_workers_fields(ev, lib.arg(args, 0), lib.arg(args, 1))
+    else
+        try helpers.coordination_fields(ev, helper, lib.arg(args, 0));
     if (helper == .wait and fields.kind != .table and fields.kind != .nil) {
         if (fields.kind == .bool) {
             return eval.throw_at_caller(ev, "attempt to index a boolean value (local 'a')");
@@ -2660,7 +2786,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // Without a Coordination interface, the catalog's coordination tool of the same name
     // (a session runner's start, msg, wait, ...) serves the helper, through the gate.
     var call_json = args_json;
-    if (helper == .wait) {
+    const waits = helper == .wait or helper == .wait_workers;
+    if (waits) {
         const cap_ms = runner.options.script_wait_cap_ms;
         if (runner.waited_ms >= cap_ms) {
             const cap_text = try duration_text(ev.arena, cap_ms);
@@ -2683,8 +2810,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try ev.arena.print("{s}: not available in this server yet", .{name}),
         );
     const took_ms = runner.clock.since(untimed_from);
-    if (UNTIMED.has(name)) runner.clock.add_untimed(took_ms);
-    if (helper == .wait) runner.waited_ms += took_ms;
+    if (UNTIMED.has(name) or helper == .wait_workers) runner.clock.add_untimed(took_ms);
+    if (waits) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
@@ -2720,6 +2847,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         if (rows.kind != .nil or payload.kind == .nil) {
             return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
         }
+        if (payload.kind == .table) return lib.ret1(ev, helpers.text_result(ev, payload.u.t));
         return lib.ret1(ev, payload);
     }
     // wait{mail=true} that no mail ended: nil and the text.
@@ -2728,13 +2856,64 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         result.details_json,
         "{\"outcome\":\"timeout\"}",
     )) return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, result.text));
+    if (helper == .brief_of or helper == .worker_activity) {
+        const details = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        return lib.ret1(ev, try helpers.worker_look_result(ev, details));
+    }
+    switch (helper) {
+        .worker_start, .plan_create, .decision, .step_done => {
+            const details = if (result.details_json.len > 0)
+                try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json))
+            else
+                NIL;
+            const first = if (helper == .step_done) details else if (details.kind == .table)
+                value.raw_get_str(&ev.o, details.u.t, switch (helper) {
+                    .worker_start => "run",
+                    .plan_create => "plan",
+                    .decision => "decision",
+                    else => unreachable,
+                })
+            else
+                NIL;
+            // Keep the created plan's id with its steps for the guide's delegation hint.
+            if (helper == .plan_create and first.kind == .int and fields.kind == .table) {
+                const note = try value.new_table(&ev.o, ev.arena, 0, .object);
+                try value.raw_set_str(&ev.o, ev.arena, note, "plan", first);
+                try value.raw_set_str(&ev.o, ev.arena, note, "steps", value.raw_get_str(&ev.o, fields.u.t, "steps"));
+                const note_json = try json.encode(ev, &.{value.table_value(note)});
+                try amend_record(ev, 0, name, note_json, result.text, false);
+            } else if (helper == .worker_start) {
+                try amend_record(ev, 0, name, call_json, result.text, false);
+            }
+            return lib.ret2(ev, first, try value.str_copy(&ev.o, ev.arena, result.text));
+        },
+        else => {},
+    }
     // me() or parent() with no run: nil.
     if (std.mem.eql(u8, result.details_json, "null")) return lib.ret1(ev, NIL);
-    if (result.details_json.len > 0) return lib.ret1(
-        ev,
-        try json.decode(ev, try value.str_copy(&ev.o, ev.arena, result.details_json)),
-    );
+    if (result.details_json.len > 0) {
+        const details = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        if (details.kind == .table and textual(helper)) {
+            return lib.ret1(ev, helpers.text_result(ev, details.u.t));
+        }
+        return lib.ret1(ev, details);
+    }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, result.text));
+}
+
+/// A coordination helper whose result table reads as its text (tostring, text(), the run's
+/// result), as the reference marks it.
+fn textual(helper: helpers.Helper) bool {
+    return switch (helper) {
+        .plan, .start, .close, .review, .msg, .worker, .db, .query, .transcript => true,
+        else => false,
+    };
 }
 
 /// REPORT_FILED and the line of a filed report's result; empty when the details have none.
@@ -3001,10 +3180,10 @@ fn start_catalog(
             return .{ .started = call.id };
         }
     }
-    const id = runner.catalog.start(
+    const id = runner.catalog.start_with(
         name,
         args_json,
-        structured,
+        .{ .structured = structured, .bash_purpose = runner.bash_purpose },
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -3139,7 +3318,7 @@ fn give_result(
     // its exit field.
     const exit_field = form.structured and std.mem.eql(u8, name, "bash") and has_exit(ev, v);
     if (result.failed and form.expect == .ok and !exit_field) {
-        return tool_error(ev, name, result.text);
+        return tool_error(ev, name, text);
     }
     const missed =
         (form.expect == .ok and result.failed) or (form.expect == .fail and !result.failed);
@@ -3274,6 +3453,14 @@ fn always_after(stmts: []const failure_module.Stmt, k: u32) bool {
 /// The end of a run the outcome gate stopped while always=true statements ran: failed with
 /// the gate's text; an error of an always=true statement is a line of the output.
 fn gate_end(runner: *Runner, end: engine.End) Allocator.Error!engine.End {
+    if (runner.kept_read_error) |kept| {
+        if (end == .stopped) return end;
+        runner.failed_tool = kept.name;
+        runner.failed_err = kept.message;
+        runner.err = kept.message;
+        runner.returned = "";
+        return .failed;
+    }
     if (runner.gate_err.len == 0) return end;
     switch (end) {
         .done => {},
@@ -3493,6 +3680,7 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
     }
     // The statement of the failed call; else the one the error names, or the last one with a call.
     if (runner.gate_call > 0 and runner.gate_call <= calls.len) failed = runner.gate_call;
+    if (runner.kept_read_error) |kept| failed = kept.call;
     var at: usize = calls[calls.len - 1].stmt;
     if (failed > 0) {
         at = calls[failed - 1].stmt;
@@ -3509,8 +3697,14 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
         } else try edited.append(runner.arena, call.path);
     }
     var not_run: std.ArrayList(failure_module.Stmt) = .empty;
-    for (stmts[at + 1 ..]) |st| {
-        if (st.effect != .none) try not_run.append(runner.arena, st);
+    for (stmts[at + 1 ..], at + 1..) |st, index| {
+        if (st.effect == .none) continue;
+        if (runner.kept_read_error) |*kept| {
+            if (kept.ran.contains(@intCast(index))) continue;
+        }
+        if (st.always and std.mem.findScalar(u32, runner.top_ran.items, @intCast(index)) != null)
+            continue;
+        try not_run.append(runner.arena, st);
     }
     return .{
         .failed = failed,

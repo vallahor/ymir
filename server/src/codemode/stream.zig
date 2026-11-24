@@ -409,6 +409,7 @@ pub fn finish(
         .text = try arena.dupe(u8, call.text),
         .failed = call.failed,
         .refused = call.refused,
+        .structured = call.structured,
         .number = call.number,
         .patch = try arena.dupe(u8, call.patch),
         .patch_omitted = call.patch_omitted,
