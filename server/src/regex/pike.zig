@@ -32,6 +32,27 @@ pub const Flags = struct {
 pub const Error = error{ BadRegex, ProgramTooBig } || Allocator.Error;
 const ParseError = error{ BadRegex, UnexpectedEof } || Allocator.Error;
 
+/// Why a pattern does not compile: the parse rule it breaks, or a compile limit. The engine
+/// gives no text; the caller words the reason.
+pub const Reason = enum(u8) {
+    /// A token is missing where the parser needs one (an unclosed group).
+    expected_token,
+    /// A count in {n}, {n,}, {,m} or {n,m} that is not a number, is 0, or has n > m.
+    invalid_repetition,
+    /// A token in a place no rule takes (a repetition with nothing before it).
+    invalid_token,
+    /// A NUL, a bad UTF-8 sequence or a BOM past the start.
+    invalid_unicode,
+    too_many_capture_groups,
+    /// The pattern ends inside a construct (an unclosed [ or {, or a trailing \).
+    unexpected_eof,
+    /// Optimize or compile: the program or its class table passes a limit.
+    too_big,
+};
+
+/// The reason of a failed create, and the pattern byte where the parser stopped.
+pub const Diagnostic = struct { reason: Reason = .invalid_token, at: u32 = 0 };
+
 pub const Range = struct { lower: i32, upper: i32 };
 
 // ---------------------------------------------------------------- code points and case
@@ -421,6 +442,8 @@ const Builder = struct {
     t: Tokenizer,
     cur: Token = .{ .kind = .invalid },
     groups: u32 = 0,
+    /// The reason of the last parse error.
+    diagnostic: Diagnostic = .{},
     /// The class being built or optimized (class_node, optimize_class, optimize_alternation).
     edit: ClassEdit = .{},
     /// compile: the class index of each class node (map_all_classes), the program's code
@@ -532,13 +555,19 @@ fn binding_power(kind: TokenKind) u8 {
     };
 }
 
+/// Records why the parse stops at byte at of the pattern; returns the error to raise.
+fn refuse(b: *Builder, reason: Reason, at: usize) error{ BadRegex, UnexpectedEof } {
+    b.diagnostic = .{ .reason = reason, .at = @intCast(@min(at, std.math.maxInt(u32))) };
+    return if (reason == .unexpected_eof) error.UnexpectedEof else error.BadRegex;
+}
+
 fn advance(b: *Builder) ParseError!void {
     b.cur = scan(&b.t);
-    if (b.cur.kind == .invalid) return error.BadRegex;
+    if (b.cur.kind == .invalid) return refuse(b, .invalid_unicode, b.cur.pos);
 }
 
 fn expect(b: *Builder, kind: TokenKind) ParseError!void {
-    if (b.cur.kind != kind) return error.BadRegex;
+    if (b.cur.kind != kind) return refuse(b, .expected_token, b.t.offset);
     try advance(b);
 }
 
@@ -672,7 +701,9 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
         .open_paren => {
             // the group number first: groups count from the outside in
             b.groups += 1;
-            if (b.groups == CAPTURE_GROUPS_MAX) return error.BadRegex;
+            if (b.groups == CAPTURE_GROUPS_MAX) {
+                return refuse(b, .too_many_capture_groups, token.pos);
+            }
             const id = b.groups;
             const inner = try parse_expression(b, 0);
             try expect(b, .close_paren);
@@ -693,8 +724,8 @@ fn null_denotation(b: *Builder, token: Token) ParseError!u32 {
             const right = try alternate_side(b);
             return add(b, .{ .tag = .alternation, .a = NONE, .b = right });
         },
-        .eof => return error.UnexpectedEof,
-        else => return error.BadRegex,
+        .eof => return refuse(b, .unexpected_eof, token.pos),
+        else => return refuse(b, .invalid_token, token.pos),
     }
 }
 
@@ -717,30 +748,36 @@ fn parse_count(text: []const u8) ?i64 {
     return @intCast(@min(value, std.math.maxInt(i64)));
 }
 
-fn repeat_n(b: *Builder, token: Token, left: u32) ParseError!u32 {
-    const text = token.text;
-    var lower: i64 = 0;
-    var upper: i64 = 0;
-    const comma = std.mem.findScalar(u8, text, ',');
-    if (comma == null) { // {N}
-        const exact = parse_count(text) orelse return error.BadRegex;
-        if (exact == 0) return error.BadRegex;
-        lower = exact;
-        upper = exact;
-    } else if (comma.? == 0) { // {,M}
-        upper = parse_count(text[1..]) orelse return error.BadRegex;
-        if (upper == 0) return error.BadRegex;
-        lower = -1;
-    } else if (comma.? == text.len - 1) { // {N,}
-        lower = parse_count(text[0..comma.?]) orelse return error.BadRegex;
-        upper = -1;
-    } else { // {N,M}
-        lower = parse_count(text[0..comma.?]) orelse return error.BadRegex;
-        upper = parse_count(text[comma.? + 1 ..]) orelse return error.BadRegex;
-        if (lower > upper) return error.BadRegex;
-        if (upper == 0) return error.BadRegex;
+const Bounds = struct { lower: i64, upper: i64 };
+
+/// The bounds of a repetition's text (between { and }); -1: no bound. Null: an invalid count.
+fn repeat_bounds(text: []const u8) ?Bounds {
+    const comma = std.mem.findScalar(u8, text, ',') orelse { // {N}
+        const exact = parse_count(text) orelse return null;
+        if (exact == 0) return null;
+        return .{ .lower = exact, .upper = exact };
+    };
+    if (comma == 0) { // {,M}
+        const upper = parse_count(text[1..]) orelse return null;
+        if (upper == 0) return null;
+        return .{ .lower = -1, .upper = upper };
     }
-    return add(b, .{ .tag = .repeat_n, .a = left, .lower = lower, .upper = upper });
+    const lower = parse_count(text[0..comma]) orelse return null;
+    if (comma == text.len - 1) return .{ .lower = lower, .upper = -1 }; // {N,}
+    // {N,M}
+    const upper = parse_count(text[comma + 1 ..]) orelse return null;
+    if (lower > upper) return null;
+    if (upper == 0) return null;
+    return .{ .lower = lower, .upper = upper };
+}
+
+fn repeat_n(b: *Builder, token: Token, left: u32) ParseError!u32 {
+    const bounds = repeat_bounds(token.text) orelse
+        return refuse(b, .invalid_repetition, token.pos);
+    return add(
+        b,
+        .{ .tag = .repeat_n, .a = left, .lower = bounds.lower, .upper = bounds.upper },
+    );
 }
 
 fn left_denotation(b: *Builder, token: Token, left: u32) ParseError!u32 {
@@ -769,8 +806,8 @@ fn left_denotation(b: *Builder, token: Token, left: u32) ParseError!u32 {
         .repeat_one_lazy => .repeat_one_lazy,
         .optional => .optional,
         .optional_lazy => .optional_lazy,
-        .eof => return error.UnexpectedEof,
-        else => return error.BadRegex,
+        .eof => return refuse(b, .unexpected_eof, token.pos),
+        else => return refuse(b, .invalid_token, token.pos),
     };
     return add(b, .{ .tag = tag, .a = left });
 }
@@ -801,7 +838,7 @@ fn parse(b: *Builder, str: []const u8) ParseError!u32 {
         .advance_pending = true,
     };
     b.cur = scan(&b.t);
-    if (b.cur.kind == .invalid) return error.BadRegex;
+    if (b.cur.kind == .invalid) return refuse(b, .invalid_unicode, b.cur.pos);
     return parse_expression(b, 0);
 }
 
@@ -1826,16 +1863,32 @@ fn extend_at(code: []u8, pc: usize, at: usize) bool {
 
 /// regex.create: parse, optimize and compile pattern into arena.
 pub fn create(arena: Allocator, pattern: []const u8, flags: Flags) Error!Program {
+    var diagnostic: Diagnostic = .{};
+    return create_diagnosed(arena, pattern, flags, &diagnostic);
+}
+
+/// create; on error.BadRegex or error.ProgramTooBig, diagnostic holds the reason.
+pub fn create_diagnosed(
+    arena: Allocator,
+    pattern: []const u8,
+    flags: Flags,
+    diagnostic: *Diagnostic,
+) Error!Program {
     var b: Builder = .{
         .arena = arena,
         .flags = flags,
         .t = .{ .ignore_whitespace = flags.ignore_whitespace, .src = "" },
     };
-    const ast = parse(&b, pattern) catch |e| return switch (e) {
-        error.UnexpectedEof => error.BadRegex,
-        error.BadRegex => error.BadRegex,
-        error.OutOfMemory => error.OutOfMemory,
+    const ast = parse(&b, pattern) catch |e| {
+        diagnostic.* = b.diagnostic;
+        return switch (e) {
+            error.UnexpectedEof => error.BadRegex,
+            error.BadRegex => error.BadRegex,
+            error.OutOfMemory => error.OutOfMemory,
+        };
     };
+    // Past the parse, every failure is a limit of the optimizer or the compiler.
+    diagnostic.* = .{ .reason = .too_big };
     const tree = try optimize(&b, ast);
     return compile(&b, tree);
 }
@@ -2414,16 +2467,41 @@ test "the Pike VM finds leftmost-first matches" {
     try testing.expectEqual(@as(?[2]i64, .{ 0, 0 }), try find("", "ab"));
 }
 
-test "bad patterns fail to compile" {
+test "bad patterns fail to compile with the reason and the byte where the parse stops" {
     // Method: each pattern breaks one parser rule.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    for (
-        [_][]const u8{ "(a", "a{0}", "a{2,1}", "[a", "()", "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)" },
-    ) |pattern| {
-        try testing.expectError(error.BadRegex, create(arena.allocator(), pattern, .{}));
+    const Case = struct { pattern: []const u8, reason: Reason, at: u32 };
+    for ([_]Case{
+        .{ .pattern = "(a", .reason = .expected_token, .at = 2 },
+        .{ .pattern = "()", .reason = .expected_token, .at = 2 },
+        .{ .pattern = "a{0}", .reason = .invalid_repetition, .at = 1 },
+        .{ .pattern = "a{2,1}", .reason = .invalid_repetition, .at = 1 },
+        .{ .pattern = "a{x}", .reason = .invalid_repetition, .at = 1 },
+        .{ .pattern = "[a", .reason = .unexpected_eof, .at = 0 },
+        .{ .pattern = "a(", .reason = .unexpected_eof, .at = 2 },
+        .{ .pattern = "*a", .reason = .invalid_token, .at = 0 },
+        .{ .pattern = "a\xff", .reason = .invalid_unicode, .at = 1 },
+        .{
+            .pattern = "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)",
+            .reason = .too_many_capture_groups,
+            .at = 27,
+        },
+    }) |case| {
+        var diagnostic: Diagnostic = .{};
+        try testing.expectError(
+            error.BadRegex,
+            create_diagnosed(arena.allocator(), case.pattern, .{}, &diagnostic),
+        );
+        try testing.expectEqual(case.reason, diagnostic.reason);
+        try testing.expectEqual(case.at, diagnostic.at);
     }
-    try testing.expectError(error.ProgramTooBig, create(arena.allocator(), "a{40000}", .{}));
+    var diagnostic: Diagnostic = .{};
+    try testing.expectError(
+        error.ProgramTooBig,
+        create_diagnosed(arena.allocator(), "a{40000}", .{}, &diagnostic),
+    );
+    try testing.expectEqual(Reason.too_big, diagnostic.reason);
 }
 
 /// A builder with one wildcard node, for the depth limit tests.

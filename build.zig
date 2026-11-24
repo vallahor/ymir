@@ -1021,6 +1021,14 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
     .{ .dependency = "grammar_zig", .src = "src", .scanner = false },
     .{ .dependency = "grammar_yaml", .src = "src", .scanner = true },
     .{
+        .dependency = "grammar_c",
+        .src = "src",
+        .scanner = false,
+        .local_root = "server/vendor/tree_sitter/c",
+    },
+    .{ .dependency = "grammar_python", .src = "src", .scanner = true },
+    .{ .dependency = "grammar_json", .src = "src", .scanner = false },
+    .{
         .dependency = "grammar_javascript",
         .src = "src",
         .scanner = true,

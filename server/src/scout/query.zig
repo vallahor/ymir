@@ -1487,12 +1487,25 @@ pub const Result = struct {
     packet: Packet,
     /// Source bytes measured in this call. They stay in the request arena, not in the store.
     sources: []const Source = &.{},
+    /// The tree the query read; a cited file it did not read is hashed through it at store
+    /// time. Valid only during the call that made the result.
+    tree: ?Tree = null,
+    file_bytes_max: u32 = 0,
 
     pub fn source_version(result: *const Result, path: []const u8) ?u64 {
         const index = find_source(result.sources, path) orelse return null;
         const source = &result.sources[index];
         if (!source.measured) return null;
         return std.hash.Fnv1a_64.hash(source.data);
+    }
+
+    /// The hash of a cited file the query did not read, read now: 0 when it is unreadable or
+    /// too big, so recall reports it as changed.
+    fn version_now(result: *const Result, arena: Allocator, path: []const u8) Allocator.Error!u64 {
+        const tree = result.tree orelse return 0;
+        const read = try tree.read(arena, path, result.file_bytes_max);
+        if (read.too_big or read.missing) return 0;
+        return std.hash.Fnv1a_64.hash(read.data);
     }
 
     /// Collect only the selected queries, after an investigation drops its dependencies.
@@ -1545,7 +1558,7 @@ pub const Citations = struct {
         const tracked = hash_file and cited.tracked < Store.FILES_MAX;
         var version: ?u64 = null;
         if (tracked) {
-            version = result.source_version(path) orelse 0;
+            version = result.source_version(path) orelse try result.version_now(arena, path);
             cited.tracked += 1;
         } else {
             if (cited.access_only == Store.ACCESS_PATHS_MAX) return false;
@@ -1687,5 +1700,10 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
     }
     try name_hits(scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
-    return .{ .packet = packet, .sources = sources };
+    return .{
+        .packet = packet,
+        .sources = sources,
+        .tree = scan.tree,
+        .file_bytes_max = scan.bounds.file_bytes_max,
+    };
 }

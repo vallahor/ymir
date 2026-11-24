@@ -1039,13 +1039,15 @@ const Fixture = struct {
         context: *anyopaque,
         arena: Allocator,
         args_json: []const u8,
-        _: *u32,
+        source_left: *u32,
     ) Allocator.Error!Read {
         const fixture: *Fixture = @ptrCast(@alignCast(context));
         fixture.reads += 1;
         if (fixture.refusal) |why| return .{ .text = why, .failed = true };
         const args = files.Args.parse(arena, args_json);
-        const result = try files.read(arena, &fixture.context, args, false);
+        // The harness reads a mention with the eager form: exact paths, one byte budget.
+        const read_defs = @import("../harness/read_defs.zig");
+        const result = try read_defs.read_mention(arena, &fixture.context, args, source_left);
         return .{ .text = result.text, .failed = result.failed };
     }
 

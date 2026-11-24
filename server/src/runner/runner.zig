@@ -4495,16 +4495,19 @@ pub fn grammar_poll(runner: *Runner) !void {
     if (jobs.install_count == 0) return;
     // The end is read first: then every step below is final.
     const ended = jobs.install_ended();
-    for (0..jobs.install_count) |index| {
+    const count = jobs.install_count;
+    const ids = jobs.install_ids[0..count];
+    const notes = jobs.notes[0..count];
+    for (jobs.published[0..count], ids, notes, 0..) |*last, download, note, index| {
         const grammar_step = jobs.step_of(@intCast(index));
-        if (grammar_step == jobs.published[index] or grammar_step == .queued) continue;
-        jobs.published[index] = grammar_step;
-        const id = @tagName(jobs.install_ids[index]);
+        if (grammar_step == last.* or grammar_step == .queued) continue;
+        last.* = grammar_step;
+        const id = @tagName(download);
         const data: protocol.XGrammarProgressData = switch (grammar_step) {
             .queued => unreachable,
             .running => .{ .id = id, .state = .running },
             .installed => .{ .id = id, .state = .installed },
-            .failed => .{ .id = id, .state = .failed, .note = jobs.notes[index] },
+            .failed => .{ .id = id, .state = .failed, .note = note },
         };
         if (grammar_step == .installed) jobs.mark_installed(id);
         _ = try runner.publish(.@"x-ymir/grammar.progress", null, null, null, data, null);
@@ -4512,13 +4515,10 @@ pub fn grammar_poll(runner: *Runner) !void {
     if (!ended) return;
     var installed: std.ArrayList([]const u8) = .empty;
     var failed: std.ArrayList(protocol.XGrammarFailure) = .empty;
-    for (jobs.install_ids[0..jobs.install_count], 0..) |download, index| {
+    for (ids, notes, 0..) |download, note, index| {
         switch (jobs.step_of(@intCast(index))) {
             .installed => try installed.append(arena, @tagName(download)),
-            .failed => try failed.append(arena, .{
-                .id = @tagName(download),
-                .note = jobs.notes[index],
-            }),
+            .failed => try failed.append(arena, .{ .id = @tagName(download), .note = note }),
             .queued, .running => unreachable,
         }
     }

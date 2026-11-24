@@ -1472,3 +1472,60 @@ test "test_report text: pass, failures by file, not ran and nothing ran" {
         ),
     );
 }
+
+test "test_report text: a run that did not run names why, its command and its last line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { exit_code: i64, cause: []const u8, output: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{
+            .exit_code = 127,
+            .cause = "",
+            .output = "sh: ./run-tests: not found\n",
+            .want = "not started: command not found (exit 127)",
+        },
+        .{
+            .exit_code = 126,
+            .cause = "",
+            .output = "sh: ./run-tests: Permission denied\n",
+            .want = "not started: permission denied or not executable (exit 126)",
+        },
+        .{
+            .exit_code = 137,
+            .cause = "",
+            .output = "about to die\n",
+            .want = "killed by signal SIGKILL (exit 137)",
+        },
+        .{ .exit_code = -1, .cause = TIMED_OUT, .output = "slow test\n", .want = "timed out" },
+        .{ .exit_code = -1, .cause = INTERRUPTED, .output = "slow test\n", .want = "interrupted" },
+    };
+    for (cases) |case| {
+        const report = try without_result(
+            arena,
+            .{},
+            .tests,
+            case.exit_code,
+            case.cause,
+            "./run-tests",
+            case.output,
+        );
+        try testing.expectEqual(@as(u32, 1), report.failed);
+        const text = try report_text(
+            arena,
+            report,
+            false,
+            .tests,
+            case.exit_code,
+            FAILURES_SHOWN_MAX,
+        );
+        try testing.expect(std.mem.startsWith(u8, text, "FAIL"));
+        const why = try arena.print("did not run: {s}", .{case.want});
+        try testing.expect(std.mem.find(u8, text, why) != null);
+        try testing.expect(std.mem.find(u8, text, "command: ./run-tests") != null);
+        const last = std.mem.trim(u8, case.output, "\n");
+        try testing.expect(std.mem.find(u8, text, last) != null);
+        try testing.expect(std.mem.find(u8, text, "0 errors") == null);
+        try testing.expect(std.mem.find(u8, text, "no problems") == null);
+    }
+}
