@@ -2477,6 +2477,7 @@ fn run_batch(native: *Native) TurnError!bool {
         for (slots[0..count_calls]) |*slot| try native.push_tool_start(slot, true);
     }
     // The tree before the batch: a change no edit explains shows after it.
+    const first_batch = native.guide.print == null;
     try native.guide.begin(native.io, native.config.parts.cwd);
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
@@ -2497,6 +2498,12 @@ fn run_batch(native: *Native) TurnError!bool {
                 native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
                 try native.run_one(&slots[order[0]]);
                 native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
+                if (first_batch and order[0] == 0 and slots[0].result.streamed) {
+                    // The first streamed script belongs to the answer. Its tree is the
+                    // batch baseline, but its explicit edits still count from its call rows.
+                    native.guide.print = null;
+                    try native.guide.begin(native.io, native.config.parts.cwd);
+                }
             },
             .reads => try native.run_reads(slots[0..count_calls], order),
         }

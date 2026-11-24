@@ -2252,6 +2252,72 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
+test "agent core: streamed codemode guide starts from the first script's tree" {
+    const ShellScript = struct {
+        dir: std.Io.Dir,
+        streamed: bool,
+
+        fn schemas(_: *anyopaque) []const types.ToolSchema {
+            return &TestTools.SCHEMAS_CODEMODE;
+        }
+
+        fn run(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: tools_module.Call,
+            _: *const std.atomic.Value(bool),
+        ) tools_module.Result {
+            const script: *@This() = @ptrCast(@alignCast(context));
+            script.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "an effect" }) catch
+                return .{ .text = "could not write new.txt", .is_error = true };
+            return .{ .text = "shell result", .streamed = script.streamed };
+        }
+    };
+    for ([_]bool{ true, false }) |streamed| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        // The parent checkout ignores the test folder. Track changes in its own tree.
+        const git = std.process.run(testing.allocator, testing.io, .{
+            .argv = &.{ "git", "-C", root, "init", "-q" },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        }) catch return error.SkipZigTest;
+        defer testing.allocator.free(git.stdout);
+        defer testing.allocator.free(git.stderr);
+        try testing.expect(git.term.success());
+        var h: Harness = undefined;
+        try h.start(&.{
+            .{ .recorded = one_call("c1", "codemode", "{\\\"code\\\":\\\"shell\\\"}") },
+            .{ .script = .{ .text = "done" } },
+        }, false);
+        defer h.close();
+        h.native.config.parts.cwd = root;
+        var script: ShellScript = .{ .dir = tmp.dir, .streamed = streamed };
+        h.native.tools = .{ .context = &script, .vtable = &.{
+            .schemas = ShellScript.schemas,
+            .lane = TestTools.lane,
+            .run = ShellScript.run,
+        } };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "run a script" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(2, h.server.bodies.items.len);
+        const body = h.server.bodies.items[1];
+        const guide = if (streamed)
+            "[ymir guide] No change yet. Next: the remaining reads in one call."
+        else
+            "[ymir guide] Changed since the last verification: files a command changed.";
+        try testing.expect(std.mem.find(u8, body, "shell result") != null);
+        if (std.mem.find(u8, body, guide) == null) {
+            std.debug.print("streamed={}: expected {s} in {s}\n", .{ streamed, guide, body });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 /// A script catalog with no tools: a codemode run under it calls only helpers.
 const EmptyCatalog = struct {
     const Catalog = @import("../codemode/catalog.zig");

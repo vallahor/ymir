@@ -373,6 +373,7 @@ fn run(
                     .is_error = result.failed,
                     .details = result.details_json,
                     .nested = result.nested,
+                    .streamed = true,
                 };
             }
         }

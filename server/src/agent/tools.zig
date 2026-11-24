@@ -60,6 +60,8 @@ pub const Result = struct {
     details: []const u8 = "",
     /// A script's calls, in run order (in the same arena).
     nested: []const Nested = &.{},
+    /// The result came from a script that ran with the answer, not a whole call in the batch.
+    streamed: bool = false,
 };
 
 /// The result text of a call that the cancel stopped while it ran.
