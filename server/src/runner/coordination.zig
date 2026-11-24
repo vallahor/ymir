@@ -3403,6 +3403,70 @@ fn worker_text(
     };
 }
 
+/// `text` in double quotes: a printable character as itself, `"` and `\` escaped, a control
+/// by its letter (\n) or its code (\x01, \u0085, \U000e0001), a byte that is not UTF-8 as \x##.
+fn quote_write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte < 0x80) {
+            index += 1;
+            switch (byte) {
+                '"' => try w.writeAll("\\\""),
+                '\\' => try w.writeAll("\\\\"),
+                0x07 => try w.writeAll("\\a"),
+                0x08 => try w.writeAll("\\b"),
+                0x1b => try w.writeAll("\\e"),
+                0x0c => try w.writeAll("\\f"),
+                '\n' => try w.writeAll("\\n"),
+                '\r' => try w.writeAll("\\r"),
+                '\t' => try w.writeAll("\\t"),
+                0x0b => try w.writeAll("\\v"),
+                0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try w.writeByte(byte),
+                else => try w.print("\\x{x:0>2}", .{byte}),
+            }
+            continue;
+        }
+        const width = std.unicode.utf8ByteSequenceLength(byte) catch 0;
+        const rune: ?u21 = if (width > 0 and index + width <= text.len)
+            std.unicode.utf8Decode(text[index..][0..width]) catch null
+        else
+            null;
+        if (rune) |given| {
+            if (printable(given)) {
+                try w.writeAll(text[index..][0..width]);
+            } else if (given <= 0xffff) {
+                try w.print("\\u{x:0>4}", .{given});
+            } else try w.print("\\U{x:0>8}", .{given});
+            index += width;
+        } else {
+            try w.print("\\x{x:0>2}", .{byte});
+            index += 1;
+        }
+    }
+    try w.writeByte('"');
+}
+
+/// A character past ASCII that shows as itself in a quoted text: not a control, a space
+/// other than U+0020, a format character, a private use character or a noncharacter.
+fn printable(rune: u21) bool {
+    return switch (rune) {
+        0x80...0xa0, 0xad, 0x1680, 0x2000...0x200f, 0x2028...0x202f, 0x205f...0x206f, 0x3000, 0xe000...0xf8ff, 0xfeff, 0xfff9...0xfffb, 0xfffe, 0xffff, 0xe0000...0xe007f, 0xf0000...0x10ffff => false,
+        else => true,
+    };
+}
+
+test "runner coordination: a run line quotes its result with escapes" {
+    var buffer: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try quote_write(&w, "a \"b\"\\\nc·d\x01\x7f\u{85}\u{a0}é\xff");
+    try testing.expectEqualStrings(
+        "\"a \\\"b\\\"\\\\\\nc·d\\x01\\x7f\\u0085\\u00a0é\\xff\"",
+        w.buffered(),
+    );
+}
+
 /// The tree a run's usage counts: its children, their children, ... at most this deep.
 const TREE_DEPTH_MAX = 64;
 
@@ -3451,7 +3515,7 @@ fn run_line_write(
     }
     if (run.result.len > 0) {
         try w.writeAll(" · ");
-        try std.json.Stringify.value(run.result, .{}, w);
+        try quote_write(w, run.result);
     }
     if (run.@"error".len > 0) try w.print(" · {s}", .{run.@"error"});
     if (task_line.len > task_max) {
