@@ -8,6 +8,7 @@ const metric = @import("../metric.zig");
 const testing = std.testing;
 const Io = std.Io;
 const Procs = @import("procs.zig");
+const Child = @import("../process/root.zig").Child;
 const guard = @import("../sandbox/guard.zig");
 const profile_module = @import("../sandbox/profile.zig");
 const Profile = profile_module;
@@ -536,6 +537,324 @@ test "harness procs: a background job runs in its own group and can be ended" {
     try testing.expectEqual(@as(?Procs.SlotId, null), fixture.procs.find_job(number));
 }
 
+fn start_plain(fixture: *Fixture, warm: bool) !void {
+    try fixture.procs.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .guard = PLAIN,
+        .profiles = &.{null},
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+        .warm = warm,
+    });
+}
+
+/// Whether process `pid` ends within about two seconds, asked through a new command.
+fn ends_soon(fixture: *Fixture, pid: u32) !bool {
+    return ends_soon_in(&fixture.procs, fixture.arena_state.allocator(), pid);
+}
+
+fn ends_soon_in(procs: *Procs, arena: std.mem.Allocator, pid: u32) !bool {
+    const probe = try arena.print("kill -0 {d} 2>/dev/null && echo alive || echo gone", .{pid});
+    for (0..100) |_| {
+        const result = try run_in(procs, arena, probe);
+        if (std.mem.eql(u8, result.output, "gone\n")) return true;
+        try testing.io.sleep(.fromMilliseconds(20), .awake);
+    }
+    _ = try run_in(procs, arena, try arena.print("kill -9 {d}", .{pid}));
+    return false;
+}
+
+fn run_in(procs: *Procs, arena: std.mem.Allocator, command: []const u8) !Procs.Finished {
+    var no_stop: std.atomic.Value(bool) = .init(false);
+    const id = try procs.submit(.{ .command = command });
+    try testing.expect(procs.wait(id, &no_stop, WAIT_NS, true));
+    return procs.take(id, arena);
+}
+
+/// The pid a job prints first (`echo $$` on its first line).
+fn job_pid(procs: *Procs, arena: std.mem.Allocator, id: Procs.SlotId) !u32 {
+    for (0..500) |_| {
+        const peek = try procs.peek(id, arena);
+        if (std.mem.endsWith(u8, peek.tail, "\n"))
+            return std.fmt.parseInt(u32, std.mem.trim(u8, peek.tail, " \n"), 10);
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "harness procs: what a command leaves ends with it; one thread's end ends only its jobs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer {
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+    const arena = fixture.arena_state.allocator();
+    try fixture.start(PLAIN, &.{null}, null);
+    var other: Procs = undefined;
+    try other.start(.{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .guard = PLAIN,
+        .profiles = &.{null},
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+    });
+    defer other.deinit();
+
+    // A foreground command's group ends with it: what it left in the background goes too.
+    const left = "sleep 600 >/dev/null 2>&1 & echo $!";
+    try fixture.wait_warm(1);
+    const warm_left = try fixture.run(.{ .command = left });
+    const cold_left = try fixture.run(.{ .command = left });
+    for ([_][]const u8{ warm_left.output, cold_left.output }) |output| {
+        const pid = try std.fmt.parseInt(u32, std.mem.trim(u8, output, " \n"), 10);
+        try testing.expect(try ends_soon(&fixture, pid));
+    }
+
+    // A job lives until its thread ends; another thread's job stays.
+    const job = "echo $$; sleep 600";
+    const own_job = try fixture.procs.submit(.{ .command = job, .job = true });
+    const other_job = try other.submit(.{ .command = job, .job = true });
+    const own_pid = try job_pid(&fixture.procs, arena, own_job);
+    const other_pid = try job_pid(&other, arena, other_job);
+    fixture.procs.deinit();
+    try testing.expect(try ends_soon_in(&other, arena, own_pid));
+    const still = try run_in(
+        &other,
+        arena,
+        try arena.print("kill -0 {d} && echo alive", .{other_pid}),
+    );
+    try testing.expectEqualStrings("alive\n", still.output);
+    other.cancel(other_job, .kill);
+    var no_stop: std.atomic.Value(bool) = .init(false);
+    try testing.expect(other.wait(other_job, &no_stop, WAIT_NS, false));
+}
+
+test "harness procs: a command has no terminal, reads the end of stdin and has its own group" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |warm| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer {
+            fixture.arena_state.deinit();
+            fixture.tmp.cleanup();
+        }
+        try start_plain(&fixture, warm);
+        defer fixture.procs.deinit();
+        const arena = fixture.arena_state.allocator();
+
+        if (warm) try fixture.wait_warm(1);
+        const start_ns = fixture.system.clock().monotonic_ns();
+        const tty = try fixture.run(
+            .{ .command = "ps -o tty= -p $$; read x; echo \"got:$x:$?\"", .timeout_ns = WAIT_NS },
+        );
+        try testing.expect(fixture.system.clock().monotonic_ns() - start_ns < 5 * std.time.ns_per_s);
+        try testing.expect(tty.end.success());
+        var lines = std.mem.splitScalar(u8, std.mem.trim(u8, tty.output, " \n"), '\n');
+        const terminal = std.mem.trim(u8, lines.next().?, " ");
+        try testing.expect(std.mem.eql(u8, terminal, "??") or std.mem.eql(u8, terminal, "?"));
+        try testing.expectEqualStrings("got::1", lines.next().?);
+        try testing.expect(lines.next() == null);
+
+        const no_tty = try fixture.run(
+            .{ .command = "(exec 3</dev/tty) 2>/dev/null && echo tty || echo notty" },
+        );
+        try testing.expectEqualStrings("notty\n", no_tty.output);
+
+        // The job's group is neither the server's group nor empty.
+        const groups = try fixture.run(.{ .command = try arena.print(
+            "sleep 5 >/dev/null 2>&1 & ps -o pgid= -p $!; ps -o pgid= -p {d}; kill -9 $!",
+            .{std.c.getpid()},
+        ) });
+        var it = std.mem.tokenizeAny(u8, groups.output, " \n");
+        const job_group = try std.fmt.parseInt(u32, it.next() orelse return error.NoGroup, 10);
+        const own_group = try std.fmt.parseInt(u32, it.next() orelse return error.NoGroup, 10);
+        try testing.expect(job_group > 0);
+        try testing.expect(job_group != own_group);
+    }
+}
+
+test "harness procs: a time limit and a cancel end the command's whole group, an orphan too" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |warm| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer {
+            fixture.arena_state.deinit();
+            fixture.tmp.cleanup();
+        }
+        try start_plain(&fixture, warm);
+        defer fixture.procs.deinit();
+        const arena = fixture.arena_state.allocator();
+        const io = testing.io;
+
+        // The orphan's parent (a subshell) is gone: only a group kill reaches it.
+        const receipt = try std.fs.path.join(arena, &.{ fixture.base, "orphan" });
+        if (warm) try fixture.wait_warm(1);
+        const timed = try fixture.run(.{ .command = try arena.print(
+            "(sleep 100 >/dev/null 2>&1 & echo $! > '{s}'); sleep 100",
+            .{receipt},
+        ), .timeout_ns = 2 * std.time.ns_per_s });
+        try testing.expectEqual(Procs.Stop.timeout, timed.stop);
+        var bytes: [32]u8 = undefined;
+        const timed_pid = try std.fmt.parseInt(
+            u32,
+            std.mem.trim(u8, try fixture.tmp.dir.readFile(io, "orphan", &bytes), " \n"),
+            10,
+        );
+        try testing.expect(try ends_soon(&fixture, timed_pid));
+
+        if (warm) try fixture.wait_warm(1);
+        const id = try fixture.procs.submit(
+            .{ .command = "(sleep 100 >/dev/null 2>&1 & echo $!); sleep 100" },
+        );
+        var peek: Procs.Peek = undefined;
+        for (0..500) |_| {
+            peek = try fixture.procs.peek(id, arena);
+            if (std.mem.endsWith(u8, peek.tail, "\n")) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.TestUnexpectedResult;
+        fixture.procs.cancel(id, .interrupt);
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, 5 * std.time.ns_per_s, true));
+        const cancelled = try fixture.procs.take(id, arena);
+        try testing.expectEqual(Procs.Stop.interrupt, cancelled.stop);
+        const cancelled_pid = try std.fmt.parseInt(u32, std.mem.trim(u8, peek.tail, " \n"), 10);
+        try testing.expect(try ends_soon(&fixture, cancelled_pid));
+
+        // The next call's output holds nothing of the killed command.
+        if (warm) try fixture.wait_warm(1);
+        const next = try fixture.run(.{ .command = "echo ok", .streams = .split });
+        try testing.expectEqualStrings("ok\n", next.output);
+        try testing.expectEqualStrings("", next.err.output);
+    }
+}
+
+test "harness procs: a shell killed by a signal is not a cancel; the next call runs" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    try fixture.wait_warm(1);
+    const killed = try fixture.run(.{ .command = "echo before; kill -9 $$; echo after" });
+    try testing.expectEqual(Child.End{ .signaled = 9 }, killed.end);
+    try testing.expectEqual(Procs.Stop.none, killed.stop);
+    try testing.expectEqualStrings("before\n", killed.output);
+    try fixture.wait_warm(1);
+    const next = try fixture.run(.{ .command = "echo next" });
+    try testing.expect(next.end.success());
+    try testing.expectEqualStrings("next\n", next.output);
+}
+
+test "harness procs: a background writer's late output is in no later call's output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    const commands = [_][]const u8{
+        "(sleep 0.3; echo LATE-OUT; echo LATE-ERR >&2) & echo first",
+        "bash -c 'set -m; (sleep 0.3; echo LATE-OUT; echo LATE-ERR >&2) &'; echo first",
+    };
+    for (commands) |command| {
+        try fixture.wait_warm(1);
+        const first = try fixture.run(.{ .command = command, .streams = .split });
+        try testing.expectEqualStrings("first", std.mem.trim(u8, first.output, " \n"));
+        try fixture.wait_warm(1);
+        const second = try fixture.run(.{ .command = "sleep 0.8; echo second", .streams = .split });
+        try testing.expectEqualStrings("second\n", second.output);
+        try testing.expectEqualStrings("", second.err.output);
+    }
+}
+
+const Caller = struct {
+    fixture: *Fixture,
+    number: u32,
+    bad: u32 = 0,
+    done: u32 = 0,
+
+    const CALLS = 8;
+
+    fn work(caller: *Caller) void {
+        caller.calls() catch {
+            caller.bad += 1;
+        };
+    }
+
+    fn calls(caller: *Caller) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const procs = &caller.fixture.procs;
+        for (0..CALLS) |call| {
+            const id = try arena.print("c{d}-{d}", .{ caller.number, call });
+            const late = if (call % 3 == 0)
+                try arena.print("(sleep 0.05; echo LATE-{s}; echo LATE-{s} >&2) & ", .{ id, id })
+            else
+                "";
+            const command = try arena.print(
+                "{s}echo {s}; echo e{s} >&2; exit {d}",
+                .{ late, id, id, call % 4 },
+            );
+            const slot = for (0..500) |_| {
+                break procs.submit(.{ .command = command, .streams = .split }) catch |err|
+                    switch (err) {
+                        error.Busy => {
+                            try testing.io.sleep(.fromMilliseconds(10), .awake);
+                            continue;
+                        },
+                        else => |rest| return rest,
+                    };
+            } else return error.Busy;
+            if (!procs.wait(slot, &caller.fixture.no_stop, WAIT_NS, true)) return error.Timeout;
+            const result = try procs.take(slot, arena);
+            // The command's own late writer may finish before the shell ends; no other one's.
+            const own = try arena.print("LATE-{s}\n", .{id});
+            const out = try std.mem.replaceOwned(u8, arena, result.output, own, "");
+            const err = try std.mem.replaceOwned(u8, arena, result.err.output, own, "");
+            const want_err = try arena.print("e{s}", .{id});
+            const good = std.mem.eql(u8, std.mem.trim(u8, out, " \n"), id) and
+                std.mem.eql(u8, std.mem.trim(u8, err, " \n"), want_err) and
+                std.meta.eql(result.end, Child.End{ .exited = @intCast(call % 4) });
+            if (good) caller.done += 1 else caller.bad += 1;
+        }
+    }
+};
+
+test "harness procs: concurrent callers each get their own command's output" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    try fixture.wait_warm(1);
+
+    var callers: [8]Caller = undefined;
+    var threads: [8]std.Thread = undefined;
+    for (&callers, &threads, 0..) |*caller, *thread, number| {
+        caller.* = .{ .fixture = &fixture, .number = @intCast(number) };
+        thread.* = try std.Thread.spawn(.{}, Caller.work, .{caller});
+    }
+    for (threads) |thread| thread.join();
+    for (callers) |caller| {
+        try testing.expectEqual(@as(u32, 0), caller.bad);
+        try testing.expectEqual(@as(u32, Caller.CALLS), caller.done);
+    }
+    // The late writers end before the folder goes.
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+}
+
 /// Serves `count` HTTP requests with `ok`.
 fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
     for (0..count) |_| {
@@ -618,6 +937,88 @@ test "harness procs: live sandbox: a denied write fails, the proxy allows only t
         .{port +% 1},
     ) });
     try testing.expectEqualStrings("403", refused.output);
+}
+
+/// One procs thread under `profiles`: a write in the root passes; a write to a read-only tree
+/// or outside the root and a read of a hidden file fail. `warm`: each call takes a warm shell.
+fn confined_calls(
+    fixture: *Fixture,
+    sandbox: guard.Guard,
+    profiles: []const ?Profile,
+    warm: bool,
+) !void {
+    const io = testing.io;
+    try fixture.procs.start(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = fixture.system.clock(),
+        .guard = sandbox,
+        .profiles = profiles,
+        .root = fixture.root,
+        .env = fixture.env,
+        .spill_dir = fixture.spill,
+        .bash = BASH,
+        .warm = warm,
+    });
+    defer fixture.procs.deinit();
+    const refusal = "Operation not permitted";
+
+    if (warm) try fixture.wait_warm(1);
+    const read_only = try fixture.run(.{ .command = "touch ro/x" });
+    try testing.expect(!read_only.end.success());
+    try testing.expect(std.mem.find(u8, read_only.output, refusal) != null);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/ro/x", .{}));
+
+    if (warm) try fixture.wait_warm(1);
+    const inside = try fixture.run(.{ .command = "touch in.txt && echo made" });
+    try testing.expect(inside.end.success());
+    try testing.expectEqualStrings("made\n", inside.output);
+    try fixture.tmp.dir.access(io, "root/in.txt", .{});
+    try fixture.tmp.dir.deleteFile(io, "root/in.txt");
+
+    if (warm) try fixture.wait_warm(1);
+    const outside = try fixture.run(.{ .command = "touch ../out/x" });
+    try testing.expect(!outside.end.success());
+    try testing.expect(std.mem.find(u8, outside.output, refusal) != null);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "out/x", .{}));
+
+    if (warm) try fixture.wait_warm(1);
+    const secret = try fixture.run(.{ .command = "cat ../secret.txt" });
+    try testing.expect(!secret.end.success());
+    try testing.expect(std.mem.find(u8, secret.output, "s3cret") == null);
+}
+
+test "harness procs: live sandbox: warm and cold shells keep writes in the root and hide a file" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    if (!seatbelt.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer {
+        fixture.arena_state.deinit();
+        fixture.tmp.cleanup();
+    }
+    const arena = fixture.arena_state.allocator();
+    try fixture.tmp.dir.createDirPath(io, "root/ro");
+    try fixture.tmp.dir.createDirPath(io, "out");
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "s3cret" });
+    const profile = try profile_module.build(arena, io, .{
+        .write = &.{fixture.root},
+        .home = fixture.home,
+        .rules = &.{.{
+            .path = try std.fs.path.join(arena, &.{ fixture.root, "ro" }),
+            .write = false,
+        }},
+        .hide = &.{.{
+            .path = try std.fs.path.join(arena, &.{ fixture.base, "secret.txt" }),
+            .tree = false,
+        }},
+        .net = .{ .mode = .off },
+    });
+    const profiles = try arena.dupe(?Profile, &.{profile});
+    try confined_calls(&fixture, seatbelt, profiles, true);
+    try confined_calls(&fixture, seatbelt, profiles, false);
 }
 
 fn call_cost(

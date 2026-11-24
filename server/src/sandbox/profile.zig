@@ -17,6 +17,9 @@ const bash = @import("../policy/bash.zig");
 /// The writable trees: the workspace, the session's temp folder, the shared temp folders
 /// and the tool caches.
 write_roots: []const []const u8 = &.{},
+/// The writable trees the session named (`Inputs.write`, real), for the refusal line; empty:
+/// `write_roots`.
+write_named: []const []const u8 = &.{},
 /// Read-only trees under the write roots (git hooks and config) and writable ones again.
 write_rules: []const Rule = &.{},
 hide: []const Hide = &.{},
@@ -239,6 +242,7 @@ pub const BuildError = error{ OutOfMemory, TooManyEntries };
 /// the deny rules that name a tree lowered to denials, and the guarded folders computed.
 pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Profile {
     var write: std.ArrayList([]const u8) = .empty;
+    var named: std.ArrayList([]const u8) = .empty;
     var rules: std.ArrayList(Rule) = .empty;
     for (inputs.write) |root| {
         const real = real_path_lenient(arena, io, root) catch |err| switch (err) {
@@ -246,6 +250,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             error.NotAbsolute => continue,
         };
         try append_unique(arena, &write, real);
+        try append_unique(arena, &named, real);
         try git_rules(arena, io, real, &rules);
     }
     if (inputs.temp.len > 0) {
@@ -334,6 +339,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
 
     var profile: Profile = .{
         .write_roots = write.items,
+        .write_named = named.items,
         .write_rules = rules.items,
         .hide = hide.items,
         .deny = deny.items,

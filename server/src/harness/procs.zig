@@ -64,6 +64,9 @@ self_exe: []const u8,
 warm: bool,
 sandbox: ?SandboxSwitch,
 allow_inherited_sandbox: bool,
+/// The sandbox state of the last model command (`Request.track_sandbox`), under `mutex`;
+/// null: none yet.
+sandbox_last: ?bool = null,
 warm_failures: u32 = 0,
 job_counter: u32 = 0,
 
@@ -169,6 +172,17 @@ pub const Request = struct {
     /// A plain child of the server: no sandbox profile, no proxy token, no warm shell. Only
     /// a user's `!!` line asks for it.
     plain: bool = false,
+    /// A model's bash command: it records the sandbox state, and its result gets the change
+    /// since the last such command (`Finished.change`).
+    track_sandbox: bool = false,
+};
+
+/// The sandbox state changed since the last model command: the new state and the commands and
+/// jobs still running under the old one.
+pub const SandboxChange = struct {
+    on: bool,
+    net: Profile.NetMode,
+    old: u32,
 };
 
 pub const RequestError = error{ Busy, TooManyJobs, CommandTooLong, BadCommand };
@@ -439,6 +453,11 @@ const Slot = struct {
     missing: Capabilities = .empty,
     inherited_sandbox: bool = false,
     report_inherited_sandbox: bool = false,
+    /// The shell runs inside its own profile (not plain, not the outer sandbox, a backend
+    /// that wraps it).
+    sandboxed: bool = false,
+    /// See `Finished.change`.
+    sandbox_change: ?SandboxChange = null,
     started_ns: u64 = 0,
     ended_ns: u64 = 0,
     proxy_shell: ?u32 = null,
@@ -525,6 +544,10 @@ pub const Finished = struct {
     missing: Capabilities,
     /// This foreground command gives the process-wide notice about the outer sandbox.
     inherited_sandbox: bool = false,
+    /// The index of the profile the command ran inside; null: it ran outside a sandbox.
+    sandbox: ?u8 = null,
+    /// The sandbox state changed since the last model command; null: no change.
+    change: ?SandboxChange = null,
     /// stdout (with `Streams.merged` also stderr): the whole of it when it fit in memory; else
     /// its last bytes.
     output: []const u8,
@@ -742,6 +765,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     if (request.job) assert(request.streams == .merged);
     slot.streams = request.streams;
     slot.plain = plain;
+    slot.sandbox_change = if (request.track_sandbox) procs.sandbox_changed(index) else null;
     slot.cancel = .none;
     slot.done.reset();
     if (request.job) {
@@ -751,6 +775,32 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.phase = if (warm) .command_pending else .start_pending;
     procs.wake();
     return @fromBackingInt(@intCast(index));
+}
+
+/// Records the sandbox state of the model command in `slots[index]`; the change since the last
+/// one, if any. The caller holds the mutex.
+fn sandbox_changed(procs: *Procs, index: usize) ?SandboxChange {
+    const slot = &procs.slots[index];
+    const on = procs.slot_profiled(slot);
+    const last = procs.sandbox_last;
+    procs.sandbox_last = on;
+    if (last == null or last.? == on) return null;
+    var old: u32 = 0;
+    for (procs.slots, 0..) |other, other_index| {
+        if (other_index == index) continue;
+        switch (other.phase) {
+            .start_pending, .command_pending, .running => {
+                if (procs.slot_profiled(&other) != on) old += 1;
+            },
+            .free, .warming, .warm, .ended, .releasing => {},
+        }
+    }
+    const net: Profile.NetMode = if (on) procs.profiles[slot.profile].?.net.effective() else .on;
+    return .{ .on = on, .net = net, .old = old };
+}
+
+fn slot_profiled(procs: *const Procs, slot: *const Slot) bool {
+    return !slot.plain and procs.profiles[slot.profile] != null;
 }
 
 /// Waits until the command ended. A `stop` that turns true cancels it (interrupted) when
@@ -818,6 +868,8 @@ pub fn take(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemo
         .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
         .missing = slot.missing,
         .inherited_sandbox = slot.report_inherited_sandbox,
+        .sandbox = if (slot.sandboxed) slot.profile else null,
+        .change = slot.sandbox_change,
         .output = out.output,
         .head = out.head,
         .total = out.total,
@@ -1116,6 +1168,7 @@ fn start_shell(procs: *Procs, index: usize) void {
     slot.missing = .empty;
     slot.inherited_sandbox = false;
     slot.report_inherited_sandbox = false;
+    slot.sandboxed = false;
     slot.draining = false;
     slot.failed = null;
     slot.started_ns = procs.clock.monotonic_ns();
@@ -1265,6 +1318,8 @@ fn spawn(
     slot.child.start(procs.gpa, &procs.loop, prepared, token(index, 0));
     slot.child_live = true;
     slot.inherited_sandbox = inherit;
+    slot.sandboxed = profile != null and !inherit and procs.guard.available and
+        procs.guard.kind != .passthrough;
 }
 
 // A shell that waits in the pool has not run a command. Claim the notice only at dispatch.
