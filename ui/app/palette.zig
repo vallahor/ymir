@@ -1569,7 +1569,7 @@ pub const Palette = struct {
         row_height: f32,
         scale: f32,
     ) Error!?Action {
-        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .xs });
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .sm });
         defer ymui.column_end(ctx);
         if (listing.count() == 0) {
             try command_heading(ctx, @src(), "No match", row_height);

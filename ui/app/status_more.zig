@@ -15,6 +15,7 @@ sub_list: ymui.Id = .none,
 viewport: ymui.metrics.Size = .{ .width = 0, .height = 0 },
 
 plugins_open: bool = false,
+requested: bool = false,
 
 pub const Action = enum { none, opened, closed, skills, subscription, trust };
 pub const Choice = union(enum) { skill: skills_menu.Choice, subscription };
@@ -163,14 +164,14 @@ pub fn draw_at(
     });
     defer ymui.row_end(ctx);
     const id = try ctx.make_id(@src(), .none);
-    if (menu.opener != id) menu.* = .{ .opener = id };
+    if (menu.opener != id) menu.* = .{ .opener = id, .requested = menu.requested };
     const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = 1 });
     const opening = hit.fired() and menu.card == .none;
     if (hit.fired()) {
         menu.close();
         ctx.refresh(@src());
     }
-    const open = opening or menu.card != .none;
+    const open = opening or menu.requested or menu.card != .none;
     const lit = open or hit.hovered or hit.ring;
     try ymui.element.box_open(ctx, id, .{
         .tag = "status_more",
@@ -288,7 +289,11 @@ pub fn draw_bar(
         ctx.refresh(@src());
     }
     const row = ctx.box_of(row_id) orelse return null;
-    const anchor = ctx.box_of(menu.opener) orelse return null;
+    const anchor = ctx.box_of(menu.opener) orelse {
+        if (menu.requested) ctx.refresh(@src());
+        return null;
+    };
+    menu.requested = false;
     const scale = ctx.metrics.line / 20;
     var buffer: [32]u8 = undefined;
     const skills = std.mem.print(&buffer, "Skills ({d})", .{loaded}) catch unreachable;

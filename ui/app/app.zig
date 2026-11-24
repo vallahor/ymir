@@ -1143,7 +1143,8 @@ pub const App = struct {
             .grammars
         else if (app.palette.shown)
             .palette
-        else if (app.skills_shown() and app.status.more.card == .none)
+        else if (app.skills_shown() and
+            app.status.more.card == .none and !app.status.more.requested)
             .skills
         else if (app.composer.field_menu.open)
             .none
@@ -1390,7 +1391,11 @@ pub const App = struct {
         }
         const loaded = skills_menu_file.skill_count(&app.palette, true);
         if (loaded + skills_menu_file.skill_count(&app.palette, false) == 0) return null;
-        return .{ .loaded = loaded, .open = app.skills.shown };
+        const more = &app.status.more;
+        return .{
+            .loaded = loaded,
+            .open = app.skills.shown and more.card == .none and !more.requested,
+        };
     }
 
     /// The open More bar takes its keys and the presses outside it.
@@ -1805,14 +1810,12 @@ pub const App = struct {
             (center.popup == .none or center.popup == .skills);
         const availability: ?status_file.StatusMore.Skills = if (!eligible)
             null
-        else if (app.current() == null or app.palette.skill_rows)
-            .empty
-        else if (!app.palette.loaded)
+        else if (button != null)
+            .ready
+        else if (app.current() != null and !app.palette.loaded and !app.palette.skill_rows)
             .loading
-        else if (button == null)
-            .empty
         else
-            .ready;
+            .empty;
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
         if (pixels) {
@@ -1823,7 +1826,7 @@ pub const App = struct {
         const action = try app.status.draw_format(
             ctx,
             app.turn_running(),
-            if (app.status.more.card == .none) button else null,
+            button,
             width,
             availability,
             app.status_format.value(),
@@ -1844,12 +1847,25 @@ pub const App = struct {
                 ctx.refresh(@src());
             },
         }
-        if (action == .opened or app.status.more.card != .none) {
-            if (try app.status.more.draw_bar(
+        if (availability) |more| {
+            try app.draw_more(ctx, action, more, if (button) |b| b.loaded else 0);
+        }
+    }
+
+    fn draw_more(
+        app: *App,
+        ctx: *Context,
+        action: status_file.StatusMore.Action,
+        availability: status_file.StatusMore.Skills,
+        loaded: u32,
+    ) Error!void {
+        const menu = &app.status.more;
+        if (action == .opened or menu.requested or menu.card != .none) {
+            if (try menu.draw_bar(
                 ctx,
                 app.status.row_id,
-                availability.?,
-                if (button) |b| b.loaded else 0,
+                availability,
+                loaded,
                 &app.skills,
                 &app.palette,
             )) |choice| switch (choice) {
@@ -2194,6 +2210,9 @@ pub const App = struct {
             .page => |page| app.show_settings_window(ctx, page),
             .manage_skills => app.show_settings_window(ctx, .skills),
             .skills_menu => {
+                if (ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+                    app.status.more.requested = true;
+                }
                 app.skills.open();
                 app.focus = .composer;
                 ctx.refresh(@src());
