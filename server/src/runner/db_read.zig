@@ -423,6 +423,7 @@ fn read_db(
         return error.BadArguments;
     }
     const target = try target_of(place, arena, args.name);
+    if (args.schema and target == .project) return project_schema(arena, stop);
     var connection = switch (target) {
         .project, .planner => try sqlite.Db.open_workspace(),
         .session, .external => |path| try open_file(io, arena, path),
@@ -448,7 +449,7 @@ fn read_db(
             break :external .external;
         },
     };
-    if (args.schema) return read_schema(connection, arena, policy);
+    if (args.schema) return read_schema(connection, arena, .{ .scoped = policy });
     try connection.set_authorizer(authorize, @constCast(&policy));
     const sql = try arena.dupeSentinel(u8, args.sql, 0);
     var statement = connection.prepare_read(sql) catch |err|
@@ -478,7 +479,21 @@ fn row_limit(requested: i64, default: u32) u32 {
 
 const SchemaRow = struct { table: []const u8, columns: []const u8, note: []const u8 = "" };
 
-fn read_schema(connection: sqlite.Db, arena: Allocator, policy: Policy) Error!Result {
+const SchemaView = union(enum) { scoped: Policy, project_layout };
+
+fn project_schema(arena: Allocator, stop: Stop) Error!Result {
+    // Report the declared layout without attaching any data or reading project-specific DDL.
+    // SQL calls still use the scoped snapshot and its authorizer.
+    var connection = try sqlite.Db.open_workspace();
+    defer connection.close();
+    var budget: Budget = .{ .stop = stop };
+    try budget.install(connection);
+    for (schema.of(.project).objects) |object| try connection.exec(object.sql);
+    try connection.exec(schema.in_place.approval.sql);
+    return read_schema(connection, arena, .project_layout);
+}
+
+fn read_schema(connection: sqlite.Db, arena: Allocator, view: SchemaView) Error!Result {
     var tables = try connection.prepare(
         "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' " ++
             "ORDER BY name LIMIT 501",
@@ -494,8 +509,8 @@ fn read_schema(connection: sqlite.Db, arena: Allocator, policy: Policy) Error!Re
         if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
         const table = tables.column_text(0);
         if (std.ascii.startsWithIgnoreCase(table, "sqlite_")) continue;
-        if (!readable_table(policy, table)) continue;
-        const names = try column_names(arena, columns, table);
+        if (view == .scoped and !readable_table(view.scoped, table)) continue;
+        const names = try column_names(arena, columns, table, view);
         try rows.append(arena, .{ .table = try arena.dupe(u8, table), .columns = names });
         if (rows.items.len > 1) try text.writer.writeByte('\n');
         try text.writer.print("{s}: {s}", .{ table, names });
@@ -511,7 +526,12 @@ fn read_schema(connection: sqlite.Db, arena: Allocator, policy: Policy) Error!Re
     }, .{}) };
 }
 
-fn column_names(arena: Allocator, columns: sqlite.Statement, table: []const u8) Error![]const u8 {
+fn column_names(
+    arena: Allocator,
+    columns: sqlite.Statement,
+    table: []const u8,
+    view: SchemaView,
+) Error![]const u8 {
     defer columns.reset();
     try columns.bind_text(1, table);
     var names: std.Io.Writer.Allocating = .init(arena);
@@ -520,7 +540,7 @@ fn column_names(arena: Allocator, columns: sqlite.Statement, table: []const u8) 
         count += 1;
         if (count > SCHEMA_NAMES_MAX) return error.SchemaTooLarge;
         const name = columns.column_text(0);
-        if (!readable_column(name)) continue;
+        if (view == .scoped and !readable_column(name)) continue;
         if (names.written().len != 0) try names.writer.writeAll(", ");
         try names.writer.writeAll(name);
         if (names.written().len > INPUT_BYTES_MAX) return error.SchemaTooLarge;
@@ -711,6 +731,8 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
         \\INSERT INTO kv VALUES ('bus','ok'), ('read:yw_1','own'), ('read:yw_2','other');
         \\CREATE TABLE vault(secret TEXT);
         \\INSERT INTO vault VALUES ('hidden vault');
+        \\CREATE TABLE share(id TEXT, token_hash TEXT);
+        \\INSERT INTO share VALUES ('link', 'hidden hash');
     );
     try session.exec(
         \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
@@ -776,6 +798,8 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     for ([_][]const u8{
         "\"SELECT password FROM run\"",
         "\"SELECT * FROM vault\"",
+        "\"SELECT id FROM share\"",
+        "\"SELECT token_hash FROM share\"",
         "\"DELETE FROM run\"",
         "\"ATTACH DATABASE ':memory:' AS other\"",
         "\"SELECT 1; SELECT 2\"",
@@ -788,7 +812,47 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     }
     const described = try db(place, testing.io, arena, "{\"schema\":true}", &stop);
     try testing.expect(!described.failed);
-    try testing.expect(std.mem.find(u8, described.text, "run: ") != null);
+    try testing.expectEqualStrings(
+        "approval: id, at, origin, holder, nonce, body, taken, answer, answered_by, " ++
+            "note, answered_at" ++
+            "\nbell: port, who, pid" ++
+            "\nclaim: owner, pattern, at, note" ++
+            "\ncriterion: plan, n, k, text, pass, note" ++
+            "\ndecision: id, at, session, key, question, answer" ++
+            "\nentry: id, plan, n, kind, verdict, body, author, created, source" ++
+            "\nevent: seq, at, run, kind, text" ++
+            "\nkv: key, value" ++
+            "\nlink: a, b, kind" ++
+            "\nmail: id, at, sender, recipient, text, urgent, call, reply_to, read, hops, " ++
+            "chain, delivered, failed" ++
+            "\nplan: id, session, owner_run, title, summary, state, created, updated" ++
+            "\nplan_link: plan, a, b, kind" ++
+            "\nreply: key, at, body" ++
+            "\nrequest: seq, at, op, sender, run, body, reply" ++
+            "\nrun: id, parent, name, state, created, ended, data, answer, metadata, " ++
+            "session, supervisor, plan, step" ++
+            "\nrun_summary: run, project_id, parent_session, of, agent, model, task_title, " ++
+            "plan, step, state, result, error, created_ms, started_ms, ended_ms, attempts, " ++
+            "restarts, input, output, cache_read, cache_write, cost, branch, base, " ++
+            "base_commit, tip, landed_commit, commits_json, retained_ref, verdicts_json, " ++
+            "files_changed, insertions, deletions, lessons_json, cleanup_outcome, " ++
+            "cleanup_why" ++
+            "\nsearch_doc: id, source, unit, path, line, title, body" ++
+            "\nsearch_unit: source, unit, stamp" ++
+            "\nsession: id, kind, title, parent, backend, created, last_seq, last_active" ++
+            "\nsetting: key, value, author, at" ++
+            "\nshare: id, session, level, label, created_by, created_at, expires_at, " ++
+            "revoked_at, from_seq, uses, last_used, token_hash" ++
+            "\nstep: plan, n, title, summary, state, who, brief, updated, notes, skills" ++
+            "\nsummary: session, at, through_seq, text" ++
+            "\ntask_context_bundle: task, generation, version, schema, hash, idem, bytes, " ++
+            "created" ++
+            "\ntask_context_record: task, version, position, key, kind, summary, hash, " ++
+            "data, bytes" ++
+            "\ntask_context_task: id, project_id, owner, publisher, generation, version, " ++
+            "planner_store, planner_id, created, expires, hard_expires, closed",
+        described.text,
+    );
     try testing.expect(std.mem.find(u8, described.text, "password") == null);
     try testing.expect(std.mem.find(u8, described.text, "vault") == null);
 }

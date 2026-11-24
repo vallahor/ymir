@@ -2,6 +2,44 @@
 //! Text and argument order follow src/cm_lib/help.odin in the codemode reference.
 const std = @import("std");
 
+// Discovery describes the detailed scout requests without changing the call schema.
+pub const SCOUT_QUERY_SCHEMA =
+    "{\"properties\":{\"depth\":{\"description\":\"Legacy inventory depth.\",\"minimum\":1," ++
+    "\"type\":\"integer\"},\"expand\":{\"properties\":{\"limit\":{\"maximum\":128,\"minimum\":1," ++
+    "\"type\":\"integer\"},\"offset\":{\"minimum\":0,\"type\":\"integer\"}," ++
+    "\"op\":{\"enum\":[\"body\",\"occurrences\",\"references\"]}," ++
+    "\"result_id\":{\"type\":\"string\"},\"targets\":{\"items\":{\"type\":\"string\"}," ++
+    "\"maxItems\":8,\"minItems\":1,\"type\":\"array\"}},\"required\":[\"result_id\",\"targets\"," ++
+    "\"op\"],\"type\":\"object\"},\"investigation_id\":{\"type\":\"string\"}," ++
+    "\"json\":{\"description\":\"Return the JSON packet instead of readable text; " ++
+    "structured=true requests JSON transport automatically.\",\"type\":\"boolean\"}," ++
+    "\"limit\":{\"description\":\"Legacy inventory page limit; query limits belong " ++
+    "inside queries.\",\"minimum\":1,\"type\":\"integer\"},\"mode\":{\"description\":\"Legacy " ++
+    "inventory mode; do not combine with queries/run/expand.\",\"enum\":[\"tree\"," ++
+    "\"definitions\"]},\"offset\":{\"description\":\"Legacy inventory cursor; query " ++
+    "cursors belong inside queries.\",\"minimum\":0,\"type\":\"integer\"}," ++
+    "\"path\":{\"type\":\"string\"},\"paths\":{\"ite" ++
+    "ms\":{\"type\":\"string\"},\"type\":\"array\"}," ++
+    "\"pattern\":{\"type\":\"string\"}," ++
+    "\"queries\":{\"items\":{\"properties\":{\"from\":{\"type\":\"string\"}," ++
+    "\"id\":{\"type\":\"string\"},\"limit\":{\"maxim" ++
+    "um\":128,\"minimum\":1,\"type\":\"integer\"}," ++
+    "\"offset\":{\"minimum\":0,\"type\":\"integer\"},\"op\":{\"enum\":[\"orient\",\"files\"," ++
+    "\"symbols\",\"body\",\"occurrences\",\"search\",\"grep\",\"text\",\"references\"," ++
+    "\"definition\"]},\"path\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}," ++
+    "\"symbol\":{\"type\":\"string\"},\"query\":{\"description\":\"Literal pattern alias for " ++
+    "occurrences only.\",\"type\":\"string\"},\"text\":{\"description\":\"Literal pattern " ++
+    "alias for occurrences only.\",\"type\":\"string\"}," ++
+    "\"target\":{\"properties\":{\"first\":{\"minimum\":1,\"type\":\"integer\"}," ++
+    "\"name\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"type\":\"object\"}}," ++
+    "\"required\":[\"id\",\"op\"],\"type\":\"object\"},\"maxItems\":8,\"minItems\":1," ++
+    "\"type\":\"array\"},\"recall\":{\"description\":\"A scout id such as s3-ab: reprint " ++
+    "its stored result without rerun.\",\"type\":\"string\"}," ++
+    "\"run\":{\"items\":{\"type\":\"string\"},\"type" ++
+    "\":\"array\"},\"symbol\":{\"type\":\"string\"}," ++
+    "\"view\":{\"enum\":[\"compact\",\"full\"]},\"watch\":{\"type\":\"boolean\"}}," ++
+    "\"type\":\"object\"}";
+
 pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "plan", "plan{title:string, steps:(string|{title:string, accept?:string[], needs?:integer[], " ++
         "task?:string, scout_skip?:string})[], summary?} -> {plan:integer, starts:{step, " ++
