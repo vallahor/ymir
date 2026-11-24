@@ -6227,6 +6227,10 @@ test "agent core: stream rules: a text match cuts the answer and asks again with
     try h.start(&replies, false);
     defer h.close();
     h.native.config.rules_dirs = &rule.dirs;
+    h.native.config.run_stats = try rule.arena.allocator().print(
+        ".zig-cache/tmp/{s}/run_stats.jsonl",
+        .{rule.tmp.sub_path},
+    );
     const agent = h.native.agent();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -6258,6 +6262,15 @@ test "agent core: stream rules: a text match cuts the answer and asks again with
     try testing.expect(std.mem.find(u8, bodies[3], "this is bad") == null);
     try testing.expect(std.mem.find(u8, bodies[3], "still bad") != null);
     try testing.expectEqualStrings(reminder, try last_user_text(arena.allocator(), bodies[3]));
+    // A call line per request and a run line per run: a cut answer's line counts no text.
+    const stats = try json_lines(arena.allocator(), rule.tmp.dir, "run_stats.jsonl");
+    try testing.expectEqual(6, stats.len);
+    for ([_]usize{ 0, 3 }) |cut| {
+        try testing.expectEqual(0, stats[cut].get("textChars").?.integer);
+    }
+    try testing.expectEqual(9, stats[1].get("textChars").?.integer);
+    try testing.expectEqual(1, stats[2].get("rules").?.integer);
+    try testing.expectEqual(1, stats[5].get("rules").?.integer);
 }
 
 test "agent core: stream rules: a tool rule cuts on the call's arguments, not on text" {
@@ -6280,9 +6293,10 @@ test "agent core: stream rules: a tool rule cuts on the call's arguments, not on
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    // The call never runs: no tool item; the text of the next answer matches no tool rule.
+    // The call never runs: no tool item, an empty message; the text of the next answer
+    // matches no tool rule.
     try testing.expectEqualStrings(
-        "note warning Rule danger stopped the answer: asked again with it\n" ++
+        "start\nend \nnote warning Rule danger stopped the answer: asked again with it\n" ++
             "start\ndelta rm -rf is out\nend rm -rf is out\ndone\n",
         out.written(),
     );
@@ -6305,4 +6319,6 @@ test "agent core: stream rules: a tool rule cuts on the call's arguments, not on
     try testing.expectEqual(2, run.get("requests").?.integer);
     try testing.expectEqual(1, run.get("rules").?.integer);
     try testing.expectEqual(0, run.get("retries").?.integer);
+    // The cut answer's line counts no text.
+    try testing.expectEqual(0, stats[0].get("textChars").?.integer);
 }

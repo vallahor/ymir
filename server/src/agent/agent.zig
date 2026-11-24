@@ -2197,6 +2197,9 @@ fn request_answer(
     // A cancel in a retry wait sent no other attempt: nothing more to count.
     const cost = if (lines.open) native.account(call, collect.usage, lines.gap_cold) else null;
     if (collect.rule) |index| {
+        // The cut answer has no blocks: its line counts no text.
+        call.text_chars = 0;
+        call.thinking_chars = 0;
         // The cut was this agent's own: the flag goes before the next request. A stop that
         // came meanwhile set `stop` before the flag, so the check below still sees it.
         native.abort_call.rearm(native.io);
@@ -2337,10 +2340,12 @@ fn request_answer(
 }
 
 /// A stream rule cut the answer: what streamed goes, the rule is fired for this run, and its
-/// body goes into the context as a reminder for the request that comes again.
+/// body goes into the context as a reminder for the request that comes again. The client
+/// sees the cut answer as an empty message, also when no text came.
 fn rule_cut(native: *Native, collect: *Collect, index: u8) TurnError!Answer {
     assert(!collect.early);
-    if (collect.started) try native.push_text(.message_end, "");
+    if (!collect.started) try native.push(.{ .kind = .message_start });
+    try native.push_text(.message_end, "");
     native.rules.fire(index);
     native.run_stats.rules += 1;
     const rule = &native.rules.rules.items[index];
