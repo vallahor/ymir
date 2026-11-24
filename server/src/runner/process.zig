@@ -8010,7 +8010,13 @@ test "bench request: chat bytes with a discovered MCP tool" {
     try expect_model_request(.all, .chat, capture, .mcp_tool);
 }
 
-const RequestExtension = enum { none, context, tool, mcp_tool };
+test "bench request: chat bytes on a worker's first request" {
+    const capture = @embedFile("testdata/model_request/chat_worker.json.txt");
+    try expect_model_request(.all, .chat, capture, .worker);
+}
+
+const RequestExtension = enum { none, context, tool, mcp_tool, worker };
+const REQUEST_WORKER = "yw_0000000000000001";
 
 fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     try expect_model_request(mode, .responses, capture, .none);
@@ -8046,7 +8052,13 @@ fn expect_model_request(
     const home = if (wire == .chat) try std.fs.path.join(arena, &.{ base, "h" }) else base;
     if (wire == .chat) try write_chat_request_tree(tmp.dir, io);
     const root = try std.fs.path.join(arena, &.{ home, "repo" });
-    const launch = if (wire == .chat) try std.fs.path.join(arena, &.{ root, "src" }) else root;
+    const worker = extension == .worker;
+    const launch = if (worker)
+        try request_worker_checkout(arena, io, home, root)
+    else if (wire == .chat)
+        try std.fs.path.join(arena, &.{ root, "src" })
+    else
+        root;
     const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
     const store_path = try std.fs.path.join(arena, &.{ state, trust.STORE_FILE });
     const checks = try std.fs.path.join(arena, &.{ state, "checks.json" });
@@ -8064,7 +8076,8 @@ fn expect_model_request(
     const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(answer.trusted);
     const loads = try tree_loads(arena, io, checks, root, launch, home, answer);
-    try testing.expectEqual(if (wire == .chat) @as(usize, 4) else 2, loads.instructions.len);
+    const instruction_count: usize = if (worker) 3 else if (wire == .chat) 4 else 2;
+    try testing.expectEqual(instruction_count, loads.instructions.len);
     const discovered = try skill_catalog.discover(arena, io, launch, home);
 
     var clock: SystemClock = .init(io);
@@ -8137,7 +8150,10 @@ fn expect_model_request(
     });
     defer catalog.deinit();
     const code_tooling = try catalog.tooling_block(arena, launch);
-    try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
+    try catalog.describe(.{
+        .form = if (worker) .worker else .main,
+        .tools_only = tools_mode == .codemode,
+    });
 
     const fake = @import("../providers/fake.zig");
     const response = "event: response.output_text.delta\ndata: " ++
@@ -8164,10 +8180,11 @@ fn expect_model_request(
             .descriptor = &descriptor,
             .credential = .{ .secret = "fixture-only" },
             .model = "m",
-            .session = "s_request",
+            .session = if (worker) REQUEST_WORKER else "s_request",
+            .head = if (worker) prompt.head_of(.worker, outcome_pieces.DEFAULT) else prompt.HEAD_MAIN,
             .parts = .{
                 .cwd = launch,
-                .project_root = root,
+                .project_root = if (worker) launch else root,
                 .date = "2026-11-24",
                 .instructions = loads.instructions,
                 .skills = try skill_catalog.prompt(arena, discovered),
@@ -8180,7 +8197,16 @@ fn expect_model_request(
         native.fold_plugins = if (host) |*active| active else null;
         try native.set_tooling_block(code_tooling);
         const agent = native.agent();
-        try agent.prompt(.{ .text = if (wire == .chat) "PARITY-GO" else "Reply with Done." });
+        if (worker) {
+            const row: WorkerRun = .{ .id = REQUEST_WORKER, .task = "Inspect the fixture file." };
+            const brief = try worker_prompt(arena, root, row);
+            const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
+            const notice = try worker_start_notice(arena, brief, row, &catalog.codemode, null, git);
+            try agent.send_notice(.{ .text = notice, .literal = true });
+            try agent.prompt(.{ .text = brief });
+        } else {
+            try agent.prompt(.{ .text = if (wire == .chat) "PARITY-GO" else "Reply with Done." });
+        }
         for (0..5000) |_| {
             switch (agent.next() orelse return error.TestUnexpectedResult) {
                 .done => break,
@@ -8197,7 +8223,11 @@ fn expect_model_request(
     try testing.expectEqual(1, provider.bodies.items.len);
     const actual = provider.bodies.items[0];
     const unwrapped = try std.mem.replaceOwned(u8, arena, capture, "\n", "");
-    const expected = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", base);
+    const paths_restored = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", base);
+    const expected = if (worker)
+        try std.mem.replaceOwned(u8, arena, paths_restored, "@WORKER@", REQUEST_WORKER)
+    else
+        paths_restored;
     if (wire == .chat) return testing.expectEqualStrings(expected, actual);
     const Body = struct { instructions: []const u8 };
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -8243,7 +8273,7 @@ fn setup_request_plugin(
     try dir.writeFile(io, .{
         .sub_path = "source/plugin.lua",
         .data = switch (extension) {
-            .none, .mcp_tool => unreachable,
+            .none, .mcp_tool, .worker => unreachable,
             .context => context,
             .tool => tool,
         },
@@ -8271,6 +8301,55 @@ fn write_chat_request_tree(dir: std.Io.Dir, io: std.Io) WriteRequestTreeError!vo
         .sub_path = "h/repo/.agents/skills/probe/SKILL.md",
         .data = "---\nname: probe\ndescription: Check one file.\n---\nCheck the file once.\n",
     });
+}
+
+/// Use the capture's commit metadata so the checked-out head has the same object name.
+fn request_worker_checkout(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    root: []const u8,
+) ![]const u8 {
+    const checkout = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", REQUEST_WORKER },
+    );
+    const commands: []const []const []const u8 = &.{
+        &.{ "init", "-q", "--template=", "-b", "main" },
+        &.{ "add", "-A" },
+        &.{ "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "Set up the fixture" },
+        &.{ "worktree", "add", "-q", "-b", "ymir/" ++ REQUEST_WORKER, checkout, "HEAD" },
+    };
+    const prefix = &.{
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/bin:/bin",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_DATE=1795489699 -0300",
+        "GIT_COMMITTER_DATE=1795489699 -0300",
+        try arena.print("HOME={s}", .{home}),
+        try arena.print("TMPDIR={s}", .{home}),
+        try arena.print("YMIR_STATE_DIR={s}", .{home}),
+        "git",
+        "-C",
+        root,
+    };
+    for (commands) |command| {
+        const result = try std.process.run(arena, io, .{
+            .argv = try std.mem.concat(arena, []const u8, &.{ prefix, command }),
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+            .timeout = .{ .deadline = .fromNow(io, .{
+                .raw = .fromSeconds(10),
+                .clock = .awake,
+            }) },
+        });
+        if (!result.term.success()) {
+            std.debug.print("fixture git: {s}{s}\n", .{ result.stdout, result.stderr });
+            return error.TestUnexpectedResult;
+        }
+    }
+    return checkout;
 }
 
 fn request_tools(body: []const u8) error{MissingTools}![]const u8 {
