@@ -2092,6 +2092,7 @@ const PolicyFeed = struct {
         errdefer comptime unreachable;
         const mode = next.mode;
         if (feed.catalog) |catalog| {
+            // Reap the old shells before the new resolver file can run commands.
             if (catalog.harness.shells()) |shells| shells.set_protected_file(roots_paths[4]);
         }
         feed.gate.put(next, mode_written);
@@ -3923,6 +3924,29 @@ test "runner process: settings write and clear switch the live roots file" {
         \\{"command":"file=alternate-roots.json; printf ' ' >> \"$file\"","timeout":5}
     ;
     for (values, expected_bytes, expected_writes, 0..) |value, expected, expected_write, index| {
+        if (index == 1 and shell_effect) {
+            const command = "touch ready; for ((i=0;i<200;i++)); do " ++
+                "if [ -e release ]; then file=alternate-roots.json; " ++
+                "printf 'old shell' >> \"$file\"; break; fi; sleep .05; done";
+            const args = try std.json.Stringify.valueAlloc(arena, .{
+                .background = true,
+                .command = command,
+            }, .{});
+            const job = harness.run(arena, .bash, args, false, &stop, .script);
+            try testing.expect(!job.failed);
+            const ready = for (0..500) |_| {
+                tmp.dir.access(io, "project/ready", .{}) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        try io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break true;
+            } else false;
+            try testing.expect(ready);
+            try testing.expect(harness.shells().?.jobs_running());
+        }
         if (value) |json| {
             const offset = out.written().len;
             const request = try arena.print(
@@ -3933,6 +3957,21 @@ test "runner process: settings write and clear switch the live roots file" {
             );
             try runner.handle_line(request);
             try testing.expect(std.mem.find(u8, out.written()[offset..], "\"result\":") != null);
+        }
+        if (index == 1 and shell_effect) {
+            const retired = !harness.shells().?.jobs_running();
+            try tmp.dir.writeFile(io, .{ .sub_path = "project/release", .data = "" });
+            const job_args = "{\"job\":1,\"wait\":5}";
+            const ended = harness.run(arena, .bash, job_args, false, &stop, .script);
+            try testing.expect(retired);
+            try testing.expect(ended.failed);
+            const after_switch = try tmp.dir.readFileAlloc(
+                io,
+                "project/alternate-roots.json",
+                arena,
+                .limited(128),
+            );
+            try testing.expectEqualStrings(original_config ++ " ", after_switch);
         }
         const read = harness.run(
             arena,

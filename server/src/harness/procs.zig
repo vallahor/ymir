@@ -47,6 +47,10 @@ profiles: []const ?Profile,
 protected_file: [std.fs.max_path_bytes]u8 = undefined,
 protected_file_len: usize = 0,
 protection_revision: u64 = 0,
+/// The last revision whose old shells the thread has reaped.
+protection_retired: u64 = 0,
+protection_changed: Io.Condition = .init,
+thread_ended: bool = false,
 /// Points into the harness that owns both; the harness does not move (it is allocated
 /// once) and outlives this thread.
 proxy: ?*Proxy,
@@ -657,8 +661,10 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
 /// Ends every shell and job and stops the thread. No call may be open.
 pub fn deinit(procs: *Procs) void {
     if (procs.thread) |thread| {
+        procs.mutex.lockUncancelable(procs.io);
         procs.quit.store(true, .release);
-        procs.wake();
+        if (!procs.thread_ended) procs.wake();
+        procs.mutex.unlock(procs.io);
         thread.join();
     }
     for (&procs.slots) |*slot| slot.command.deinit(procs.gpa);
@@ -703,19 +709,25 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
     procs.wake();
 }
 
-/// The next sandboxed command must protect this absolute file as well as the startup files.
-/// An empty path removes the extra protection. The runner waits for no shell to start here.
+/// Set the next sandboxed command's extra read-only file. An empty path clears it.
+/// The runner must not publish the setting until the thread has reaped the old shells.
 pub fn set_protected_file(procs: *Procs, path: []const u8) void {
     assert(path.len == 0 or std.fs.path.isAbsolute(path));
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     const size = @min(path.len, procs.protected_file.len);
-    if (size == path.len and procs.protected_file_len == size and
-        std.mem.eql(u8, procs.protected_file[0..size], path)) return;
-    @memcpy(procs.protected_file[0..size], path[0..size]);
-    procs.protected_file_len = path.len;
-    procs.protection_revision +%= 1;
-    procs.wake();
+    if (procs.protected_file_len != path.len or
+        !std.mem.eql(u8, procs.protected_file[0..size], path[0..size]))
+    {
+        @memcpy(procs.protected_file[0..size], path[0..size]);
+        procs.protected_file_len = path.len;
+        procs.protection_revision +%= 1;
+        if (!procs.thread_ended) procs.wake();
+    }
+    // Each old child is killed; the exit watcher and bounded drain finish the slot.
+    while (procs.protection_retired != procs.protection_revision and !procs.thread_ended) {
+        procs.protection_changed.waitUncancelable(procs.io, &procs.mutex);
+    }
 }
 
 /// Hands a command to the thread. A warm shell of the request's profile takes it when one
@@ -977,6 +989,10 @@ fn thread_main(procs: *Procs) void {
     for (0..SLOTS_MAX) |index| procs.release(index);
     // A caller still waiting would never wake: release its wait (the contract says none).
     for (&procs.slots) |*slot| slot.done.set(procs.io);
+    procs.mutex.lockUncancelable(procs.io);
+    procs.thread_ended = true;
+    procs.protection_changed.broadcast(procs.io);
+    procs.mutex.unlock(procs.io);
     procs.loop.deinit();
 }
 
@@ -1041,8 +1057,10 @@ fn service(procs: *Procs) void {
             if (slot.phase == .warm) slot.phase = .releasing;
         }
     }
+    const revision = procs.protection_revision;
+    const retiring = revision != procs.protection_retired;
     for (&procs.slots, 0..) |*slot, index| {
-        const outdated = !slot.plain and slot.protection_revision != procs.protection_revision;
+        const outdated = slot.protection_revision != revision;
         switch (slot.phase) {
             .warm => if (outdated) {
                 slot.phase = .releasing;
@@ -1059,8 +1077,11 @@ fn service(procs: *Procs) void {
                 stale[index] = outdated;
             },
             .running => {
-                if (outdated) stale[index] = true;
-                if (slot.cancel != .none and slot.stop == .none) cancels[index] = slot.cancel;
+                if (outdated) {
+                    stale[index] = true;
+                } else if (slot.cancel != .none and slot.stop == .none) {
+                    cancels[index] = slot.cancel;
+                }
             },
             .releasing => releases[index] = true,
             else => {},
@@ -1095,7 +1116,20 @@ fn service(procs: *Procs) void {
         }
         procs.check_end(index);
     }
+    if (retiring) procs.acknowledge_retirement(revision);
     procs.refill();
+}
+
+fn acknowledge_retirement(procs: *Procs, revision: u64) void {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    if (revision != procs.protection_revision or revision == procs.protection_retired) return;
+    // This service pass released stale warm shells. Stale commands still need an exit.
+    for (&procs.slots) |*slot| {
+        if (slot.phase == .running and slot.protection_revision != revision) return;
+    }
+    procs.protection_retired = revision;
+    procs.protection_changed.broadcast(procs.io);
 }
 
 fn set_phase(procs: *Procs, index: usize, phase: Phase) void {
