@@ -577,7 +577,15 @@ pub fn run(
         if (file.len > 0) try paths.absolute(arena, os, current, file) else try layout.file(arena, os, "checks.json")
     else
         try layout.file(arena, os, "checks.json");
-    const loads = try tree_loads(arena, io, user_checks, root, launch, folders.home, workspace_trust);
+    const loads = try tree_loads(
+        arena,
+        io,
+        user_checks,
+        root,
+        launch,
+        folders.home,
+        workspace_trust,
+    );
     const launch_root = trust.tree_root(arena, io, launch) catch |err| switch (err) {
         error.NoTreeRoot => launch,
         error.OutOfMemory => return error.OutOfMemory,
@@ -3147,11 +3155,17 @@ fn workspace_trust_of(
         folder,
         environ_map.get(trust.ENV) orelse "",
     );
-    if (!answer.trusted and (answer.failure == null or
-        answer.failure == .store_unreadable) and
-        try trust.reference_consent(arena, home, answer.root))
-    {
-        return .{ .trusted = true, .root = answer.root };
+    if (!answer.trusted and answer.root.len > 0) {
+        // An older store at this exact path has no current schema. A different unreadable
+        // store remains a refusal; a private HOME store cannot override that failure.
+        const home_state = try std.fs.path.join(arena, &.{ home, ".ymir" });
+        const legacy_here = answer.failure == .store_unreadable and
+            paths.equal(.native, layout.root, home_state);
+        if (answer.failure == null or legacy_here) {
+            if (try trust.reference_consent(arena, home, answer.root)) {
+                return .{ .trusted = true, .root = answer.root };
+            }
+        }
     }
     if (answer.failure) |failure| std.log.warn(
         "workspace trust: {s}: the working tree is not trusted",
@@ -3281,7 +3295,11 @@ fn path_under(path: []const u8, root: []const u8) bool {
 }
 
 /// An inner linked tree must not read the main checkout's instructions.
-fn worktree_main(arena: std.mem.Allocator, io: std.Io, dir: []const u8) std.mem.Allocator.Error![]const u8 {
+fn worktree_main(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+) std.mem.Allocator.Error![]const u8 {
     const path = try std.fs.path.join(arena, &.{ dir, ".git" });
     const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096)) catch |err|
         switch (err) {
@@ -7379,6 +7397,173 @@ test "runner process: project scripts with -c in their arguments run" {
     try testing.expect(std.mem.find(u8, output, "project utility: module-success") != null);
     try testing.expect(std.mem.find(u8, script_run.output, "Blocked by") == null);
     try testing.expectEqual(@as(usize, 0), script_run.audit.len);
+}
+
+test "bench request: codemode instructions and tools equal the capture" {
+    try expect_bench_request(.codemode, @embedFile("testdata/model_request/codemode.json.txt"));
+}
+
+test "bench request: all instructions and tools equal the capture" {
+    try expect_bench_request(.all, @embedFile("testdata/model_request/all.json.txt"));
+}
+
+fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Run the narrow check.\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/AGENTS.md",
+        .data = "Keep the change small.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/main.lua",
+        .data = "local function twice(n) return n + n end\nreturn twice(2)\n",
+    });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const store_path = try std.fs.path.join(arena, &.{ state, trust.STORE_FILE });
+    const checks = try std.fs.path.join(arena, &.{ state, "checks.json" });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("YMIR_TOOLS", @tagName(mode));
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    const before = try workspace_trust_of(arena, io, &layout, &env, home, root);
+    try testing.expect(!before.trusted);
+    const denied = try tree_loads(arena, io, checks, root, root, home, before);
+    try testing.expectEqual(1, denied.instructions.len);
+    // The explicit grant that the private bench launcher records with --trust.
+    _ = try trust.trust(arena, io, store_path, root, 1);
+    const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
+    try testing.expect(answer.trusted);
+    const loads = try tree_loads(arena, io, checks, root, root, home, answer);
+    try testing.expectEqual(2, loads.instructions.len);
+
+    var clock: SystemClock = .init(io);
+    var stack = settings_layers.empty_stack();
+    const tools_mode = try settings_layers.tools_mode_of(
+        gpa,
+        &stack,
+        "openai/m",
+        env.get("YMIR_TOOLS") orelse "",
+    );
+    try testing.expectEqual(mode, tools_mode);
+    const policy: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
+    const loaded = try PolicyGate.load_settings(gpa, &stack, policy, .auto, .main, null);
+    var gate: PolicyGate = .init(gpa, io, loaded, .main, clock.clock());
+    defer gate.deinit();
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var harness: SessionTools = undefined;
+    try harness.start(gpa, io, clock.clock(), arena, .{
+        .tree_trusted = answer.trusted,
+        .root = root,
+        .home = home,
+        .temp = home,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &gate.policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ home, "spill" }),
+        .spill_run = 1,
+        .guard = guard,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit(gpa, io);
+    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness.harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ state, GRAMMARS_FOLDER }),
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = guard,
+        .profile = null,
+        .session = "s_request",
+    });
+    defer catalog.deinit();
+    const code_tooling = try catalog.tooling_block(arena, root);
+    try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
+
+    const fake = @import("../providers/fake.zig");
+    const response = "event: response.output_text.delta\ndata: " ++
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n" ++
+        "event: response.completed\ndata: " ++
+        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    const replies: []const fake.Reply = &.{.{ .recorded = response }};
+    var provider = try fake.Server.init(io, 0, replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    const descriptor: descriptor_module.Descriptor = .{
+        .id = "fixture",
+        .base_url = provider.url(&url),
+        .auth = .bearer,
+        .wire = .responses,
+    };
+    {
+        var native: Native = .init(gpa, io, clock.clock(), .{
+            .descriptor = &descriptor,
+            .credential = .{ .secret = "fixture-only" },
+            .model = "m",
+            .session = "s_request",
+            .parts = .{
+                .cwd = root,
+                .project_root = root,
+                .date = "2026-11-24",
+                .instructions = loads.instructions,
+            },
+            .keepwarm = false,
+            .tools_mode = tools_mode,
+        });
+        defer native.deinit();
+        native.tools = catalog.tools();
+        try native.set_tooling_block(code_tooling);
+        const agent = native.agent();
+        try agent.prompt(.{ .text = "Reply with Done." });
+        for (0..5000) |_| {
+            switch (agent.next() orelse return error.TestUnexpectedResult) {
+                .done => break,
+                .failure => return error.TestUnexpectedResult,
+                .pending => try io.sleep(.fromMilliseconds(1), .awake),
+                else => {},
+            }
+        } else return error.TestUnexpectedResult;
+    }
+    try serving.await(io);
+    try testing.expectEqual(1, provider.bodies.items.len);
+    const actual = provider.bodies.items[0];
+    const unwrapped = try std.mem.replaceOwned(u8, arena, capture, "\n", "");
+    const expected = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", home);
+    const Body = struct { instructions: []const u8 };
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const want = try std.json.parseFromSliceLeaky(Body, arena, expected, options);
+    const got = try std.json.parseFromSliceLeaky(Body, arena, actual, options);
+    try testing.expectEqualStrings(want.instructions, got.instructions);
+    try testing.expectEqualStrings(try request_tools(expected), try request_tools(actual));
+}
+
+fn request_tools(body: []const u8) error{MissingTools}![]const u8 {
+    const key = "\"tools\":";
+    const start = (std.mem.find(u8, body, key) orelse return error.MissingTools) + key.len;
+    const end = std.mem.find(u8, body[start..], ",\"tool_choice\":") orelse
+        return error.MissingTools;
+    return body[start..][0..end];
 }
 
 test "runner process: an untrusted tree loads no instructions, project checks or notes and has one notice; trusted, today's loads" {
