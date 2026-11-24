@@ -11,6 +11,7 @@ const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const Spill = @import("spill.zig").Spill;
 const Procs = @import("procs.zig");
+const guard = @import("../sandbox/guard.zig");
 
 const Result = catalog.Result;
 const Args = files.Args;
@@ -242,8 +243,52 @@ fn ended_in(cwd: []const u8, base: []const u8) ?[]const u8 {
     return cwd;
 }
 
+/// What a model's bash command needs for its sandbox lines.
+pub const SandboxLines = struct {
+    /// The user's answer for a hidden path a refused command names; null: none.
+    grant: ?guard.SecretGrant = null,
+    /// The run has ask_user{} (a user card): only then the line names it.
+    ask_user: bool = false,
+};
+
+/// The sandbox lines of a finished foreground command, as the stderr part gets them: the hint
+/// with the refused path or hidden path line when the sandbox refused it, then the change of
+/// the sandbox since the last command.
+fn sandbox_notice(
+    arena: std.mem.Allocator,
+    shells: *const Procs,
+    finished: Procs.Finished,
+    command: []const u8,
+    lines: SandboxLines,
+) error{OutOfMemory}![]const u8 {
+    var text: []const u8 = "";
+    if (finished.sandbox) |index| if (shells.profiles[index]) |*profile| {
+        const out = finished.output;
+        const err = finished.err.output;
+        if (guard.hint(true, finished.end.success(), out, err)) |hint| {
+            const cwd = if (finished.cwd.len > 0) finished.cwd else shells.root;
+            var line = try guard.refused_line(arena, shells.io, profile, cwd, out, err);
+            if (line.len == 0) line = try guard.secret_line(
+                arena,
+                profile,
+                lines.grant,
+                lines.ask_user,
+                command,
+                out,
+                err,
+            );
+            text = try std.mem.concat(arena, u8, &.{ hint, line });
+        }
+    };
+    if (finished.change) |change| text = try std.mem.concat(arena, u8, &.{
+        text,
+        try guard.change_line(arena, change.on, change.net, change.old),
+    });
+    return text;
+}
+
 /// One ended command as a result: the preview, then a cut note, then the end when it is not
-/// a plain success.
+/// a plain success. `notice`: the sandbox lines, after stderr.
 fn ended(
     arena: std.mem.Allocator,
     spill: *Spill,
@@ -255,6 +300,7 @@ fn ended(
     structured: bool,
     base: []const u8,
     presentation: Presentation,
+    notice: []const u8,
 ) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) {
@@ -280,12 +326,11 @@ fn ended(
     // A job's output is one file in write order, with no folder it ended in.
     const cwd = if (job == null) ended_in(finished.cwd, base) else null;
     var shown = preview;
-    if (finished.inherited_sandbox) {
+    const inherited = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
+    if (notice.len + inherited.len > 0) {
         const separator = if (finished.err.total > 0) "" else if (shown.text.len == 0 or
             std.mem.endsWith(u8, shown.text, "\n")) "[stderr]\n" else "\n[stderr]\n";
-        shown.text = try std.mem.concat(arena, u8, &.{
-            shown.text, separator, INHERITED_SANDBOX_NOTICE,
-        });
+        shown.text = try std.mem.concat(arena, u8, &.{ shown.text, separator, notice, inherited });
     }
     write_text(writer, shown, result, exit, finished.ms, job, cwd) catch return error.OutOfMemory;
     if (result.state == .passed and finished.inherited_sandbox and presentation == .direct) {
@@ -389,6 +434,7 @@ pub fn run(
     structured: bool,
     stop: *const std.atomic.Value(bool),
     presentation: Presentation,
+    lines: ?SandboxLines,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
     if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
@@ -412,6 +458,7 @@ pub fn run(
         .timeout_ns = if (background) 0 else @as(u64, timeout_s) * std.time.ns_per_s,
         .job = background,
         .streams = if (background) .merged else .split,
+        .track_sandbox = lines != null and !background,
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Busy => files.fail(arena, "bash is busy: too many shells and jobs run", .{}),
@@ -440,6 +487,10 @@ pub fn run(
     }
     if (!shells.wait(id, stop, null, true)) return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
+    const notice = if (lines) |model|
+        try sandbox_notice(arena, shells, finished, command, model)
+    else
+        "";
     return ended(
         arena,
         spill,
@@ -451,6 +502,7 @@ pub fn run(
         structured,
         shells.root,
         presentation,
+        notice,
     );
 }
 
@@ -484,6 +536,7 @@ pub fn user_end(
         false,
         base,
         .direct,
+        "",
     );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
@@ -520,6 +573,7 @@ fn run_job(
             structured,
             shells.root,
             .script,
+            "",
         );
     }
     const peek = try shells.peek(id, arena);

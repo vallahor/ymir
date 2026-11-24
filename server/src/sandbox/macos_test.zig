@@ -129,15 +129,15 @@ test "sandbox macos: writes stay in the root" {
     defer outside.deinit(testing.allocator);
     try testing.expect(refused(&outside));
     try testing.expect(!fixture.exists("out/a"));
-    var hint_buffer: [1024]u8 = undefined;
-    const hint = guard.explain(
+    const arena = fixture.arena_state.allocator();
+    const hint = try guard.refused_line(
+        arena,
+        testing.io,
         &p,
         fixture.root,
-        false,
         outside.stdout,
         outside.stderr,
-        &hint_buffer,
-    ).?;
+    );
     try testing.expect(std.mem.find(u8, hint, "outside the writable trees") != null);
 }
 
@@ -205,15 +205,14 @@ test "sandbox macos: python, nested bash and a link do not leave the root" {
         defer python.deinit(testing.allocator);
         try testing.expect(refused(&python));
         try testing.expect(!fixture.exists("out/p"));
-        var hint_buffer: [1024]u8 = undefined;
-        const hint = guard.explain(
+        const hint = try guard.refused_line(
+            fixture.arena_state.allocator(),
+            testing.io,
             &p,
             fixture.root,
-            false,
             python.stdout,
             python.stderr,
-            &hint_buffer,
-        ).?;
+        );
         try testing.expect(std.mem.find(u8, hint, "/out/p") != null);
     }
 }
@@ -228,23 +227,23 @@ test "sandbox macos: hidden paths, deny rules and git hooks" {
     defer hidden.deinit(testing.allocator);
     try testing.expect(refused(&hidden));
     try testing.expect(std.mem.find(u8, hidden.stdout, "s3cret") == null);
-    var hint_buffer: [1024]u8 = undefined;
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        guard.explain(&p, fixture.root, false, hidden.stdout, hidden.stderr, &hint_buffer),
+    const arena = fixture.arena_state.allocator();
+    try testing.expectEqualStrings(
+        "",
+        try guard.refused_line(arena, testing.io, &p, fixture.root, hidden.stdout, hidden.stderr),
     );
 
     var locked = try fixture.bash(&p, "touch locked/x");
     defer locked.deinit(testing.allocator);
     try testing.expect(refused(&locked));
-    const hint = guard.explain(
+    const hint = try guard.refused_line(
+        arena,
+        testing.io,
         &p,
         fixture.root,
-        false,
         locked.stdout,
         locked.stderr,
-        &hint_buffer,
-    ).?;
+    );
     try testing.expect(std.mem.find(u8, hint, "deny file.write locked/**") != null);
 
     // A move of the guarded folder would take the denied tree from under its rule.
