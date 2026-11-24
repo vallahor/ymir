@@ -5901,6 +5901,69 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     try testing.expectEqualStrings("project.db", reply.text);
 }
 
+test "runner process: native worker and msg report intent and field errors" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local out = {}
+        \\local function run(f, a)
+        \\  local ok, r = pcall(f, a)
+        \\  out[#out+1] = tostring(ok)..' '..tostring(r)..' | '..json.encode(a)
+        \\end
+        \\run(tools.worker, {action='start', task='x', taks='y'})
+        \\run(tools.worker, {action='start', taks='y'})
+        \\run(tools.worker, {action='start', task='x', zzz=1})
+        \\run(tools.worker, {action='steer', arg='w1', msg='go'})
+        \\run(tools.worker, {action='resume', id='w2'})
+        \\run(tools.msg, {to='x'})
+        \\run(tools.msg, {action='progress', text='x'})
+        \\run(tools.msg, {action='send', text='x'})
+        \\run(tools.msg, {acton='send', to='s', text='x'})
+        \\return table.concat(out, '\n')
+    );
+    const expected =
+        "false worker: unknown field taks (did you mean task? it is given too); fields" ++
+        ": action, agent, discard, display_description, display_title, dry, effort, ex" ++
+        "pect, group, has_branch, has_worktree, id, ids, leftovers, lessons, match, ma" ++
+        "x, merged, metadata, minutes, model, name, of, older_than, orphans, plan, pol" ++
+        "icy, priority, restart, scout, scout_skip, skills, state, step, strategy, tas" ++
+        "k, text, timeout, tree, worktree | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
+        "k\":\"x\"}\nfalse worker: start requires receiver-local scout recipes or a no" ++
+        "nempty scout_skip reason\n(took taks as task) | {\"action\":\"start\",\"task" ++
+        "\":\"y\"}\nfalse worker: start requires receiver-local scout recipes or a non" ++
+        "empty scout_skip reason\n(ignored unknown field zzz; fields: action, agent, d" ++
+        "iscard, display_description, display_title, dry, effort, expect, group, has_b" ++
+        "ranch, has_worktree, id, ids, leftovers, lessons, match, max, merged, metadat" ++
+        "a, minutes, model, name, of, older_than, orphans, plan, policy, priority, res" ++
+        "tart, scout, scout_skip, skills, state, step, strategy, task, text, timeout, " ++
+        "tree, worktree) | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
+        "orker \"w1\" | {\"action\":\"steer\",\"id\":\"w1\",\"text\":\"go\"}\nfalse wo" ++
+        "rker: resume needs text: tools.worker{action=\"resume\", id=w2, text=\"what t" ++
+        "o do now\"}; fields: action, agent, discard, display_description, display_tit" ++
+        "le, dry, effort, expect, group, has_branch, has_worktree, id, ids, leftovers," ++
+        " lessons, match, max, merged, metadata, minutes, model, name, of, older_than," ++
+        " orphans, plan, policy, priority, restart, scout, scout_skip, skills, state, " ++
+        "step, strategy, task, text, timeout, tree, worktree | {\"action\":\"resume\"," ++
+        "\"id\":\"w2\"}\nfalse msg: action is required (progress, send, call, reply, r" ++
+        "ead, forward, sent); fields: action, id, text, timeout, to, urgent | {\"to\":" ++
+        "\"x\"}\nfalse msg: progress goes to your supervisor: tools.msg{action=\"progr" ++
+        "ess\", to=\"supervisor\", text=\"...\"}; fields: action, id, text, timeout, t" ++
+        "o, urgent | {\"action\":\"progress\",\"text\":\"x\"}\n" ++
+        "false msg: to is required: \"supervisor\", parent().id, a worker id or name, " ++
+        "\"*\" (your tree) or an array of ids; fields: action, id, text, timeout, " ++
+        "to, urgent | {\"action\":\"send\",\"text\":\"x\"}\n" ++
+        "false msg: nobody to send as \"s\" (\"supervisor\", parent(), a live worker's id or name, " ++
+        "\"*\" or an array of these)\n" ++
+        "(took acton as action) | {\"action\":\"send\",\"text\":\"x\",\"to\":\"s\"}";
+    const shown = std.mem.cut(u8, output.text, "\n\ntrace[") orelse
+        return error.MissingTrace;
+    try testing.expectEqualStrings(expected, shown[0]);
+    try testing.expect(!output.failed);
+}
+
 test "runner process: native msg reads only the caller's unread mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

@@ -62,6 +62,7 @@ pub const Name = enum {
     approval,
     claim,
     decisions,
+    worker,
 };
 
 const START_FIELDS = [_][]const u8{
@@ -78,6 +79,101 @@ const START_FIELDS = [_][]const u8{
     "scout_skip",
     "lessons",
 };
+
+const WORKER_SCHEMA =
+    "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
+    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"link\",\"monitor\"," ++
+    "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
+    "\"delete\",\"orphans\"],\"type\":\"string\"},\"agent\":{\"description\":\"start: ag" ++
+    "ent kind (default worker)\"," ++
+    "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
+    "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
+    "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
+    "opped\"," ++
+    "\"type\":\"object\"},\"display_title\":{\"description\":\"UI title, ≤96 bytes; no" ++
+    "t task text\"," ++
+    "\"type\":\"string\"},\"scout_skip\":{\"description\":\"start: nonempty reason why r" ++
+    "eceiver-local scout is unnecessary; mutually exclusive with scout\"," ++
+    "\"type\":\"string\",\"minLength\":1,\"maxLength\":8192},\"scout\":{" ++
+    "\"description\":\"start: required unless scout_skip gives a reason. 1..4 receiver-l" ++
+    "ocal executable recipes (legacy text alone is insufficient); 8 KiB request; 24 KiB " ++
+    "bounded result. Runs in receiver checkout before first request; no inheritance. Pas" ++
+    "s selected context to supervisors.\"," ++
+    "\"type\":\"array\",\"minItems\":1,\"maxItems\":4,\"items\":{" ++
+    "\"type\":\"object\",\"oneOf\":[{\"required\":[\"path\"]},{\"required\":[\"paths\"]}" ++
+    "],\"additionalProperties\":false,\"properties\":{\"path\":{" ++
+    "\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"minItems\":1," ++
+    "\"maxItems\":4,\"items\":{\"type\":\"string\"}},\"queries\":{" ++
+    "\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{" ++
+    "\"type\":\"object\"}},\"view\":{\"enum\":[\"compact\",\"full\"]}" ++
+    ",\"run\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{" ++
+    "\"type\":\"string\"}},\"pattern\":{\"type\":\"string\"},\"symbol\":{" ++
+    "\"type\":\"string\"},\"mode\":{\"enum\":[\"definitions\",\"tree\"]}" ++
+    ",\"depth\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8}" ++
+    ",\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{" ++
+    "\"type\":\"integer\",\"minimum\":1,\"maximum\":20000},\"json\":{" ++
+    "\"type\":\"boolean\"},\"watch\":{\"type\":\"boolean\"},\"text\":{" ++
+    "\"type\":\"string\"}}}},\"effort\":{\"description\":\"start, model: thinking level;" ++
+    " wins over a :thinking suffix\"," ++
+    "\"enum\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
+    "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
+    "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
+    "\"type\":\"string\"},\"max\":{\"description\":\"limit: workers of your tree at once\"," ++
+    "\"type\":\"integer\"},\"metadata\":{\"type\":\"object\"},\"minutes\":{" ++
+    "\"description\":\"activity: window, default 20\",\"type\":\"number\"}" ++
+    ",\"model\":{\"description\":\"provider/id[:thinking]; start: default yours; model: " ++
+    "the new one, it keeps its session\"," ++
+    "\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"of\":{\"description\":\"start" ++
+    ": the worker this run reviews\"," ++
+    "\"type\":\"string\"},\"plan\":{\"type\":\"integer\"},\"priority\":{" ++
+    "\"type\":\"integer\"},\"restart\":{\"type\":\"string\"},\"skills\":{" ++
+    "\"description\":\"start: skills of its first request\"," ++
+    "\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"step\":{" ++
+    "\"description\":\"start: the plan step it takes\",\"type\":\"integer\"}" ++
+    ",\"strategy\":{\"type\":\"string\"},\"task\":{\"description\":\"start: complete bri" ++
+    "ef; no inherited conversation; plain English sentences with normal spaces (\\\"exit" ++
+    " 0\\\", not \\\"exit0\\\")\"," ++
+    "\"type\":\"string\"},\"text\":{\"description\":\"steer: the message; resume: what n" ++
+    "ext; cancel: why\"," ++
+    "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 120\"," ++
+    "\"type\":\"number\"},\"tree\":{\"description\":\"list: these runs only; find, delet" ++
+    "e: me (the runs you command, default) or all (your session's tree)\"," ++
+    "\"enum\":[\"me\",\"parent\",\"children\",\"siblings\",\"all\"]," ++
+    "\"type\":\"string\"},\"ids\":{\"description\":\"find, delete: run ids or names (orp" ++
+    "hans: their yw_ id)\"," ++
+    "\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"state\":{" ++
+    "\"description\":\"find, delete: queued, running, sleeping, done, failed, cancelled," ++
+    " died, live or ended\"," ++
+    "\"type\":\"string\"},\"match\":{\"description\":\"find, delete: text in the id, name or task\"," ++
+    "\"type\":\"string\"},\"merged\":{\"description\":\"find, delete: its branch is in its base\"," ++
+    "\"type\":\"boolean\"},\"has_worktree\":{\"type\":\"boolean\"}" ++
+    ",\"has_branch\":{\"type\":\"boolean\"},\"older_than\":{\"description\":\"find, dele" ++
+    "te: minutes since its end\"," ++
+    "\"type\":\"number\"},\"orphans\":{\"description\":\"find, delete: only ymir/yw_* wo" ++
+    "rktrees and branches with no run, and rows whose worktree or branch is gone (orphan" ++
+    "s = find with orphans=true)\"," ++
+    "\"type\":\"boolean\"},\"leftovers\":{\"description\":\"find, delete, a main session" ++
+    " only: the runs of ended sessions project-wide, minimal fields\"," ++
+    "\"type\":\"boolean\"},\"dry\":{\"description\":\"delete: show what would go and wha" ++
+    "t is refused\"," ++
+    "\"type\":\"boolean\"},\"discard\":{\"description\":\"delete: also unmerged commits " ++
+    "and source changes; the answer gives the head commit to recover them\"," ++
+    "\"type\":\"boolean\"},\"expect\":{\"description\":\"delete: the count that must go," ++
+    " else nothing goes\"," ++
+    "\"type\":\"integer\"},\"worktree\":{\"description\":\"start: own git worktree (ymir" ++
+    "/<id>); default true in a git checkout with a commit, false with of; false: your fo" ++
+    "lder\"," ++
+    "\"type\":\"boolean\"}},\"required\":[\"action\"],\"type\":\"object\"}";
+
+const MSG_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\"" ++
+    ":\"string\",\"enum\":[\"progress\",\"send\",\"call\",\"reply\",\"read\",\"forward\"" ++
+    ",\"sent\"]},\"to\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"descriptio" ++
+    "n\":\"plain English sentences with normal spaces (\\\"exit 0\\\", not \\\"exit0\\\"" ++
+    ")\"},\"urgent\":{\"type\":\"boolean\"},\"id\":{\"type\":\"integer\",\"description\"" ++
+    ":\"reply/forward: the message number; read: a call of yours to wait for; sent: a me" ++
+    "ssage of yours\"},\"timeout\":{\"type\":\"number\",\"description\":\"read id: secon" ++
+    "ds to wait, max 120\"}}}";
 
 const PLAN_DESCRIPTION =
     "Track one multi-step delivery (at most 8 steps). create: title, steps " ++
@@ -221,9 +317,9 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "msg",
         .description = "Send mail, a call or a reply.",
-        .schema_json = schema_of(Coordinator.MsgArgs),
+        .schema_json = MSG_SCHEMA,
         .effect = .agents,
-        .fields = &.{ "to", "text", "call", "reply", "urgent" },
+        .fields = &.{ "action", "id", "text", "timeout", "to", "urgent" },
         .strict = true,
     },
     .{
@@ -268,6 +364,22 @@ pub const TOOLS = [_]Tool{
         .schema_json = schema_of(DecisionsArgs),
         .effect = .read,
         .fields = &.{ "query", "limit", "id", "offset" },
+        .strict = true,
+    },
+    .{
+        .name = "worker",
+        .description = "Start, inspect, wait for or manage a run.",
+        .schema_json = WORKER_SCHEMA,
+        .effect = .agents,
+        .fields = &.{
+            "action",     "agent",     "discard", "display_description", "display_title", "dry",
+            "effort",     "expect",    "group",   "has_branch",          "has_worktree",  "id",
+            "ids",        "leftovers", "lessons", "match",               "max",           "merged",
+            "metadata",   "minutes",   "model",   "name",                "of",            "older_than",
+            "orphans",    "plan",      "policy",  "priority",            "restart",       "scout",
+            "scout_skip", "skills",    "state",   "step",                "strategy",      "task",
+            "text",       "timeout",   "tree",    "worktree",
+        },
         .strict = true,
     },
     .{
@@ -357,6 +469,18 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    msg_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
+    worker_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
     decisions_fn: ?*const fn (
         context: *anyopaque,
         arena: Allocator,
@@ -428,7 +552,18 @@ pub fn call(
     const form: ?start_fields.Form = switch (name) {
         .start => .start,
         .worker_start => .worker_start,
-        .plan, .close, .review, .msg, .wait, .query, .consult, .approval, .claim, .decisions => null,
+        .plan,
+        .close,
+        .review,
+        .msg,
+        .wait,
+        .query,
+        .consult,
+        .approval,
+        .claim,
+        .decisions,
+        .worker,
+        => null,
     };
     if (form) |start_form| {
         if (try start_fields.unknown(arena, start_form, args_json)) |refusal| {
@@ -498,6 +633,10 @@ fn dispatch(
             claim(coordinator.control.context, arena, args_json)
         else
             .{ .text = "claim: not available in this server yet", .failed = true },
+        .worker => if (coordinator.control.worker_fn) |worker|
+            worker(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "worker: not available in this server yet", .failed = true },
         .decisions => if (coordinator.control.decisions_fn) |read|
             read(coordinator.control.context, arena, args_json)
         else
@@ -1210,13 +1349,17 @@ const MsgArgs = struct {
 
 fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
     const input = try parse(std.json.Value, arena, args_json);
-    const Action = enum { read };
+    const Action = enum { read, send, call, reply, progress, forward, sent };
     if (input == .object) {
         if (input.object.get("action")) |action| {
-            if (action == .string and std.meta.stringToEnum(Action, action.string) == .read) {
-                if (input.object.count() != 1) return error.UnknownField;
-                return coordinator.read_inbox(arena);
+            if (action != .string) return error.UnexpectedToken;
+            const verb = std.meta.stringToEnum(Action, action.string) orelse
+                return error.InvalidEnumTag;
+            if (verb == .read and input.object.count() == 1) return coordinator.read_inbox(arena);
+            if (coordinator.control.msg_fn) |native| {
+                return native(coordinator.control.context, arena, args_json);
             }
+            return coordinator.refuse(arena, "msg: {t} is not available here", .{verb});
         }
     }
     return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));

@@ -133,6 +133,8 @@ pub fn open(
                 .wait_fn = wait,
                 .seed_fn = seed_context,
                 .claim_fn = native_claim,
+                .worker_fn = native_worker,
+                .msg_fn = native_msg,
                 .decisions_fn = decisions,
             },
             .clock = clock,
@@ -409,6 +411,42 @@ const MsgArgs = struct {
     reply: i64 = 0,
     urgent: bool = false,
 };
+
+fn native_msg(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const Args = struct {
+        action: enum { progress, send, call, reply, read, forward, sent },
+        to: []const u8 = "",
+        text: std.json.Value = .null,
+        urgent: bool = false,
+        id: i64 = 0,
+        timeout: ?f64 = null,
+    };
+    const args = parse_args(Args, arena, args_json) catch |err| return bad_args(arena, .msg, err);
+    switch (args.action) {
+        .read => {
+            const seconds = @max(0, @min(args.timeout orelse 30, 120));
+            const stopped: std.atomic.Value(bool) = .init(false);
+            return coordination.wait_mail(arena, args.id, @intFromFloat(seconds * 1000), coordination.coordinator.stop orelse &stopped) catch |err|
+                failed(arena, "msg", err);
+        },
+        .send, .call, .reply => {
+            const shaped: MsgArgs = .{
+                .to = args.to,
+                .text = args.text,
+                .call = args.action == .call,
+                .reply = if (args.action == .reply) args.id else 0,
+                .urgent = args.urgent,
+            };
+            return coordination.msg(arena, try std.json.Stringify.valueAlloc(arena, shaped, .{}));
+        },
+        .progress, .forward, .sent => return refused(arena, "msg: {t} is not available here", .{args.action}),
+    }
+}
 
 /// msg{to?, text, call?, reply?, urgent?}: `to` defaults to the caller's parent run. A
 /// message (not a call) to an ended child of the caller resumes the child with the text.
@@ -1755,6 +1793,75 @@ fn worker_activity(
         .workers = rows.items,
         .text = text,
     }, .{}) };
+}
+
+fn native_worker(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!catalog_module.Result {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    const Action = enum { start, steer, @"resume", wait, status, cancel, model, brief, activity };
+    const NativeArgs = struct {
+        action: []const u8,
+        id: []const u8 = "",
+        text: []const u8 = "",
+        timeout: ?f64 = null,
+    };
+    const args = parse_args(NativeArgs, arena, args_json) catch |err|
+        return bad_args(arena, .worker, err);
+    const action = std.meta.stringToEnum(Action, args.action) orelse {
+        const facts = std.meta.stringToEnum(housekeeping.Action, args.action) orelse
+            return refused(arena, "worker: unknown action {q}", .{args.action});
+        return coordination.worker_facts(arena, .worker, facts, args_json);
+    };
+    switch (action) {
+        .start => return coordination.worker_start(arena, args_json),
+        .steer => return coordination.steer_worker(arena, args.id, args.text),
+        .@"resume" => {
+            const found = coordination.run_state(arena, args.id) catch |err|
+                return failed(arena, "worker", err);
+            if (found.state == null) return refused(arena, "no worker {q}", .{args.id});
+            if (!(coordination.is_child(found.id) catch |err| return failed(arena, "worker", err))) {
+                return refused(arena, "worker: {s} is not a run you started", .{found.id});
+            }
+            const reply = request(coordination, arena, .{
+                .kind = .@"resume",
+                .id = found.id,
+                .text = args.text,
+            }) catch |err| return failed(arena, "worker", err);
+            if (!reply.ok) return refused(arena, "worker: {s}", .{reply.@"error"});
+            return .{ .text = try arena.print("Done: resume {s}.", .{found.id}) };
+        },
+        .wait => {
+            const payload = try std.json.Stringify.valueAlloc(arena, .{
+                .ids = &.{args.id},
+                .seconds = args.timeout,
+            }, .{ .emit_null_optional_fields = false });
+            const stopped: std.atomic.Value(bool) = .init(false);
+            return coordination.wait_helper(arena, payload, coordination.coordinator.stop orelse
+                &stopped);
+        },
+        .status, .cancel, .model, .brief => {
+            var legacy: WorkerArgs = .{};
+            const input = parse_args(std.json.Value, arena, args_json) catch |err|
+                return bad_args(arena, .worker, err);
+            legacy.id = .{ .string = args.id };
+            legacy.cancel = action == .cancel;
+            legacy.brief = action == .brief;
+            if (action == .model) {
+                if (input.object.get("model")) |item| {
+                    if (item == .string) legacy.model = item.string;
+                }
+                if (input.object.get("effort")) |item| {
+                    if (item == .string) legacy.effort = item.string;
+                }
+            }
+            const payload = try std.json.Stringify.valueAlloc(arena, legacy, .{});
+            return coordination.worker(arena, payload);
+        },
+        .activity => return coordination.worker_look(arena, .worker_activity, args_json),
+    }
 }
 
 const WorkerArgs = struct {
