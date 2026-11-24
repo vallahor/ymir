@@ -319,7 +319,8 @@ pub const Snapshot = struct {
                 return error.OutOfMemory;
             writer.writeByte(')') catch return error.OutOfMemory;
             if (state.scope) |scope| {
-                const why = try scope.check(scope.context, arena, root.path);
+                // Only ls lists the roots: a grant card names it.
+                const why = try scope.tool_refusal(arena, .ls, root.path);
                 if (why.len != 0) writer.print(" unavailable: {s}", .{why}) catch
                     return error.OutOfMemory;
             }

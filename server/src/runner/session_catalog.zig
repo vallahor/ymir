@@ -1593,6 +1593,22 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expectEqual(5, probe.cards);
     try testing.expectEqualStrings(priv, probe.path);
     try testing.expectEqualStrings("grep", probe.tool);
+    // A scout read under the root: its card names scout.
+    const scout_args = "{\"path\":\"priv:\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
+        "\"pattern\":\"value\"}]}";
+    const scout = try catalog.wait(try catalog.start("scout", scout_args, false, &stop), arena);
+    errdefer std.debug.print("scout: {s}\n", .{scout.text});
+    try testing.expect(std.mem.find(u8, scout.text, "secret_value") == null);
+    try testing.expectEqual(6, probe.cards);
+    try testing.expectEqualStrings(priv, probe.path);
+    try testing.expectEqualStrings("scout", probe.tool);
+    // The list of the roots: its card names ls.
+    const listed = try catalog.start("ls", "{\"path\":\":\"}", false, &stop);
+    const roots = try catalog.wait(listed, arena);
+    errdefer std.debug.print("ls: {s}\n", .{roots.text});
+    try testing.expect(probe.cards > 6);
+    try testing.expectEqualStrings(priv, probe.path);
+    try testing.expectEqualStrings("ls", probe.tool);
 }
 
 test "session catalog: rooted Scout handles use the receiver's current read policy" {

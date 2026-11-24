@@ -614,7 +614,8 @@ const CallTree = struct {
         const access: *const CallTree = @ptrCast(@alignCast(context));
         const scope = access.full_scope.?;
         const target = try access.stored_path(arena, path) orelse return STORED_PATH_UNKNOWN;
-        return scope.check(scope.context, arena, target);
+        // A grant card names scout, the tool that reads.
+        return scope.tool_refusal(arena, .scout, target);
     }
 
     /// The final path of `path` (canonical, native) through the operation's handles. A missing
