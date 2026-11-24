@@ -526,7 +526,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
     },
     // A worker's result: the same call as done{}, under the name the report nudge gives.
     .report = .{
-        .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
+        .fields = &.{
+            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
+            "red_green_verify",
+        },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
@@ -1117,7 +1120,7 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         .review => &.{.{ .field = "verdict" }},
         .msg => &.{.{ .field = "text" }},
         .query => &.{.{ .field = "from" }},
-        .done => &.{.{ .field = "status" }},
+        .done, .report => &.{.{ .field = "status" }},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))
             &.{}
@@ -1156,13 +1159,23 @@ fn fail_at(
     args: anytype,
 ) LuaFailure {
     const problem = try ev.arena.print(format, args);
-    // done{}'s field errors end with its whole form, as the reference's report_as gives them.
-    const msg = if (helper == .done)
-        try std.mem.concat(ev.arena, u8, &.{ problem, "\nform: ", DONE_FORM })
+    // done{}'s and report{}'s field errors end with the whole form, as the reference's
+    // report_as gives them.
+    const form: ?[]const u8 = switch (helper) {
+        .done => DONE_FORM,
+        .report => REPORT_FORM,
+        else => null,
+    };
+    const msg = if (form) |whole|
+        try std.mem.concat(ev.arena, u8, &.{ problem, "\nform: ", whole })
     else
         problem;
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
+
+const REPORT_FORM = "report{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+    "checks={{cmd=\"./test.sh\", exit=0}, ...} or {\"./test.sh exit 0\", ...}, " ++
+    "issues={\"...\"}, not_checked={\"...\"}}";
 
 const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
     "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
@@ -1301,7 +1314,15 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         .brief_of, .worker_activity, .plan_create, .worker_start, .decision, .step_done => return reference_coordination_fields(ev, helper, given),
         else => {},
     }
-    if (given.kind == .nil and helper == .db) return eval.throw(ev, DB_NEEDS_SQL);
+    if (helper == .db) switch (given.kind) {
+        .nil => return eval.throw(ev, DB_NEEDS_SQL),
+        .bool => return eval.throw(ev, if (value.truthy(given))
+            "attempt to index a boolean value (local 'a')"
+        else
+            DB_NEEDS_SQL),
+        .int, .float => return eval.throw(ev, "attempt to index a number value (local 'a')"),
+        else => {},
+    };
     if (!is_table(ev, given)) return given;
     if (helper == .claim and at(ev, given.u.t, 1).kind != .nil) return given;
     const copy = try new_table(ev);
@@ -1318,6 +1339,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
+    if (helper == .db) try db_aliases(ev, copy);
     const input = value.table_value(copy);
     if (helper == .worker and get(ev, copy, "action").kind == .nil and
         get(ev, copy, "steer").kind == .nil) return value.table_value((try check_named_form(
@@ -1328,6 +1350,7 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         .{
             .fields = &WORKER_FIELDS,
             .field_text = "id, cancel, model, effort, brief",
+            .required = &.{.{ .field = "id" }},
             .custom_fields = true,
         },
     )).table);
@@ -1342,6 +1365,27 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
 
 const DB_NEEDS_SQL = "db: sql is required (one SELECT, or schema=true); " ++
     "fields: name, sql, args, limit, schema";
+
+/// db{"SELECT ..."} gives sql; query= and q= are sql, db= is name, params= is args.
+fn db_aliases(ev: *Eval, t: TableId) LuaFailure!void {
+    if (at(ev, t, 1).kind != .nil and get(ev, t, "sql").kind == .nil) {
+        try put(ev, t, "sql", at(ev, t, 1));
+        try set_at(ev, t, 1, NIL);
+    }
+    const aliases = [_]struct { field: []const u8, names: []const []const u8 }{
+        .{ .field = "sql", .names = &.{ "query", "q" } },
+        .{ .field = "name", .names = &.{"db"} },
+        .{ .field = "args", .names = &.{"params"} },
+    };
+    for (aliases) |alias| {
+        for (alias.names) |name| {
+            const given = get(ev, t, name);
+            if (given.kind == .nil) continue;
+            if (get(ev, t, alias.field).kind == .nil) try put(ev, t, alias.field, given);
+            try put(ev, t, name, NIL);
+        }
+    }
+}
 
 /// One call of a native helper.
 const Call = struct {

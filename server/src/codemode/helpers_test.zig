@@ -2187,12 +2187,12 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .start => "{task='build it'}",
             .review => "{verdict='approve'}",
             .query => "{from='runs'}",
-            .brief_of => "{id='w0'}",
+            .brief_of, .worker => "{id='w0'}",
             .worker_start => "{task='build it'}",
             .plan_create => "{title='parity',steps={'one'}}",
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
-            .done => "{status='pass'}",
+            .done, .report => "{status='pass'}",
             else => "{}",
         };
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
@@ -2452,6 +2452,76 @@ test "codemode helpers: done{} checks its fields and status before the coordinat
             .text = "done: unknown field zz; " ++ fields,
             .seen = "",
         },
+    };
+    for (cases) |c| {
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+    }
+}
+
+test "codemode helpers: report, worker and db take the reference forms and refusal texts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const report_fields = "fields: status, summary, text, checks, issues, not_checked, " ++
+        "red_green, red_green_verify\nform: report{status=\"pass\"|\"issues\"|\"blocked\", " ++
+        "summary=\"...\", checks={{cmd=\"./test.sh\", exit=0}, ...} or " ++
+        "{\"./test.sh exit 0\", ...}, issues={\"...\"}, not_checked={\"...\"}}";
+    const db_needs_sql = "db: sql is required (one SELECT, or schema=true); fields: name, sql, " ++
+        "args, limit, schema";
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
+        .{
+            .source = "local ok = pcall(report, {status='pass', red_green_verify=true}) " ++
+                "return tostring(ok)",
+            .text = "true",
+            .seen = "report {\"red_green_verify\":true,\"status\":\"pass\"}",
+        },
+        .{
+            .source = "return select(2, pcall(report, {summary='s'}))",
+            .text = "report: status is required; " ++ report_fields,
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(report, {status='pass', zz=1}))",
+            .text = "report: unknown field zz; " ++ report_fields,
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(worker, {cancel=true}))",
+            .text = "worker: id is required; fields: id, cancel, model, effort, brief",
+            .seen = "",
+        },
+        .{
+            .source = "pcall(db, {'SELECT 1', db='ymir'})",
+            .text = "(no output)",
+            .seen = "db {\"name\":\"ymir\",\"sql\":\"SELECT 1\"}",
+        },
+        .{
+            .source = "pcall(db, {q='SELECT 2', params={1}})",
+            .text = "(no output)",
+            .seen = "db {\"args\":[1],\"sql\":\"SELECT 2\"}",
+        },
+        .{
+            .source = "return select(2, pcall(db, true))",
+            .text = "attempt to index a boolean value (local 'a')",
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(db, 5))",
+            .text = "attempt to index a number value (local 'a')",
+            .seen = "",
+        },
+        .{ .source = "return select(2, pcall(db, false))", .text = db_needs_sql, .seen = "" },
     };
     for (cases) |c| {
         var desk: Desk = .{ .arena = arena };
