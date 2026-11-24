@@ -1356,7 +1356,11 @@ test "codemode helpers: scout discovery gives the model the complete contract" {
             "text, more, scan_partial?, counts?, depth?, mode?, focus?, coverage?, " ++
             "offset?, limit?, next?, stage?, next_calls?, note?, retrieval?, " ++
             "admitted_files?, relations?, lsp?, continued?, paths?, inventories?, " ++
-            "metadata?}",
+            "metadata?}\nqueries[].status=no_match with partial=true is not absence; " ++
+            "narrow path and rerun. more=true pages via next offset. retention.result_id " ++
+            "plus targets[].id feeds expand; run instead returns investigation.id and " ++
+            "names for session-local recipe reuse with the same roots; handles can " ++
+            "expire.",
     }});
 }
 
