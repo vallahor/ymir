@@ -316,6 +316,36 @@ test "ymui gallery chat: upload glyphs and track share the card insets" {
     }
 }
 
+test "ymui gallery content: the input add-ons keep independent actions" {
+    const logical: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var content: ChatGallery = .{ .page = .content };
+        _ = try setup.settle(ctx, &content);
+        _ = try label_box(ctx, "oxo");
+        _ = try label_box(ctx, "3 chars");
+        try setup.click_tag(ctx, "input_clear");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expectEqual(0, content.content_addon_length);
+        try std.testing.expect(!content.content_addon_submitted);
+        _ = try label_box(ctx, "0 chars");
+        try setup.click_tag(ctx, "content_addon_menu");
+        _ = try setup.settle(ctx, &content);
+        try setup.click_tag(ctx, "content_addon_sample");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expectEqual(3, content.content_addon_length);
+        try std.testing.expect(!content.content_addon_submitted);
+        _ = try label_box(ctx, "oxo");
+        try setup.click_tag(ctx, "content_addon_submit");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expect(content.content_addon_submitted);
+        try std.testing.expectEqual(3, content.content_addon_length);
+    }
+}
+
 test "ymui gallery forms: the email text and caret share the field center" {
     const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
     for ([_]f32{ 1, 2 }) |density| {

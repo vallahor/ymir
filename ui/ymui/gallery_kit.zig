@@ -126,6 +126,9 @@ content_search: [80]u8 = undefined,
 content_entry: [80]u8 = undefined,
 content_query_len: u32 = 0,
 content_name_len: u32 = 0,
+content_addon_value: [24]u8 = .{ 'o', 'x', 'o' } ++ @as([21]u8, @splat(0)),
+content_addon_length: u32 = 3,
+content_addon_submitted: bool = false,
 content_saved: bool = false,
 content_tag: bool = true,
 content_toggle: bool = false,
@@ -1451,6 +1454,7 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     kit.content_query_len = query.len;
     try kit.content_form(ctx);
+    try kit.content_addons(ctx);
 
     _ = try element.box_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
     _ = try toggle.toggle_button(ctx, @src(), .{ .text = "Pinned" }, &kit.content_toggle, .{
@@ -1501,6 +1505,80 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     if (kit.content_saved) _ = try element.label(ctx, @src(), "Saved", .{ .color = .success });
+}
+
+const input_groups = @import("input_group.zig");
+const ContentAddon = enum { count, choices, submit };
+
+fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Input add-ons", .{});
+    var value: text_input.TextBuffer = .{
+        .bytes = &kit.content_addon_value,
+        .len = kit.content_addon_length,
+    };
+    const pixel = ctx.metrics.unit == .pixel;
+    const result = try input_groups.input_group(ctx, @src(), &value, .{
+        .tag = "content_addons",
+        .width = .fit,
+        .input = .{
+            .tag = "content_addon_value",
+            .accessible_label = "Example ID",
+            .placeholder = "ID",
+            .width = .fit,
+            .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
+            .clear_button = true,
+        },
+        .prefixes = &.{ .{ .icon = .folder }, .{ .text = "ID" } },
+        .suffixes = &.{
+            .{ .custom = content_addon_counter },
+            .{ .custom = content_addon_menu },
+            .{ .button = .{
+                .face = .{ .icon = .{ .glyph = .check, .label = "Submit ID" } },
+                .tag = "content_addon_submit",
+                .size = .medium,
+                .variant = .secondary,
+            } },
+        },
+    });
+    if (result.suffix_actions.isSet(@backingInt(ContentAddon.choices))) {
+        value.set("oxo") catch unreachable; // The gallery buffer has room for the example.
+        ctx.refresh(@src());
+    }
+    kit.content_addon_length = value.len;
+    if (result.input.changed) kit.content_addon_submitted = false;
+    if (result.input.submitted or result.suffix_actions.isSet(@backingInt(ContentAddon.submit))) {
+        kit.content_addon_submitted = true;
+        ctx.refresh(@src());
+    }
+    if (kit.content_addon_submitted) _ = try element.label(ctx, @src(), "ID saved", .{});
+}
+
+fn content_addon_counter(ctx: *Context, state: input_groups.AddonState) Error!bool {
+    var bytes: [10]u8 = undefined;
+    const count = std.unicode.utf8CountCodepoints(state.value) catch state.value.len;
+    // The gallery buffer limits the counter to two decimal digits.
+    const label = std.mem.print(&bytes, "{d} chars", .{count}) catch unreachable;
+    _ = try element.label(ctx, @src(), label, .{ .role = .small, .wrap = .none });
+    return false;
+}
+
+fn content_addon_menu(ctx: *Context, state: input_groups.AddonState) Error!bool {
+    const menu = @import("menu.zig");
+    const open = try ctx.state(bool, state.anchor, 0, false);
+    if (try buttons.icon_only(ctx, @src(), .chevron_down, .{
+        .tag = "content_addon_menu",
+        .accessible_label = "ID options",
+        .variant = .secondary,
+        .size = .medium,
+        .disabled = state.disabled,
+        .tab_index = state.tab_index,
+    })) open.* = !open.*;
+    if (state.disabled) open.* = false;
+    const result = try menu.menu(ctx, @src(), state.anchor, open, &.{.{
+        .label = "Use sample ID",
+        .tag = "content_addon_sample",
+    }}, .{ .disabled = state.disabled, .tab_index = state.tab_index });
+    return result.picked != null;
 }
 
 const structure_tabs = @import("tabs.zig");
