@@ -9,6 +9,7 @@ const progress = @import("progress.zig");
 const badge = @import("badge.zig");
 const image = @import("image.zig");
 const Key = @import("id.zig").Key;
+const Space = @import("metrics.zig").Space;
 
 pub const Kind = enum {
     file,
@@ -88,6 +89,7 @@ pub fn attachment(
         .direction = .column,
         .gap = .sm,
         .padding = if (options.variant == .card) .md else .sm,
+        .insets = compact_ink_insets(ctx, options),
         .fill = if (options.variant == .card) .surface else .raised,
         .border = if (options.variant == .card) .thin else .none,
         .overlay_border = true,
@@ -131,6 +133,20 @@ fn media_card(options: AttachmentOptions) bool {
 
 fn compact_card(options: AttachmentOptions) bool {
     return options.width == .fit and (failed_card(options) or media_card(options));
+}
+
+fn compact_ink_insets(ctx: *const context.Context, options: AttachmentOptions) element.Insets {
+    if (ctx.metrics.unit != .pixel or !compact_card(options)) return .{};
+    // The compact close glyph has room inside its hit box. The file glyph also has a
+    // leading bearing. Trim the box insets so the painted edges have the same inset.
+    if (media_card(options)) return .{ .right = .xs, .bottom = .picker_tail };
+    return .{ .left = .toolbar_pad, .right = .xs, .top = .picker_tail };
+}
+
+fn secondary_trailing(ctx: *const context.Context, options: AttachmentOptions) Space {
+    if (ctx.metrics.unit != .pixel or !compact_card(options)) return .none;
+    // Center the caption and status against the whole card, not the biased header insets.
+    return if (media_card(options)) .toolbar_pad else .sm;
 }
 
 fn header(
@@ -245,6 +261,7 @@ fn draw_content(
         .height_max = ctx.metrics.line * 2,
         .direction = .column,
         .align_x = content.align_x,
+        .padding_right = if (content.align_x == .center) secondary_trailing(ctx, options) else null,
         .clip_x = true,
         .clip_y = true,
     });
@@ -328,7 +345,11 @@ fn details(
 }
 
 fn failed_status(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
-    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .align_x = .center,
+        .padding_right = secondary_trailing(ctx, options),
+    });
     defer element.box_end(ctx);
     try failed_badge(ctx, options);
 }
