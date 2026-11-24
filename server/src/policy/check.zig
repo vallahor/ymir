@@ -772,18 +772,34 @@ pub fn ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Err
     });
 }
 
+/// A worker's ask with nobody to ask: a deny that names the asked action and the rule.
 fn worker_ask_text(arena: std.mem.Allocator, verdict: Verdict, subject: Action) Error![]const u8 {
-    const why = if (verdict.why.len > 0) verdict.why else "no reason given";
-    return arena.print("Blocked: the {s} policy asks before {s} {s} (rule \"{s}\": {s}), and a " ++
-        "worker cannot ask, so the answer is deny.", .{
-        action.layer_name(
-            verdict.layer,
-        ),
+    return arena.print("Blocked: no user to ask; the policy needs approval for {s} {s} " ++
+        "(the {s} policy rule \"{s}\").", .{
         action.kind_word(subject.kind),
         subject.target,
+        action.layer_name(verdict.layer),
         verdict.rule,
-        why,
     });
+}
+
+/// The model's text of an ask that the user did not allow: the mode's, else the rule's.
+pub fn ask_denied_text(
+    arena: std.mem.Allocator,
+    mode: layers.Mode,
+    verdict: Verdict,
+) Error![]const u8 {
+    assert(verdict.decision == .ask);
+    if (verdict.layer == .mode) {
+        return arena.print(
+            "Blocked by ymir's {s} mode (the user did not allow it).",
+            .{mode.text()},
+        );
+    }
+    return arena.print(
+        "Blocked: the user did not allow it (the {s} policy rule \"{s}\").",
+        .{ action.layer_name(verdict.layer), verdict.rule },
+    );
 }
 
 /// The deny's text, then each other deny rule of the call once, then each asked action
@@ -1186,7 +1202,7 @@ test "one check: a floor path deny names the path in the hard-lock text, the row
     }
 }
 
-test "one check: a worker's ask is a deny with the rule's reason" {
+test "one check: a worker's ask is a deny that names the asked action and the rule" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var policy = try Policy.load(
@@ -1201,7 +1217,11 @@ test "one check: a worker's ask is a deny with the rule's reason" {
     try testing.expectEqual(Decision.ask, main.decision);
     const worker = try check(a, &policy, call, .worker, .{}, .{});
     try testing.expectEqual(Decision.deny, worker.decision);
-    try testing.expect(std.mem.find(u8, worker.text, "publishing is public") != null);
+    try testing.expectEqualStrings(
+        "Blocked: no user to ask; the policy needs approval for exec npm publish " ++
+            "(the global policy rule \"ask exec npm publish *\").",
+        worker.text,
+    );
     const row = (try audit_row(call, &worker, 5, "w1", a)).?;
     try testing.expectEqual(audit.Decision.deny, row.decision);
     try testing.expectEqual(audit.Answer.deny, row.answer);

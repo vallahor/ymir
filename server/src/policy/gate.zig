@@ -300,7 +300,10 @@ pub const Caller = enum { model, user };
 const Up = struct {
     body: approval.Body,
     audit_id: i64,
-    question: []const u8,
+    /// The asked action: `<kind> <target>`.
+    asked: []const u8,
+    /// `the <layer> policy rule "<rule>"`.
+    rule_line: []const u8,
     timeout_s: u32,
     /// The stop of the asking turn: a stop ends the wait at once, as a deny.
     stop: ?*const std.atomic.Value(bool),
@@ -356,7 +359,9 @@ fn decide_locked(
         // Record a closed denial, not an ask that will never receive an answer.
         outcome.decision = .deny;
         _ = try gate.write_audit(arena, call, &outcome);
-        return .{ .result = .{ .deny = agent_module.FakeAgent.USER_DENIED } };
+        return .{ .result = .{
+            .deny = try check_module.ask_denied_text(arena, gate.policy.mode, outcome.verdict),
+        } };
     }
     if (outcome.decision == .allow) return .{ .result = .allow };
     if (outcome.verdict.layer == .inline_code) {
@@ -413,6 +418,7 @@ fn decide_locked(
         .policy = policy_line,
         .audit_id = audit_id,
         .asked = asked.items,
+        .refused = try check_module.ask_denied_text(arena, gate.policy.mode, outcome.verdict),
     } } };
 }
 
@@ -449,7 +455,7 @@ fn ask_up(
     if (got.allowed()) return .allow;
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
-    return .{ .deny = try up_text(gate.arena.allocator(), up.question, got) };
+    return .{ .deny = try up_text(gate.arena.allocator(), up, got) };
 }
 
 fn ask_wait(
@@ -586,29 +592,45 @@ fn up_of(
             .actions = actions.items,
         },
         .audit_id = audit_id,
-        .question = try check_module.ask_text(scratch, outcome.verdict, outcome.subject),
+        .asked = try scratch.print(
+            "{s} {s}",
+            .{ action.kind_word(outcome.subject.kind), outcome.subject.target },
+        ),
+        .rule_line = try scratch.print(
+            "the {s} policy rule \"{s}\"",
+            .{ action.layer_name(outcome.verdict.layer), outcome.verdict.rule },
+        ),
         .timeout_s = timeout_s,
         .stop = tool_call.stop,
     };
 }
 
-/// The model's text of a worker's ask that the chain did not allow.
+/// The model's text of a worker's ask that the chain did not allow: who said no, and the rule.
 fn up_text(
     arena: std.mem.Allocator,
-    question: []const u8,
+    up: Up,
     got: approval.Reply,
 ) std.mem.Allocator.Error![]const u8 {
-    const note = if (got.note.len > 0) got.note else "no reason given";
     return switch (got.answer) {
         .timeout => arena.print(
-            "Blocked: {s} Nobody answered in time, so the answer is deny.",
-            .{question},
+            "Blocked: nobody answered the approval in time, so the ask is a deny ({s}).",
+            .{up.rule_line},
         ),
         .unattended => arena.print(
-            "Blocked: {s} Nobody can answer ({s}), so the answer is deny.",
-            .{ question, note },
+            "Blocked: no user to ask; the policy needs approval for {s} ({s}).",
+            .{ up.asked, up.rule_line },
         ),
-        else => arena.print("Blocked: {s} {s} denied it: {s}.", .{ question, got.by, note }),
+        else => {
+            const by_user = got.by.len == 0 or std.mem.eql(u8, got.by, approval.BY_USER);
+            const who = if (by_user) "the user" else try arena.print("your parent {s}", .{got.by});
+            if (got.note.len == 0) {
+                return arena.print("Blocked: {s} did not allow it ({s}).", .{ who, up.rule_line });
+            }
+            return arena.print(
+                "Blocked: {s} did not allow it ({s}): {s}",
+                .{ who, up.rule_line, got.note },
+            );
+        },
     };
 }
 
@@ -1035,6 +1057,356 @@ test "policy_prerun_chain_once: each rule once for both call orders and both rul
     }
 }
 
+/// A gate over the reference fixture's layers (null: no layer at that index), root `/p`.
+fn fixture_gate(
+    pol: []const ?[]const u8,
+    session: check_module.Session,
+    clock: *FakeClock,
+) !PolicyGate {
+    const policy = try Policy.load(
+        testing.allocator,
+        pol,
+        .{ .home = "/h", .workspace = "/p", .project = "/p" },
+    );
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, session, clock.clock());
+    // The guide line has its own tests; these pin the refusal texts.
+    gate.guide_on = false;
+    return gate;
+}
+
+fn deny_wait(
+    _: *anyopaque,
+    _: agent_module.Approval,
+) std.mem.Allocator.Error!agent_module.ApprovalWait.Outcome {
+    return .deny;
+}
+
+/// The model's text of one call on the direct route (a deny, or an ask the user denies) and on
+/// the nested route (codemode, its ask denied): both must be `expected` ("" runs the call).
+fn expect_routes(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    name: []const u8,
+    args: []const u8,
+    expected: []const u8,
+) !void {
+    const direct = try direct_text(gate, arena, name, args);
+    try testing.expectEqualStrings(expected, direct);
+    try testing.expectEqualStrings(expected, try nested_text(gate, arena, name, args));
+}
+
+fn direct_text(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    name: []const u8,
+    args: []const u8,
+) ![]const u8 {
+    return switch (gate.agent_gate().check(.{ .id = "c1", .name = name, .args = args })) {
+        .allow => "",
+        .deny => |text| try arena.dupe(u8, text),
+        .ask => |asked| try arena.dupe(u8, asked.refused),
+    };
+}
+
+fn nested_text(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    name: []const u8,
+    args: []const u8,
+) ![]const u8 {
+    var denied = false;
+    var context: u8 = 0;
+    return gate.agent_gate().nested_refusal(
+        arena,
+        .{ .id = "n1", .name = name, .args = args },
+        .{ .context = &context, .wait = deny_wait },
+        &denied,
+    );
+}
+
+/// The direct and the nested text of one call, which must be the same.
+fn same_routes(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    name: []const u8,
+    args: []const u8,
+) ![]const u8 {
+    const direct = try direct_text(gate, arena, name, args);
+    try testing.expectEqualStrings(direct, try nested_text(gate, arena, name, args));
+    return direct;
+}
+
+test "policy_refusal: words, paths, layers, modes, asks and MCP, direct and nested" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const pol = "{\"rules\":[{\"deny\":\"exec rm *\",\"why\":\"no deletes here\"}," ++
+        "{\"ask\":\"exec npm publish *\"},{\"allow\":\"file.write notes/**\"}," ++
+        "{\"deny\":\"file.write secret/**\"},{\"deny\":\"file.read @project/private/**\"}," ++
+        "{\"deny\":\"mcp srv/tool\"}]}";
+    const session_deny = "{\"rules\":[{\"deny\":\"file.write notes/x.md\"}]}";
+    var gate = try fixture_gate(&.{ null, null, pol, session_deny }, .main, &clock);
+    defer gate.deinit();
+    gate.policy.mode = .full;
+    // Exec: each simple command of `a && b` and of `sh -c`; the rule's why is the text.
+    const removed = "Blocked by the project policy: no deletes here (rule \"deny exec rm *\").";
+    try expect_routes(&gate, arena, "bash", "{\"command\":\"printf a && rm -f x.txt\"}", removed);
+    try expect_routes(&gate, arena, "bash", "{\"command\":\"sh -c 'rm -f x.txt'\"}", removed);
+    try expect_routes(&gate, arena, "bash", "{\"command\":\"printf a\"}", "");
+    try expect_routes(
+        &gate,
+        arena,
+        "write",
+        "{\"path\":\"secret/a.txt\",\"content\":\"x\"}",
+        "Blocked by the project policy rule \"deny file.write secret/**\".",
+    );
+    try expect_routes(
+        &gate,
+        arena,
+        "read",
+        "{\"path\":\"private/a.txt\"}",
+        "Blocked by the project policy rule \"deny file.read @project/private/**\".",
+    );
+    try expect_routes(&gate, arena, "read", "{\"path\":\"public/a.txt\"}", "");
+    // A rule's ask asks in full mode too; the user's deny names the rule.
+    try expect_routes(
+        &gate,
+        arena,
+        "bash",
+        "{\"command\":\"npm publish --tag next\"}",
+        "Blocked: the user did not allow it (the project policy rule \"ask exec npm publish *\").",
+    );
+    // Ask mode: an allow rule needs no card; another write asks.
+    gate.policy.mode = .ask;
+    const notes = "{\"path\":\"notes/a.md\",\"content\":\"x\"}";
+    try expect_routes(&gate, arena, "write", notes, "");
+    try expect_routes(
+        &gate,
+        arena,
+        "write",
+        "{\"path\":\"docs/a.md\",\"content\":\"x\"}",
+        "Blocked by ymir's ask mode (the user did not allow it).",
+    );
+    // An allow rule does not widen the read-only mode.
+    gate.policy.mode = .read_only;
+    try expect_routes(
+        &gate,
+        arena,
+        "write",
+        notes,
+        "Blocked by ymir's read-only mode (the user did not allow it).",
+    );
+    // The session's deny over the project's allow: the most local layer decides.
+    gate.policy.mode = .ask;
+    try expect_routes(
+        &gate,
+        arena,
+        "write",
+        "{\"path\":\"notes/x.md\",\"content\":\"x\"}",
+        "Blocked by the session policy rule \"deny file.write notes/x.md\".",
+    );
+    // MCP: the tool is refused before its server is called.
+    try expect_routes(
+        &gate,
+        arena,
+        "mcp__srv__tool",
+        "{}",
+        "Blocked by the project policy rule \"deny mcp srv/tool\".",
+    );
+    // A worker with nobody to ask: a deny at once, with the rule and its layer.
+    var worker = try fixture_gate(&.{ null, null, pol }, .worker, &clock);
+    defer worker.deinit();
+    worker.policy.mode = .full;
+    try expect_routes(
+        &worker,
+        arena,
+        "bash",
+        "{\"command\":\"npm publish\"}",
+        "Blocked: no user to ask; the policy needs approval for exec npm publish " ++
+            "(the project policy rule \"ask exec npm publish *\").",
+    );
+}
+
+test "policy_layer_closed_and_absent: no key changes nothing; a bad layer denies all, both routes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    var absent = try fixture_gate(&.{}, .main, &clock);
+    defer absent.deinit();
+    try testing.expect(!absent.layered());
+    absent.policy.mode = .full;
+    try expect_routes(&absent, arena, "bash", "{\"command\":\"rm -f x\"}", "");
+    absent.policy.mode = .ask;
+    try expect_routes(
+        &absent,
+        arena,
+        "write",
+        "{\"path\":\"a.md\",\"content\":\"x\"}",
+        "Blocked by ymir's ask mode (the user did not allow it).",
+    );
+    absent.policy.mode = .full;
+    try expect_routes(&absent, arena, "bash", "{\"command\":\"printf a\"}", "");
+    // A form of another tool in the project's policy: the whole layer denies, reads too.
+    const claude_form = "{\"rules\":[{\"allow\":\"Bash(printf:*)\"}]}";
+    var closed = try fixture_gate(&.{ null, null, claude_form }, .main, &clock);
+    defer closed.deinit();
+    closed.policy.mode = .full;
+    const printed = try same_routes(&closed, arena, "bash", "{\"command\":\"printf a\"}");
+    try testing.expect(std.mem.find(u8, printed, "Bash(printf:*)") != null);
+    try testing.expect(std.mem.find(u8, printed, "does not parse") != null);
+    const read = try same_routes(&closed, arena, "read", "{\"path\":\"a.md\"}");
+    try testing.expect(std.mem.find(u8, read, "does not parse") != null);
+}
+
+test "policy_closed: a layer that does not parse denies every kind of action, both routes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    var gate = try fixture_gate(&.{ null, null, "{not JSON" }, .main, &clock);
+    defer gate.deinit();
+    gate.policy.mode = .full;
+    const calls = [_][2][]const u8{
+        .{ "bash", "{\"command\":\"ls\"}" },
+        .{ "read", "{\"path\":\"/a/b\"}" },
+        .{ "write", "{\"path\":\"/x\",\"content\":\"\"}" },
+        .{ "mcp__srv__tool", "{}" },
+    };
+    for (calls) |call| {
+        const text = try same_routes(&gate, arena, call[0], call[1]);
+        try testing.expect(std.mem.startsWith(u8, text, "Blocked by the project policy"));
+        try testing.expect(std.mem.find(u8, text, "does not parse") != null);
+    }
+}
+
+test "policy_floor: a session allow does not open a hard lock, both routes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const allow_all = "{\"rules\":[{\"allow\":\"file.write **\"}]}";
+    var gate = try fixture_gate(&.{ null, null, null, allow_all }, .main, &clock);
+    defer gate.deinit();
+    gate.policy.mode = .full;
+    const text = try same_routes(
+        &gate,
+        arena,
+        "write",
+        "{\"path\":\".ymir/settings.json\",\"content\":\"{}\"}",
+    );
+    try testing.expect(std.mem.startsWith(u8, text, "Blocked by a hard lock: "));
+}
+
+test "policy_shared_file: the shared file's deny beats the local allow, both routes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const shared = "{\"rules\":[{\"deny\":\"exec git push *\"}]}";
+    const local = "{\"rules\":[{\"allow\":\"exec git *\"}]}";
+    var gate = try fixture_gate(&.{ null, shared, local }, .main, &clock);
+    defer gate.deinit();
+    gate.policy.mode = .full;
+    try expect_routes(
+        &gate,
+        arena,
+        "bash",
+        "{\"command\":\"git push origin\"}",
+        "Blocked by the project_shared policy rule \"deny exec git push *\".",
+    );
+}
+
+test "policy_chain_refusal: a chain names each denied and asked action once, both routes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const pol = "{\"rules\":[{\"deny\":\"exec git push *\"},{\"deny\":\"exec sh publish.sh *\"}," ++
+        "{\"ask\":\"exec npm publish *\"}]}";
+    var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
+    defer gate.deinit();
+    gate.policy.mode = .full;
+    const push = "Blocked by the project policy rule \"deny exec git push *\".";
+    const publish = "Blocked by the project policy rule \"deny exec sh publish.sh *\".";
+    try expect_routes(
+        &gate,
+        arena,
+        "bash",
+        "{\"command\":\"git push origin main && sh publish.sh\"}",
+        // The longer pattern first, as one layer orders its rules.
+        publish ++ " " ++ push,
+    );
+    try expect_routes(
+        &gate,
+        arena,
+        "bash",
+        "{\"command\":\"git push origin main && printf ok\"}",
+        push,
+    );
+    try expect_routes(
+        &gate,
+        arena,
+        "bash",
+        "{\"command\":\"git push origin && npm publish\"}",
+        push ++ " The project policy also asks before exec npm publish " ++
+            "(rule \"ask exec npm publish *\").",
+    );
+}
+
+test "policy_prerun: literal denies refuse the script; an ask does not, in a worker too" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const pol = "{\"rules\":[{\"deny\":\"exec npm publish *\"},{\"ask\":\"exec npm pack *\"}," ++
+        "{\"deny\":\"spawn * model=*opus*\"}]}";
+    const publish: prerun_module.LiteralCall = .{
+        .name = "bash",
+        .native = true,
+        .args = "{\"command\":\"npm publish\"}",
+        .line = 1,
+    };
+    const start: prerun_module.LiteralCall = .{
+        .name = "start",
+        .native = false,
+        .args = "{\"task\":\"x\",\"model\":\"p/opus-4\",\"worktree\":false}",
+        .line = 2,
+    };
+    const pack: prerun_module.LiteralCall = .{
+        .name = "bash",
+        .native = true,
+        .args = "{\"command\":\"npm pack\"}",
+        .line = 3,
+    };
+    var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
+    defer gate.deinit();
+    const two = try gate.prerun(arena, &.{ publish, start }, "script-1");
+    try testing.expect(std.mem.startsWith(
+        u8,
+        two,
+        prerun_module.REFUSED ++ " its 2 refused calls: " ++
+            "tools.bash{...} (bash npm publish), start{...}.",
+    ));
+    try testing.expect(std.mem.find(u8, two, "\"deny exec npm publish *\"") != null);
+    try testing.expect(std.mem.find(u8, two, "\"deny spawn * model=*opus*\"") != null);
+    const one = try gate.prerun(arena, &.{start}, "script-2");
+    const one_text = prerun_module.REFUSED ++ " its start{...} call.";
+    try testing.expect(std.mem.startsWith(u8, one, one_text));
+    // Seven refused calls: five are shown, the rule is named once.
+    const seven_calls: [7]prerun_module.LiteralCall = @splat(publish);
+    const seven = try gate.prerun(arena, &seven_calls, "script-3");
+    try testing.expect(std.mem.find(u8, seven, "its 7 refused calls:") != null);
+    try testing.expect(std.mem.find(u8, seven, " and 2 more.") != null);
+    try testing.expectEqual(1, std.mem.count(u8, seven, "exec npm publish *"));
+    // An ask waits for its answer when the call runs, in the main session and in a worker.
+    try testing.expectEqualStrings("", try gate.prerun(arena, &.{pack}, "script-4"));
+    var worker = try fixture_gate(&.{ null, null, pol }, .worker, &clock);
+    defer worker.deinit();
+    try testing.expectEqualStrings("", try worker.prerun(arena, &.{pack}, "script-5"));
+}
+
 test "policy gate: the mode's ask has no rule line; what is command, else path, else the arguments" {
     var clock: FakeClock = .{ .wall = 5 };
     var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p", .project = "/p" });
@@ -1118,7 +1490,12 @@ test "policy gate: a worker's ask is a deny" {
         .name = "bash",
         .args = "{\"command\":\"git push\"}",
     });
-    try testing.expect(std.mem.find(u8, result.deny, "the parent merges") != null);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        result.deny,
+        "Blocked: no user to ask; the policy needs approval for exec git push " ++
+            "(the global policy rule \"ask exec git push *\").",
+    ));
 }
 
 test "policy gate: a worker's ask goes up its chain; no user, or no answer in time, is a deny" {
@@ -1155,7 +1532,11 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         .name = "bash",
         .args = "{\"command\":\"git push\"}",
     });
-    try testing.expect(std.mem.find(u8, alone.deny, "Nobody can answer (no user to ask)") != null);
+    try testing.expectEqualStrings(
+        "Blocked: no user to ask; the policy needs approval for exec git push " ++
+            "(the global policy rule \"ask exec git push *\").",
+        alone.deny,
+    );
     // It listens: the row goes up; nobody answers in time, a deny.
     try db_module.bell_put(t.db, 40001, "sup:s1", 1);
     const late = gate.agent_gate().check(.{
@@ -1163,7 +1544,11 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         .name = "bash",
         .args = "{\"command\":\"git push\"}",
     });
-    try testing.expect(std.mem.find(u8, late.deny, "Nobody answered in time") != null);
+    try testing.expectEqualStrings(
+        "Blocked: nobody answered the approval in time, so the ask is a deny " ++
+            "(the global policy rule \"ask exec git push *\").",
+        late.deny,
+    );
     var rows = try t.db.prepare("SELECT origin, holder, answer FROM approval");
     defer rows.finalize();
     try testing.expect(try rows.step());

@@ -166,17 +166,21 @@ test "policy_decide_layers: the reference layer pairs, one layer's order, the ca
         "deny exec git push origin",
         decide(&one, .exec, "git push origin"),
     );
-    var two = try load(&.{"{\"rules\":[{\"allow\":\"exec git *\"},{\"ask\":\"exec git push *\"}]}"});
+    const allow_ask = "{\"rules\":[{\"allow\":\"exec git *\"},{\"ask\":\"exec git push *\"}]}";
+    var two = try load(&.{allow_ask});
     defer two.deinit();
-    try expect_verdict(.ask, "global", "ask exec git push *", decide(&two, .exec, "git push origin"));
+    const pushed = decide(&two, .exec, "git push origin");
+    try expect_verdict(.ask, "global", "ask exec git push *", pushed);
     // No match in any layer: no rule, the mode decides.
     var none = try load(&.{ global_deny, shared_deny, null, session_ask });
     defer none.deinit();
     try expect_verdict(.allow, "mode", "", decide(&none, .file_write, "/p/docs/a.md"));
     // The most specific rule of the winning decision.
-    var specific = try load(&.{"{\"rules\":[{\"deny\":\"exec git *\"},{\"deny\":\"exec git push *\"}]}"});
+    const two_denies = "{\"rules\":[{\"deny\":\"exec git *\"},{\"deny\":\"exec git push *\"}]}";
+    var specific = try load(&.{two_denies});
     defer specific.deinit();
-    try expect_verdict(.deny, "global", "deny exec git push *", decide(&specific, .exec, "git push x"));
+    const named = decide(&specific, .exec, "git push x");
+    try expect_verdict(.deny, "global", "deny exec git push *", named);
 }
 
 test "policy_decide_layers: two actions of one call" {
