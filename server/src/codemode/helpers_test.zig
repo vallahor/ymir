@@ -1050,7 +1050,8 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
                 "{\na.zig:6:7 call in alpha: S.go();\nb.zig:1:11 use: const x = go;",
             .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
                 "{\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bg" ++
-                "o\\\\b\"}\n",
+                "o\\\\b\"}\n" ++
+                "lsp {\"action\":\"references\",\"line\":2,\"path\":\"a.zig\",\"symbol\":\"go\"}\n",
         },
         .{
             .source = "local r = refs('foo') return r.summary..' | '..json.encode(r)",
