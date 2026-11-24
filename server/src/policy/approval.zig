@@ -502,7 +502,7 @@ fn listening(db: Db, holder: []const u8) Error!bool {
 }
 
 /// Run `id` is gone or ended.
-fn ended(db: Db, id: []const u8) Error!bool {
+pub fn ended(db: Db, id: []const u8) Error!bool {
     var statement = try db.prepare("SELECT state FROM run WHERE id = ?1");
     defer statement.finalize();
     try statement.bind_text(1, id);
@@ -812,6 +812,20 @@ pub const Server = struct {
     context: ?*anyopaque,
     serve_fn: *const fn (context: ?*anyopaque, db: Db, arena: std.mem
         .Allocator, now_ms: i64, holder: []const u8, parent: []const u8) Error![]ForUser,
+    card_fn: *const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        body: Body,
+    ) error{OutOfMemory}!CardFacts,
+
+    /// What the top's card of `body` shows now: the rule of its own policy, and its timeout.
+    pub fn card_facts(
+        server: Server,
+        arena: std.mem.Allocator,
+        body: Body,
+    ) error{OutOfMemory}!CardFacts {
+        return server.card_fn(server.context, arena, body);
+    }
 
     pub fn serve_rows(
         server: Server,
@@ -824,6 +838,97 @@ pub const Server = struct {
         return server.serve_fn(server.context, db, arena, now_ms, holder, parent);
     }
 };
+
+/// The top session's view of a queued row when its card opens.
+pub const CardFacts = struct {
+    /// The rule of the top's policy that asks; null: none (or an escalate entry sent it).
+    rule: ?layers.Verdict,
+    /// The top's `ask_timeout_s`: the longest time a card stays open.
+    timeout_s: u32,
+};
+
+/// The title of the input that follows a deny on the card.
+pub const NOTE_TITLE = "Why not? (optional: the model sees this note)";
+
+/// What an option of the top card does.
+pub const CardChoice = enum { once, session, project, deny, deny_from, one_by_one };
+
+pub const CardOption = struct { label: []const u8, choice: CardChoice };
+
+/// The four answers, as the card names them.
+const CARD_ANSWERS = [_]CardOption{
+    .{ .label = "Allow once", .choice = .once },
+    .{ .label = "Allow for this session", .choice = .session },
+    .{ .label = "Always in this project", .choice = .project },
+    .{ .label = "Deny", .choice = .deny },
+};
+
+/// The most options of a card: the answers, "One by one" and "Deny all from worker".
+pub const CARD_OPTIONS_MAX = CARD_ANSWERS.len + 2;
+
+/// The options of a card of `count` asks: each answer (for a group: " (all N)"), "One by one"
+/// for a group, and "Deny all from worker W" when `deny_from` (W) has more asks queued.
+pub fn card_options(
+    arena: std.mem.Allocator,
+    count: usize,
+    deny_from: []const u8,
+) error{OutOfMemory}![]CardOption {
+    assert(count > 0);
+    var options: std.ArrayList(CardOption) = try .initCapacity(arena, CARD_OPTIONS_MAX);
+    for (CARD_ANSWERS) |item| {
+        options.appendAssumeCapacity(.{
+            .label = if (count > 1)
+                try arena.print("{s} (all {d})", .{ item.label, count })
+            else
+                item.label,
+            .choice = item.choice,
+        });
+    }
+    if (count > 1) options.appendAssumeCapacity(.{ .label = "One by one", .choice = .one_by_one });
+    if (deny_from.len > 0) options.appendAssumeCapacity(.{
+        .label = try arena.print("Deny all from worker {s}", .{deny_from}),
+        .choice = .deny_from,
+    });
+    return options.items;
+}
+
+/// The choice of the option labelled `value`; null: not an option.
+pub fn card_choice(options: []const CardOption, value: []const u8) ?CardChoice {
+    for (options) |option| {
+        if (std.mem.eql(u8, option.label, value)) return option.choice;
+    }
+    return null;
+}
+
+/// The group key of a request: its actions, sorted, one per line. Asks of one key share a card.
+pub fn actions_key(
+    arena: std.mem.Allocator,
+    actions: []const []const u8,
+) error{OutOfMemory}![]const u8 {
+    const sorted = try arena.dupe([]const u8, actions);
+    std.mem.sort([]const u8, sorted, {}, text_less);
+    return std.mem.join(arena, "\n", sorted);
+}
+
+fn text_less(_: void, left: []const u8, right: []const u8) bool {
+    return std.mem.order(u8, left, right) == .lt;
+}
+
+/// A row's line on a group card: the worker, what the call does and its chain.
+pub fn group_line(
+    arena: std.mem.Allocator,
+    origin: []const u8,
+    body: Body,
+) error{OutOfMemory}![]const u8 {
+    return arena.print("\n- worker {s}: {s} (Chain: {s})", .{
+        origin,
+        body.what,
+        try std.mem.join(arena, CHAIN_SEPARATOR, body.chain),
+    });
+}
+
+/// Between two runs of a chain on a card.
+const CHAIN_SEPARATOR = " \u{2192} ";
 
 /// The top card's text: the worker, the exact actions an allow grants, what the call does,
 /// the top's own rule (not the asker's words) and the chain.
@@ -851,7 +956,7 @@ pub fn card_text(
         try std.mem.join(arena, ", ", body.actions),
         body.what,
         why,
-        try std.mem.join(arena, " -> ", body.chain),
+        try std.mem.join(arena, CHAIN_SEPARATOR, body.chain),
     });
 }
 
@@ -1032,7 +1137,7 @@ test "approval: the parent's code answers by its policy; an ask goes up the chai
         text,
         "The global policy asks: ask exec npm publish *",
     ) != null);
-    try testing.expect(std.mem.find(u8, text, "Chain: builder -> mid") != null);
+    try testing.expect(std.mem.find(u8, text, "Chain: builder \u{2192} mid") != null);
     try testing.expect(try answer(db, 41, up, "sup:s1", .allow_once, "", .user));
     try testing.expectEqualStrings(
         BY_USER,
@@ -1126,7 +1231,7 @@ test "approval: an escalated allow goes to the user or to the holder's model; a 
     try testing.expectEqual(user, cards[0].row.id);
     const text = try card_text(tree.arena(), cards[0].row.origin, cards[0].body, cards[0].rule);
     try testing.expect(std.mem.find(u8, text, "An escalate entry sends it to you: prod") != null);
-    try testing.expect(std.mem.find(u8, text, "Chain: builder -> mid") != null);
+    try testing.expect(std.mem.find(u8, text, "Chain: builder \u{2192} mid") != null);
 }
 
 test "approval: a grant turns the holder's ask into an allow, never a deny" {

@@ -645,13 +645,17 @@ fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Alloc
     const asked = try scratch.create(Asked);
     asked.* = .{ .up = up, .nonce = undefined, .begun = undefined };
     const nonce = approval.nonce_new(gate.io, &asked.nonce);
+    // The body carries the asker's deadline: the holder's queue ends the ask there too.
+    const asked_at = gate.clock.wall_ms();
+    var body = up.body;
+    body.deadline = asked_at + @as(i64, up.timeout_s) * std.time.ms_per_s;
     asked.begun = approval.begin(
         asker.db,
         scratch,
-        gate.clock.wall_ms(),
+        asked_at,
         gate.run,
         nonce,
-        up.body,
+        body,
         asker.unattended,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -713,7 +717,32 @@ fn table_failed(up: Up, err: approval.Error) approval.Reply {
 /// The seam a holder's runner serves its worker approvals through: this gate's policy
 /// and grants answer them.
 pub fn approval_server(gate: *PolicyGate) approval.Server {
-    return .{ .context = gate, .serve_fn = serve_held };
+    return .{ .context = gate, .serve_fn = serve_held, .card_fn = card_of };
+}
+
+/// The top's card of a queued row: the rule of this gate's policy that asks (none for a row
+/// an escalate entry sent), and its ask timeout. The texts are copies: a swap frees the policy.
+fn card_of(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    body: approval.Body,
+) error{OutOfMemory}!approval.CardFacts {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    var facts: approval.CardFacts = .{ .rule = null, .timeout_s = gate.policy.ask_timeout_s };
+    if (body.escalate == .user) return facts;
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    switch (try approval.decide(arena, &gate.policy, list.grants(), body.actions)) {
+        .allow, .deny => {},
+        .ask => |rule| if (rule) |verdict| {
+            var copy = verdict;
+            copy.rule = try arena.dupe(u8, verdict.rule);
+            copy.why = try arena.dupe(u8, verdict.why);
+            facts.rule = copy;
+        },
+    }
+    return facts;
 }
 
 fn serve_held(
