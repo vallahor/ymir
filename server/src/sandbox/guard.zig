@@ -79,8 +79,10 @@ pub const Guard = struct {
     why: []const u8 = "",
     /// Seatbelt refused to nest. The outer profile still applies, but is not ours to inspect.
     nested: bool = false,
-    /// Answers the bwrap backend's existence questions.
+    /// Answers the bwrap backend's existence questions; null: the file system of `io`.
     probe: ?bwrap.Probe = null,
+    /// The running system's I/O, for the bwrap probe of a detected guard.
+    io: ?std.Io = null,
     /// The ymir-server binary that runs `net-relay` in a bwrap sandbox; empty: no relay, so an
     /// allowlist is closed there.
     relay_exe: []const u8 = "",
@@ -120,9 +122,19 @@ pub const Guard = struct {
         if (net.http_port == 0 or net.socks_port == 0) return false;
         const have = guard.capabilities();
         if (have.contains(.net_block) and !have.contains(.net_proxy_only)) return false;
-        if (guard.available and guard.kind == .bwrap)
-            return bwrap.relay_ready(guard.probe.?, profile, guard.relay_exe);
+        if (guard.available and guard.kind == .bwrap) {
+            var system: bwrap.SystemProbe = undefined;
+            return bwrap.relay_ready(guard.bwrap_probe(&system), profile, guard.relay_exe);
+        }
         return true;
+    }
+
+    /// The bwrap probe: the seam when set, else a probe of the running system in `system`,
+    /// which the caller keeps for the call.
+    fn bwrap_probe(guard: *const Guard, system: *bwrap.SystemProbe) bwrap.Probe {
+        if (guard.probe) |probe| return probe;
+        system.* = .{ .io = guard.io.? };
+        return system.probe();
     }
 
     /// The session's warning when a profile asks for the allowlist and gets a closed network
@@ -228,7 +240,7 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
         .bwrap => {
             if (!file_exists(io, bwrap.BWRAP))
                 return .{ .kind = kind, .available = false, .why = bwrap.BWRAP ++ " is missing" };
-            return .{ .kind = kind, .available = true };
+            return .{ .kind = kind, .available = true, .io = io };
         },
         .passthrough => return .{
             .kind = kind,
@@ -418,12 +430,13 @@ pub fn prepare(
     }
     options.env = try environment(arena, &effective, start.options.env, start.self_exe);
     options.limits = profile.limits;
+    var system: bwrap.SystemProbe = undefined;
     if (guard.available) {
         options.argv = switch (guard.kind) {
             .seatbelt => try seatbelt.wrap(arena, &effective, options.argv, guard.ps_dir),
             .bwrap => try bwrap.wrap(
                 arena,
-                guard.probe.?,
+                guard.bwrap_probe(&system),
                 &effective,
                 options.argv,
                 guard.relay_exe,
@@ -858,6 +871,31 @@ test "sandbox guard: bwrap gets a closed network for an allowlist" {
     }
     try testing.expect(unshared);
     try testing.expectEqual(@as(usize, 0), options.env.len);
+}
+
+test "sandbox guard: a detected bwrap guard wraps a command with the system probe" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = detect(testing.allocator, testing.io, .bwrap);
+    if (!linux.available) return error.SkipZigTest;
+    try testing.expect(linux.probe == null);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const profile: Profile = .{
+        .write_roots = &.{ "/", "/missing-write-root" },
+        .net = .{ .mode = .allowlist, .http_port = 7, .socks_port = 8, .token = "t" },
+    };
+    var missing: Capabilities = .empty;
+    const options = try prepare(
+        arena,
+        &linux,
+        .{ .profile = &profile, .options = .{ .argv = &.{"/bin/true"}, .env = &.{} } },
+        &missing,
+    );
+    const joined = try std.mem.join(arena, " ", options.argv);
+    try testing.expect(std.mem.startsWith(u8, joined, bwrap.BWRAP ++ " --ro-bind / /"));
+    try testing.expect(std.mem.find(u8, joined, " --bind / / ") != null);
+    try testing.expect(std.mem.find(u8, joined, "/missing-write-root") == null);
 }
 
 /// A probe that finds every path, as a file.
