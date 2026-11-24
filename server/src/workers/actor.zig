@@ -299,6 +299,20 @@ pub fn get(actor: *Actor, index: u32) *Run {
     return &actor.entries.items[index].run;
 }
 
+/// Adds the time since its last count to each running run's active time, at most
+/// `TICK_ACTIVE_MS_MAX` per count. The scheduler counts at each tick and after each other
+/// message, as often as the reference ticks its running runs.
+pub fn count_active(actor: *Actor, now_ms: i64) void {
+    for (actor.entries.items) |*entry| {
+        const run = &entry.run;
+        if (run.state != .running) continue;
+        if (entry.tick_ms > 0 and now_ms > entry.tick_ms) {
+            run.active_ms += @min(now_ms - entry.tick_ms, TICK_ACTIVE_MS_MAX);
+        }
+        entry.tick_ms = now_ms;
+    }
+}
+
 /// Takes one message at wall time `now_ms` and appends its effects to `out`.
 pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
     switch (msg) {
@@ -468,14 +482,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             try actor.wake_parent(t.run, out);
         },
         .tick => {
+            actor.count_active(now_ms);
             for (actor.entries.items, 0..) |*entry, index| {
                 const run = &entry.run;
-                if (run.state == .running) {
-                    if (entry.tick_ms > 0 and now_ms > entry.tick_ms) {
-                        run.active_ms += @min(now_ms - entry.tick_ms, TICK_ACTIVE_MS_MAX);
-                    }
-                    entry.tick_ms = now_ms;
-                }
                 if (run.retry_at != 0) {
                     const login_changed = run.cause == .login and
                         actor.login_at_ms > run.ended_ms and actor.login_at_ms <= now_ms;

@@ -437,7 +437,10 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
         nudged_turn(scheduler.actor.get(msg.turn_ended.run)),
     );
     var effects: Effects = .{};
-    try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
+    const now_ms = scheduler.clock.wall_ms();
+    try scheduler.actor.receive(msg, now_ms, &effects);
+    // A tick counted the active time itself.
+    if (msg != .tick) scheduler.actor.count_active(now_ms);
     try scheduler.run_effects(&effects);
 }
 
@@ -479,9 +482,11 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
     };
     const nudged = nudged_turn(scheduler.actor.get(index));
     var effects: Effects = .{};
-    scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
+    const now_ms = scheduler.clock.wall_ms();
+    scheduler.actor.receive(msg, now_ms, &effects) catch |err| {
         std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
     };
+    scheduler.actor.count_active(now_ms);
     if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.turn_answer_put(
         index,
         msg.turn_ended.end.done,
@@ -1431,6 +1436,25 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
         "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+test "workers scheduler: each message counts the active time of the running runs" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    // No tick in between: the usage message of a model call counts the time since the start.
+    rig.fake_clock.wall += 1_500;
+    try s.send(.{ .usage = .{ .run = c, .call = .{ .calls = 1 } } });
+    try testing.expectEqual(1_500, s.actor.get(c).active_ms);
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
+        "Usage: 1 turns, 0 tokens, 1 s active; answer cost own: cost unknown; subtree: cost " ++
         "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
 }
 
