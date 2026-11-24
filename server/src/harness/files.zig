@@ -98,6 +98,11 @@ pub const Context = struct {
     library_handle: ?Io.Dir = null,
     library_name: []const u8 = "",
     library_scope: ?LibraryRoots.ReadScope = null,
+    /// The hard read lock for a missing file's recovery search; null: no lock. An empty reason
+    /// admits the folder.
+    read_scope: ?LibraryRoots.ReadScope = null,
+    /// Set by another thread to cancel the call; null: no cancel.
+    stop: ?*const std.atomic.Value(bool) = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
     grep_column: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an

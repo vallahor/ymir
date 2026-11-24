@@ -281,11 +281,17 @@ pub const SessionCatalog = struct {
         session.file_types_arena = .init(gpa);
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
+        // A missing file's recovery search passes the same hard lock as grep.
+        inputs.harness.context.read_scope = if (inputs.policy) |gate| .{
+            .context = gate,
+            .check = scout_read_refusal,
+        } else null;
     }
 
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
         session.harness.context.finder = null;
+        session.harness.context.read_scope = null;
         session.file_types_arena.deinit();
         session.probe.deinit();
         session.agent_tools.deinit(session.gpa);

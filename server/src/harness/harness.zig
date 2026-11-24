@@ -176,6 +176,7 @@ fn run_prepared(
     };
     var scoped = harness.context;
     defer if (scoped.library_handle) |handle| handle.close(scoped.io);
+    scoped.stop = stop;
     if (dispatch.used.items.len > 0) {
         const root = dispatch.used.items[0];
         scoped.library_root = root.path;

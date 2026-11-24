@@ -1322,7 +1322,14 @@ fn recover(
     var searched: std.ArrayList([]const u8) = .empty;
     var pending = names;
     for (dirs) |dir| {
-        try searched.append(arena, try files.display_read(arena, context, dir));
+        if (cancelled(context)) return try recovery_cancelled(arena, path);
+        const shown = try files.display_read(arena, context, dir);
+        if (try scope_refusal(arena, context, dir)) |why| return try files.fail(
+            arena,
+            "{s} does not exist; recovery search in {s} blocked: {s}",
+            .{ path, shown, why },
+        );
+        try searched.append(arena, shown);
         const start = all.items.len;
         const failure = try collect(
             arena,
@@ -1364,6 +1371,7 @@ fn recover(
         pending = next.items;
         if (pending.len == 0) break;
     }
+    if (cancelled(context)) return try recovery_cancelled(arena, path);
     const joined = try std.mem.join(arena, " then ", searched.items);
     const missing = try arena.alloc(Miss, pending.len);
     for (pending, missing) |name, *miss|
@@ -1371,6 +1379,15 @@ fn recover(
     const shaped = args.boolean("skeleton") or args.boolean("callees") or args.boolean("callers");
     const one = names.len == 1 and picks.items.len == 1;
     var result = if (one and !args.boolean("json") and shaped) shaped: {
+        // The callers search covers the working folder, also when the definition is in a
+        // smaller folder.
+        if (args.boolean("callers")) {
+            if (try scope_refusal(arena, context, context.root)) |why| return try files.fail(
+                arena,
+                "{s} does not exist; recovery callers search blocked: {s}",
+                .{ path, why },
+            );
+        }
         // The shapes read the one file that holds the definition, as a read of that file does.
         const entry = picks.items[0].entry;
         const source = sources.items[entry.source];
@@ -1400,6 +1417,8 @@ fn recover(
         try arena.print("recovery search under {s}", .{joined}),
         shape.structured,
     );
+    // A cancelled search does not establish absence.
+    if (cancelled(context)) return try recovery_cancelled(arena, path);
     if (result.details_json.len > 0) {
         const recovery = std.json.Stringify.valueAlloc(arena, .{
             .missing_path = path,
@@ -1422,6 +1441,26 @@ fn recover(
         .{ path, joined, CANDIDATES_MAX, result.text },
     );
     return result;
+}
+
+fn cancelled(context: *const files.Context) bool {
+    const flag = context.stop orelse return false;
+    return flag.load(.acquire);
+}
+
+fn recovery_cancelled(arena: Allocator, path: []const u8) Allocator.Error!Result {
+    return files.fail(arena, "missing-file recovery cancelled for {s}", .{path});
+}
+
+/// The read scope's reason to refuse a search of `dir`; null: allowed, or no scope.
+fn scope_refusal(
+    arena: Allocator,
+    context: *const files.Context,
+    dir: []const u8,
+) Allocator.Error!?[]const u8 {
+    const scope = context.read_scope orelse return null;
+    const why = try scope.check(scope.context, arena, dir);
+    return if (why.len > 0) why else null;
 }
 
 fn recovered_answer(
@@ -3184,20 +3223,64 @@ test "read defs: a missing file with symbols searches its folder, then the proje
     try testing.expect(mention.failed);
     try testing.expect(std.mem.find(u8, mention.text, "return 11") == null);
     try testing.expect(std.mem.find(u8, mention.text, "searched") == null);
-    // A path outside the project is never widened.
+    // A cancelled search does not report absence.
+    var stop: std.atomic.Value(bool) = .init(true);
+    fixture.context.stop = &stop;
+    const cancelled_read = try fixture.call(files.read, local ++ "\"symbol\":\"Local\"}", false);
+    fixture.context.stop = null;
+    try testing.expect(cancelled_read.failed);
+    try testing.expectEqualStrings(
+        "missing-file recovery cancelled for src/local/guess.odin",
+        cancelled_read.text,
+    );
+    // A path outside the project, or a link out of it, is never widened.
     try fixture.tmp.dir.createDirPath(testing.io, "project/.git");
     try fixture.tmp.dir.createDirPath(testing.io, "outside");
+    try fixture.tmp.dir.symLink(testing.io, "../outside", "project/link", .{
+        .is_directory = true,
+    });
     const outer_root = fixture.context.root;
     fixture.context.root = try std.fs.path.join(arena, &.{ outer_root, "project" });
     defer fixture.context.root = outer_root;
     const absolute = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}/outside/missing.odin\"," ++
         "\"symbol\":\"Local\"}}", .{outer_root});
     const relative = "{\"path\":\"../outside/missing.odin\",\"symbol\":\"Local\"}";
-    for ([_][]const u8{ absolute, relative }) |args| {
+    const linked = "{\"path\":\"link/missing.odin\",\"symbol\":\"Local\"}";
+    for ([_][]const u8{ absolute, relative, linked }) |args| {
         const outside = try fixture.call(files.read, args, false);
         try testing.expect(outside.failed);
         try testing.expect(std.mem.find(u8, outside.text, "searched") == null);
     }
+}
+
+fn local_only(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    _ = context;
+    _ = arena;
+    return if (std.mem.endsWith(u8, path, "/local")) "" else "native read lock";
+}
+
+test "read defs: a missing file's project search and its callers search pass the read scope" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try fixture.put("remote.odin", "package p\nRemote :: proc() -> int { return 9876 }\n");
+    try fixture.put("local/real.odin", "package p\nLocal :: proc() {}\n");
+    fixture.context.read_scope = .{ .context = &fixture, .check = local_only };
+    const remote = "{\"path\":\"local/guess.odin\",\"symbol\":\"Remote\"}";
+    const blocked = try fixture.call(files.read, remote, false);
+    try testing.expect(blocked.failed);
+    try testing.expectEqualStrings(
+        "local/guess.odin does not exist; recovery search in . blocked: native read lock",
+        blocked.text,
+    );
+    const callers = "{\"path\":\"local/guess.odin\",\"symbol\":\"Local\",\"callers\":true}";
+    const callers_blocked = try fixture.call(files.read, callers, false);
+    try testing.expect(callers_blocked.failed);
+    try testing.expectEqualStrings(
+        "local/guess.odin does not exist; recovery callers search blocked: native read lock",
+        callers_blocked.text,
+    );
 }
 
 test "read defs: kinds with no match in a file, and a kind union over line-based guesses" {
