@@ -981,8 +981,7 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     }, &fixture.no_stop);
     try testing.expect(!echo.is_error);
     // A direct call ends with the exit trailer.
-    try testing.expectStringStartsWith(echo.text, "hi\n[exit 0 · ");
-    try testing.expectStringEndsWith(echo.text, " ms]\n");
+    try expect_facts(echo.text, "hi\n[exit 0 · ", "]\n");
     // A direct write and edit give their details with the patch; a read gives none.
     const wrote = tools.run(arena, .{ .id = "4", .name = "write", .args_json =
         \\{"path":"p.txt","content":"a\nb\n"}
@@ -1139,6 +1138,9 @@ test "harness agent tools: a refused bash shows the sandbox hint and the path li
             "writable trees ({s}, the temp dir and tool caches).\n", .{ base, root }),
     });
     try testing.expect(std.mem.find(u8, outside.text, outside_lines) != null);
+    // The sandbox lines end stderr: the trailer comes after them.
+    try testing.expect(std.mem.find(u8, outside.text, outside_lines).? <
+        std.mem.find(u8, outside.text, "\n[exit ").?);
     // A hidden file: the hint, then the grant's answer for that exact path.
     const hidden = tools.run(arena, .{
         .id = "2",
