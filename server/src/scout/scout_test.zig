@@ -608,6 +608,10 @@ test "scout tool: a result starts with its recall id; recall checks the session 
         "Evidence s1-ab recalled, not rerun (scope: src; stored 0 min ago).\nSource: unchanged " ++
             "since (1 file checked).\nb (body): ok\n",
     );
+    // A structured codemode call adds json=true; recall still answers with the stored text.
+    const structured = try scout.call(arena, "{\"json\":true,\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!structured.failed);
+    try testing.expect(std.mem.find(u8, structured.text, "return twice(3);") != null);
     files[2].data = "pub fn twice(n: u32) u32 {\n    return n + n;\n}\n";
     const stale = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
     try testing.expect(
@@ -1297,6 +1301,11 @@ test "scout tool: recall keeps its text after the retained target expires" {
         recalled.text,
     );
     try testing.expectEqual(0, fixture.memory.reads);
+    // A clone does not carry the handles either: the receiver gets the same notice.
+    const got = try fixture.store.get(arena, "test", short, fixture.scout.now_ms());
+    var clone: std.Io.Writer.Allocating = .init(arena);
+    try fixture.scout.receive_clone(&clone.writer, arena, got.record, null);
+    try testing.expect(std.mem.find(u8, clone.written(), "Expired: handle " ++ handle) != null);
 }
 
 test "scout tool: recall checks access beyond the hash limit" {
