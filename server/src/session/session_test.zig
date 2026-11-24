@@ -686,7 +686,7 @@ test "session: settings go to the project's local file and the session's file, n
             cwd,
             local,
             .project,
-            &.{.{ .key = "model", .value = "\"a/b\"" }},
+            &.{.{ .key = "model", .value = "\"b\"" }},
         ) == null,
     );
     try testing.expect(
@@ -696,7 +696,7 @@ test "session: settings go to the project's local file and the session's file, n
             cwd,
             own,
             .session,
-            &.{.{ .key = "model", .value = "\"a/c\"" }},
+            &.{.{ .key = "model", .value = "\"c\"" }},
         ) == null,
     );
     try testing.expect(
@@ -739,7 +739,7 @@ test "session: settings go to the project's local file and the session's file, n
             .layer = .session,
             .key = "x-ymir/start",
             .value = "{}",
-            .text = "the session layer may not set \"x-ymir/start\"",
+            .text = "x-ymir/start: not stored (Bad_Value)",
         },
         .{
             .path = local,
@@ -795,10 +795,10 @@ test "session: settings go to the project's local file and the session's file, n
     );
 
     const project_layer = try files.read_layer(arena, io, cwd, local);
-    try testing.expectEqualStrings("\"a/b\"", project_layer.values.get("model").?);
+    try testing.expectEqualStrings("\"b\"", project_layer.values.get("model").?);
     try testing.expectEqualStrings("{\"X\":\"3\"}", project_layer.values.get("env").?);
     try testing.expectEqualStrings(
-        "\"a/c\"",
+        "\"c\"",
         (try files.read_layer(arena, io, cwd, own)).values.get("model").?,
     );
     try testing.expectEqual(@as(i64, 0), try count_of(project_db, "SELECT count(*) FROM setting"));
