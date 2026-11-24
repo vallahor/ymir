@@ -1732,7 +1732,10 @@ pub fn grep(
     if (args.boolean("literal")) {
         matcher.literal = pattern;
     } else {
-        const flags: pike.Flags = .{ .case_insensitive = matcher.ignore_case };
+        const flags: pike.Flags = .{
+            .case_insensitive = matcher.ignore_case,
+            .hash_comments = false,
+        };
         matcher.program = pike.create(arena, pattern, flags) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadRegex => return fail(
@@ -3032,6 +3035,29 @@ test "harness files: a cancel and the deadline stop grep and find" {
     );
     try testing.expect(grep_late.failed);
     try testing.expect(std.mem.startsWith(u8, grep_late.text, "grep stopped at its 120 s limit"));
+}
+
+test "harness files: grep treats hashes in regex alternatives as text" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("workers.md", "## Integration\nIntegration\n## Branch\n## Other\n");
+    var flag: std.atomic.Value(bool) = .init(false);
+    const search: Search = .{ .stop = .{ .io = testing.io, .flag = &flag } };
+    const result = try grep(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"## Integration|## Branch\",\"path\":\"workers.md\"}"),
+        true,
+        search,
+    );
+    try testing.expect(!result.failed);
+    const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{});
+    const items = data.object.get("items").?.array.items;
+    try testing.expectEqual(2, items.len);
+    try testing.expectEqualStrings("## Integration", items[0].object.get("text").?.string);
+    try testing.expectEqualStrings("## Branch", items[1].object.get("text").?.string);
 }
 
 test "harness files: grep with no match gives an empty items list; a context out of 0 to 2^32-1 fails" {

@@ -28,7 +28,15 @@ pub fn restore_with_images(
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
     app.status_format.restore(state.settings.status_format);
+    app.ui_font = state.settings.ui_font;
     app.code_font = state.settings.code_font;
+    const Selection = @TypeOf(app.window_themes.selected.get(.interface));
+    if (Selection.parse(state.settings.theme_ui.bytes)) |choice| {
+        app.window_themes.select(.interface, choice);
+    }
+    if (Selection.parse(state.settings.theme_code.bytes)) |choice| {
+        app.window_themes.select(.code, choice);
+    }
     inline for (@typeInfo(@TypeOf(app.spacing)).@"struct".field_names) |name| {
         @field(app.spacing, name) = @field(state.settings.spacing, name);
     }
@@ -102,7 +110,13 @@ pub fn capture(
     next.settings.shadows = app.shadows;
     if (app.reduce_motion_changed) next.settings.reduce_motion = app.reduce_motion;
     next.settings.status_format = try arena.dupe(u8, app.status_format.value());
+    next.settings.ui_font = app.ui_font;
     next.settings.code_font = app.code_font;
+    var theme_id: [screens.state.THEME_ID_MAX]u8 = undefined;
+    const interface = app.window_themes.selected.get(.interface);
+    const code = app.window_themes.selected.get(.code);
+    next.settings.theme_ui.bytes = try arena.dupe(u8, interface.text(&theme_id));
+    next.settings.theme_code.bytes = try arena.dupe(u8, code.text(&theme_id));
     inline for (@typeInfo(@TypeOf(app.spacing)).@"struct".field_names) |name| {
         @field(next.settings.spacing, name) = @field(app.spacing, name);
     }
@@ -218,6 +232,46 @@ test "GUI state: pane widths and hidden choice reach the first frame after reope
     app.panels.toggle(.right);
     _ = try frame.settle(ctx, &app);
     try std.testing.expectEqual(483, ctx.box_of(ctx.find_tag("right_card").?).?.width);
+}
+
+test "window themes: paint the selected palettes and save their independent choices" {
+    const ymui = @import("ymui");
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    var state: State = .{};
+    const ctx = try ymui.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var frame: ymui.testing.Testing = .init(gpa, .pixels(.{ .width = 1600, .height = 900 }, 1));
+    defer frame.deinit();
+    _ = try frame.settle(ctx, &app);
+    const default = ymui.themes.theme(.targino);
+    try testing.expectEqual(default.rgba(.background), ctx.options.theme.rgba(.background));
+    try testing.expectEqual(default.code.get(.string), ctx.options.theme.code.get(.string));
+
+    const Selection = @TypeOf(app.window_themes.selected.get(.interface));
+    app.window_themes.select(.interface, .classic);
+    _ = try frame.settle(ctx, &app);
+    const canvas: ymui.command.Rgba = .{ .r = 6, .g = 7, .b = 6, .a = 255 };
+    try testing.expectEqual(canvas, ctx.options.theme.rgba(.background));
+    try testing.expectEqual(default.code.get(.string), ctx.options.theme.code.get(.string));
+    app.window_themes.select(.code, .classic);
+    _ = try frame.settle(ctx, &app);
+    const string: ymui.command.Rgba = .{ .r = 152, .g = 200, .b = 121, .a = 255 };
+    try testing.expectEqual(string, ctx.options.theme.code.get(.string));
+    app.window_themes.select(.interface, Selection.parse("targino").?);
+    try capture(arena, &state, &app, "/project", 0);
+    const reopened = try saved.decode(arena, try saved.encode(arena, &state));
+    var again: App = .init(gpa);
+    defer again.deinit();
+    try restore(&again, &reopened, "/project");
+    _ = try frame.settle(ctx, &again);
+    try testing.expectEqual(default.rgba(.background), ctx.options.theme.rgba(.background));
+    try testing.expectEqual(string, ctx.options.theme.code.get(.string));
 }
 
 test "GUI state: save a rich block choice but not a startup override" {

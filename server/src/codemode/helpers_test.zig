@@ -15,8 +15,11 @@ const Result = catalog_module.Result;
 const CallId = catalog_module.CallId;
 
 const READ_SCHEMA =
-    \\{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}
-;
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+    "\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}," ++
+    "\"region\":{\"type\":\"integer\"},\"outline\":{\"type\":\"boolean\"}," ++
+    "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
+    "\"symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"path\"]}";
 
 const TOOLS = [_]Tool{
     @import("../lsp/tool.zig").TOOL,
@@ -107,6 +110,7 @@ const RULES = [_]Rule{
     },
     .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
+    .{ .name = "grep", .has = "\\\\bfoo\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
     .{
         .name = "read",
         .has = "\"region\":6",
@@ -514,6 +518,7 @@ const Fake = struct {
 const Desk = struct {
     arena: Allocator,
     seen: []const u8 = "",
+    wait_timeout: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
         return .{ .context = desk, .call = call };
@@ -545,6 +550,10 @@ const Desk = struct {
                 .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
             };
         }
+        if (helper == .wait and desk.wait_timeout) return .{
+            .text = "No mail after 1 s.",
+            .details_json = "{\"outcome\":\"timeout\"}",
+        };
         if (helper == .worker_activity) return .{
             .text = "No running or sleeping workers.",
             .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
@@ -1041,7 +1050,21 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
                 "{\na.zig:6:7 call in alpha: S.go();\nb.zig:1:11 use: const x = go;",
             .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
                 "{\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bg" ++
-                "o\\\\b\"}\n",
+                "o\\\\b\"}\n" ++
+                "lsp {\"action\":\"references\",\"line\":2,\"path\":\"a.zig\",\"symbol\":\"go\"}\n",
+        },
+        .{
+            .source = "local r = refs('foo') return r.summary..' | '..json.encode(r)",
+            .text = "0 references of foo in 0 files (tree-sitter) | " ++
+                "{\"by_file\":[],\"files\":0,\"items\":[],\"partial\":false,\"skipped\":[]," ++
+                "\"source\":\"tree-sitter\",\"summary\":\"0 references of foo in 0 files (tree-sitter)\"," ++
+                "\"text\":\"refs of foo (tree-sitter, by name): 0 in 0 of 0 files\"}",
+            .calls = "grep {\"limit\":5000,\"path\":\".\",\"pattern\":\"\\\\bfoo\\\\b\"}\n",
+        },
+        .{
+            .source = "return select(2, pcall(refs, 5))",
+            .text = "refs{...}: give a table with fields name, path",
+            .calls = "",
         },
         // The summary: per file, most first; the source is tree-sitter with no language server.
         .{
@@ -1259,7 +1282,8 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return signature('read'):match('^[^\\n]+'):match('^[^|]+')",
-            .text = "tools.read(args:{limit?:integer, offset?:integer, path:string}, " ++
+            .text = "tools.read(args:{kinds?:(string)[], limit?:integer, offset?:integer, " ++
+                "outline?:boolean, path:string, region?:integer, symbols?:(string)[]}, " ++
                 "options?:{structured?:boolean}) -> string (default) ",
         },
         .{
@@ -1306,7 +1330,7 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "local c = contract('read') return c.kind..' '..c.name..' '..table.concat(c.args.variants[1].fields, ',')..' '..table.concat(c.args.variants[1].required, ',')",
-            .text = "tool read limit,offset,path path",
+            .text = "tool read kinds,limit,offset,outline,path,region,symbols path",
         },
         .{
             .source = "return select(2, pcall(contract))",
@@ -1893,7 +1917,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "wait_workers",
         "done",
         "decide",
-        "decisions",
         "ask_user",
         "consult",
         "backlog",
@@ -2064,6 +2087,30 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
     }
 }
 
+test "codemode helpers: an empty mail wait adds no effect row" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var desk: Desk = .{ .arena = arena, .wait_timeout = true };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var workspace: @import("trace.zig").Workspace = .{
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(pcall(tools.wait, {timeout = 1})) text(type(TOOL_CATALOG))",
+        .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
+    );
+    try testing.expectEqualStrings("true\ntable", result.text);
+    try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
+}
+
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2131,9 +2178,9 @@ test "codemode helpers: an empty list of a helper is [], a plain empty table is 
         },
         // in tool arguments an empty table is an empty list; the script's table does not change
         .{
-            .source = "local a = {} tools.read{path='z', steps={{accept=a}}} return json.encode(a)",
+            .source = "local a = {} tools.read{path='z', symbols=a} return json.encode(a)",
             .text = "{}",
-            .calls = "read {\"path\":\"z\",\"steps\":[{\"accept\":[]}]}\n",
+            .calls = "read {\"path\":\"z\",\"symbols\":[]}\n",
         },
     });
 }

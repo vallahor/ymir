@@ -35,7 +35,7 @@ pub const NAME_BYTES_MAX: u32 = 64;
 pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
     1 + 2 * workers.WORKERS_MAX;
 /// The bytes of a cut title.
-const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
+pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
 const TAG_BYTES_MAX = 24;
 
@@ -314,6 +314,12 @@ fn kept(app: *const App, index: u32, current: ?u32) bool {
     return app.sessions.items[index].status == .running;
 }
 
+/// A worker in the open session's roster belongs under its owner, not in the flat page too.
+fn in_live_roster(app: *const App, index: u32, owner: ?u32) bool {
+    const root = owner orelse return false;
+    return index != root and app.workers.find(app.session_id(index)) != null;
+}
+
 /// The lines of the list into `app.side`: Pinned, then each project with its header, its rows
 /// and "Show N more".
 pub fn plan(app: *App) void {
@@ -341,7 +347,7 @@ pub fn plan(app: *App) void {
         var status: RowStatus = .idle;
         for (app.sessions.items, 0..) |entry, index_usize| {
             const index: u32 = @intCast(index_usize);
-            if (entry.project != project) continue;
+            if (entry.project != project or in_live_roster(app, index, current)) continue;
             sessions += 1;
             if (entry.pinned) continue;
             if (current == index) holds_current = true;
@@ -370,6 +376,7 @@ pub fn plan(app: *App) void {
         for (app.sessions.items, 0..) |entry, index_usize| {
             const index: u32 = @intCast(index_usize);
             if (entry.project != project or entry.pinned) continue;
+            if (in_live_roster(app, index, current)) continue;
             if (side.active_only and !kept(app, index, current)) continue;
             seen += 1;
             const shown = if (folded)
@@ -400,6 +407,12 @@ fn add_children(app: *App, owner: u32, card: bool) void {
     const range = app.worker_rows(owner);
     for (range.start..range.start + range.count) |i| {
         if (!app.worker_listed(owner, @intCast(i))) continue;
+        if (app.is_current(owner)) {
+            const run = app.workers.session_id(@intCast(i));
+            if (app.find_session(run)) |session| {
+                if (session == owner or app.sessions.items[session].pinned) continue;
+            }
+        }
         app.side.add(.{
             .line = .{ .child = .{ .owner = owner, .index = @intCast(i) } },
             .card = card,
@@ -526,7 +539,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
             .align_y = .center,
         });
         const color: ColorToken = if (hit.hovered) .strong else .muted;
-        try icon_tile(ctx, @src(), sizes.icon_tile, .oct_search, color);
+        try icon_tile(ctx, @src(), sizes.icon_tile, .oct_search, color, null);
         var buffer: [TEXT_BYTES_MAX]u8 = undefined;
         const caption = if (pixels)
             fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
@@ -552,7 +565,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
     ymui.row_end(ctx);
 }
 
-/// The settings gear at the bottom left: it opens the settings navigation.
+/// The settings gear at the bottom left: it shows or hides Settings.
 fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
         .tag = "side_foot",
@@ -562,7 +575,7 @@ fn draw_foot(app: *App, ctx: *Context, sizes: Sizes) Error!void {
     });
     const button = @min(sizes.foot, sizes.search);
     if (try icon_button(ctx, @src(), .oct_gear, button, "side_settings")) {
-        app.open_settings_window(ctx);
+        app.toggle_settings_window(ctx);
     }
     ymui.row_end(ctx);
 }
@@ -730,7 +743,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         .align_y = .center,
     });
     const folder_color: ColorToken = if (hit.hovered) .text else .muted;
-    try icon_tile(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color);
+    try icon_tile(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color, null);
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
         .gap = .label_gap,
@@ -773,7 +786,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         }
     }
     const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
-    try icon_tile(ctx, @src(), sizes.icon_tile, chevron, .faint);
+    try icon_tile(ctx, @src(), sizes.icon_tile, chevron, .faint, null);
     ymui.element.box_end(ctx);
 }
 
@@ -815,7 +828,8 @@ fn draw_session(
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
     var fill: ColorToken = if (hit.hovered) .hover else .none;
     if (cursor and ctx.metrics.unit == .cell) fill = .raised;
-    if (current and app.active_worker_tab() == null) fill = .selection;
+    const selected = current and app.active_worker_tab() == null;
+    if (selected) fill = .selection;
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
         .width = .{ .percent = 1 },
@@ -831,12 +845,17 @@ fn draw_session(
     const status = row_status(app, index);
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
-    if (current and status != .interrupted) icon_color = .focus;
+    const tinted = current and status != .interrupted;
+    if (tinted) icon_color = .focus;
     const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
-    if (ungrouped and current) {
+    if (ctx.metrics.unit == .pixel) {
+        const icon: Icon = if (current) .diamond else .pyramid;
+        const ink = if (tinted) ctx.options.theme.session_current_ink else null;
+        try icon_tile(ctx, @src(), sizes.icon_tile, icon, icon_color, ink);
+    } else if (ungrouped and current) {
         _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
     } else {
-        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color);
+        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color, null);
     }
     const status_text = @tagName(app.session_status(index));
     const detail_width = if (ungrouped) ctx.text_size(.small, status_text).width else sizes.age;
@@ -871,7 +890,7 @@ fn draw_session(
     else if (title.len > 0) title else session_id;
     const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    const strong = cursor or current or status == .unread or hit.hovered;
+    const strong = cursor or selected or status == .unread or hit.hovered;
     _ = try ymui.label(ctx, @src(), shown, .{
         .role = .medium,
         .color = if (strong) .strong else .text,
@@ -959,7 +978,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
     });
     if (hit.hovered) try ymui.tooltip(ctx, id, "Click to open its transcript", .below);
     try space(ctx, @src(), sizes.row_left + 2 * sizes.card_indent);
-    try icon_tile(ctx, @src(), sizes.icon_tile, .square, state.color());
+    try icon_tile(ctx, @src(), sizes.icon_tile, .square, state.color(), null);
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_x = .sm, .clip_x = true });
     _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
         .role = .small,
@@ -1109,6 +1128,7 @@ fn icon_tile(
     side: f32,
     icon: Icon,
     color: ColorToken,
+    ink_override: ?ymui.command.Rgba,
 ) Error!void {
     _ = try ymui.box_begin(ctx, src, .{
         .width = .{ .fixed = side },
@@ -1120,6 +1140,7 @@ fn icon_tile(
         .icon = icon,
         .icon_size = .medium,
         .color = color,
+        .ink_override = ink_override,
         .wrap = .none,
     });
     ymui.box_end(ctx);
@@ -1141,7 +1162,7 @@ fn gap_box(ctx: *Context, src: SourceLocation, height: f32) Error!void {
 
 /// `text` when it fits in `width` in `role`, else its longest start with "…" that fits; whole
 /// codepoints.
-fn fit_text(
+pub fn fit_text(
     ctx: *const Context,
     role: ymui.metrics.TextRole,
     text: []const u8,

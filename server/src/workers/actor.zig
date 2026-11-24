@@ -208,6 +208,7 @@ pub const Effect = union(enum) {
 pub const Entry = struct {
     run: Run,
     preparing: bool = false,
+    retained_ready: bool = false,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
     /// The last row write of the run did not reach project.db: the scheduler writes the row
@@ -299,9 +300,22 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try entry.run.set(actor.gpa, "wt_path", tree.path);
                     try entry.run.set(actor.gpa, "wt_branch", tree.branch);
                     try entry.run.set(actor.gpa, "wt_notice", tree.notice);
+                    entry.retained_ready = needs_retained_check(&entry.run);
+                    if (entry.retained_ready) {
+                        entry.run.cleanup = .none;
+                        try entry.run.set(actor.gpa, "cleanup_why", "");
+                    }
                     try out.add(.{ .persist = p.run });
                 },
-                .failed => |text| try actor.fail(p.run, .start, text, now_ms, out),
+                .failed => |text| {
+                    if (needs_retained_check(&entry.run)) {
+                        // A refusal is final for this execution. The caller can resume after
+                        // fixing its cause. Do not retry into a checkout whose ownership failed.
+                        try actor.end(p.run, .failed, .start, text, now_ms, out);
+                    } else {
+                        try actor.fail(p.run, .start, text, now_ms, out);
+                    }
+                },
             }
         },
         .start_failed => |f| {
@@ -349,7 +363,12 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         .@"resume" => |r| {
             const run = actor.get(r.run);
             switch (run.state) {
-                .done, .sleeping => {
+                .done, .sleeping, .failed, .cancelled, .died => {
+                    if (run.cleanup == .deleted) return;
+                    if (run.state != .done and run.state != .sleeping) {
+                        if (!needs_retained_check(run)) return;
+                    }
+                    if (needs_retained_check(run)) try run.set(actor.gpa, "error", "");
                     try run.set(actor.gpa, "resume_text", r.text);
                     run.resume_task = true;
                     run.wait_kind = .none;
@@ -369,7 +388,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     try actor.limit_clear(r.run);
                     try out.add(.{ .persist = r.run });
                 },
-                .running, .failed, .cancelled, .died => {},
+                .running => {},
             }
         },
         .mail => |m| {
@@ -748,7 +767,8 @@ fn end(
     run.told = false;
     if (message.len != 0) try run.set(actor.gpa, "error", message);
     // What it made waits for its cleanup; the execution state stays terminal apart from it.
-    if (run.wt_path.len != 0 and run.cleanup == .none) {
+    const refused_restore = cause == .start and needs_retained_check(run);
+    if (run.wt_path.len != 0 and run.cleanup == .none and !refused_restore) {
         run.cleanup = .waiting;
         try run.set(actor.gpa, "cleanup_why", CleanupWhy.PENDING ++ "the run ended");
     }
@@ -899,6 +919,10 @@ fn running_in(actor: *Actor, session: []const u8) u32 {
     return count;
 }
 
+fn needs_retained_check(run: *const Run) bool {
+    return run.wt_ref.len != 0 or run.wt_saved_path.len != 0 or run.wt_restoring;
+}
+
 /// Queued runs take free slots in creation order. A run that needs a worktree is
 /// prepared first, off the request path; it holds no slot while git works.
 fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
@@ -911,7 +935,8 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         const run = &entry.run;
         if (run.state != .queued or entry.preparing) continue;
         if (run.wait_kind == .limit) continue;
-        if (run.worktree and run.wt_path.len == 0) {
+        const retained = run.worktree and needs_retained_check(run);
+        if (run.worktree and !retained and run.wt_path.len == 0) {
             entry.preparing = true;
             try out.add(.{ .prepare = index });
             continue;
@@ -926,12 +951,20 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         else
             .none;
         if (held != .none) {
+            // Do not reuse a retained ownership check across a wait for a slot.
+            entry.retained_ready = false;
             if (run.held != held) {
                 run.held = held;
                 try out.add(.{ .persist = index });
             }
             continue;
         }
+        if (retained and !entry.retained_ready) {
+            entry.preparing = true;
+            try out.add(.{ .prepare = index });
+            continue;
+        }
+        entry.retained_ready = false;
         run.held = .none;
         run.state = .running;
         run.started_ms = now_ms;

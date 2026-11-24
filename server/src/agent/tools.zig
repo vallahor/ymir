@@ -14,7 +14,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
 const catalog = @import("../harness/catalog.zig");
-const RewindTools = @import("../runner/agent.zig").RewindTools;
+const seam = @import("../runner/agent.zig");
 
 /// A call a script made (codemode), for the guide.
 pub const Nested = @import("../codemode/catalog.zig").Nested;
@@ -42,6 +42,8 @@ pub const Call = struct {
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
+    /// Only an eager mention sets this. The synchronous read borrows its prompt budget.
+    mention_source_left: ?*u32 = null,
     /// True once a message came for the agent while the call runs: a script stops at its next
     /// call. Null: no steer reaches the call.
     steered: ?*const std.atomic.Value(bool) = null,
@@ -49,7 +51,9 @@ pub const Call = struct {
     observer: ?Observer = null,
     /// Checkpoint and rewind for a model's codemode call. Streaming may list these tools;
     /// the callback may only run after the outer call is admitted.
-    rewind: ?RewindTools = null,
+    rewind: ?seam.RewindTools = null,
+    /// The turn that answers nested asks. A streamed call may ask only after acceptance.
+    approval: ?seam.ApprovalWait = null,
 };
 
 pub const Result = struct {
@@ -58,10 +62,10 @@ pub const Result = struct {
     is_error: bool = false,
     /// The tool's result details as JSON, for the session item; empty: none.
     details: []const u8 = "",
+    /// This execution ended at the model answer boundary.
+    streamed: bool = false,
     /// A script's calls, in run order (in the same arena).
     nested: []const Nested = &.{},
-    /// The result came from a script that ran with the answer, not a whole call in the batch.
-    streamed: bool = false,
 };
 
 /// The result text of a call that the cancel stopped while it ran.
@@ -86,7 +90,16 @@ pub const Tools = struct {
         /// One delta of a call's arguments while the answer streams (`call.args_json` is the
         /// delta). Null: the tool waits for the end. The deltas of one answer come before
         /// any `run` of its calls.
-        stream: ?*const fn (context: *anyopaque, call: Call) void = null,
+        stream: ?*const fn (context: *anyopaque, call: Call) bool = null,
+        /// Join before the answer is saved. `accepted` admits owner calls; a cut takes the
+        /// result if work ran. The accepted result stays for `run` to publish in batch order.
+        settle_stream: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            call: Call,
+            stop: *const std.atomic.Value(bool),
+            accepted: bool,
+        ) ?Result = null,
         /// A fold dropped calls of the history (codemode drops its kept run). Null: nothing
         /// to do.
         folded: ?*const fn (context: *anyopaque) void = null,
@@ -112,8 +125,20 @@ pub const Tools = struct {
         return tools.vtable.run(tools.context, arena, call, stop);
     }
 
-    pub fn stream(tools: Tools, call: Call) void {
-        if (tools.vtable.stream) |stream_fn| stream_fn(tools.context, call);
+    pub fn stream(tools: Tools, call: Call) bool {
+        const stream_fn = tools.vtable.stream orelse return false;
+        return stream_fn(tools.context, call);
+    }
+
+    pub fn settle_stream(
+        tools: Tools,
+        arena: std.mem.Allocator,
+        call: Call,
+        stop: *const std.atomic.Value(bool),
+        accepted: bool,
+    ) ?Result {
+        const settle = tools.vtable.settle_stream orelse return null;
+        return settle(tools.context, arena, call, stop, accepted);
     }
 
     pub fn folded(tools: Tools) void {

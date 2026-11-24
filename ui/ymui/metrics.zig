@@ -31,6 +31,8 @@ pub const Space = enum(u8) {
     /// Page and dialog padding.
     xxl,
     xxxl,
+    /// The logical horizontal inset of a single-line field.
+    field_side_pad,
 };
 
 /// The height of a control (a button, a field, a row of a menu): 18, 22, 28 and 32 logical
@@ -230,6 +232,7 @@ pub const Metrics = struct {
                 .section_pad = 2,
                 .xxl = 3,
                 .xxxl = 4,
+                .field_side_pad = 0,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1, .hairline = 1 }),
             .radii = .init(.{
@@ -253,7 +256,7 @@ pub const Metrics = struct {
     /// A window of `size` logical pixels at the UI `scale`.
     pub fn pixels(size: Size, scale: f32) Metrics {
         std.debug.assert(scale > 0);
-        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24, 24, 32 };
+        const base = [_]f32{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24, 24, 32, 6 };
         var spacing: std.EnumArray(Space, u16) = .initFill(0);
         for (std.enums.values(Space), base) |token, value| {
             spacing.set(token, @intFromFloat(@round(value * scale)));
@@ -353,8 +356,8 @@ test "ymui metrics: the cell and pixel scales" {
     const cells = Metrics.cells(80, 24);
     try std.testing.expectEqual(Unit.cell, cells.unit);
     try std.testing.expectEqual(80, cells.size.width);
-    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 2, 3, 4 };
-    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24, 24, 32 };
+    const cell_steps = [_]u16{ 0, 0, 1, 1, 2, 3, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 2, 3, 4, 0 };
+    const pixel_steps = [_]u16{ 0, 2, 4, 8, 12, 16, 3, 6, 10, 7, 5, 1, 6, 6, 9, 18, 24, 24, 32, 6 };
     const pixels = Metrics.pixels(.{ .width = 800, .height = 600 }, 1);
     const doubled = Metrics.pixels(.{ .width = 800, .height = 600 }, 2);
     for (std.enums.values(Space), cell_steps, pixel_steps) |token, cell_step, pixel_step| {

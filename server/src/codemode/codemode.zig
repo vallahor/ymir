@@ -217,16 +217,25 @@ const Stop = enum { cancelled, timed_out, steered, run_limit };
 /// The run's time limit, in milliseconds of the awake clock.
 const Clock = struct {
     io: ?std.Io = null,
+    started_ms: i64 = 0,
     deadline: i64 = 0,
     /// The latest deadline a call's own time may set: the start, the run's time and UNTIMED_MAX_MS.
     limit: i64 = 0,
     /// What the untimed calls added to the deadline, at most UNTIMED_MAX_MS.
     extended: i64 = 0,
+    /// Full gate time, even if the deadline can no longer move.
+    gate_ms: i64 = 0,
 
     fn start(options: Options) Clock {
         const io = options.io orelse return .{};
-        const deadline = now_ms(io) + options.timeout_ms;
-        return .{ .io = io, .deadline = deadline, .limit = deadline + UNTIMED_MAX_MS };
+        const started_ms = now_ms(io);
+        const deadline = started_ms + options.timeout_ms;
+        return .{
+            .io = io,
+            .started_ms = started_ms,
+            .deadline = deadline,
+            .limit = deadline + UNTIMED_MAX_MS,
+        };
     }
 
     fn now_ms(io: std.Io) i64 {
@@ -282,7 +291,18 @@ const Clock = struct {
         clock.deadline += added;
     }
 
-    /// The time since `from`, for an untimed call; 0 without a clock.
+    fn add_gate_wait(clock: *Clock, from: i64) void {
+        const ms = clock.since(from);
+        clock.gate_ms += ms;
+        clock.add_untimed(ms);
+    }
+
+    /// The untimed call interval excludes gate waits, which already moved the deadline.
+    fn untimed_mark(clock: *const Clock) i64 {
+        return clock.mark() - clock.gate_ms;
+    }
+
+    /// The time since `from`; 0 without a clock.
     fn since(clock: *const Clock, from: i64) i64 {
         const io = clock.io orelse return 0;
         return now_ms(io) - from;
@@ -329,6 +349,17 @@ const Runner = struct {
     handles: std.MultiArrayList(ToolHandle) = .empty,
     handle_head: u32 = 0,
     handle_arg_bytes: usize = 0,
+    handle_result_bytes: usize = 0,
+    job_arg_peak: usize = 0,
+    job_result_peak: usize = 0,
+    /// Largest result presented to the per-result budget, including a refused result.
+    largest_result_bytes: usize = 0,
+    /// Monotonic allocation charge and its ceiling in the evaluator, not the arena capacity.
+    lua_bytes: usize = 0,
+    lua_bytes_max: usize = 0,
+    /// Bytes charged to the Lua output limit, before report formatting.
+    lua_output_bytes: u32 = 0,
+    elapsed_ms: u64 = 0,
     /// The calls for the agent's guide, in run order.
     nested: std.ArrayList(catalog_module.Nested) = .empty,
     /// The bytes of the arguments and texts `nested` keeps (nested_record).
@@ -349,6 +380,8 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
+    /// A catalog call started or a shared store changed. A cancelled attempt does not count.
+    stream_effects: bool = false,
     /// The run streamed: its report sees the code only for a syntax error or the check before
     /// the run.
     streamed: bool = false,
@@ -555,7 +588,7 @@ pub fn run(
         }
     }
     const body = if (message.len > 0) message else "the script does not parse";
-    return read_ahead(arena, try syntax_refusal(arena, source, body, catalog), options.prefetched);
+    return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), options.prefetched);
 }
 
 /// `text` in the kept run's memory when the run may be kept, else `text` itself.
@@ -613,14 +646,20 @@ fn run_parsed(
         .notes = true,
         .keep = kept != null,
     };
-    const ran = if (kept) |k| engine.run_tree_at(
-        k.guard.allocator(),
-        &k.ev,
-        host,
-        parser.ast,
-        run_options,
-    ) else engine.run_tree(gpa, host, parser.ast, run_options);
+    var lua_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer lua_arena.deinit();
+    var local_guard: engine.MemGuard = .{
+        .inner = lua_arena.allocator(),
+        .limit = engine.MEM_BOUND_FACTOR * options.mem_limit,
+    };
+    var local_eval: Eval = undefined;
+    const guard = if (kept) |k| &k.guard else &local_guard;
+    const ev = if (kept) |k| &k.ev else &local_eval;
+    const ran = engine.run_tree_at(guard.allocator(), ev, host, parser.ast, run_options);
     try drain_handles(&runner, runner.handles.len);
+    runner.lua_bytes = guard.used;
+    runner.lua_bytes_max = guard.limit;
+    runner.elapsed_ms = @intCast(@max(0, runner.clock.since(runner.clock.started_ms)));
     const end = ran catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
@@ -724,6 +763,9 @@ fn resume_run(
         .{ .lib_ctx = &runner, .keep = true },
     );
     try drain_handles(&runner, runner.handles.len);
+    runner.lua_bytes = k.guard.used;
+    runner.lua_bytes_max = k.guard.limit;
+    runner.elapsed_ms = @intCast(@max(0, runner.clock.since(runner.clock.started_ms)));
     const end = resumed catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         // The host's out appends to the arena only: its one failure is no memory.
@@ -879,6 +921,10 @@ pub const Streamed = struct {
     ran: bool = false,
 };
 
+pub fn stream_has_effects(s: *const Streamed) bool {
+    return s.runner.stream_effects;
+}
+
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
 /// top-level statement runs at once, after the static check of its nodes. When `hold` says a
 /// policy layer is set, the statements not run yet wait for the end of the source; then
@@ -927,6 +973,9 @@ pub fn stream_run(
         // The engine reports a Lua error as an error output.
         error.LuaError => unreachable,
     };
+    s.runner.lua_bytes = s.end.memory_bytes;
+    s.runner.lua_bytes_max = engine.MEM_BOUND_FACTOR * options.mem_limit;
+    s.runner.elapsed_ms = @intCast(@max(0, s.runner.clock.since(s.runner.clock.started_ms)));
     // A stop ends the source: the statements after it never came.
     if (s.end.end == .done and options.stop.load(.acquire)) s.end.end = .stopped;
 }
@@ -978,6 +1027,7 @@ fn stream_verdict(
         s.held = true;
     }
     if (!batch.last) return .hold;
+    if (s.runner.options.stop.load(.acquire)) return .{ .stop = "cancelled" };
     if (s.runner.options.prerun) |check| {
         const calls = try prerun_module.literal_calls_from(arena, batch.tree, batch.first_node);
         const refused = try check.check(check.context, arena, calls);
@@ -1020,7 +1070,7 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
         const declarations_only = !parsed and only_local_functions(&parser, s.end.statements);
         if (s.end.statements == 0 or declarations_only) {
-            return syntax_refusal(arena, source, body, runner.catalog);
+            return syntax_refusal(arena, source, body, runner.catalog, runner);
         }
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
@@ -1048,11 +1098,7 @@ fn refusal(
     code_bytes: usize,
 ) Allocator.Error!Result {
     const text = if (head.len > 0) try arena.print("[{s}]\n{s}", .{ head, body }) else body;
-    const details = try arena.print(
-        "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_lin" ++
-            "e\":{d}}}",
-        .{ code_bytes, text.len, error_line(body) },
-    );
+    const details = try run_details(arena, null, "", code_bytes, text.len, error_line(body), 0);
     return .{ .text = text, .details_json = details, .failed = true };
 }
 
@@ -1063,6 +1109,7 @@ fn syntax_refusal(
     source: []const u8,
     body: []const u8,
     catalog: Catalog,
+    runner: ?*const Runner,
 ) Allocator.Error!Result {
     const line = error_line(body);
     const open = open_line(source, body, line);
@@ -1075,11 +1122,7 @@ fn syntax_refusal(
         line,
         catalog,
     );
-    const details = try arena.print(
-        "{{\"engine\":\"native\",\"calls\":0,\"code_bytes\":{d},\"output_bytes\":{d},\"error_lin" ++
-            "e\":{d},\"open_line\":{d}}}",
-        .{ source.len, text.len, line, open },
-    );
+    const details = try run_details(arena, runner, "", source.len, text.len, line, open);
     return .{ .text = text, .details_json = details, .failed = true };
 }
 
@@ -1120,6 +1163,8 @@ const HOST_VTABLE: lua_host.Host.VTable = .{
 
 fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.Writer.Error!void {
     const runner: *Runner = @ptrCast(@alignCast(context));
+    // The engine sends errors directly; only normal outputs count against its output budget.
+    if (kind != .err) runner.lua_output_bytes += @intCast(text.len + 1);
     keep_out(runner, kind, text) catch {
         runner.write_failed = true;
         return error.WriteFailed;
@@ -1187,7 +1232,12 @@ fn host_store(
     const io = runner.options.io.?;
     shared.mutex.lockUncancelable(io);
     defer shared.mutex.unlock(io);
-    return shared.put(runner.options.store_allocator.?, kept_key, json_text);
+    const refused = try shared.put(runner.options.store_allocator.?, kept_key, json_text);
+    if (refused.len == 0) {
+        runner.effect_ran = true;
+        runner.stream_effects = true;
+    }
+    return refused;
 }
 
 fn runner_of(ev: *Eval) *Runner {
@@ -1338,7 +1388,15 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         if (runner.trace) |*t| {
             t.inner -= 1;
             if (index) |i| {
-                t.entry_end(i, if (result) |out| entry_failed(ev, helper, out) else |_| true);
+                if (result) |out| {
+                    t.entry_end(i, entry_failed(ev, helper, out));
+                    // An empty mail wait returns nil and a message, but changes nothing.
+                    if (helper == .wait and out.len == 2 and out[0].kind == .nil) {
+                        t.hide_unchanged(i);
+                    }
+                } else |_| {
+                    t.entry_end(i, true);
+                }
             }
         }
     }
@@ -1782,6 +1840,10 @@ fn nested_call(
 ) LuaFailure!Result {
     if (effect != .read) try drain_handles(runner, runner.handles.len);
     const call = try begin_nested(ev, runner, name, args_json, structured, effect, expect);
+    runner.job_arg_peak = @max(
+        runner.job_arg_peak,
+        runner.handle_arg_bytes + name.len + args_json.len,
+    );
     // A read can start alongside earlier reads. Record completions in dispatch order.
     const drained = drain_handles(runner, runner.handles.len);
     const result = try wait_catalog(runner, ev.arena, call.job);
@@ -1834,7 +1896,7 @@ fn begin_nested(
         traced = try t.call_start(runner.arena, at_of(ev), target, path, effect == .read);
     }
     runner.gate_refused = false;
-    const untimed_from = runner.clock.mark();
+    const untimed_from = runner.clock.untimed_mark();
     const path = try call_path(runner.arena, args_json);
     const change = try runner.revert.before(runner.arena, target, path, effect == .read);
     const number = runner.observed + 1;
@@ -1911,6 +1973,7 @@ fn begin_handle(
         form.expect,
     );
     runner.handle_arg_bytes += size;
+    runner.job_arg_peak = @max(runner.job_arg_peak, runner.handle_arg_bytes);
     runner.handles.appendAssumeCapacity(.{ .table = table, .call = call, .form = form });
     ev.o.tables.items(.handle)[@backingInt(table)] = @intCast(runner.handles.len);
     if (tool.effect != .read) try drain_handles(runner, runner.handles.len);
@@ -1939,6 +2002,7 @@ fn drain_handles(runner: *Runner, end: usize) Allocator.Error!void {
                 continue;
             },
         };
+        runner.handle_result_bytes += ready.text.len + ready.details_json.len;
         state.* = .{ .ready = ready };
     }
     if (runner.write_failed) return error.OutOfMemory;
@@ -1966,6 +2030,7 @@ fn await_handle(ev: *Eval, runner: *Runner, handle: HandleId) LuaFailure!Value {
         .waiting, .taken => return eval.throw(ev, "await requires a tool handle"),
     };
     state.* = .taken;
+    runner.handle_result_bytes -= result.text.len + result.details_json.len;
     const call = runner.handles.items(.call)[index];
     const form = runner.handles.items(.form)[index];
     runner.last_details = result.details_json;
@@ -2047,6 +2112,7 @@ fn record_nested(
         result.failed,
     );
     const result_bytes = result.text.len + result.details_json.len;
+    runner.largest_result_bytes = @max(runner.largest_result_bytes, result_bytes);
     if (runner.stop == null and result_bytes > runner.options.job_bytes) {
         runner.limit_err = "Lua live result budget exhausted";
         runner.stop = .run_limit;
@@ -2054,9 +2120,15 @@ fn record_nested(
         runner.refused_bytes = result_bytes;
         result = .{ .text = "", .failed = true };
     }
+    runner.job_result_peak = @max(
+        runner.job_result_peak,
+        runner.handle_result_bytes + result.text.len + result.details_json.len,
+    );
     try runner.revert.after(runner.arena, call.change);
     runner.last_change = call.change;
-    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(call.untimed_from));
+    if (UNTIMED.has(name)) {
+        runner.clock.add_untimed(runner.clock.untimed_mark() - call.untimed_from);
+    }
     if (call.traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
@@ -2111,6 +2183,7 @@ fn record_nested(
         .structured = call.structured,
         .number = call.number,
         .patch = patch,
+        .created_plan = result.created_plan,
     });
     return result;
 }
@@ -2163,6 +2236,7 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
         .number = call.number,
         .patch = try arena.dupe(u8, kept_patch),
         .patch_omitted = kept_patch.len < call.patch.len,
+        .created_plan = call.created_plan,
     });
 }
 
@@ -2787,9 +2861,13 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
         call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
     }
-    const untimed_from = runner.clock.mark();
+    const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
-    const result = if (runner.options.coordination) |link|
+    const native_wait = waits and runner.options.coordination != null and
+        runner.catalog.find("worker") != null;
+    const result = if (native_wait)
+        try call_wait_tools(ev, runner, call_json)
+    else if (runner.options.coordination) |link|
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
@@ -2798,8 +2876,10 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ev,
             try ev.arena.print("{s}: not available in this server yet", .{name}),
         );
-    const took_ms = runner.clock.since(untimed_from);
-    if (UNTIMED.has(name) or helper == .wait_workers) runner.clock.add_untimed(took_ms);
+    const took_ms = runner.clock.untimed_mark() - untimed_from;
+    if (!native_wait and (UNTIMED.has(name) or helper == .wait_workers)) {
+        runner.clock.add_untimed(took_ms);
+    }
     if (waits) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // A coordination error has no position; a done{} that misses its form (the text ends with
@@ -2946,6 +3026,55 @@ fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
     if (empty) return runner.filed;
     if (std.mem.find(u8, text, runner.filed[REPORT_FILED.len..]) != null) return text;
     return std.mem.concat(runner.arena, u8, &.{ text, "\n", runner.filed });
+}
+
+/// Waits read mail or one worker at a time. Keep each tool result in the call summary.
+fn call_wait_tools(ev: *Eval, runner: *Runner, args_json: []const u8) LuaFailure!Result {
+    const arena = ev.arena;
+    const Args = struct {
+        ids: []const []const u8 = &.{},
+        mail: bool = false,
+        call: ?i64 = null,
+        seconds: f64 = 30,
+    };
+    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return eval.throw(ev, "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}");
+    };
+    if (args.mail or args.ids.len == 0) {
+        const payload = try std.json.Stringify.valueAlloc(arena, .{
+            .action = "read",
+            .id = args.call,
+            .timeout = args.seconds,
+        }, .{ .emit_null_optional_fields = false });
+        const result = try nested_call(ev, runner, "msg", payload, false, .agents, .ok);
+        if (result.failed) return tool_error(ev, "msg", result.text);
+        return result;
+    }
+    var rows: std.json.ObjectMap = .empty;
+    var notice: ?std.json.Value = null;
+    for (args.ids) |id| {
+        const payload = try std.json.Stringify.valueAlloc(arena, .{
+            .action = "wait",
+            .id = id,
+            .timeout = if (notice == null) args.seconds else 0,
+        }, .{});
+        const result = try nested_call(ev, runner, "worker", payload, false, .agents, .ok);
+        if (result.failed) return tool_error(ev, "worker", result.text);
+        const got = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return eval.throw(ev, "wait: the worker result is not JSON");
+        };
+        if (got == .object) {
+            if (got.object.get(id)) |row| try rows.put(arena, id, row);
+            if (notice == null) notice = got.object.get("notice");
+        }
+    }
+    if (notice) |note| try rows.put(arena, "notice", note);
+    return .{
+        .text = "",
+        .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
+    };
 }
 
 /// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or
@@ -3137,7 +3266,14 @@ fn call_catalog(
     structured: bool,
 ) LuaFailure!Result {
     try drain_handles(runner, runner.handles.len);
-    return wait_catalog(runner, ev.arena, try start_catalog(runner, ev.arena, name, args_json, structured));
+    const job = try start_catalog(runner, ev.arena, name, args_json, structured);
+    runner.job_arg_peak = @max(runner.job_arg_peak, name.len + args_json.len);
+    const result = try wait_catalog(runner, ev.arena, job);
+    runner.job_result_peak = @max(
+        runner.job_result_peak,
+        runner.handle_result_bytes + result.text.len + result.details_json.len,
+    );
+    return result;
 }
 
 fn start_catalog(
@@ -3148,7 +3284,10 @@ fn start_catalog(
     structured: bool,
 ) Allocator.Error!CatalogJob {
     if (runner.options.gate) |gate| {
+        // Time spent waiting for permission is not script execution time.
+        const before = runner.clock.mark();
         const refused = try gate.check(gate.context, arena, name, args_json);
+        runner.clock.add_gate_wait(before);
         if (refused.len > 0) {
             runner.gate_refused = true;
             return .{ .refused = .{ .text = refused, .failed = true } };
@@ -3174,6 +3313,7 @@ fn start_catalog(
             .failed = true,
         } },
     };
+    runner.stream_effects = true;
     return .{ .started = id };
 }
 
@@ -3728,6 +3868,73 @@ fn why_not_run(end: engine.End) []const u8 {
 }
 
 /// The model's text: the printed text, the console, the returned value, then how the run ended.
+const LimitUse = struct {
+    const Kind = enum { calls, result_bytes, lua_bytes, ms, output_bytes };
+
+    limit: Kind,
+    used: u64,
+    max: u64,
+};
+
+fn near_limits(arena: Allocator, runner: *const Runner) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const time_max: u64 = @intCast(@max(0, runner.clock.deadline - runner.clock.started_ms));
+    const limits = [_]LimitUse{
+        .{ .limit = .calls, .used = runner.observed, .max = runner.options.calls_max },
+        .{
+            .limit = .result_bytes,
+            .used = runner.largest_result_bytes,
+            .max = runner.options.job_bytes,
+        },
+        .{ .limit = .lua_bytes, .used = runner.lua_bytes, .max = runner.lua_bytes_max },
+        .{ .limit = .ms, .used = runner.elapsed_ms, .max = time_max },
+        .{ .limit = .output_bytes, .used = runner.lua_output_bytes, .max = lua_host.OUTPUT_LIMIT },
+    };
+    for (limits) |entry| {
+        if (entry.max == 0) continue;
+        const scaled = @as(u128, entry.used) * 100;
+        if (scaled <= @as(u128, entry.max) * 80) continue;
+        if (out.items.len > 0) try out.append(arena, ',');
+        try out.print(
+            arena,
+            "{{\"limit\":\"{s}\",\"used\":{d},\"max\":{d},\"percent\":{d}}}",
+            .{ @tagName(entry.limit), entry.used, entry.max, @divFloor(scaled, entry.max) },
+        );
+    }
+    return out.items;
+}
+
+fn run_details(
+    arena: Allocator,
+    runner: ?*const Runner,
+    executed_field: []const u8,
+    code_bytes: usize,
+    output_bytes: usize,
+    line: u32,
+    open: u32,
+) Allocator.Error![]const u8 {
+    // The codec uses the run allocator, not a dedicated scratch buffer. The job API does not
+    // expose a scheduler queue count. Zero denotes those untracked facilities.
+    return arena.print(
+        "{{\"engine\":\"native\"{s},\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d}," ++
+            "\"lua_peak_bytes\":{d},\"native_scratch_capacity\":0,\"native_scratch_peak_used\":0," ++
+            "\"job_arg_retained_peak\":{d},\"job_result_retained_peak\":{d},\"queued\":0," ++
+            "\"near_limits\":[{s}],\"error_line\":{d},\"open_line\":{d}}}",
+        .{
+            executed_field,
+            if (runner) |r| r.calls.items.len else 0,
+            code_bytes,
+            output_bytes,
+            if (runner) |r| r.lua_bytes else 0,
+            if (runner) |r| r.job_arg_peak else 0,
+            if (runner) |r| r.job_result_peak else 0,
+            if (runner) |r| try near_limits(arena, r) else "",
+            line,
+            open,
+        },
+    );
+}
+
 fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!Result {
     const code_bytes = source.len;
     const arena = runner.arena;
@@ -3908,11 +4115,7 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
             .{try std.json.Stringify.valueAlloc(arena, executed_text, .{})},
         );
     }
-    const details = try arena.print(
-        "{{\"engine\":\"native\"{s},\"calls\":{d},\"code_bytes\":{d},\"output_bytes\":{d},\"erro" ++
-            "r_line\":{d},\"open_line\":{d}}}",
-        .{ executed_field, runner.calls.items.len, code_bytes, text.len, line, open },
-    );
+    const details = try run_details(arena, runner, executed_field, code_bytes, text.len, line, open);
     return .{
         .text = text,
         .details_json = details,

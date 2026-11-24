@@ -5,6 +5,7 @@ const element = @import("element.zig");
 const metrics = @import("metrics.zig");
 const Testing = @import("testing.zig").Testing;
 const KeyCode = @import("event.zig").KeyCode;
+const menu = @import("menu.zig");
 
 const gpa = std.testing.allocator;
 const expect = std.testing.expect;
@@ -15,6 +16,7 @@ const Screen = struct {
     selected: u32 = 0,
     changes: u32 = 0,
     closed: ?u32 = null,
+    menu_pick: ?tabs.MenuPick = null,
     options: tabs.TabsOptions = .{
         .tag = "tabs",
         .disabled_items = &.{ false, true, false },
@@ -28,6 +30,7 @@ const Screen = struct {
         const result = try tabs.tabs(ctx, @src(), &screen.selected, &labels, screen.options);
         if (result.changed) screen.changes += 1;
         if (result.closed) |index| screen.closed = index;
+        if (result.menu_pick) |pick| screen.menu_pick = pick;
         for (labels, 0..) |label, index| {
             if (try tabs.tab_panel_begin(ctx, @src(), screen.selected, @intCast(index), .{
                 .tag = if (index == 0) "first_panel" else "other_panel",
@@ -64,6 +67,15 @@ const Probe = struct {
 
     fn click(probe: *Probe, tag: []const u8) !void {
         try probe.testing.click_tag(probe.ctx, tag);
+        try probe.settle();
+    }
+
+    fn context_press(probe: *Probe, position: metrics.Point) !void {
+        try probe.testing.push(.{ .mouse = .{
+            .button = .right,
+            .action = .press,
+            .position = position,
+        } });
         try probe.settle();
     }
 
@@ -175,6 +187,142 @@ test "ymui tabs: wheel scrolls the clipped strip and keyboard selection reveals 
     try expectEqual(8, last.x + last.width);
     try probe.key(.home);
     try expectEqual(0, (try probe.box("tabs.0")).x);
+}
+
+fn slot_label(ctx: *context.Context, slot: tabs.SlotContext) context.Error!void {
+    const tag: []const u8, const text: []const u8 = switch (slot.position) {
+        .prefix => .{ "rich_prefix", "P" },
+        .suffix => .{ "rich_suffix", "S" },
+    };
+    _ = try element.label(ctx, @src(), text, .{
+        .tag = tag,
+        .color = slot.color,
+        .mods = .{ .underline = slot.selected },
+        .wrap = .none,
+    });
+}
+
+fn expect_slot_layout(probe: *Probe, plain: metrics.Rect, prefix: f32, suffix: f32) !void {
+    const rich = try probe.box("tabs.2");
+    const start = try probe.box("rich_prefix");
+    const end = try probe.box("rich_suffix");
+    const close = try probe.box("tabs.2.close");
+    const gap = probe.ctx.metrics.gap(.md);
+    try expectEqual(plain.width + prefix + suffix + 3 * gap, rich.width);
+    try expectEqual(rich.x + probe.ctx.metrics.gap(.md), start.x);
+    try expectEqual(start.x + prefix + 2 * gap + 40, end.x);
+    try expectEqual(close.x, end.x + suffix + gap);
+    try expectEqual(close.center().y, start.center().y);
+    try expectEqual(start.center().y, end.center().y);
+}
+
+test "ymui tabs: rich content fits around the label and shares its tab action" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var probe: Probe = try .init(PIXELS.with_density(density));
+        defer probe.deinit();
+        try probe.settle();
+        const plain = try probe.box("tabs.2");
+        const prefix: tabs.Slot = .{ .width = 12, .draw = slot_label };
+        const suffix: tabs.Slot = .{ .width = 16, .draw = slot_label };
+        probe.screen.options.content = &.{ .{}, .{}, .{ .prefix = prefix, .suffix = suffix } };
+        try probe.settle();
+        try expect_slot_layout(&probe, plain, prefix.width, suffix.width);
+        try expect(!probe.recorded("\"P\" underline"));
+        try probe.key(.tab);
+        try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+        try probe.key(.tab);
+        try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+        try probe.click("tabs.2.close");
+        try expectEqual(@as(?u32, 2), probe.screen.closed);
+        try expectEqual(0, probe.screen.selected);
+        probe.screen.closed = null;
+        try probe.click("rich_prefix");
+        try expectEqual(2, probe.screen.selected);
+        try expect(probe.recorded("\"P\" underline"));
+        try probe.click("tabs.0");
+        try probe.click("rich_suffix");
+        try expectEqual(2, probe.screen.selected);
+        try expectEqual(3, probe.screen.changes);
+        try expectEqual(null, probe.screen.closed);
+    }
+}
+
+const PIN_MENU: []const menu.Item = &.{.{ .label = "Pin tab", .tag = "pin_tab" }};
+
+fn expect_no_tab_action(probe: *const Probe) !void {
+    try expectEqual(0, probe.screen.selected);
+    try expectEqual(0, probe.screen.changes);
+    try expectEqual(null, probe.screen.closed);
+}
+
+test "ymui tabs: tab menus isolate selection and Close at both densities" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var probe: Probe = try .init(PIXELS.with_density(density));
+        defer probe.deinit();
+        probe.screen.options.menus = &.{ &.{}, PIN_MENU, PIN_MENU };
+        try probe.settle();
+        try probe.context_press((try probe.box("tabs.0")).center());
+        try expect(probe.ctx.find_tag("pin_tab") == null);
+        try probe.context_press((try probe.box("tabs.1")).center());
+        try expect(probe.ctx.find_tag("pin_tab") == null);
+        const close = (try probe.box("tabs.2.close")).center();
+        const tab = (try probe.box("tabs.2")).center();
+        try probe.context_press(tab);
+        const pin = try probe.box("pin_tab");
+        try expect(pin.x >= tab.x);
+        try expect(pin.y >= tab.y);
+        try expect_no_tab_action(&probe);
+        try probe.click("pin_tab");
+        try expectEqual(tabs.MenuPick{ .tab = 2, .item = 0 }, probe.screen.menu_pick.?);
+        try expect_no_tab_action(&probe);
+        try expect(probe.ctx.find_tag("pin_tab") == null);
+        try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+
+        probe.screen.menu_pick = null;
+        const face = try probe.box("tabs.2");
+        try probe.context_press(.{ .x = tab.x, .y = face.y + face.height - 1 });
+        try expect(close.y < (try probe.box("pin_tab")).y);
+        try probe.testing.click(close);
+        try probe.settle();
+        try expect(probe.ctx.find_tag("pin_tab") == null);
+        try expectEqual(null, probe.screen.menu_pick);
+        try expect_no_tab_action(&probe);
+        try probe.click("tabs.2.close");
+        try expectEqual(@as(?u32, 2), probe.screen.closed);
+    }
+}
+
+test "ymui tabs: keyboard opens the focused tab menu and restores strip focus" {
+    var probe: Probe = try .init(PIXELS);
+    defer probe.deinit();
+    probe.screen.options.menus = &.{ PIN_MENU, &.{}, PIN_MENU };
+    try probe.settle();
+    try probe.key(.tab);
+    try probe.testing.press_key(.f10, .{ .shift = true });
+    try probe.settle();
+    try expect(probe.ctx.find_tag("pin_tab") != null);
+    try probe.key(.escape);
+    try expect(probe.ctx.find_tag("pin_tab") == null);
+    try expectEqual(probe.ctx.find_tag("tabs").?, probe.ctx.focus);
+    try expectEqual(null, probe.screen.menu_pick);
+    try probe.testing.press_key(.f10, .{ .shift = true });
+    try probe.settle();
+    try probe.key(.enter);
+    try expectEqual(tabs.MenuPick{ .tab = 0, .item = 0 }, probe.screen.menu_pick.?);
+    try expect_no_tab_action(&probe);
+}
+
+test "ymui tabs: clipped tabs do not open a menu" {
+    var probe: Probe = try .init(PIXELS);
+    defer probe.deinit();
+    probe.screen.options.menus = &.{ &.{}, &.{}, PIN_MENU };
+    probe.screen.options.width = .{ .fixed = 80 };
+    try probe.settle();
+    const point = (try probe.box("tabs.2")).center();
+    try expect(!(try probe.box("tabs")).contains(point));
+    try probe.context_press(point);
+    try expect(probe.ctx.find_tag("pin_tab") == null);
+    try expect_no_tab_action(&probe);
 }
 
 test "ymui tabs: an entirely disabled strip does not take focus" {

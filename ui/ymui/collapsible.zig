@@ -201,18 +201,19 @@ fn draw_section(
     const icon: command.Icon = if (options.icons) |icons|
         (if (open) icons.open else icons.closed)
     else if (!pixel and part >= 0.5) .chevron_down else .chevron_right;
-    _ = try element.label(ctx, @src(), icon.glyph(), .{
+    const mark = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = .small,
         .rotation = if (options.icons == null) part * (std.math.pi / 2.0) else 0,
         .color = look.text(),
         .wrap = .none,
     });
-    _ = try element.label(ctx, @src(), title, .{
+    const caption = try element.label(ctx, @src(), title, .{
         .color = look.text(),
         .mods = look.focus_mark(&ctx.metrics),
         .wrap = .none,
     });
+    if (icon != .none and title.len > 0) ctx.align_icon_to_label(mark, caption);
     ctx.close();
     if (!open) {
         ctx.close();

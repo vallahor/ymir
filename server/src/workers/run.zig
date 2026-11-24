@@ -663,6 +663,14 @@ pub const Run = struct {
     wt_path: []const u8 = "",
     wt_branch: []const u8 = "",
     wt_base: []const u8 = "",
+    /// Retained source for the last recorded execution generation. Old rows have none.
+    wt_ref: []const u8 = "",
+    wt_tip: []const u8 = "",
+    wt_repo: []const u8 = "",
+    wt_saved_path: []const u8 = "",
+    wt_identity: []const u8 = "",
+    wt_admin_identity: []const u8 = "",
+    wt_restoring: bool = false,
     state: State = .queued,
     activity: Activity = .unknown,
     /// Running, it waits for a claim another run holds.

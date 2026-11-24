@@ -7,10 +7,24 @@ const ts = @import("ts.zig");
 const DefKind = @import("../scout/finder.zig").DefKind;
 
 /// The grammars compiled into the binary. build.zig lists the same ids (`BUILTIN_GRAMMARS`).
-pub const Builtin = enum { lua, go, rust, cpp, java, csharp, ruby, php, zig, yaml, odin };
+pub const Builtin = enum {
+    lua,
+    go,
+    rust,
+    cpp,
+    java,
+    csharp,
+    ruby,
+    php,
+    zig,
+    yaml,
+    odin,
+    javascript,
+    typescript,
+};
 
 /// The grammars ymir downloads and compiles when a file needs one.
-pub const Download = enum { c, python, javascript, json };
+pub const Download = enum { c, python, json };
 
 extern fn tree_sitter_odin() *const ts.Language;
 extern fn tree_sitter_lua() *const ts.Language;
@@ -23,6 +37,8 @@ extern fn tree_sitter_ruby() *const ts.Language;
 extern fn tree_sitter_php() *const ts.Language;
 extern fn tree_sitter_zig() *const ts.Language;
 extern fn tree_sitter_yaml() *const ts.Language;
+extern fn tree_sitter_javascript() *const ts.Language;
+extern fn tree_sitter_typescript() *const ts.Language;
 
 /// Which of two highlight patterns that capture the same node wins: the first one in the
 /// query (the tree-sitter CLI convention) or the last one (the queries that list a general
@@ -103,6 +119,18 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .highlights = @embedFile("grammar_zig_highlights"),
         .precedence = .last,
     },
+    .javascript = .{
+        .language = tree_sitter_javascript,
+        .outline = @embedFile("queries/javascript/outline.scm"),
+        .extensions = &.{ "js", "mjs", "cjs", "jsx" },
+        .highlights = @embedFile("grammar_javascript_highlights"),
+    },
+    .typescript = .{
+        .language = tree_sitter_typescript,
+        .outline = @embedFile("queries/typescript/outline.scm"),
+        .extensions = &.{ "ts", "mts", "cts" },
+        .highlights = @embedFile("grammar_typescript_highlights"),
+    },
     .yaml = .{
         .language = tree_sitter_yaml,
         .outline = @embedFile("queries/yaml/outline.scm"),
@@ -117,6 +145,26 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
 pub const ManifestEntry = struct { package: []const u8, path: []const u8, sha256: []const u8 };
 
 pub const MANIFEST = [_]ManifestEntry{
+    .{
+        .package = "grammar_javascript",
+        .path = "src/parser.c",
+        .sha256 = "67209ca7ef6e1a4f74e29e48b5928455f892fe1821a3960fbcd62f4e972f7384",
+    },
+    .{
+        .package = "grammar_javascript",
+        .path = "src/scanner.c",
+        .sha256 = "b3d3f64284d97bf80749c026862427782cf7ecc0b7dc094e6698ab311c9a42c7",
+    },
+    .{
+        .package = "grammar_typescript",
+        .path = "typescript/src/parser.c",
+        .sha256 = "74fe453edd70f4eae9af0a1050cbd7943d8971d59165b6aaebbaa0a0b716d1aa",
+    },
+    .{
+        .package = "grammar_typescript",
+        .path = "typescript/src/scanner.c",
+        .sha256 = "9125013b42cb888379d9be909f1d73dfb75a37626c2cdbf4122718a2b431a6d3",
+    },
     .{
         .package = "tree_sitter",
         .path = "src/lib.c",
@@ -316,43 +364,6 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             },
         },
         .bytes = 3_477_543,
-    },
-    .javascript = .{
-        .repo = "tree-sitter/tree-sitter-javascript",
-        .rev = "58404d8cf191d69f2674a8fd507bd5776f46cb11",
-        .grammar = "javascript",
-        .outline = @embedFile("queries/javascript/outline.scm"),
-        .extensions = &.{ "js", "mjs", "cjs", "jsx" },
-        .files = &.{
-            .{
-                .path = "src/parser.c",
-                .sha256 = "67209ca7ef6e1a4f74e29e48b5928455f892fe1821a3960fbcd62f4e972f7384",
-            },
-            .{
-                .path = "src/scanner.c",
-                .sha256 = "b3d3f64284d97bf80749c026862427782cf7ecc0b7dc094e6698ab311c9a42c7",
-            },
-            .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
-            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{ .path = "src/tree_sitter/array.h", .sha256 = "5bdf6ed1a78e3409fd443e085ca967a64c1" ++
-                "88a5d082aaf7f819bccd53a471c94" },
-            .{ .path = "LICENSE", .sha256 = MIT },
-        },
-        .queries = &.{
-            .{
-                .path = HIGHLIGHTS_PATH,
-                .sha256 = "d3630ae6dc9b2b27b230b5f8bb92b05cd491fb12bff353dae62a0a6d780461ee",
-            },
-            .{
-                .path = "queries/locals.scm",
-                .sha256 = "c1dd2cfa1400d397fa974208fc9edfe817be4a3c8b42bb99af5c8d193b1bb753",
-            },
-            .{
-                .path = "queries/tags.scm",
-                .sha256 = "6ef988cce5a428a15b5460e3ee96f1478705f965fc6e848a91a18bfa6c6f0212",
-            },
-        },
-        .bytes = 2_891_923,
     },
     .json = .{
         .repo = "tree-sitter/tree-sitter-json",

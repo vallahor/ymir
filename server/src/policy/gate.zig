@@ -94,7 +94,8 @@ pub fn deinit(gate: *PolicyGate) void {
 }
 
 pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
-    return .{ .context = gate, .check_fn = check_call };
+    // The outer codemode action is free; each nested action meets the policy.
+    return .{ .context = gate, .check_fn = check_call, .codemode_stream = true, .preview_fn = preview_call };
 }
 
 /// The gate of the user's own shell lines: a refusal has no guide line, which is for the
@@ -260,6 +261,27 @@ pub fn scout_read_refusal(
     return if (reason.len == 0) "" else arena.dupe(u8, reason);
 }
 
+fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch.deinit();
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    const result = check_module.check_call(
+        scratch.allocator(),
+        gate.io,
+        &gate.policy,
+        .{ .tool = call.name, .args = call.args, .id = call.id },
+        gate.session,
+        gate.resolver,
+        list.grants(),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return false,
+    };
+    return result.decision == .allow;
+}
+
 fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
@@ -320,7 +342,7 @@ fn decide_locked(
         .id = tool_call.id,
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
-    const outcome = try check_module.check_call(
+    var outcome = try check_module.check_call(
         arena,
         gate.io,
         &gate.policy,
@@ -329,6 +351,12 @@ fn decide_locked(
         gate.resolver,
         list.grants(),
     );
+    if (tool_call.ask_denied and outcome.decision == .ask) {
+        // Record a closed denial, not an ask that will never receive an answer.
+        outcome.decision = .deny;
+        _ = try gate.write_audit(arena, call, &outcome);
+        return .{ .result = .{ .deny = agent_module.FakeAgent.USER_DENIED } };
+    }
     if (outcome.decision == .allow) return .{ .result = .allow };
     if (outcome.verdict.layer == .inline_code) {
         // Its own text names what to use instead: no guide line, the same for the user.

@@ -26,9 +26,8 @@ pub const REPLAYS_MAX: u32 = 64;
 pub const REPLAY_BYTES_MAX: u32 = 64 * 1024 * 1024;
 
 pub const FAKE_USAGE =
-    \\usage: ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--tool-name NAME] [--tool-arg NAME] [--delay MS] [--replay FILE]...
-    \\
-;
+    "usage: ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] " ++
+    "[--tool-name NAME] [--tool-arg NAME] [--tool-args JSON] [--delay MS] [--replay FILE]...\n";
 pub const CHECK_USAGE =
     \\usage: ymir-server provider-check FILE [--model M]
     \\
@@ -43,6 +42,7 @@ const FakeOption = enum {
     @"--tool",
     @"--tool-name",
     @"--tool-arg",
+    @"--tool-args",
     @"--replay",
 };
 
@@ -81,7 +81,7 @@ pub fn fake_provider(
             .@"--delay" => number != null,
             .@"--deltas" => number != null and number.? <= fake.DELTAS_MAX,
             .@"--text" => true,
-            .@"--tool" => value.len <= fake.TOOL_BYTES_MAX,
+            .@"--tool", .@"--tool-args" => value.len <= fake.TOOL_BYTES_MAX,
             .@"--tool-name", .@"--tool-arg" => value.len > 0 and value.len <= fake.TOOL_NAME_MAX,
             .@"--replay" => replies.items.len < REPLAYS_MAX,
         };
@@ -97,6 +97,7 @@ pub fn fake_provider(
             .@"--tool" => script.tool = value,
             .@"--tool-name" => script.tool_name = value,
             .@"--tool-arg" => script.tool_arg = value,
+            .@"--tool-args" => script.tool_args = value,
             .@"--replay" => {
                 const bytes = std.Io.Dir.cwd().readFileAlloc(
                     io,

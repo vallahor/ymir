@@ -17,6 +17,9 @@ pub const CRITERIA_MAX: u32 = 8;
 pub const CRITERION_BYTES_MAX: usize = 240;
 pub const BRIEF_BYTES_MAX: usize = 500;
 pub const NOTE_BYTES_MAX: usize = 500;
+const STEP_NOTES_BYTES_MAX: u32 = 4096;
+const STEP_SKILLS_MAX: u32 = 4;
+const STEP_SKILL_BYTES_MAX: u32 = 64;
 pub const DECISION_WHAT_MAX: usize = 200;
 pub const DECISION_TEXT_MAX: usize = 500;
 pub const ENTRY_BYTES_MAX: usize = 65536;
@@ -297,6 +300,11 @@ pub const StepUpdate = struct {
     state: ?StepState = null,
     brief: []const u8 = "",
     who: []const u8 = "",
+    needs: ?[]const i64 = null,
+    uses: ?[]const i64 = null,
+    accept: ?[]const []const u8 = null,
+    notes: ?[]const u8 = null,
+    skills: ?[]const []const u8 = null,
     checks: []const Check = &.{},
     /// Who checks the criteria: a run id or `main`; empty: nobody.
     checker: []const u8 = "",
@@ -338,6 +346,40 @@ pub fn set_step(
     if (plan.state != .open) return .{ .refused = .not_open };
     if (n < 1 or n > plan.steps.len) return .{ .refused = .no_step };
     const step = &plan.steps[n - 1];
+    const notes = update.notes orelse "";
+    if (notes.len > STEP_NOTES_BYTES_MAX) return .{ .refused = .bad_text };
+    var skills: []const u8 = "";
+    if (update.skills) |names| {
+        if (names.len > STEP_SKILLS_MAX) return .{ .refused = .bad_text };
+        for (names) |name| if (!one_line(name, STEP_SKILL_BYTES_MAX))
+            return .{ .refused = .bad_text };
+        skills = try std.mem.join(arena, "\n", names);
+    }
+    for ([_]LinkKind{ .needs, .uses }, [_]?[]const i64{ update.needs, update.uses }) |kind, list| {
+        const targets = list orelse continue;
+        if (targets.len > PLAN_STEPS_MAX) return .{ .refused = .bad_link };
+        for (targets) |b| if (b < 1 or b > plan.steps.len or b == n)
+            return .{ .refused = .bad_link };
+        try replace_links(db, id, n, kind, targets);
+        if (kind == .needs) {
+            step.needs = try arena.alloc(u32, targets.len);
+            for (step.needs, targets) |*out, b| out.* = @intCast(b);
+        }
+    }
+    if (update.accept) |texts| {
+        if (texts.len > CRITERIA_MAX) return .{ .refused = .too_many_criteria };
+        const fresh = try arena.alloc(Criterion, texts.len);
+        for (fresh, texts, 0..) |*criterion, criterion_text, index| {
+            if (!one_line(criterion_text, CRITERION_BYTES_MAX))
+                return .{ .refused = .bad_criterion };
+            criterion.* = .{ .text = criterion_text, .pass = null, .note = "" };
+            if (index < step.criteria.len) {
+                const previous = step.criteria[index];
+                if (std.mem.eql(u8, criterion_text, previous.text)) criterion.* = previous;
+            }
+        }
+        step.criteria = fresh;
+    }
     const next = update.state orelse step.state;
     if ((next == .active or next == .done) and
         plan.waits_for(n) != 0) return .{ .refused = .needs_first };
@@ -360,7 +402,9 @@ pub fn set_step(
     {
         var statement = try db.prepare(
             \\UPDATE step SET state = ?1, brief = CASE WHEN ?2 = '' THEN brief ELSE ?2 END,
-            \\ who = CASE WHEN ?3 = '' THEN who ELSE ?3 END, updated = ?4 WHERE plan = ?5 AND n = ?6
+            \\ who = CASE WHEN ?3 = '' THEN who ELSE ?3 END, updated = ?4,
+            \\ notes = CASE WHEN ?7 THEN ?8 ELSE notes END,
+            \\ skills = CASE WHEN ?9 THEN ?10 ELSE skills END WHERE plan = ?5 AND n = ?6
         );
         defer statement.finalize();
         try statement.bind_int(1, @backingInt(next));
@@ -369,8 +413,13 @@ pub fn set_step(
         try statement.bind_int(4, now_ms);
         try statement.bind_int(5, id);
         try statement.bind_int(6, n);
+        try statement.bind_int(7, @intFromBool(update.notes != null));
+        try statement.bind_text(8, notes);
+        try statement.bind_int(9, @intFromBool(update.skills != null));
+        try statement.bind_text(10, skills);
         _ = try statement.step();
     }
+    if (update.accept != null) try replace_criteria(db, id, n, step.criteria);
     if (update.checks.len > 0) {
         var statement = try db.prepare(
             "UPDATE criterion SET pass = ?1, note = ?2 WHERE plan = ?3 AND n = ?4 AND k = ?5",
@@ -424,6 +473,50 @@ pub fn set_step(
 }
 
 /// Deletes a plan and every row of it (the triggers take criteria, entries, decisions).
+fn replace_links(db: Db, id: i64, n: u32, kind: LinkKind, targets: []const i64) Error!void {
+    assert(targets.len <= PLAN_STEPS_MAX);
+    var delete = try db.prepare("DELETE FROM link WHERE plan = ?1 AND a = ?2 AND kind = ?3");
+    defer delete.finalize();
+    try delete.bind_int(1, id);
+    try delete.bind_int(2, n);
+    try delete.bind_int(3, @backingInt(kind));
+    _ = try delete.step();
+    var insert = try db.prepare("INSERT OR IGNORE INTO link (plan,a,kind,b) VALUES (?1,?2,?3,?4)");
+    defer insert.finalize();
+    for (targets) |target| {
+        try insert.bind_int(1, id);
+        try insert.bind_int(2, n);
+        try insert.bind_int(3, @backingInt(kind));
+        try insert.bind_int(4, target);
+        _ = try insert.step();
+        insert.reset();
+    }
+}
+
+fn replace_criteria(db: Db, id: i64, n: u32, criteria: []const Criterion) Error!void {
+    assert(criteria.len <= CRITERIA_MAX);
+    var delete = try db.prepare("DELETE FROM criterion WHERE plan = ?1 AND n = ?2");
+    defer delete.finalize();
+    try delete.bind_int(1, id);
+    try delete.bind_int(2, n);
+    _ = try delete.step();
+    var insert = try db.prepare(
+        "INSERT INTO criterion (plan,n,k,text,pass,note) VALUES (?1,?2,?3,?4," ++
+            "CASE WHEN ?5 < 0 THEN NULL ELSE ?5 END,?6)",
+    );
+    defer insert.finalize();
+    for (criteria, 1..) |criterion, index| {
+        try insert.bind_int(1, id);
+        try insert.bind_int(2, n);
+        try insert.bind_int(3, @intCast(index));
+        try insert.bind_text(4, criterion.text);
+        try insert.bind_int(5, if (criterion.pass) |pass| @as(i64, @intFromBool(pass)) else -1);
+        try insert.bind_text(6, criterion.note);
+        _ = try insert.step();
+        insert.reset();
+    }
+}
+
 fn delete_rows(db: Db, id: i64) Error!void {
     try exec_plan(db, "DELETE FROM step WHERE plan = ?1", id);
     try exec_plan(db, "DELETE FROM link WHERE plan = ?1", id);
@@ -439,6 +532,9 @@ pub fn drop(db: Db, id: i64) Error!Result(void) {
     defer statement.finalize();
     try statement.bind_int(1, id);
     if (!try statement.step()) return .{ .refused = .no_plan };
+    if (statement.column_int(0) != @backingInt(PlanState.open)) {
+        return .{ .refused = .not_open };
+    }
     try delete_rows(db, id);
     try db.commit();
     committed = true;

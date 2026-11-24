@@ -214,8 +214,12 @@ test "timeline find: Cmd F directs typed text to the query and leaves the shell 
         try s.renderer.write_text("draft");
         try s.frame();
         const prompt = s.ctx.box_of(s.ctx.find_tag("prompt").?).?;
-        try s.open("One");
+        try s.open("");
+        try s.see("Find in conversation");
         try t.expectEqual(s.ctx.find_tag("find_query").?, s.ctx.focus);
+        try s.renderer.write_text("One");
+        try s.frame();
+        try t.expect(std.mem.find(u8, s.renderer.recorded(), "Find in conversation") == null);
         try t.expectEqualStrings("draft", s.app.composer.text());
         const bar = s.ctx.box_of(s.ctx.find_tag("timeline_find").?).?;
         const list = s.ctx.box_of(s.ctx.find_tag("timeline").?).?;
@@ -225,6 +229,33 @@ test "timeline find: Cmd F directs typed text to the query and leaves the shell 
         try s.see("tag=prompt_card");
         try s.see("tag=send");
         try s.see("1/4");
+    }
+}
+
+test "timeline find: a new query starts at the first hit after the viewport top" {
+    const rows =
+        \\{"id":"u","kind":"user_message","status":"completed","data":{"text":"early pear"}},
+        \\{"id":"a","kind":"agent_message","status":"completed","data":{"text":"
+    ++ repeat("middle paragraph\\n\\n", 45) ++ "late pear\"}}";
+    for ([_]f32{ 1, 2 }) |density| {
+        var s: Screen = undefined;
+        const size: ymui.metrics.Size = .{ .width = 1040 * density, .height = 560 * density };
+        try s.init(.pixels(size, density), prefix ++ rows ++ "]}");
+        defer s.deinit();
+        try s.renderer.push(.{ .wheel = .{
+            .position = try Testing.center_of(s.ctx, "timeline"),
+            .delta = .{ .x = 0, .y = 1200 },
+        } });
+        try s.frame();
+        try t.expect(s.app.view.last_first > 0);
+        try s.open("pear");
+        try s.see("2/2");
+        try s.renderer.press_key(.down, .{});
+        try s.frame();
+        try s.see("1/2");
+        try s.renderer.press_key(.up, .{});
+        try s.frame();
+        try s.see("2/2");
     }
 }
 

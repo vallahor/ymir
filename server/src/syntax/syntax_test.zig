@@ -215,16 +215,37 @@ test "syntax finder: the outline query compiles once per grammar and the parsers
     try testing.expectEqual(@as(u32, 1), finder_state.idle_count);
 }
 
+test "syntax finder: JavaScript and TypeScript outlines use the built-in parsers" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const finder = finder_state.finder();
+    const js = "export function jsName(value) { return value; }\n";
+    const typed = "export interface TsName { value: number; }\n";
+    const js_defs = (try finder.defs(arena, "src/main.js", js)).?;
+    const ts_defs = (try finder.defs(arena, "src/main.ts", typed)).?;
+    try testing.expectEqual(2, finder_state.compiles);
+    try testing.expectEqual(1, js_defs.len);
+    try testing.expectEqualStrings("jsName", js_defs[0].name);
+    try testing.expectEqual(.function, js_defs[0].kind);
+    try testing.expectEqual(2, ts_defs.len);
+    try testing.expectEqualStrings("TsName", ts_defs[0].name);
+    try testing.expectEqual(.interface, ts_defs[0].kind);
+    try testing.expectEqualStrings("value", ts_defs[1].name);
+}
+
 test "syntax finder: a language with no grammar gets the line finder's definitions" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const source = "function target(): number {\n    return 1;\n}\n";
+    const source = "def target():\n    return 1\n";
     var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
     var lines: line_finder.LineFinder = .{};
-    const from_tree = (try finder_state.finder().defs(arena, "a/p.ts", source)).?;
-    const from_lines = (try lines.finder().defs(arena, "a/p.ts", source)).?;
+    const from_tree = (try finder_state.finder().defs(arena, "a/p.py", source)).?;
+    const from_lines = (try lines.finder().defs(arena, "a/p.py", source)).?;
     try testing.expect(from_lines.len > 0);
     try testing.expectEqualDeep(from_lines, from_tree);
 }
@@ -1024,6 +1045,8 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         .php = "<?php\nfunction run() {\n}\nclass Point {}\n",
         .zig = "const Point = struct {\n    x: u32,\n};\n",
         .yaml = "server:\n  port: 8080\n",
+        .javascript = "function run() { return 1; }\n",
+        .typescript = "function run(): number { return 1; }\n",
     });
     inline for (comptime std.enums.values(grammars.Builtin)) |id| {
         const grammar = grammars.builtin_grammar(id);

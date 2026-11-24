@@ -15,10 +15,18 @@ const assert = std.debug.assert;
 
 pub const ROWS_MAX = 16_384;
 pub const WINDOW_ROWS_MAX = 128;
+pub const ROW_ACTIONS_MAX = 4;
 const PREFIX_BYTES_MAX = 32;
 const TYPE_AHEAD_MS = 700;
 pub const Cache = measured.LayoutCache(3 * WINDOW_ROWS_MAX);
 pub const Error = context.Error || measured.Error;
+
+pub const Action = struct {
+    label: []const u8,
+    tag: []const u8 = "",
+    icon: command.Icon = .none,
+    disabled: bool = false,
+};
 
 pub const Row = struct {
     /// Accessible name and type-ahead text. The caller still draws the contents.
@@ -26,6 +34,7 @@ pub const Row = struct {
     tag: []const u8 = "",
     disabled: bool = false,
     kind: enum { item, section } = .item,
+    actions: []const Action = &.{},
 
     fn selectable(row: Row) bool {
         return row.kind == .item and !row.disabled;
@@ -313,9 +322,13 @@ pub const RowSlot = struct {
     color: command.ColorToken = .text,
     click: ?event.Mouse = null,
     changed: bool = false,
+    /// The position in this row's actions. A pick does not select or activate the row.
+    action: ?u8 = null,
+    actions_disabled: bool = false,
 };
 
-/// Opens a row. The list draws section labels itself; leave those slots empty.
+/// Opens a row. Leave section slots empty. If the row has actions, put its content in a
+/// growing, clipped box and call `row_actions` before `row_end` to draw the trailing controls.
 pub fn row_begin(
     ctx: *Context,
     window: *const Window,
@@ -325,6 +338,7 @@ pub fn row_begin(
     options: Options,
 ) context.Error!RowSlot {
     const row = rows[index];
+    assert(row.actions.len <= ROW_ACTIONS_MAX);
     const id = try ctx.make_id(@src(), .{ .number = index });
     const height = window.row_height(index);
     if (row.kind == .section) {
@@ -332,7 +346,8 @@ pub fn row_begin(
         return .{};
     }
     const disabled = options.disabled or row.disabled;
-    var slot: RowSlot = .{};
+    var slot: RowSlot = .{ .actions_disabled = disabled };
+    slot.action = read_actions(ctx, id, row.actions, disabled);
     var hover = false;
     if (!disabled) if (ctx.target_of(id)) |target| {
         hover = ctx.hovered(target);
@@ -358,11 +373,75 @@ pub fn row_begin(
         .height = .{ .fixed = height },
         .align_y = .center,
         .padding_x = .sm,
+        .gap = if (row.actions.len > 0) .xs else .none,
         .overlay_border = true,
         .clip_x = true,
     });
     slot.color = look.look.text;
     return slot;
+}
+
+fn action_source() SourceLocation {
+    return @src();
+}
+
+fn read_actions(ctx: *Context, row: Id, actions: []const Action, disabled: bool) ?u8 {
+    assert(actions.len <= ROW_ACTIONS_MAX);
+    var result: ?u8 = null;
+    for (actions, 0..) |action, index| {
+        const id = id_file.make(row, action_source(), .{ .number = index });
+        if (disabled) {
+            ctx.capture_release(id);
+            continue;
+        }
+        const target = ctx.target_of(id) orelse continue;
+        // Route child clicks first, including disabled controls, so they never select the row.
+        if (row_click(ctx, target) != null) {
+            if (!action.disabled) result = @intCast(index);
+        }
+    }
+    return result;
+}
+
+/// Draw a row's actions after its content, inside the open row. The list keeps its Tab stop.
+pub fn row_actions(ctx: *Context, row: Row, slot: RowSlot) context.Error!void {
+    assert(row.actions.len <= ROW_ACTIONS_MAX);
+    if (row.kind != .item) return;
+    for (row.actions, 0..) |action, index| {
+        const id = try ctx.make_id(action_source(), .{ .number = index });
+        const target = ctx.target_of(id);
+        const disabled = slot.actions_disabled or action.disabled;
+        const hovered = if (target) |hit| ctx.hovered(hit) else false;
+        const look = try element.resolve_hover(ctx, @src(), id, .subtle, .{
+            .hover = hovered and !disabled,
+            .disabled = disabled,
+            .active = !disabled and ctx.capture == id and ctx.pointer_down,
+        });
+        try draw_action(ctx, id, action, look);
+    }
+}
+
+fn draw_action(ctx: *Context, id: Id, action: Action, look: element.Resolved) context.Error!void {
+    const icon = action.icon != .none;
+    const width: f32 = if (ctx.metrics.unit == .cell) 3 else ctx.metrics.control_height(.compact);
+    try element.styled_open(ctx, id, look, .{
+        .tag = action.tag,
+        .accessible_label = action.label,
+        .semantic = .button,
+        .width = if (icon) .{ .fixed = width } else .fit,
+        .height = .grow,
+        .align_x = .center,
+        .align_y = .center,
+        .padding_x = if (icon) .none else .sm,
+        .reserve_border = false,
+    });
+    defer ctx.close();
+    _ = try element.label(ctx, @src(), if (icon) action.icon.glyph() else action.label, .{
+        .color = look.text(),
+        .icon = action.icon,
+        .icon_size = .small,
+        .wrap = .none,
+    });
 }
 
 pub fn row_end(ctx: *Context) void {

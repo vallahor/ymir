@@ -281,7 +281,7 @@ test "fixture: stop ends the host, its runners and the fake provider during a tu
     } else return error.GroupStays;
 }
 
-test "client: poll_message never waits, keeps a partial line, skips a reply, and ends with Closed" {
+test "session/stats batch: the Zig client keeps a completion after the reply and partial lines" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -332,6 +332,18 @@ test "client: poll_message never waits, keeps a partial line, skips a reply, and
     try testing.expectEqual(wire.EventType.@"turn.started", message.event.type);
     try testing.expectEqual(@as(?i64, 3), message.event.seq);
     try testing.expectEqualStrings("s_1", message.event.session);
+
+    // The stats reply and a full completion share one write. A synchronous call must
+    // leave the completion for the one-shot client's nonblocking read.
+    const stats_reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tokens\":3}}\n";
+    const completed = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"seq\":4," ++
+        "\"session\":\"s_1\",\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n";
+    try writer.interface.writeAll(stats_reply ++ completed);
+    const stats = try client.call(arena, .@"session/stats", .{ .session = "s_1" });
+    try testing.expectEqual(3, stats.tokens);
+    const after_reply = (try client.poll_message(arena)) orelse return error.NoTurnEnd;
+    try testing.expectEqual(wire.EventType.@"turn.completed", after_reply.event.type);
+    try testing.expectEqual(@as(?i64, 4), after_reply.event.seq);
 
     // The end of the link: Closed, and no handle to wait on.
     peer.close(io);

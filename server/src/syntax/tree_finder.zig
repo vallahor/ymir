@@ -86,6 +86,7 @@ const Worker = struct {
 
 const VTABLE: Finder.VTable = .{
     .defs = defs_entry,
+    .defs_with_metadata = defs_with_metadata_entry,
     .refs = refs_entry,
     .refs_many = refs_many_entry,
     .note = note_entry,
@@ -230,7 +231,7 @@ pub fn grammar_defs(
     grammar: Grammar,
     data: []const u8,
 ) Allocator.Error!?[]const Def {
-    return tree_finder.defs_watched(arena, grammar, data, null);
+    return tree_finder.defs_watched(arena, grammar, data, null, false);
 }
 
 /// `grammar_defs` that `stop` ends inside the parse and inside the outline query too, so a
@@ -244,7 +245,7 @@ pub fn grammar_defs_until(
 ) (Allocator.Error || Stop.Error)!?[]const Def {
     try stop.check();
     var watch: Watch = .{ .stop = stop };
-    const found = try tree_finder.defs_watched(arena, grammar, data, &watch);
+    const found = try tree_finder.defs_watched(arena, grammar, data, &watch, false);
     if (watch.ended) |err| return err;
     return found;
 }
@@ -255,10 +256,11 @@ fn defs_watched(
     grammar: Grammar,
     data: []const u8,
     watch: ?*Watch,
+    metadata: bool,
 ) Allocator.Error!?[]const Def {
     const parsed = tree_finder.open(grammar, data, watch) orelse return null;
     defer tree_finder.close(parsed);
-    const items = try outline(arena, parsed, data, watch) orelse return null;
+    const items = try outline(arena, parsed, data, watch, metadata) orelse return null;
     if (watch) |held| {
         if (held.ended != null) return null;
     }
@@ -297,7 +299,7 @@ pub fn grammar_refs_many(
     if (names.len == 0) return out;
     const parsed = tree_finder.open(grammar, data, null) orelse return null;
     defer tree_finder.close(parsed);
-    const items = try outline(arena, parsed, data, null) orelse return null;
+    const items = try outline(arena, parsed, data, null, false) orelse return null;
     var from: usize = 0;
     while (from < names.len) : (from += NAMES_MAX) {
         const end = @min(names.len, from + NAMES_MAX);
@@ -330,6 +332,19 @@ fn defs_entry(
     const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
     if (tree_finder.grammar_of(path)) |grammar| {
         if (try tree_finder.grammar_defs(arena, grammar, data)) |found| return found;
+    }
+    return tree_finder.line.finder().defs(arena, path, data);
+}
+
+fn defs_with_metadata_entry(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error!?[]const Def {
+    const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
+    if (tree_finder.grammar_of(path)) |grammar| {
+        if (try tree_finder.defs_watched(arena, grammar, data, null, true)) |found| return found;
     }
     return tree_finder.line.finder().defs(arena, path, data);
 }
@@ -419,7 +434,7 @@ fn grammar_calls(
         var call = false;
         for (match.captures[0..@min(match.capture_count, CAPTURES_MAX)]) |capture| {
             switch (parsed.role(capture.index)) {
-                .none, .item => {},
+                .none, .item, .context => {},
                 .name => name = capture.node,
                 .call => call = true,
             }
@@ -552,6 +567,7 @@ test "syntax finder: a stop ends a slow parse and a slow outline query from insi
         parsed,
         source.items,
         &query_watch,
+        false,
     )) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(error.Timeout, query_watch.ended.?);
     const whole = (try outline(
@@ -559,6 +575,7 @@ test "syntax finder: a stop ends a slow parse and a slow outline query from insi
         parsed,
         source.items,
         null,
+        false,
     )) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(FUNCTIONS, whole.len);
     try testing.expect(cut.len < whole.len);
@@ -604,10 +621,10 @@ const Parsed = struct {
 };
 
 /// What a capture of an outline query is for.
-const Role = enum { none, item, name, call };
+const Role = enum { none, item, name, context, call };
 
 const ROLES = std.StaticStringMap(Role).initComptime(.{
-    .{ "item", .item }, .{ "name", .name }, .{ "reference.call", .call },
+    .{ "item", .item }, .{ "name", .name }, .{ "context", .context }, .{ "reference.call", .call },
 });
 
 /// One outline item before nesting: its bytes, its name bytes, its rows (from 0) and its kind.
@@ -621,6 +638,8 @@ const Item = struct {
     /// The first row of the comments right above the item; `first_row` when none.
     doc_row: u32,
     kind: DefKind,
+    signature: []const u8 = "",
+    label: []const u8 = "",
 
     fn before(_: void, a: Item, b: Item) bool {
         if (a.start != b.start) return a.start < b.start;
@@ -636,6 +655,7 @@ fn outline(
     parsed: Parsed,
     data: []const u8,
     watch: ?*Watch,
+    metadata: bool,
 ) Allocator.Error!?[]const Item {
     const query = parsed.query;
     const cursor = parsed.worker.cursor;
@@ -676,6 +696,7 @@ fn outline(
                 parsed,
                 at,
                 item_count,
+                if (metadata) data else null,
             )) |item| try items.append(arena, item);
         }
     }
@@ -703,11 +724,21 @@ fn item_of(
     parsed: Parsed,
     at: usize,
     item_count: u32,
+    source: ?[]const u8,
 ) Allocator.Error!?Item {
     var name_start: u32 = std.math.maxInt(u32);
     var name_end: u32 = 0;
+    var pieces_buffer: [CAPTURES_MAX]CaptureSpan = undefined;
+    var pieces: std.ArrayList(CaptureSpan) = .initBuffer(&pieces_buffer);
     for (captures) |name| {
-        if (parsed.role(name.index) != .name) continue;
+        switch (parsed.role(name.index)) {
+            .name => {},
+            .context => {
+                if (source != null) pieces.appendAssumeCapacity(.of(name.node));
+                continue;
+            },
+            .none, .item, .call => continue,
+        }
         const start = ts.ts_node_start_byte(name.node);
         const end = ts.ts_node_end_byte(name.node);
         var owner: ?usize = null;
@@ -725,6 +756,7 @@ fn item_of(
         if (!owned) continue;
         name_start = @min(name_start, start);
         name_end = @max(name_end, end);
+        if (source != null) pieces.appendAssumeCapacity(.{ .start = start, .end = end });
     }
     if (name_start == std.math.maxInt(u32)) return null;
     // The item holds its names: a narrow @item (one identifier) climbs to its declaration.
@@ -753,8 +785,145 @@ fn item_of(
         .last_row = last_row,
         .doc_row = doc_row(node),
         .kind = try kind_of(arena, kinds, declaration),
+        .signature = if (source) |data| try item_signature(arena, data, declaration, name_end) else "",
+        .label = if (source) |data| try item_label(arena, data, pieces.items) else "",
     };
 }
+
+const CaptureSpan = struct {
+    start: u32,
+    end: u32,
+
+    fn of(node: ts.Node) CaptureSpan {
+        return .{ .start = ts.ts_node_start_byte(node), .end = ts.ts_node_end_byte(node) };
+    }
+
+    fn before(_: void, left: CaptureSpan, right: CaptureSpan) bool {
+        return left.start < right.start;
+    }
+};
+
+/// Use the query's context and name captures, not text from outside the captured label.
+fn item_label(arena: Allocator, data: []const u8, captures: []CaptureSpan) Allocator.Error![]const u8 {
+    std.mem.sort(CaptureSpan, captures, {}, CaptureSpan.before);
+    var out: MetadataText = .{};
+    var end: u32 = 0;
+    for (captures) |capture| {
+        if (capture.end <= end) continue;
+        assert(capture.end <= data.len);
+        if (out.length > 0 and capture.start > end and
+            std.mem.findScalar(u8, "([{", data[end - 1]) == null and
+            std.mem.findScalar(u8, ")]},;", data[capture.start]) == null) out.append(" ");
+        out.append(data[@max(end, capture.start)..capture.end]);
+        end = capture.end;
+        if (out.cut) break;
+    }
+    return out.finish(arena);
+}
+
+/// Text of a declaration before its body, or through the line that contains the name.
+fn item_signature(
+    arena: Allocator,
+    data: []const u8,
+    declaration: ts.Node,
+    name_end: u32,
+) Allocator.Error![]const u8 {
+    const span: CaptureSpan = .of(declaration);
+    var end = span.end;
+    const body_field = "body";
+    const body = ts.ts_node_child_by_field_name(declaration, body_field, body_field.len);
+    const start = if (!ts.ts_node_is_null(body)) ts.ts_node_start_byte(body) else body_start(declaration, name_end);
+    if (start) |offset| {
+        if (offset > span.start) end = offset;
+    } else if (name_end <= end) {
+        if (std.mem.findScalar(u8, data[name_end..end], '\n')) |line_end|
+            end = name_end + @as(u32, @intCast(line_end));
+    }
+    var text = data[span.start..end];
+    if (std.mem.eql(u8, ts.kind(declaration), "field")) {
+        text = std.mem.trim(u8, text, " \t\r\n");
+        if (std.mem.endsWith(u8, text, ",")) text = text[0 .. text.len - 1];
+    }
+    var out: MetadataText = .{};
+    out.append(text);
+    return out.finish(arena);
+}
+
+/// Find the first body node after the name when the grammar has no `body` field.
+fn body_start(declaration: ts.Node, after: u32) ?u32 {
+    const Frame = struct { node: ts.Node, next: u32 = 0 };
+    var stack: [4]Frame = undefined;
+    stack[0] = .{ .node = declaration };
+    var depth: u32 = 1;
+    var visited: u32 = 0;
+    while (depth > 0 and visited < NODES_MAX) {
+        const frame = &stack[depth - 1];
+        if (frame.next == ts.ts_node_child_count(frame.node)) {
+            depth -= 1;
+            continue;
+        }
+        const child = ts.ts_node_child(frame.node, frame.next);
+        frame.next += 1;
+        visited += 1;
+        if (ts.ts_node_end_byte(child) <= after) continue;
+        const kind = ts.kind(child);
+        if (std.mem.eql(u8, kind, "{") or std.mem.eql(u8, kind, "block") or
+            std.mem.endsWith(u8, kind, "_body")) return ts.ts_node_start_byte(child);
+        if (depth < stack.len) {
+            stack[depth] = .{ .node = child };
+            depth += 1;
+        }
+    }
+    return null;
+}
+
+/// Bounded single-line label or signature. The ellipsis never splits a UTF-8 rune.
+const MetadataText = struct {
+    const BYTES_MAX = 160;
+    buffer: [BYTES_MAX + "…".len]u8 = undefined,
+    length: u32 = 0,
+    space: bool = false,
+    cut: bool = false,
+
+    fn append(out: *MetadataText, text: []const u8) void {
+        if (out.cut) return;
+        for (text) |byte| {
+            if (std.mem.findScalar(u8, " \t\r\n", byte) != null) {
+                out.space = out.length > 0;
+                continue;
+            }
+            if (out.length + @intFromBool(out.space) >= BYTES_MAX) {
+                out.cut = true;
+                if (byte & 0xc0 == 0x80) {
+                    while (out.length > 0) {
+                        out.length -= 1;
+                        if (out.buffer[out.length] & 0xc0 != 0x80) break;
+                    }
+                }
+                if (out.space and out.length < BYTES_MAX) {
+                    out.buffer[out.length] = ' ';
+                    out.length += 1;
+                }
+                break;
+            }
+            if (out.space) {
+                out.buffer[out.length] = ' ';
+                out.length += 1;
+                out.space = false;
+            }
+            out.buffer[out.length] = byte;
+            out.length += 1;
+        }
+    }
+
+    fn finish(out: *MetadataText, arena: Allocator) Allocator.Error![]const u8 {
+        if (out.cut) {
+            @memcpy(out.buffer[out.length..][0.."…".len], "…");
+            out.length += "…".len;
+        }
+        return arena.dupe(u8, out.buffer[0..out.length]);
+    }
+};
 
 /// The comment nodes above one item that `doc_row` follows at most.
 const DOC_COMMENTS_MAX: u32 = 256;
@@ -888,6 +1057,8 @@ fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error
             .first = item.first_row + 1,
             .last = item.last_row + 1,
             .doc = item.first_row - @min(item.doc_row, item.first_row),
+            .signature = item.signature,
+            .label = item.label,
         });
     }
     return out.items;

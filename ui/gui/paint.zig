@@ -102,6 +102,13 @@ fn label_baseline(box: Rect, density: f32, sized: font.Sized) i32 {
     return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
 }
 
+/// Use the reference's baseline formula with the lowercase band and the nearest device row.
+fn input_baseline(y: f32, height: f32, density: f32, sized: font.Sized) i32 {
+    if (sized.x_height <= 0) return label_baseline(.{ .y = y, .height = height }, density, sized);
+    const baseline = @round((y + height / 2) * density + sized.x_height / 2);
+    return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
+}
+
 /// Text uses its capital band, not the full line height or atlas padding. Return offsets
 /// from the supplied slot so layout can use the same snapped baseline as the paint pass.
 pub fn cap_ink(
@@ -581,7 +588,7 @@ pub fn Painter(comptime Backend: type) type {
                     for (span.first..@as(usize, span.first) + span.count) |k| {
                         const rgba = layers.COLORS[k];
                         const cp = layers.FIRST + @as(u21, @intCast(k));
-                        try p.icon_layer(command.box, .files, cp, px, 0, 0, .{
+                        try p.icon_layer(command.box, .files, cp, px, .{}, 0, .{
                             .r = @truncate(rgba >> 24),
                             .g = @truncate(rgba >> 16),
                             .b = @truncate(rgba >> 8),
@@ -593,9 +600,22 @@ pub fn Painter(comptime Backend: type) type {
                         const small = fonts.sized(.small, scale);
                         break :bias @max(0, small.cap - small.x_height) / 4;
                     } else 0;
+                    var alignment: IconAlignment = .{ .bias = bias };
+                    if (payload.ink_slot) |ink| {
+                        const kind = ink.kind orelse ymui.metrics.LabelType{ .role = role };
+                        const sized = fonts.label_font(kind, p.scale.ui, p.scale.density);
+                        const slot: Rect = .{
+                            .y = command.box.y + ink.offset_y,
+                            .height = ink.height,
+                        };
+                        const pixel_y = label_baseline(slot, p.scale.density, sized);
+                        const base: f32 = @floatFromInt(pixel_y);
+                        // Match the reference's middle between the capital and lowercase bands.
+                        alignment.middle = base - (sized.cap + sized.x_height) / 4;
+                    }
                     const cp = @import("icon.zig").codepoint(item.icon);
                     const turn = turn_of(item.rotation);
-                    try p.icon_layer(command.box, .lucide, cp, px, bias, turn, payload.color);
+                    try p.icon_layer(command.box, .lucide, cp, px, alignment, turn, payload.color);
                 }
                 return;
             };
@@ -603,7 +623,10 @@ pub fn Painter(comptime Backend: type) type {
                 .role = role,
                 .style = if (data) |item| item.type_style else .normal,
             }, p.scale.ui, p.scale.density);
-            const baseline = label_baseline(command.box, p.scale.density, sized);
+            const baseline = if (payload.ink_slot) |ink|
+                input_baseline(command.box.y + ink.offset_y, ink.height, p.scale.density, sized)
+            else
+                label_baseline(command.box, p.scale.density, sized);
             // Glyphs past the clip's right edge do not show: the run stops there.
             const clip_right: i32 = if (p.depth > 0)
                 p.clips[p.depth - 1].x + p.clips[p.depth - 1].width
@@ -646,13 +669,15 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
+        const IconAlignment = struct { bias: f32 = 0, middle: ?f32 = null };
+
         fn icon_layer(
             p: *P,
             slot: Rect,
             face: font.IconFace,
             codepoint: u21,
             px: u16,
-            bias: f32,
+            alignment: IconAlignment,
             /// Of font.TURN_STEPS, clockwise; only a thin icon turns.
             turn: u5,
             color: Rgba,
@@ -673,7 +698,10 @@ pub fn Painter(comptime Backend: type) type {
             if (entry.area.is_empty()) return;
             const middle = (slot.y + slot.height / 2) * density;
             const y = switch (face) {
-                .lucide => @floor(middle + entry.ink_center + bias + 0.01),
+                .lucide => if (alignment.middle) |target|
+                    @round(target + entry.ink_center)
+                else
+                    @floor(middle + entry.ink_center + alignment.bias + 0.01),
                 .files => @round(middle - em / 2),
             };
             const origin: i32 = @intFromFloat(std.math.clamp(y, -COORDINATE_MAX, COORDINATE_MAX));

@@ -12,6 +12,7 @@
 -- YMIR_HEADLESS_ROOT. A fixture run can name a new direct child of /tmp with that variable.
 --
 -- YMIR_VIEW_COMPARE=1 compares retained views with immediate output and reports totals.
+-- YMIR_HEADLESS_OFFLINE=1 runs macOS fixtures with IP denied and UNIX sockets in the test root.
 --
 -- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
 -- a reason.
@@ -61,6 +62,7 @@ local READY_MS = 10000
 local VIEW_COMPARE = env.get("YMIR_VIEW_COMPARE") == "1"
 local view_totals = { 0, 0, 0, 0 }
 local REAL = env.get("YMIR_HEADLESS_REAL") == "1"
+local OFFLINE = env.get("YMIR_HEADLESS_OFFLINE") == "1"
 local SERVER = absolute(env.get("YMIR_SERVER") or path.join(path.dir(gui), "ymir-server"))
 -- The fixture builders (`tools/headless_fixture.lua`): a script with one starts in its
 -- BASE/launch with `--fixture BASE/fixture.jsonl`.
@@ -245,14 +247,35 @@ local function suite_name(name)
   return (name:gsub("%.txt$", "")), file
 end
 
+-- Use the physical path of the private root. Seatbelt matches the UNIX socket path, not IP.
+local offline_profile
+local function check_offline()
+  assert(system == "Darwin" and not REAL, "offline mode needs macOS fixtures")
+  assert(root:match("^/private/tmp/[%w_.-]+$"), "refuse unsafe offline root: " .. root)
+  offline_profile = '(version 1) (allow default) (deny network*)\n' ..
+    '(allow network-bind network-inbound (local unix-socket (subpath "' .. root .. '")))\n' ..
+    '(allow network-outbound (remote unix-socket (subpath "' .. root .. '")))'
+  local probe = proc.run({ "/usr/bin/env", "-i", "/usr/bin/sandbox-exec", "-p", offline_profile,
+    "/usr/bin/nc", "-n", "-v", "-z", "-G", "1", "127.0.0.1", "9" }, { timeout = 5 })
+  assert(probe.exit == 1 and (probe.stderr or ""):find("Operation not permitted", 1, true),
+    "offline mode did not deny the IP connect: " .. tostring(probe.stderr))
+  print("IP connect denied; UNIX sockets allowed in " .. root)
+end
+
 -- A clean environment: only these variables.
 local function clean(argv, vars)
   local out = { "/usr/bin/env", "-i", "PATH=" .. PATH }
   out[#out + 1] = "GIT_CONFIG_NOSYSTEM=1"
   out[#out + 1] = "YMIR_PROC_HARNESS=" .. assert(safe_root.harness())
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL",
-    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_VIEW_COMPARE" }) do
+    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_HEADLESS_FILES",
+    "YMIR_VIEW_COMPARE", "YMIR_GITHUB_FAKE" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
+  end
+  if offline_profile then
+    out[#out + 1] = "/usr/bin/sandbox-exec"
+    out[#out + 1] = "-p"
+    out[#out + 1] = offline_profile
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
   return out
@@ -268,7 +291,79 @@ local function tail_of(lines, stderr)
   return table.concat(kept, "\n")
 end
 
+-- Verify the launch choices over the private host socket, not from a retained UI frame.
+local function check_new_chat(job, started)
+  local connection, why = sock.connect(job.socket)
+  if not connection then return false, why end
+  local ok, failure = pcall(function()
+    local id = 0
+    local function call(method, params)
+      id = id + 1
+      assert(connection:send(json.encode({ jsonrpc = "2.0", id = id,
+        method = method, params = params })))
+      for _ = 1, 16 do
+        local message = json.decode(assert(connection:recv(1000)))
+        if message.id == id then
+          return assert(message.result, method .. ": " .. json.encode(message.error))
+        end
+      end
+      error(method .. ": no reply")
+    end
+    call("initialize", { protocol_version = 1,
+      client_info = { name = "new chat receiver", version = "1" } })
+    assert(connection:send('{"jsonrpc":"2.0","method":"initialized"}'))
+    local sessions = call("project/sessions", { root = job.project, limit = 2 }).sessions or {}
+    assert(#sessions == (started and 1 or 0), "wrong number of sessions")
+    if not started then return end
+    local function settings(params)
+      local out = {}
+      for _, setting in ipairs(call("settings/read", params).settings) do
+        out[setting.key] = setting.value
+      end
+      return out
+    end
+    local launch = settings({ session = "", root = job.project })
+    assert(launch.mode == "ask", "project did not save Ask")
+    assert(launch.model == "fake/m", "project did not save the model")
+    assert(launch.thinking == "adaptive", "project did not save Thinking")
+    local session = sessions[1].id
+    local effective = settings({ session = session, keys = { "mode" } })
+    assert(effective.mode == "ask", "new session did not receive Ask")
+    local pinned = settings({ session = session, scope = "session",
+      keys = { "model", "thinking" } })
+    assert(pinned.model == launch.model, "new session did not pin the model")
+    assert(pinned.thinking == launch.thinking, "new session did not pin Thinking")
+  end)
+  connection:close()
+  return ok, failure
+end
+
 local function finish(job, exit, why)
+  if exit == 0 and job.name == "real_plain_folder" then
+    if fs.exists(path.join(job.project, ".git")) then
+      exit, why = 1, "the plain project gained a .git entry"
+    elseif fs.read(path.join(job.project, "plain-file.txt")) ~=
+      "First line.\nSecond line.\nEdited plain folder contents.\n"
+    then
+      exit, why = 1, "the tool did not change the expected line on disk"
+    end
+  end
+  if exit == 0 and job.name == "real_new_chat" then
+    local ok, failure = check_new_chat(job, true)
+    if not ok then exit, why = 1, failure end
+  end
+  if exit == 0 and job.name == "usage_gpt_direct" then
+    local expected = "https://chatgpt.com/settings/usage"
+    local count = 0
+    for _, line in ipairs(job.lines) do
+      if line:match("^https?://") then
+        count = count + 1
+        if line ~= expected then exit, why = 1, "wrong usage website: " .. line end
+      end
+    end
+    if count ~= 1 then exit, why = 1, "expected one usage website, got " .. count end
+    if exit == 0 then print(expected) end
+  end
   if VIEW_COMPARE then
     local counts = {}
     for _, line in ipairs(job.lines) do
@@ -308,11 +403,22 @@ local function guard(project, cwd, vars, ...)
     vars.TMPDIR, socket, ...))
 end
 
-local function init_project(project, vars)
-  guard(nil, project, vars)
-  local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
-    { cwd = project, timeout = 10 })
-  assert(init.ok, "git init: " .. tostring(init.stderr))
+local function guard_job(job, project, work, vars, ...)
+  if job.name == "real_plain_folder" then
+    guard(nil, work, vars, project, path.join(project, ".ymir", "local"), ...)
+    checked_dir(project)
+  else
+    guard(project, work, vars, ...)
+  end
+end
+
+local function init_project(project, vars, prepared)
+  if not prepared then
+    guard(nil, project, vars)
+    local init = proc.run(clean({ "/usr/bin/git", "init", "-q", "--template=" }, vars),
+      { cwd = project, timeout = 10 })
+    assert(init.ok, "git init: " .. tostring(init.stderr))
+  end
   guard(project, project, vars)
   checked_dir(path.join(project, ".git"))
   local identity = line_of(proc.run(clean({ "/usr/bin/git", "rev-parse", "--show-toplevel" }, vars),
@@ -355,9 +461,15 @@ local function build_fixture(job, index, vars, work)
   job.fixture = path.join(base, "fixture.jsonl")
   job.fixture_args = {}
   for a in r.stdout:gmatch("[^\n]+") do job.fixture_args[#job.fixture_args + 1] = a end
-  local launch = path.join(base, "launch")
-  guard(nil, launch, vars, job.fixture)
-  job.project = init_project(checked_dir(launch), vars)
+  local launch = checked_dir(path.join(base, "launch"))
+  local prepared = fs.exists(path.join(launch, ".git"))
+  local replies = path.join(base, "github")
+  if fs.exists(replies) then
+    guard(prepared and launch or nil, launch, vars, replies)
+    vars.YMIR_GITHUB_FAKE = checked_dir(replies)
+  end
+  guard(prepared and launch or nil, launch, vars, job.fixture)
+  job.project = init_project(launch, vars, prepared)
   return job.project
 end
 
@@ -370,10 +482,12 @@ local function start(job, index, vars, work)
     argv[#argv + 1] = job.fixture
     for _, a in ipairs(job.fixture_args) do argv[#argv + 1] = a end
   end
-  if job.name == "real_continue" then argv[#argv + 1] = "-c" end
+  if job.name == "real_continue" or job.name == "real_new_chat" then
+    argv[#argv + 1] = "-c"
+  end
   if job.project then argv[#argv + 1] = job.project end
   local paths = { job.fixture }
-  guard(job.project or work, work, vars, table.unpack(paths))
+  guard_job(job, job.project or work, work, vars, table.unpack(paths))
   local handle, err = proc.spawn(clean(argv, vars), { cwd = work })
   if not handle then
     failed = failed + 1
@@ -424,6 +538,17 @@ local function spawn_ready(argv, cwd, pattern, what)
   return h, value
 end
 
+local function fixture_files_host(project, work, vars)
+  local listen = child_dir(child_dir(vars.YMIR_STATE_DIR, "run"), "host")
+  local socket = path.join(listen, "server.sock")
+  guard(project, work, vars, socket)
+  local host, address = spawn_ready(clean({ SERVER, "--host", "--state", vars.YMIR_STATE_DIR,
+    "--project", project }, vars), work, "^ready unix:(%S+)$", "the Files host")
+  assert(address == socket, "refuse unexpected Files host socket: " .. address)
+  vars.YMIR_HEADLESS_FILES = "1"
+  return { host }
+end
+
 -- Give the startup check three real transcripts on one host. Each second user turn has a
 -- different marker: matching a shared first turn or a sidebar title cannot pass the check.
 local function continue_setup(vars, work, project, other, socket)
@@ -450,7 +575,7 @@ local function continue_setup(vars, work, project, other, socket)
   end
   seed(project, "old copper sample")
   seed(project, "new cobalt sample")
-  launch(other, { "-c" }, 'expect "=Open a session, or press n for a new one"\n' ..
+  launch(other, { "-c" }, 'expect "=Send a prompt to start"\n' ..
     'expect-not "=Recorded"\n', 0)
   seed(other, "foreign zinc sample")
   launch(project, { "--continue" }, 'expect "=new cobalt sample"\n', 0)
@@ -463,7 +588,15 @@ end
 local function real_setup(job, index)
   local vars, work = vars_of(index)
   local base = path.dir(work)
-  local project = init_project(child_dir(base, "proj"), vars)
+  local project = child_dir(base, "proj")
+  if job.name == "real_plain_folder" then
+    guard_job(job, project, work, vars)
+    assert(not fs.exists(path.join(project, ".git")), "expected a plain project")
+    assert(fs.write(path.join(project, "plain-file.txt"),
+      "First line.\nSecond line.\nPlain-folder file contents.\n"))
+  else
+    init_project(project, vars)
+  end
   local other
   if job.name == "real_continue" then
     other = init_project(child_dir(base, "other"), vars)
@@ -471,7 +604,6 @@ local function real_setup(job, index)
   local listen = child_dir(child_dir(vars.YMIR_STATE_DIR, "run"), "host")
   local expected_socket = path.join(listen, "server.sock")
   local argv = { SERVER, "fake-provider" }
-  local rules
   assert(#job.real % 2 == 0, "expected fake-provider flag/value pairs")
   for i = 1, #job.real, 2 do
     local flag, value = job.real[i], job.real[i + 1]
@@ -480,19 +612,25 @@ local function real_setup(job, index)
       guard(project, work, vars, rules)
       assert(fs.write(rules, assert(fs.read(path.join(FOLDER, "real_approval.rules")))))
       value = rules
+    elseif job.name == "real_plain_folder" and flag == "--tool-args" and value == "plain_edit.json"
+    then
+      value = assert(fs.read(path.join(FOLDER, value))):gsub("[\r\n]", "")
     else
-      assert(flag == "--text", "unsupported headless fake-provider flag: " .. flag)
+      assert(flag == "--text" or (job.name == "real_plain_folder" and
+        (flag == "--tool-name" or flag == "--delay")),
+        "unsupported headless fake-provider flag: " .. flag)
     end
     argv[#argv + 1], argv[#argv + 2] = flag, value
   end
   local paths = { rules }
-  guard(project, work, vars, table.unpack(paths))
+  guard_job(job, project, work, vars, table.unpack(paths))
   local fake, url =
     spawn_ready(clean(argv, vars), work, "^listening on (%S+)$", "the fake provider")
   local digits = url:match("^http://127%.0%.0%.1:(%d+)/v1$")
   local port = digits and #digits <= 5 and tonumber(digits)
   assert(port and port >= 1 and port <= 65535, "refuse invalid loopback fake provider URL")
-  vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS, vars.YMIR_MODEL = url, "m", "fake/m"
+  vars.YMIR_PROVIDER_FAKE_URL, vars.YMIR_PROVIDER_FAKE_MODELS = url, "m"
+  if job.name ~= "real_new_chat" then vars.YMIR_MODEL = "fake/m" end
   print("private provider: " .. url .. " model=fake/m")
   vars.YMIR_HEADLESS_REAL = "1"
   local host_argv = { SERVER, "--host", "--state", vars.YMIR_STATE_DIR, "--project", project }
@@ -500,17 +638,27 @@ local function real_setup(job, index)
     host_argv[#host_argv + 1] = "--project"
     host_argv[#host_argv + 1] = other
   end
-  guard(project, work, vars, expected_socket)
+  guard_job(job, project, work, vars, expected_socket)
   if other then guard(other, work, vars, expected_socket) end
+  if job.name == "real_new_chat" or job.name == "real_plain_folder" then
+    local trust = proc.run(clean({ SERVER, "--trust", project }, vars),
+      { cwd = work, timeout = 10 })
+    assert(trust.ok, "trust the private project: " .. tostring(trust.stderr))
+  end
   local host, socket = spawn_ready(clean(host_argv, vars), work, "^ready unix:(%S+)$", "the host")
   assert(socket == expected_socket, "refuse unexpected host socket: " .. socket)
   if other then continue_setup(vars, work, project, other, socket) end
-  job.project = project
+  job.project, job.socket = project, socket
+  if job.name == "real_new_chat" then
+    local ok, failure = check_new_chat(job, false)
+    assert(ok, failure)
+  end
   return vars, work, { fake, host }
 end
 
 local function body()
   make_root() -- No nested script, including a fixture builder, runs before the guard.
+  if OFFLINE then check_offline() end
   local skips = read_skips()
   local names = {}
   local named = #arg > 1
@@ -557,6 +705,12 @@ local function body()
           init_project(work, vars)
           local launch, why_not = build_fixture(job, next_index, vars, work)
           ready, why, work = launch ~= nil, why_not, launch or work
+          if ready and (job.name == "files_tree" or job.name == "themes_diff" or
+            job.name == "files_chip" or job.name == "files_inset" or
+            job.name == "files_view" or job.name == "wave1_files_btns" or job.name == "md_mermaid")
+          then
+            ready, why = pcall(function() extra = fixture_files_host(launch, work, vars) end)
+          end
         else
           init_project(work, vars)
         end

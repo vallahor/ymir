@@ -381,15 +381,21 @@ fn draw_header(ctx: *Context, column: Column, header: Header) Error!?Sort {
     });
     {
         defer ctx.close();
-        if (direction) |order| {
+        const mark = if (direction) |order| mark: {
             const icon: command.Icon = if (order == .ascending) .chevron_up else .chevron_down;
-            _ = try element.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .accent });
-        }
-        _ = try element.label(ctx, @src(), column.heading, .{
+            break :mark try element.label(ctx, @src(), icon.glyph(), .{
+                .icon = icon,
+                .color = .accent,
+            });
+        } else null;
+        const heading = try element.label(ctx, @src(), column.heading, .{
             .role = .bold,
             .color = look.text(),
             .wrap = .none,
         });
+        if (mark) |icon| {
+            if (column.heading.len > 0) ctx.align_icon_to_label(icon, heading);
+        }
     }
     if (header.options.movable_columns) try draw_move_handle(ctx, column, header);
     if (column.resizable) try draw_handle(ctx, column, header);

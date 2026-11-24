@@ -9,6 +9,7 @@
 const std = @import("std");
 const ymui = @import("ymui");
 const palette_file = @import("palette.zig");
+const sidebar = @import("sidebar.zig");
 
 const Context = ymui.Context;
 const Error = ymui.context.Error || std.mem.Allocator.Error;
@@ -19,6 +20,7 @@ pub const LOADED_NONE_TEXT = "No skills loaded in this session";
 pub const AVAILABLE_NONE_TEXT = "Every skill is loaded";
 pub const MANAGE_TEXT = "Manage skills…";
 pub const REMOVE_TEXT = "Remove";
+const INJECT_TEXT = "Inject";
 /// The width of the popover and of its submenu, in characters of the `ui` role (cells).
 const WIDTH_CHARS = 34;
 /// In pixels (logical, at scale 1), as the reference: a row, the separator between the
@@ -39,6 +41,8 @@ pub const Choice = union(enum) {
     manage,
     /// The loaded skill at this palette entry leaves the session: `skills/set` off.
     remove: u32,
+    /// The available skill at this palette entry enters the session: `skills/set` on.
+    inject: u32,
 };
 
 /// A key of the popover.
@@ -54,6 +58,8 @@ pub const SkillsMenu = struct {
     /// The server serves `skills/set`: a loaded skill gets a "Remove" button. It outlives
     /// `open` and `close`.
     removable: bool = false,
+    card: ymui.Id = .none,
+    sub_card: ymui.Id = .none,
 
     /// Opens the popover with its first row lit.
     pub fn open(menu: *SkillsMenu) void {
@@ -85,8 +91,9 @@ pub const SkillsMenu = struct {
     fn press(menu: *SkillsMenu, menu_key: MenuKey, palette: *const Palette) ?Choice {
         const loaded = skill_count(palette, true);
         const available = skill_count(palette, false);
+        if (available == 0) menu.sub_shown = false;
         if (menu.sub_shown) {
-            assert(available > 0);
+            menu.sub_cursor = @min(menu.sub_cursor, available - 1);
             switch (menu_key) {
                 .up, .down => menu.sub_cursor = palette_file.step_cursor(
                     menu.sub_cursor,
@@ -130,64 +137,160 @@ pub const SkillsMenu = struct {
         return null;
     }
 
-    /// The popover and, when it shows, the submenu beside it. Returns the choice of a click.
+    /// Draw outside the prompt flow, above the status row and aligned to its Skills chip.
+    pub fn draw_anchored(
+        menu: *SkillsMenu,
+        ctx: *Context,
+        palette: *const Palette,
+        chip: ymui.metrics.Rect,
+        status: ymui.metrics.Rect,
+    ) Error!?Choice {
+        var buffer: [48]u8 = undefined;
+        const available = skill_count(palette, false);
+        const text = available_label(&buffer, available, false);
+        const loaded = skill_count(palette, true);
+        const pad = ctx.metrics.gap(.sm);
+        const row = scaled(ctx, ROW_HEIGHT);
+        const gap = scaled(ctx, 4);
+        const separator_height = scaled(ctx, SEPARATOR_HEIGHT);
+        const room = status.y - scaled(ctx, 40) - 2 * row - 2 * pad - separator_height;
+        const limit: u32 = @intFromFloat(@min(ROWS_SHOWN, @max(1, @floor(room / row))));
+        const list = @min(@max(loaded, 1), limit);
+        const height = row * @as(f32, @floatFromInt(list + 2)) + separator_height + 2 * pad;
+        const width = @min(status.width, main_width(ctx, palette, loaded, text, menu.removable));
+        if (width <= 2 * pad or status.y < height + gap) return null;
+        const right = chip.x + chip.width;
+        const box: ymui.metrics.Rect = .{
+            .x = std.math.clamp(right - width, status.x, status.x + status.width - width),
+            .y = status.y - gap - height,
+            .width = width,
+            .height = height,
+        };
+        menu.card = try popup_begin(ctx, "skills", box);
+        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .width = .grow });
+        const choice = try menu.draw_main(ctx, palette, text, .{
+            .width = width - 2 * pad,
+            .limit = limit,
+            .pixel = true,
+        });
+        ymui.row_end(ctx);
+        ymui.layer_end(ctx);
+        menu.sub_card = .none;
+        if (choice) |picked| return picked;
+        if (menu.sub_shown) return menu.draw_sub_popup(ctx, palette, box, available);
+        return null;
+    }
+
+    fn draw_sub_popup(
+        menu: *SkillsMenu,
+        ctx: *Context,
+        palette: *const Palette,
+        main: ymui.metrics.Rect,
+        available: u32,
+    ) Error!?Choice {
+        const pad = ctx.metrics.gap(.sm);
+        const row = scaled(ctx, ROW_HEIGHT);
+        const gap = scaled(ctx, 4);
+        const edge = scaled(ctx, 8);
+        const right = main.x + main.width + gap;
+        const right_room = ctx.metrics.size.width - edge - right;
+        const left_room = main.x - gap - edge;
+        const wanted = fit_width(ctx, palette, false, 0, SUB_WIDTH_MAX, menu.removable);
+        const right_side = right_room >= wanted or right_room >= left_room;
+        const width = @min(wanted, if (right_side) right_room else left_room);
+        const bottom = main.y + main.height - row;
+        const room = @floor((bottom - edge - 2 * pad) / row);
+        const limit: u32 = @intFromFloat(@min(ROWS_SHOWN, @max(0, room)));
+        if (width <= 2 * pad or limit == 0) return null;
+        const height = 2 * pad + row * @as(f32, @floatFromInt(@min(available, limit)));
+        menu.sub_card = try popup_begin(ctx, "skills_sub", .{
+            .x = if (right_side) right else main.x - gap - width,
+            .y = bottom - height,
+            .width = width,
+            .height = height,
+        });
+        defer ymui.layer_end(ctx);
+        return skill_rows(ctx, palette, false, menu.sub_cursor, .{
+            .lit = true,
+            .button = menu.removable,
+            .limit = limit,
+            .width = width - 2 * pad,
+        });
+    }
+
+    /// The flow form keeps both lists in the same inline card.
     pub fn draw(menu: *SkillsMenu, ctx: *Context, palette: *const Palette) Error!?Choice {
+        var buffer: [48]u8 = undefined;
+        const pixel = ctx.metrics.unit == .pixel;
+        const text = available_label(&buffer, skill_count(palette, false), !pixel);
+        const width = if (pixel)
+            main_width(ctx, palette, skill_count(palette, true), text, menu.removable)
+        else
+            ctx.text_size(.ui, "x").width * WIDTH_CHARS;
+        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .gap = .sm });
+        defer ymui.row_end(ctx);
+        const choice = try menu.draw_main(ctx, palette, text, .{
+            .width = width,
+            .limit = ROWS_SHOWN,
+            .pixel = pixel,
+        });
+        if (choice) |picked| return picked;
+        if (!menu.sub_shown) return null;
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "skills_sub",
+            .width = .{ .fixed = width },
+        });
+        defer ymui.column_end(ctx);
+        return skill_rows(ctx, palette, false, menu.sub_cursor, .{
+            .lit = true,
+            .limit = ROWS_SHOWN,
+            .width = width,
+        });
+    }
+
+    const Main = struct { width: f32, limit: u32, pixel: bool };
+
+    fn draw_main(
+        menu: *SkillsMenu,
+        ctx: *Context,
+        palette: *const Palette,
+        text: []const u8,
+        main: Main,
+    ) Error!?Choice {
         const loaded = skill_count(palette, true);
         const available = skill_count(palette, false);
         menu.cursor = @min(menu.cursor, loaded + 1);
         if (available == 0) menu.sub_shown = false;
         if (available > 0) menu.sub_cursor = @min(menu.sub_cursor, available - 1);
-        const pixel = ctx.metrics.unit == .pixel;
-        var available_buffer: [48]u8 = undefined;
-        // The window draws the submenu's chevron as an icon; the terminal as text.
-        const available_text = if (available == 0)
-            AVAILABLE_NONE_TEXT
-        else if (pixel)
-            std.mem.print(&available_buffer, "Available skills ({d})", .{available}) catch
-                "Available skills"
-        else
-            std.mem.print(&available_buffer, "Available skills ({d})  ›", .{available}) catch
-                "Available skills";
-        // The reference shows the button only in the window.
-        const remove = pixel and menu.removable;
-        const width = if (pixel)
-            main_width(ctx, palette, loaded, available_text, remove)
-        else
-            ctx.text_size(.ui, "x").width * WIDTH_CHARS;
-        var choice: ?Choice = null;
-        _ = try ymui.row_begin(ctx, @src(), .{ .tag = "skills_body", .gap = .sm });
-        _ = try ymui.column_begin(
-            ctx,
-            @src(),
-            .{ .tag = "skills_main", .width = .{ .fixed = width } },
-        );
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "skills_main",
+            .width = .{ .fixed = main.width },
+            .clip_x = main.pixel,
+        });
+        defer ymui.column_end(ctx);
         if (loaded == 0) {
-            // In the window: a row's height, the text where a row's text starts.
             _ = try ymui.row_begin(ctx, @src(), .{
                 .width = .grow,
-                .height = if (pixel) .{ .fixed = scaled(ctx, ROW_HEIGHT) } else .fit,
-                .padding_x = if (pixel) .md else .none,
+                .height = if (main.pixel) .{ .fixed = scaled(ctx, ROW_HEIGHT) } else .fit,
+                .padding_x = if (main.pixel) .md else .none,
                 .align_y = .center,
             });
-            _ = try ymui.label(
-                ctx,
-                @src(),
-                LOADED_NONE_TEXT,
-                .{ .role = .small, .color = .faint, .wrap = .none },
-            );
+            _ = try ymui.label(ctx, @src(), LOADED_NONE_TEXT, .{
+                .role = .small,
+                .color = .faint,
+                .wrap = .none,
+            });
             ymui.row_end(ctx);
         }
-        if (try skill_rows(
-            ctx,
-            palette,
-            true,
-            menu.cursor,
-            !menu.sub_shown,
-            remove,
-        )) |picked| choice = picked;
-        if (pixel) try separator(ctx);
+        const picked = try skill_rows(ctx, palette, true, menu.cursor, .{
+            .lit = !menu.sub_shown,
+            .button = main.pixel and menu.removable,
+            .limit = main.limit,
+            .width = main.width,
+        });
+        if (main.pixel) try separator(ctx);
         const available_lit = menu.cursor == loaded or menu.sub_shown;
-        if (try available_row(ctx, available_text, .{
+        if (try available_row(ctx, text, .{
             .height = ROW_HEIGHT,
             .tag = if (available_lit) "skills_available_selected" else "skills_available",
             .selected = available_lit,
@@ -196,37 +299,16 @@ pub const SkillsMenu = struct {
             menu.sub_shown = !menu.sub_shown;
             menu.sub_cursor = 0;
             menu.cursor = loaded;
+            ctx.refresh(@src());
         }
         const manage_lit = menu.cursor == loaded + 1 and !menu.sub_shown;
         if (try ymui.list_item(ctx, @src(), MANAGE_TEXT, .{
             .height = ROW_HEIGHT,
             .tag = if (manage_lit) "skills_manage_selected" else "skills_manage",
             .selected = manage_lit,
-            .icon = if (pixel) .layers else .none,
-        })) choice = .manage;
-        ymui.column_end(ctx);
-        if (menu.sub_shown) {
-            const sub_width = if (pixel)
-                fit_width(ctx, palette, false, 0, SUB_WIDTH_MAX, false)
-            else
-                width;
-            _ = try ymui.column_begin(
-                ctx,
-                @src(),
-                .{ .tag = "skills_sub", .width = .{ .fixed = sub_width } },
-            );
-            if (try skill_rows(
-                ctx,
-                palette,
-                false,
-                menu.sub_cursor,
-                true,
-                false,
-            )) |picked| choice = picked;
-            ymui.column_end(ctx);
-        }
-        ymui.row_end(ctx);
-        return choice;
+            .icon = if (main.pixel) .layers else .none,
+        })) return .manage;
+        return picked;
     }
 
     /// The lines of the popover in the frame flow (the inline style): its rows and the border.
@@ -237,6 +319,34 @@ pub const SkillsMenu = struct {
         return @intCast(@min(@max(main_lines, sub_lines), ROWS_SHOWN + 2) + 2);
     }
 };
+
+fn available_label(buffer: *[48]u8, count: u32, chevron: bool) []const u8 {
+    if (count == 0) return AVAILABLE_NONE_TEXT;
+    const suffix = if (chevron) "  ›" else "";
+    // The buffer fits the prefix, ten decimal digits and the optional chevron.
+    return std.mem.print(buffer, "Available skills ({d}){s}", .{ count, suffix }) catch
+        unreachable;
+}
+
+fn popup_begin(ctx: *Context, tag: []const u8, box: ymui.metrics.Rect) Error!ymui.Id {
+    return ymui.layer_begin(ctx, @src(), .{
+        .origin = .{ .x = box.x, .y = box.y },
+        .card = .{
+            .key = .{ .text = tag },
+            .tag = tag,
+            .direction = .column,
+            .width = .{ .fixed = box.width },
+            .height = .{ .fixed = box.height },
+            .padding = .sm,
+            .fill = .surface,
+            .border = .thin,
+            .border_color = .border_focus,
+            .overlay_border = true,
+            .radius = .card,
+            .clip_x = true,
+        },
+    });
+}
 
 fn scaled(ctx: *const Context, pixels: f32) f32 {
     return pixels * ctx.metrics.line / 20;
@@ -270,7 +380,8 @@ fn fit_width(
     max: f32,
     remove: bool,
 ) f32 {
-    const button = if (remove) ctx.text_size(.small, REMOVE_TEXT).width + scaled(ctx, 24) else 0;
+    const label = if (on) REMOVE_TEXT else INJECT_TEXT;
+    const button = if (remove) ctx.text_size(.small, label).width + scaled(ctx, 24) else 0;
     var width = fixed;
     for (palette.entries.items) |entry| {
         if (entry.kind != .skill or entry.on != on) continue;
@@ -336,12 +447,14 @@ fn available_row(
     return hit.fired();
 }
 
-/// A loaded skill with its "Remove" button at the right end, as the reference: an outlined
-/// 20 px button, filled with the accent under the pointer. Its press is its own.
-fn removable_row(
+const RowAction = struct { label: []const u8, tag: []const u8, width: f32 };
+
+/// A row with a separate outlined action at its right edge.
+fn action_row(
     ctx: *Context,
     name: []const u8,
     options: ymui.component.ListItemOptions,
+    action: RowAction,
 ) Error!?bool {
     const id = try ctx.make_id(@src(), options.key);
     // The first to ask takes the press: the button, inside the row, asks before it.
@@ -362,12 +475,15 @@ fn removable_row(
         .semantic = .list_item,
         .accessible_label = name,
     });
-    _ = try ymui.label(ctx, @src(), name, .{ .color = resolved.text(), .wrap = .none });
+    var buffer: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+    const budget = action.width - ctx.text_size(.small, action.label).width - scaled(ctx, 40);
+    const label = sidebar.fit_text(ctx, .ui, name, @max(0, budget), &buffer);
+    _ = try ymui.label(ctx, @src(), label, .{ .color = resolved.text(), .wrap = .none });
     try ymui.spacer(ctx, @src(), .none);
     try ymui.element.box_open(ctx, button_id, .{
-        .tag = "skill_remove",
+        .tag = action.tag,
         .semantic = .button,
-        .accessible_label = REMOVE_TEXT,
+        .accessible_label = action.label,
         .height = .{ .fixed = scaled(ctx, 20) },
         .padding_x = .md,
         .align_y = .center,
@@ -377,7 +493,7 @@ fn removable_row(
         .radius = .inner,
         .overlay_border = true,
     });
-    _ = try ymui.label(ctx, @src(), REMOVE_TEXT, .{
+    _ = try ymui.label(ctx, @src(), action.label, .{
         .role = .small,
         .color = if (button.hovered) .strong else .muted,
         .wrap = .none,
@@ -389,26 +505,25 @@ fn removable_row(
     return null;
 }
 
-/// A row per skill with `on` (loaded) of the palette, in view around `cursor`. Returns the
-/// choice of a clicked row or of its "Remove" button (`remove`: loaded rows have one).
+const Rows = struct { lit: bool, button: bool = false, limit: u32, width: f32 };
+
+/// Draw the bounded visible range. Its row and the trailing button have distinct actions.
 fn skill_rows(
     ctx: *Context,
     palette: *const Palette,
     on: bool,
     cursor: u32,
-    lit: bool,
-    remove: bool,
+    view: Rows,
 ) Error!?Choice {
     const count = skill_count(palette, on);
-    const first = if (cursor >= ROWS_SHOWN) cursor + 1 - ROWS_SHOWN else 0;
+    const first = @min(cursor + 1 -| view.limit, count -| view.limit);
     var clicked: ?Choice = null;
     var position: u32 = 0;
     for (palette.entries.items, 0..) |entry, index| {
         if (entry.kind != .skill or entry.on != on) continue;
         defer position += 1;
-        if (position < first or position >= first + ROWS_SHOWN) continue;
-        assert(position < count);
-        const selected = lit and position == cursor;
+        if (position < first or position >= first + view.limit) continue;
+        const selected = view.lit and position == cursor;
         const name = skill_name(palette.text(entry.name));
         const options: ymui.component.ListItemOptions = .{
             .height = ROW_HEIGHT,
@@ -416,13 +531,27 @@ fn skill_rows(
             .tag = if (selected) "skill_selected" else "skill",
             .selected = selected,
         };
-        if (remove and on) {
-            if (try removable_row(ctx, name, options)) |row| clicked = if (row)
+        if (view.button) {
+            const row = try action_row(ctx, name, options, .{
+                .label = if (on) REMOVE_TEXT else INJECT_TEXT,
+                .tag = if (on) "skill_remove" else "skill_inject",
+                .width = view.width,
+            });
+            if (row) |insert| clicked = if (insert)
                 .{ .insert = @intCast(index) }
+            else if (on)
+                .{ .remove = @intCast(index) }
             else
-                .{ .remove = @intCast(index) };
-        } else if (try ymui.list_item(ctx, @src(), name, options)) {
-            clicked = .{ .insert = @intCast(index) };
+                .{ .inject = @intCast(index) };
+        } else {
+            var buffer: [sidebar.TEXT_BYTES_MAX]u8 = undefined;
+            const label = if (ctx.metrics.unit == .pixel)
+                sidebar.fit_text(ctx, .ui, name, @max(0, view.width - scaled(ctx, 16)), &buffer)
+            else
+                name;
+            if (try ymui.list_item(ctx, @src(), label, options)) {
+                clicked = .{ .insert = @intCast(index) };
+            }
         }
     }
     return clicked;

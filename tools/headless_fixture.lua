@@ -13,6 +13,7 @@
 --   is listed first;
 -- - on the standard output: the app's other arguments, one per line (`--session ID` opens a
 --   session of the launch folder at the start).
+-- - BASE/github (when present): the saved API replies for that case.
 -- One builder serves each shared fixture; USES names the scripts of each builder.
 
 local LOCAL = { id = "local", name = "", via = "local" }
@@ -197,6 +198,8 @@ local function git(fx, dir, args)
   if not r.ok then
     die("git " .. table.concat(args, " ") .. ": " .. tostring(r.error) .. " " .. tostring(r.stderr))
   end
+  assert(not r.truncated)
+  return r.stdout
 end
 
 -- A git repository in dir on branch main, with one commit of the files (name -> text).
@@ -240,6 +243,10 @@ function builders.sidebar_menus(fx)
   session(fx, "aaa", "2026-01-01T10:00:00.000Z", { "user", "alpha one" })
   session(fx, "aab", "2026-01-02T10:00:00.000Z", { "user", "alpha two" })
   session(fx, "bbb", "2026-01-03T10:00:00.000Z", { "user", "beta one" })
+  -- Each fixture session has its own transcript as well as the launch index.
+  for _, s in ipairs(fx.sessions) do
+    write(fx, "sessions/" .. s.id .. ".jsonl", table.concat(s.lines, "\n") .. "\n")
+  end
 end
 
 -- One session of the launch folder, open at the start: a prompt and its answer.
@@ -361,9 +368,7 @@ function builders.fixture_sessions(fx)
     { "user", "a middle prompt", "title", "The titled middle" })
 end
 
--- The server's model lists, read from its sources so that the fixture shows the real catalogs:
--- Claude Code's models (runner/claude.zig MODELS) and the Claude subscription's
--- (providers/descriptor.zig CATALOG).
+-- Claude Code aliases come from the runner. Subscription rows stand in for a live catalog.
 local REPO = path.dir(path.dir(arg[0]))
 
 local function source_of(relative)
@@ -386,15 +391,12 @@ local function claude_code_models()
 end
 
 local function subscription_models()
-  local text = source_of("server/src/providers/descriptor.zig")
-  local models = {}
-  local listed = 'listed%("claude%-subscription", "([^"]+)", "([^"]+)", ([%d_]+)%)'
-  for id, name, window in text:gmatch(listed) do
-    models[#models + 1] = { provider = "claude-subscription", id = id, name = name,
-      context_window = math.tointeger(tonumber((window:gsub("_", "")))) }
+  local text = source_of("ui/gui/testdata/headless/claude_subscription_data/catalog.json")
+  local rows = json.decode(text)
+  if type(rows) ~= "table" or #rows == 0 or #rows > 32 then
+    die("invalid subscription catalog fixture")
   end
-  if #models == 0 then die("no claude-subscription models in descriptor.zig CATALOG") end
-  return models
+  return rows
 end
 
 -- A cold Claude Code launch session (`--backends`, ui/gui/headless_run.zig Backends): it lists
@@ -413,12 +415,158 @@ function builders.claude_subscription(fx)
   fx.args[#fx.args + 1] = file
 end
 
+-- The checker gives this builder the case's private HOME, beside BASE.
+function builders.themes_custom(fx)
+  local home = assert(env.get("HOME"))
+  local case = path.dir(fx.base)
+  assert(home == path.join(case, "home"))
+  assert(safe_root.check(case, nil, home, fx.base))
+  local dir = path.join(home, ".ymir", "themes")
+  assert(fs.mkdir(dir))
+  assert(safe_root.check(case, nil, dir))
+  assert(fs.write(path.join(dir, "p.json"), json.encode({ version = 1, name = "Plum",
+    ui = { canvas = "#21192b" }, code = { string = "#ff99cc" } }) .. "\n"))
+  assert(fs.write(path.join(dir, "fixture-broken.json"), json.encode({ version = 1,
+    name = "Broken Fixture", ui = { unknown = "#ffffff" } }) .. "\n"))
+  builders.themes_matrix(fx)
+end
+
+function builders.theme_accent(fx)
+  local case = path.dir(fx.base)
+  local home = assert(env.get("HOME"))
+  assert(home == path.join(case, "home"))
+  local dir = path.join(home, ".ymir", "themes")
+  assert(safe_root.check(case, nil, dir))
+  assert(fs.mkdir(dir))
+  local repo_dir = path.dir(path.dir(arg[0]))
+  local sample = "examples/themes/accent-buttons.json"
+  local data = assert(fs.read(path.join(repo_dir, sample)))
+  assert(fs.write(path.join(dir, path.base(sample)), data))
+  builders.themes_matrix(fx)
+end
+
+-- Start with the same two palette choices as the matrix, not the window's own defaults.
+function builders.themes_matrix(fx)
+  write(fx, "state.json", json.encode({ version = 1,
+    settings = { theme_ui = "amp", theme_code = "amp" } }) .. "\n")
+end
+
+function builders.themes_diff(fx)
+  local file = "owner.odin"
+  repo(fx, "launch", { [file] = [[package demo
+// old comment remains readable
+Owner :: struct { count: int }
+main :: proc() {
+    value := false
+    if value { old_call("old") }
+}
+]] })
+  git(fx, "launch", { "checkout", "-qb", "feat" })
+  write(fx, path.join("launch", file), [[package demo
+// new comment remains readable
+Owner :: struct { count: int }
+main :: proc() {
+    value := true
+    if value { warm_call("rose", 42) }
+}
+]])
+  git(fx, "launch", { "add", "--", file })
+  git(fx, "launch", { "commit", "-qm", "change" })
+  local diff = git(fx, "launch", { "diff", "--no-color", "--no-ext-diff", "--no-renames",
+    "main", "feat", "--", file })
+  assert(diff and #diff > 0)
+  write(fx, "changes.patch", diff)
+  builders.themes_matrix(fx)
+end
+
+-- A clean repository with a remote name but no remote access.
+function builders.pull_requests(fx)
+  repo(fx, "launch", { ["a.txt"] = "a\n" })
+  git(fx, "launch", { "remote", "add", "origin", "https://github.com/acme/rocket.git" })
+  write(fx, "state.json", json.encode({ version = 1,
+    projects = { path.join(fx.base, "launch") } }) .. "\n")
+  mkdir(fx, "github")
+  local source = path.join(path.dir(path.dir(arg[0])), "ui/gui/testdata/github")
+  for _, name in ipairs({ "user.json",
+    "graphql_repo_acme_rocket_is_pr_is_open_sort_updated-desc.json",
+    "graphql_repo_acme_rocket_is_pr_is_open_author_me_sort_updated-desc.json",
+    "repos_acme_rocket_pulls_12.json", "repos_acme_rocket_pulls_12_files.json",
+    "repos_acme_rocket_pulls_12_reviews.json", "repos_acme_rocket_pulls_12_comments.json",
+    "repos_acme_rocket_issues_12_comments.json",
+    "repos_acme_rocket_commits_abc1234def5678_check-runs.json",
+    "repos_acme_rocket_commits_abc1234def5678_status.json" }) do
+    write(fx, path.join("github", name), assert(fs.read(path.join(source, name))))
+  end
+end
+
+-- A clean repository with a nested file, a 60-line source file and two non-text files.
+function builders.files_tree(fx)
+  local lines = {}
+  for n = 1, 60 do lines[n] = ("line %d of main\n"):format(n) end
+  local png = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489" ..
+    "0000000d4944415478da63fccfc0f01f00050102015fc8f1d20000000049454e44ae426082"
+  repo(fx, "launch", {
+    [".gitignore"] = "secret.log\n",
+    ["secret.log"] = "do not list me\n",
+    ["README.md"] = "# Title here\n\nSome **bold** words.\n",
+    ["src/main.txt"] = table.concat(lines),
+    ["src/nested/deep.txt"] = "hello deep\n",
+    ["logo.png"] = png:gsub("..", function(pair) return string.char(tonumber(pair, 16)) end),
+    ["blob.bin"] = string.rep("\0", 3000),
+  })
+end
+
+-- A working file with flowcharts and a sequence diagram in the uncommitted changes.
+function builders.md_mermaid(fx)
+  repo(fx, "launch", { ["flow.md"] = "# Flow\n" })
+  write(fx, "launch/flow.md", [[
+# Flow
+
+```mermaid
+flowchart TD
+  A[Prompt typed] --> B{Agent busy?}
+  B -->|yes| Q[Queued]
+  B -->|no| S([Sent])
+  Q -. run ends .-> S
+  S --> D((Done))
+  D --> A
+```
+
+```mermaid
+graph LR
+  ui[ymir] ==> agent[agent rpc] --> llm[(model)]
+  agent --> tools & files
+```
+
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant Y as ymir
+  participant P as agent
+  U->>Y: Enter
+  Y->>P: prompt
+  loop streaming
+    P-->>Y: message_update
+  end
+  Note right of P: compaction
+  P-->>Y: agent_end
+  Y->>Y: queue_next
+```
+]])
+  local diff = git(fx, "launch", { "diff", "--no-color", "--no-ext-diff", "--no-renames",
+    "HEAD", "--", "flow.md" })
+  assert(diff and #diff > 0)
+  write(fx, "changes.patch", diff)
+end
+
 -- The scripts of each builder.
 local USES = {
+  md_mermaid = { "md_mermaid" },
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
     "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
   worker_menu = { "menu_covers", "dismiss_workers" },
-  sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "sidebar_hide", "wave2_menus",
+  sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "a11y_keys_palette",
+    "sidebar_hide", "wave2_menus",
     "wave3_end_shortcuts", "tooltip" },
   btw = { "btw", "btw_mode", "oracle", "tabs_follow", "queue_images_btw",
     "queue_images_sessions" },
@@ -431,7 +579,13 @@ local USES = {
   mention_nav = { "mention_nav" },
   large_paste = { "paste_replace", "text_edit_basics" },
   fixture_sessions = { "fixture_sessions" },
-  claude_subscription = { "claude_subscription_models" },
+  claude_subscription = { "claude_subscription_models", "claude_subscription_kept" },
+  themes_custom = { "themes_custom" },
+  theme_accent = { "wave1_text_btns" },
+  themes_diff = { "themes_diff" },
+  themes_matrix = { "themes_matrix" },
+  files_tree = { "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns" },
+  pull_requests = { "pr_list", "pr_list_keys" },
 }
 
 local builder_of = {}

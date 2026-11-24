@@ -95,6 +95,7 @@ const FixtureConfig = struct {
     path_env: []const u8,
     language_files: []const []const u8 = &.{},
     double_slash: bool = false,
+    verify_provider_result: bool = false,
 };
 
 fn run_configured_case(
@@ -217,11 +218,29 @@ fn run_configured_case(
     const messages = native.history.items();
     if (messages.len < 3) return error.NoToolResult;
     const result = messages[2].blocks[0].tool_result;
+    if (options.verify_provider_result) {
+        try serving.await(io);
+        try testing.expectEqual(2, server.bodies.items.len);
+        const received = try provider_result(arena, server.bodies.items[1]);
+        try testing.expectEqualStrings(result.parts[0].text, received);
+    }
     return .{ .text = try normal(
         arena,
         result.parts[0].text,
         &.{ root, clean_root },
     ), .is_error = result.is_error };
+}
+
+fn provider_result(arena: Allocator, body: []const u8) ![]const u8 {
+    const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const messages = request.object.get("messages") orelse return error.NoToolResult;
+    for (messages.array.items) |message| {
+        const role = message.object.get("role") orelse continue;
+        if (!std.mem.eql(u8, role.string, "tool")) continue;
+        const content = message.object.get("content") orelse return error.NoToolResult;
+        return content.string;
+    }
+    return error.NoToolResult;
 }
 
 /// The run's own values out: each form of the repository folder becomes ROOT, a duration
@@ -459,6 +478,84 @@ test "codemode check: the fake provider gets a TypeScript error and a clean repo
         \\typescript pkg: no problems (<seconds> s)
         \\0
     );
+}
+
+test "codemode lsp E09: the next provider request gets the bounded syntax-only hint" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fake_lsp = try std.Io.Dir.cwd().realPathFileAlloc(
+        testing.io,
+        @import("test_options").fake_lsp,
+        arena,
+    );
+    const quoted = std.json.fmt(fake_lsp, .{});
+    const settings = try arena.print(
+        \\[{{"id":"ready","extensions":[".fk"],"lsp":{{"command":[{f},"serve"]}}}},
+        \\ {{"id":"reject","extensions":[".bad"],"lsp":{{"command":[{f},"reject_init"]}}}}]
+    , .{ quoted, quoted });
+    const options: FixtureConfig = .{
+        .path_env = "/usr/bin:/bin:/usr/sbin:/sbin",
+        .language_files = &.{settings},
+        .verify_provider_result = true,
+    };
+    var tree: std.json.ObjectMap = .empty;
+    try tree.put(arena, "rpc_error.fk", .{ .string = "fn alpha() {}\n" });
+    try tree.put(arena, "init.bad", .{ .string = "fn alpha() {}\n" });
+    const cases = [_]struct { code: []const u8, failure: []const u8, hint_file: ?[]const u8 }{
+        .{
+            .code =
+            \\for i = 1, 2 do
+            \\  local result = tools.lsp{action="definition",path="rpc_error.fk",symbol="alpha",expect="fail"}
+            \\  assert(not string.find(result, "Syntax-only fallback:", 1, true))
+            \\  text(result)
+            \\end
+            ,
+            .failure = "lsp: textDocument/definition: server rejected the request",
+            .hint_file = "rpc_error.fk",
+        },
+        .{
+            .code =
+            \\text(tools.lsp{action="symbols",path="init.bad",expect="fail"})
+            ,
+            .failure = "lsp: reject did not start: initialize:",
+            .hint_file = "init.bad",
+        },
+        .{
+            .code =
+            \\text(tools.lsp{action="diagnostics",path="init.bad",expect="fail"})
+            ,
+            .failure = "lsp: reject did not start: initialize:",
+            .hint_file = null,
+        },
+        .{
+            .code =
+            \\text(tools.lsp{action="symbols",path="init.bad",query="alpha",expect="fail"})
+            ,
+            .failure = "lsp: reject did not start: initialize:",
+            .hint_file = null,
+        },
+    };
+    for (cases) |case| {
+        const got = try run_configured_case(arena, tree, case.code, options);
+        errdefer std.debug.print("E09 receiver:\n{s}\n", .{got.text});
+        try testing.expect(!got.is_error);
+        try testing.expect(std.mem.find(u8, got.text, case.failure) != null);
+        var lines = std.mem.splitScalar(u8, got.text, '\n');
+        var hints: u32 = 0;
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "Syntax-only fallback:")) continue;
+            const file = case.hint_file orelse return error.UnexpectedFallbackHint;
+            try testing.expectEqualStrings(try arena.print(
+                "Syntax-only fallback: tools.read{{path=\"ROOT/{s}\",outline=true}} (bounded to this file). " ++
+                    "This is not semantic references or passing diagnostics.",
+                .{file},
+            ), line);
+            hints += 1;
+        }
+        try testing.expectEqual(@as(u32, if (case.hint_file == null) 0 else 1), hints);
+    }
 }
 
 test "codemode check E27-E29: unanswered LSP files do not pass the check" {

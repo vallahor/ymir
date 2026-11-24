@@ -11,11 +11,14 @@ const renderer = @import("renderer.zig");
 const Screen = struct {
     value: []const u8 = "alpha",
     disabled: bool = false,
+    show_label: bool = false,
 
     pub fn run(screen: Screen, ctx: *context.Context) context.Error!void {
         _ = try clipboard.copy_button(ctx, @src(), screen.value, .{
             .tag = "copy",
             .disabled = screen.disabled,
+            .show_label = screen.show_label,
+            .label = "Copy path",
         });
     }
 };
@@ -58,5 +61,46 @@ test "ymui clipboard: click, Enter and Space copy; check feedback expires and re
         try view.click_tag(ctx, "copy");
         _ = try view.settle(ctx, Screen{ .value = "ignored", .disabled = true });
         try std.testing.expectEqualStrings("gamma", view.clipboard_text());
+    }
+}
+
+test "ymui clipboard: the visible label follows activation and timeout" {
+    for (modes) |frame_metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, frame_metrics);
+        defer view.deinit();
+        var screen: Screen = .{ .show_label = true };
+        _ = try view.settle(ctx, screen);
+        const id = ctx.find_tag("copy").?;
+        const box = ctx.box_of(id).?;
+        try std.testing.expect(box.width > box.height);
+        try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Copy path\"") != null);
+
+        try view.press_key(.tab, .{});
+        _ = try view.settle(ctx, screen);
+        try std.testing.expectEqual(id, ctx.focus);
+        try view.press_key(.enter, .{});
+        screen.value = "build.log";
+        _ = try view.settle(ctx, screen);
+        try std.testing.expectEqualStrings("build.log", view.clipboard_text());
+        try std.testing.expectEqual(id, ctx.find_tag("copy").?);
+        try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Copied\"") != null);
+
+        view.clock_ms += 1_500;
+        _ = try view.settle(ctx, screen);
+        try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Copy path\"") != null);
+        try std.testing.expect(std.mem.find(u8, view.recorded(), "\"Copied\"") == null);
+        try view.click_tag(ctx, "copy");
+        screen.value = "other.log";
+        _ = try view.settle(ctx, screen);
+        try std.testing.expectEqualStrings("other.log", view.clipboard_text());
+
+        screen.disabled = true;
+        _ = try view.settle(ctx, screen);
+        try view.click_tag(ctx, "copy");
+        screen.value = "ignored";
+        _ = try view.settle(ctx, screen);
+        try std.testing.expectEqualStrings("other.log", view.clipboard_text());
     }
 }

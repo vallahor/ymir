@@ -151,6 +151,23 @@ test "settings window: gear replaces the center column and keeps each region ins
     }
 }
 
+test "settings window: the gear returns to the last page without losing the draft" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    try s.click("appearance");
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+    try s.click("side_settings");
+    try testing.expect(!s.has("settings_window"));
+    try testing.expect(s.has("composer"));
+    try testing.expect(s.shows("Keep my draft"));
+    try testing.expectEqual(.none, s.app.take_intent());
+    try s.click("side_settings");
+    try testing.expect(s.has("settings_window"));
+    try testing.expectEqual(.appearance, s.app.settings_window.schema_page);
+    try testing.expectEqual(.palette_load, s.app.take_intent());
+}
+
 test "settings window: the nav lists every page in its group; narrow shows the icons" {
     var s: Screen = undefined;
     try s.init();
@@ -996,4 +1013,103 @@ test "settings window: a click on a segment writes the setting" {
         try testing.expectEqualStrings("search", write.key);
         try testing.expectEqualStrings("builtin", write.value.string);
     }
+}
+
+test "Settings text controls: duplicate the selected profile and stack narrow choices" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.renderer.frame_metrics = .pixels(.{ .width = 1400, .height = 1000 }, 1);
+    s.app.settings_window.open_page(.workers);
+    try s.settle();
+    try s.click("worker_profile_1");
+    try s.click("worker_profile_duplicate");
+    const profiles = &s.app.worker_profiles;
+    const items = profiles.config.profiles.items;
+    try testing.expectEqual(5, items.len);
+    try testing.expectEqual(4, @backingInt(profiles.selected));
+    try testing.expectEqualStrings("Save Claude 2", items[4].name);
+    try testing.expectEqualDeep(items[1].routes, items[4].routes);
+    try testing.expect(profiles.changed);
+    s.renderer.frame_metrics = .pixels(.{ .width = 560, .height = 1000 }, 1);
+    try s.settle();
+    const first = try s.rect("worker_profile_0");
+    const second = try s.rect("worker_profile_1");
+    try testing.expectEqual(first.x, second.x);
+    try testing.expect(first.y + first.height <= second.y);
+}
+
+fn expect_button_insets(
+    screen: *Screen,
+    tag: []const u8,
+    text: []const u8,
+    inset: f32,
+) !void {
+    const frame = &screen.renderer.frame_metrics;
+    const box = try screen.rect(tag);
+    const label = try screen.text_rect(text, box);
+    const measured = screen.renderer.measure_text(.ui, text);
+    const width = frame.text_width(measured.width);
+    const density = frame.density;
+    const epsilon = 0.01;
+    try testing.expectApproxEqAbs(width + 2 * inset, box.width, epsilon);
+    try testing.expectApproxEqAbs(inset * density, (label.x - box.x) * density, epsilon);
+    const right = (box.x + box.width) - (label.x + label.width);
+    try testing.expectApproxEqAbs(inset * density, right * density, epsilon);
+    const id = screen.ctx.find_tag(tag) orelse return error.TagNotFound;
+    const hit = screen.ctx.target_of(id) orelse return error.TagNotFound;
+    try testing.expectEqual(box, hit.box);
+    for (screen.ctx.commands.items) |command| {
+        if (command.kind != .rectangle or command.data == .none) continue;
+        const data = screen.ctx.data.items[@backingInt(command.data)];
+        if (data.id != id) continue;
+        try testing.expectEqual(hit.box, command.box);
+        return;
+    }
+    return error.ButtonFillNotDrawn;
+}
+
+test "Settings text controls: button widths and painted side insets at both densities" {
+    var screen: Screen = undefined;
+    try screen.init();
+    defer screen.deinit();
+    for ([_]f32{ 1, 2 }) |density| {
+        const wide = ymui.Metrics.pixels(.{ .width = 1400, .height = 1000 }, 1);
+        screen.renderer.frame_metrics = wide.with_density(density);
+        screen.app.settings_window.open_page(.storage);
+        try screen.settle();
+        try screen.renderer.move_to(screen.ctx, "storage_refresh");
+        try screen.settle();
+        try expect_button_insets(&screen, "storage_refresh", "Refresh sizes", 12);
+        screen.app.settings_window.open_page(.workers);
+        try screen.settle();
+        try expect_button_insets(&screen, "worker_profile_duplicate", "Duplicate", 12);
+        const narrow = ymui.Metrics.pixels(.{ .width = 560, .height = 1000 }, 1);
+        screen.renderer.frame_metrics = narrow.with_density(density);
+        try screen.settle();
+        try screen.renderer.move_to(screen.ctx, "worker_profile_1");
+        try screen.settle();
+        try expect_button_insets(&screen, "worker_profile_1", "Save Claude", 10);
+        try screen.renderer.move_to(screen.ctx, "worker_profile_3");
+        try screen.settle();
+        try expect_button_insets(&screen, "worker_profile_3", "Fast", 10);
+    }
+}
+
+test "Settings text controls: Storage requests new sizes when Refresh sizes fires" {
+    var s: Screen = undefined;
+    try s.init();
+    defer s.deinit();
+    s.app.settings_window.open_page(.storage);
+    try s.settle();
+    try testing.expect(s.app.storage_page.state == .requested);
+    s.app.storage_page.state = .{ .ready = .{
+        .state = .{ .bytes = 0 },
+        .pastes = .missing,
+    } };
+    try s.settle();
+    try testing.expect(s.shows("Not on disk"));
+    try s.click("storage_refresh");
+    try testing.expect(s.app.storage_page.state == .requested);
+    try testing.expect(s.shows("Measuring"));
 }

@@ -101,6 +101,7 @@ pub fn request_effort(
 }
 
 const testing = std.testing;
+const RESPONSES = &descriptor_module.test_chatgpt_direct;
 
 fn sent_by(id: []const u8, model: []const u8, level: Level) Sent {
     const found = descriptor_module.find(id) orelse unreachable;
@@ -129,8 +130,8 @@ test "thinking: each provider gets the level in the form it takes" {
         sent_by("anthropic", "claude-opus-4-6", .high),
     );
     // Responses: every level; off is not offered.
-    try testing.expectEqual(Sent{ .effort = .xhigh }, sent_by("openai-chatgpt", "gpt-6", .xhigh));
-    try testing.expectEqual(Sent{ .escalates = false }, sent_by("openai-chatgpt", "gpt-6", .off));
+    try testing.expectEqual(Sent{ .effort = .xhigh }, sent(RESPONSES, "gpt-6", .xhigh));
+    try testing.expectEqual(Sent{ .escalates = false }, sent(RESPONSES, "gpt-6", .off));
     // Chat: up to high.
     try testing.expectEqual(Sent{ .effort = .high }, sent_by("openai", "gpt-4.1", .high));
     try testing.expectEqual(Sent{ .escalates = false }, sent_by("openai", "gpt-4.1", .xhigh));
@@ -141,30 +142,31 @@ test "thinking: each provider gets the level in the form it takes" {
     );
     try testing.expectEqual(Sent{ .escalates = false }, sent_by("zai", "glm-5", .high));
     // A plugin's custom wire: adaptive only.
-    var custom = descriptor_module.find("openai-chatgpt").?.*;
+    var custom = descriptor_module.test_chatgpt_direct;
     custom.wire = .custom;
     try testing.expectEqual(Sent{ .escalates = false }, sent(&custom, "m", .low));
     try testing.expectEqual(Sent{ .escalates = false }, sent(&custom, "m", .off));
 }
 
-fn effort_after_failure(id: []const u8, model: []const u8, level: Level) ?Effort {
-    const found = descriptor_module.find(id) orelse unreachable;
+fn effort_after_failure(descriptor: *const Descriptor, model: []const u8, level: Level) ?Effort {
     var state: effort_escalate.State = .init(.force);
     state.after(.failed);
-    return request_effort(found, model, level, &state);
+    return request_effort(descriptor, model, level, &state);
 }
 
 test "thinking: off and a level above the model's highest keep what they send after a failure" {
+    const chat = descriptor_module.find("openai").?;
+    const messages = descriptor_module.find("anthropic").?;
     // Off on a provider that cannot turn thinking off: adaptive, never the default's level up.
-    try testing.expectEqual(null, effort_after_failure("openai-chatgpt", "gpt-6", .off));
-    try testing.expectEqual(null, effort_after_failure("openai", "gpt-4.1", .off));
+    try testing.expectEqual(null, effort_after_failure(RESPONSES, "gpt-6", .off));
+    try testing.expectEqual(null, effort_after_failure(chat, "gpt-4.1", .off));
     // Off where it turns thinking off: no effort.
-    try testing.expectEqual(null, effort_after_failure("anthropic", "claude-opus-5-5", .off));
+    try testing.expectEqual(null, effort_after_failure(messages, "claude-opus-5-5", .off));
     // A level above the model's highest: adaptive, and it stays there.
-    try testing.expectEqual(null, effort_after_failure("openai", "gpt-4.1", .xhigh));
-    try testing.expectEqual(null, effort_after_failure("anthropic", "claude-opus-4-6", .xhigh));
+    try testing.expectEqual(null, effort_after_failure(chat, "gpt-4.1", .xhigh));
+    try testing.expectEqual(null, effort_after_failure(messages, "claude-opus-4-6", .xhigh));
     // Adaptive escalates from the provider's default; an offered level from itself.
-    try testing.expectEqual(.high, effort_after_failure("openai-chatgpt", "gpt-6", .adaptive));
-    try testing.expectEqual(.medium, effort_after_failure("openai-chatgpt", "gpt-6", .low));
-    try testing.expectEqual(.high, effort_after_failure("openai", "gpt-4.1", .medium));
+    try testing.expectEqual(.high, effort_after_failure(RESPONSES, "gpt-6", .adaptive));
+    try testing.expectEqual(.medium, effort_after_failure(RESPONSES, "gpt-6", .low));
+    try testing.expectEqual(.high, effort_after_failure(chat, "gpt-4.1", .medium));
 }

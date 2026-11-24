@@ -67,6 +67,8 @@ const Finds = @import("finds.zig");
 const symbols_module = @import("symbols.zig");
 const GrammarJobs = @import("grammar_jobs.zig");
 const provider_keys = @import("provider_keys.zig");
+const UsageSnapshot = @import("../providers/UsageSnapshot.zig");
+const UsageCache = @import("../providers/UsageCache.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const SUBSCRIPTION_PROVIDER = @import("claude_login.zig").PROVIDER;
@@ -97,6 +99,8 @@ writer: session.Writer,
 project_db: store.Db,
 session_id: []u8,
 root: []u8,
+/// Pins the project that file previews can read, even if an ancestor moves.
+file_root: ?std.Io.Dir = null,
 work: []u8,
 home: []u8,
 /// `Options.state_root`.
@@ -143,6 +147,7 @@ id_count: u64 = 0,
 approval_request: std.ArrayList(u8) = .empty,
 approval_call: std.ArrayList(u8) = .empty,
 approval_audit: i64 = 0,
+approval_nonce: agent_module.ApprovalNonce = .none,
 approval_rpc: u64 = 0,
 /// The asked actions of the open approval, each ended by a 0 byte: a session or project
 /// answer grants them.
@@ -239,10 +244,14 @@ grammar_jobs: ?*GrammarJobs = null,
 keys: ?*provider_keys.Keys = null,
 /// The ChatGPT sign-in of the Providers page. Null: none here.
 signin: ?*ChatgptSignin = null,
+usage_reader: ?UsageCache.Reader = null,
+usage_cache: UsageCache = .empty,
 
 /// How long `open` waits for the writer lock of another runner that is ending.
 pub const LOCK_WAIT_MS: u32 = 15_000;
 const LOCK_RETRY_MS: u32 = 100;
+/// Limit the ready outputs read before a stats reply so a busy agent cannot delay it.
+const STATS_STEPS_MAX = 64;
 /// `overloaded` replies ask the client to try again after this time.
 pub const RETRY_AFTER_MS: i64 = 1000;
 /// The longest session id (`[A-Za-z0-9_-]`).
@@ -302,6 +311,7 @@ const HISTORY_LIMIT_MAX = 100;
 /// `x-ymir/files/find`: the paths of a reply by default and at most.
 const FIND_LIMIT_DEFAULT = 50;
 const FIND_LIMIT_MAX = 500;
+const FS_READ_BYTES_MAX = 64 * 1024;
 const FIND_RETRY_AFTER_MS: i64 = 500;
 /// The code of the note an undo writes to the log.
 const UNDO_NOTE_CODE = "file_undo";
@@ -417,6 +427,8 @@ pub const Options = struct {
     db_path: ?[]const u8 = null,
     /// Seeded answers in a worker log are the caller's spend.
     worker: bool = false,
+    /// The authorized account reader for this runner; null: usage is unsupported.
+    usage_reader: ?UsageCache.Reader = null,
     /// The plugins of the session's working tree; it outlives the runner. Null: the plugin
     /// methods are unsupported.
     plugins: ?*Host = null,
@@ -651,6 +663,20 @@ pub fn open(
         };
     defer gpa.free(db_path);
 
+    const file_root = open_file_root(io, options.root) catch |err| switch (err) {
+        error.Canceled => return error.Session,
+        error.Missing,
+        error.Skipped,
+        error.Refused,
+        error.TooLong,
+        error.Absolute,
+        error.Drive,
+        error.Parent,
+        error.NulByte,
+        error.TooDeep,
+        => null,
+    };
+    errdefer if (file_root) |dir| dir.close(io);
     var project_db = try open_project_db(gpa, io, options.root);
     errdefer project_db.close();
     var writer = try open_writer(gpa, io, db_path, options, now_ms);
@@ -679,6 +705,7 @@ pub fn open(
         .clock = options.clock,
         .out = out,
         .agent = options.agent,
+        .usage_reader = options.usage_reader,
         .grants = options.grants,
         .policy = options.policy,
         .trust = options.trust,
@@ -687,6 +714,7 @@ pub fn open(
         .project_db = project_db,
         .session_id = session_id,
         .root = root,
+        .file_root = file_root,
         .state_root = state_root,
         .approvals = options.approvals,
         .work = &.{},
@@ -1044,6 +1072,7 @@ pub fn close(runner: *Runner) void {
     runner.gpa.free(runner.oracle_import);
     runner.writer.close();
     runner.project_db.close();
+    if (runner.file_root) |dir| dir.close(runner.io);
     if (runner.backlog_db) |*db| db.close();
     runner.queue.deinit(runner.gpa);
     runner.command_context.deinit(runner.gpa);
@@ -2135,6 +2164,7 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
     runner.approval_call.clearRetainingCapacity();
     try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
     runner.approval_audit = approval.audit_id;
+    runner.approval_nonce = approval.nonce;
     runner.approval_dialog = approval.policy.len > 0;
     runner.approval_asked.clearRetainingCapacity();
     if (approval.asked.len <= ASKED_BYTES_MAX)
@@ -2255,6 +2285,8 @@ fn resolve_approval(
     try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
     runner.approval_request.clearRetainingCapacity();
     runner.approval_audit = 0;
+    const nonce = runner.approval_nonce;
+    runner.approval_nonce = .none;
     if (decision == .session or decision == .project) try runner.store_grants(decision, author);
     runner.approval_asked.clearRetainingCapacity();
     if (runner.approval_row != 0) {
@@ -2270,7 +2302,10 @@ fn resolve_approval(
             try runner.end_command(.failed, COMMAND_DENIED, null);
         return seq;
     };
-    if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
+    if (answer_agent) runner.agent.answer(.{
+        .call_id = runner.approval_call.items,
+        .nonce = nonce,
+    }, allow);
     return seq;
 }
 
@@ -2864,12 +2899,14 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"files/history" => runner.files_history(arena, message),
         .@"files/undo" => runner.files_undo(arena, message, caller),
         .@"x-ymir/payload" => runner.payload(arena, message),
+        .@"x-ymir/usage" => runner.provider_usage(arena, message),
         .@"x-ymir/continuation" => runner.continuation_rpc(arena, message, caller),
         .@"x-ymir/backlog/list" => runner.backlog_list(arena, message),
         .@"x-ymir/backlog/answer" => runner.backlog_answer(arena, message),
         .@"x-ymir/backlog/set" => runner.backlog_set(arena, message),
         .@"x-ymir/backlog/clear" => runner.backlog_clear(arena, message),
         .@"x-ymir/files/find" => runner.files_find(arena, message),
+        .@"fs/read" => runner.fs_read(arena, message),
         .@"x-ymir/symbols/find" => runner.symbols_find(arena, message),
         .@"x-ymir/grammars/status" => runner.grammars_status(arena, message),
         .@"x-ymir/grammars/install" => runner.grammars_install(arena, message),
@@ -3132,6 +3169,57 @@ fn payload(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message)
     );
 }
 
+const UsageParams = struct {
+    session: []const u8,
+    author: ?protocol.Author = null,
+};
+
+const ProviderUsageReply = struct {
+    version: u32 = UsageSnapshot.VERSION,
+    state: UsageCache.State,
+    provider: ?[]const u8 = null,
+    updated_at_ms: ?i64 = null,
+    windows: ?[]const UsageSnapshot.WireRow = null,
+};
+
+fn provider_usage(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    message: envelope.Message,
+) (std.mem.Allocator.Error || codec.EncodeError)!void {
+    // The host replaces `author` with its authenticated value. Direct runners trust their pipe.
+    const params = try runner.params_of(UsageParams, arena, message) orelse return;
+    if (params.author) |author| {
+        if (!std.mem.eql(u8, author.via, "local"))
+            return runner.reply_kind(message.id, .forbidden, "account usage is local only");
+    }
+    const reader = runner.usage_reader orelse
+        return runner.reply_unsupported(message.id, message.method, "no account usage reader");
+    // Reading usage must not select a model or load a provider's model catalog.
+    const idle_model = if (runner.busy()) "" else try runner.model_in_force(arena);
+    const model = if (idle_model.len == 0) try runner.agent.selected(arena) else idle_model;
+    const prefix = model[0..@min(model.len, UsageCache.PROVIDER_BYTES_MAX + 1)];
+    const provider = if (std.mem.findScalar(u8, prefix, '/')) |slash| blk: {
+        if (slash + 1 == model.len) break :blk "";
+        break :blk model[0..slash];
+    } else "";
+    const view = runner.usage_cache.pull(reader, .{
+        .project_root = runner.root,
+        .session = runner.session_id,
+        .provider = provider,
+    }, runner.clock, arena);
+    var value: ProviderUsageReply = .{
+        .state = view.state,
+        .provider = if (view.authorized) provider else null,
+    };
+    var rows: [UsageSnapshot.ROWS_MAX]UsageSnapshot.WireRow = undefined;
+    if (view.snapshot) |*snapshot| {
+        value.updated_at_ms = snapshot.updated_at_ms;
+        value.windows = snapshot.wire_rows(&rows);
+    }
+    try runner.reply(message.id, .{ .value = value });
+}
+
 /// `session/policy_log`: the audit rows of the session, newest first: the policy's deny and
 /// ask rows and the `!!` lines (decision `user_bypass`), merged by time.
 fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
@@ -3161,6 +3249,18 @@ fn policy_log(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
 
 fn session_stats(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
+    // A stats poll and the agent's wake can reach the same loop pass. Send the ready
+    // turn events first. Some one-shot clients stop reading a batch at the reply.
+    if (runner.busy()) runner.agent_woke();
+    const turn = runner.turns;
+    for (0..STATS_STEPS_MAX) |_| {
+        if (!runner.busy() or runner.turns != turn or !runner.wants_step()) break;
+        runner.step() catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return err,
+            // The runner reports the failure on the event stream.
+            else => break,
+        };
+    }
     try runner.reply(message.id, runner.stats());
 }
 
@@ -3645,7 +3745,74 @@ fn pending_hosts(runner: *const Runner, arena: std.mem.Allocator) ![]const []con
 
 // File undo
 
-/// `files/history`: the session's turns that wrote and its undos, newest first.
+fn open_file_root(io: std.Io, path: []const u8) confine.OpenError!std.Io.Dir {
+    if (!std.fs.path.isAbsolute(path)) return error.Refused;
+    const anchor = std.fs.path.parsePath(path).root;
+    assert(anchor.len > 0);
+    const volume = std.Io.Dir.openDirAbsolute(io, anchor, .{ .follow_symlinks = false }) catch |err|
+        switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return error.Refused,
+        };
+    defer volume.close(io);
+    return confine.open_dir(io, volume, path[anchor.len..]);
+}
+
+const FsReadError = codec.EncodeError || std.mem.Allocator.Error || std.Io.Cancelable;
+
+/// `fs/read`: bounded data from a regular file in the same root used by Files search.
+fn fs_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) FsReadError!void {
+    const params = try runner.params_of(protocol.FsReadParams, arena, message) orelse return;
+    const id = message.id;
+    const range = params.range;
+    if (range) |window| {
+        if (window.offset < 0) return runner.reply_path(id, "range.offset", "negative offset");
+        if (window.length < 0 or window.length > FS_READ_BYTES_MAX) {
+            return runner.reply_path(id, "range.length", "expected 0 to 65536 bytes");
+        }
+    }
+    const io = runner.io;
+    const root = runner.file_root orelse
+        return runner.reply_kind(id, .forbidden, "Project folder unavailable");
+    const file = confine.open_file(io, root, params.path) catch |err| switch (err) {
+        error.TooLong, error.Absolute, error.Drive, error.Parent, error.NulByte, error.TooDeep => {
+            return runner.reply_path(id, "path", "expected a relative path inside the project");
+        },
+        error.Missing => return runner.reply_kind(id, .not_found, "File not found"),
+        error.Skipped, error.Refused => {
+            return runner.reply_kind(id, .forbidden, "Cannot read this file");
+        },
+        error.Canceled => return error.Canceled,
+    };
+    defer file.close(io);
+    const size = file.length(io) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return runner.reply_kind(id, .internal, "File size unavailable"),
+    };
+    if (size > std.math.maxInt(i64)) {
+        return runner.reply_kind(id, .unsupported, "File size exceeds protocol limit");
+    }
+    const offset: u64 = if (range) |window| @intCast(window.offset) else 0;
+    const length: u64 = if (range) |window| @intCast(window.length) else size;
+    if (length > FS_READ_BYTES_MAX) {
+        return runner.reply_path(id, "range", "files over 65536 bytes require a range");
+    }
+    const buffer = try arena.alloc(u8, @intCast(@min(length, size -| offset)));
+    const read = file.readPositionalAll(io, buffer, offset) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return runner.reply_kind(id, .internal, "File read failed"),
+    };
+    const bytes = buffer[0..read];
+    var result: protocol.FsReadResult = .{ .size = @intCast(size) };
+    if (std.unicode.utf8ValidateSlice(bytes)) {
+        result.text = bytes;
+    } else {
+        const encoder = std.base64.standard.Encoder;
+        result.base64 = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes);
+    }
+    try runner.reply(id, result);
+}
+
 /// `x-ymir/files/find`: the project's files for a client's file finder, best first. The
 /// backends go in the order of the `search` setting. The search runs on its own thread
 /// (finds.zig); `find_poll` sends the reply at its end.
@@ -4025,17 +4192,38 @@ fn vcs_diff(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message
             "Git diff failed, timed out, or exceeded its output limit.",
         ),
     };
-    if (!out.term.success()) return runner.reply_kind(
-        message.id,
-        .not_found,
-        "The working tree or comparison revision is unavailable.",
-    );
+    if (!out.term.success()) {
+        // Plain projects have no Git source. Keep a bad ref in a repository an error.
+        if (try diff_has_no_git(runner.io, arena, runner.work)) return runner.reply_unsupported(
+            message.id,
+            "git-worktree",
+            "Not a git repository",
+        );
+        return runner.reply_kind(
+            message.id,
+            .not_found,
+            "The working tree or comparison revision is unavailable.",
+        );
+    }
     if (!std.unicode.utf8ValidateSlice(out.stdout)) return runner.reply_unsupported(
         message.id,
         message.method,
         "diff is not UTF-8",
     );
     try runner.reply(message.id, protocol.VcsDiffResult{ .diff = out.stdout });
+}
+
+fn diff_has_no_git(io: std.Io, arena: std.mem.Allocator, work: []const u8) paths.Error!bool {
+    const cwd = std.Io.Dir.cwd();
+    cwd.access(io, work, .{}) catch return false;
+    const probe: paths.FileSystemProbe = .{ .io = io };
+    const root = try paths.project_root(arena, .native, work, probe.probe());
+    const marker = try paths.join(arena, .native, &.{ root, ".git" });
+    cwd.access(io, marker, .{}) catch |err| switch (err) {
+        error.FileNotFound => return true,
+        else => return false,
+    };
+    return false;
 }
 
 fn files_history(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
@@ -5390,15 +5578,15 @@ fn cold_claude(runner: *const Runner) bool {
 
 /// `value` (a setting's JSON text; null: removed) names a model of the Claude subscription's
 /// published list.
-fn subscription_model(value: ?[]const u8) bool {
+fn subscription_model(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    value: ?[]const u8,
+) error{OutOfMemory}!bool {
     const text = value orelse return false;
     const model = layers.plain_string(text) orelse return false;
-    const id = std.mem.cutPrefix(u8, model, SUBSCRIPTION_PROVIDER ++ "/") orelse return false;
-    for (descriptor_module.CATALOG) |listed| {
-        if (!std.mem.eql(u8, listed.provider, SUBSCRIPTION_PROVIDER)) continue;
-        if (std.mem.eql(u8, listed.id, id)) return true;
-    }
-    return false;
+    if (!std.mem.startsWith(u8, model, SUBSCRIPTION_PROVIDER ++ "/")) return false;
+    return agent_module.listed(try runner.backend_sink.native_models(arena), model);
 }
 
 /// After a stored settings/write: the user's own pick of a Claude subscription model (the
@@ -5414,7 +5602,9 @@ fn move_on_pick(
 ) !void {
     if (scope != .session or !runner.cold_claude()) return;
     const picked = for (pairs) |pair| {
-        if (std.mem.eql(u8, pair.key, "model")) break subscription_model(pair.value);
+        if (std.mem.eql(u8, pair.key, "model")) {
+            break try runner.subscription_model(arena, pair.value);
+        }
     } else false;
     if (!picked) return;
     try runner.store_setting_row(arena, BACKEND_KEY, @tagName(Backend.ymir));
@@ -5436,21 +5626,26 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
             .context_window = model.context_window,
         });
     }
-    // A cold claude-code session lists the Claude subscription's models too: a pick of one
-    // moves it to ymir's agent (`move_on_pick`).
-    if (runner.cold_claude()) {
-        for (descriptor_module.CATALOG) |model| {
+    // A cold child session can offer the live subscription catalog for an explicit pick.
+    const has_subscription = for (models.items) |model| {
+        if (std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) break true;
+    } else false;
+    if (runner.cold_claude() and !has_subscription) {
+        for (try runner.backend_sink.native_models(arena)) |model| {
             if (!std.mem.eql(u8, model.provider, SUBSCRIPTION_PROVIDER)) continue;
             try models.append(arena, .{
                 .provider = model.provider,
                 .id = model.id,
                 .name = model.name,
-                .context_window = model.window,
+                .context_window = model.context_window,
             });
         }
     }
-    const of = runner.agent.stats();
-    if (of.provider.len > 0 and of.model.len > 0) {
+    const shown = try runner.shown_model(arena);
+    const of = shown.stats;
+    const subscription = std.mem.eql(u8, of.provider, SUBSCRIPTION_PROVIDER) or
+        std.mem.eql(u8, of.provider, ChatgptSignin.PROVIDER);
+    if (of.provider.len > 0 and of.model.len > 0 and (shown.usable or !subscription)) {
         const listed = for (models.items) |model| {
             if (std.mem.eql(u8, model.provider, of.provider) and
                 std.mem.eql(u8, model.id, of.model)) break true;
@@ -5465,7 +5660,28 @@ fn model_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Messa
     try runner.reply(message.id, protocol.ModelListResult{ .models = models.items });
 }
 
-/// `x-ymir/providers/list`: the built-in providers, each with where its key comes from.
+const CredentialStrategy = @import("../plugin/descriptor.zig").CredentialStrategy;
+
+fn subscription_enabled(runner: *const Runner, id: []const u8) ?CredentialStrategy {
+    const host = runner.plugins orelse return null;
+    for (host.registry.entries, 0..) |entry, index| {
+        if (entry.descriptor != .provider) continue;
+        const provider = entry.descriptor.provider;
+        if (!std.mem.eql(u8, provider.id, id)) continue;
+        if (!host.provider_available(host.provider_link(index).owner)) return null;
+        return provider.credential_strategy;
+    }
+    return null;
+}
+
+fn subscription_key(strategy: CredentialStrategy) []const u8 {
+    return switch (strategy) {
+        .@"claude-subscription" => @import("claude_login.zig").TOKEN_ENV,
+        .@"chatgpt-oauth" => @import("chatgpt_login.zig").ACCESS_ENV,
+    };
+}
+
+/// `x-ymir/providers/list`: public providers and enabled subscription account controls.
 fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     _ = try runner.params_of(protocol.SessionParams, arena, message) orelse return;
     const keys = runner.keys orelse
@@ -5474,16 +5690,20 @@ fn providers_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     try runner.reply(message.id, try runner.providers_of(arena, keys));
 }
 
-/// `x-ymir/providers/key`: writes or removes a built-in provider's key in ymir's env file.
+/// `x-ymir/providers/key`: writes or removes a provider's key in ymir's env file.
 /// The next model selection reads it; the reply is the new list.
 fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     const params = try runner.params_of(protocol.XProviderKeyParams, arena, message) orelse
         return;
     const keys = runner.keys orelse
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
-    const descriptor = descriptor_module.find(params.provider) orelse
-        return runner.reply_path(message.id, "provider", "not a built-in provider");
-    if (descriptor.key_env.len == 0) {
+    const key_env = if (descriptor_module.find(params.provider)) |descriptor|
+        descriptor.key_env
+    else if (runner.subscription_enabled(params.provider)) |strategy|
+        subscription_key(strategy)
+    else
+        return runner.reply_path(message.id, "provider", "provider is not available");
+    if (key_env.len == 0) {
         return runner.reply_path(message.id, "provider", "this provider takes no key");
     }
     if (params.key) |key| {
@@ -5492,7 +5712,7 @@ fn provider_key(runner: *Runner, arena: std.mem.Allocator, message: envelope.Mes
             return runner.reply_path(message.id, "key", text);
         }
     }
-    keys.set(arena, descriptor.key_env, params.key) catch |err| {
+    keys.set(arena, key_env, params.key) catch |err| {
         return runner.reply_key_error(arena, message.id, keys, err);
     };
     try runner.reply(message.id, try runner.providers_of(arena, keys));
@@ -5508,10 +5728,12 @@ fn provider_signin(runner: *Runner, arena: std.mem.Allocator, message: envelope.
         return runner.reply_unsupported(message.id, message.method, "no provider keys here");
     const signin = runner.signin orelse
         return runner.reply_unsupported(message.id, message.method, "no sign-in here");
-    const descriptor = descriptor_module.find(params.provider) orelse
-        return runner.reply_path(message.id, "provider", "not a built-in provider");
-    if (!std.mem.eql(u8, descriptor.id, ChatgptSignin.PROVIDER)) {
+    if (!std.mem.eql(u8, params.provider, ChatgptSignin.PROVIDER)) {
         return runner.reply_path(message.id, "provider", "this provider has no sign-in here");
+    }
+    if (params.action == .sign_in) {
+        if (runner.subscription_enabled(params.provider) != .@"chatgpt-oauth")
+            return runner.reply_path(message.id, "provider", "provider is not available");
     }
     var url: ?[]const u8 = null;
     switch (params.action) {
@@ -5571,20 +5793,31 @@ fn providers_of(
     arena: std.mem.Allocator,
     keys: *const provider_keys.Keys,
 ) error{OutOfMemory}!protocol.XProvidersResult {
-    const BUILT_IN = descriptor_module.BUILT_IN;
-    const listed = try arena.alloc(protocol.XProvider, BUILT_IN.len);
-    for (BUILT_IN, listed) |descriptor, *out| out.* = .{
-        .id = descriptor.id,
-        .name = if (descriptor.name.len > 0) descriptor.name else descriptor.id,
-        .key_env = descriptor.key_env,
-        .key = switch (keys.source(descriptor.key_env)) {
-            .none => .none,
-            .shell => .shell,
-            .file => .file,
-        },
-        .sign_in = runner.signin != null and
-            std.mem.eql(u8, descriptor.id, ChatgptSignin.PROVIDER),
+    const built_in = descriptor_module.BUILT_IN;
+    const subscriptions = [_]struct { id: []const u8, name: []const u8 }{
+        .{ .id = SUBSCRIPTION_PROVIDER, .name = "Claude Subscription" },
+        .{ .id = ChatgptSignin.PROVIDER, .name = "ChatGPT Subscription (direct API)" },
     };
+    const listed = try arena.alloc(protocol.XProvider, built_in.len + subscriptions.len);
+    for (built_in, listed[0..built_in.len]) |descriptor, *out| out.* = provider_setting(
+        keys,
+        descriptor.id,
+        if (descriptor.name.len > 0) descriptor.name else descriptor.id,
+        descriptor.key_env,
+        false,
+    );
+    var count = built_in.len;
+    for (subscriptions) |account| {
+        const strategy = runner.subscription_enabled(account.id) orelse continue;
+        listed[count] = provider_setting(
+            keys,
+            account.id,
+            account.name,
+            subscription_key(strategy),
+            runner.signin != null and strategy == .@"chatgpt-oauth",
+        );
+        count += 1;
+    }
     var signin: protocol.XSignin = .{};
     if (runner.signin) |own| {
         const status = try own.status(arena);
@@ -5598,7 +5831,27 @@ fn providers_of(
             .message = status.message,
         };
     }
-    return .{ .providers = listed, .env_file = keys.path, .signin = signin };
+    return .{ .providers = listed[0..count], .env_file = keys.path, .signin = signin };
+}
+
+fn provider_setting(
+    keys: *const provider_keys.Keys,
+    id: []const u8,
+    name: []const u8,
+    key_env: []const u8,
+    sign_in: bool,
+) protocol.XProvider {
+    return .{
+        .id = id,
+        .name = name,
+        .key_env = key_env,
+        .key = switch (keys.source(key_env)) {
+            .none => .none,
+            .shell => .shell,
+            .file => .file,
+        },
+        .sign_in = sign_in,
+    };
 }
 
 /// commands/list: the runner's own commands and the skills that the session sees.
@@ -5629,6 +5882,7 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const shown: usize = if (trusted) commands.len - 1 else commands.len;
     const work = if (runner.untrusted_root == null) runner.work else "";
     const skills = try skills_module.list(arena, runner.io, work, runner.home);
+    if (runner.skills) |context| context.mark_loaded(skills);
     try runner.reply(
         message.id,
         protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills },

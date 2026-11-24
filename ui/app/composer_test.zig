@@ -62,6 +62,418 @@ const Screen = struct {
     }
 };
 
+test "diff selection: Add to prompt puts the exact selected lines in the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.composer.set_text("Keep this");
+    const source = "@@ -1,3 +1,3 @@\n top\n-\told\n+\tnew\n end\n";
+    try screen.app.diff.load(&.{.{ .path = "src/entry.zig", .patch = source }}, "feat", "main");
+    try screen.settle();
+
+    const first = screen.ctx.box_of(screen.ctx.find_tag("diff_line_1") orelse
+        return error.MissingDiffRow) orelse return error.MissingDiffRow;
+    try screen.t.click(.{ .x = first.x + 5, .y = first.center().y });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "diff_selection_add");
+    try screen.settle();
+    try screen.t.write_text("  explain this  ");
+    try screen.settle();
+    try screen.t.press_key(.enter, .{ .super = true });
+    try screen.settle();
+
+    try testing.expect(!screen.app.diff.body.comment_open);
+    try testing.expectEqual(.composer, screen.app.focus);
+    try testing.expectEqual(.none, screen.app.take_intent());
+    const mention = @import("mention.zig");
+    try testing.expectEqualStrings(
+        "Keep this " ++ mention.TOK_PAD ++ "entry.zig L2 (old)" ++ mention.TOK_END ++
+            " explain this ",
+        screen.app.composer.text(),
+    );
+    try screen.t.write_text("and this");
+    try screen.settle();
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const expanded = try screen.app.composer.send_text(scratch.allocator());
+    const envelope = "<diff-ref file=\"src/entry.zig\" lines=\"old 2-2\">\n-\told\n</diff-ref>";
+    const expected = try scratch.allocator().print(
+        "Keep this [Context #1] explain this and this" ++ mention.CONTEXT_HEADER ++
+            "context[1]{{ref,label,bytes,at}}:\n" ++
+            "  1,entry.zig L2 (old),{d},10\nref 1 diff src/entry.zig 2-2 old:\n{s}\n",
+        .{ envelope.len, envelope },
+    );
+    try testing.expectEqualStrings(expected, expanded);
+}
+
+test "file preview: a path click requests the file and draws its received text" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.diff.surface = .files;
+    try screen.settle();
+    try testing.expectEqual(.list_paths, screen.app.take_intent());
+    screen.app.files.receive(&.{"src/example.zig"});
+    try screen.settle();
+    try click_file_label(&screen, "src", .left);
+    try screen.t.click_tag(screen.ctx, "files_path");
+    try screen.settle();
+    try testing.expectEqual(.read_path, screen.app.take_intent());
+    try testing.expectEqualStrings("src/example.zig", screen.app.files.wanted_path().?);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+
+    const expected = "// A real comment\r\n  example_call(42);\nlast";
+    var input: [expected.len]u8 = expected.*;
+    try screen.app.files.receive_source(gpa, &input, input.len);
+    @memset(&input, 0);
+    try screen.settle();
+    try testing.expectEqualStrings(expected, screen.app.files.source.items);
+    try testing.expectEqualSlices(u32, &.{ 0, 19, 39, 43 }, screen.app.files.lines.items);
+    try testing.expect(screen.ctx.find_tag("file_source") != null);
+    try testing.expect(screen.app.files.wanted_path() == null);
+    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.settle();
+    try testing.expect(screen.ctx.find_tag("files_path") != null);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+}
+
+test "Files pane inset: the title, gutter and source use their own font space" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const frame_metrics = Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+        var screen: Screen = .{};
+        try screen.init(frame_metrics.with_density(density));
+        defer screen.deinit();
+        const app = &screen.app;
+        const ctx = screen.ctx;
+        app.diff.surface = .files;
+        try testing.expect(app.files.open(.{ .path = "notes/plain-file.txt" }));
+        const text = "Pane source text";
+        try app.files.receive_source(gpa, text, text.len);
+        try screen.settle();
+        const frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+        const tab = try pane_box(ctx, "open_file_tab");
+        const code = try pane_box(ctx, "file_source");
+        const body = try pane_box(ctx, "files_view");
+        const title = try pane_text(&frame, "plain-file.txt");
+        const line_number = try pane_text(&frame, "1");
+        const content = try pane_text(&frame, text);
+        const folder = try pane_text(&frame, "notes/");
+        const cell = screen.t.measure_text(.mono, " ").width;
+        try testing.expect(title.x - tab.x >= screen.t.measure_text(.small, " ").width);
+        try testing.expect(line_number.x - code.x >= cell);
+        try testing.expect(content.x - (line_number.x + line_number.width) >= cell - 0.5);
+        try testing.expect(folder.x - body.x >= screen.t.measure_text(.ui, " ").width);
+        app.files.open_len = 0;
+        app.files.result = .{ .ready = 0 };
+        try screen.settle();
+        const empty_frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
+        const empty = try pane_text(&empty_frame, "No project files found");
+        try testing.expect(empty.x - body.x >= screen.t.measure_text(.ui, " ").width);
+    }
+}
+
+fn pane_box(ctx: *const Context, tag: []const u8) error{MissingPane}!ymui.metrics.Rect {
+    const id = ctx.find_tag(tag) orelse return error.MissingPane;
+    return ctx.box_of(id) orelse error.MissingPane;
+}
+
+fn pane_text(frame: *const ymui.Frame, text: []const u8) error{MissingText}!ymui.metrics.Rect {
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        if (std.mem.eql(u8, frame.bytes(command.kind.text.text), text)) return command.box;
+    }
+    return error.MissingText;
+}
+
+test "file preview: a chat chip reveals the requested line without a tree listing" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, scratch,
+        \\{"snapshot_seq":1,"session":{"id":"s_alpha","status":"idle","last_seq":1},
+        \\ "items":[{"id":"i_1","kind":"agent_message","status":"completed",
+        \\ "data":{"text":"See `src/example.txt:40` for it."}}]}
+    , .{ .ignore_unknown_fields = true });
+    try app.timeline.load(scratch, snapshot);
+    try screen.settle();
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, app);
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        const label = frame.bytes(command.kind.text.text);
+        if (!std.mem.eql(u8, label, "example.txt:40")) continue;
+        try screen.t.click(command.box.center());
+        break;
+    } else return error.ChipNotShown;
+    try screen.settle();
+    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expectEqualStrings("src/example.txt", app.files.wanted_path().?);
+    try testing.expectEqual(@as(?u32, 40), app.files.reveal_line);
+    var content: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&content);
+    try writer.writeAll("first row\n");
+    for (0..38) |_| try writer.writeAll("interior row\n");
+    try writer.writeAll("requested row\nlast row\n");
+    const source = writer.buffered();
+    try app.files.receive_source(gpa, source, source.len);
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"requested row\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"first row\"") == null);
+    try testing.expect(app.view.take_source() == null);
+}
+
+test "file preview: Add to prompt appends the exact path mention and keeps the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.diff.surface = .files;
+    try screen.settle();
+    try testing.expectEqual(.list_paths, app.take_intent());
+    app.files.receive(&.{"assets/logo mark.png"});
+    app.composer.set_text("Check this");
+    try screen.settle();
+    try click_file_label(&screen, "assets", .left);
+    try screen.t.push(.{ .mouse = .{
+        .button = .right,
+        .action = .press,
+        .position = try Testing.center_of(screen.ctx, "files_path"),
+    } });
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "file_add_to_prompt");
+    try screen.settle();
+    try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", app.composer.text());
+    try testing.expectEqual(app.composer.len, app.composer.caret);
+    try testing.expectEqual(.composer, app.focus);
+    try testing.expect(app.files.wanted_path() == null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const expanded = try app.composer.send_text(arena.allocator());
+    try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", expanded);
+}
+
+fn file_key(screen: *Screen, codepoint: u21, shift: bool) !void {
+    var mods: ymui.event.Modifiers = if (@import("builtin").os.tag == .macos)
+        .{ .super = true }
+    else
+        .{ .ctrl = true };
+    mods.shift = shift;
+    try screen.t.push(.{ .key = .{ .code = .codepoint, .codepoint = codepoint, .mods = mods } });
+    try screen.settle();
+}
+
+fn click_file_label(screen: *Screen, name: []const u8, button: ymui.event.MouseButton) !void {
+    const frame = try ymui.renderer.run_frame(screen.ctx, &screen.t, &screen.app);
+    for (frame.commands) |command| {
+        if (command.kind != .text) continue;
+        const label = frame.bytes(command.kind.text.text);
+        if (!std.mem.eql(u8, label, name)) continue;
+        const center = command.box.center();
+        if (button == .left) {
+            try screen.t.click(center);
+        } else {
+            try screen.t.push(.{ .mouse = .{
+                .button = button,
+                .action = .press,
+                .position = center,
+            } });
+        }
+        return screen.settle();
+    }
+    return error.FileLabelMissing;
+}
+
+fn click_file_control(screen: *Screen, tag: []const u8) !void {
+    const id = screen.ctx.find_tag(tag) orelse return error.FileLabelMissing;
+    const target = screen.ctx.target_of(id) orelse return error.FileLabelMissing;
+    const visible = target.clip orelse target.box;
+    const point = visible.center();
+    if (visible.width <= 0 or visible.height <= 0) {
+        std.debug.print("File control {s}: box {any}, clip {any}\n", .{ tag, target.box, visible });
+        return error.FileLabelMissing;
+    }
+    try testing.expectEqual(.yes, screen.ctx.match_point(point, target));
+    try screen.t.push(.{ .motion = .{ .position = point } });
+    try screen.t.click(point);
+    try screen.settle();
+}
+
+fn expect_file_label(screen: *Screen, label: []const u8, shown: bool) !void {
+    var buffer: [80]u8 = undefined;
+    const needle = try std.mem.print(&buffer, "\"{s}\"", .{label});
+    const found = std.mem.find(u8, screen.t.recorded(), needle) != null;
+    if (shown != found) {
+        std.debug.print("File label {s}: expected visible={any}\n", .{ label, shown });
+    }
+    try testing.expectEqual(shown, found);
+}
+
+test "Markdown preview receiver: a changed file opens a drawn flowchart with two source views" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 1000 }, 1));
+    defer screen.deinit();
+    const patch = "@@ -1 +1 @@\n-old\n+new\n";
+    try screen.app.diff.load(&.{.{ .path = "flow.md", .patch = patch }}, "feat", "main");
+    try screen.settle();
+    try screen.t.click_tag(screen.ctx, "open_0");
+    try screen.settle();
+    try testing.expectEqualStrings("flow.md", screen.app.files.wanted_path().?);
+
+    const text =
+        \\# Work flow
+        \\
+        \\```mermaid
+        \\flowchart TD
+        \\A[Start] --> B{Done?}
+        \\B -->|yes| C([Send])
+        \\C -. retry .-> A
+        \\```
+    ;
+    try screen.app.files.receive_source(gpa, text, text.len);
+    try screen.settle();
+    try expect_file_label(&screen, "Source", true);
+    try expect_file_label(&screen, "Start", true);
+    try expect_file_label(&screen, "yes", true);
+    try expect_file_label(&screen, "flowchart TD", false);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "shape polygon ") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), " dash=") != null);
+
+    try click_file_control(&screen, "diagram_mode");
+    try expect_file_label(&screen, "Start", false);
+    try expect_file_label(&screen, "flowchart TD", true);
+    try testing.expect(screen.ctx.find_tag("markdown_diagram") == null);
+    try click_file_control(&screen, "diagram_mode");
+    try expect_file_label(&screen, "Start", true);
+
+    try screen.t.click_tag(screen.ctx, "markdown_mode");
+    try screen.settle();
+    try expect_file_label(&screen, "Preview", true);
+    try expect_file_label(&screen, "# Work flow", true);
+    try testing.expect(screen.ctx.find_tag("file_source") != null);
+    try screen.t.click_tag(screen.ctx, "markdown_mode");
+    try screen.settle();
+    try expect_file_label(&screen, "Work flow", true);
+    try expect_file_label(&screen, "Start", true);
+    try testing.expect(screen.ctx.find_tag("file_source") == null);
+}
+
+test "Markdown preview receiver: sequence messages and notes draw; unknown fences show source" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
+    defer screen.deinit();
+    screen.app.diff.surface = .files;
+    try testing.expect(screen.app.files.open(.{ .path = "sequence.md" }));
+    const text =
+        \\```mermaid
+        \\sequenceDiagram
+        \\participant A as Alice
+        \\A->>B: request
+        \\loop for each item
+        \\B-->>A: received
+        \\end
+        \\Note over A,B: keep the results
+        \\B->>B: finish
+        \\```
+        \\
+        \\```mermaid
+        \\pie
+        \\```
+    ;
+    try screen.app.files.receive_source(gpa, text, text.len);
+    try screen.settle();
+    try expect_file_label(&screen, "Alice", true);
+    try expect_file_label(&screen, "request", true);
+    try expect_file_label(&screen, "received", true);
+    try expect_file_label(&screen, "loop for each item", true);
+    try expect_file_label(&screen, "keep the results", true);
+    try expect_file_label(&screen, "finish", true);
+    try expect_file_label(&screen, "pie", true);
+    try expect_file_label(&screen, "sequenceDiagram", false);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "shape polyline ") != null);
+}
+
+test "file tree receiver: shortcut, folders, filter, and project finder open real paths" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try file_key(&screen, 'e', true);
+    try testing.expectEqual(.files, app.diff.surface);
+    try expect_file_label(&screen, "Files", true);
+    app.files.receive(&.{ "README.md", "src/main.txt", "src/nested/deep.txt" });
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", false);
+    try click_file_label(&screen, "src", .left);
+    try click_file_label(&screen, "nested", .left);
+    try expect_file_label(&screen, "deep.txt", true);
+    try screen.t.press_key(.left, .{});
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", false);
+    try screen.t.press_key(.right, .{});
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", true);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("src/nested/deep.txt", app.files.wanted_path().?);
+    try screen.t.click_tag(screen.ctx, "files_back");
+    try screen.settle();
+    try expect_file_label(&screen, "deep.txt", true);
+
+    try screen.t.click_tag(screen.ctx, "files_filter");
+    try screen.t.write_text("rdme");
+    try screen.settle();
+    try expect_file_label(&screen, "README.md", true);
+    try expect_file_label(&screen, "main.txt", false);
+    try screen.t.write_text("zzz");
+    try screen.settle();
+    try expect_file_label(&screen, "No matching files", true);
+    try file_key(&screen, 'a', false);
+    try screen.t.press_key(.backspace, .{});
+    try screen.settle();
+    try testing.expectEqual(0, app.files.filter.len);
+    try expect_file_label(&screen, "main.txt", true);
+
+    try file_key(&screen, 'k', false);
+    try testing.expect(screen.ctx.find_tag("files_finder") != null);
+    try screen.t.write_text("mntxt");
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    try testing.expectEqualStrings("src/main.txt", app.files.wanted_path().?);
+    try testing.expect(screen.ctx.find_tag("files_finder") == null);
+    try testing.expectEqualStrings("", app.composer.text());
+}
+
+test "file tree receiver: menu copies relative path and row drag adds it to the draft" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    app.composer.set_text("Keep this");
+    try file_key(&screen, 'e', true);
+    try testing.expectEqual(.list_paths, app.take_intent());
+    app.files.receive(&.{"README.md"});
+    try screen.settle();
+    try click_file_label(&screen, "README.md", .right);
+    try screen.t.click_tag(screen.ctx, "file_copy");
+    try screen.settle();
+    try testing.expectEqualStrings("README.md", screen.t.clipboard_text());
+    const start = try Testing.center_of(screen.ctx, "files_path");
+    const end = try Testing.center_of(screen.ctx, "prompt_card");
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+    try screen.settle();
+    try screen.t.push(.{ .motion = .{ .button = .left, .position = end } });
+    try screen.settle();
+    try screen.t.push(.{ .mouse = .{ .button = .left, .action = .release, .position = end } });
+    try screen.settle();
+    try testing.expectEqualStrings("Keep this @README.md ", app.composer.text());
+    try testing.expect(app.files.wanted_path() == null);
+    try testing.expectEqual(.none, app.take_intent());
+}
+
 fn expect_prompt_card(screen: *Screen, focused: bool) !void {
     const ctx = screen.ctx;
     const card = ctx.find_tag("prompt_card") orelse return error.MissingCard;
@@ -141,6 +553,61 @@ test "composer record: focus changes the ring; send explains and performs its ac
         try screen.t.click_tag(screen.ctx, "send");
         try screen.settle();
         try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
+    }
+}
+
+fn expect_attach_button(screen: *Screen, hovered: bool) !void {
+    const ctx = screen.ctx;
+    const id = ctx.find_tag("attach") orelse return error.MissingAttachButton;
+    const box = ctx.box_of(id) orelse return error.MissingAttachBox;
+    const density = ctx.metrics.density;
+    try testing.expectEqual(28 * density, box.width * density);
+    try testing.expectEqual(28 * density, box.height * density);
+    var icon_seen = false;
+    var fill_seen = false;
+    for (ctx.commands.items) |cmd| {
+        if (cmd.data == .none) continue;
+        const data = ctx.data.items[@backingInt(cmd.data)];
+        if (cmd.kind == .text and data.icon == .paperclip) {
+            try testing.expect(!icon_seen);
+            const center = box.center();
+            const ink = cmd.box.center();
+            try testing.expectApproxEqAbs(center.x * density, ink.x * density, 0.5);
+            try testing.expectApproxEqAbs(center.y * density, ink.y * density, 0.5);
+            try testing.expectEqual(16 * density, data.icon_size.pixels(data.icon) * density);
+            try testing.expectEqual(0, data.rotation);
+            const ink_color: ymui.command.ColorToken = if (hovered) .strong else .muted;
+            try testing.expectEqual(ink_color, data.color);
+            icon_seen = true;
+        }
+        if (cmd.kind == .rectangle and data.id == id) {
+            try testing.expect(hovered and !fill_seen);
+            try testing.expectEqual(box, cmd.box);
+            try testing.expectEqual(14 * density, cmd.kind.rectangle.radius * density);
+            try testing.expectEqual(ctx.options.theme.rgba(.hover), cmd.kind.rectangle.color);
+            fill_seen = true;
+        }
+    }
+    try testing.expect(icon_seen);
+    try testing.expectEqual(hovered, fill_seen);
+}
+
+test "prompt footer: center the attach glyph in the rest, hover and press states" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var screen: Screen = .{};
+        try screen.init(pixels.with_density(density));
+        defer screen.deinit();
+        screen.app.composer.image_io = testing.io;
+        try screen.settle();
+        try expect_attach_button(&screen, false);
+        try screen.t.move_to(screen.ctx, "attach");
+        try screen.settle();
+        try expect_attach_button(&screen, true);
+        const point = try Testing.center_of(screen.ctx, "attach");
+        try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
+        try screen.settle();
+        try testing.expect(screen.ctx.pointer_down);
+        try expect_attach_button(&screen, true);
     }
 }
 
@@ -270,6 +737,7 @@ fn composer_frames(
     var screen: Screen = .{};
     try screen.init(frame_metrics);
     defer screen.deinit();
+    screen.app.take_setting(.{ .key = "model", .value = .null });
     const t = &screen.t;
     try t.write_text("Fix the");
     try t.press_key(.enter, .{ .shift = true });
@@ -460,19 +928,12 @@ fn record_caret(screen: *Screen, writer: *std.Io.Writer) !void {
     const ctx = screen.ctx;
     const card = try bounds(ctx, .prompt_card);
     const caret = ctx.extras.caret orelse return error.MissingCaret;
-    for (ctx.commands.items) |cmd| {
-        if (cmd.kind != .text or cmd.data == .none) continue;
-        if (ctx.data.items[@backingInt(cmd.data)].icon != .paperclip) continue;
-        const labels = [_][]const u8{ "caret", "paperclip" };
-        const rectangles = [_]ymui.metrics.Rect{ caret.box, cmd.box };
-        for (labels, rectangles) |label, rect| {
-            try writer.print("{s} {d},{d} {d}x{d}\n", .{
-                label, rect.x - card.x, rect.y - card.y, rect.width, rect.height,
-            });
-        }
-        return;
-    }
-    return error.MissingFooterInk;
+    const attach = try bounds(ctx, .attach);
+    try expect_footer_ink(ctx, attach, "", .paperclip, .muted);
+    const rect = caret.box;
+    try writer.print("caret {d},{d} {d}x{d}\n", .{
+        rect.x - card.x, rect.y - card.y, rect.width, rect.height,
+    });
 }
 
 test "composer pixels: an image keeps the paperclip in place and the caret in its column" {
@@ -529,7 +990,16 @@ test "composer pixels: an image keeps the paperclip in place and the caret in it
         try testing.expectEqual(composer_chip.bottom, sent_chip.bottom);
         try testing.expectEqual(composer_chip.icon_gap, sent_chip.icon_gap);
     }
-    try expect_golden("composer_caret_pixels.txt", record.written());
+    const expected = @embedFile("testdata/composer_caret_pixels.txt");
+    var lines = std.mem.splitScalar(u8, expected, '\n');
+    var actual = std.mem.splitScalar(u8, record.written(), '\n');
+    for (0..expected.len) |_| {
+        const line = lines.next() orelse break;
+        // The centered icon is checked against its control, not its old left offset.
+        if (std.mem.startsWith(u8, line, "paperclip ")) continue;
+        try testing.expectEqualStrings(line, actual.next() orelse return error.MissingLine);
+    }
+    try testing.expectEqual(null, actual.next());
 }
 
 test "composer record: wrap after the last glyph that fits the editor" {
@@ -569,8 +1039,7 @@ fn expect_footer_ink(
             try testing.expectEqual(control.x + 8, cmd.box.x);
             try testing.expectEqualStrings(label, ctx.event_text(cmd.kind.text.text));
         } else {
-            const shift: f32 = if (icon == .paperclip) 4 else 0;
-            try testing.expectEqual(control.center().x - shift, cmd.box.center().x);
+            try testing.expectEqual(control.center().x, cmd.box.center().x);
             try testing.expectEqual(16, cmd.box.width);
         }
         return;
@@ -682,13 +1151,24 @@ test "app composer: new lines and a refused send, in pixels" {
     try composer_frames(pixels, "composer_lines_pixels.txt", "composer_refused_pixels.txt");
 }
 
-test "prompt footer: only a named model has a chip" {
+test "prompt footer: an unset model opens the picker" {
     for ([_]Metrics{ cells, pixels }) |metrics| {
         var screen: Screen = .{};
         try screen.init(metrics);
         defer screen.deinit();
         try testing.expect(screen.ctx.find_tag("model") == null);
-        try testing.expect(std.mem.find(u8, screen.t.recorded(), "no model") == null);
+        screen.app.take_setting(.{ .key = "model", .value = .null });
+        try screen.settle();
+        try testing.expect(screen.ctx.find_tag("model") != null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "Select model ▾") != null);
+        // An earlier load may have cached an empty list. The chip must ask again.
+        screen.app.palette.loaded = true;
+        _ = screen.app.take_intent();
+        try screen.t.click_tag(screen.ctx, "model");
+        try screen.settle();
+        try testing.expectEqual(.models, screen.app.palette.level);
+        try testing.expectEqual(app_file.Intent.palette_load, screen.app.take_intent());
+        screen.app.palette.close();
         try testing.expect(screen.ctx.find_tag("access") != null);
         screen.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
         try screen.settle();
@@ -712,7 +1192,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
         .output = 1_100_000,
         .cost = 1.67,
     });
-    app.status.weekly_percent = 61;
+    try @import("usage_test_fixture.zig").weekly(&app.status.usage, "0.61");
     try app.palette.fill(gpa, .{}, .{ .models = &.{.{ .provider = "test", .id = "one" }} }, &.{});
     try screen.settle();
     try expect_golden("prompt_footer_cells.txt", screen.t.recorded());
@@ -726,6 +1206,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "model");
     try screen.settle();
     try testing.expectEqual(.models, app.palette.level);
+    try testing.expectEqual(app_file.Intent.palette_load, app.take_intent());
     try screen.t.click_tag(screen.ctx, "palette_selected");
     try screen.settle();
     const model = app.take_intent().write_setting;
@@ -733,6 +1214,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "access");
     try screen.settle();
     try testing.expectEqual(.access, app.palette.level);
+    try screen.t.press_key(.home, .{});
     try screen.t.press_key(.down, .{});
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -755,6 +1237,52 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "stop");
     try screen.settle();
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
+test "mode menu receiver: Enter needs a lit row and pointer motion can change it" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const width = 900 * density;
+        const height = 500 * density;
+        var screen: Screen = .{};
+        try screen.init(.pixels(.{ .width = width, .height = height }, density));
+        defer screen.deinit();
+        const app = &screen.app;
+        app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+        app.composer.set_text("keep this draft");
+        try screen.settle();
+        _ = app.take_intent();
+        try screen.t.click_tag(screen.ctx, "access");
+        try screen.settle();
+        _ = app.take_intent();
+        try testing.expect(screen.ctx.find_tag("palette_selected") == null);
+        try screen.t.press_key(.enter, .{});
+        try screen.settle();
+        try testing.expect(app.palette.shown);
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try screen.t.press_key(.end, .{});
+        try screen.settle();
+        const full_id = screen.ctx.find_tag("palette_selected").?;
+        const full = screen.ctx.box_of(full_id).?;
+        try screen.t.press_key(.down, .{});
+        try screen.settle();
+        const first_id = screen.ctx.find_tag("palette_selected").?;
+        const first = screen.ctx.box_of(first_id).?;
+        try testing.expect(first.y < full.y);
+        try testing.expectEqual(first.width, full.width);
+        try screen.t.push(.{ .motion = .{ .position = .{
+            .x = full.x + full.width / 2,
+            .y = full.y + full.height / 2,
+        } } });
+        try screen.settle();
+        try testing.expectEqual(@as(?ymui.Id, full_id), screen.ctx.find_tag("palette_selected"));
+        try screen.t.press_key(.enter, .{});
+        try screen.settle();
+        const write = app.palette.write_of(app.take_intent().write_setting).?;
+        try testing.expectEqualStrings("mode", write.key);
+        try testing.expectEqualStrings("full", write.value.string);
+        try testing.expect(!app.palette.shown);
+        try testing.expectEqualStrings("keep this draft", app.composer.text());
+    }
 }
 
 test "composer images: paste replaces the selection with one atomic chip" {

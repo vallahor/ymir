@@ -132,7 +132,7 @@ fn renew(
 }
 
 /// The token to send: this process's newest one, else the selection's (copied to `buffer`).
-fn token_now(
+pub fn token_now(
     chatgpt: *ChatgptLogin,
     selected: adapter.Credential,
     buffer: []u8,

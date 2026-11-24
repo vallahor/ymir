@@ -149,6 +149,7 @@ pub const Call = struct {
     /// verification nor a mutation, and no hint reads it.
     refused: bool = false,
     structured: bool = false,
+    created_plan: i64 = 0,
     /// A script's nested calls, in run order: the guide reads them as calls of the batch.
     nested: []const Call = &.{},
 };
@@ -519,6 +520,11 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
             const id = field(args, "plan") orelse continue;
             if (id != .integer or id.integer <= 0) continue;
             plan = id.integer;
+            recipe_list = true;
+        }
+        if (call.failed) continue;
+        if (tool == .plan and action == .create and call.created_plan > 0) {
+            plan = call.created_plan;
             recipe_list = true;
         }
         if (tool == .plan_create or (tool == .plan and action == .create)) {
@@ -1457,6 +1463,25 @@ fn run_batch(
 ) ![]const u8 {
     _ = arena_state.reset(.retain_capacity);
     return guide.hints(arena_state.allocator(), context, calls, false);
+}
+
+test "guide: a plan create result gives the plan id to the delegation hint" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const calls = [_]Call{.{
+        .name = "plan",
+        .args = "{\"action\":\"create\",\"steps\":[{\"title\":\"s\"}]}",
+        .created_plan = 1,
+    }};
+    try testing.expectEqualStrings(
+        PREFIX ++ (comptime TEXT.get(.delegate)) ++
+            "\ntext(worker_start{task=[=[<the brief of step 1>]=], plan=1, " ++
+            "step=1, scout={{path=\"<the folder step 1 changes>\"}}})",
+        try run_batch(&guide, &arena, context, &calls),
+    );
 }
 
 test "guide: Workers fires for 2 status calls, at most GUIDE_HINT_MAX times a session" {

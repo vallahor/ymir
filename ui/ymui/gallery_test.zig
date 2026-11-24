@@ -32,7 +32,7 @@ test "ymui gallery: the golden frame in cells" {
 }
 
 test "ymui gallery: the golden frame in pixels" {
-    // The field inset is 6 physical pixels, so density 2 has its own record.
+    // Vertical field insets use physical pixels; side insets use logical points.
     try expect_golden(pixel_metrics, @embedFile("testdata/gallery_pixels.txt"));
     const golden_2x = @embedFile("testdata/gallery_pixels_2x.txt");
     try expect_golden(pixel_metrics.with_density(2), golden_2x);
@@ -178,6 +178,368 @@ test "ymui gallery: resolved control paint in normal, hot and keyboard focus sta
         const expected = @embedFile("testdata/gallery_styles.txt");
         try std.testing.expectEqualStrings(expected, record.written());
     }
+}
+
+const ChatGallery = @import("gallery_kit.zig");
+
+test "ymui gallery chat: Add message uses standard button insets" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var chat: ChatGallery = .{ .page = .chat };
+        _ = try setup.settle(ctx, &chat);
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+        const label = try label_box(ctx, "Add message");
+        var icon: ?metrics.Rect = null;
+        var button: ?metrics.Rect = null;
+        for (frame.commands) |item| {
+            const data = frame.user_data(&item) orelse continue;
+            if (item.kind == .text and data.icon == .plus) icon = item.box;
+            if (item.kind != .rectangle or data.semantic != .button) continue;
+            if (std.mem.eql(u8, frame.bytes(data.label), "Add message")) button = item.box;
+        }
+        const box = button orelse return error.BoxNotFound;
+        const glyph = icon orelse return error.LabelNotFound;
+        const inset = ctx.metrics.gap(.md);
+        try std.testing.expectEqual(inset, glyph.x - box.x);
+        try std.testing.expectEqual(inset, box.x + box.width - label.x - label.width);
+        try std.testing.expectEqual(ctx.metrics.control_height(.medium), box.height);
+        try std.testing.expectApproxEqAbs(box.center().y, label.center().y, 0.5);
+    }
+}
+
+test "ymui gallery chat: a sent bubble does not draw a detached tail" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .pixels(.{ .width = 1280, .height = 800 }, 1));
+    defer setup.deinit();
+    var chat: ChatGallery = .{ .page = .chat };
+    _ = try setup.settle(ctx, &chat);
+    const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+    const body = try label_box(ctx, "Check the upload, please.");
+    const status = try label_box(ctx, "Sent");
+    var bubble: ?metrics.Rect = null;
+    for (frame.commands) |item| {
+        if (item.kind == .text) {
+            const words = frame.bytes(item.kind.text.text);
+            try std.testing.expect(!std.mem.eql(u8, words, "◢"));
+            try std.testing.expect(!std.mem.eql(u8, words, "◣"));
+        }
+        if (item.kind != .rectangle) continue;
+        const data = frame.user_data(&item) orelse continue;
+        if (data.radius == .bubble and item.box.contains(body.center())) bubble = item.box;
+    }
+    const box = bubble orelse return error.BoxNotFound;
+    try std.testing.expect(body.x >= box.x);
+    try std.testing.expect(body.y >= box.y);
+    try std.testing.expect(body.x + body.width <= box.x + box.width);
+    try std.testing.expect(body.y + body.height <= box.y + box.height);
+    try std.testing.expect(status.y >= box.y + box.height);
+}
+
+test "ymui gallery chat: the command card frames the right action and result" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var chat: ChatGallery = .{ .page = .chat };
+        _ = try setup.settle(ctx, &chat);
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+        const card = try tagged_box(ctx, "chat_command_card");
+        const copy = try tagged_box(ctx, "chat_copy_command");
+        const code = try label_box(ctx, "zig build check");
+        const success = try label_box(ctx, "Success");
+        const status = try label_box(ctx, "Build check passed");
+        const inset = ctx.metrics.gap(.sm);
+        try std.testing.expectEqual(inset, card.x + card.width - copy.x - copy.width);
+        try std.testing.expectEqual(inset, code.x - card.x);
+        try std.testing.expect(copy.y >= card.y);
+        try std.testing.expect(copy.y + copy.height <= code.y);
+        try std.testing.expect(success.y >= code.y + code.height);
+        try std.testing.expectApproxEqAbs(success.center().y, status.center().y, 1);
+        try std.testing.expect(status.y + status.height < card.y + card.height);
+        const id = ctx.find_tag("chat_command_card").?;
+        for (frame.commands) |item| {
+            if (item.kind != .border) continue;
+            const data = frame.user_data(&item) orelse continue;
+            if (data.id != id) continue;
+            try std.testing.expectEqual(card, item.box);
+            break;
+        } else return error.CardBorderNotFound;
+    }
+}
+
+test "ymui gallery chat: upload glyphs and track share the card insets" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var chat: ChatGallery = .{ .page = .chat };
+        _ = try setup.settle(ctx, &chat);
+        const frame = try @import("renderer.zig").run_frame(ctx, &setup, &chat);
+        const card = try tagged_box(ctx, "chat_attachment");
+        const remove = try tagged_box(ctx, "attachment_remove");
+        const bar = try tagged_box(ctx, "attachment_progress");
+        const name = try label_box(ctx, "notes.txt");
+        const size = try label_box(ctx, "4096");
+        const unit = try label_box(ctx, "B");
+        var file: ?metrics.Rect = null;
+        var close: ?metrics.Rect = null;
+        for (frame.commands) |item| {
+            if (item.kind != .text or !card.contains(item.box.center())) continue;
+            const data = frame.user_data(&item) orelse continue;
+            if (data.icon == .file) file = item.box;
+            if (data.icon == .close) close = item.box;
+        }
+        const leading = file orelse return error.LabelNotFound;
+        const trailing = close orelse return error.LabelNotFound;
+        const inset = ctx.metrics.gap(.md);
+        const right = card.x + card.width;
+        try std.testing.expectEqual(inset, leading.x - card.x);
+        try std.testing.expectEqual(inset, right - trailing.x - trailing.width);
+        try std.testing.expectEqual(inset, right - remove.x - remove.width);
+        try std.testing.expect(leading.x + leading.width < name.x);
+        try std.testing.expect(name.x + name.width < remove.x);
+        try std.testing.expect(size.y >= remove.y + remove.height);
+        const center = (size.x + unit.x + unit.width) / 2;
+        try std.testing.expectApproxEqAbs(card.center().x, center, 1);
+        try std.testing.expect(bar.y >= size.y + size.height);
+        try std.testing.expectEqual(inset, bar.x - card.x);
+        try std.testing.expectEqual(inset, right - bar.x - bar.width);
+    }
+}
+
+test "ymui gallery content: the input add-ons keep independent actions" {
+    const logical: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var content: ChatGallery = .{ .page = .content };
+        _ = try setup.settle(ctx, &content);
+        _ = try label_box(ctx, "oxo");
+        _ = try label_box(ctx, "3 chars");
+        try setup.click_tag(ctx, "input_clear");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expectEqual(0, content.content_addon_length);
+        try std.testing.expect(!content.content_addon_submitted);
+        _ = try label_box(ctx, "0 chars");
+        try setup.click_tag(ctx, "content_addon_menu");
+        _ = try setup.settle(ctx, &content);
+        try setup.click_tag(ctx, "content_addon_sample");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expectEqual(3, content.content_addon_length);
+        try std.testing.expect(!content.content_addon_submitted);
+        _ = try label_box(ctx, "oxo");
+        try setup.click_tag(ctx, "content_addon_submit");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expect(content.content_addon_submitted);
+        try std.testing.expectEqual(3, content.content_addon_length);
+    }
+}
+
+test "ymui gallery choices: multi-pick, filter and footer are independent" {
+    const m: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m.with_density(density));
+        defer t.deinit();
+        var choices: ChatGallery = .{ .page = .choices };
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Items: 2");
+        try t.click_tag(ctx, "combo_plants");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Trees");
+        _ = try label_box(ctx, "Flowers");
+        try t.click_tag(ctx, "combo_plants.1");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(!choices.choice_selection.isSet(1));
+        try t.press_key(.down, .{});
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(choices.choice_selection.isSet(2));
+        try std.testing.expectEqual(3, choices.choice_selection.count());
+        try std.testing.expect(ctx.find_tag("combo_plants.list") != null);
+        try t.click_tag(ctx, "combo_plants.2");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(!choices.choice_selection.isSet(2));
+        try t.write_text("rose");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Flowers");
+        try std.testing.expect(ctx.find_tag("combo_plants.0") == null);
+        try std.testing.expect(ctx.find_tag("combo_plants.3") != null);
+        const before = choices.choice_selection;
+        try t.click_tag(ctx, "combo_plants.footer");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(choices.choice_done);
+        try std.testing.expectEqual(before, choices.choice_selection);
+        try std.testing.expect(ctx.find_tag("combo_plants.list") == null);
+        try std.testing.expectEqual(ctx.find_tag("combo_plants").?, ctx.focus);
+        try t.click_tag(ctx, "combo_plants");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_query_len);
+        try t.click_tag(ctx, "combo_plants.clear");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_selection.count());
+        try std.testing.expect(ctx.find_tag("combo_plants.clear") == null);
+        try std.testing.expect(ctx.find_tag("combo_plants.list") == null);
+        _ = try label_box(ctx, "Items: 0");
+    }
+}
+
+test "ymui gallery choices: the select empty state keeps the value and returns focus" {
+    const m: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m.with_density(density));
+        defer t.deinit();
+        var choices: ChatGallery = .{ .page = .choices };
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Current: Dark");
+        try t.click_tag(ctx, "select_search_theme");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Standard");
+        _ = try label_box(ctx, "Variants");
+        try t.click_tag(ctx, "select_search_theme.1");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme);
+        try t.write_text("qz");
+        _ = try t.settle(ctx, &choices);
+        _ = try tagged_box(ctx, "select_search_theme.empty");
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme);
+        try std.testing.expect(ctx.find_tag("select_search_theme.list") != null);
+        try t.press_key(.escape, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(ctx.find_tag("select_search_theme.list") == null);
+        try std.testing.expectEqual(ctx.find_tag("select_search_theme").?, ctx.focus);
+        _ = try label_box(ctx, "Current: Dark");
+        try t.press_key(.down, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme_query_len);
+        try t.press_key(.down, .{});
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(2, choices.choice_theme);
+        _ = try label_box(ctx, "Current: Dim");
+        try t.click_tag(ctx, "select_search_theme.clear");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(std.math.maxInt(u32), choices.choice_theme);
+        try std.testing.expect(ctx.find_tag("select_search_theme.clear") == null);
+        _ = try label_box(ctx, "No theme selected");
+    }
+}
+
+test "ymui gallery forms: the email text and caret share the field center" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var forms: ChatGallery = .{ .page = .forms };
+        _ = try setup.settle(ctx, &forms);
+        const renderer = @import("renderer.zig");
+        const before = try renderer.run_frame(ctx, &setup, &forms);
+        const field = try tagged_box(ctx, "forms_email");
+        const placeholder = try label_box(ctx, "name@example.com");
+        try std.testing.expectApproxEqAbs(field.center().y, placeholder.center().y, 0.5 / density);
+        try expect_email_error_center(ctx, &before, density);
+        try setup.click_tag(ctx, "forms_email");
+        try setup.type_char('a');
+        const after = try renderer.run_frame(ctx, &setup, &forms);
+        const value = try label_box(ctx, "a");
+        const caret = after.extras.caret orelse return error.CaretNotFound;
+        try std.testing.expectEqual(placeholder.height, value.height);
+        try std.testing.expectApproxEqAbs(placeholder.y, value.y, 0.5 / density);
+        try std.testing.expectApproxEqAbs(field.center().y, value.center().y, 0.5 / density);
+        try std.testing.expectApproxEqAbs(value.center().y, caret.box.center().y, 0.5 / density);
+    }
+}
+
+fn expect_email_error_center(
+    ctx: *Context,
+    frame: *const @import("command.zig").Frame,
+    density: f32,
+) !void {
+    const label = try label_box(ctx, "Enter a work email address.");
+    for (frame.commands) |item| {
+        const data = frame.user_data(&item) orelse continue;
+        if (item.kind != .text or data.icon != .circle_alert) continue;
+        try std.testing.expectApproxEqAbs(label.center().y, item.box.center().y, 0.5 / density);
+        return;
+    }
+    return error.LabelNotFound;
+}
+
+test "ymui gallery structure: split pane titles have the card inset" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var structure: ChatGallery = .{ .page = .structure };
+        _ = try setup.settle(ctx, &structure);
+        const first = try tagged_box(ctx, "structure_first_pane");
+        const second = try tagged_box(ctx, "structure_second_pane");
+        const divider = try tagged_box(ctx, "structure_divider");
+        const first_title = try label_box(ctx, "First pane");
+        const second_title = try label_box(ctx, "Second pane");
+        const inset = ctx.metrics.gap(.md);
+        try std.testing.expectEqual(inset, first_title.x - first.x);
+        try std.testing.expectEqual(inset, second_title.x - second.x);
+        try std.testing.expectEqual(inset, second_title.x - (divider.x + divider.width));
+    }
+}
+
+test "ymui gallery structure: rich tab content gaps match" {
+    const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var structure: ChatGallery = .{ .page = .structure };
+        _ = try setup.settle(ctx, &structure);
+        const gap = ctx.metrics.gap(.md);
+        const overview = try tagged_box(ctx, "structure_tabs.0");
+        const activity = try tagged_box(ctx, "structure_tabs.2");
+        const draft = try tagged_box(ctx, "structure_tabs.3");
+        const overview_icon = try icon_box(ctx, overview, .folder);
+        const draft_icon = try icon_box(ctx, draft, .folder);
+        const close = try icon_box(ctx, draft, .close);
+        const activity_badge = try rectangle(ctx, activity, 18, .selection);
+        const draft_badge = try rectangle(ctx, draft, 18, .selection);
+        const overview_text = try label_box(ctx, "Overview");
+        const activity_text = try label_box(ctx, "Activity");
+        const draft_text = try label_box(ctx, "Draft");
+        try std.testing.expectEqual(gap, overview_text.x - (overview_icon.x + overview_icon.width));
+        try std.testing.expectEqual(gap, draft_text.x - (draft_icon.x + draft_icon.width));
+        try std.testing.expectEqual(gap, activity_badge.x - (activity_text.x + activity_text.width));
+        try std.testing.expectEqual(gap, draft_badge.x - (draft_text.x + draft_text.width));
+        try std.testing.expectEqual(gap, close.x - (draft_badge.x + draft_badge.width));
+    }
+}
+
+fn icon_box(ctx: *Context, area: metrics.Rect, icon: @import("command.zig").Icon) !metrics.Rect {
+    for (ctx.commands.items) |item| {
+        if (item.kind != .text or item.data == .none) continue;
+        if (!area.contains(item.box.center())) continue;
+        if (ctx.data.items[@backingInt(item.data)].icon == icon) return item.box;
+    }
+    return error.IconNotFound;
 }
 
 fn tagged_box(ctx: *Context, tag: []const u8) !metrics.Rect {

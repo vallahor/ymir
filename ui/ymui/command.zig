@@ -112,8 +112,12 @@ pub const Theme = struct {
     diff_add_gutter: ?Rgba = null,
     diff_remove_gutter: ?Rgba = null,
     diff_line_number: ?Rgba = null,
+    /// When unset, a current session uses the focus color.
+    session_current_ink: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
+    /// When unset, a success notice uses the global success color.
+    notice_success_border: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
     /// The theme of a window: Targino.
@@ -222,6 +226,7 @@ pub const Icon = enum(u8) {
     triangle_alert,
     pencil,
     corner_down_right,
+    diamond,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -233,6 +238,7 @@ pub const Icon = enum(u8) {
             .oct_chevron_right,
             .oct_chevron_down,
             .pyramid,
+            .diamond,
             .plus,
             .expand,
             => 14,
@@ -269,6 +275,7 @@ pub const Icon = enum(u8) {
             .oct_search => "⌕",
             .paperclip => "&",
             .pyramid => "△",
+            .diamond => "◇",
             .square => "■",
             .square_pen => "✎",
             .terminal => ">",
@@ -358,6 +365,25 @@ pub const Semantic = enum(u8) {
 /// advances so a color or emphasis change does not move the rest of the line.
 pub const TextWidth = enum { label, advance };
 
+/// Optional ink alignment to a control or to the first line of a text label.
+pub const InkAnchor = union(enum) {
+    none,
+    input: Id,
+    input_mask: Id,
+    adjacent_text: struct {
+        id: Id,
+        line_height: f32,
+        kind: ?metrics.LabelType = null,
+    },
+};
+
+pub const InkSlot = struct {
+    /// Offset from the emitted line box so a retained view can move both together.
+    offset_y: f32,
+    height: f32,
+    kind: ?metrics.LabelType = null,
+};
+
 /// How a rounded box opens onto a surface below it.
 pub const BottomJoin = enum(u8) { none, curved, flush_left };
 
@@ -389,6 +415,7 @@ pub const UserData = struct {
     color: ColorToken = .none,
     /// The code role of a text: its color comes from the theme's code colors.
     code: CodeRole = .none,
+    text_opacity: u8 = 255,
     border_color: ColorToken = .none,
     border: metrics.BorderKind = .none,
     radius: metrics.Radius = .none,
@@ -408,6 +435,7 @@ pub const UserData = struct {
     image: ?ImageLayout = null,
     contents: Span = .empty,
     text_width: TextWidth = .label,
+    ink_anchor: InkAnchor = .none,
     link: Span = .empty,
     icon: Icon = .none,
     icon_size: IconSize = .normal,
@@ -482,7 +510,7 @@ pub const Command = struct {
             flush_left: f32 = 0,
         },
         border: struct { color: Rgba, width: Sides, radius: f32 = 0 },
-        text: struct { text: Span, color: Rgba },
+        text: struct { text: Span, color: Rgba, ink_slot: ?InkSlot = null },
         image: Image,
         scissor_start: struct { horizontal: bool, vertical: bool },
         scissor_end,

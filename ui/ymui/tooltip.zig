@@ -3,6 +3,7 @@
 const std = @import("std");
 const context = @import("context.zig");
 const element = @import("element.zig");
+const event = @import("event.zig");
 const id_file = @import("id.zig");
 const Layer = @import("layer.zig").Layer;
 const wrap = @import("text_wrap.zig");
@@ -15,12 +16,79 @@ const LINES_MAX = 20;
 
 pub const Side = enum { above, below, beside };
 pub const Appearance = enum { standard, subtle };
+pub const Notation = enum { mac, named };
+const NATIVE_NOTATION: Notation = if (@import("builtin").os.tag == .macos) .mac else .named;
+
+pub const Shortcut = struct {
+    code: event.KeyCode = .codepoint,
+    codepoint: u21 = 0,
+    mods: event.Modifiers = .none,
+
+    // The longest named chord is "Ctrl+Alt+Shift+Win+Backspace" (27 bytes).
+    pub const BYTES_MAX = 32;
+
+    /// Format a chord in the reference's platform notation. The result borrows out.
+    pub fn display(shortcut: Shortcut, notation: Notation, out: *[BYTES_MAX]u8) []const u8 {
+        const symbols = notation == .mac;
+        var letter: [4]u8 = undefined;
+        const key = switch (shortcut.code) {
+            .codepoint => key: {
+                if (shortcut.codepoint == ' ') break :key "Space";
+                if (shortcut.codepoint < ' ') return "";
+                const point = if (shortcut.codepoint >= 'a' and shortcut.codepoint <= 'z')
+                    shortcut.codepoint - ('a' - 'A')
+                else
+                    shortcut.codepoint;
+                const count = std.unicode.utf8Encode(point, &letter) catch return "";
+                break :key letter[0..count];
+            },
+            .enter => if (symbols) "⏎" else "Enter",
+            .escape => if (symbols) "⎋" else "Esc",
+            .backspace => if (symbols) "⌫" else "Backspace",
+            .delete => if (symbols) "⌫" else "Delete",
+            .left => if (symbols) "←" else "Left",
+            .right => if (symbols) "→" else "Right",
+            .up => if (symbols) "↑" else "Up",
+            .down => if (symbols) "↓" else "Down",
+            .tab => "Tab",
+            .insert => "Insert",
+            .home => "Home",
+            .end => "End",
+            .page_up => "Page Up",
+            .page_down => "Page Down",
+            .f1, .f2, .f3, .f4, .f5, .f6 => function_key(shortcut.code, &letter),
+            .f7, .f8, .f9, .f10, .f11, .f12 => function_key(shortcut.code, &letter),
+        };
+        return std.mem.print(out, "{s}{s}{s}{s}{s}", .{
+            if (!shortcut.mods.ctrl) "" else if (symbols) "⌃" else "Ctrl+",
+            if (!shortcut.mods.alt) "" else if (symbols) "⌥" else "Alt+",
+            if (!shortcut.mods.shift) "" else if (symbols) "⇧" else "Shift+",
+            if (!shortcut.mods.super) "" else if (symbols) "⌘" else "Win+",
+            key,
+        }) catch unreachable;
+    }
+
+    fn function_key(code: event.KeyCode, out: *[4]u8) []const u8 {
+        const number = @backingInt(code) - @backingInt(event.KeyCode.f1) + 1;
+        return std.mem.print(out, "F{d}", .{number}) catch unreachable;
+    }
+};
+
+pub const Options = struct {
+    side: Side = .below,
+    appearance: Appearance = .standard,
+    shortcut: ?Shortcut = null,
+    notation: Notation = NATIVE_NOTATION,
+};
+
 pub const Request = struct {
     appearance: Appearance,
     owner: Id,
     box: @import("metrics.zig").Rect,
-    text: @import("event.zig").Span,
+    text: event.Span,
     side: Side,
+    shortcut: ?Shortcut = null,
+    notation: Notation = NATIVE_NOTATION,
 };
 const State = struct {
     owner: Id = .none,
@@ -30,7 +98,7 @@ const State = struct {
 
 /// Call while building the control. Its text need not outlive this call.
 pub fn request(ctx: *Context, owner: Id, text: []const u8, side: Side) Error!void {
-    return request_styled(ctx, owner, text, side, .standard);
+    return request_with(ctx, owner, text, .{ .side = side });
 }
 
 pub fn request_styled(
@@ -40,15 +108,22 @@ pub fn request_styled(
     side: Side,
     appearance: Appearance,
 ) Error!void {
+    return request_with(ctx, owner, text, .{ .side = side, .appearance = appearance });
+}
+
+/// Add a display-only shortcut. The caller still handles the key.
+pub fn request_with(ctx: *Context, owner: Id, text: []const u8, options: Options) Error!void {
     if (!ctx.support_hover or text.len == 0) return;
     const target = ctx.target_of(owner) orelse return;
     if (!ctx.hovered(target)) return;
     ctx.tooltip_request = .{
-        .appearance = appearance,
+        .appearance = options.appearance,
         .owner = owner,
         .box = target.box,
         .text = try ctx.add_text(text),
-        .side = side,
+        .side = options.side,
+        .shortcut = options.shortcut,
+        .notation = options.notation,
     };
 }
 
@@ -100,8 +175,22 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         @round(3 * scale)
     else
         @floatFromInt(element.box_padding(&ctx.metrics, .tab_gap, .thin));
-    const limit = @min(28 * ctx.metrics.line, window.width - 2 * gap) - 2 * pad;
-    if (limit <= 0) return;
+    const available = @min(28 * ctx.metrics.line, window.width - 2 * gap) - 2 * pad;
+    if (available <= 0) return;
+    var binding: [Shortcut.BYTES_MAX]u8 = undefined;
+    const shortcut = if (ask.shortcut) |key| key.display(ask.notation, &binding) else "";
+    const binding_gap = ctx.metrics.gap(.lg);
+    const binding_width = if (shortcut.len > 0)
+        @ceil(ctx.label_size(.{ .role = .small }, shortcut).width) + binding_gap
+    else
+        0;
+    // On a narrow frame keep the hint legible even when the shortcut does not fit.
+    const show_binding = if (binding_width > 0)
+        available - binding_width >= 3 * ctx.metrics.line
+    else
+        false;
+    const reserved = if (show_binding) binding_width else 0;
+    const limit = available - reserved;
     const bytes = ctx.event_text(ask.text);
     var buffer: [LINES_MAX]wrap.Piece = undefined;
     var scratch: std.heap.FixedBufferAllocator = .init(std.mem.asBytes(&buffer));
@@ -128,7 +217,7 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         height += size.height;
     }
     if (lines.items.len == 0) return;
-    width = @min(limit, width) + 2 * pad;
+    width = @min(limit, if (show_binding) @ceil(width) else width) + reserved + 2 * pad;
     const beside = ctx.metrics.gap(.lg);
     const right = ask.box.x + ask.box.width + beside;
     const below = ask.box.y + ask.box.height + gap;
@@ -149,7 +238,9 @@ fn draw(ctx: *Context, ask: Request) Error!void {
     else
         below;
     const card: element.BoxOptions = .{
-        .direction = .column,
+        .direction = if (show_binding) .row else .column,
+        .align_y = if (show_binding) .center else .start,
+        .gap = if (show_binding) .lg else .none,
         .width = .{ .fixed = width },
         .padding_y = .tab_gap,
         .padding_x = .md,
@@ -183,11 +274,33 @@ fn draw(ctx: *Context, ask: Request) Error!void {
         .radius = card.radius,
     });
     defer ctx.close();
-    for (lines.items, 0..) |line, i| {
+    const color: @import("command.zig").ColorToken = if (subtle) .text else .strong;
+    if (show_binding) {
+        {
+            _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .direction = .column });
+            defer ctx.close();
+            try draw_lines(ctx, bytes, lines.items, color);
+        }
+        _ = try element.label(ctx, @src(), shortcut, .{
+            .role = .small,
+            .color = .muted,
+            .wrap = .none,
+        });
+    } else try draw_lines(ctx, bytes, lines.items, color);
+}
+
+fn draw_lines(
+    ctx: *Context,
+    bytes: []const u8,
+    lines: []const wrap.Piece,
+    color: @import("command.zig").ColorToken,
+) Error!void {
+    std.debug.assert(lines.len <= LINES_MAX);
+    for (lines, 0..) |line, i| {
         _ = try element.label(ctx, @src(), bytes[line.start..line.end], .{
             .key = .{ .number = i },
             .role = .small,
-            .color = if (subtle) .text else .strong,
+            .color = color,
             .wrap = .none,
         });
     }
@@ -328,4 +441,103 @@ test "ymui tooltip: real commands bound and flip all sides, then a press mutes t
         try testing.expectEqual(0, muted.commands.len);
         try testing.expectEqual(null, muted.wake_at_ms);
     }
+}
+
+test "ymui tooltip: shortcut text uses the reference's platform notation" {
+    const testing = std.testing;
+    var buffer: [Shortcut.BYTES_MAX]u8 = undefined;
+    const chord: Shortcut = .{
+        .codepoint = 'k',
+        .mods = .{ .ctrl = true, .alt = true, .shift = true, .super = true },
+    };
+    try testing.expectEqualStrings("⌃⌥⇧⌘K", chord.display(.mac, &buffer));
+    try testing.expectEqualStrings("Ctrl+Alt+Shift+Win+K", chord.display(.named, &buffer));
+    const arrow: Shortcut = .{ .code = .left, .mods = .{ .alt = true } };
+    try testing.expectEqualStrings("⌥←", arrow.display(.mac, &buffer));
+    try testing.expectEqualStrings("Alt+Left", arrow.display(.named, &buffer));
+    const function: Shortcut = .{ .code = .f12, .mods = .{ .shift = true } };
+    try testing.expectEqualStrings("Shift+F12", function.display(.named, &buffer));
+    const invalid: Shortcut = .{ .codepoint = 0xd800 };
+    try testing.expectEqualStrings("", invalid.display(.mac, &buffer));
+}
+
+test "ymui tooltip: a muted shortcut stays beside the hint at both densities" {
+    const testing = std.testing;
+    const frame_run = @import("renderer.zig").run_frame;
+    const Rect = @import("metrics.zig").Rect;
+    const Screen = struct {
+        hint: []const u8,
+
+        pub fn run(screen: @This(), ctx: *Context) Error!void {
+            const id = try element.box_begin(ctx, @src(), .{
+                .tag = "owner",
+                .width = .{ .fixed = 30 },
+                .height = .{ .fixed = 20 },
+            });
+            defer ctx.close();
+            try request_with(ctx, id, screen.hint, .{
+                .shortcut = .{ .codepoint = 'c', .mods = .{ .super = true } },
+                .notation = .mac,
+            });
+        }
+    };
+    const cases = [_]struct { width: f32, hint: []const u8, show_shortcut: bool }{
+        .{ .width = 320, .hint = "Copy selection", .show_shortcut = true },
+        .{ .width = 320, .hint = "Copy selection\nFrom this pane", .show_shortcut = true },
+        .{ .width = 74, .hint = "Copy", .show_shortcut = false },
+    };
+    for ([_]f32{ 1, 2 }) |density| for (cases) |case| {
+        const ctx = try Context.create(testing.allocator, .{});
+        defer ctx.destroy(testing.allocator);
+        const gpa = testing.allocator;
+        const Metrics = @import("metrics.zig").Metrics;
+        const size: @import("metrics.zig").Size = .{ .width = case.width, .height = 120 };
+        var t: @import("testing.zig").Testing = .init(gpa, Metrics.pixels(size, 1)
+            .with_density(density));
+        defer t.deinit();
+        const screen: Screen = .{ .hint = case.hint };
+        _ = try frame_run(ctx, &t, screen);
+        try t.move_to(ctx, "owner");
+        const waiting = try frame_run(ctx, &t, screen);
+        t.clock_ms = waiting.wake_at_ms.?;
+        const frame = try frame_run(ctx, &t, screen);
+        const theme = &ctx.options.theme;
+        var card: ?Rect = null;
+        var first: ?Rect = null;
+        var second: ?Rect = null;
+        var binding: ?Rect = null;
+        for (frame.commands) |cmd| switch (cmd.kind) {
+            .rectangle => card = cmd.box,
+            .text => |ink| {
+                const bytes = frame.bytes(ink.text);
+                if (std.mem.eql(u8, bytes, "⌘C")) {
+                    try testing.expectEqual(theme.rgba(.muted), ink.color);
+                    binding = cmd.box;
+                } else if (std.mem.eql(u8, bytes, "From this pane")) {
+                    second = cmd.box;
+                } else {
+                    const end = std.mem.findScalar(u8, case.hint, '\n') orelse case.hint.len;
+                    try testing.expectEqualStrings(case.hint[0..end], bytes);
+                    try testing.expectEqual(theme.rgba(.strong), ink.color);
+                    first = cmd.box;
+                }
+            },
+            .border => {},
+            else => return error.UnexpectedTooltipCommand,
+        };
+        const bubble = card orelse return error.MissingTooltip;
+        const label = first orelse return error.MissingTooltipLabel;
+        try testing.expect(bubble.x + bubble.width <= case.width - frame.metrics.gap(.sm));
+        try testing.expectEqual(case.show_shortcut, binding != null);
+        if (binding) |key| {
+            try testing.expect(key.x >= label.x + label.width + frame.metrics.gap(.lg));
+            const pad: f32 = @floatFromInt(element.box_padding(&frame.metrics, .md, .thin));
+            try testing.expect(key.x + key.width <= bubble.x + bubble.width - pad);
+            if (second) |line| {
+                try testing.expect(line.y > label.y);
+                try testing.expect(key.x >= line.x + line.width + frame.metrics.gap(.lg));
+                try testing.expectEqual((label.center().y + line.center().y) / 2, key.center().y);
+            } else try testing.expectEqual(label.center().y, key.center().y);
+        }
+    };
 }

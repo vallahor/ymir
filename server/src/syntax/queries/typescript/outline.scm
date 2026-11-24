@@ -1,0 +1,12 @@
+(function_declaration name: (identifier) @name) @item
+(generator_function_declaration name: (identifier) @name) @item
+(class_declaration name: (type_identifier) @name) @item
+(interface_declaration name: (type_identifier) @name) @item
+(type_alias_declaration name: (type_identifier) @name) @item
+(enum_declaration name: (identifier) @name) @item
+(internal_module name: (_) @name) @item
+(method_definition name: (_) @name) @item
+(method_signature name: (_) @name) @item
+(public_field_definition name: (_) @name) @item
+(property_signature name: (_) @name) @item
+(variable_declarator name: (identifier) @name) @item

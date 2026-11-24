@@ -8,6 +8,7 @@ pub const app = @import("app.zig");
 pub const sidebar = @import("sidebar.zig");
 pub const timeline_view = @import("timeline_view.zig");
 pub const markdown = @import("markdown.zig");
+pub const ProviderUsage = @import("ProviderUsage.zig");
 pub const status = @import("status.zig");
 pub const rich_block = @import("rich_block.zig");
 pub const rich_block_view = @import("rich_block_view.zig");
@@ -16,6 +17,8 @@ pub const queue_link = @import("queue_link.zig");
 pub const composer = @import("composer.zig");
 pub const grammar_card = @import("grammar_card.zig");
 pub const diff_view = @import("diff_view.zig");
+pub const github = @import("github.zig");
+pub const GitHubSource = @import("GitHubSource.zig");
 pub const toasts = @import("toasts.zig");
 pub const card = @import("card.zig");
 pub const state = @import("state.zig");
@@ -40,6 +43,7 @@ test {
     _ = @import("drag_test.zig");
     _ = @import("host_test.zig");
     _ = @import("link_test.zig");
+    _ = @import("reconnect_test.zig");
     _ = @import("queue_test.zig");
     _ = @import("popup_test.zig");
     _ = @import("status.zig");
@@ -64,4 +68,5 @@ test {
     _ = @import("binding_test.zig");
     _ = @import("sidebar_plan_test.zig");
     _ = @import("workers_test.zig");
+    _ = @import("pull_requests_test.zig");
 }

@@ -4,13 +4,14 @@ const std = @import("std");
 pub const DEFAULT = "{ctx} {tokens} {cost} {fill} {more} {fill} {usage}";
 pub const BYTES_MAX = @import("state.zig").STATUS_FORMAT_MAX;
 
-pub const Kind = enum(u8) { text, space, separator, ctx, tokens, cost, more, usage, fill };
+pub const Kind = enum(u8) { text, space, separator, ctx, tokens, cost, more, usage, skills, fill };
 const fields: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "ctx", .ctx },
     .{ "tokens", .tokens },
     .{ "cost", .cost },
     .{ "more", .more },
     .{ "usage", .usage },
+    .{ "skills", .skills },
     .{ "fill", .fill },
 });
 

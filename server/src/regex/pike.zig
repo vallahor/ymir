@@ -24,6 +24,8 @@ const NONE: u32 = std.math.maxInt(u32);
 pub const Flags = struct {
     case_insensitive: bool = false,
     ignore_whitespace: bool = false,
+    /// Treat a hash outside parentheses as a comment. Grep uses literal hashes.
+    hash_comments: bool = true,
     unicode: bool = true,
 };
 
@@ -111,6 +113,7 @@ const Token = struct { kind: TokenKind, text: []const u8 = "", pos: usize = 0 };
 
 const Tokenizer = struct {
     ignore_whitespace: bool,
+    hash_comments: bool = true,
     /// The pattern: an input slice that lives for the compile (skill rule 4).
     src: []const u8,
     ch: i32 = -1,
@@ -333,7 +336,7 @@ fn scan_token(t: *Tokenizer) ScanError!Token {
                         else => {},
                     }
                 }
-                if (t.ch == '#' and t.paren_depth == 0) {
+                if (t.hash_comments and t.ch == '#' and t.paren_depth == 0) {
                     try scan_comment(t);
                     continue;
                 }
@@ -791,7 +794,12 @@ fn parse(b: *Builder, str: []const u8) ParseError!u32 {
     if (str.len == 0) return add(b, .{ .tag = .group });
     // about a node per pattern byte: no growth of the node arrays on the way
     try b.nodes.ensureTotalCapacity(b.arena, str.len + 8);
-    b.t = .{ .ignore_whitespace = b.flags.ignore_whitespace, .src = str, .advance_pending = true };
+    b.t = .{
+        .ignore_whitespace = b.flags.ignore_whitespace,
+        .hash_comments = b.flags.hash_comments,
+        .src = str,
+        .advance_pending = true,
+    };
     b.cur = scan(&b.t);
     if (b.cur.kind == .invalid) return error.BadRegex;
     return parse_expression(b, 0);

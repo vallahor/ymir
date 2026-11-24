@@ -115,16 +115,21 @@ pub fn build(b: *std.Build) void {
         );
         module.addImport("ymir_plugin_h", plugin_header);
     }
-    // The terminal model of the script library's pty.spawn (server/src/lua/script_pty.zig): the
-    // terminal core of Ghostty, as the TUI uses it. POSIX only, as the TUI.
+    const pty = b.createModule(.{
+        .root_source_file = b.path("shared/pty.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     if (target.result.os.tag != .windows) {
         const ghostty = b.dependency("ghostty", .{
             .target = target,
             .optimize = optimize,
             .simd = false,
         });
-        for (modules) |module| module.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
     }
+    for (modules) |module| module.addImport("pty", pty);
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
     conformance_server.addOptions("test_options", no_fixture_options);
@@ -172,6 +177,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     fixture_options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
+    const provider_fixture = b.addLibrary(.{
+        .name = "provider_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/provider_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymir_plugin_h", .module = plugin_header }},
+        }),
+    });
+    fixture_options.addOptionPath("provider_fixture", provider_fixture.getEmittedBin());
     const hello_c = b.addLibrary(.{
         .name = "hello_c",
         .linkage = .dynamic,
@@ -344,6 +360,7 @@ pub fn build(b: *std.Build) void {
         state_paths,
         safe_root,
         native_subscription,
+        pty,
     );
 }
 
@@ -365,6 +382,7 @@ fn add_ui(
     state_paths: *std.Build.Module,
     safe_root: *std.Build.Module,
     native_subscription: *std.Build.Module,
+    pty: *std.Build.Module,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -466,7 +484,18 @@ fn add_ui(
     const state_tests = b.addTest(.{ .root_module = state_store, .filters = test_filters });
     ui_test.dependOn(&b.addRunArtifact(state_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = state_store }).step);
-    add_gui(b, target, optimize, test_filters, ui_test, check, ui_modules, server_exe, state_store);
+    add_gui(
+        b,
+        target,
+        optimize,
+        test_filters,
+        ui_test,
+        check,
+        ui_modules,
+        server_exe,
+        state_store,
+        pty,
+    );
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
@@ -605,6 +634,7 @@ fn add_gui(
     modules: UiModules,
     server_exe: *std.Build.Step.Compile,
     state_store: *std.Build.Module,
+    pty: *std.Build.Module,
 ) void {
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
     const gui_step = b.step("gui", gui_text);
@@ -694,6 +724,12 @@ fn add_gui(
     const gui_test = b.addTest(.{ .root_module = gui, .filters = test_filters });
     ui_test.dependOn(&b.addRunArtifact(gui_test).step);
     check.dependOn(&b.addTest(.{ .root_module = gui }).step);
+    const project_paths = b.createModule(.{
+        .root_source_file = b.path("server/src/search/confine.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     const main_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("ui/gui/main.zig"),
         .target = target,
@@ -702,12 +738,28 @@ fn add_gui(
         .imports = &.{
             .{ .name = "gui", .module = gui },
             .{ .name = "state_store", .module = state_store },
+            .{ .name = "project_paths", .module = project_paths },
+            .{ .name = "pty", .module = pty },
             .{ .name = "ymui", .module = modules.ymui },
             .{ .name = "ymir_app", .module = modules.app },
             .{ .name = "ymir_client", .module = modules.client },
             .{ .name = "sdl", .module = sdl },
         },
     };
+    var terminal_options = main_options;
+    terminal_options.root_source_file = b.path("ui/gui/TerminalRuntime.zig");
+    const terminal_tests = b.addTest(.{
+        .root_module = b.createModule(terminal_options),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(terminal_tests).step);
+    var skill_options = main_options;
+    skill_options.root_source_file = b.path("ui/gui/skill_install.zig");
+    const skill_tests = b.addTest(.{
+        .root_module = b.createModule(skill_options),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(skill_tests).step);
     // Exercise SDL event translation and the app together without a window or a host.
     var drop_options = main_options;
     drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");
@@ -921,6 +973,7 @@ const FIXTURE_NAMES = [_][]const u8{
     "fake_mcp",
     "fake_claude",
     "custom_wire_native",
+    "provider_fixture",
     "hello_c",
     "fake_fff",
     "fake_rg",
@@ -943,6 +996,7 @@ const BuiltinGrammar = struct {
     src: []const u8,
     scanner: bool,
     local_highlights: ?[]const u8 = null,
+    local_root: ?[]const u8 = null,
 };
 
 /// The default highlight query: `queries/highlights.scm` of its package,
@@ -966,6 +1020,18 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
     .{ .dependency = "grammar_php", .src = "php/src", .scanner = true },
     .{ .dependency = "grammar_zig", .src = "src", .scanner = false },
     .{ .dependency = "grammar_yaml", .src = "src", .scanner = true },
+    .{
+        .dependency = "grammar_javascript",
+        .src = "src",
+        .scanner = true,
+        .local_root = "server/vendor/tree_sitter/javascript",
+    },
+    .{
+        .dependency = "grammar_typescript",
+        .src = "typescript/src",
+        .scanner = true,
+        .local_root = "server/vendor/tree_sitter/typescript",
+    },
 };
 
 /// The tree-sitter runtime (`src/lib.c` of the published 0.27.1 crate, without
@@ -987,21 +1053,24 @@ fn link_tree_sitter(
     for (modules) |module| module.linkLibrary(library);
     // One library per grammar: each one includes its own `tree_sitter/*.h` from its source folder.
     for (BUILTIN_GRAMMARS) |grammar| {
-        const source = b.dependency(grammar.dependency, .{});
+        const source = if (grammar.local_root) |root|
+            b.path(root)
+        else
+            b.dependency(grammar.dependency, .{}).path("");
         const grammar_library = c_library(b, target, grammar.dependency);
-        grammar_library.root_module.addIncludePath(source.path(grammar.src));
+        grammar_library.root_module.addIncludePath(source.path(b, grammar.src));
         grammar_library.root_module.addCSourceFile(.{
-            .file = source.path(b.fmt("{s}/parser.c", .{grammar.src})),
+            .file = source.path(b, b.fmt("{s}/parser.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
         if (grammar.scanner) grammar_library.root_module.addCSourceFile(.{
-            .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
+            .file = source.path(b, b.fmt("{s}/scanner.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
         const highlights = if (grammar.local_highlights) |path|
             b.path(path)
         else
-            source.path(HIGHLIGHTS_PATH);
+            source.path(b, HIGHLIGHTS_PATH);
         for (modules) |module| {
             module.linkLibrary(grammar_library);
             module.addAnonymousImport(b.fmt("{s}_highlights", .{grammar.dependency}), .{

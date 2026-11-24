@@ -55,7 +55,7 @@ pub const ButtonOptions = struct {
     icon: command.Icon = .none,
     /// The icon after the text.
     trailing_icon: command.Icon = .none,
-    /// The disabled look with a spinner in place of the leading icon; it does not fire.
+    /// A spinner replaces the leading icon. Loading does not fire.
     loading: bool = false,
     /// The chosen look (a pressed toolbar button).
     on: bool = false,
@@ -83,7 +83,9 @@ pub fn button(
         .tab_index = options.tab_index,
     });
     const id = hit.id;
-    const states = hit.states(options.on, inert);
+    // A loading danger button keeps its normal tint. It is still disabled for input.
+    const disabled_look = options.disabled or (options.loading and options.variant != .danger);
+    const states = hit.states(options.on, disabled_look);
     const resolved = try element.resolve_hover(ctx, src, id, options.variant.style(), states);
     try element.styled_open(ctx, id, resolved, frame_options(ctx, .{
         .size = options.size,
@@ -98,6 +100,7 @@ pub fn button(
         _ = try element.label(ctx, src, face.glyph, .{
             .key = .{ .text = "leading" },
             .color = resolved.text(),
+            .opacity = resolved.look.text_opacity,
             .icon = .loader_circle,
             .rotation = face.rotation,
             .icon_size = icon_size,
@@ -107,6 +110,7 @@ pub fn button(
         _ = try element.label(ctx, src, options.icon.glyph(), .{
             .key = .{ .text = "leading" },
             .color = resolved.text(),
+            .opacity = resolved.look.text_opacity,
             .icon = options.icon,
             .icon_size = icon_size,
             .wrap = .none,
@@ -116,6 +120,7 @@ pub fn button(
     if (options.variant == .link and hit.hovered) mods.underline = true;
     _ = try element.label(ctx, src, text, .{
         .color = resolved.text(),
+        .opacity = resolved.look.text_opacity,
         .mods = mods,
         .wrap = .none,
     });
@@ -123,6 +128,7 @@ pub fn button(
         _ = try element.label(ctx, src, options.trailing_icon.glyph(), .{
             .key = .{ .text = "trailing" },
             .color = resolved.text(),
+            .opacity = resolved.look.text_opacity,
             .icon = options.trailing_icon,
             .icon_size = icon_size,
             .wrap = .none,
@@ -176,6 +182,7 @@ pub fn icon_only(
     try tooltip.request(ctx, id, options.tooltip_text, .below);
     _ = try element.label(ctx, src, icon.glyph(), .{
         .color = resolved.text(),
+        .opacity = resolved.look.text_opacity,
         .mods = resolved.focus_mark(&ctx.metrics),
         .icon = icon,
         .icon_size = progress.icon_size_of(options.size),

@@ -101,6 +101,96 @@ const Harness = struct {
     }
 };
 
+const Textarea = struct {
+    buffer: *text_input.TextBuffer,
+    wrap_width: ?f32 = null,
+    lines: text_input.AutoGrow = .{ .min_lines = 2, .max_lines = 4 },
+
+    pub fn run(screen: Textarea, ctx: *Context) Error!void {
+        _ = try text_input.textarea(ctx, @src(), screen.buffer, .{
+            .input = .{
+                .tag = "textarea",
+                .wrap_width = screen.wrap_width,
+                .width = .{ .fixed = ctx.metrics.line * 12 },
+                .focus = true,
+            },
+            .auto_grow = screen.lines,
+            .counter = .{ .limit = 4 },
+        });
+    }
+};
+
+fn textarea_height(ctx: *const Context) !f32 {
+    const id = ctx.find_tag("textarea") orelse return error.TextareaNotFound;
+    const box = ctx.box_of(id) orelse return error.TextareaNotFound;
+    return box.height;
+}
+
+fn textarea_text(frame: *const @import("command.zig").Frame, label: []const u8) ?u8 {
+    for (frame.commands) |item| {
+        if (item.kind != .text) continue;
+        if (std.mem.eql(u8, label, frame.bytes(item.kind.text.text))) return item.kind.text.color.r;
+    }
+    return null;
+}
+
+test "ymui textarea: hard rows grow to the cap and shrink after deletion" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, .cells(40, 16));
+    defer view.deinit();
+    var storage: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    const screen: Textarea = .{ .buffer = &buffer };
+    _ = try view.settle(ctx, screen);
+    const minimum = try textarea_height(ctx);
+    try buffer.set("a\nb\nc");
+    _ = try view.settle(ctx, screen);
+    try testing.expectEqual(minimum + 1, try textarea_height(ctx));
+    try buffer.set("a\nb\nc\nd\ne");
+    const overflow = try renderer.run_frame(ctx, &view, screen);
+    try testing.expectEqual(minimum + 2, try textarea_height(ctx));
+    try testing.expectEqual(null, textarea_text(&overflow, "a"));
+    try testing.expect(textarea_text(&overflow, "e") != null);
+    try view.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = 'a',
+        .mods = .{ .ctrl = true },
+    } });
+    try view.push(.{ .key = .{ .code = .backspace } });
+    const cleared = try renderer.run_frame(ctx, &view, screen);
+    try testing.expectEqualStrings("", buffer.text());
+    try testing.expectEqual(minimum, try textarea_height(ctx));
+    try testing.expect(textarea_text(&cleared, "0 / 4") != null);
+}
+
+test "ymui textarea: wrapped rows fit the width and count Unicode code points" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var view: Testing = .init(gpa, .pixels(.{ .width = 480, .height = 320 }, 2));
+    defer view.deinit();
+    var storage: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    var screen: Textarea = .{ .buffer = &buffer, .wrap_width = 16 };
+    try buffer.set("éééé");
+    const before = try renderer.run_frame(ctx, &view, screen);
+    const initial = try textarea_height(ctx);
+    const at_limit = textarea_text(&before, "4 / 4") orelse return error.CounterNotFound;
+    try view.type_char('é');
+    const after = try renderer.run_frame(ctx, &view, screen);
+    const over_limit = textarea_text(&after, "5 / 4") orelse return error.CounterNotFound;
+    try testing.expect(at_limit != over_limit);
+    const grown = try textarea_height(ctx);
+    try testing.expect(grown > initial);
+    try buffer.set("éééééééééé");
+    _ = try view.settle(ctx, screen);
+    try testing.expectApproxEqAbs(grown + (grown - initial), try textarea_height(ctx), 0.01);
+    screen.wrap_width = 80;
+    _ = try view.settle(ctx, screen);
+    try testing.expectEqual(initial, try textarea_height(ctx));
+    try testing.expectEqualStrings("éééééééééé", buffer.text());
+}
+
 const Case = struct {
     caret: u32,
     code: KeyCode,
@@ -397,7 +487,7 @@ test "ymui field: a disabled input with text settles" {
     try testing.expectEqual(null, frame.refresh);
 }
 
-test "ymui field: two densities preserve the inset, frame, placeholder and IME anchor" {
+test "ymui field: the side inset scales without moving the vertical inset or IME anchor" {
     const Screen = struct {
         focused: bool,
         buffer: *text_input.TextBuffer,
@@ -443,7 +533,7 @@ test "ymui field: two densities preserve the inset, frame, placeholder and IME a
             .text => |ink| {
                 try testing.expectEqualStrings("Hint", rest.bytes(ink.text));
                 try testing.expectEqual(theme.rgba(.faint_text), ink.color);
-                try testing.expectEqual(6, (cmd.box.x - box.x) * density);
+                try testing.expectEqual(6 * density, (cmd.box.x - box.x) * density);
                 try testing.expectEqual(6, (cmd.box.y - box.y) * density);
                 label_count += 1;
             },
@@ -465,4 +555,234 @@ test "ymui field: two densities preserve the inset, frame, placeholder and IME a
         };
         try testing.expectEqual(1, ring_count);
     }
+}
+const InputProbe = struct {
+    buffer: *text_input.TextBuffer,
+    result: *text_input.InputResult,
+    options: text_input.InputOptions,
+    apply: ?text_input.InputResult.Change = null,
+
+    pub fn run(probe: InputProbe, ctx: *Context) Error!void {
+        probe.result.* = try text_input.text_input(ctx, @src(), probe.buffer, probe.options);
+        if (probe.apply) |change| {
+            try probe.result.apply(ctx, probe.buffer, probe.options, change);
+        }
+    }
+};
+
+fn contains_text(setup: *Testing, text: []const u8) bool {
+    return std.mem.find(u8, setup.recorded(), text) != null;
+}
+
+fn control_key(setup: *Testing, codepoint: u21) !void {
+    try setup.push(.{ .key = .{
+        .code = .codepoint,
+        .codepoint = codepoint,
+        .mods = .{ .ctrl = true },
+    } });
+}
+
+test "ymui text: password masks Unicode, uses mask columns and does not copy or cut" {
+    const Metrics = @import("metrics.zig").Metrics;
+    const logical: Metrics = .pixels(.{ .width = 320, .height = 100 }, 1);
+    for ([_]Metrics{ .cells(48, 8), logical, logical.with_density(2) }) |frame_metrics| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, frame_metrics);
+        defer setup.deinit();
+        var storage: [64]u8 = undefined;
+        var buffer: text_input.TextBuffer = .init(&storage);
+        const password = "aé界z";
+        try buffer.set(password);
+        var result: text_input.InputResult = undefined;
+        const probe: InputProbe = .{
+            .buffer = &buffer,
+            .result = &result,
+            .options = .{ .tag = "masked", .presentation = .password, .focus = true },
+        };
+        _ = try setup.settle(ctx, probe);
+        const frame = try renderer.run_frame(ctx, &setup, probe);
+        try testing.expect(!contains_text(&setup, password));
+        try testing.expect(contains_text(&setup, "••••"));
+        try testing.expectEqual(null, ctx.find_tag("input_reveal"));
+        const field = ctx.box_of(result.id).?;
+        const caret = frame.extras.caret.?.box;
+        const unit = setup.measure_text(.ui, "•").width;
+        const pointer = @import("metrics.zig").Point{
+            .x = caret.x - 2 * unit + 0.1,
+            .y = field.center().y,
+        };
+        try setup.click(pointer);
+        _ = try renderer.run_frame(ctx, &setup, probe);
+        try testing.expectEqual("aé".len, result.caret);
+        try control_key(&setup, 'a');
+        try control_key(&setup, 'c');
+        try control_key(&setup, 'x');
+        const after = try renderer.run_frame(ctx, &setup, probe);
+        try testing.expectEqual(null, after.extras.clipboard);
+        try testing.expectEqualStrings(password, buffer.text());
+        const pending = "文字";
+        const span = try setup.script.events.append_text(gpa, pending);
+        try setup.push(.{ .compose = .{ .text = span, .cursor = pending.len } });
+        _ = try renderer.run_frame(ctx, &setup, probe);
+        try testing.expect(!contains_text(&setup, pending));
+        try testing.expect(contains_text(&setup, "\"••\""));
+        try testing.expectEqualStrings(password, buffer.text());
+    }
+}
+
+test "ymui text: a password field scales both side insets" {
+    const Metrics = @import("metrics.zig").Metrics;
+    const logical: Metrics = .pixels(.{ .width = 320, .height = 100 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var storage: [16]u8 = undefined;
+        var buffer: text_input.TextBuffer = .init(&storage);
+        try buffer.set("sample");
+        var result: text_input.InputResult = undefined;
+        const probe: InputProbe = .{
+            .buffer = &buffer,
+            .result = &result,
+            .options = .{ .width = .fit, .presentation = .password },
+        };
+        _ = try setup.settle(ctx, probe);
+        const frame = try renderer.run_frame(ctx, &setup, probe);
+        const border = for (frame.commands) |item| {
+            if (item.kind == .border) break item.box;
+        } else return error.FieldBorderNotFound;
+        const value = for (frame.commands) |item| {
+            if (item.kind == .text) break item.box;
+        } else return error.PasswordMaskNotFound;
+        const left = (value.x - border.x) * density;
+        const right = (border.x + border.width - value.x - value.width) * density;
+        try testing.expectEqual(6 * density, left);
+        try testing.expectApproxEqAbs(6 * density, right, 0.01);
+    }
+}
+
+test "ymui text: Reveal and Clear take effect in the frame that activates them" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 8));
+    defer setup.deinit();
+    var storage: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    try buffer.set("test value");
+    var result: text_input.InputResult = undefined;
+    var probe: InputProbe = .{
+        .buffer = &buffer,
+        .result = &result,
+        .options = .{
+            .tag = "masked",
+            .placeholder = "Password",
+            .presentation = .password_with_reveal,
+            .clear_button = true,
+        },
+    };
+    _ = try setup.settle(ctx, probe);
+    try setup.press_key(.tab, .none);
+    _ = try setup.settle(ctx, probe);
+    try testing.expect(result.focused);
+    try setup.press_key(.tab, .none);
+    _ = try setup.settle(ctx, probe);
+    try testing.expectEqual(ctx.find_tag("input_reveal").?, ctx.focus);
+    try setup.press_key(.enter, .none);
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expect(contains_text(&setup, "test value"));
+    try testing.expect(!result.changed);
+    try setup.click_tag(ctx, "input_reveal");
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expect(!contains_text(&setup, "test value"));
+    try testing.expect(contains_text(&setup, "••••••••••"));
+    probe.options.disabled = true;
+    _ = try setup.settle(ctx, probe);
+    try setup.click_tag(ctx, "input_clear");
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("test value", buffer.text());
+    probe.options.disabled = false;
+    _ = try setup.settle(ctx, probe);
+    try setup.click_tag(ctx, "input_clear");
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("", buffer.text());
+    try testing.expectEqual(null, ctx.find_tag("input_clear"));
+    try testing.expect(result.changed);
+    try testing.expect(result.focused);
+    try testing.expectEqual(0, result.caret);
+    try testing.expectEqual(0, result.anchor);
+}
+
+test "ymui text: read-only fields navigate and copy, but reject edit commands" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 8));
+    defer setup.deinit();
+    var storage: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    try buffer.set("read only");
+    var result: text_input.InputResult = undefined;
+    var probe: InputProbe = .{
+        .buffer = &buffer,
+        .result = &result,
+        .options = .{ .focus = true, .read_only = true, .clear_button = true, .escape = .clear },
+    };
+    _ = try setup.settle(ctx, probe);
+    try testing.expectEqual(null, ctx.find_tag("input_clear"));
+    try setup.press_key(.left, .{ .shift = true });
+    try control_key(&setup, 'c');
+    const copied = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("y", copied.bytes(copied.extras.clipboard.?));
+    try testing.expectEqual(buffer.len - 1, result.caret);
+    try testing.expectEqual(buffer.len, result.anchor);
+    try setup.press_key(.delete, .none);
+    try setup.press_key(.backspace, .none);
+    try setup.type_char('w');
+    try setup.paste("paste attempt");
+    try control_key(&setup, 'x');
+    try control_key(&setup, 'z');
+    try setup.press_key(.escape, .none);
+    probe.apply = .{ .replace_selection = "menu attempt" };
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("read only", buffer.text());
+    try testing.expect(!result.changed);
+    try testing.expectEqual(result.anchor, result.caret);
+    probe.apply = .clear;
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("read only", buffer.text());
+}
+
+test "ymui text: Escape clears only when enabled and Clear can be undone" {
+    const ctx = try Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 8));
+    defer setup.deinit();
+    var storage: [64]u8 = undefined;
+    var buffer: text_input.TextBuffer = .init(&storage);
+    try buffer.set("ordinary text");
+    var result: text_input.InputResult = undefined;
+    var undo: text_input.Undo = .{};
+    try undo.reserve(gpa);
+    defer undo.deinit(gpa);
+    var probe: InputProbe = .{
+        .buffer = &buffer,
+        .result = &result,
+        .options = .{ .focus = true, .undo = &undo },
+    };
+    _ = try setup.settle(ctx, probe);
+    try testing.expectEqual(null, ctx.find_tag("input_clear"));
+    try control_key(&setup, 'a');
+    try setup.press_key(.escape, .none);
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("ordinary text", buffer.text());
+    try testing.expectEqual(result.anchor, result.caret);
+    probe.options.escape = .clear;
+    try setup.press_key(.escape, .none);
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("", buffer.text());
+    try testing.expect(result.changed);
+    try control_key(&setup, 'z');
+    _ = try renderer.run_frame(ctx, &setup, probe);
+    try testing.expectEqualStrings("ordinary text", buffer.text());
 }

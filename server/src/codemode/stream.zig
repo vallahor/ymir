@@ -34,6 +34,7 @@ const checks_config = @import("checks_config.zig");
 const resume_module = @import("resume.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const cap = @import("../harness/cap.zig");
+const seam = @import("../runner/agent.zig");
 
 const Catalog = catalog_module.Catalog;
 
@@ -54,6 +55,8 @@ stop: std.atomic.Value(bool) = .init(false),
 
 // `on` mode: the run thread and what it shares with the thread that feeds the deltas.
 thread: ?std.Thread = null,
+started_at: std.Io.Timestamp = .zero,
+run_ms: i64 = 0,
 /// The start of `code`, reserved at its full size: the parser keeps pointers into it.
 run_text: [*]const u8 = undefined,
 /// The bytes of one delta before they go to `code`.
@@ -64,6 +67,8 @@ changed: std.Io.Condition = .init,
 published: u32 = 0,
 /// No more bytes come.
 ended: bool = false,
+/// The final arguments replaced this stream or the answer was cut.
+cut: bool = false,
 /// The run thread returned.
 finished: bool = false,
 /// The run's texts, until `destroy`.
@@ -71,6 +76,8 @@ run_memory: std.heap.ArenaAllocator,
 run: codemode.Streamed = undefined,
 /// The run ran out of memory.
 run_failed: bool = false,
+/// Only the run thread checks policy or changes this flag.
+approval_denied: bool = false,
 /// The calls of the run as its observer saw them, in `run_memory`: the call's items at its
 /// end. Only the run thread writes them; the run's call limit bounds their count.
 recorded: std.ArrayList(Recorded) = .empty,
@@ -120,7 +127,11 @@ pub const Probe = struct {
 /// What a stream starts with.
 pub const Config = struct {
     mode: Mode = .reads,
-    gate: ?codemode.Gate = null,
+    gate: seam.Gate = .none,
+    /// The outer call owns the approval request. Its id lives until the stream is destroyed.
+    call_id: []const u8 = "",
+    approval: ?seam.ApprovalWait = null,
+    steered: ?*const std.atomic.Value(bool) = null,
     /// The one check of the held statements before they run (`on` mode).
     prerun: ?codemode.Prerun = null,
     /// Null: no policy layer.
@@ -156,7 +167,7 @@ pub const Decoder = struct {
     held: [ESCAPE_MAX]u8 = undefined,
     held_len: u32 = 0,
 
-    pub const State = enum { object, key, key_text, colon, value, code, done, declined };
+    pub const State = enum { object, key, key_text, colon, value, code, after_code, tail, done, declined };
 
     /// Decodes `bytes` and appends the script text to `out`. A shape that is not
     /// `{"code":"...` ends in `.declined`; the end of the string in `.done`.
@@ -169,7 +180,7 @@ pub const Decoder = struct {
         var index: usize = 0;
         while (index < bytes.len) {
             switch (decoder.state) {
-                .done, .declined => return,
+                .done, .tail, .declined => return,
                 .code => {
                     index = try decoder.code_bytes(gpa, out, bytes, index);
                     continue;
@@ -197,7 +208,13 @@ pub const Decoder = struct {
                 .colon => decoder.state =
                     if (space) .colon else if (c == ':') .value else .declined,
                 .value => decoder.state = if (space) .value else if (c == '"') .code else .declined,
-                .code, .done, .declined => unreachable,
+                .after_code => decoder.state = if (space) .after_code else switch (c) {
+                    '}' => .done,
+                    // The final argument check validates any members after code.
+                    ',' => .tail,
+                    else => .declined,
+                },
+                .code, .done, .tail, .declined => unreachable,
             }
         }
     }
@@ -239,8 +256,8 @@ pub const Decoder = struct {
         while (index < bytes.len) {
             const c = bytes[index];
             if (c == '"') {
-                decoder.state = .done;
-                return bytes.len;
+                decoder.state = .after_code;
+                return index + 1;
             }
             if (c != '\\') {
                 const plain_end = std.mem.findAnyPos(u8, bytes, index, "\"\\") orelse bytes.len;
@@ -350,6 +367,7 @@ pub fn create(
 fn start_run(stream: *Stream) Allocator.Error!void {
     try stream.code.ensureTotalCapacityPrecise(stream.gpa, codemode.SOURCE_MAX);
     stream.run_text = stream.code.items.ptr;
+    stream.started_at = .now(stream.io, .awake);
     stream.thread = std.Thread.spawn(.{}, run_main, .{stream}) catch {
         // No thread: the script runs whole at the end, its reads early.
         stream.config.mode = .reads;
@@ -378,19 +396,15 @@ pub fn destroy(stream: *Stream) void {
 pub fn finish(
     stream: *Stream,
     arena: Allocator,
-    code: []const u8,
+    code: ?[]const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!?codemode.Result {
     assert(stream.config.mode == .on);
-    const thread = stream.thread.?;
-    const same = stream.decoder.state == .done and std.mem.eql(u8, stream.code.items, code);
-    stream.end_run(!same);
-    stream.wait_run(stop);
-    thread.join();
-    stream.thread = null;
+    const same = if (code) |source| stream.matches(source) else false;
+    stream.join(same, stop);
     if (stream.run_failed) return error.OutOfMemory;
-    if (!same and stream.run.end.statements == 0) return null;
-    if (same and try codemode.repairs_streamed(&stream.run, stream.gpa, arena, code)) return null;
+    if (!same and !codemode.stream_has_effects(&stream.run)) return null;
+    if (same and try codemode.repairs_streamed(&stream.run, stream.gpa, arena, code.?)) return null;
     const result = try codemode.stream_report(&stream.run, arena, stream.code.items);
     // Some texts of the report are the run's own: they go with the stream.
     const nested = try arena.alloc(codemode.Nested, result.nested.len);
@@ -401,6 +415,10 @@ pub fn finish(
         .failed = call.failed,
         .refused = call.refused,
         .structured = call.structured,
+        .number = call.number,
+        .patch = try arena.dupe(u8, call.patch),
+        .patch_omitted = call.patch_omitted,
+        .created_plan = call.created_plan,
     };
     return .{
         .text = try arena.dupe(u8, result.text),
@@ -408,6 +426,34 @@ pub fn finish(
         .failed = result.failed,
         .nested = nested,
     };
+}
+
+pub fn matches(stream: *const Stream, code: []const u8) bool {
+    if (stream.cut) return false;
+    return switch (stream.decoder.state) {
+        .done, .tail => std.mem.eql(u8, stream.code.items, code),
+        else => false,
+    };
+}
+
+/// At the provider boundary, release the held statements and wait for the run.
+pub fn join(stream: *Stream, same: bool, stop: *const std.atomic.Value(bool)) void {
+    const thread = stream.thread orelse return;
+    if (same and !stop.load(.acquire)) {
+        stream.mutex.lockUncancelable(stream.io);
+        if (!resume_module.is_resume(stream.code.items)) {
+            stream.published = @intCast(stream.code.items.len);
+        }
+        stream.ended = true;
+        stream.changed.broadcast(stream.io);
+        stream.mutex.unlock(stream.io);
+    } else {
+        stream.cut = true;
+        stream.end_run(true);
+    }
+    stream.wait_run(stop);
+    thread.join();
+    stream.thread = null;
 }
 
 fn wait_run(stream: *Stream, stop: *const std.atomic.Value(bool)) void {
@@ -437,6 +483,33 @@ fn end_run(stream: *Stream, stop_run: bool) void {
     stream.changed.broadcast(io);
 }
 
+fn check_gate(
+    context: *anyopaque,
+    arena: Allocator,
+    name: []const u8,
+    args_json: []const u8,
+) Allocator.Error![]const u8 {
+    const stream: *Stream = @ptrCast(@alignCast(context));
+    const call: seam.ToolCall = .{
+        .id = stream.config.call_id,
+        .name = name,
+        .args = args_json,
+        .stop = &stream.stop,
+    };
+    if (stream.config.gate.allows_early(call)) return "";
+    // A check that can ask must not block or publish an approval during the answer.
+    stream.mutex.lockUncancelable(stream.io);
+    while (!stream.ended) stream.changed.waitUncancelable(stream.io, &stream.mutex);
+    stream.mutex.unlock(stream.io);
+    if (stream.stop.load(.acquire)) return "interrupted";
+    return stream.config.gate.nested_refusal(
+        arena,
+        call,
+        stream.config.approval,
+        &stream.approval_denied,
+    );
+}
+
 fn run_main(stream: *Stream) void {
     const source: Lexer.Source = .{ .context = stream, .more = more };
     const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
@@ -447,10 +520,11 @@ fn run_main(stream: *Stream) void {
     };
     const options: codemode.Options = .{
         .stop = &stream.stop,
+        .steered = stream.config.steered,
         .observer = observer,
         .io = stream.io,
         .prerun = stream.config.prerun,
-        .gate = stream.config.gate,
+        .gate = .{ .context = stream, .check = check_gate },
         .coordination = stream.config.coordination,
         .checks = stream.config.checks,
         .log_dir = stream.config.log_dir,
@@ -477,6 +551,7 @@ fn run_main(stream: *Stream) void {
     const io = stream.io;
     stream.mutex.lockUncancelable(io);
     defer stream.mutex.unlock(io);
+    stream.run_ms = stream.started_at.untilNow(io, .awake).toMilliseconds();
     stream.finished = true;
     stream.changed.broadcast(io);
 }
@@ -599,6 +674,10 @@ fn drain(stream: *Stream) void {
 /// One delta of the arguments. A delta that cannot be used ends the early starts only: the
 /// call still runs whole at its end.
 pub fn feed(stream: *Stream, delta: []const u8) Allocator.Error!void {
+    errdefer {
+        stream.decoder.state = .declined;
+        stream.end_run(true);
+    }
     if (stream.decoder.state == .declined) return;
     if (stream.config.mode == .on) return stream.feed_run(delta);
     const before = stream.code.items.len;
@@ -611,7 +690,7 @@ pub fn feed(stream: *Stream, delta: []const u8) Allocator.Error!void {
     try stream.prefetch();
 }
 
-/// `on` mode: the decoded bytes go to the run at each line end and at the end of the code.
+/// `on` mode: publish complete lines early, but do not release the last batch on JSON EOF.
 fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     if (stream.decoder.state == .done) return;
     stream.pending.clearRetainingCapacity();
@@ -625,21 +704,17 @@ fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     }
     // Only this thread writes `code`, in the capacity reserved at the start: it never moves.
     stream.code.appendSliceAssumeCapacity(stream.pending.items);
-    const done = stream.decoder.state == .done;
     // Under a policy layer the statements wait for the end; their reads start early.
     if (held(stream)) try stream.prefetch();
     const line_end = if (std.mem.findScalarLast(u8, stream.code.items, '\n')) |i| i + 1 else 0;
     // A resume call waits for its whole arguments: none of it runs here (the call runs
     // whole at its end).
     const waits = resume_module.is_resume(stream.code.items);
-    const end: u32 = if (waits) stream.published else @intCast(
-        if (done) stream.code.items.len else line_end,
-    );
+    const end: u32 = if (waits) stream.published else @intCast(line_end);
     const io = stream.io;
     stream.mutex.lockUncancelable(io);
     defer stream.mutex.unlock(io);
     if (end > stream.published) stream.published = end;
-    if (done) stream.ended = true;
     stream.changed.broadcast(io);
 }
 
@@ -670,10 +745,8 @@ fn start_reads(stream: *Stream, prefix: []const u8) Allocator.Error!void {
         const tool = stream.catalog.find(call.name) orelse continue;
         if (tool.effect != .read or tool.nested_refusal != null) continue;
         if (stream.started(call.name, call.args)) continue;
-        if (stream.config.gate) |gate| {
-            const refused = try gate.check(gate.context, scratch.allocator(), call.name, call.args);
-            if (refused.len > 0) continue;
-        }
+        if (!stream.config.gate.allows_early(.{ .id = "", .name = call.name, .args = call.args }))
+            continue;
         const name = try arena.dupe(u8, tool.name);
         const args = try arena.dupe(u8, call.args);
         try stream.prefetched.ensureUnusedCapacity(arena, 1);

@@ -51,8 +51,21 @@ workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
 
-pub const Name =
-    enum { start, worker_start, plan, close, review, msg, wait, consult, query, approval };
+pub const Name = enum {
+    start,
+    worker_start,
+    plan,
+    close,
+    review,
+    msg,
+    wait,
+    consult,
+    query,
+    approval,
+    claim,
+    decisions,
+    worker,
+};
 
 const START_FIELDS = [_][]const u8{
     "task",
@@ -69,8 +82,193 @@ const START_FIELDS = [_][]const u8{
     "lessons",
 };
 
-/// Each schema comes from the struct that the call parses, so the two stay in step; strict:
-/// codemode takes a typo of a field, drops an unknown field and fails a missing required one
+const WORKER_SCHEMA =
+    "{\"properties\":{\"action\":{\"enum\":[\"start\",\"status\"," ++
+    "\"list\",\"wait\",\"steer\",\"cancel\",\"resume\",\"link\",\"monitor\"," ++
+    "\"cleanup\",\"limit\",\"model\",\"activity\",\"brief\",\"find\"," ++
+    "\"delete\",\"orphans\"],\"type\":\"string\"},\"agent\":{\"description\":\"start: ag" ++
+    "ent kind (default worker)\"," ++
+    "\"type\":\"string\"},\"display_description\":{\"description\":\"UI objective, ≤320 bytes\"," ++
+    "\"type\":\"string\"},\"policy\":{\"description\":\"start only: the worker's own pol" ++
+    "icy {\\\"rules\\\":[...]}; its deny and ask rules narrow your policy, allows are dr" ++
+    "opped\"," ++
+    "\"type\":\"object\"},\"display_title\":{\"description\":\"UI title, ≤96 bytes; no" ++
+    "t task text\"," ++
+    "\"type\":\"string\"},\"scout_skip\":{\"description\":\"start: nonempty reason why r" ++
+    "eceiver-local scout is unnecessary; mutually exclusive with scout\"," ++
+    "\"type\":\"string\",\"minLength\":1,\"maxLength\":8192},\"scout\":{" ++
+    "\"description\":\"start: required unless scout_skip gives a reason. 1..4 receiver-l" ++
+    "ocal executable recipes (legacy text alone is insufficient); 8 KiB request; 24 KiB " ++
+    "bounded result. Runs in receiver checkout before first request; no inheritance. Pas" ++
+    "s selected context to supervisors.\"," ++
+    "\"type\":\"array\",\"minItems\":1,\"maxItems\":4,\"items\":{" ++
+    "\"type\":\"object\",\"oneOf\":[{\"required\":[\"path\"]},{\"required\":[\"paths\"]}" ++
+    "],\"additionalProperties\":false,\"properties\":{\"path\":{" ++
+    "\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"minItems\":1," ++
+    "\"maxItems\":4,\"items\":{\"type\":\"string\"}},\"queries\":{" ++
+    "\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{" ++
+    "\"type\":\"object\"}},\"view\":{\"enum\":[\"compact\",\"full\"]}" ++
+    ",\"run\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{" ++
+    "\"type\":\"string\"}},\"pattern\":{\"type\":\"string\"},\"symbol\":{" ++
+    "\"type\":\"string\"},\"mode\":{\"enum\":[\"definitions\",\"tree\"]}" ++
+    ",\"depth\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8}" ++
+    ",\"offset\":{\"type\":\"integer\",\"minimum\":0},\"limit\":{" ++
+    "\"type\":\"integer\",\"minimum\":1,\"maximum\":20000},\"json\":{" ++
+    "\"type\":\"boolean\"},\"watch\":{\"type\":\"boolean\"},\"text\":{" ++
+    "\"type\":\"string\"}}}},\"effort\":{\"description\":\"start, model: thinking level;" ++
+    " wins over a :thinking suffix\"," ++
+    "\"enum\":[\"off\",\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\"]," ++
+    "\"type\":\"string\"},\"group\":{\"type\":\"string\"},\"id\":{\"description\":\"worker id or name\"," ++
+    "\"type\":\"string\"},\"lessons\":{\"description\":\"start: receiver lessons about-query\"," ++
+    "\"type\":\"string\"},\"max\":{\"description\":\"limit: workers of your tree at once\"," ++
+    "\"type\":\"integer\"},\"metadata\":{\"type\":\"object\"},\"minutes\":{" ++
+    "\"description\":\"activity: window, default 20\",\"type\":\"number\"}" ++
+    ",\"model\":{\"description\":\"provider/id[:thinking]; start: default yours; model: " ++
+    "the new one, it keeps its session\"," ++
+    "\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"of\":{\"description\":\"start" ++
+    ": the worker this run reviews\"," ++
+    "\"type\":\"string\"},\"plan\":{\"type\":\"integer\"},\"priority\":{" ++
+    "\"type\":\"integer\"},\"restart\":{\"type\":\"string\"},\"skills\":{" ++
+    "\"description\":\"start: skills of its first request\"," ++
+    "\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"step\":{" ++
+    "\"description\":\"start: the plan step it takes\",\"type\":\"integer\"}" ++
+    ",\"strategy\":{\"type\":\"string\"},\"task\":{\"description\":\"start: complete bri" ++
+    "ef; no inherited conversation; plain English sentences with normal spaces (\\\"exit" ++
+    " 0\\\", not \\\"exit0\\\")\"," ++
+    "\"type\":\"string\"},\"text\":{\"description\":\"steer: the message; resume: what n" ++
+    "ext; cancel: why\"," ++
+    "\"type\":\"string\"},\"timeout\":{\"description\":\"wait: seconds, default 30, max 120\"," ++
+    "\"type\":\"number\"},\"tree\":{\"description\":\"list: these runs only; find, delet" ++
+    "e: me (the runs you command, default) or all (your session's tree)\"," ++
+    "\"enum\":[\"me\",\"parent\",\"children\",\"siblings\",\"all\"]," ++
+    "\"type\":\"string\"},\"ids\":{\"description\":\"find, delete: run ids or names (orp" ++
+    "hans: their yw_ id)\"," ++
+    "\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"state\":{" ++
+    "\"description\":\"find, delete: queued, running, sleeping, done, failed, cancelled," ++
+    " died, live or ended\"," ++
+    "\"type\":\"string\"},\"match\":{\"description\":\"find, delete: text in the id, name or task\"," ++
+    "\"type\":\"string\"},\"merged\":{\"description\":\"find, delete: its branch is in its base\"," ++
+    "\"type\":\"boolean\"},\"has_worktree\":{\"type\":\"boolean\"}" ++
+    ",\"has_branch\":{\"type\":\"boolean\"},\"older_than\":{\"description\":\"find, dele" ++
+    "te: minutes since its end\"," ++
+    "\"type\":\"number\"},\"orphans\":{\"description\":\"find, delete: only ymir/yw_* wo" ++
+    "rktrees and branches with no run, and rows whose worktree or branch is gone (orphan" ++
+    "s = find with orphans=true)\"," ++
+    "\"type\":\"boolean\"},\"leftovers\":{\"description\":\"find, delete, a main session" ++
+    " only: the runs of ended sessions project-wide, minimal fields\"," ++
+    "\"type\":\"boolean\"},\"dry\":{\"description\":\"delete: show what would go and wha" ++
+    "t is refused\"," ++
+    "\"type\":\"boolean\"},\"discard\":{\"description\":\"delete: also unmerged commits " ++
+    "and source changes; the answer gives the head commit to recover them\"," ++
+    "\"type\":\"boolean\"},\"expect\":{\"description\":\"delete: the count that must go," ++
+    " else nothing goes\"," ++
+    "\"type\":\"integer\"},\"worktree\":{\"description\":\"start: own git worktree (ymir" ++
+    "/<id>); default true in a git checkout with a commit, false with of; false: your fo" ++
+    "lder\"," ++
+    "\"type\":\"boolean\"}},\"required\":[\"action\"],\"type\":\"object\"}";
+
+const MSG_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\"" ++
+    ":\"string\",\"enum\":[\"progress\",\"send\",\"call\",\"reply\",\"read\",\"forward\"" ++
+    ",\"sent\"]},\"to\":{\"type\":\"string\"},\"text\":{\"type\":\"string\",\"descriptio" ++
+    "n\":\"plain English sentences with normal spaces (\\\"exit 0\\\", not \\\"exit0\\\"" ++
+    ")\"},\"urgent\":{\"type\":\"boolean\"},\"id\":{\"type\":\"integer\",\"description\"" ++
+    ":\"reply/forward: the message number; read: a call of yours to wait for; sent: a me" ++
+    "ssage of yours\"},\"timeout\":{\"type\":\"number\",\"description\":\"read id: secon" ++
+    "ds to wait, max 120\"}}}";
+
+const PLAN_DESCRIPTION =
+    "Track one multi-step delivery (at most 8 steps). create: title, steps " ++
+    "(the first is active). step: set state/brief/who, or append a todo step " ++
+    "with title (never combine title with state/brief/who/notes/checks). " ++
+    "show: outline (step=N: detail; plan=N: another plan). entry: " ++
+    "task/report/review/fix (review needs verdict). decide: what, why, " ++
+    "evidence (sha, file:line, doc, URL), result?; later decision=N result=. " ++
+    "drop: end what you cannot finish. accept/checks: criteria; another agent " ++
+    "checks a worker's step. continuation: only on an explicit user request, " ++
+    "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
+    "generation, plan, first, last, budget 1-32}.";
+
+const PLAN_SCHEMA =
+    \\{
+    \\  "properties": {
+    \\    "accept": {"items":{"type":"string"},"type":"array"},
+    \\    "action": {
+    \\      "enum": ["create","step","entry","decide","show","list","drop","continuation"],
+    \\      "type": "string"
+    \\    },
+    \\    "after": {"description":"show step=N: entries after this id (next: N)","type":"integer"},
+    \\    "all": {"description":"show step=N: every entry","type":"boolean"},
+    \\    "brief": {"description":"at most 3 lines / 500 chars","type":"string"},
+    \\    "checks": {
+    \\      "items": {
+    \\        "properties": {
+    \\          "n": {"description":"criterion number, not text","type":"integer"},
+    \\          "note": {"type":"string"},
+    \\          "pass": {"type":"boolean"}
+    \\        },
+    \\        "required": ["n","pass"],
+    \\        "type": "object"
+    \\      },
+    \\      "type": "array"
+    \\    },
+    \\    "decision": {"type":"integer"},
+    \\    "evidence": {"type":"string"},
+    \\    "kind": {"enum":["task","report","review","fix"],"type":"string"},
+    \\    "needs": {"items":{"type":"integer"},"type":"array"},
+    \\    "notes": {"description":"step: the step's notes","type":"string"},
+    \\    "plan": {"description":"its number (default: the current plan)","type":"integer"},
+    \\    "result": {"type":"string"},
+    \\    "skills": {
+    \\      "description":
+    \\        "installed skill names (at most 4): loaded for the step's owner while it is active",
+    \\      "items": {"type":"string"},
+    \\      "type": "array"
+    \\    },
+    \\    "state": {"enum":["todo","active","done","skipped","blocked"],"type":"string"},
+    \\    "step": {"description":"1-based; append: default the next","type":"integer"},
+    \\    "steps": {
+    \\      "items": {
+    \\        "anyOf": [
+    \\          {"type":"string"},
+    \\          {
+    \\            "properties": {
+    \\              "accept": {"items":{"type":"string"},"type":"array"},
+    \\              "design": {"type":"boolean"},
+    \\              "needs": {"items":{"type":"integer"},"type":"array"},
+    \\              "skills": {"items":{"type":"string"},"type":"array"},
+    \\              "summary": {"type":"string"},
+    \\              "title": {"type":"string"},
+    \\              "uses": {"items":{"type":"integer"},"type":"array"},
+    \\              "who": {"type":"string"}
+    \\            },
+    \\            "required": ["title"],
+    \\            "type": "object"
+    \\          }
+    \\        ]
+    \\      },
+    \\      "type": "array"
+    \\    },
+    \\    "summary": {"type":"string"},
+    \\    "text": {"description":"entry body","type":"string"},
+    \\    "title": {"type":"string"},
+    \\    "uses": {"items":{"type":"integer"},"type":"array"},
+    \\    "verdict": {
+    \\      "description": "required for review entries only",
+    \\      "enum": ["approve","changes"],
+    \\      "type": "string"
+    \\    },
+    \\    "what": {"type":"string"},
+    \\    "who": {"type":"string"},
+    \\    "why": {"type":"string"}
+    \\  },
+    \\  "required": ["action"],
+    \\  "type": "object"
+    \\}
+;
+
+/// With a strict schema, codemode takes a typo of a field, drops an unknown field and
+/// refuses a missing required field
 /// before the call (codemode/tool_fields.zig).
 pub const TOOLS = [_]Tool{
     .{
@@ -91,10 +289,15 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "plan",
-        .description = "Create a plan, change a step, or show the plan.",
-        .schema_json = schema_of(Coordinator.PlanArgs),
+        .description = PLAN_DESCRIPTION,
+        .schema_json = PLAN_SCHEMA,
         .effect = .agents,
-        .fields = &.{ "title", "summary", "steps", "step", "state", "brief" },
+        .fields = &.{
+            "accept", "action",  "after", "all",   "brief",  "checks",  "decision", "evidence",
+            "kind",   "needs",   "notes", "plan",  "result", "skills",  "state",    "step",
+            "steps",  "summary", "text",  "title", "uses",   "verdict", "what",     "who",
+            "why",
+        },
         .strict = true,
     },
     .{
@@ -116,9 +319,9 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "msg",
         .description = "Send mail, a call or a reply.",
-        .schema_json = schema_of(Coordinator.MsgArgs),
+        .schema_json = MSG_SCHEMA,
         .effect = .agents,
-        .fields = &.{ "to", "text", "call", "reply", "urgent" },
+        .fields = &.{ "action", "id", "text", "timeout", "to", "urgent" },
         .strict = true,
     },
     .{
@@ -144,6 +347,41 @@ pub const TOOLS = [_]Tool{
         .schema_json = schema_of(query_module.Args),
         .effect = .read,
         .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
+        .strict = true,
+    },
+    .{
+        .name = "claim",
+        .description = "Claim shared writes in this checkout (paths, folders ending /, globs). " ++
+            "Busy claims notify when granted. Release when done; no paths releases all; " ++
+            "run end releases claims.",
+        .schema_json = schema_of(ClaimArgs),
+        .effect = .write,
+        .fields = &.{ "action", "paths", "priority" },
+        .strict = true,
+    },
+    .{
+        .name = "decisions",
+        .description = "Search prior user answers before asking again; may be stale. " ++
+            "Page with id/offset.",
+        .schema_json = schema_of(DecisionsArgs),
+        .effect = .read,
+        .fields = &.{ "query", "limit", "id", "offset" },
+        .strict = true,
+    },
+    .{
+        .name = "worker",
+        .description = "Start, inspect, wait for or manage a run.",
+        .schema_json = WORKER_SCHEMA,
+        .effect = .agents,
+        .fields = &.{
+            "action",     "agent",     "discard", "display_description", "display_title", "dry",
+            "effort",     "expect",    "group",   "has_branch",          "has_worktree",  "id",
+            "ids",        "leftovers", "lessons", "match",               "max",           "merged",
+            "metadata",   "minutes",   "model",   "name",                "of",            "older_than",
+            "orphans",    "plan",      "policy",  "priority",            "restart",       "scout",
+            "scout_skip", "skills",    "state",   "step",                "strategy",      "task",
+            "text",       "timeout",   "tree",    "worktree",
+        },
         .strict = true,
     },
     .{
@@ -188,6 +426,14 @@ fn value_schema(comptime T: type) []const u8 {
         else
             "{\"type\":\"array\",\"items\":" ++ value_schema(pointer.child) ++ "}",
         .@"struct" => schema_of(T),
+        .@"enum" => |info| blk: {
+            var choices: []const u8 = "";
+            for (info.field_names) |name| {
+                if (choices.len != 0) choices = choices ++ ",";
+                choices = choices ++ "\"" ++ name ++ "\"";
+            }
+            break :blk "{\"type\":\"string\",\"enum\":[" ++ choices ++ "]}";
+        },
         else => @compileError("no schema for the field type " ++ @typeName(T)),
     };
 }
@@ -210,6 +456,9 @@ pub const Control = struct {
     request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests
         .Request) RequestError!requests.Reply,
 
+    /// The active parent model, used only when a worker start does not name one.
+    start_model_fn: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
+
     /// Sleeps until a ring or `timeout_ms`; a blocking tool (consult) reads its rows again
     /// after it. Null: no blocking tools here.
     wait_fn: ?*const fn (context: *anyopaque, timeout_ms: i64) void = null,
@@ -218,6 +467,40 @@ pub const Control = struct {
     /// `context=full`). Null: the caller's context is not here.
     seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) SeedError!void =
         null,
+
+    claim_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
+    msg_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
+    worker_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
+    decisions_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
+    fn start_model(
+        control: Control,
+        arena: Allocator,
+        explicit: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (explicit.len > 0) return explicit;
+        const get = control.start_model_fn orelse return "";
+        return get(control.context, arena);
+    }
 
     fn request(
         control: Control,
@@ -284,7 +567,18 @@ pub fn call(
     const form: ?start_fields.Form = switch (name) {
         .start => .start,
         .worker_start => .worker_start,
-        .plan, .close, .review, .msg, .wait, .query, .consult, .approval => null,
+        .plan,
+        .close,
+        .review,
+        .msg,
+        .wait,
+        .query,
+        .consult,
+        .approval,
+        .claim,
+        .decisions,
+        .worker,
+        => null,
     };
     if (form) |start_form| {
         if (try start_fields.unknown(arena, start_form, args_json)) |refusal| {
@@ -350,6 +644,18 @@ fn dispatch(
         ),
         .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
+        .claim => if (coordinator.control.claim_fn) |claim|
+            claim(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "claim: not available in this server yet", .failed = true },
+        .worker => if (coordinator.control.worker_fn) |worker|
+            worker(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "worker: not available in this server yet", .failed = true },
+        .decisions => if (coordinator.control.decisions_fn) |read|
+            read(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "Decision records unavailable.", .failed = true },
     };
 }
 
@@ -370,6 +676,19 @@ fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfM
         .main, .worker, .reviewer => {},
     }
 }
+
+pub const ClaimArgs = struct {
+    action: enum { claim, release },
+    paths: []const []const u8 = &.{},
+    priority: i64 = 0,
+};
+
+pub const DecisionsArgs = struct {
+    query: []const u8 = "",
+    limit: i64 = 0,
+    id: []const u8 = "",
+    offset: i64 = 0,
+};
 
 const ConsultArgs = struct {
     question: []const u8,
@@ -628,7 +947,7 @@ fn start_with_options(
         .task = args.task,
         .lessons = args.lessons,
         .scout_seed = scout.text,
-        .model = args.model,
+        .model = try coordinator.control.start_model(arena, args.model),
         .thinking = @import("run.zig").Thinking.from(thinking),
         .thinking_from = if (explicit != null) .worker_start else if (thinking != null)
             .workers
@@ -743,15 +1062,40 @@ pub const PlanStart = struct {
 };
 
 const PlanArgs = struct {
+    const Action = enum { create, step, entry, decide, show, list, drop, continuation };
+
+    action: ?Action = null,
     title: []const u8 = "",
     summary: []const u8 = "",
-    steps: []const StepArg = &.{},
+    steps: []const std.json.Value = &.{},
     step: u32 = 0,
     state: []const u8 = "",
     brief: []const u8 = "",
+    plan: i64 = 0,
+    kind: ?planner.EntryKind = null,
+    verdict: planner.Verdict = .none,
+    text: []const u8 = "",
+    who: []const u8 = "",
+    needs: ?[]const i64 = null,
+    uses: ?[]const i64 = null,
+    accept: ?[]const []const u8 = null,
+    notes: ?[]const u8 = null,
+    skills: ?[]const []const u8 = null,
+    decision: ?i64 = null,
+    what: []const u8 = "",
+    why: []const u8 = "",
+    evidence: []const u8 = "",
+    result: []const u8 = "",
 };
 
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
+    if (args.action == .create and args.steps.len == 0) {
+        return coordinator.refuse(
+            arena,
+            "plan create needs at least one step (steps={{\"...\"}} or {{{{title=\"...\"}}}}).",
+            .{},
+        );
+    }
     const now = coordinator.clock.wall_ms();
     if (args.steps.len != 0) {
         try coordinator.may_start(arena);
@@ -759,12 +1103,22 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             return coordinator.refuse(arena, "plan refused: too_many_steps", .{});
         }
         const steps = try arena.alloc(planner.StepIn, args.steps.len);
-        for (args.steps, steps) |in, *out| out.* = .{
-            .title = in.title,
-            .summary = in.summary,
-            .accept = in.accept,
-            .needs = in.needs,
-        };
+        const inputs = try arena.alloc(StepArg, args.steps.len);
+        for (args.steps, inputs, steps) |input, *in, *out| {
+            in.* = switch (input) {
+                .string => |title| .{ .title = title },
+                .object => try std.json.parseFromValueLeaky(StepArg, arena, input, .{
+                    .ignore_unknown_fields = true,
+                }),
+                else => return coordinator.refuse(arena, "plan: give a string or step object", .{}),
+            };
+            out.* = .{
+                .title = in.title,
+                .summary = in.summary,
+                .accept = in.accept,
+                .needs = in.needs,
+            };
+        }
         const id = switch (try planner.create(
             coordinator.planner_db,
             coordinator.caller.cwd,
@@ -778,9 +1132,47 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
         };
         coordinator.caller.plan = id;
-        return coordinator.start_steps(arena, id, args.summary, args.steps);
+        return coordinator.start_steps(arena, id, args.summary, inputs);
     }
-    const id = coordinator.caller.plan;
+    const id = if (args.plan > 0) args.plan else coordinator.caller.plan;
+    switch (args.action orelse .show) {
+        .entry => {
+            const kind = args.kind orelse return coordinator.refuse(
+                arena,
+                "plan: entry needs kind and text",
+                .{},
+            );
+            return switch (try planner.add_entry(
+                coordinator.planner_db,
+                id,
+                args.step,
+                kind,
+                args.verdict,
+                args.text,
+                coordinator.caller.id,
+                now,
+            )) {
+                .ok => |entry| .{ .text = try arena.print("P{d} step {d}: entry {d}", .{
+                    id, args.step, entry,
+                }) },
+                .refused => |why| coordinator.refuse(arena, "plan: entry refused: {t}", .{why}),
+            };
+        },
+        .create, .step, .show => {},
+        .decide => return coordinator.plan_decide(arena, id, args, now),
+        .list => return coordinator.plan_list(arena),
+        .drop => return coordinator.plan_drop(arena, id),
+        .continuation => return coordinator.refuse(
+            arena,
+            "plan: {t} is not available through this tool",
+            .{args.action.?},
+        ),
+    }
+    if (args.action == .show and id == 0) return coordinator.refuse(
+        arena,
+        "plan: no readable current planner database (not created or migrated)",
+        .{},
+    );
     if (id == 0) return coordinator.refuse(
         arena,
         "no plan: plan{{title=..., steps={{...}}}} creates one",
@@ -799,6 +1191,12 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{
             .state = state,
             .brief = args.brief,
+            .who = args.who,
+            .needs = args.needs,
+            .uses = args.uses,
+            .accept = args.accept,
+            .notes = args.notes,
+            .skills = args.skills,
             .checker = coordinator.caller.id,
             .owner = true,
         }, now)) {
@@ -819,7 +1217,14 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         coordinator.planner_db,
         arena,
         id,
-    )) orelse return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
+    )) orelse {
+        if (coordinator.caller.plan == 0 and args.action == .show) return coordinator.refuse(
+            arena,
+            "plan: no readable current planner database (not created or migrated)",
+            .{},
+        );
+        return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
+    };
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.print("P{d} \"{s}\" ({t})\n", .{ id, loaded.title, loaded.state });
     for (loaded.steps) |step| {
@@ -860,6 +1265,121 @@ fn write_plan_outline(out: *std.Io.Writer, plan_row: planner.Plan, summary: []co
             for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
             try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
         }
+    }
+}
+
+fn plan_list(coordinator: *Coordinator, arena: Allocator) CallError!Result {
+    const plans_max = 10;
+    var rows = try coordinator.planner_db.prepare(
+        "SELECT id, title, state FROM plan WHERE ?1 = '' OR cwd = ?1 " ++
+            "ORDER BY updated DESC, id DESC LIMIT ?2",
+    );
+    defer rows.finalize();
+    try rows.bind_text(1, coordinator.caller.cwd);
+    try rows.bind_int(2, plans_max);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (0..plans_max) |index| {
+        if (!try rows.step()) break;
+        const state = std.enums.fromInt(planner.PlanState, rows.column_int(2)) orelse
+            return error.Mismatch;
+        if (index > 0) try out.writer.writeByte('\n');
+        try out.writer.print("P{d} {q} ({t})", .{
+            rows.column_int(0), rows.column_text(1), state,
+        });
+    }
+    return .{ .text = if (out.written().len == 0) "This project has no plans." else out.written() };
+}
+
+fn plan_drop(coordinator: *Coordinator, arena: Allocator, id: i64) CallError!Result {
+    const loaded = (try planner.load(coordinator.planner_db, arena, id)) orelse
+        return coordinator.refuse(arena, "plan: no open plan to drop.", .{});
+    switch (try planner.drop(coordinator.planner_db, id)) {
+        .ok => {},
+        .refused => return coordinator.refuse(arena, "plan: no open plan to drop.", .{}),
+    }
+    if (coordinator.caller.plan == id) coordinator.caller.plan = 0;
+    var done: u32 = 0;
+    for (loaded.steps) |step| done += @intFromBool(step.state == .done);
+    return .{ .text = try arena.print(
+        "P{d} {q} dropped ({d}/{d} steps done) and removed from the planner.",
+        .{ id, loaded.title, done, loaded.steps.len },
+    ) };
+}
+
+fn plan_decide(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: i64,
+    args: PlanArgs,
+    now: i64,
+) CallError!Result {
+    if (id == 0) return coordinator.refuse(
+        arena,
+        "plan: this project has no open plan (create one).",
+        .{},
+    );
+    const result = std.mem.trim(u8, args.result, " \t\r\n");
+    const decision = if (args.decision) |decision| found: {
+        if (decision < 1) return coordinator.refuse(
+            arena,
+            "plan: decision must be a positive integer",
+            .{},
+        );
+        if (args.what.len != 0) return coordinator.refuse(
+            arena,
+            "plan: decision=N sets only result; a new decision has no decision field.",
+            .{},
+        );
+        try coordinator.plan_decision_field(arena, .result, result);
+        switch (try planner.decision_result(coordinator.planner_db, id, decision, result, now)) {
+            .ok => break :found decision,
+            .refused => return coordinator.refuse(
+                arena,
+                "plan: P{d} has no decision D{d}",
+                .{ id, decision },
+            ),
+        }
+    } else made: {
+        const payload: planner.DecisionIn = .{
+            .n = args.step,
+            .what = std.mem.trim(u8, args.what, " \t\r\n"),
+            .why = std.mem.trim(u8, args.why, " \t\r\n"),
+            .evidence = std.mem.trim(u8, args.evidence, " \t\r\n"),
+            .result = result,
+            .author = if (coordinator.caller.role == .main) "main" else coordinator.caller.id,
+        };
+        inline for (std.enums.values(DecisionField)) |field| {
+            try coordinator.plan_decision_field(arena, field, @field(payload, @tagName(field)));
+        }
+        switch (try planner.decide(coordinator.planner_db, id, payload, now)) {
+            .ok => |decision| break :made decision,
+            .refused => |why| return coordinator.refuse(arena, "plan: {s}", .{switch (why) {
+                .no_plan => "decide requires an open plan",
+                .no_step => "entry step does not exist",
+                else => @tagName(why),
+            }}),
+        }
+    };
+    return .{ .text = try arena.print("P{d} decision D{d} saved", .{ id, decision }) };
+}
+
+const DecisionField = enum { what, why, evidence, result };
+
+fn plan_decision_field(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    field: DecisionField,
+    line: []const u8,
+) error{ OutOfMemory, Refused }!void {
+    if (line.len == 0 and field != .result) {
+        return coordinator.refuse(arena, "plan: decide needs {t}", .{field});
+    }
+    const bytes_max = if (field == .what) planner.DECISION_WHAT_MAX else planner.DECISION_TEXT_MAX;
+    if (line.len > bytes_max) {
+        return coordinator.refuse(arena, "plan: {t} has at most {d} bytes", .{ field, bytes_max });
+    }
+    if (std.mem.findAny(u8, line, "\r\n") != null) {
+        return coordinator.refuse(arena, "plan: {t} is one line", .{field});
     }
 }
 
@@ -907,6 +1427,7 @@ fn start_steps(
     }
     return .{
         .text = text.written(),
+        .created_plan = id,
         .details_json = try std.json.Stringify.valueAlloc(
             arena,
             items[0..len],
@@ -976,23 +1497,21 @@ const MsgArgs = struct {
 
 fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
     const input = try parse(std.json.Value, arena, args_json);
-    const Action = enum { read, sent };
+    const Action = enum { read, send, call, reply, progress, forward, sent };
     if (input == .object) {
         if (input.object.get("action")) |action| {
-            const chosen: ?Action = if (action == .string)
-                std.meta.stringToEnum(Action, action.string)
-            else
-                null;
-            if (chosen) |known| switch (known) {
-                .read => {
-                    if (input.object.count() != 1) return error.UnknownField;
-                    return coordinator.read_inbox(arena);
-                },
-                .sent => return coordinator.sent(
-                    arena,
-                    try std.json.parseFromValueLeaky(SentArgs, arena, input, .{}),
-                ),
-            };
+            if (action != .string) return error.UnexpectedToken;
+            const verb = std.meta.stringToEnum(Action, action.string) orelse
+                return error.InvalidEnumTag;
+            if (verb == .read and input.object.count() == 1) return coordinator.read_inbox(arena);
+            if (verb == .sent) return coordinator.sent(
+                arena,
+                try std.json.parseFromValueLeaky(SentArgs, arena, input, .{}),
+            );
+            if (coordinator.control.msg_fn) |native| {
+                return native(coordinator.control.context, arena, args_json);
+            }
+            return coordinator.refuse(arena, "msg: {t} is not available here", .{verb});
         }
     }
     return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
@@ -1614,6 +2133,7 @@ pub const CoordCatalog = struct {
             .text = try arena.dupe(u8, slot.result.text),
             .details_json = try arena.dupe(u8, slot.result.details_json),
             .failed = slot.result.failed,
+            .created_plan = slot.result.created_plan,
         };
     }
 };
