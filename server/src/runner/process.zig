@@ -81,6 +81,7 @@ const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const limit_module = @import("../workers/limit.zig");
 const worker_run_module = @import("../workers/run.zig");
+const resume_note = @import("../workers/resume_note.zig");
 const WorkerRun = worker_run_module.Run;
 const WorkerAgent = worker_run_module.Agent;
 const Status = @import("../workers/status.zig");
@@ -238,16 +239,27 @@ fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?W
     return null;
 }
 
-/// A worker's prompt: what woke or resumed it (else its task), then its unread mail, which
-/// is taken (marked read) here. Mail that cannot be read stays for the next turn.
-fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun) ![]const u8 {
+/// A worker's prompt: what woke or resumed it (else its task) with the resume note `note`,
+/// then its unread mail, which is taken (marked read) here. Mail that cannot be read stays for
+/// the next turn.
+fn worker_prompt(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    run_row: WorkerRun,
+    note: []const u8,
+) ![]const u8 {
     const first = run_row.resume_text.len == 0;
     const task = if (first and run_row.wt_notice.len > 0)
         try arena.print("{s}\n\n" ++ WORKTREE_NOTICE_PREFIX ++
             "{s}", .{ run_row.task, run_row.wt_notice })
     else
         run_row.task;
-    const head = if (first) task else run_row.resume_text;
+    const head = if (first)
+        task
+    else if (note.len > 0)
+        try arena.print("{s}\n\n{s}", .{ run_row.resume_text, note })
+    else
+        run_row.resume_text;
     const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
     const path_z = try arena.dupeSentinel(u8, path, 0);
     var refusal: store.Refusal = undefined;
@@ -1284,7 +1296,11 @@ pub fn run(
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
         defer models.halt();
-        const first_prompt = try worker_prompt(arena, root, run_row);
+        const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
+            try resume_note.text(arena, io, &run_row, log)
+        else
+            "";
+        const first_prompt = try worker_prompt(arena, root, run_row, note);
         if (run_row.resume_text.len == 0) {
             const start_context = @import("../workers/start_context.zig");
             const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
@@ -5495,7 +5511,7 @@ test "runner process: consult first input carries handoff and only full restores
         native.log = log.log();
 
         // This scope tests the task/history handoff, not workspace evidence or tools.
-        const input = try worker_prompt(arena, root, consultant);
+        const input = try worker_prompt(arena, root, consultant, "");
         try testing.expectEqualStrings(consultant.task, input);
         var loop = try Loop.init(gpa, io, clock.clock(), .{});
         defer loop.deinit();
@@ -5562,7 +5578,10 @@ fn seed_consult_test_history(arena: std.mem.Allocator, target: sqlite.Db) !void 
 
 test "runner process: the next provider request gets the crash resume text" {
     try expect_worker_resume_request(.crash, "You were interrupted (your process stopped). " ++
-        "Go on with the task from where you were; do not redo finished steps.");
+        "Go on with the task from where you were; do not redo finished steps.\n\n" ++
+        "[resume note] Your last run ended: died (crash): the agent exited (code 7) before " ++
+        "finishing.\nCheck these claims on the worktree before you go on; do not redo finished " ++
+        "work.");
 }
 
 test "runner process: the next provider request gets the report nudge" {
@@ -5600,7 +5619,9 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
         .crash => .{ .exited = .{ .run = 0, .code = 7 } },
         .report => .{ .turn_ended = .{ .run = 0, .end = .{ .done = "Done." } } },
     }, 1_001, &effects);
-    const resume_prompt = try worker_prompt(arena, root, actor.get(0).*);
+    const row = actor.get(0);
+    const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none) else "";
+    const resume_prompt = try worker_prompt(arena, root, row.*, note);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
     var provider = try fake.Server.init(io, 0, &replies);
@@ -6025,7 +6046,10 @@ test "runner process: first request gets receiver git; resumed request gets the 
         "You were interrupted (your process stopped). " ++
             "Go on with the task from where you were; do not redo finished steps. " ++
             "Your last command (bash) was interrupted when your process died; " ++
-            "its output so far: first\nlast line. It was not run again.",
+            "its output so far: first\nlast line. It was not run again.\n\n" ++
+            "[resume note] Your last run ended: died (crash): the agent exited (code -1) " ++
+            "before finishing.\n- Last tool call: bash; its output ended: last line.\n" ++
+            "Check these claims on the worktree before you go on; do not redo finished work.",
         message.content,
     );
 }
@@ -8216,7 +8240,7 @@ fn expect_model_request(
         const agent = native.agent();
         if (worker) {
             const row: WorkerRun = .{ .id = REQUEST_WORKER, .task = "Inspect the fixture file." };
-            const brief = try worker_prompt(arena, root, row);
+            const brief = try worker_prompt(arena, root, row, "");
             const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
             const notice = try worker_start_notice(arena, brief, row, &catalog.codemode, null, git);
             try agent.send_notice(.{ .text = notice, .literal = true });

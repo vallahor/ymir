@@ -702,6 +702,12 @@ pub const Run = struct {
     resume_text: []const u8 = "",
     /// `resume_text` holds the supervisor's text (a resume, a steer), not a scheduler notice.
     resume_task: bool = false,
+    /// The head of the resume note of the end that the next start resumes from
+    /// (`resume_note.head`); the runner adds the facts it reads. Empty: no note.
+    note: []const u8 = "",
+    /// The tool call that the last death cut and its output so far; empty: none.
+    note_tool: []const u8 = "",
+    note_tail: []const u8 = "",
     /// Its claims' priority; waiting adds one level per `bus.AGE_MS`.
     priority: i32 = 0,
     /// Its end was told and its claims released.
