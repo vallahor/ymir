@@ -245,7 +245,7 @@ pub fn write_result_line(w: *std.Io.Writer, evidence: []const Evidence) std.Io.W
 }
 
 pub fn write_notice(w: *std.Io.Writer, report: Report) std.Io.Writer.Error!void {
-    try w.print("\nResult: {s}", .{report.line});
+    try w.print("Result: {s}", .{report.line});
     for (report.evidence) |item| {
         try w.print("\nRed-green: {s}: {t} ({t}", .{ item.@"test", item.verdict, item.how });
         if (item.detail.len > 0) try w.print(": {s}", .{item.detail});
