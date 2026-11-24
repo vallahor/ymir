@@ -7931,7 +7931,12 @@ test "bench request: chat bytes with a plugin tool" {
     try expect_model_request(.all, .chat, capture, .tool);
 }
 
-const RequestPlugin = enum { none, context, tool };
+test "bench request: chat bytes with a discovered MCP tool" {
+    const capture = @embedFile("testdata/model_request/chat_mcp.json.txt");
+    try expect_model_request(.all, .chat, capture, .mcp_tool);
+}
+
+const RequestExtension = enum { none, context, tool, mcp_tool };
 
 fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     try expect_model_request(mode, .responses, capture, .none);
@@ -7941,7 +7946,7 @@ fn expect_model_request(
     mode: tools_module.Mode,
     wire: descriptor_module.Wire,
     capture: []const u8,
-    extension: RequestPlugin,
+    extension: RequestExtension,
 ) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -8017,15 +8022,28 @@ fn expect_model_request(
         .bash = "/bin/bash",
     });
     defer harness.deinit(gpa, io);
-    var host: ?plugin.Host = if (extension == .none) null else try .init(gpa, io, .{
+    const with_plugin = extension == .context or extension == .tool;
+    var host: ?plugin.Host = if (with_plugin) try .init(gpa, io, .{
         .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
         .root = root,
-    });
+    }) else null;
     defer if (host) |*active| active.deinit();
     if (host) |*active| try setup_request_plugin(arena, io, tmp.dir, base, active, extension);
 
-    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), &.{});
+    var servers: mcp.Servers = undefined;
+    const with_mcp = extension == .mcp_tool;
+    const fake_mcp = @import("test_options").fake_mcp;
+    var stop: std.atomic.Value(bool) = .init(false);
+    if (with_mcp) try servers.start(gpa, io, clock.clock(), &.{.{
+        .id = "notes",
+        .transport = .stdio,
+        .argv = &.{ fake_mcp, "serve" },
+    }}, null, .{ .timeout_ms = 2_000 }, 5_000, &stop);
+    defer if (with_mcp) servers.deinit();
+    if (with_mcp) try testing.expect(servers.failure() == null);
+    const listed = if (with_mcp) try servers.listed(arena) else &.{};
+    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), listed);
     var catalog: SessionCatalog = undefined;
     try catalog.start(.{
         .gpa = gpa,
@@ -8121,7 +8139,7 @@ fn setup_request_plugin(
     dir: std.Io.Dir,
     base: []const u8,
     host: *plugin.Host,
-    extension: RequestPlugin,
+    extension: RequestExtension,
 ) !void {
     try dir.createDirPath(io, "source");
     try dir.writeFile(io, .{ .sub_path = "source/plugin.json", .data =
@@ -8151,7 +8169,7 @@ fn setup_request_plugin(
     try dir.writeFile(io, .{
         .sub_path = "source/plugin.lua",
         .data = switch (extension) {
-            .none => unreachable,
+            .none, .mcp_tool => unreachable,
             .context => context,
             .tool => tool,
         },

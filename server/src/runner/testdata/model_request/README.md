@@ -19,4 +19,5 @@ bytes, including JSON field order and placement of the skill catalog and tooling
 `chat_context` adds one trusted plugin with a `before_request` context hook. Its text
 comes after the whole system prompt, including the tooling block.
 `chat_plugin` instead adds one trusted plugin tool. The tool uses its short name and
-comes after the built-in tools.
+comes after the built-in tools. `chat_mcp` lists one tool from a fixture server over
+stdio and pins the tool-data warning in the description.
