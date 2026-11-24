@@ -13,6 +13,7 @@ const metric = @import("../metric.zig");
 const helpers = @import("helpers.zig");
 const checks_config = @import("checks_config.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const root_signature = @import("root_signature.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -919,6 +920,9 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             row.code,
             golden_options(&stop, &desk),
         );
+        // The library root hint of signature() postdates the goldens; the reference's golden
+        // test removes it in the same way (native_eval_test.odin, P898).
+        const text = try std.mem.replaceOwned(u8, arena, result.text, root_signature.HINT, "");
         if (number == 43) {
             // The wrapper checks also pin the result type. The public git helpers use bash.
             for ([_][]const u8{
@@ -929,15 +933,15 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
                 "d1 false string unknown commit \"r\"",
                 "l5 true table table | [1,2]",
                 "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
-            }) |want| try testing.expect(has(result.text, want));
+            }) |want| try testing.expect(has(text, want));
         }
-        const same_text = std.mem.eql(u8, row.text, result.text);
-        if (case_passes(row, result.text, fake.calls.items)) {
+        const same_text = std.mem.eql(u8, row.text, text);
+        if (case_passes(row, text, fake.calls.items)) {
             passed += 1;
         } else {
             failed += 1;
             const want = if (!same_text) row.text else row.calls;
-            const got = if (!same_text) result.text else fake.calls.items;
+            const got = if (!same_text) text else fake.calls.items;
             const at = std.mem.findDiff(u8, want, got) orelse 0;
             try metric.line(
                 "vm_golden {d}: {s} differ at byte {d}",
