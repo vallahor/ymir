@@ -1495,6 +1495,16 @@ fn wait_helper(
             const cut = std.mem.find(u8, shown.text, "\n\n") orelse break :report "";
             break :report shown.text[cut + 2 ..];
         } else null;
+        // report{}'s table of an ended run; a result that does not read is left out.
+        const result: ?std.json.Value = if (shown.ended) result: {
+            const data = db_module.result_get(coordination.db, arena, &ended.run.?) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => break :result null,
+                } orelse break :result null;
+            break :result std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch
+                null;
+        } else null;
         if (index > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
         std.json.Stringify.value(id, .{}, &out.writer) catch return error.OutOfMemory;
         out.writer.writeByte(':') catch return error.OutOfMemory;
@@ -1506,8 +1516,11 @@ fn wait_helper(
             .reason = @tagName(shown.status.reason),
             .next = if (shown.next.len > 0) shown.next else null,
             .since = shown.since,
+            .verdict = if (shown.verdict.len > 0) shown.verdict else null,
+            .verdict_by = if (shown.verdict_by.len > 0) shown.verdict_by else null,
             .text = shown.text,
             .report = report,
+            .result = result,
         }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
         text.writer.print("{s}\n", .{shown.text}) catch return error.OutOfMemory;
     }
@@ -2379,6 +2392,28 @@ fn done(
         "report{{}}: the host did not take the result: {s}",
         .{reply.@"error"},
     );
+    // The result table that wait{} gives the parent once the run ended.
+    const at_ms = coordination.clock.wall_ms();
+    const facts: git_facts.GitFacts = git orelse .{};
+    const data = try std.json.Stringify.valueAlloc(arena, .{
+        .status = @tagName(status),
+        .summary = summary,
+        .checks = checks.items,
+        .issues = lists[0],
+        .not_checked = lists[1],
+        .sha = facts.head,
+        .branch = facts.branch,
+        .base = facts.base,
+        .ahead = facts.ahead orelse 0,
+        .dirty = (facts.dirty orelse 0) > 0,
+        .no_changes = no_changes,
+        .at = at_ms,
+        .line = line,
+        .red_green = evidence,
+    }, .{});
+    const me = coordination.coordinator.caller.id;
+    db_module.result_put(coordination.db, me, at_ms, data) catch |err|
+        std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
     return .{ .text = line, .details_json = try std.json.Stringify.valueAlloc(arena, .{
         .status = @tagName(status),
         .summary = summary,
@@ -3260,16 +3295,19 @@ const WorkerText = struct {
     state: []const u8,
     /// The wait got its end: the text holds its answer.
     ended: bool,
+    /// A review run that ended: "none", "approve" or "changes"; empty: not one, or unknown.
+    verdict: []const u8,
+    /// Who recorded the verdict; empty: no verdict.
+    verdict_by: []const u8,
 };
 
-/// Review run `id` ended without its verdict entry. False: it has one, or planner.db does not
-/// read (no claim then).
-fn unjudged(coordination: *Coordination, id: []const u8) bool {
-    const verdict = planner.review_verdict(coordination.planner_db, id) catch |err| {
+/// The verdict of review run `id`: its own latest review entry's; none: it wrote none.
+/// Null: planner.db does not read (no claim then).
+fn verdict_of(coordination: *Coordination, id: []const u8) ?planner.Verdict {
+    return planner.review_verdict(coordination.planner_db, id) catch |err| {
         std.log.warn("coordination: the verdict of {s} was not read: {t}", .{ id, err });
-        return false;
+        return null;
     };
-    return verdict == .none;
 }
 
 /// The text a parent reads for run `found`: its line, then what the parent can do next;
@@ -3297,7 +3335,12 @@ fn worker_text(
     run_line_write(w, run, status, tree) catch
         return error.OutOfMemory;
     if (next.len > 0) w.print("\nnext: {s}", .{next}) catch return error.OutOfMemory;
-    if (end and run.of.len > 0 and coordination.unjudged(run.id)) {
+    // A review run's verdict once it ended: none, its own entry's, or unknown (no claim).
+    const verdict: ?planner.Verdict = if (end and run.of.len > 0)
+        coordination.verdict_of(run.id)
+    else
+        null;
+    if (verdict == .none) {
         w.print("\n" ++ Scheduler.NO_VERDICT_TEXT, .{run.id}) catch return error.OutOfMemory;
     }
     if (view == .status) {
@@ -3353,6 +3396,9 @@ fn worker_text(
         .since = read.since,
         .state = state,
         .ended = end,
+        .verdict = if (verdict) |given| @tagName(given) else "",
+        // The verdict is the reviewer's own entry: it recorded it.
+        .verdict_by = if (verdict != null and verdict != .none) run.id else "",
     };
 }
 
@@ -4695,6 +4741,28 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         try testing.expect(try statement.step());
         try testing.expectEqualStrings(run.report_git, statement.column_text(0));
     }
+    // The result table waits for the parent's wait{}.
+    {
+        const Saved = struct {
+            status: []const u8,
+            checks: []const ResultCheck,
+            sha: []const u8,
+            ahead: u32,
+            dirty: bool,
+            no_changes: bool,
+            line: []const u8,
+        };
+        const data = (try db_module.result_get(host.db, arena, run)) orelse return error.NoResult;
+        const saved = try std.json.parseFromSliceLeaky(Saved, arena, data, loose);
+        try testing.expectEqualStrings("pass", saved.status);
+        try testing.expectEqual(1, saved.checks.len);
+        try testing.expectEqual(0, saved.checks[0].exit);
+        try testing.expectEqualStrings(facts.head, saved.sha);
+        try testing.expectEqual(2, saved.ahead);
+        try testing.expect(saved.dirty);
+        try testing.expect(!saved.no_changes);
+        try testing.expectEqualStrings(line, saved.line);
+    }
 
     var shell: ReportHarness = undefined;
     var provider_catalog: ReportCatalog = undefined;
@@ -5055,6 +5123,10 @@ test "runner coordination: a review run that ended without a verdict says so in 
     const bare = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(!bare.failed);
     try testing.expect(std.mem.find(u8, bare.details_json, "\\n" ++ no_verdict) != null);
+    const none = "\"verdict\":\"none\",\"text\"";
+    try testing.expect(std.mem.find(u8, bare.details_json, none) != null);
+    try testing.expect(std.mem.find(u8, bare.details_json, "verdict_by") == null);
+    try testing.expect(std.mem.find(u8, bare.details_json, "\"result\"") == null);
     // Its own review entry is its verdict: the line goes.
     const steps: []const planner.StepIn = &.{.{ .title = "Review", .who = "yw_rev" }};
     const plan_id =
@@ -5071,6 +5143,31 @@ test "runner coordination: a review run that ended without a verdict says so in 
     )).ok;
     const judged = try coordination.wait_helper(arena.allocator(), args, &stop);
     try testing.expect(std.mem.find(u8, judged.details_json, "No verdict recorded") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        judged.details_json,
+        "\"verdict\":\"approve\",\"verdict_by\":\"yw_rev\"",
+    ) != null);
+    // A result filed before the previous end belongs to an older attempt; a later one is the
+    // entry's result table.
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_rev",
+        .parent = "yw_main",
+        .agent = .reviewer,
+        .of = "yw_work",
+        .state = .done,
+        .previous_ended_ms = 50,
+    }, "s_1", null);
+    try db_module.result_put(coordination.db, "yw_rev", 50, "{\"status\":\"issues\"}");
+    const old = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(std.mem.find(u8, old.details_json, "\"result\"") == null);
+    try db_module.result_put(coordination.db, "yw_rev", 60, "{\"status\":\"pass\",\"line\":\"p\"}");
+    const filed = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        filed.details_json,
+        "\"result\":{\"status\":\"pass\",\"line\":\"p\"}}}",
+    ));
 }
 
 test "runner coordination: a stop ends wait{} at once" {
