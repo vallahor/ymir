@@ -626,12 +626,11 @@ test "codemode: await is not callable but discovery explains its removal" {
     try r.go("await(1)", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
-        \\[script error]
-        \\[string "codemode"]:1: attempt to call a nil value (global 'await')
-        \\no code ran: the check before the run found it
-        \\hint: there is no await; the closest: wait, claim, git. signature(name) shows a call's fields.
-        \\>    1 | await(1)
-    , r.result.text);
+        "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'await')\n" ++
+            "no code ran: the check before the run found it\nhint: there is no await; the " ++
+            "closest: await, claim, git. signature(name) shows a call's fields.\n>    1 | await(1)",
+        r.result.text,
+    );
     try r.go("return signature('await')", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
@@ -2184,7 +2183,7 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
     try testing.expectEqualStrings(
         "one\n\n[script error]\n[string \"codemode\"]:4: the streamed run stopped: " ++
             "[string \"codemode\"]:3: attempt to call a nil value (field 'nope')\nhint: there is " ++
-            "no tool \"nope\"; the closest is the helper done: call done{...} without tools.; " ++
+            "no tool \"nope\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.; " ++
             "lines 1-2 ran\nsummary: the script failed at line 3 after 1 call; 1 ok; 0 not run\n" ++
             "calls[1]{n,status,tool,arg:raw}:\n  1,ok,write,b.txt",
         result.text,
