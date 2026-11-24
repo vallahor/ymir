@@ -349,7 +349,7 @@ fn read_form(
         .{NAMES_MAX},
     );
     const full = try files.resolve(arena, context, args.string("path") orelse ".");
-    const shown = files.display(context, full);
+    const shown = try files.display_read(arena, context, full);
     const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch |err|
         return files.open_error(arena, context, "read", full, err);
     const kind = stat.kind;
@@ -496,7 +496,7 @@ fn folder_outline(
     kinds: KindSet,
     structured: bool,
 ) Allocator.Error!Result {
-    const walked = try files.walk(arena, context.io, full);
+    const walked = try files.walk_for(arena, context, full);
     const prefix = try files.walk_prefix(arena, context, full);
     var shown_files: std.ArrayList([]const Entry) = .empty;
     var all: std.ArrayList(Entry) = .empty;
@@ -541,7 +541,7 @@ fn folder_outline(
         try shown_files.append(arena, kept);
         try all.appendSlice(arena, kept);
     }
-    const shown_dir = files.display(context, full);
+    const shown_dir = try files.display_read(arena, context, full);
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     write_folder_outline(
@@ -648,7 +648,7 @@ fn name_search(
     callers: bool,
     structured: bool,
 ) Allocator.Error!Result {
-    const walked = try files.walk(arena, context.io, full);
+    const walked = try files.walk_for(arena, context, full);
     const prefix = try files.walk_prefix(arena, context, full);
     var sources: std.ArrayList(Source) = .empty;
     var all: std.ArrayList(Entry) = .empty;
@@ -696,7 +696,7 @@ fn name_search(
     var where: Io.Writer.Allocating = .init(arena);
     write_where(
         &where.writer,
-        files.display(context, full),
+        try files.display_read(arena, context, full),
         sources.items.len,
         names,
     ) catch return error.OutOfMemory;
@@ -1068,7 +1068,8 @@ fn find_callers(
     finder: Finder,
     name: []const u8,
 ) Allocator.Error!Callers {
-    const walked = try files.walk(arena, context.io, context.root);
+    const root = context.library_root orelse context.root;
+    const walked = try files.walk_for(arena, context, root);
     var found: Callers = .{
         .list = &.{},
         .calls = 0,
@@ -1089,7 +1090,7 @@ fn find_callers(
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
-        const file_full = try std.fs.path.join(scratch, &.{ context.root, relative });
+        const file_full = try std.fs.path.join(scratch, &.{ root, relative });
         const data = files.load(
             scratch,
             context,
@@ -1110,7 +1111,7 @@ fn find_callers(
         found.searched += 1;
         if (refs.len >= finder_module.REFS_MAX) found.partial = true;
         const defs = (try finder.defs(scratch, file_full, data)) orelse &.{};
-        const path = try arena.dupe(u8, relative);
+        const path = try files.display_read(arena, context, file_full);
         const entries = try entries_of(scratch, path, defs, 0);
         for (refs) |ref| {
             if (ref.kind != .call) continue;

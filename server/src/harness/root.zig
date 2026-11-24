@@ -36,4 +36,5 @@ test {
     _ = @import("hit_role.zig");
     _ = @import("procs_test.zig");
     _ = @import("harness_test.zig");
+    _ = @import("library_roots_test.zig");
 }

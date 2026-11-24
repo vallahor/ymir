@@ -308,6 +308,8 @@ pub fn actions_of(
             if (kind == .file_write and in_git(target)) {
                 return .{ .actions = out.items, .refusal = GIT_LOCK };
             }
+            if (kind == .file_write and try writes_roots(arena, policy, resolver, target))
+                return .{ .actions = out.items, .refusal = ROOTS_LOCK };
             const refusal = try path_refusal(arena, home, tool, known, item) orelse
                 if (other_home) try path_refusal(arena, account, tool, known, item) else null;
             return .{ .actions = out.items, .refusal = refusal };
@@ -337,6 +339,10 @@ pub fn actions_of(
             }
             if (git_write) return .{ .actions = out.items, .refusal = GIT_LOCK };
             for (out.items) |item| {
+                if (item.kind == .file_write) {
+                    if (try writes_roots(arena, policy, resolver, item.target))
+                        return .{ .actions = out.items, .refusal = ROOTS_LOCK };
+                }
                 const lock = try path_lock(arena, home, .bash, item) orelse
                     if (other_home) try path_lock(arena, account, .bash, item) else null;
                 const found = lock orelse continue;
@@ -592,6 +598,26 @@ pub fn check(
 
 /// A write into a `.git` folder: git's own files change only through git.
 const GIT_LOCK: Refusal = .{ .rule = "hard lock", .why = "writes to .git/", .lock = true };
+
+const ROOTS_LOCK: Refusal = .{
+    .rule = "hard lock",
+    .why = "writes to a library roots file (the user edits it: its commands run outside the " ++
+        "sandbox)",
+    .lock = true,
+};
+
+fn writes_roots(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    target: []const u8,
+) Error!bool {
+    const normalized = try bash.lock_path(arena, target);
+    if (std.mem.endsWith(u8, normalized, "/.ymir/roots.json")) return true;
+    if (policy.library_roots_file.len == 0) return false;
+    const configured = try path_target(arena, policy, resolver, policy.library_roots_file);
+    return std.mem.eql(u8, target, configured);
+}
 
 /// Does `path` pass through a folder named `.git` (any case)?
 fn in_git(path: []const u8) bool {

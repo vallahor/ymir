@@ -190,10 +190,12 @@ pub fn find(
     scratch: std.mem.Allocator,
     paths: []const []const u8,
     total: u64,
+    library_name_bytes: usize,
 ) (Writer.Error || error{OutOfMemory})!void {
     var folders: u64 = 0;
     for (paths, 0..) |path, index| {
-        if (index == 0 or !std.mem.eql(u8, folder_of(paths[index - 1]), folder_of(path)))
+        const folder = folder_of(path, library_name_bytes);
+        if (index == 0 or !std.mem.eql(u8, folder_of(paths[index - 1], library_name_bytes), folder))
             folders += 1;
     }
     try w.print(
@@ -209,10 +211,11 @@ pub fn find(
     defer names.deinit(scratch);
     var start: usize = 0;
     while (start < paths.len) {
-        const folder = folder_of(paths[start]);
+        const folder = folder_of(paths[start], library_name_bytes);
         names.clearRetainingCapacity();
         var end = start;
-        while (end < paths.len and std.mem.eql(u8, folder_of(paths[end]), folder)) : (end += 1) {
+        while (end < paths.len) : (end += 1) {
+            if (!std.mem.eql(u8, folder_of(paths[end], library_name_bytes), folder)) break;
             try names.append(scratch, paths[end][folder.len..]);
         }
         assert(end > start);
@@ -225,9 +228,10 @@ pub fn find(
     }
 }
 
-/// The folder part of a path with its last `/`; "" for a name alone.
-fn folder_of(path: []const u8) []const u8 {
-    const slash = std.mem.findScalarLast(u8, path, '/') orelse return "";
+/// The folder includes its last `/`, or the root name and `:` at the top of a library.
+fn folder_of(path: []const u8, library_name_bytes: usize) []const u8 {
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse
+        return path[0..library_name_bytes];
     return path[0 .. slash + 1];
 }
 
@@ -458,7 +462,7 @@ test "harness model text: find groups per folder, ls splits folders and files" {
     const paths = [_][]const u8{ "a.zig", "b.zig", "src/c.zig", "src/x,y.zig" };
     var found: Writer.Allocating = .init(testing.allocator);
     defer found.deinit();
-    try find(&found.writer, testing.allocator, &paths, 5);
+    try find(&found.writer, testing.allocator, &paths, 5, 0);
     try testing.expectEqualStrings(
         \\summary: 5 files in 2 folders
         \\shown: 4 of 5 files (limit=5 shows all)

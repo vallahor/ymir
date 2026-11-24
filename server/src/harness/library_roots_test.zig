@@ -1,0 +1,281 @@
+const std = @import("std");
+const testing = std.testing;
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Harness = @import("harness.zig");
+const catalog = @import("catalog.zig");
+const Scout = @import("../scout/tool.zig").Scout;
+const DiskTree = @import("../scout/tree.zig").DiskTree;
+const LineFinder = @import("../scout/line_finder.zig").LineFinder;
+const SystemClock = @import("../clock.zig").SystemClock;
+
+const FixtureError = Allocator.Error || Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    memory: std.heap.ArenaAllocator,
+    base: []const u8,
+    clock: SystemClock,
+    harness: Harness,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn init(fixture: *Fixture, bash: bool) !void {
+        const io = testing.io;
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        fixture.memory = .init(testing.allocator);
+        errdefer fixture.memory.deinit();
+        fixture.base = try fixture.tmp.dir.realPathFileAlloc(io, ".", fixture.arena());
+        try fixture.tmp.dir.createDirPath(io, "project");
+        fixture.clock = .init(io);
+        fixture.stop = .init(false);
+        try fixture.harness.init(.{
+            .gpa = testing.allocator,
+            .io = io,
+            .clock = fixture.clock.clock(),
+            .guard = .{ .kind = .passthrough, .available = false },
+            .profiles = &.{null},
+            .root = try fixture.path("project"),
+            .env = &.{ "PATH=/usr/bin:/bin", "LC_ALL=C" },
+            .spill_dir = try fixture.path("spill"),
+            .bash = if (bash) "/bin/bash" else "",
+        });
+    }
+
+    fn deinit(fixture: *Fixture) void {
+        fixture.harness.deinit();
+        fixture.memory.deinit();
+        fixture.tmp.cleanup();
+        fixture.* = undefined;
+    }
+
+    fn arena(fixture: *Fixture) Allocator {
+        return fixture.memory.allocator();
+    }
+
+    fn path(fixture: *Fixture, relative: []const u8) Allocator.Error![]const u8 {
+        return std.fs.path.join(fixture.arena(), &.{ fixture.base, relative });
+    }
+
+    fn put(fixture: *Fixture, file: []const u8, data: []const u8) FixtureError!void {
+        try fixture.tmp.dir.createDirPath(testing.io, std.fs.path.dirname(file).?);
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data = data });
+    }
+
+    fn call(fixture: *Fixture, kind: catalog.Kind, args: []const u8) catalog.Result {
+        return fixture.harness.run(fixture.arena(), kind, args, true, &fixture.stop, .script);
+    }
+
+    fn call_text(fixture: *Fixture, kind: catalog.Kind, args: []const u8) catalog.Result {
+        return fixture.harness.run(fixture.arena(), kind, args, false, &fixture.stop, .script);
+    }
+};
+
+fn has(text: []const u8, want: []const u8) error{TestUnexpectedResult}!void {
+    if (std.mem.find(u8, text, want) != null) return;
+    std.debug.print("wanted {q} in:\n{s}\n", .{ want, text });
+    return error.TestUnexpectedResult;
+}
+
+fn allow(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+    return "";
+}
+
+fn deny(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+    return "reads it (test lock)";
+}
+
+test "library roots: a build collection supplies logical paths to the path tools" {
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("shared/fmt/fmt.zig", "pub fn shout() void {}\n");
+    try fixture.put("project/build.sh", "build src -collection:shared=../shared\n");
+    try fixture.put("project/src/main.zig", "const fmt = @import(\"shared:fmt\");\n");
+    const listing = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(!listing.failed);
+    try has(listing.text, "shared: ");
+    try has(listing.text, "(build file: build.sh)");
+    const read = fixture.call(.read, "{\"path\":\"shared:fmt/fmt.zig\"}");
+    try testing.expect(!read.failed);
+    try has(read.text, "pub fn shout() void {}");
+    try has(read.details_json, "\"path\":\"shared:fmt/fmt.zig\"");
+    const literal = try fixture.path("shared/fmt/fmt.zig");
+    try fixture.put("shared/literal.txt", literal);
+    const raw = fixture.call(.read, "{\"path\":\"shared:literal.txt\",\"raw\":true}");
+    try testing.expect(!raw.failed);
+    try testing.expectEqualStrings(literal, raw.text);
+    const symbol = fixture.call_text(
+        .read,
+        "{\"path\":\"shared:fmt/fmt.zig\",\"symbol\":\"shout\"}",
+    );
+    try testing.expect(!symbol.failed);
+    try has(symbol.text, "shout");
+    try has(symbol.text, "shared:fmt/fmt.zig");
+    const outline = fixture.call_text(.read, "{\"path\":\"shared:fmt\",\"outline\":true}");
+    try testing.expect(!outline.failed);
+    try has(outline.text, "shout");
+    const grep = fixture.call(.grep, "{\"pattern\":\"shout\",\"path\":\"shared:\"}");
+    try testing.expect(!grep.failed);
+    try has(grep.text, "shared:fmt/fmt.zig");
+    try testing.expect(std.mem.find(u8, grep.text, try fixture.path("shared")) == null);
+    const find = fixture.call(.find, "{\"pattern\":\"*.zig\",\"path\":\"shared:\"}");
+    try testing.expect(!find.failed);
+    try has(find.text, "\"shared:fmt/\"[1]: fmt.zig");
+    const ls = fixture.call(.ls, "{\"path\":\"shared:fmt\"}");
+    try testing.expect(!ls.failed);
+    try has(ls.text, "fmt.zig");
+    var root = try fixture.tmp.dir.openDir(testing.io, "project", .{});
+    defer root.close(testing.io);
+    var disk: DiskTree = .{ .io = testing.io, .root = root };
+    var tree = disk.tree();
+    tree.checkout = fixture.harness.context.root;
+    var finder: LineFinder = .{};
+    var scout: Scout = .{
+        .io = testing.io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "roots",
+        .library_roots = &fixture.harness.library_roots,
+        .read_scope = .{ .context = &fixture, .check = allow },
+    };
+    const request =
+        \\{"path":"shared:","queries":[{"id":"s","op":"symbols","symbol":"shout"}]}
+    ;
+    const scouted = try scout.call(fixture.arena(), request, true);
+    try testing.expect(!scouted.failed);
+    try has(scouted.text, "shout");
+    try has(scouted.text, "shared:fmt/fmt.zig");
+    const missing = fixture.call(.read, "{\"path\":\"shared:fmt/none.zig\"}");
+    try testing.expect(missing.failed);
+    try has(missing.text, "shared:fmt/none.zig");
+}
+
+test "library roots: site packages, dependencies, settings and bash supply roots" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(true);
+    defer fixture.deinit();
+    try fixture.put("project/pyproject.toml", "[project]\nname = \"p\"\n");
+    try fixture.put(
+        "project/.venv/lib/python3.12/site-packages/req/__init__.py",
+        "def get(url):\n    pass\n",
+    );
+    try fixture.put("util/util.go", "package util\n\nfunc Helper() {}\n");
+    try fixture.put("project/go.mod", "module example.com/app\n\n" ++
+        "replace example.com/util => ../util\n");
+    try fixture.put("zdeps/lib.zig", "pub fn zag() void {}\n");
+    try fixture.put("vend/v.zig", "pub fn vee() void {}\n");
+    try fixture.put("learnt/deep/l.zig", "pub fn ell() void {}\n");
+    try fixture.put("project/build.zig.zon", ".{ .dependencies = .{ .z = .{ .path = " ++
+        "\"../zdeps\" } } }\n");
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"vendored\":\"../vend\"}}");
+    const py_list = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(!py_list.failed);
+    try has(py_list.text, "site: .venv/lib/python3.12/site-packages (built-in)");
+    const py_grep = fixture.call(.grep, "{\"pattern\":\"def get\",\"path\":\"site:\"}");
+    try testing.expect(!py_grep.failed);
+    try has(py_grep.text, "site:req/__init__.py");
+    const go_grep = fixture.call(.grep, "{\"pattern\":\"func Helper\",\"path\":\"util:\"}");
+    try testing.expect(!go_grep.failed);
+    try has(go_grep.text, "util:util.go");
+    const go_read = fixture.call(.read, "{\"path\":\"util:util.go\"}");
+    try testing.expect(!go_read.failed);
+    try has(go_read.text, "func Helper()");
+    const zig_read = fixture.call(.read, "{\"path\":\"zdeps:lib.zig\"}");
+    try testing.expect(!zig_read.failed);
+    try has(zig_read.text, "pub fn zag");
+    const config = fixture.call(.read, "{\"path\":\"vendored:v.zig\"}");
+    try testing.expect(!config.failed);
+    try has(config.text, "pub fn vee");
+    const bash = fixture.call(.bash, try fixture.arena().print(
+        "{{\"command\":\"grep -rn ell {s}\"}}",
+        .{try fixture.path("learnt/deep")},
+    ));
+    try testing.expect(!bash.failed);
+    const list = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(!list.failed);
+    try has(list.text, "zdeps: ");
+    try has(list.text, "vendored: ");
+    try has(list.text, "(config: .ymir/roots.json)");
+    try has(list.text, "deep: ");
+    try has(list.text, "(learned)");
+    const learned = fixture.call(.grep, "{\"pattern\":\"ell\",\"path\":\"deep:\"}");
+    try testing.expect(!learned.failed);
+    try has(learned.text, "deep:l.zig");
+}
+
+test "library roots: refusals name the rule and a file problem shows once" {
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("lib/a.txt", "alpha\n");
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"lib\":\"../lib\"}}");
+    try fixture.put("project/main.txt", "main\n");
+    const unknown = fixture.call(.read, "{\"path\":\"nope:a.txt\"}");
+    try testing.expect(unknown.failed);
+    try has(unknown.text, "no library root \"nope\" here");
+    try has(unknown.text, "lib: ");
+    const write = fixture.call(.write, "{\"path\":\"lib:b.txt\",\"content\":\"x\"}");
+    try testing.expect(write.failed);
+    try has(write.text, "read-only");
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(testing.io, "lib/b.txt", .{}),
+    );
+    const edit = fixture.call(.edit, "{\"path\":\"lib:a.txt\",\"oldText\":\"alpha\"," ++
+        "\"newText\":\"beta\"}");
+    try testing.expect(edit.failed);
+    try has(edit.text, "read-only");
+    const lexical = fixture.call(.read, "{\"path\":\"lib:../project/main.txt\"}");
+    try testing.expect(lexical.failed);
+    try has(lexical.text, "leaves the library root lib:");
+    if (@import("builtin").os.tag != .windows) {
+        try fixture.tmp.dir.symLink(testing.io, "../project", "lib/out", .{ .is_directory = true });
+        const escaped = fixture.call(.read, "{\"path\":\"lib:out/main.txt\"}");
+        try testing.expect(escaped.failed);
+        try has(escaped.text, "leaves the library root lib:");
+    }
+    const state = try fixture.harness.library_roots.snapshot(fixture.arena());
+    const resolved = try state.resolve(fixture.arena(), "lib:a.txt");
+    try testing.expect(resolved == .path);
+    fixture.harness.library_roots.scope = .{ .context = &fixture, .check = deny };
+    const list = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(!list.failed);
+    try has(list.text, "lib: ");
+    try has(list.text, "unavailable: reads it (test lock)");
+    const denied = fixture.call(.read, "{\"path\":\"lib:a.txt\"}");
+    try testing.expect(denied.failed);
+    try has(denied.text, "Blocked by a hard lock: reads it (test lock)");
+    fixture.harness.library_roots.scope = null;
+    try fixture.put(
+        "project/.ymir/roots.json",
+        "{\"roots\":{\"lib\":\"../lib\",\"xx\":{\"sub\":1}}}",
+    );
+    const problem = fixture.call(.read, "{\"path\":\"lib:a.txt\"}");
+    try testing.expect(!problem.failed);
+    try has(problem.text, "roots file problem: .ymir/roots.json: field roots.xx.sub");
+    try has(problem.text, "alpha");
+    const once = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(!once.failed);
+    try has(once.text, "lib: ");
+    try has(once.text, "/lib (config: .ymir/roots.json)");
+    try testing.expect(std.mem.find(u8, once.text, "problem") == null);
+}
+
+test "library roots: the configured user file can change and project trust controls its file" {
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("lib/a.txt", "alpha\n");
+    try fixture.put("settings/roots.json", "{\"roots\":{\"mine\":\"../lib\"}}");
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"here\":\"../lib\"}}");
+    const roots = &fixture.harness.library_roots;
+    roots.configure(try fixture.path("settings/roots.json"), false);
+    try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
+    try testing.expect(fixture.call(.read, "{\"path\":\"here:a.txt\"}").failed);
+    roots.trust();
+    try testing.expect(!fixture.call(.read, "{\"path\":\"here:a.txt\"}").failed);
+    roots.set_file("");
+    try testing.expect(fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
+}

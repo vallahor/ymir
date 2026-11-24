@@ -63,6 +63,7 @@ pub const Scout = struct {
     /// The language server's references; null: syntax answers.
     semantic: ?query.Semantic = null,
     read_scope: ?tree_module.ReadScope = null,
+    library_roots: ?*@import("../harness/library_roots.zig") = null,
 
     fn access_tree(scout: *const Scout) tree_module.Tree {
         var tree = scout.tree;
@@ -82,7 +83,7 @@ pub const Scout = struct {
         args_json: []const u8,
         structured: bool,
     ) Allocator.Error!Result {
-        const request = std.json.parseFromSliceLeaky(
+        var request = std.json.parseFromSliceLeaky(
             JsonValue,
             arena,
             args_json,
@@ -95,7 +96,17 @@ pub const Scout = struct {
             arena,
             request,
         );
-        const tree = scout.access_tree();
+        var tree = scout.access_tree();
+        const LibraryRoots = @import("../harness/library_roots.zig");
+        var dispatch: LibraryRoots.Dispatch = .{ .request = request };
+        if (scout.library_roots) |roots| {
+            dispatch = try roots.prepare(arena, request, .scout);
+            if (dispatch.result) |result| return .{ .text = result.text, .failed = result.failed };
+            request = dispatch.request;
+            if (dispatch.used.items.len > 0) {
+                tree.read_scope = dispatch.scope orelse tree.read_scope;
+            }
+        }
         const outcome = if (query.get(request, "investigation_id") != null or query.get(request, "run") != null)
             try followup.investigate(&scout.followup_context(tree), arena, request)
         else if (query.get(request, "expand") != null)
@@ -107,7 +118,17 @@ pub const Scout = struct {
             .stopped => return .{ .text = "scout watch stopped" },
             .ready => |made| made,
         };
-        return scout.finish(arena, request, &ready, structured);
+        var result = try scout.finish(arena, request, &ready, structured);
+        const shown = try dispatch.show(arena, tree.checkout, .{
+            .text = result.text,
+            .details_json = result.details_json,
+            .failed = result.failed,
+            .nav = result.nav,
+        });
+        result.text = shown.text;
+        result.details_json = shown.details_json;
+        result.nav = shown.nav;
+        return result;
     }
 
     fn followup_context(scout: *const Scout, tree: tree_module.Tree) followup.Context {

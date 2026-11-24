@@ -2021,6 +2021,7 @@ const TrustFeed = struct {
         errdefer comptime unreachable;
         feed.skills.set_entries(entries);
         feed.harness.checks = checks;
+        feed.harness.library_roots.trust();
         feed.codemode.checks = checks;
         var parts = feed.models.base.parts;
         parts.instructions = loads.instructions;
@@ -2067,6 +2068,7 @@ const PolicyFeed = struct {
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
+        const roots_file = try settings_layers.library_roots_file(scratch.allocator(), stack);
         const thinking = try settings_layers.thinking_level_with_parent(
             scratch.allocator(),
             stack,
@@ -2095,7 +2097,10 @@ const PolicyFeed = struct {
         feed.models.set_fold_keep(fold_keep);
         feed.models.put_tools_settings(tools_settings);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
-        if (feed.catalog) |catalog| catalog.set_preferred(preferred);
+        if (feed.catalog) |catalog| {
+            catalog.set_preferred(preferred);
+            catalog.harness.library_roots.set_file(roots_file);
+        }
         if (feed.search) |searcher| searcher.set_order(search_order);
         if (feed.claude) |claude| {
             claude.set_settings(settings.?);
@@ -2844,6 +2849,7 @@ const SessionTools = struct {
             .read_trusted = inputs.tree_trusted,
         };
         session_tools.guard = inputs.guard;
+        const roots_file = try settings_layers.library_roots_file(arena, inputs.stack);
         try session_tools.harness.init(.{
             .gpa = gpa,
             .io = io,
@@ -2863,6 +2869,7 @@ const SessionTools = struct {
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy),
         });
+        session_tools.harness.library_roots.configure(roots_file, inputs.tree_trusted);
     }
 
     /// Do not substitute the unknown outer profile for a file rule the policy added.

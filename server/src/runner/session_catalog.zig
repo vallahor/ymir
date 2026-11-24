@@ -194,7 +194,12 @@ pub const SessionCatalog = struct {
         });
         errdefer session.client.deinit();
         session.lsp = .{ .client = &session.client, .table = &EMPTY_TABLE };
+        inputs.harness.library_roots.scope = if (inputs.policy) |gate| .{
+            .context = gate,
+            .check = library_read_refusal,
+        } else null;
         session.scout = .{
+            .library_roots = &inputs.harness.library_roots,
             .io = io,
             .tree = session.disk.tree(),
             .finder = session.trees.finder(),
@@ -1011,6 +1016,18 @@ fn scout_read_refusal(
     return gate.scout_read_refusal(arena, path);
 }
 
+fn library_read_refusal(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    const lock = try gate.scout_read_refusal(arena, path);
+    if (lock.len > 0) return lock;
+    if (try gate.allows_read(arena, path)) return "";
+    return "the policy does not allow reads here";
+}
+
 /// The session policy's verdict on `net host:port` for a grammar download: the rule that
 /// decides, or null when only the mode preset does (the proxy's rule input, net.RuleDecision).
 fn gate_net_rule(context: *anyopaque, host: []const u8, port: u16) net.RuleDecision {
@@ -1063,6 +1080,16 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "repo/src");
     try tmp.dir.createDirPath(io, "home/.ssh");
+    try tmp.dir.createDirPath(io, "home/lib");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/lib/public.zig",
+        .data = "const public_value = 41;\n",
+    });
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/roots.json",
+        .data = "{\"roots\":{\"public\":\"../home/lib\",\"private\":\"../home/.ssh\"}}",
+    });
     try tmp.dir.writeFile(io, .{
         .sub_path = "home/.ssh/private.zig",
         .data = "const secret_value = 912;\n",
@@ -1128,6 +1155,19 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
     const result = try catalog.wait(call, arena);
     try testing.expect(result.failed);
     try testing.expectEqualStrings("scout source blocked: reads ~/.ssh", result.text);
+
+    const permitted = try catalog.start("read", "{\"path\":\"public:public.zig\"}", false, &stop);
+    const read = try catalog.wait(permitted, arena);
+    try testing.expect(!read.failed);
+    try testing.expect(std.mem.find(u8, read.text, "public_value") != null);
+    const blocked = try catalog.start("read", "{\"path\":\"private:private.zig\"}", false, &stop);
+    const refused = try catalog.wait(blocked, arena);
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings("Blocked by a hard lock: reads ~/.ssh", refused.text);
+    const listing_call = try catalog.start("ls", "{\"path\":\":\"}", false, &stop);
+    const listing = try catalog.wait(listing_call, arena);
+    try testing.expect(!listing.failed);
+    try testing.expect(std.mem.find(u8, listing.text, "unavailable: reads ~/.ssh") != null);
 }
 
 /// A catalog of MCP-named tools that answer with their name and arguments.
