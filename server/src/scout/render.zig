@@ -386,6 +386,12 @@ fn rows_of(
     return .hits;
 }
 
+fn write_range_path(w: *Writer, path: []const u8) Writer.Error!void {
+    try w.writeAll(" [");
+    try label(w, path);
+    try w.writeByte(']');
+}
+
 fn lines_label(w: *Writer, first: u32, last: u32) Writer.Error!void {
     if (first == last) return w.print(":{d}", .{first});
     try w.print(":{d}-{d}", .{ first, last });
@@ -493,6 +499,43 @@ fn write_investigation(w: *Writer, packet: *const Packet) Writer.Error!void {
             }
         },
     }
+}
+
+/// Project the root arguments used by Scout call examples and saved rerun recipes. Scout
+/// dispatch resolves aliases only in these two fields; query selectors must stay native.
+pub fn display_request(
+    arena: Allocator,
+    request: JsonValue,
+    aliases: packet_module.PathAliases,
+) Allocator.Error!JsonValue {
+    if (aliases.roots.len == 0 or request != .object) return request;
+    var copy: std.json.ObjectMap = .empty;
+    try copy.ensureTotalCapacity(arena, request.object.count());
+    for (request.object.keys(), request.object.values()) |field, value| {
+        const control = std.meta.stringToEnum(query_module.Control, field);
+        const shown: JsonValue = if (control) |kind| switch (kind) {
+            .path => try display_path_value(arena, value, aliases),
+            .paths => if (value == .array) items: {
+                var paths = try std.json.Array.initCapacity(arena, value.array.items.len);
+                for (value.array.items) |item| {
+                    paths.appendAssumeCapacity(try display_path_value(arena, item, aliases));
+                }
+                break :items .{ .array = paths };
+            } else value,
+            .queries, .view, .watch, .json => value,
+        } else value;
+        copy.putAssumeCapacity(field, shown);
+    }
+    return .{ .object = copy };
+}
+
+fn display_path_value(
+    arena: Allocator,
+    value: JsonValue,
+    aliases: packet_module.PathAliases,
+) Allocator.Error!JsonValue {
+    if (value != .string) return value;
+    return .{ .string = try aliases.path(arena, value.string) };
 }
 
 fn write_roots(w: *Writer, request: JsonValue) Writer.Error!void {
@@ -685,10 +728,11 @@ fn render_query(
         try w.writeAll(q.note.message());
         try w.writeAll(".\n");
     }
-    if (q.lsp) |row| try w.print(
-        "  [LSP {s}: {t}; {s}; {s}]\n",
-        .{ row.path, row.status, row.detail, row.recovery },
-    );
+    if (q.lsp) |row| {
+        try w.writeAll("  [LSP ");
+        try label(w, row.path);
+        try w.print(": {t}; {s}; {s}]\n", .{ row.status, row.detail, row.recovery });
+    }
     const ok = q.status == .ok or q.status == .no_match;
     if (!noted and (q.partial or !ok)) {
         try w.writeAll("  ");
@@ -871,8 +915,7 @@ fn render_query(
             var matched = false;
             for (g.symbols.items) |s| matched = matched or body_of(s, r);
             if (matched) continue;
-            var at_path: []const u8 = "";
-            if (!std.mem.eql(u8, r.path, g.path)) at_path = try arena.print(" [{s}]", .{r.path});
+            const show_path = !std.mem.eql(u8, r.path, g.path);
             const line = std.mem.trimEnd(u8, r.text, "\n");
             if (r.name.len == 0 and r.first == r.last and line.len > 0 and std.mem.findScalar(
                 u8,
@@ -886,7 +929,8 @@ fn render_query(
                     try label(w, r.def);
                     try w.writeByte(']');
                 }
-                try w.print("{s}: {s}\n", .{ at_path, line });
+                if (show_path) try write_range_path(w, r.path);
+                try w.print(": {s}\n", .{line});
                 continue;
             }
             try w.writeAll(pad);
@@ -895,7 +939,8 @@ fn render_query(
                 try w.writeByte(' ');
             }
             try lines_label(w, r.first, r.last);
-            try w.print("{s}\n", .{at_path});
+            if (show_path) try write_range_path(w, r.path);
+            try w.writeByte('\n');
             try source_text(w, arena, r.text, pad, r.first);
         }
     }
@@ -946,4 +991,113 @@ fn render_query(
         }
         try w.writeByte('\n');
     }
+}
+const ESCAPED_ROOT = "/outside/quo\"ted\\root";
+const ESCAPED_FILE = "/file\"with\\tab\t.zig";
+const ESCAPED_ALIASES: packet_module.PathAliases = .{
+    .checkout = "/project",
+    .roots = &.{.{ .name = "lib", .path = ESCAPED_ROOT, .source = .config }},
+};
+
+test "scout display: alias escaped paths without changing evidence payloads" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const native = ESCAPED_ROOT ++ ESCAPED_FILE;
+    const aliased = "lib:" ++ ESCAPED_FILE[1..];
+    const symbol: Symbol = .{
+        .path = native,
+        .name = native,
+        .kind = .constant,
+        .first = 1,
+        .last = 1,
+    };
+    var packet: Packet = .{};
+    try packet.queries.append(arena, .{
+        .id = "test",
+        .op = .body,
+        .seed = symbol,
+        .lsp = .{ .path = native, .status = .empty, .detail = native, .recovery = "retry" },
+    });
+    const query = &packet.queries.items[0];
+    const group = try query.group(arena, native);
+    try group.symbols.append(arena, symbol);
+    try group.ranges.append(arena, .{
+        .path = native,
+        .name = native,
+        .first = 1,
+        .last = 1,
+        .text = native,
+        .def = native,
+    });
+    packet.retention = .{ .available = .{ .result_id = "result", .targets = &.{.{
+        .id = "result:1",
+        .path = native,
+        .name = native,
+        .first = 1,
+        .last = 1,
+        .version = 0,
+        .body = .present,
+    }} } };
+    const shown = try packet_module.display_packet(arena, &packet, ESCAPED_ALIASES);
+    try testing.expectEqualStrings(native, group.path);
+    try testing.expectEqualStrings(native, group.symbols.items[0].path);
+    try testing.expectEqualStrings(native, group.ranges.items[0].path);
+    try testing.expectEqualStrings(native, packet.retention.available.targets[0].path);
+
+    const text = try render(arena, &shown, .null);
+    try testing.expect(std.mem.find(u8, text, "\"lib:file\\\"with\\\\tab\\t.zig\"") != null);
+    try testing.expect(std.mem.find(u8, text, "1: " ++ native ++ "\n") != null);
+
+    const encoded = try packet_module.details(arena, &shown, "");
+    const json = try std.json.parseFromSliceLeaky(JsonValue, arena, encoded, .{});
+    const row = get(json, "queries").?.array.items[0];
+    const file = get(row, "groups").?.array.items[0];
+    const definition = get(file, "symbols").?.array.items[0];
+    const range = get(file, "ranges").?.array.items[0];
+    const target = get(get(json, "retention").?, "targets").?.array.items[0];
+    for ([_]JsonValue{ file, definition, range, target, get(row, "lsp").? }) |entry| {
+        try testing.expectEqualStrings(aliased, string_of(get(entry, "path")));
+    }
+    try testing.expectEqualStrings(native, string_of(get(definition, "name")));
+    try testing.expectEqualStrings(native, string_of(get(range, "text")));
+    try testing.expectEqualStrings(native, string_of(get(range, "def")));
+    try testing.expectEqualStrings(native, string_of(get(get(row, "lsp").?, "detail")));
+}
+
+test "scout display: use aliases in Lua call roots before escaping" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const native = ESCAPED_ROOT ++ ESCAPED_FILE;
+    const call = try std.json.Stringify.valueAlloc(arena, .{
+        .paths = .{ native, "/outside/other" },
+        .queries = .{.{ .id = "h", .op = "occurrences", .pattern = native }},
+    }, .{});
+    const request = try std.json.parseFromSliceLeaky(JsonValue, arena, call, .{});
+    const shown = try display_request(arena, request, ESCAPED_ALIASES);
+    const shown_roots = get(shown, "paths").?.array.items;
+    try testing.expectEqualStrings("lib:" ++ ESCAPED_FILE[1..], shown_roots[0].string);
+    try testing.expectEqualStrings("/outside/other", shown_roots[1].string);
+    try testing.expectEqualStrings(native, get(request, "paths").?.array.items[0].string);
+
+    var packet: Packet = .{};
+    try packet.queries.append(arena, .{
+        .id = "h",
+        .op = .occurrences,
+        .more = true,
+        .next = 1,
+        .stop = .{ .entries = true },
+        .focus = native,
+    });
+    const projected = try packet_module.display_packet(arena, &packet, ESCAPED_ALIASES);
+    const rendered = try render(arena, &projected, shown);
+    const part = "path=\"lib:file\\\"with\\\\tab\\t.zig\"";
+    try testing.expect(std.mem.find(u8, rendered, "Next: tools.scout{" ++ part) != null);
+    const roots = "paths={\"lib:file\\\"with\\\\tab\\t.zig\",\"/outside/other\"}";
+    try testing.expect(std.mem.find(u8, rendered, "Continuation: tools.scout{" ++ roots) != null);
+    const pattern = "pattern=\"/outside/quo\\\"ted\\\\root/file\\\"with\\\\tab\\t.zig\"";
+    try testing.expect(std.mem.find(u8, rendered, pattern) != null);
 }
