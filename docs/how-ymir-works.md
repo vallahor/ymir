@@ -357,13 +357,16 @@ the walk alone (`server/src/search/backends.zig:Order`).
   (`server/src/search/backends.zig:COVER_MS_MAX`). After write, edit or bash, the index rescans before its next
   search.
 - rg runs from PATH as `rg --files` or `rg --files-with-matches`, with hidden files but no hidden folders, and with
-  `.gitignore` and `.git/info/exclude` also outside a git repository (no `.ignore`, `.rgignore` or global file). For a
-  folder under the root, the root's exclude and `.gitignore` go in as `--ignore-file`; a `.gitignore` between the root
-  and that folder sends the search to the walk. A missing rg, or an exit code over 1, goes to the next backend.
+  `.rgignore`, `.ignore`, `.gitignore` and `.git/info/exclude` also outside a git repository (no global file). For a
+  folder under the root, the root's exclude and `.gitignore` go in as `--ignore-file`; an ignore file of any kind
+  between the root and that folder, or a `.rgignore` or `.ignore` in the root, sends the search to the walk. A missing
+  rg, or an exit code over 1, goes to the next backend.
 - The walk reads every folder except the hidden ones and `node_modules`, `zig-out`, `target` and `__pycache__`.
 
-All three skip the files that git ignores: the `.gitignore` files from the project root down (never above it) and
-the root's `.git/info/exclude` (through a worktree's `.git` file to its common folder). The walk reads them with a
+All three skip the ignored files: the `.rgignore`, `.ignore` and `.gitignore` files from the project root down (never
+above it) and the root's `.git/info/exclude` (through a worktree's `.git` file to its common folder). As in rg, the
+first kind with a matching rule decides: `.rgignore`, then `.ignore`, then `.gitignore` with the exclude under it; in
+one kind the deepest file decides. The walk reads them with a
 bounded parser (`server/src/search/ignore.zig`): `!`, a leading and a trailing `/`, `*`, `?`, `[...]`, `**` and `\`;
 at most 1000 ignore files per walk, 1 MiB and 10000 lines per file, patterns of up to 1024 bytes. It does not read
 `core.excludesFile`, the global git config, or the exclude of a nested repository. read and edit still take an

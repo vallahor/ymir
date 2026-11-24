@@ -3111,8 +3111,7 @@ test "read defs: a missing file with symbols searches its folder, then the proje
     );
     try fixture.put("src/local/a.odin", "package p\nA :: proc() {\n\tFoo :: proc() {}\n}\n");
     try fixture.put("src/other/b.odin", "package p\nB :: proc() {\n\tFoo :: proc() {}\n}\n");
-    // The search reads .gitignore files only (search/backends.zig); the rule is the same.
-    try fixture.put(".gitignore", "ignored/\n");
+    try fixture.put(".ignore", "ignored/\n");
     try fixture.put("ignored/secret.odin", "package p\nHidden :: proc() -> int { return 44 }\n");
     try fixture.put(".hidden/secret.odin", "package p\nHidden :: proc() -> int { return 55 }\n");
     const Case = struct { args: []const u8, want: []const u8, absent: []const u8, failed: bool };
