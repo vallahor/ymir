@@ -62,6 +62,7 @@ const notes_module = @import("notes.zig");
 const notice_nonce = @import("notice.zig");
 const explore = @import("../harness/explore.zig");
 const rewind_module = @import("rewind.zig");
+const rules_module = @import("rules.zig");
 const telemetry = @import("../telemetry.zig");
 
 const Tools = tools_module.Tools;
@@ -177,6 +178,8 @@ fold_id: u64 = 0,
 folds: u32 = 0,
 /// The running turn's telemetry (task thread only).
 run_stats: telemetry.RunStats = .{},
+/// The stream rules, read at the first run (task thread only).
+rules: rules_module.Set,
 /// Nanoseconds inside `push`, all threads: the time the runner's queue takes.
 emit_ns: std.atomic.Value(u64) = .init(0),
 
@@ -361,6 +364,8 @@ pub const Config = struct {
     thinking: thinking_module.Level = .adaptive,
     /// The tools mode of the model (`tools_mode`, `tools_mode_models`, `YMIR_TOOLS`).
     tools_mode: tools_module.Mode = .all,
+    /// The folders of the stream rules, in their order (`rules.zig`). Empty: no rules.
+    rules_dirs: []const []const u8 = &.{},
 };
 
 const Kind = enum {
@@ -599,6 +604,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .fold_keep = .init(config.fold_keep),
         .payload_arena = .init(gpa),
         .request_arena = .init(gpa),
+        .rules = .init(gpa),
     };
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
     native.guide.pieces = config.outcome;
@@ -621,6 +627,7 @@ pub fn deinit(native: *Native) void {
     if (native.pin) |*pin| pin.deinit();
     native.guide.deinit();
     native.rewind.deinit(native.gpa);
+    native.rules.deinit(native.gpa);
     native.history.deinit();
     native.message_rows.deinit(native.gpa);
     native.policy_sent.deinit(native.gpa);
@@ -1440,6 +1447,8 @@ const Answer = union(enum) {
     batch: u8,
     fallback: Handoff,
     continuation: struct { reason: Continuation, progress: bool },
+    /// A stream rule cut the answer: the request goes again with the rule's reminder.
+    rule_cut,
 };
 
 // As in the reference, useful text resets the limit on consecutive unproductive answers.
@@ -1451,6 +1460,8 @@ fn turn(native: *Native) TurnError!TurnResult {
     var step: u32 = 0;
     var empty_continuations: u8 = 0;
     var reminder: ?Continuation = null;
+    try native.rules.load(native.gpa, native.io, native.config.rules_dirs);
+    native.rules.run_start();
     while (step < STEPS_MAX) : (step += 1) {
         if (native.stopped()) return .ended;
         try native.take_steers();
@@ -1464,6 +1475,7 @@ fn turn(native: *Native) TurnError!TurnResult {
         reminder = null;
         switch (answer) {
             .ended => return .ended,
+            .rule_cut => {},
             .fallback => |cause| {
                 const route = native.fallback_route().?;
                 native.fallback_used = true;
@@ -2206,6 +2218,15 @@ fn request_answer(
     call.thinking_chars = collect.thinking_bytes;
     // A cancel in a retry wait sent no other attempt: nothing more to count.
     const cost = if (lines.open) native.account(call, collect.usage, lines.gap_cold) else null;
+    if (collect.rule) |index| {
+        // The cut answer has no blocks: its line counts no text.
+        call.text_chars = 0;
+        call.thinking_chars = 0;
+        // The cut was this agent's own: the flag goes before the next request. A stop that
+        // came meanwhile set `stop` before the flag, so the check below still sees it.
+        native.abort_call.rearm(native.io);
+        if (!native.stopped()) return native.rule_cut(&collect, index);
+    }
     if (native.stopped()) {
         // The text that came stays in the history; calls without their end go.
         if (collect.text.items.len > 0) try native.history.append_text(
@@ -2273,7 +2294,7 @@ fn request_answer(
     const before_answer = native.history.items().len;
     switch (answer) {
         .ended => return .ended,
-        .fallback => unreachable,
+        .fallback, .rule_cut => unreachable,
         .continuation => |next| {
             if (next.progress) try native.history.append_text(.assistant, collect.text.items);
         },
@@ -2338,6 +2359,21 @@ fn request_answer(
     native.stream_answer_ms = if (collect.early) answer_at else null;
     collect.early = false;
     return answer;
+}
+
+/// A stream rule cut the answer: what streamed goes, the rule is fired for this run, and its
+/// body goes into the context as a reminder for the request that comes again. The client
+/// sees the cut answer as an empty message, also when no text came.
+fn rule_cut(native: *Native, collect: *Collect, index: u8) TurnError!Answer {
+    assert(!collect.early);
+    if (!collect.started) try native.push(.{ .kind = .message_start });
+    try native.push_text(.message_end, "");
+    native.rules.fire(index);
+    native.run_stats.rules += 1;
+    const rule = &native.rules.rules.items[index];
+    try native.append_reminder(try rules_module.reminder(collect.arena, rule));
+    try native.push_level_text(.warning, try rules_module.note(collect.arena, rule));
+    return .rule_cut;
 }
 
 /// Keeps the breakdown of `sent` for `x-ymir/payload`.
@@ -3054,7 +3090,7 @@ fn rewind_after(native: *Native) TurnError!void {
             native.tools.folded();
             if (native.rewrite == .none) native.rewrite = .rewind;
             native.context_tokens = 0;
-            try native.append_rewind_reminder(
+            try native.append_reminder(
                 try rewind_module.note(arena, dropped_count, report, files, step),
             );
             try native.push_text(.notice, said);
@@ -3062,7 +3098,7 @@ fn rewind_after(native: *Native) TurnError!void {
             native.run_stats.rewound_messages += @intCast(dropped_count);
         } else {
             // No mark, or a fold after the checkpoint: the messages stay, the report too.
-            try native.append_rewind_reminder(
+            try native.append_reminder(
                 try rewind_module.note(arena, null, report, files, step),
             );
         }
@@ -3073,8 +3109,9 @@ fn rewind_after(native: *Native) TurnError!void {
     }
 }
 
-/// A rewind reminder goes to the provider, not to the session log.
-fn append_rewind_reminder(native: *Native, text: []const u8) TurnError!void {
+/// A reminder (a rewind's report, a stream rule's body) goes to the provider, not to the
+/// session log.
+fn append_reminder(native: *Native, text: []const u8) TurnError!void {
     const logged = native.log.append_fn != null;
     if (logged) {
         try native.save(false);
@@ -3664,12 +3701,16 @@ const Collect = struct {
     cut: ?*transport.Abort = null,
     /// The `call_stats` lines of a model request; null: a ping or a summary call.
     lines: ?*CallLines = null,
+    /// The stream rule that cut this answer; null: none.
+    rule: ?u8 = null,
 
     const Pending = struct {
         index: u32,
         id: []const u8,
         name: []const u8,
         args: ?[]const u8 = null,
+        /// The argument deltas so far, kept only for the stream rules.
+        streamed: std.ArrayList(u8) = .empty,
     };
 
     fn answer(collect: *const Collect) error{OutOfMemory}!Answer {
@@ -3804,6 +3845,7 @@ const Collect = struct {
     fn start_stream(collect: *Collect) void {
         const native = collect.native;
         if (!collect.stream or native.config.descriptor.wire == .custom) return;
+        if (collect.rule != null) return;
         if (!native.gate.allows_codemode_stream() or native.stopped()) return;
         const call = collect.stream_call("");
         if (!std.mem.eql(u8, call.name, CODEMODE_NAME)) return;
@@ -3889,6 +3931,7 @@ const Collect = struct {
                 }
                 try native.push(.{ .kind = .delta, .a = try native.gpa.dupe(u8, text) });
                 native.wake.call();
+                try collect.watch(collect.text.items, false);
             },
             .thinking_start => try collect.end_thinking(),
             .thinking_delta => |text| {
@@ -3921,6 +3964,12 @@ const Collect = struct {
                 if (collect.early and collect.calls[0].index == delta.index) {
                     try collect.feed_stream(delta.text);
                 }
+                if (!collect.watched()) return;
+                for (collect.calls[0..collect.call_count]) |*call| {
+                    if (call.index != delta.index) continue;
+                    try call.streamed.appendSlice(arena, delta.text);
+                    try collect.watch(call.streamed.items, true);
+                }
             },
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
@@ -3932,6 +3981,7 @@ const Collect = struct {
                         try collect.feed_stream(end.text[sent.len..]);
                     } else collect.mismatch = true;
                 }
+                try collect.watch(end.text, true);
             },
             .usage => |usage| {
                 collect.usage = usage;
@@ -3959,6 +4009,22 @@ const Collect = struct {
                 native.wake.call();
             },
         }
+    }
+
+    /// Rules can cut this stream: an answer to the user with rules, before a cut, while no
+    /// streamed script runs (a script that ran cannot be asked again).
+    fn watched(collect: *const Collect) bool {
+        if (!collect.stream or collect.rule != null or collect.early) return false;
+        return collect.native.rules.count() > 0;
+    }
+
+    /// The end of `text` (the answer's text, or a tool call's arguments) against the rules;
+    /// a match cuts the stream.
+    fn watch(collect: *Collect, text: []const u8, tool: bool) error{OutOfMemory}!void {
+        if (!collect.watched()) return;
+        const native = collect.native;
+        collect.rule = try native.rules.hit(native.gpa, text, tool) orelse return;
+        native.abort_call.set(native.io);
     }
 
     /// Keep visible text separate from the next attempt. A stream that ran work is not retried.
