@@ -3869,17 +3869,26 @@ test "runner process: a worker turn writes one usage line per model call before 
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
 }
 
-test "runner process: the receiver resumes a 503 storm after 10 s and 60 s" {
+test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then tells the parent" {
     const busy: @import("../providers/fake.zig").Reply = .{ .status = .{
         .code = 503,
         .body = "{\"error\":{\"message\":\"busy\"}}",
     } };
     try test_worker_provider_end(.{ .reply = busy, .cause = .connection, .delays = &.{
         10_000, 60_000,
-    } });
+    }, .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+        "HTTP 503: busy [transient: gave up after 4 retries]) · attempt 3 · cause " ++
+        "connection, 2 automatic retries spent\n" ++ PROVIDER_END_USAGE ++ "30 s active" ++
+        PROVIDER_END_COST ++ "\n\nStatus: failed: provider (connection)\n" ++
+        PROVIDER_END_NEXT });
 }
 
-test "runner process: the receiver does not resume a quota end before or after its reset" {
+const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
+const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
+    "(excludes summaries and keepwarm)";
+const PROVIDER_END_NEXT = "Next: fix the provider (login, quota, network), then worker resume\n\n";
+
+test "runner process: the receiver tells the parent of a quota end and does not resume it" {
     try test_worker_provider_end(.{
         .reply = .{ .status = .{
             .code = 429,
@@ -3888,6 +3897,10 @@ test "runner process: the receiver does not resume a quota end before or after i
         } },
         .cause = .quota,
         .reset_ms = 1_800_000_000_000,
+        .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+            "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC]) " ++
+            "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
+            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++ PROVIDER_END_NEXT,
     });
 }
 
@@ -3896,6 +3909,8 @@ const WorkerProviderCase = struct {
     cause: worker_run_module.EndCause,
     delays: []const i64 = &.{},
     reset_ms: i64 = 0,
+    /// The end notice the parent gets after the last attempt.
+    notice: []const u8,
 };
 
 fn worker_test_wait(context: ?*anyopaque, ms: u32) void {
@@ -3907,7 +3922,7 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const Actor = @import("../workers/actor.zig");
+    const Scheduler = @import("../workers/scheduler.zig");
     const Server = @import("../providers/fake.zig").Server;
     const requests_per_turn: u32 = if (case.cause == .quota) 1 else 5;
     const all_requests = requests_per_turn * (case.delays.len + 1);
@@ -3931,45 +3946,92 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    var actor: Actor = .init(gpa, .{});
-    defer actor.deinit();
-    var row: WorkerRun = .{};
-    const id = "yw_provider";
-    try row.set(gpa, "id", id);
-    var effects: Actor.Effects = .{};
-    try actor.receive(.{ .admit = row }, clock.wall, &effects);
-    const index = actor.find(id).?;
+    var db = try worker_db.TestDb.init();
+    defer db.deinit();
+    var runners: WorkerProviderRunners = .{};
+    var scheduler: Scheduler = .init(gpa, db.db, clock.clock(), .{
+        .runners = .{ .context = &runners, .vtable = &.{
+            .spawn = WorkerProviderRunners.spawn,
+            .kill = WorkerProviderRunners.kill,
+        } },
+        .preparer = .{ .context = &runners, .begin_fn = WorkerProviderRunners.begin },
+    });
+    defer scheduler.deinit();
+    var row: WorkerRun = .{ .worktree = false, .report = .pass };
+    try row.set(gpa, "id", "yw_provider");
+    try row.set(gpa, "parent", "sup:s1");
+    try row.set(gpa, "task", "work");
+    const index = try scheduler.start(row);
     for (0..case.delays.len + 1) |attempt| {
-        const worker = actor.get(index);
+        const worker = scheduler.actor.get(index);
         try testing.expectEqual(.running, worker.state);
         try testing.expectEqual(attempt + 1, worker.attempts);
-        try test_worker_provider_turn(&actor, index, &descriptor, &clock, root, case);
+        // Each attempt is a new runner whose turn calls the provider again.
+        try testing.expectEqual(attempt + 1, runners.spawned);
+        try test_worker_provider_turn(&scheduler, index, &descriptor, &clock, root, case);
+        try testing.expectEqual(requests_per_turn * (attempt + 1), fake_served(&server, io));
         try testing.expectEqual(.failed, worker.state);
         try testing.expectEqual(case.cause, worker.cause);
         if (attempt == case.delays.len) break;
+        // The parent hears nothing while a retry is left.
+        try testing.expectEqual(0, try worker_db.mail_unread(db.db, "sup:s1"));
         const due = clock.wall + case.delays[attempt];
-        effects = .{};
         clock.set_wall_ms(due - 1);
-        try actor.receive(.tick, clock.wall, &effects);
+        try scheduler.send(.tick);
         try testing.expectEqual(.failed, worker.state);
+        try testing.expectEqual(attempt + 1, runners.spawned);
         clock.set_wall_ms(due);
-        effects = .{};
-        try actor.receive(.tick, clock.wall, &effects);
+        try scheduler.send(.tick);
         try testing.expectEqual(.running, worker.state);
         try testing.expectEqual(due, worker.started_ms);
     }
     for ([_]i64{ @max(clock.wall, case.reset_ms) - 1, clock.wall + 3_600_000 }) |later| {
-        effects = .{};
-        try actor.receive(.tick, later, &effects);
-        try testing.expectEqual(.failed, actor.get(index).state);
+        clock.set_wall_ms(later);
+        try scheduler.send(.tick);
+        try testing.expectEqual(.failed, scheduler.actor.get(index).state);
     }
-    try testing.expectEqual(case.delays.len + 1, actor.get(index).attempts);
+    try testing.expectEqual(case.delays.len + 1, scheduler.actor.get(index).attempts);
+    try testing.expectEqual(case.delays.len + 1, runners.spawned);
+    const mails = try worker_db.mail_take(db.db, gpa, "sup:s1", 10);
+    defer worker_db.Mail.free_all(gpa, mails);
+    try testing.expectEqual(1, mails.len);
+    // The time left to a quota reset comes from the system clock: the test leaves it out.
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(gpa);
+    const text = mails[0].text;
+    if (std.mem.find(u8, text, " (in ")) |at| {
+        const close = std.mem.findScalarPos(u8, text, at, ')') orelse return error.NoClose;
+        try shown.appendSlice(gpa, text[0..at]);
+        try shown.appendSlice(gpa, text[close + 1 ..]);
+    } else try shown.appendSlice(gpa, text);
+    try testing.expectEqualStrings(case.notice, shown.items);
     try serving.await(io);
     try testing.expectEqual(all_requests, server.served);
 }
 
+/// The requests the fake provider took so far.
+fn fake_served(server: *@import("../providers/fake.zig").Server, io: std.Io) u32 {
+    server.mutex.lockUncancelable(io);
+    defer server.mutex.unlock(io);
+    return server.served;
+}
+
+/// Counts the runner starts of the scheduler; the test runs each turn itself.
+const WorkerProviderRunners = struct {
+    spawned: u32 = 0,
+
+    fn spawn(context: *anyopaque, _: *const WorkerRun) void {
+        const runners: *WorkerProviderRunners = @ptrCast(@alignCast(context));
+        runners.spawned += 1;
+    }
+
+    fn kill(_: *anyopaque, _: *const WorkerRun) void {}
+
+    fn begin(_: *anyopaque, _: u32, _: *const WorkerRun) void {}
+};
+
 fn test_worker_provider_turn(
-    actor: *@import("../workers/actor.zig"),
+    scheduler: *@import("../workers/scheduler.zig"),
     index: u32,
     descriptor: *const descriptor_module.Descriptor,
     clock: *@import("../clock.zig").FakeClock,
@@ -3979,7 +4041,7 @@ fn test_worker_provider_turn(
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const id = actor.get(index).id;
+    const id = scheduler.actor.get(index).id;
     var native: Native = .init(gpa, io, clock.clock(), .{
         .descriptor = descriptor,
         .credential = .{ .secret = "test-key" },
@@ -4038,11 +4100,10 @@ fn test_worker_provider_turn(
             line.text,
         );
     }
-    var effects: @import("../workers/actor.zig").Effects = .{};
-    try actor.receive(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
+    scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
         .cause = line.cause(),
         .@"error" = line.text,
-    } } } }, clock.wall, &effects);
+    } } } });
 }
 
 test "runner process: arguments" {
