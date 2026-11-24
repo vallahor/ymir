@@ -256,10 +256,16 @@ pub const RunStats = struct {
     estimates: u32 = 0,
     unknown: u32 = 0,
     folds: u32 = 0,
+    /// The context tokens the run's folds freed.
+    ctx_freed: u64 = 0,
     summary_input: u64 = 0,
     summary_output: u64 = 0,
     /// Attempts after the first of each request.
     retries: u32 = 0,
+    /// Switches to the fallback route.
+    fallbacks: u32 = 0,
+    /// Answers cut at the output limit or empty that the run asked again.
+    stops: u32 = 0,
     rewinds: u32 = 0,
     rewound_messages: u32 = 0,
     /// The cache diagnostics of the run's requests.
@@ -365,8 +371,8 @@ pub const RunStats = struct {
         try stats.cache.write(w);
         try w.writeByte(',');
         try w.print(
-            "\"folds\":{d},\"ctxFreed\":0,\"summaryInput\":{d},\"summaryOutput\":{d},",
-            .{ stats.folds, stats.summary_input, stats.summary_output },
+            "\"folds\":{d},\"ctxFreed\":{d},\"summaryInput\":{d},\"summaryOutput\":{d},",
+            .{ stats.folds, stats.ctx_freed, stats.summary_input, stats.summary_output },
         );
         try w.print("\"pings\":{d},\"pingRead\":{d},\"pingWrite\":{d},\"pingErrors\":{d}," ++
             "\"pingInput\":{d},\"pingOutput\":{d},\"pingCost\":{d:.6},\"gapWrites\":{d}," ++
@@ -381,9 +387,15 @@ pub const RunStats = struct {
             stats.gap_writes,
             stats.gap_write_tokens,
         });
-        try w.print("\"retries\":{d},\"fallbacks\":0,\"stops\":0,\"rules\":0,\"rewinds\":{d}," ++
+        try w.print("\"retries\":{d},\"fallbacks\":{d},\"stops\":{d},\"rules\":0,\"rewinds\":{d}," ++
             "\"rewoundMsgs\":{d},\"reviews\":0,\"reviewNotes\":0,\"reviewSkipped\":0," ++
-            "\"tools\":{{", .{ stats.retries, stats.rewinds, stats.rewound_messages });
+            "\"tools\":{{", .{
+            stats.retries,
+            stats.fallbacks,
+            stats.stops,
+            stats.rewinds,
+            stats.rewound_messages,
+        });
         for (stats.tools[0..stats.tool_count], 0..) |*stat, index| {
             if (index > 0) try w.writeByte(',');
             try codec.write_string(w, stat.name());

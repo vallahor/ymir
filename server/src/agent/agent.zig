@@ -1456,6 +1456,7 @@ fn turn(native: *Native) TurnError!TurnResult {
             .fallback => |cause| {
                 const route = native.fallback_route().?;
                 native.fallback_used = true;
+                native.run_stats.fallbacks += 1;
                 try native.handoff(route, cause);
             },
             .continuation => |next| {
@@ -1467,6 +1468,10 @@ fn turn(native: *Native) TurnError!TurnResult {
                         return .ended;
                     }
                     empty_continuations += 1;
+                }
+                switch (next.reason) {
+                    .length, .empty => native.run_stats.stops += 1,
+                    .broken => {},
                 }
                 reminder = next.reason;
             },
@@ -2547,13 +2552,15 @@ fn fold_run(
     native.rewrite = .fold;
     native.fold_bytes = note.len;
     native.context_tokens = 0;
+    const tokens_after = fold.scale_tokens(
+        fold.tokens(try native.context_view(arena, false)),
+        ratio,
+    );
+    native.run_stats.ctx_freed += @intCast(@max(tokens_before - tokens_after, 0));
     return .{
         .summary = note,
         .tokens_before = tokens_before,
-        .tokens_after = fold.scale_tokens(
-            fold.tokens(try native.context_view(arena, false)),
-            ratio,
-        ),
+        .tokens_after = tokens_after,
     };
 }
 

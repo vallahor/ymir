@@ -1246,6 +1246,12 @@ test "agent core: the fold trigger uses scaled history and the model window" {
             try pull(&h.native, &out, null);
         }
         try testing.expectEqual(@as(u32, @intFromBool(small)), h.native.folds);
+        // The last turn's stats count the context its fold freed: the long message's tokens.
+        if (small) {
+            try testing.expect(h.native.run_stats.ctx_freed > 40_000);
+        } else {
+            try testing.expectEqual(@as(u64, 0), h.native.run_stats.ctx_freed);
+        }
         try h.finish();
         const bodies = h.server.bodies.items;
         try testing.expectEqual(@as(usize, if (small) 4 else 3), bodies.len);
@@ -1290,6 +1296,7 @@ test "agent core: a fold summarizes the span before the newest step" {
         out.written(),
     );
     try testing.expectEqual(@as(u32, 1), h.native.folds);
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.folds);
     try testing.expect(h.native.fold_id != 0);
     const messages = h.native.history.items();
     try testing.expectEqual(@as(usize, 4), messages.len);
@@ -1793,6 +1800,7 @@ test "agent recovery: length discards both calls and sends the retained text" {
             "start\ndelta finished\nend finished\ndone\n",
         out.written(),
     );
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.stops);
     const bodies = try h.finish_recovery();
     try testing.expectEqual(2, bodies.len);
     try testing.expect(std.mem.find(u8, bodies[1], "partial answer") != null);
@@ -1821,6 +1829,8 @@ test "agent recovery: empty and malformed batches share the two-continuation cap
         "failure the provider returned no usable answer\n",
         out.written(),
     );
+    // The empty answer asked again is a stop; the incomplete batch and the last answer are not.
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.stops);
     const bodies = try h.finish_recovery();
     try testing.expectEqual(3, bodies.len);
     try testing.expect(std.mem.find(u8, bodies[1], "had no text and no tool call") != null);
@@ -1936,6 +1946,7 @@ test "agent handoff: fallback keeps the result and sends the configured route on
     try h.native.agent().prompt(.{ .text = "Keep the goal and result." });
     try pull(&h.native, &out, null);
     try expect_body(out.written(), "m to worker-provider/backup (transient recovery exhausted)");
+    try testing.expectEqual(@as(u32, 1), h.native.run_stats.fallbacks);
     try expect_body(out.written(), "end finished the task\ndone\n");
     const bodies = try h.finish_recovery();
     const next = 1 + busy.len;
