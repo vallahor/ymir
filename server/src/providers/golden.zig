@@ -807,7 +807,8 @@ test "providers golden 6: keepwarm only where the descriptor sets it" {
     const request = request_of(descriptor.find("anthropic").?, FIXTURES[1]);
     const ping = try transport.request_for(&request, descriptor.find("anthropic").?, .ping);
     try testing.expectEqual(@as(?u32, 1), ping.max_output);
-    try testing.expectEqual(types.ThinkingMode.off, ping.thinking);
+    try testing.expectEqual(request.thinking, ping.thinking);
+    try testing.expectEqual(request.effort, ping.effort);
     try testing.expectEqual(request.messages.len, ping.messages.len);
     for (&descriptor.BUILT_IN) |*entry| {
         if (entry.flags.keepwarm) continue;

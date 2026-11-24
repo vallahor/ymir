@@ -205,6 +205,18 @@ stop: std.atomic.Value(bool) = .init(false),
 /// A steer waits for the next request: a running script stops at its next call.
 steered: std.atomic.Value(bool) = .init(false),
 abort_call: transport.Abort = .{},
+/// The arena of the last request: it holds the request kept for keepwarm pings.
+request_arena: std.heap.ArenaAllocator,
+/// The last answered request, in `request_arena`; valid while `keepwarm.kept`.
+kept_request: types.Request = undefined,
+/// The tool round's ping timer.
+ping_thread: ?std.Thread = null,
+/// The round ended: the timer stops.
+ping_stop: std.atomic.Value(bool) = .init(false),
+/// Wakes the waiting timer at the round's end.
+ping_wake: std.Io.Event = .unset,
+/// The cut of the ping in flight, guarded by the lock; null: none.
+ping_cut: ?*transport.Abort = null,
 answer_event: std.Io.Event = .unset,
 /// Set when the runner asks for output after the message boundary.
 boundary_event: std.Io.Event = .unset,
@@ -458,7 +470,7 @@ const Item = struct {
     }
 };
 
-const Task = enum { none, turn, ping };
+const Task = enum { none, turn };
 
 /// The result with its secrets masked: the text ends with its count line, so the notes of the
 /// batch come after it. The details (JSON for the app and the session) and a script's nested
@@ -576,6 +588,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
         .fold_at = .init(config.fold_at),
         .fold_keep = .init(config.fold_keep),
         .payload_arena = .init(gpa),
+        .request_arena = .init(gpa),
     };
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
     native.guide.pieces = config.outcome;
@@ -587,6 +600,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
 
 pub fn deinit(native: *Native) void {
     _ = native.end_task();
+    native.ping_round_end();
     native.detached.cancel(native.io);
     native.client.deinit();
     native.clear_queue();
@@ -603,6 +617,7 @@ pub fn deinit(native: *Native) void {
     native.policy_known.deinit(native.gpa);
     native.tooling.deinit(native.gpa);
     native.payload_arena.deinit();
+    native.request_arena.deinit();
     native.* = undefined;
 }
 
@@ -847,8 +862,8 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     native.current = native.queue.orderedRemove(0);
     native.unlock();
     const kind = native.current.?.kind;
-    // The turn's thread may still run its idle work (the snapshot prune): the next prompt,
-    // model change or ping stops it after its current step and joins it, so the turn's end
+    // The turn's thread may still run its idle work (the snapshot prune): the next prompt
+    // or model change stops it after its current step and joins it, so the turn's end
     // does not wait for it.
     if (kind == .done or kind == .failure) {
         native.running = false;
@@ -1330,10 +1345,12 @@ fn end_task(native: *Native) Task {
 fn run_task(native: *Native) void {
     switch (native.task) {
         .none => unreachable,
-        .ping => native.ping(),
         .turn => {
             native.run_stats = .start(native.clock.monotonic_ns());
             const turned = native.turn();
+            // The idle agent keeps no request for pings.
+            native.keepwarm.forget();
+            _ = native.request_arena.reset(.free_all);
             native.lock();
             native.accepting_steers = false;
             native.unlock();
@@ -1895,7 +1912,7 @@ fn login_now(native: *const Native) ?Login {
 }
 
 /// A login note during a turn: a `notify` notice at its level, as the reference's `note`
-/// notifies the app. A keepwarm ping runs outside a turn: its notes go to the log.
+/// notifies the app. A keepwarm ping runs on its round's timer: its notes go to the log.
 fn login_note(native: *Native, mode: transport.Mode) Login.Note {
     return switch (mode) {
         .ping => .{ .note_fn = log_note },
@@ -1937,10 +1954,11 @@ fn call_with_login(
     sent: *const types.Request,
     collect: *Collect,
     mode: transport.Mode,
+    abort: *transport.Abort,
 ) transport.Error!transport.Outcome {
     var call_options = native.options(mode);
     const login = native.login_now() orelse
-        return native.call_once(sent, collect, native.config.credential, call_options);
+        return native.call_once(sent, collect, native.config.credential, call_options, abort);
     var retained: transport.HookRequest = .{ .arena = collect.arena };
     if (call_options.provider != null) call_options.hook_request = &retained;
     const link: transport.Link = .{
@@ -1959,7 +1977,7 @@ fn call_with_login(
     }
     var credential = prepared.credential;
     call_options.renewal = if (prepared.renewed) .spent else .ready;
-    const first = try native.call_once(sent, collect, credential, call_options);
+    const first = try native.call_once(sent, collect, credential, call_options, abort);
     if (call_options.renewal == .spent) return first;
     const end = first.end orelse return first;
     if (end.class != .auth or first.first_frame_ns != 0 or native.stopped()) return first;
@@ -1971,7 +1989,7 @@ fn call_with_login(
         error.QueueFull => collect.queue_full = true,
     };
     call_options.renewal = .spent;
-    var again = try native.call_once(sent, collect, credential, call_options);
+    var again = try native.call_once(sent, collect, credential, call_options, abort);
     again.attempts += first.attempts;
     return again;
 }
@@ -1982,6 +2000,7 @@ fn call_once(
     collect: *Collect,
     credential: adapter.Credential,
     call_options: transport.Options,
+    abort: *transport.Abort,
 ) transport.Error!transport.Outcome {
     return transport.call(
         &native.client,
@@ -1991,7 +2010,7 @@ fn call_once(
         sent,
         native.config.descriptor,
         credential,
-        &native.abort_call,
+        abort,
         collect.sink(),
         call_options,
     );
@@ -2030,9 +2049,11 @@ fn request_answer(
     call: *telemetry.Call,
     reminder: ?Continuation,
 ) TurnError!Answer {
-    var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    // The request stays in its arena until the next one: a tool round may ping with it.
+    assert(native.ping_thread == null);
+    native.keepwarm.forget();
+    _ = native.request_arena.reset(.free_all);
+    const arena = native.request_arena.allocator();
     try native.tooling_recheck(arena);
     const pin = try native.prefix(arena);
     call.pre_end_ns = native.clock.monotonic_ns();
@@ -2060,7 +2081,7 @@ fn request_answer(
     errdefer collect.recover_stream(appended_answer);
     call.emit_at_send = native.emit_ns.load(.monotonic);
     const called_ns = native.clock.monotonic_ns();
-    const outcome = native.call_with_login(&sent, &collect, .normal);
+    const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
     call.emit_at_end = native.emit_ns.load(.monotonic);
     if (outcome) |result| {
         call.send_ns = called_ns + result.body_ns;
@@ -2216,12 +2237,17 @@ fn request_answer(
     if (collect.usage) |usage| {
         const input = usage.input + usage.cache_read + usage.cache_write;
         native.context_tokens = input + usage.output;
-        native.keepwarm.remember(
-            native.clock.wall_ms(),
-            usage.cache_read,
-            native.context_tokens,
-            sent.cache_long,
-        );
+        if (answered) {
+            // The history's message list may move when it grows; its messages do not.
+            native.kept_request = sent;
+            native.kept_request.messages = try arena.dupe(types.Message, sent.messages);
+            native.keepwarm.remember(
+                native.clock.wall_ms(),
+                native.cache_used_ms,
+                usage,
+                sent.cache_long,
+            );
+        }
     }
     native.stream_ready = collect.early;
     native.stream_answer_ms = if (collect.early) answer_at else null;
@@ -2460,7 +2486,7 @@ fn fold_run(
         .thinking = .off,
     };
     var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = native.call_with_login(&sent, &collect, .normal);
+    const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
     if (collect.oom) return error.OutOfMemory;
     _ = native.count(collect.usage);
     if (collect.usage) |usage| {
@@ -2636,6 +2662,9 @@ fn run_batch(native: *Native) TurnError!bool {
     // The tree before the batch: a change no edit explains shows after it.
     const first_batch = native.guide.print == null;
     try native.guide.begin(native.io, native.config.parts.cwd);
+    // A long round keeps the cache warm; its pings end with the round, before its results.
+    native.ping_round_start(slots[0..count_calls]);
+    defer native.ping_round_end();
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
     for (plan.items()) |step| {
@@ -2667,6 +2696,7 @@ fn run_batch(native: *Native) TurnError!bool {
             .reads => try native.run_reads(slots[0..count_calls], order),
         }
     }
+    native.ping_round_end();
     // The guide line goes after the last result's text.
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
@@ -3329,59 +3359,137 @@ fn enqueue_locked(native: *Native, item: Item) error{ OutOfMemory, QueueFull }!v
 
 // Keepwarm
 
-/// When the runner's loop should fire the keepwarm timer (wall ms); null: no ping is due.
-/// No ping while a turn or a ping runs or an approval waits; a turn's idle work does not
-/// hold it.
-pub fn keepwarm_due_ms(native: *Native) ?i64 {
-    if (native.running) return null;
-    if (native.thread != null and native.task == .ping) return null;
-    native.lock();
-    const waiting = native.waiting_approval;
-    native.unlock();
-    return native.keepwarm.due_ms(waiting);
-}
+/// The top-level calls that wait for a timer or the user: their round sends no pings.
+const ROUND_WAITS = std.StaticStringMap(void).initComptime(.{ .{"wait"}, .{"ask_user"} });
 
-/// The loop timer fired: a ping goes when one is due. True: a ping started.
-pub fn keepwarm_fire(native: *Native, now_ms: i64) bool {
-    if (native.running) return false;
-    if (native.thread != null) {
-        // A ping that ended, or a turn's idle work: stop and collect its thread first.
-        _ = native.end_task();
-    }
-    if (!native.keepwarm.fire(now_ms, false)) return false;
-    native.start_task(.ping) catch |err| {
-        std.log.warn("agent: the keep-warm ping did not start: {t}", .{err});
-        return false;
+/// The most waits of one round: its limit in slices, and some for its pings.
+const PING_WAITS_MAX: u32 = @intCast(@divExact(
+    Keepwarm.KEEPWARM_LIMIT_MS,
+    Keepwarm.KEEPWARM_SLICE_MS,
+) + 64);
+
+/// A tool round starts: its ping timer, when the kept request may keep the cache warm.
+fn ping_round_start(native: *Native, slots: []const Slot) void {
+    assert(native.ping_thread == null);
+    for (slots) |slot| if (ROUND_WAITS.has(slot.call.name)) return;
+    if (!native.keepwarm.may_start(native.clock.wall_ms())) return;
+    native.keepwarm.round = .{};
+    native.ping_stop.store(false, .release);
+    native.ping_wake.reset();
+    native.ping_thread = std.Thread.spawn(.{}, ping_loop, .{native}) catch |err| {
+        std.log.warn("agent: the keep-warm timer did not start: {t}", .{err});
+        return;
     };
-    return true;
 }
 
-/// Waits for a running ping (tests and shutdown).
-pub fn keepwarm_wait(native: *Native) void {
-    const thread = native.thread orelse return;
-    assert(native.task == .ping);
+/// The round ended: the timer and a ping in flight stop. The round's pings go to the run's
+/// stats and the session's usage, and a warm ping moves the cache's last use.
+fn ping_round_end(native: *Native) void {
+    const thread = native.ping_thread orelse return;
+    native.ping_stop.store(true, .release);
+    native.lock();
+    if (native.ping_cut) |cut| cut.set(native.io);
+    native.unlock();
+    native.ping_wake.set(native.io);
     thread.join();
-    native.thread = null;
-    native.task = .none;
+    native.ping_thread = null;
+    const round = native.keepwarm.round;
+    if (round.pings == 0 and round.errors == 0) return;
+    const unpriced = round.unpriced;
+    const tokens = unpriced.input + unpriced.output + unpriced.cache_read + unpriced.cache_write;
+    const estimate: f64 = if (tokens == 0) 0 else native.config.pricer.cost(
+        native.config.descriptor.id,
+        native.config.model,
+        .{
+            .input = unpriced.input,
+            .output = unpriced.output,
+            .cache_read = unpriced.cache_read,
+            .cache_write = unpriced.cache_write,
+            .cache_write_1h = unpriced.cache_write_1h,
+        },
+    ) orelse 0;
+    const cost = round.cost_reported + estimate;
+    const stats = &native.run_stats;
+    stats.pings += round.pings;
+    stats.ping_errors += round.errors;
+    stats.ping_input += round.usage.input;
+    stats.ping_output += round.usage.output;
+    stats.ping_read += round.usage.cache_read;
+    stats.ping_write += round.usage.cache_write;
+    stats.ping_cost += cost;
+    stats.cost += cost;
+    if (round.pings > 0) {
+        native.cache_used_ms = @max(native.cache_used_ms, native.keepwarm.touched_ms);
+    }
+    native.lock();
+    defer native.unlock();
+    const totals = &native.totals;
+    totals.input += @intCast(round.usage.input);
+    totals.output += @intCast(round.usage.output);
+    totals.cache_read += @intCast(round.usage.cache_read);
+    totals.cache_write += @intCast(round.usage.cache_write);
+    totals.cost += cost;
 }
 
-fn ping(native: *Native) void {
+/// The round's timer: it waits for the next ping in slices, so the round's end stops it at
+/// once. It ends at the round's end, a stop, an approval wait, the limit, or a failed or cold
+/// ping.
+fn ping_loop(native: *Native) void {
+    var waits: u32 = 0;
+    while (waits < PING_WAITS_MAX) : (waits += 1) {
+        if (native.ping_stop.load(.acquire) or native.stopped()) return;
+        const due = native.keepwarm.next_ms() orelse return;
+        const left = due - native.clock.wall_ms();
+        if (left > 0) {
+            const slice = @min(left, Keepwarm.KEEPWARM_SLICE_MS);
+            native.ping_wake.waitTimeout(native.io, .{
+                .duration = .{ .raw = .fromMilliseconds(slice), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
+            continue;
+        }
+        // An approval waits: the user is away, no requests on their account.
+        native.lock();
+        const asking = native.waiting_approval;
+        native.unlock();
+        if (asking) return;
+        if (!native.ping_once()) return;
+    }
+}
+
+/// One ping of the kept request: one output token, no retry, cut at its first usage.
+/// False: the round's pings end.
+fn ping_once(native: *Native) bool {
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const pin = &(native.pin orelse return);
-    const sent = native.request_of(arena, pin, null) catch return;
-    var collect: Collect = .{ .native = native, .arena = arena, .stream = false };
-    const outcome = native.call_with_login(&sent, &collect, .ping);
-    const ok = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
-    const usage = collect.usage orelse types.Usage{};
-    _ = native.count(collect.usage);
-    native.keepwarm.pinged(
-        native.clock.wall_ms(),
-        ok and collect.failure == null,
-        usage.cache_read,
-    );
-    if (ok and collect.failure == null) native.cache_touched(sent.cache_long);
+    var cut: transport.Abort = .{};
+    native.lock();
+    native.ping_cut = &cut;
+    native.unlock();
+    defer {
+        native.lock();
+        native.ping_cut = null;
+        native.unlock();
+    }
+    // The round's end stores the stop before it looks for the cut: one sees the other.
+    if (native.ping_stop.load(.acquire)) return false;
+    var collect: Collect = .{
+        .native = native,
+        .arena = arena_state.allocator(),
+        .stream = false,
+        .cut = &cut,
+    };
+    const outcome = native.call_with_login(&native.kept_request, &collect, .ping, &cut);
+    const now = native.clock.wall_ms();
+    if (collect.usage == null) {
+        // The round's end or the user's stop cut it: not a failed ping.
+        if (native.ping_stop.load(.acquire) or native.stopped()) return false;
+        const result = outcome catch return native.keepwarm.pinged(now, null);
+        if (result.end) |end| if (end.status == 429) native.keepwarm.quiet(now, end.wait_ms);
+    }
+    return native.keepwarm.pinged(now, collect.usage);
 }
 
 /// The sink of one call: the text, the thinking, the tool calls and the usage.
@@ -3411,6 +3519,8 @@ const Collect = struct {
     failure: ?[]const u8 = null,
     oom: bool = false,
     queue_full: bool = false,
+    /// A ping's cut: set at its first usage. A ping is never sent again.
+    cut: ?*transport.Abort = null,
 
     const Pending = struct {
         index: u32,
@@ -3466,6 +3576,8 @@ const Collect = struct {
     }
 
     fn retryable(collect: *Collect) bool {
+        // A ping is sent once.
+        if (collect.cut != null) return false;
         if (collect.early) collect.cut_result = collect.cut_stream();
         return collect.cut_result == null;
     }
@@ -3615,7 +3727,11 @@ const Collect = struct {
                     } else collect.mismatch = true;
                 }
             },
-            .usage => |usage| collect.usage = usage,
+            .usage => |usage| {
+                collect.usage = usage;
+                // A ping needs only its first usage.
+                if (collect.cut) |cut| cut.set(collect.native.io);
+            },
             .stop => |stop| collect.stop = stop,
             .@"error" => |failure| collect.failure = try arena.dupe(u8, failure.message),
             .retry_start => |retry| {

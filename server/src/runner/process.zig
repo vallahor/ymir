@@ -1338,12 +1338,6 @@ pub fn run(
         var timeout: ?u64 = if (runner.wants_step())
             0
         else if (runner.waits_for_agent()) AGENT_POLL_NS else null;
-        if (timeout == null and !runner.busy()) {
-            if (models.active()) |native| if (native.keepwarm_due_ms()) |due| {
-                const wait_ms = @max(due - system_clock.clock().wall_ms(), 0);
-                timeout = @as(u64, @intCast(wait_ms)) * std.time.ns_per_ms;
-            };
-        }
         // A user's shell line streams its output: poll it.
         if (runner.command_runs()) timeout = @min(timeout orelse COMMAND_POLL_NS, COMMAND_POLL_NS);
         // An idle main watches its mail too: the same period.
@@ -1358,9 +1352,6 @@ pub fn run(
         // A wake or the poll timeout: pull again; an empty pull waits again.
         runner.agent_woke();
         try publish_grammar_notices(gpa, &runner, &session_catalog.store);
-        if (!runner.busy()) {
-            if (models.active()) |native| _ = native.keepwarm_fire(system_clock.clock().wall_ms());
-        }
         if (runner.wants_step()) runner.step() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
             // The runner already sent the failure as an error status.

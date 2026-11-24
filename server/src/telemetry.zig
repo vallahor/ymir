@@ -267,6 +267,15 @@ pub const RunStats = struct {
     /// Requests after the cache life ran out that wrote the cache, and the tokens they wrote.
     gap_writes: u32 = 0,
     gap_write_tokens: u64 = 0,
+    /// The keepwarm pings of the run's tool rounds, their failed ones and their tokens. Their
+    /// cost is in `cost` too.
+    pings: u32 = 0,
+    ping_errors: u32 = 0,
+    ping_input: u64 = 0,
+    ping_output: u64 = 0,
+    ping_read: u64 = 0,
+    ping_write: u64 = 0,
+    ping_cost: f64 = 0,
     tools: [TOOLS_MAX]ToolStat = undefined,
     tool_count: u8 = 0,
     call: CallClock = .{},
@@ -359,10 +368,19 @@ pub const RunStats = struct {
             "\"folds\":{d},\"ctxFreed\":0,\"summaryInput\":{d},\"summaryOutput\":{d},",
             .{ stats.folds, stats.summary_input, stats.summary_output },
         );
-        // Keepwarm pings run only between turns, so a run has none.
-        try w.print("\"pings\":0,\"pingRead\":0,\"pingWrite\":0,\"pingErrors\":0," ++
-            "\"pingInput\":0,\"pingOutput\":0,\"pingCost\":0.000000,\"gapWrites\":{d}," ++
-            "\"gapWriteTokens\":{d},", .{ stats.gap_writes, stats.gap_write_tokens });
+        try w.print("\"pings\":{d},\"pingRead\":{d},\"pingWrite\":{d},\"pingErrors\":{d}," ++
+            "\"pingInput\":{d},\"pingOutput\":{d},\"pingCost\":{d:.6},\"gapWrites\":{d}," ++
+            "\"gapWriteTokens\":{d},", .{
+            stats.pings,
+            stats.ping_read,
+            stats.ping_write,
+            stats.ping_errors,
+            stats.ping_input,
+            stats.ping_output,
+            stats.ping_cost,
+            stats.gap_writes,
+            stats.gap_write_tokens,
+        });
         try w.print("\"retries\":{d},\"fallbacks\":0,\"stops\":0,\"rules\":0,\"rewinds\":{d}," ++
             "\"rewoundMsgs\":{d},\"reviews\":0,\"reviewNotes\":0,\"reviewSkipped\":0," ++
             "\"tools\":{{", .{ stats.retries, stats.rewinds, stats.rewound_messages });

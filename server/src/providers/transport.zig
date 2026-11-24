@@ -351,8 +351,8 @@ fn shutdown(io: std.Io, stream: *const std.Io.net.Stream) void {
 pub const Mode = enum {
     /// A turn.
     normal,
-    /// A keepwarm ping: the same prefix, one output token, no thinking. Only where the
-    /// descriptor sets the keepwarm flag.
+    /// A keepwarm ping: the same request with one output token (a thinking budget keeps its
+    /// own limit). Only where the descriptor sets the keepwarm flag.
     ping,
     /// A measured call (latency runs): as normal, with the timing points kept.
     probe,
@@ -478,9 +478,8 @@ pub fn request_for(
     var out = request.*;
     if (mode == .ping) {
         if (!descriptor.flags.keepwarm) return error.KeepwarmNotOffered;
+        // The thinking settings stay: a change of them is a new cached prefix of the messages.
         out.max_output = 1;
-        out.thinking = .off;
-        out.effort = null;
     }
     return out;
 }
