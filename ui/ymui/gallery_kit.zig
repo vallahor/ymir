@@ -1728,6 +1728,46 @@ fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
         .photo = kit.image_source,
         .photo_size = kit.image_size,
     }, .{ .size = .lg, .tag = "round-photo" });
+    try kit.image_attachments(ctx);
+}
+
+const attachments = @import("attachment.zig");
+
+fn image_attachments(kit: *const GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Attachments", .{ .role = .h3 });
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .md });
+    defer component.row_end(ctx);
+    _ = try attachments.attachment(ctx, @src(), "color-bands.png", .{
+        .kind = .image,
+        .variant = .card,
+        .width = .{ .fixed = 12 * ctx.metrics.line },
+        .openable = true,
+        .removable = true,
+        .preview = if (kit.image_source) |source| .{
+            .source = source,
+            .source_size = kit.image_size,
+            .alt = "Color bands",
+        } else null,
+        .content = .{ .draw = attachment_caption },
+    });
+    _ = try attachments.attachment(ctx, @src(), "notes.txt", .{
+        .state = .failed,
+        .retryable = true,
+    });
+    _ = try attachments.attachment(ctx, @src(), "recording.wav", .{
+        .kind = .audio,
+        .state = .{ .uploading = 0.65 },
+        .width = .{ .fixed = 9 * ctx.metrics.line },
+    });
+}
+
+fn attachment_caption(ctx: *Context, state: attachments.ContentState) Error!void {
+    _ = try element.label(ctx, @src(), "Preview", .{
+        .role = .small,
+        .color = state.color,
+        .mods = .{ .bold = true },
+    });
+    _ = try element.label(ctx, @src(), "120 × 60 px", .{ .role = .mono, .color = state.color });
 }
 
 fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {
