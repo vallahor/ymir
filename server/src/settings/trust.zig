@@ -87,6 +87,8 @@ pub fn tree_root(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NoTreeRoot,
     };
+    const stat = std.Io.Dir.cwd().statFile(io, real, .{}) catch return error.NoTreeRoot;
+    if (stat.kind != .directory) return error.NoTreeRoot;
     var current: []const u8 = real;
     for (0..LEVELS_MAX) |_| {
         const git = try std.fs.path.join(arena, &.{ current, ".git" });
@@ -288,9 +290,7 @@ fn run_in(
         .process => "--trust",
         .save => "--trust-save",
     };
-    if (args.len == 0 or args[0].len == 0 or args[0][0] == '-' or
-        !is_folder(io, args[0]))
-    {
+    if (args.len == 0 or args[0].len == 0 or args[0][0] == '-') {
         try err.writeAll(@embedFile("trust_usage.txt"));
         return 2;
     }
@@ -341,11 +341,6 @@ fn run_in(
     if (scope == .process) try environ_map.put(ROOT_ENV, root);
     try err.print("ymir-server: trusted {s}\n", .{root});
     return 0;
-}
-
-fn is_folder(io: std.Io, path: []const u8) bool {
-    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
-    return stat.kind == .directory;
 }
 
 fn save(
@@ -660,8 +655,12 @@ test "workspace trust flags: process consent leaves existing store files and row
         try testing.expectEqual(@as(u8, 2), code);
     }
     const missing = try fixture.path(arena, "missing");
-    try testing.expectEqual(2, try run_in(arena, io, &env, .process, &.{missing}, 1, &err.writer));
-    try testing.expect(std.mem.endsWith(u8, err.written(), @embedFile("trust_usage.txt")));
+    try testing.expectEqual(1, try run_in(arena, io, &env, .process, &.{missing}, 1, &err.writer));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        err.written(),
+        "ymir-server --trust: the working-tree root is unavailable\n",
+    ));
     try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, 1, &err.writer));
     try testing.expect((try check(arena, io, store_path, repo, .from_env(&env))).trusted);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store_path, .{}));
@@ -708,7 +707,7 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
     try env.put("TMPDIR", fixture.base);
     try fixture.tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "not a folder" });
     const usage = @embedFile("trust_usage.txt");
-    // Pin the expected block independently of the copy that the command prints.
+    // Only the two trust rows differ from the pin (00-phases.md:135).
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(usage, &digest, .{});
     try testing.expectEqualStrings(
@@ -726,7 +725,7 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
             &.{ binary, flag, "missing", "--state", state },
             &.{ binary, flag, "file", "--state", state },
         };
-        for (cases) |argv| {
+        for (cases, 0..) |argv, index| {
             const result = try std.process.run(arena, io, .{
                 .argv = argv,
                 .environ_map = &env,
@@ -735,9 +734,14 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
                 .stdout_limit = .limited(4096),
                 .stderr_limit = .limited(4096),
             });
-            try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+            const syntax = index < 3;
+            const reason = try arena.print(
+                "ymir-server {s}: the working-tree root is unavailable\n",
+                .{flag},
+            );
+            try testing.expectEqual(std.process.Child.Term{ .exited = if (syntax) 2 else 1 }, result.term);
             try testing.expectEqualStrings("", result.stdout);
-            try testing.expectEqualStrings(usage, result.stderr);
+            try testing.expectEqualStrings(if (syntax) usage else reason, result.stderr);
         }
     }
     try testing.expectError(
@@ -810,7 +814,7 @@ test "workspace trust flags: saved consent uses the command state folder" {
     // A missing folder is not a valid DIR: nothing recorded.
     const missing = try fixture.path(arena, "missing");
     try testing.expectEqual(
-        @as(u8, 2),
+        @as(u8, 1),
         try run_in(arena, testing.io, &env, .save, &.{missing}, 1, &err.writer),
     );
 }
