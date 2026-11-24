@@ -123,7 +123,13 @@ test "app: a real host: n makes a session, a turn shows in the timeline" {
     try testing.expect(app.is_current(0));
     const session = app.current().?;
 
-    // This test checks the timeline, not the host's OS sandbox.
+    // This test checks a direct tool row, not the default tool mode or OS sandbox.
+    _ = try client.call(arena, .@"settings/write", .{
+        .session = session,
+        .scope = .session,
+        .key = "tools_mode",
+        .value = .{ .string = "all" },
+    });
     try set_sandbox(&client, arena, session, .off);
     _ = try client.call(arena, .@"turn/start", .{ .session = session, .input = .{ .text = "hello" } });
     var ended = false;

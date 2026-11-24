@@ -40,7 +40,6 @@ const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
 const secret_mask = @import("secret_mask.zig");
-const rewind = @import("rewind.zig");
 const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
 const Runner = @import("../runner/runner.zig");
@@ -5094,8 +5093,8 @@ test "fold parity: a separately stored skill event starts the kept span" {
 const ANTHROPIC_CACHE = ",\"cache_control\":{\"type\":\"ephemeral\"}";
 
 fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: []const u8) !void {
-    // These bytes use the reference's system, message and breakpoint layout. The native
-    // agent adds its checkpoint and rewind tools; the subscription gives them wire names.
+    // Check the reference system, message and breakpoint layout. This fixture has no
+    // tool schemas; checkpoint and rewind are not advertised as direct model tools.
     const gpa = testing.allocator;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -5105,14 +5104,7 @@ fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: 
         "{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},",
     );
     try writer.writeAll("{\"type\":\"text\",\"text\":\"System.\"" ++ ANTHROPIC_CACHE ++ "}," ++
-        "{\"type\":\"text\",\"text\":\"\\n\\nWorking directory: /p\\nDate: 2026-11-21\\n\"}],\"tools\":[");
-    for (rewind.SCHEMAS, 0..) |tool, index| {
-        if (index != 0) try writer.writeByte(',');
-        try writer.print("{{\"name\":\"{s}{s}\",\"description\":\"{s}\",\"input_schema\":{s}}}", .{
-            if (subscription) "mcp__ymir__" else "", tool.name, tool.description, tool.schema,
-        });
-    }
-    try writer.writeAll("],\"messages\":[");
+        "{\"type\":\"text\",\"text\":\"\\n\\nWorking directory: /p\\nDate: 2026-11-21\\n\"}],\"messages\":[");
     try writer.writeAll(messages);
     try writer.writeAll("]}");
     try testing.expectEqualStrings(out.written(), actual);
