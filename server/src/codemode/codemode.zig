@@ -37,6 +37,7 @@ const failure_module = @import("failure.zig");
 const executed = @import("executed.zig");
 const Revert = @import("revert.zig");
 const hint_module = @import("hint.zig");
+const recent_text = @import("recent_text.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
 const repair = @import("repair.zig");
@@ -393,6 +394,8 @@ const Runner = struct {
     local_store: SessionStore = .{},
     /// The key and value bytes this run stored, replaced values included (STORE_BYTES_MAX).
     stored_bytes: usize = 0,
+    /// The calls of the recent plain results whose data fields the script may read.
+    recent: recent_text.Recent = .{},
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
@@ -1430,6 +1433,74 @@ fn setup(ev: *Eval) LuaFailure!void {
     );
     try entry_helpers(ev, table);
     ev.on_watch = watch_read;
+    ev.on_string_field = string_field;
+}
+
+/// s.KEY of a string the string library does not give, or s.lines (Eval.on_string_field):
+/// `text` is the string, `path` a one-line string that is no recent result. A data field of a
+/// recent plain result comes from its text (bash, find, ls) or from its call made again as data
+/// (read, grep); a data field of another text is an error that says how to get data.
+fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Value {
+    if (k.kind != .string) return lib_value;
+    const runner = runner_of(ev);
+    const key = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
+    if (std.mem.eql(u8, key, "text")) return s;
+    const text = value.as_str(&ev.o, s);
+    const recent = runner.recent.get(text);
+    if (std.mem.eql(u8, key, "path") and recent == null and
+        std.mem.findScalar(u8, text, '\n') == null) return s;
+    if (std.mem.eql(u8, key, "lines")) {
+        if (recent) |call| if (call.tool == .read) {
+            const data = try structured_again(ev, runner, call);
+            const lines = if (data.kind == .table) value.raw_get_str(
+                &ev.o,
+                data.u.t,
+                "lines",
+            ) else NIL;
+            if (lines.kind == .table) return recent_text.lines_list(ev, lines.u.t);
+        };
+    }
+    if (lib_value.kind != .nil) return lib_value;
+    const field = std.meta.stringToEnum(recent_text.Field, key) orelse return NIL;
+    const call = recent orelse return recent_text.no_field(ev, key);
+    const got = switch (call.tool) {
+        .bash => try recent_text.bash_field(ev, s, field),
+        .find, .ls => try recent_text.list_field(ev, s, field),
+        .read, .grep => got: {
+            const data = try structured_again(ev, runner, call);
+            if (data.kind != .table) break :got null;
+            break :got try eval.index_value(ev, data, k, null);
+        },
+    };
+    return got orelse recent_text.no_field(ev, key);
+}
+
+/// A recent plain result's call made again, as data: a second call of the tool.
+fn structured_again(ev: *Eval, runner: *Runner, call: recent_text.Call) LuaFailure!Value {
+    const tool = runner.tools[call.index];
+    const result = try nested_call(ev, runner, tool.name, call.args_json, true, tool.effect, .ok);
+    const out = try give_result(ev, runner, tool.name, result, .{ .structured = true });
+    return lib.arg(out, 0);
+}
+
+/// Keeps the call of a plain text result of read, grep, bash, find or ls (string_field).
+fn remember_text(
+    ev: *Eval,
+    runner: *Runner,
+    index: usize,
+    fields: Value,
+    args_json: []const u8,
+    out: []const Value,
+) LuaFailure!void {
+    const tool = std.meta.stringToEnum(recent_text.Tool, runner.tools[index].name) orelse return;
+    if (fields.kind != .table) return;
+    if (value.raw_get_str(&ev.o, fields.u.t, "structured").kind != .nil) return;
+    if (out.len == 0 or out[0].kind != .string) return;
+    try runner.recent.remember(runner.arena, value.as_str(&ev.o, out[0]), .{
+        .tool = tool,
+        .index = @intCast(index),
+        .args_json = try runner.arena.dupe(u8, args_json),
+    });
 }
 
 /// Client prefixes name catalog tools, not helpers. Other missing names give nil.
@@ -1847,6 +1918,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
         if (change) |change_index| try attach_revert(ev, out[0], change_index);
     }
+    if (!form.structured) try remember_text(ev, runner, index, fields, args_json, out);
     return out;
 }
 

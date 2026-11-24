@@ -236,6 +236,92 @@ pub const Entry = struct {
     folder: bool,
 };
 
+/// One line of a find or ls text back to its paths, for code that reads the paths: find's
+/// `"dir/"[n]: a,b` adds dir+name ("./": the name alone), ls's `dirs[n]: a` adds `a/` and
+/// `files[n]: b` adds `b`. A `shown: S of T ...` line gives T; another line gives null and
+/// adds nothing unless it has one of the forms above.
+pub fn list_line(
+    arena: std.mem.Allocator,
+    line: []const u8,
+    out: *std.ArrayList([]const u8),
+) error{OutOfMemory}!?u64 {
+    if (std.mem.startsWith(u8, line, "shown: ")) {
+        const of = std.mem.find(u8, line, " of ") orelse return null;
+        const rest = line[of + " of ".len ..];
+        const total = rest[0 .. std.mem.findScalar(u8, rest, ' ') orelse rest.len];
+        return std.fmt.parseInt(u64, total, 10) catch null;
+    }
+    var folder: []const u8 = "";
+    var suffix: []const u8 = "";
+    var rest: []const u8 = undefined;
+    if (std.mem.startsWith(u8, line, "dirs[")) {
+        suffix = "/";
+        rest = line["dirs".len..];
+    } else if (std.mem.startsWith(u8, line, "files[")) {
+        rest = line["files".len..];
+    } else if (std.mem.startsWith(u8, line, "\"")) {
+        const n = quoted_end(line) orelse return null;
+        const name = try unquote(arena, line[0..n]) orelse return null;
+        folder = if (std.mem.eql(u8, name, "./")) "" else name;
+        rest = line[n..];
+    } else return null;
+    if (!std.mem.startsWith(u8, rest, "[")) return null;
+    const head = std.mem.find(u8, rest, "]: ") orelse return null;
+    var cells = rest[head + "]: ".len ..];
+    while (cells.len > 0) {
+        var cell_text = cells;
+        const end = if (cells[0] == '"') quoted_end(cells) else std.mem.findScalar(u8, cells, ',');
+        if (end) |n| {
+            cell_text = cells[0..n];
+            cells = cells[n..];
+            cells = if (std.mem.startsWith(u8, cells, ",")) cells[1..] else "";
+        } else cells = "";
+        // A cut cell is kept as it is.
+        const name = try unquote(arena, cell_text) orelse cell_text;
+        try out.append(arena, try std.mem.concat(arena, u8, &.{ folder, name, suffix }));
+    }
+    return null;
+}
+
+/// The length of the quoted string at the start of `text`, with its escapes; null: not closed.
+fn quoted_end(text: []const u8) ?usize {
+    assert(text.len > 0 and text[0] == '"');
+    var i: usize = 1;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\') {
+            i += 1;
+        } else if (text[i] == '"') return i + 1;
+    }
+    return null;
+}
+
+/// A cell as `key` and `cell` wrote it: a quoted one unescaped, a bare one as it is; null: a
+/// quoted cell with an escape `key` does not write.
+fn unquote(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}!?[]const u8 {
+    if (!std.mem.startsWith(u8, text, "\"")) return text;
+    if (text.len < 2 or text[text.len - 1] != '"') return null;
+    const body = text[1 .. text.len - 1];
+    var out: std.ArrayList(u8) = try .initCapacity(arena, body.len);
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        if (body[i] != '\\') {
+            out.appendAssumeCapacity(body[i]);
+            continue;
+        }
+        i += 1;
+        if (i == body.len) return null;
+        out.appendAssumeCapacity(switch (body[i]) {
+            '\\' => '\\',
+            '"' => '"',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            else => return null,
+        });
+    }
+    return out.items;
+}
+
 /// ls (no summary: the arrays' counts say it): `shown: S of T entries (limit=T shows all)` when
 /// cut, then `dirs[D]: a,b` (left out when none) and `files[F]: x,y`, each in name order.
 pub fn ls(
@@ -475,6 +561,31 @@ test "harness model text: find groups per folder, ls splits folders and files" {
     defer listed.deinit();
     try ls(&listed.writer, testing.allocator, &entries, 3);
     try testing.expectEqualStrings("dirs[1]: src\nfiles[2]: README.md,\"1\"\n", listed.written());
+}
+
+test "harness model text: list_line reads the paths of find and ls text back" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var paths: std.ArrayList([]const u8) = .empty;
+    const lines = [_][]const u8{
+        "summary: 5 files in 2 folders",
+        "\"./\"[2]: a.zig,b.zig",
+        "\"src/\"[2]: c.zig,\"x,y.zig\"",
+        "dirs[1]: src",
+        "files[2]: README.md,\"1\"",
+        "a note",
+    };
+    for (lines) |line| try testing.expectEqual(null, try list_line(arena, line, &paths));
+    const want = [_][]const u8{
+        "a.zig", "b.zig", "src/c.zig", "src/x,y.zig", "src/", "README.md", "1",
+    };
+    try testing.expectEqual(want.len, paths.items.len);
+    for (want, paths.items) |w, got| try testing.expectEqualStrings(w, got);
+    const shown = "shown: 4 of 5 files (limit=5 shows all)";
+    try testing.expectEqual(5, try list_line(arena, shown, &paths));
+    try testing.expectEqual(null, try list_line(arena, "shown: all", &paths));
+    try testing.expectEqual(want.len, paths.items.len);
 }
 
 test "harness model text: clean drops escapes and controls, keeps clean bytes" {

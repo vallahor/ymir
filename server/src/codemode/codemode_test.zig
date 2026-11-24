@@ -101,6 +101,10 @@ const Fake = struct {
             "\"content\":\"patched\"",
         ) != null)
             "{\"path\":\"a.txt\",\"patch\":\"@@ -0,0 +1,1 @@\\n+patched\\n\"}"
+        else if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args_json, "lines.txt") != null)
+            "{\"lines\":[\"one\",\"two\"],\"total\":2}"
+        else if (std.mem.eql(u8, name, "grep"))
+            "{\"items\":[1,2,3],\"truncated\":false}"
         else
             "{\"n\":1}";
         const text = try fake.gpa.dupe(u8, call);
@@ -169,6 +173,47 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
+}
+
+test "codemode recent text: data fields of a plain result call its tool again as data" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    try r.go(
+        \\local r = tools.read{path="lines.txt"}
+        \\text(r.lines[2] .. " " .. #r.lines)
+        \\for l in r:lines() do text(l) end
+        \\local g = tools.grep{pattern="x"}
+        \\text(#g.items)
+        \\local b = tools.bash{command="x"}
+        \\text(tostring(b.exit) .. " " .. tostring(b.ok) .. " " .. b.tail)
+        \\text(b.text == b and "same" or "other")
+    , r.opts());
+    try testing.expectEqual(7, r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[1]);
+    try testing.expectEqualStrings("grep {\"pattern\":\"x\"}", r.fake.calls.items[4]);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[3]);
+    try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[6]);
+    const want = "two 2\nread {\"path\":\"lines.txt\"}\n3\n0 true bash {\"command\":\"x\"}\nsame";
+    try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
+}
+
+test "codemode recent text: a one-line text is its path; another text has no data field" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\text(("a.txt").path .. " " .. ("b"):upper())
+        \\local ok, err = pcall(function() return ("plain").items end)
+        \\text(err)
+        \\text(tostring(("plain").nope))
+    , r.opts());
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    const want = "a.txt B\n[string \"codemode\"]:2: text has no field 'items': tools.NAME{...} " ++
+        "returns text; tools.NAME(args, {structured=true}) returns tool-specific data (plain " ++
+        "read: .lines strings, .total; symbol/outline/region read: .items, no top-level " ++
+        ".lines/.text; symbols or kinds+body: item.text; grep: .items; bash: .exit, " ++
+        ".text, .tail, .spill)\nnil";
+    try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
 }
 
 /// The details' `executed` text of the last run.
