@@ -1109,7 +1109,7 @@ fn less_than(_: void, a: []const u8, b: []const u8) bool {
 /// pending folders are a stack. The `.rgignore`, `.ignore` and `.gitignore` files from `start`
 /// down and the `.git/info/exclude` of `start` apply (search/ignore.zig).
 pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemory}!Walk {
-    return walk_until(arena, io, start, start, .{ .io = io }, null) catch |err| switch (err) {
+    return walk_until(arena, io, start, start, .{ .io = io }, null, null) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // A stop with no flag and no deadline never ends a walk.
         error.Canceled, error.Timeout => unreachable,
@@ -1122,11 +1122,62 @@ pub fn walk_for(
     start: []const u8,
 ) std.mem.Allocator.Error!Walk {
     if (context.library_root == null) return walk(arena, context.io, start);
-    return walk_until(arena, context.io, start, start, .{ .io = context.io }, context) catch |err|
+    const stop: Stop = .{ .io = context.io };
+    return walk_until(arena, context.io, start, start, stop, context, null) catch |err|
         switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled, error.Timeout => unreachable,
         };
+}
+
+/// The files find lists under `start` (a folder) for `pattern`: the walk with the pattern as an
+/// override (`Override`), `.git` and `.ymir/local` out. A negated pattern (`!...`) is no
+/// override: the plain walk.
+pub fn walk_matching(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    start: []const u8,
+    pattern: []const u8,
+) std.mem.Allocator.Error!Walk {
+    const library: ?*const Context = if (context.library_root == null) null else context;
+    const top = if (library == null) context.root else start;
+    const override = override_of(pattern, .find);
+    const stop: Stop = .{ .io = context.io };
+    return walk_until(arena, context.io, top, start, stop, library, override) catch |err|
+        switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled, error.Timeout => unreachable,
+        };
+}
+
+/// A find pattern or a grep glob that is not negated works as an rg `-g` override: a file it
+/// matches is kept even when an ignore rule leaves it out, and a folder it matches is entered
+/// even when hidden, skipped or ignored. `.git` stays out, and for find also `.ymir/local`
+/// under the start (ymir's own state). The reference chooses rg for both when rg is on PATH:
+/// a0301b53d:src/harness/search.odin:26-44 (fff first), fff declines a find (270-272) and a
+/// grep with a glob (fff_search.odin:95); rg runs them at search.odin:343-344 and 357-358.
+const Override = struct {
+    glob: []const u8,
+    tool: OverrideTool,
+
+    /// The path (from the start, `/` separators) is never listed or entered.
+    fn excluded(override: Override, relative: []const u8) bool {
+        const slash = std.mem.findScalarLast(u8, relative, '/');
+        const name = if (slash) |at| relative[at + 1 ..] else relative;
+        if (std.mem.eql(u8, name, ".git")) return true;
+        return switch (override.tool) {
+            .find => std.mem.eql(u8, relative, ".ymir/local"),
+            .grep => false,
+        };
+    }
+};
+
+const OverrideTool = enum { find, grep };
+
+fn override_of(glob: ?[]const u8, tool: OverrideTool) ?Override {
+    const pattern = glob orelse return null;
+    if (pattern.len == 0 or pattern[0] == '!') return null;
+    return .{ .glob = pattern, .tool = tool };
 }
 
 /// A folder the walk will open: its path from the start and the ignore rules of its entries.
@@ -1153,6 +1204,7 @@ fn walk_until(
     start: []const u8,
     stop: Stop,
     library: ?*const Context,
+    override: ?Override,
 ) Searcher.Error!Walk {
     const under = Searcher.scope_of(top, start);
     const ignore_top = if (under != null) top else start;
@@ -1209,7 +1261,7 @@ fn walk_until(
             if (library != null and entry.kind != .directory and entry.kind != .file) continue;
             const name = try arena.dupe(u8, entry.name);
             if (entry.kind == .directory) {
-                if (!skipped_folder(name)) try folders.append(arena, name);
+                if (override != null or !skipped_folder(name)) try folders.append(arena, name);
             } else {
                 if (Ignore.kind_of_name(name)) |kind| ignore_files.insert(kind);
                 try names.append(arena, name);
@@ -1232,7 +1284,13 @@ fn walk_until(
         std.mem.sort([]const u8, names.items, {}, less_than);
         std.mem.sort([]const u8, folders.items, {}, less_than);
         for (names.items) |name| {
-            if (ruled and ignore.ignored_by(
+            var forced = false;
+            if (override) |kept| {
+                const path = try join_relative(arena, relative, name);
+                if (kept.excluded(path)) continue;
+                forced = glob_matches(kept.glob, path);
+            }
+            if (!forced and ruled and ignore.ignored_by(
                 here,
                 try join_relative(arena, from_top, name),
                 false,
@@ -1258,7 +1316,14 @@ fn walk_until(
         while (index > 0) {
             index -= 1;
             const name = folders.items[index];
-            if (ruled and ignore.ignored_by(
+            const path = try join_relative(arena, relative, name);
+            var forced = false;
+            if (override) |kept| {
+                if (kept.excluded(path)) continue;
+                forced = glob_matches(kept.glob, path);
+                if (!forced and skipped_folder(name)) continue;
+            }
+            if (!forced and ruled and ignore.ignored_by(
                 here,
                 try join_relative(arena, from_top, name),
                 true,
@@ -1285,9 +1350,9 @@ fn search_files(
     query: Searcher.Query,
 ) Searcher.Error!Walk {
     const searcher = search.searcher orelse
-        return walk_until(arena, io, top, start, search.stop, null);
+        return walk_until(arena, io, top, start, search.stop, null, null);
     var found = try searcher.files(arena, start, query, WALK_FILES_MAX, search.stop) orelse
-        return walk_until(arena, io, top, start, search.stop, null);
+        return walk_until(arena, io, top, start, search.stop, null, null);
     if (found.backend == .fff) {
         if (!try fff_covers(arena, io, searcher, top, start, search.stop)) {
             found = try searcher.files_after_fff(
@@ -1297,7 +1362,7 @@ fn search_files(
                 WALK_FILES_MAX,
                 search.stop,
             ) orelse
-                return walk_until(arena, io, top, start, search.stop, null);
+                return walk_until(arena, io, top, start, search.stop, null, null);
         }
     }
     var result: Walk = .{ .truncated = found.truncated, .backend = found.backend };
@@ -1329,7 +1394,7 @@ fn fff_covers(
         .check => |rescans| rescans,
     };
     const covered = covered: {
-        const walked = try walk_until(arena, io, top, start, stop, null);
+        const walked = try walk_until(arena, io, top, start, stop, null, null);
         if (walked.truncated) break :covered false;
         const indexed = try searcher.fff_indexed(
             arena,
@@ -2336,8 +2401,11 @@ pub fn grep(
             .literal = args.boolean("literal"),
             .ignore_case = matcher.ignore_case,
         } };
+        const override = override_of(glob, .grep);
         const walked = (if (context.library_root != null)
-            walk_until(arena, context.io, full, full, search.stop, context)
+            walk_until(arena, context.io, full, full, search.stop, context, override)
+        else if (override != null)
+            walk_until(arena, context.io, context.root, full, search.stop, null, override)
         else
             search_files(
                 arena,
@@ -2377,7 +2445,7 @@ pub fn grep(
     for (files) |file| {
         search.stop.check() catch |err| return stopped(arena, "grep", err);
         if (glob) |g| {
-            if (!glob_matches(g, file)) continue;
+            if (!glob_keeps(g, file)) continue;
         }
         const file_full = if (kind == .directory)
             try std.fs.path.join(arena, &.{ full, file })
@@ -2584,20 +2652,19 @@ fn empty_glob_hint(
     if (pattern.len == 0) return NO_MATCHES;
     var scratch_state: std.heap.ArenaAllocator = .init(arena);
     defer scratch_state.deinit();
-    const files = search_files(
-        scratch_state.allocator(),
-        context.io,
-        search,
-        context.root,
-        full,
-        .list,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled, error.Timeout => return NO_MATCHES,
-    };
+    const scratch = scratch_state.allocator();
+    const override = override_of(pattern, .grep);
+    const files = (if (override != null)
+        walk_until(scratch, context.io, context.root, full, search.stop, null, override)
+    else
+        search_files(scratch, context.io, search, context.root, full, .list)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => return NO_MATCHES,
+        };
     if (files.truncated) return NO_MATCHES;
     for (files.files.items) |file| {
-        if (glob_matches(pattern, file)) return NO_MATCHES;
+        if (glob_keeps(pattern, file)) return NO_MATCHES;
     }
     return arena.print(NO_MATCHES ++
         ". No file under {s} matches glob {q}: widen the glob or drop it.", .{
@@ -2612,6 +2679,18 @@ fn glob_matches(glob: []const u8, relative: []const u8) bool {
     const slash = std.mem.findScalarLast(u8, relative, '/');
     const name = if (slash) |at| relative[at + 1 ..] else relative;
     return rules.glob_match(glob, name);
+}
+
+/// A find pattern or a grep glob keeps the file at `relative`: a plain glob when it matches, a
+/// negated one (`!glob`, as rg's `-g`) when neither the file nor a folder on its path matches.
+fn glob_keeps(glob: []const u8, relative: []const u8) bool {
+    if (glob.len == 0 or glob[0] != '!') return glob_matches(glob, relative);
+    const left_out = glob[1..];
+    var start: usize = 0;
+    while (std.mem.findScalarPos(u8, relative, start, '/')) |slash| : (start = slash + 1) {
+        if (glob_matches(left_out, relative[0..slash])) return false;
+    }
+    return !glob_matches(left_out, relative);
 }
 
 // find and ls --------------------------------------------------------------------------------
@@ -2632,8 +2711,11 @@ pub fn find(
         .kind => {},
         .failed => |failed| return failed,
     }
+    const override = override_of(pattern, .find);
     const walked = (if (context.library_root != null)
-        walk_until(arena, context.io, full, full, search.stop, context)
+        walk_until(arena, context.io, full, full, search.stop, context, override)
+    else if (override != null)
+        walk_until(arena, context.io, context.root, full, search.stop, null, override)
     else
         search_files(
             arena,
@@ -2651,7 +2733,7 @@ pub fn find(
     var paths: std.ArrayList([]const u8) = .empty;
     var total: u64 = 0;
     for (walked.files.items) |file| {
-        if (!glob_matches(pattern, file)) continue;
+        if (!glob_keeps(pattern, file)) continue;
         total += 1;
         if (paths.items.len < limit)
             try paths.append(arena, try std.mem.concat(arena, u8, &.{ prefix, file }));
@@ -4734,6 +4816,87 @@ test "harness files: an empty find names the hidden and ignored folders it skipp
         try testing.expectEqualStrings(case.text, result.text);
         try testing.expect(!result.failed);
     }
+}
+
+test "harness files: a find pattern and a grep glob keep hidden and ignored matches" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put(".gitignore", "*.log\nbuild/\n");
+    for ([_][]const u8{
+        ".git/HEAD",                ".git/x.log", "a.log",        "build/b.txt",
+        ".hidden/c.txt",            "src/.env",   "src/main.zig", ".ymir/settings.json",
+        ".ymir/local/project.json",
+    }) |path| try fixture.put(path, "word\n");
+    const Case = struct { find: bool, args: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        // An ignored file the pattern matches; `.git` stays out.
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"*.log\"}",
+            .text = "summary: 1 file in 1 folder\n\"./\"[1]: a.log\n",
+        },
+        // A pattern that matches every folder enters hidden and ignored ones, not .git or
+        // .ymir/local.
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"**/*\"}",
+            .text = "summary: 7 files in 5 folders\n\"./\"[2]: .gitignore,a.log\n" ++
+                "\".hidden/\"[1]: c.txt\n\".ymir/\"[1]: settings.json\n\"build/\"[1]: b.txt\n" ++
+                "\"src/\"[2]: .env,main.zig\n",
+        },
+        // A folder the pattern does not match keeps the walk's rules.
+        .{ .find = true, .args = "{\"pattern\":\"*.txt\"}", .text = "No files. find skips " ++
+            "hidden and ignored folders; here it skipped .hidden/, .ymir/, build/. List one " ++
+            "with tools.ls{path=\".hidden\"} or read a direct path." },
+        // A negated pattern is no override: it leaves out what it matches from the walk's files.
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"!*.log\"}",
+            .text = "summary: 3 files in 2 folders\n\"./\"[1]: .gitignore\n" ++
+                "\"src/\"[2]: .env,main.zig\n",
+        },
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"!src\"}",
+            .text = "summary: 1 file in 1 folder\n\"./\"[1]: .gitignore\n",
+        },
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"glob\":\"*.log\",\"expand\":\"none\"}",
+            .text = "a.log:1:word\n",
+        },
+        // grep keeps only .git out: ymir's state is searched as rg does.
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"glob\":\"*\",\"expand\":\"none\"}",
+            .text = "a.log:1:word\n.hidden/c.txt:1:word\n.ymir/settings.json:1:word\n" ++
+                ".ymir/local/project.json:1:word\nbuild/b.txt:1:word\nsrc/.env:1:word\n" ++
+                "src/main.zig:1:word\n",
+        },
+        // No glob: the walk's rules alone.
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"expand\":\"none\"}",
+            .text = "src/.env:1:word\nsrc/main.zig:1:word\n",
+        },
+    };
+    for (cases) |case| {
+        const result = if (case.find)
+            try fixture.search(find, case.args, false)
+        else
+            try fixture.search(grep, case.args, false);
+        testing.expectEqualStrings(case.text, result.text) catch |err| {
+            std.debug.print("args {s}\n", .{case.args});
+            return err;
+        };
+    }
+    const matched = try walk_matching(arena, &fixture.context, fixture.context.root, "**/*");
+    var listed: std.ArrayList(u8) = .empty;
+    for (matched.files.items) |file| try listed.print(arena, "{s};", .{file});
+    try testing.expectEqualStrings(".gitignore;a.log;.hidden/c.txt;.ymir/settings.json;" ++
+        "build/b.txt;src/.env;src/main.zig;", listed.items);
 }
 
 test "harness files: a grep on a path that moved names the same name elsewhere in the checkout" {
