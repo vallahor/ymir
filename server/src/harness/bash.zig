@@ -456,11 +456,19 @@ fn script_output(
         out_text, sep, err_head, err_text,
     });
     const raw_err = err.total > 0;
-    const size: cap.Size = if (whole_here) .of_text(text) else .{
+    const raw_size: cap.Size = .{
         .bytes = out.total + (if (raw_err) stderr_sep(out).len + "[stderr]\n".len else 0) +
             err.total,
         .lines = line_count(out) + line_count(err) + @intFromBool(raw_err),
     };
+    // The marker counts the text the model would read whole: past HEAD_MAX, the clean bytes
+    // and lines of the spill file.
+    const size: cap.Size = if (whole_here)
+        .of_text(text)
+    else if (out_clean.binary or err_clean.binary)
+        raw_size
+    else
+        try clean_size(arena, spill.io, finished.spill, raw_size.bytes) orelse raw_size;
     if (!size.over()) return .{
         .preview = .{ .text = text, .cut = false, .spill = path },
         .mark = "",
@@ -468,6 +476,54 @@ fn script_output(
     if (path.len == 0) path = try whole_spill(arena, spill, kind, finished);
     const cut = (try cap.script_cut(arena, text, size, path)).?;
     return .{ .preview = .{ .text = cut.kept, .cut = true, .spill = path }, .mark = cut.mark };
+}
+
+/// The bytes of one read of `clean_size`.
+const CLEAN_CHUNK: u32 = 1 << 20;
+
+/// The size of the whole output in `path` (stdout, `[stderr]`, stderr) as `model_text.clean`
+/// leaves it. Null when the file is not `raw_bytes` long (a short or masked spill) or a read
+/// fails: the caller keeps the raw size.
+fn clean_size(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    raw_bytes: u64,
+) error{OutOfMemory}!?cap.Size {
+    if (path.len == 0) return null;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    const file_size = (file.stat(io) catch return null).size;
+    if (file_size != raw_bytes) return null;
+    assert(file_size <= Procs.SPILL_MAX);
+    const buffer = try arena.alloc(u8, CLEAN_CHUNK);
+    var scratch: std.heap.ArenaAllocator = .init(arena);
+    defer scratch.deinit();
+    var size: cap.Size = .{ .bytes = 0, .lines = 0 };
+    var last: u8 = '\n';
+    var offset: u64 = 0;
+    var filled: usize = 0;
+    while (offset < file_size) {
+        const got = file.readPositionalAll(io, buffer[filled..], offset) catch return null;
+        if (got == 0) return null;
+        offset += got;
+        filled += got;
+        // A piece ends after its last line end, so no escape or UTF-8 sequence is split.
+        var end = filled;
+        if (offset < file_size) {
+            if (std.mem.findScalarLast(u8, buffer[0..filled], '\n')) |newline| end = newline + 1;
+        }
+        const piece = try model_text.clean(scratch.allocator(), buffer[0..end]);
+        size.bytes += piece.text.len;
+        size.lines += std.mem.count(u8, piece.text, "\n");
+        if (piece.text.len > 0) last = piece.text[piece.text.len - 1];
+        @memmove(buffer[0 .. filled - end], buffer[end..filled]);
+        filled -= end;
+        _ = scratch.reset(.retain_capacity);
+    }
+    assert(filled == 0);
+    size.lines += @intFromBool(last != '\n');
+    return size;
 }
 
 /// The folder a command ended in as its exit line shows it: null when it is unknown or the

@@ -395,6 +395,16 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
     const whole = try Io.Dir.cwd().readFileAlloc(io, spill_path, arena, .limited(1 << 20));
     try testing.expectEqual(60_014, whole.len);
     try testing.expect(std.mem.endsWith(u8, whole, "line 6000\n[stderr]\nwarn\n"));
+    // Past HEAD_MAX the marker counts the clean text, not the raw bytes: each \r is dropped.
+    const carriage = fixture.bash_as(
+        \\{"command":"seq -f 'line %04g' 6000 | awk '{printf \"%s\\r\\n\", $0}'"}
+    , .script);
+    const carriage_at = std.mem.find(u8, carriage.text, marker).?;
+    try testing.expect(std.mem.startsWith(
+        u8,
+        carriage.text[carriage_at + marker.len ..],
+        "20,000 of 60,000 bytes, lines 1–2000 of 6000; whole output: ",
+    ));
     // Under HEAD_MAX with too many lines and a failure: the trailer, then the marker last;
     // the spill file is written here.
     const failed = fixture.bash_as(
