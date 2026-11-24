@@ -2314,6 +2314,21 @@ test "codemode helpers: git case 43 reads one private repository through public 
     }
 }
 
+test "codemode helpers: a Git range needs a separator" {
+    try expect_cases(&.{
+        .{
+            .source = "return select(2, pcall(git, {range='x'}))",
+            .text = "range \"x\": give A..B or A...B",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {range='x'}))",
+            .text = "range \"x\": give A..B or A...B",
+            .calls = "",
+        },
+    });
+}
+
 test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});

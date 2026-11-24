@@ -5891,6 +5891,11 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         });
     } else if (range.kind == .string) {
         const range_text = value.as_str(&ev.o, range);
+        if (range_text.len > 0) {
+            if (std.mem.find(u8, range_text, "..") == null) {
+                return c.failf("range {s}: give A..B or A...B", .{try json.encode(ev, &.{range})});
+            }
+        }
         if ((files or symbols) and std.mem.startsWith(u8, range_text, "-")) {
             return c.failf("{s}: bad range", .{c.name()});
         }
