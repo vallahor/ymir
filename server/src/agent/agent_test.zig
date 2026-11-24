@@ -3279,6 +3279,8 @@ const StreamProof = struct {
     first_ms: ?i64 = null,
     count: u32 = 0,
     wait_ms: u32 = 60,
+    /// The calls whose wait ended; the run thread adds, the test reads.
+    ended: std.atomic.Value(u32) = .init(0),
 
     fn catalog(proof: *StreamProof) Catalog.Catalog {
         return .{ .context = proof, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -3310,6 +3312,7 @@ const StreamProof = struct {
         testing.io.sleep(.fromMilliseconds(proof.wait_ms), .awake) catch |err| switch (err) {
             error.Canceled => return .{ .text = "interrupted", .failed = true },
         };
+        _ = proof.ended.fetchAdd(1, .release);
         return .{ .text = "" };
     }
 };
@@ -3483,6 +3486,81 @@ test "agent core: a streamed run past its answer shows before the join: one star
     try testing.expect(nested < result);
     try testing.expectEqual(1, std.mem.count(u8, lines, "tool codemode "));
     try testing.expectEqual(1, std.mem.count(u8, lines, "result stream proof"));
+}
+
+test "agent core: a streamed run's nested calls show live, while the script still runs" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const args = try std.json.Stringify.valueAlloc(
+        arena,
+        "{\"code\":\"tools.proof{}\\ntools.proof{}\\nreturn 'live'\"}",
+        .{},
+    );
+    const first = try arena.print("{s}" ++
+        "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0," ++
+        "\"delta\":{s}}}\n\n" ++
+        "data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":0," ++
+        "\"arguments\":{s}}}\n\n{s}", .{ PROOF_RESPONSE_START, args, args, PROOF_RESPONSE_END });
+    const replies = [_]fake.Reply{
+        .{ .recorded = first },
+        (try proof_frames(arena, .responses))[1],
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .responses;
+    // Each script call waits past the end of the answer.
+    var proof: StreamProof = .{ .wait_ms = 400 };
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .mode = .on,
+        .outcome = .{},
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(.all);
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "run the proof" });
+    // Each start and end the client sees, with the count of script calls ended at that time.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    var waited: u32 = 0;
+    while (waited < 10_000) {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            },
+            .tool_start => |start| try w.print(
+                "start {s} {d}\n",
+                .{ start.call_id, proof.ended.load(.acquire) },
+            ),
+            .tool_end => |end| try w.print(
+                "end {s} {d}\n",
+                .{ end.call_id, proof.ended.load(.acquire) },
+            ),
+            else => {},
+        }
+    }
+    try h.finish();
+    // A nested call shows as it starts and ends, while the next one still waits; the script
+    // call ends after its last nested call.
+    try testing.expectEqualStrings(
+        \\start call_proof 0
+        \\start call_proof/1 0
+        \\end call_proof/1 1
+        \\start call_proof/2 1
+        \\end call_proof/2 2
+        \\end call_proof 2
+        \\
+    , out.written());
+    try testing.expectEqual(2, proof.count);
 }
 
 const CutProof = enum { nested_call, held, store };

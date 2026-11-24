@@ -59,10 +59,10 @@ pub const Call = struct {
     show: ?Show = null,
 };
 
-/// Sends a call's start to the client.
+/// Sends a call's start to the client. False: it did not show.
 pub const Show = struct {
     context: *anyopaque,
-    show_fn: *const fn (context: *anyopaque, call: Call) void,
+    show_fn: *const fn (context: *anyopaque, call: Call) bool,
 };
 
 pub const Result = struct {

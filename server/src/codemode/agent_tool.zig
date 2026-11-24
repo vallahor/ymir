@@ -277,9 +277,13 @@ fn settle_stream(
             // A run that outlives its answer shows now, not after the join: the client
             // sees a running call.
             if (call.show) |show| {
-                if (same and !stop.load(.acquire) and s.running()) show.show_fn(show.context, call);
+                if (same and !stop.load(.acquire) and s.running()) {
+                    // Its nested calls show from now on as they come.
+                    if (show.show_fn(show.context, call)) s.show_live(call.observer);
+                }
             }
             s.join(same, stop);
+            s.show_live(null);
         }
         return null;
     }
@@ -476,8 +480,13 @@ fn stream_result(
     tool.kept.drop(.call);
     // Publish the held nested rows once, under the outer call.
     if (call.observer) |observer| for (s.recorded_calls()) |recorded| {
-        observer.started(observer.context, recorded.number, recorded.name, recorded.args_json);
-        if (recorded.ended) observer.ended(
+        if (!recorded.shown_start) observer.started(
+            observer.context,
+            recorded.number,
+            recorded.name,
+            recorded.args_json,
+        );
+        if (recorded.ended and !recorded.shown_end) observer.ended(
             observer.context,
             recorded.number,
             recorded.text,

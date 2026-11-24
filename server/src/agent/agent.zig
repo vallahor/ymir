@@ -2318,6 +2318,9 @@ fn request_answer(
                 const args = if (collect.mismatch) "" else collect.calls[0].args.?;
                 var streamed = collect.stream_call(args);
                 streamed.show = .{ .context = native, .show_fn = show_streamed };
+                // Once the call shows, its nested calls show as they run.
+                var script_calls: ScriptCalls = .{ .native = native, .parent = streamed.id };
+                streamed.observer = script_calls.observer();
                 native.stream_shown = false;
                 _ = native.tools.settle_stream(arena, streamed, &native.stop, true);
             }
@@ -3536,14 +3539,15 @@ fn publish_orphan(native: *Native, slot: *Slot, shown: bool) void {
 
 /// A streamed call whose run outlives its answer shows before the join; its batch does not
 /// show it again: one start, one end.
-fn show_streamed(context: *anyopaque, call: tools_module.Call) void {
+fn show_streamed(context: *anyopaque, call: tools_module.Call) bool {
     const native: *Native = @ptrCast(@alignCast(context));
     assert(!native.stream_shown);
     native.push_call_start(call, false) catch |err| {
         std.log.warn("agent: the running streamed call did not show: {t}", .{err});
-        return;
+        return false;
     };
     native.stream_shown = true;
+    return true;
 }
 
 /// `pending`: the model asked for the call and it has not started.
