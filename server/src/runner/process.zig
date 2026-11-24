@@ -2082,6 +2082,7 @@ const PolicyFeed = struct {
         errdefer tools_settings.arena.deinit();
         var next = try feed.gate.build(stack, mode_written);
         errdefer next.deinit();
+        const roots_paths = try policy_check.library_roots_paths(scratch.allocator(), &next);
         const block = try policy_section.text(feed.models.gpa, &next, feed.section_on);
         errdefer feed.models.gpa.free(block);
         const settings: ?claude_settings.Settings = if (feed.claude != null)
@@ -2090,6 +2091,9 @@ const PolicyFeed = struct {
             null;
         errdefer comptime unreachable;
         const mode = next.mode;
+        if (feed.catalog) |catalog| {
+            if (catalog.harness.shells()) |shells| shells.set_protected_file(roots_paths[4]);
+        }
         feed.gate.put(next, mode_written);
         feed.models.set_policy_block(block);
         feed.models.set_effort_escalate(effort);
@@ -2853,11 +2857,7 @@ const SessionTools = struct {
         };
         session_tools.guard = inputs.guard;
         const roots_file = inputs.policy.library_roots_file;
-        const selected = if (roots_file.len == 0) roots_paths[0] else roots_paths[4];
-        const command_file = if (selected.len == 0) "" else paths.real_path(arena, io, selected) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => "",
-        };
+        const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
         try session_tools.harness.init(.{
             .gpa = gpa,
             .io = io,
@@ -2878,6 +2878,7 @@ const SessionTools = struct {
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
                 roots_file.len == 0 and !has_roots_file(io, &roots_paths),
         });
+        if (session_tools.harness.shells()) |shells| shells.set_protected_file(roots_paths[4]);
         const roots = &session_tools.harness.library_roots;
         roots.options.command_file = command_file;
         roots.configure(roots_file, inputs.tree_trusted);
@@ -3811,45 +3812,57 @@ test "runner process: settings write and clear switch the live roots file" {
         .data = alternate_bytes,
     });
     try tmp.dir.writeFile(io, .{
-        .sub_path = "home/.ymir/roots.json",
+        .sub_path = "home/default-roots.json",
         .data = "{\"roots\":{\"fixture\":\"default\"}}",
     });
+    try tmp.dir.symLink(io, "../default-roots.json", "home/.ymir/roots.json", .{});
     const configured_file = try std.fs.path.join(arena, &.{ root, "alternate-roots.json" });
+    const original_config = "{\"roots\":{\"fixture\":\"alternate\"}}";
     try tmp.dir.writeFile(io, .{
         .sub_path = "project/alternate-roots.json",
-        .data = "{\"roots\":{\"fixture\":\"alternate\"}}",
+        .data = original_config,
     });
 
-    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var clock: SystemClock = .init(io);
+    const guard = guard_module.detect(gpa, io, .seatbelt);
+    const shell_effect = builtin.os.tag == .macos and guard.available;
     const roots: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
-    const stack = settings_layers.empty_stack();
+    var stack = settings_layers.empty_stack();
+    stack.set(.global, .{ .members = &.{.{ .key = "sandbox_net", .value = "\"off\"" }} });
     const policy = try PolicyGate.load_settings(gpa, &stack, roots, .full, .main, null);
     var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
     defer gate.deinit();
     gate.roots = roots;
     gate.mode_override = .full;
-    var harness: Harness = undefined;
-    try harness.init(.{
-        .gpa = gpa,
-        .io = io,
-        .clock = clock.clock(),
-        .guard = guard,
-        .profiles = &.{null},
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, clock.clock(), arena, .{
+        .tree_trusted = true,
         .root = root,
         .home = home,
-        .env = &.{},
+        .temp = base,
+        .env = &.{ "PATH=/usr/bin:/bin", try arena.print("HOME={s}", .{home}) },
+        .policy = &policy,
+        .stack = &stack,
         .spill_dir = base,
-        .bash = "",
+        .spill_run = 1,
+        .guard = guard,
+        .bash = if (shell_effect) "/bin/bash" else "",
     });
-    defer harness.deinit();
-    var mcp_set: mcp.tools.Set = try .build(arena, agent_tools.of(&harness), &.{});
+    defer session_tools.deinit(gpa, io);
+    const harness = &session_tools.harness;
+    const startup_file = try std.fs.path.join(arena, &.{ home, "default-roots.json" });
+    try testing.expectEqualStrings(startup_file, harness.library_roots.options.command_file.?);
+    try testing.expectEqualStrings(
+        session_tools.profiles[0].?.read_only_targets[0],
+        harness.library_roots.options.command_file.?,
+    );
+    var mcp_set: mcp.tools.Set = try .build(arena, agent_tools.of(harness), &.{});
     var catalog: SessionCatalog = undefined;
     try catalog.start(.{
         .gpa = gpa,
         .io = io,
         .clock = clock.clock(),
-        .harness = &harness,
+        .harness = harness,
         .mcp_set = &mcp_set,
         .gate = gate.agent_gate(),
         .root = root,
@@ -3884,7 +3897,7 @@ test "runner process: settings write and clear switch the live roots file" {
         .root = root,
         .session = "s_1",
         .launch_folder = root,
-        .settings_files = .{ .global = try std.fs.path.join(arena, &.{ home, "settings.json" }) },
+        .settings_files = .{ .local = try std.fs.path.join(arena, &.{ root, "local.json" }) },
         .agent = models.agent(),
         .clock = clock.clock(),
         .policy = feed.sink(),
@@ -3906,12 +3919,15 @@ test "runner process: settings write and clear switch the live roots file" {
         ),
     };
     const stop: std.atomic.Value(bool) = .init(false);
-    for (values, expected_bytes, expected_writes) |value, expected, expected_write| {
+    const bash_args =
+        \\{"command":"file=alternate-roots.json; printf ' ' >> \"$file\"","timeout":5}
+    ;
+    for (values, expected_bytes, expected_writes, 0..) |value, expected, expected_write, index| {
         if (value) |json| {
             const offset = out.written().len;
             const request = try arena.print(
                 "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"settings/write\",\"params\":" ++
-                    "{{\"session\":\"s_1\",\"scope\":\"global\",\"key\":\"roots_file\"," ++
+                    "{{\"session\":\"s_1\",\"scope\":\"project\",\"key\":\"roots_file\"," ++
                     "\"value\":{s}}}}}",
                 .{json},
             );
@@ -3930,6 +3946,25 @@ test "runner process: settings write and clear switch the live roots file" {
         try testing.expect(!read.failed);
         const verdict = try gate.decide(write_call, .model);
         try testing.expectEqual(expected_write, std.meta.activeTag(verdict));
+        if (shell_effect) {
+            // An indirect redirect reaches the kernel, not the native write lock.
+            const result = harness.run(arena, .bash, bash_args, false, &stop, .script);
+            errdefer std.debug.print(
+                "Bash after settings step {d}: {s}\n",
+                .{ index, result.text },
+            );
+            try testing.expectEqual(index == 1, result.failed);
+            const bytes = try tmp.dir.readFileAlloc(
+                io,
+                "project/alternate-roots.json",
+                arena,
+                .limited(128),
+            );
+            try testing.expectEqualStrings(if (index < 2)
+                original_config ++ " "
+            else
+                original_config ++ "  ", bytes);
+        }
     }
 }
 

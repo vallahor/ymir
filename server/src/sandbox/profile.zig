@@ -30,6 +30,8 @@ sockets_deny: []const []const u8 = &.{},
 guarded: []const []const u8 = &.{},
 /// The directory entries of protected files, including aliases and missing parents.
 protected_entries: []const []const u8 = &.{},
+/// The existing targets protected by build, paired with Inputs.read_only_files.
+read_only_targets: []const []const u8 = &.{},
 /// Linux pins these writable ancestors with self bind mounts.
 mount_guards: []const Rule = &.{},
 net: Net = .{},
@@ -283,10 +285,17 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         );
     }
 
+    if (inputs.read_only_files.len > LIST_MAX) return error.TooManyEntries;
+    const targets = try arena.alloc([]const u8, inputs.read_only_files.len);
+    @memset(targets, "");
     var protected: std.ArrayList([]const u8) = .empty;
-    for (inputs.read_only_files) |path| {
+    for (inputs.read_only_files, targets) |path, *target| {
         if (!std.fs.path.isAbsolute(path)) continue;
-        const real = try bash.real_path(arena, io, path);
+        target.* = paths.real_path(arena, io, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+        const real = if (target.len != 0) target.* else try bash.real_path(arena, io, path);
         if (contains(protected.items, real)) continue;
         try protected.append(arena, real);
         try rules.append(arena, .{ .path = real, .write = false });
@@ -330,6 +339,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .deny = deny.items,
         .own = own.items,
         .sockets_deny = sockets.items,
+        .read_only_targets = targets,
         .net = inputs.net,
         .limits = inputs.limits,
         .env_allow = inputs.env_allow,
@@ -342,8 +352,34 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         if (!rule.write) try raw.append(arena, rule.path);
     }
     profile.guarded = try guarded_folders(arena, io, &profile, raw.items, home);
-    if (protected.items.len != 0)
-        try protect_file_entries(arena, io, &profile, inputs.read_only_files, protected.items);
+    if (protected.items.len != 0) try protect_file_entries(
+        arena,
+        io,
+        &profile,
+        inputs.read_only_files,
+        protected.items,
+        false,
+    );
+    return profile;
+}
+
+/// Add protection for a roots file selected after the session started.
+/// All startup denials stay in force, including the target allowed to run resolvers.
+pub fn with_protected_file(
+    base: Profile,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) BuildError!Profile {
+    assert(std.fs.path.isAbsolute(path));
+    var profile = base;
+    const real = try bash.real_path(arena, io, path);
+    if (base.write_rules.len == LIST_MAX) return error.TooManyEntries;
+    var rules: std.ArrayList(Rule) = .empty;
+    try rules.appendSlice(arena, base.write_rules);
+    try rules.append(arena, .{ .path = real, .write = false });
+    profile.write_rules = rules.items;
+    try protect_file_entries(arena, io, &profile, &.{path}, &.{real}, true);
     return profile;
 }
 
@@ -455,9 +491,12 @@ fn protect_file_entries(
     profile: *Profile,
     given: []const []const u8,
     canonical: []const []const u8,
+    seal_missing_ancestor: bool,
 ) BuildError!void {
     var guarded: std.ArrayList([]const u8) = .empty;
+    try guarded.appendSlice(arena, profile.protected_entries);
     var mounts: std.ArrayList(Rule) = .empty;
+    try mounts.appendSlice(arena, profile.mount_guards);
     var pending: std.ArrayList([]const u8) = .empty;
     for (given) |path| {
         if (std.fs.path.isAbsolute(path)) try append_unique(arena, &pending, path);
@@ -497,7 +536,7 @@ fn protect_file_entries(
                 try queue_link_target(arena, io, &pending, name, path[entry.len..]);
             }
             if (parent.len <= 1) break;
-            seal_parent = false;
+            if (pin_parents or !seal_missing_ancestor) seal_parent = false;
             entry = parent;
         }
         if (depth == DEPTH_MAX) return error.TooManyEntries;
