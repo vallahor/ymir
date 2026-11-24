@@ -80,6 +80,8 @@ pub const State = enum {
     dismissed,
     /// The call stopped waiting while the card was open: the runner closes it.
     withdrawn,
+    /// The session closed while the call waited: the call stops.
+    closed,
 };
 
 pub const Outcome = union(enum) {
@@ -192,6 +194,10 @@ pub const Card = struct {
                 card.state = .idle;
                 return .dismissed;
             },
+            .closed => {
+                card.state = .idle;
+                return .stopped;
+            },
             .posted, .open => return null,
             // Only this call leaves posted or open for these.
             .idle, .withdrawn => unreachable,
@@ -205,7 +211,7 @@ pub const Card = struct {
         defer card.mutex.unlock(card.io);
         card.state = switch (card.state) {
             .open => .withdrawn,
-            .posted, .answered, .dismissed, .idle => .idle,
+            .posted, .answered, .dismissed, .idle, .closed => .idle,
             .withdrawn => .withdrawn,
         };
         if (card.state == .withdrawn) card.wake.call();
@@ -256,8 +262,20 @@ pub const Card = struct {
                 card.state = .answered;
             },
             .withdrawn => card.state = .idle,
-            .idle, .posted, .answered, .dismissed => {},
+            .idle, .posted, .answered, .dismissed, .closed => {},
         }
+    }
+
+    /// The runner's side when the session closes: a waiting call stops at its next poll, and
+    /// a card that its call left is free.
+    pub fn close(card: *Card) void {
+        card.mutex.lockUncancelable(card.io);
+        defer card.mutex.unlock(card.io);
+        card.state = switch (card.state) {
+            .posted, .open => .closed,
+            .withdrawn => .idle,
+            .idle, .answered, .dismissed, .closed => card.state,
+        };
     }
 
     /// True once after the call left an open card: the runner closes it, and the slot is free.

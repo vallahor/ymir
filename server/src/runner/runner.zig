@@ -1040,6 +1040,10 @@ pub fn end_jobs(runner: *Runner) void {
 
 /// Ends a running turn as interrupted, then writes nothing more and releases the lock.
 pub fn close(runner: *Runner) void {
+    runner.close_ask() catch |err| std.log.warn(
+        "runner: the question card was not closed at close: {t}",
+        .{err},
+    );
     if (runner.turn.items.len > 0) {
         _ = runner.agent.abort();
         runner.cancel_approval() catch |err| std.log.warn(
@@ -2952,6 +2956,17 @@ pub fn ask_poll(runner: *Runner) !void {
     _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
     try event.write_request(runner.out, runner.ask_rpc, "request/dialog", request);
     try runner.out.writeByte('\n');
+}
+
+/// The session closes: the call that waits on the question card stops, and an open card
+/// resolves as cancelled, once.
+fn close_ask(runner: *Runner) !void {
+    const card = runner.ask_card orelse return;
+    card.close();
+    if (runner.ask_request.items.len == 0) return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    _ = try runner.resolve_ask(arena_state.allocator(), .{ .value = null }, LOCAL_AUTHOR);
 }
 
 /// A select's answer to the card: the answers (the value as sent, or the text of a string
