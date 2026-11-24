@@ -270,7 +270,7 @@ local RESULTS = {
   { "hint_call_field_after", 'text(tools.read{path="src/b.go"}).text' },
   { "hint_return_mid", 'return 1\ntext("x")' },
   { "hint_io", 'io.write("x")' },
-  { "hint_os", 'text(tostring(os.time()))' },
+  { "hint_os", 'text(tostring(os.getenv("YMIR_PARITY_UNSET")))' },
   { "hint_require", 'local m = require("foo")\ntext(tostring(m))' },
   { "hint_for_table", 'for v in {1, 2} do text(v) end' },
   { "hint_lines_index", 'local r = tools.read{path="src/b.go"}\ntext(r.lines[1])' },
@@ -410,12 +410,22 @@ local function machine_values(text)
     last, at = j, j + 1
   end
   if not last then return text end
-  -- The row ends at a newline, at an escaped newline or at the quote that ends a JSON string.
+  -- A row in plain text ends at its newline: its command can hold a raw quote (a process argument with JSON in it).
+  -- A row inside a JSON string (it starts after an escaped newline) ends at an escaped newline or at the quote that
+  -- ends the string; a quote of its command is escaped there.
+  local row_start = 0
+  for k = last, 2, -1 do
+    local c = text:sub(k, k)
+    if c == "\n" then break end
+    if c == "n" and text:sub(k - 1, k - 1) == "\\" then row_start = k break end
+  end
+  local in_json = row_start > 0
   local stop = last
   while stop < #text do
     local c = text:sub(stop + 1, stop + 1)
-    if c == "\n" or c == '"' or text:sub(stop + 1, stop + 2) == "\\n" then break end
-    stop = stop + (c == "\\" and 2 or 1)
+    if c == "\n" then break end
+    if in_json and (c == '"' or text:sub(stop + 1, stop + 2) == "\\n") then break end
+    stop = stop + ((in_json and c == "\\") and 2 or 1)
   end
   return text:sub(1, first - 1) .. "PROCESS ROWS" .. text:sub(stop + 1)
 end

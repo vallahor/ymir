@@ -377,6 +377,13 @@ test "secrets: owner-only modes, the walk of a fake home and a grant path" {
     const owner_only: Io.File.Permissions = @fromBackingInt(0o600);
     for ([_][]const u8{ ".docs/token", "Desktop/note", "proj/own" }) |name|
         try tmp.dir.setFilePermissions(io, name, owner_only, .{});
+    // The test sets every mode it needs: the umask may hide new entries.
+    const open: Io.File.Permissions = @fromBackingInt(0o755);
+    for ([_][]const u8{ "proj", ".docs", ".priv/deep", "Desktop" }) |name|
+        try tmp.dir.setFilePermissions(io, name, open, .{});
+    const readable: Io.File.Permissions = @fromBackingInt(0o644);
+    for ([_][]const u8{ ".docs/readme", ".docs/more" }) |name|
+        try tmp.dir.setFilePermissions(io, name, readable, .{});
     try tmp.dir.setFilePermissions(io, ".priv", @fromBackingInt(0o700), .{});
     const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const token = try std.fs.path.join(arena, &.{ home, ".docs/token" });

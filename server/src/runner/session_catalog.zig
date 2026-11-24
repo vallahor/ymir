@@ -1346,15 +1346,19 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.priv/b.txt", .data = "secret_value" });
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.dep/c.txt", .data = "dep_value" });
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.ssh/id_rsa", .data = "key_value" });
-    try tmp.dir.setFilePermissions(io, "home/.dep/c.txt", .fromMode(0o644), .{});
+    // The test sets every mode it needs: the umask may hide new entries.
+    for ([_][]const u8{ "home/pub/a.txt", "home/.priv/b.txt", "home/.dep/c.txt" }) |file|
+        try tmp.dir.setFilePermissions(io, file, .fromMode(0o644), .{});
     try tmp.dir.setFilePermissions(io, "home/.priv", .fromMode(0o700), .{});
     try tmp.dir.setFilePermissions(io, "home/.ssh/id_rsa", .fromMode(0o600), .{});
     try tmp.dir.createDirPath(io, "home/proj/.ymir");
+    try tmp.dir.setFilePermissions(io, "home/proj/.ymir", open, .{});
     try tmp.dir.writeFile(io, .{
         .sub_path = "home/proj/.ymir/roots.json",
         .data = "{\"roots\":{\"pub\":\"../pub\",\"priv\":\"../.priv\",\"dep\":\"../.dep\"," ++
             "\"keys\":\"../pub/keys\"}}",
     });
+    try tmp.dir.setFilePermissions(io, "home/proj/.ymir/roots.json", .fromMode(0o644), .{});
     const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
     const ssh = try std.fs.path.join(arena, &.{ home, ".ssh" });
     try tmp.dir.symLink(io, ssh, "home/pub/keys", .{ .is_directory = true });
