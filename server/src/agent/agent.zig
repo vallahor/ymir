@@ -3057,7 +3057,7 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
         .ask => |approval| {
             if (try native.wait_approval(approval)) return true;
             if (native.stopped()) return false;
-            slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
+            slot.result = .{ .text = try arena.dupe(u8, approval.refused), .is_error = true };
             slot.refused = true;
             return false;
         },
