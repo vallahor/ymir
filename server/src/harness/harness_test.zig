@@ -1682,3 +1682,133 @@ test "harness: grep and find keep a spaced scope; a missing root or a file stays
         try testing.expectEqualStrings(case.want, got.text);
     }
 }
+
+test "harness: grep and find fail on a file or folder they cannot read; a link stays skipped" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const cwd = Io.Dir.cwd();
+    try put_file(fixture.root, "local/unreadable.odin", "package p\n");
+    try put_file(fixture.root, "local/unlisted/other.odin", "package p\n");
+    try put_file(fixture.root, "local/.ignore", "ignored/\n");
+    try put_file(fixture.root, "local/ignored/a.odin", "Absent\n");
+    try put_file(fixture.root, "local/.hide/a.odin", "Absent\n");
+    const bad_file = try std.fs.path.join(arena, &.{ fixture.root, "local/unreadable.odin" });
+    const bad_dir = try std.fs.path.join(arena, &.{ fixture.root, "local/unlisted" });
+    const closed = [_][]const u8{ "local/ignored", "local/.hide" };
+    for (closed) |path| {
+        const full = try std.fs.path.join(arena, &.{ fixture.root, path });
+        try cwd.setFilePermissions(io, full, .fromMode(0), .{});
+    }
+    defer for (closed) |path| {
+        const full = std.fs.path.join(arena, &.{ fixture.root, path }) catch continue;
+        cwd.setFilePermissions(io, full, .fromMode(0o755), .{}) catch {};
+    };
+    // A dangling link is skipped, as before.
+    try cwd.symLink(
+        io,
+        "nowhere.odin",
+        try std.fs.path.join(arena, &.{ fixture.root, "local/dead.odin" }),
+        .{},
+    );
+    for ([_]bool{ false, true }) |with_hit| {
+        if (with_hit) try put_file(fixture.root, "local/hit.odin", "package p\nTarget :: 1\n");
+        // Folders the walk does not open (hidden, ignored) give no failure.
+        const clean = fixture.harness.run(
+            arena,
+            .grep,
+            "{\"path\":\"local\",\"pattern\":\"Absent\",\"expand\":\"none\"}",
+            false,
+            &fixture.no_stop,
+            .direct,
+        );
+        try testing.expect(!clean.failed);
+        try testing.expectEqualStrings("No matches", clean.text);
+        for ([_]bool{ false, true }) |directory| {
+            const target = if (directory) bad_dir else bad_file;
+            try cwd.setFilePermissions(io, target, .fromMode(0), .{});
+            defer cwd.setFilePermissions(
+                io,
+                target,
+                .fromMode(if (directory) 0o755 else 0o644),
+                .{},
+            ) catch {};
+            // A user who reads every file (root) cannot see the failure.
+            if (directory) {
+                var dir = cwd.openDir(io, target, .{ .iterate = true }) catch null;
+                if (dir) |*opened| {
+                    opened.close(io);
+                    return error.SkipZigTest;
+                }
+            } else if (cwd.openFile(io, target, .{})) |file| {
+                file.close(io);
+                return error.SkipZigTest;
+            } else |_| {}
+            const want = if (directory)
+                try arena.print("cannot list {s}: Permission_Denied", .{bad_dir})
+            else
+                try arena.print("cannot read {s}: Permission_Denied", .{bad_file});
+            for ([_][]const u8{ "Absent", "Target" }) |pattern| {
+                const args = try arena.print(
+                    "{{\"path\":\"local\",\"pattern\":\"{s}\",\"expand\":\"none\"}}",
+                    .{pattern},
+                );
+                const got = fixture.harness.run(
+                    arena,
+                    .grep,
+                    args,
+                    false,
+                    &fixture.no_stop,
+                    .direct,
+                );
+                errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ args, got.text });
+                try testing.expect(got.failed);
+                try testing.expectEqualStrings(want, got.text);
+            }
+            if (directory) {
+                for ([_][]const u8{ "*.none", "*.odin" }) |pattern| {
+                    const args = try arena.print(
+                        "{{\"path\":\"local\",\"pattern\":\"{s}\"}}",
+                        .{pattern},
+                    );
+                    const got = fixture.harness.run(
+                        arena,
+                        .find,
+                        args,
+                        false,
+                        &fixture.no_stop,
+                        .direct,
+                    );
+                    errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ args, got.text });
+                    try testing.expect(got.failed);
+                    try testing.expectEqualStrings(want, got.text);
+                }
+            } else {
+                const got = fixture.harness.run(
+                    arena,
+                    .grep,
+                    "{\"path\":\"local/unreadable.odin\",\"pattern\":\"Absent\"}",
+                    false,
+                    &fixture.no_stop,
+                    .direct,
+                );
+                try testing.expect(got.failed);
+                try testing.expect(std.mem.find(u8, got.text, bad_file) != null);
+            }
+        }
+    }
+    // With every file readable again the hit comes back.
+    const back = fixture.harness.run(
+        arena,
+        .grep,
+        "{\"path\":\"local\",\"pattern\":\"Target\",\"expand\":\"none\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(!back.failed);
+    try testing.expectEqualStrings("local/hit.odin:2:Target :: 1\n", back.text);
+}

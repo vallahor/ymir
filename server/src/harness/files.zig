@@ -1073,7 +1073,25 @@ pub const Walk = struct {
     truncated: bool = false,
     /// Who listed the files.
     backend: Searcher.Backend = .builtin,
+    /// The first folder the walk could not open: a search would miss its files, so grep and
+    /// find fail with it.
+    unlisted: ?Unlisted = null,
+
+    pub const Unlisted = struct { path: []const u8, cause: Io.Dir.OpenError };
 };
+
+fn unlisted_failure(arena: std.mem.Allocator, unlisted: Walk.Unlisted) error{OutOfMemory}!Result {
+    return fail(arena, "cannot list {s}: {s}", .{
+        unlisted.path,
+        missing_path.word(unlisted.cause),
+    });
+}
+
+/// A link in a walk: its target can be gone or a folder, and grep skips it.
+fn is_link(io: Io, full: []const u8) bool {
+    const stat = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .sym_link;
+}
 
 pub fn skipped_folder(name: []const u8) bool {
     if (name.len > 0 and name[0] == '.') return true;
@@ -1173,7 +1191,10 @@ fn walk_until(
                 else => continue,
             }
         else
-            Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch continue;
+            Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch |err| {
+                if (result.unlisted == null) result.unlisted = .{ .path = full, .cause = err };
+                continue;
+            };
         defer dir.close(io);
         names.clearRetainingCapacity();
         folders.clearRetainingCapacity();
@@ -2329,6 +2350,7 @@ pub fn grep(
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
         };
+        if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
         files = walked.files.items;
         truncated = walked.truncated;
         prefix = try walk_prefix(arena, context, full);
@@ -2364,7 +2386,19 @@ pub fn grep(
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
-        const bytes = load(scratch, context, file_full, GREP_FILE_BYTES_MAX) catch continue;
+        const loaded = load(scratch, context, file_full, GREP_FILE_BYTES_MAX);
+        const bytes = loaded catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => continue,
+            // A file it cannot read fails the search: its matches would be missing.
+            else => |cause| {
+                if (context.library_root != null or is_link(context.io, file_full)) continue;
+                return fail(arena, "cannot read {s}: {s}", .{
+                    file_full,
+                    missing_path.word(cause),
+                });
+            },
+        };
         if (bytes.len > GREP_FILE_BYTES_MAX) continue;
         if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, BINARY_PROBE)], 0) != null) continue;
         var lines: std.ArrayList([]const u8) = .empty;
@@ -2612,6 +2646,7 @@ pub fn find(
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled, error.Timeout => |stop| return stopped(arena, "find", stop),
     };
+    if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
     const prefix = try walk_prefix(arena, context, full);
     var paths: std.ArrayList([]const u8) = .empty;
     var total: u64 = 0;
