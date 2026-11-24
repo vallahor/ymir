@@ -464,6 +464,102 @@ fn parse_failure_text(
     };
 }
 
+/// Why a start's own policy gives no worker chain.
+pub const ChainDiagnostics = struct { why: []const u8 = "" };
+
+/// `OwnPolicy`: the start's own policy does not parse (`ChainDiagnostics.why`).
+/// `TooManyRules`: the chain has more rules than one layer holds.
+pub const ChainError = std.mem.Allocator.Error || error{ OwnPolicy, TooManyRules };
+
+/// Where a coordinator gets the worker chain of a start: the caller's policy in force.
+pub const ChainSource = struct {
+    context: *anyopaque,
+    chain_fn: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        own: []const u8,
+        diagnostics: *ChainDiagnostics,
+    ) ChainError![]const u8,
+
+    pub fn chain(
+        source: ChainSource,
+        arena: std.mem.Allocator,
+        own: []const u8,
+        diagnostics: *ChainDiagnostics,
+    ) ChainError![]const u8 {
+        return source.chain_fn(source.context, arena, own, diagnostics);
+    }
+};
+
+/// The worker-chain layer that a worker starts with, as policy JSON text: every deny and
+/// ask rule of the caller's text layers (its own chain too, so a worker's child gets the
+/// chain again), then those of the start's own policy `own`. The allows are dropped: the
+/// layer only narrows. "" when there are none.
+pub fn worker_chain(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    own: []const u8,
+    diagnostics: *ChainDiagnostics,
+) ChainError![]const u8 {
+    var builder: Builder = .{ .arena = arena, .roots = policy.roots };
+    if (own.len > 0) {
+        var parse_diagnostics: ParseDiagnostics = .{};
+        if (builder.parse(.worker_chain, own, &parse_diagnostics)) |_| {} else |err| {
+            diagnostics.why = switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.UnparsableRule => try arena.print(
+                    "unparsable rule: {s}",
+                    .{parse_diagnostics.rule},
+                ),
+                else => |e| parse_failure_text(e),
+            };
+            return error.OwnPolicy;
+        }
+    }
+    var chain: std.ArrayList(*const Rule) = .empty;
+    for (action.TEXT_LAYERS) |layer| {
+        for (policy.layer_rules(layer)) |*rule| {
+            if (rule.decision != .allow) try chain.append(arena, rule);
+        }
+    }
+    for (builder.rules.items) |*rule| {
+        if (rule.decision != .allow) try chain.append(arena, rule);
+    }
+    if (chain.items.len == 0) return "";
+    if (chain.items.len > LAYER_RULES_MAX) return error.TooManyRules;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write_chain(&out.writer, arena, chain.items) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    return out.written();
+}
+
+fn write_chain(
+    writer: *std.Io.Writer,
+    arena: std.mem.Allocator,
+    chain: []const *const Rule,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginObject();
+    try json.objectField("rules");
+    try json.beginArray();
+    for (chain) |rule| {
+        try json.beginObject();
+        try json.objectField(action.DECISION_WORDS.get(rule.decision));
+        try json.write(try arena.print(
+            "{s} {s}",
+            .{ action.kind_word(rule.kind), rule.pattern },
+        ));
+        if (rule.why.len > 0) {
+            try json.objectField("why");
+            try json.write(rule.why);
+        }
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+}
+
 /// `/bin/rm` is `rm`.
 pub fn basename(word: []const u8) []const u8 {
     var start = word.len;

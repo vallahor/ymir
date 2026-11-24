@@ -23,6 +23,7 @@ const start_scout = @import("start_scout.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
 const approval_module = @import("../policy/approval.zig");
+const policy_layers = @import("../policy/layers.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -48,6 +49,9 @@ skills: ?*@import("../runner/skill_session.zig") = null,
 workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
+/// The caller's policy in force, which a worker's chain takes its denies and asks from.
+/// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
+policy: ?policy_layers.ChainSource = null,
 
 pub const Name = enum {
     start,
@@ -931,7 +935,21 @@ fn start_with_options(
         value,
         .{},
     ) else "";
-    const chain = try chain_policy(arena, coordinator.caller.policy, policy_text);
+    var chain_diagnostics: policy_layers.ChainDiagnostics = .{};
+    const chain = coordinator.worker_chain(arena, policy_text, &chain_diagnostics) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.OwnPolicy => return coordinator.refuse(
+                arena,
+                "worker start: policy: {s}",
+                .{chain_diagnostics.why},
+            ),
+            error.TooManyRules => return coordinator.refuse(
+                arena,
+                "worker start: policy: the worker chain has more than {d} rules",
+                .{policy_layers.LAYER_RULES_MAX},
+            ),
+        };
     var buffer: [19]u8 = undefined;
     const id = coordinator.new_id(&buffer);
     const route = coordinator.workers_thinking.load(.acquire);
@@ -1775,28 +1793,21 @@ fn parse(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T 
     );
 }
 
-/// Joins two worker-chain policies: the rules of both, so the result is never wider
-/// than either. Each text is `{"rules":[...]}` or empty.
-pub fn chain_policy(arena: Allocator, parent: []const u8, own: []const u8) ArgsError![]const u8 {
-    if (own.len == 0) return parent;
-    if (parent.len == 0) return own;
-    const Layer = struct { rules: []const std.json.Value = &.{} };
-    const a = try std.json.parseFromSliceLeaky(
-        Layer,
+/// The worker chain of a start (`layers.worker_chain`): by the caller's policy in force,
+/// else by the caller's own chain alone.
+fn worker_chain(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    own: []const u8,
+    diagnostics: *policy_layers.ChainDiagnostics,
+) policy_layers.ChainError![]const u8 {
+    if (coordinator.policy) |source| return source.chain(arena, own, diagnostics);
+    const policy = try policy_layers.Policy.load(
         arena,
-        parent,
-        .{ .ignore_unknown_fields = true },
+        &.{ null, null, null, null, coordinator.caller.policy },
+        .{},
     );
-    const b = try std.json.parseFromSliceLeaky(
-        Layer,
-        arena,
-        own,
-        .{ .ignore_unknown_fields = true },
-    );
-    const rules = try arena.alloc(std.json.Value, a.rules.len + b.rules.len);
-    @memcpy(rules[0..a.rules.len], a.rules);
-    @memcpy(rules[a.rules.len..], b.rules);
-    return std.json.Stringify.valueAlloc(arena, Layer{ .rules = rules }, .{});
+    return policy_layers.worker_chain(arena, &policy, own, diagnostics);
 }
 
 /// Calls in flight in a coordination catalog at most; codemode waits for each call.

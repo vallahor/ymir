@@ -782,6 +782,8 @@ pub fn run(
         break :no_tools false;
     };
     defer if (coordinated) coordination.deinit();
+    // A worker's chain takes the denies and asks of the policy in force.
+    if (coordinated) coordination.coordinator.policy = gate.chain_source();
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     if (coordinated and worker_run != null) {

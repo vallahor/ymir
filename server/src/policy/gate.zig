@@ -181,6 +181,34 @@ pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
     next.deinit();
 }
 
+/// The worker chain of a worker that this session starts, by the policy in force
+/// (`layers.worker_chain`).
+pub fn worker_chain(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    own: []const u8,
+    diagnostics: *layers.ChainDiagnostics,
+) layers.ChainError![]const u8 {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    return layers.worker_chain(arena, &gate.policy, own, diagnostics);
+}
+
+/// The seam the coordinator gets a start's worker chain from.
+pub fn chain_source(gate: *PolicyGate) layers.ChainSource {
+    return .{ .context = gate, .chain_fn = chain_of };
+}
+
+fn chain_of(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    own: []const u8,
+    diagnostics: *layers.ChainDiagnostics,
+) layers.ChainError![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return gate.worker_chain(arena, own, diagnostics);
+}
+
 /// True when a policy layer has rules or does not parse; the floor does not count.
 pub fn layered(gate: *PolicyGate) bool {
     gate.mutex.lockUncancelable(gate.io);
@@ -1134,6 +1162,70 @@ fn same_routes(
     const direct = try direct_text(gate, arena, name, args);
     try testing.expectEqualStrings(direct, try nested_text(gate, arena, name, args));
     return direct;
+}
+
+test "policy_chain: a worker takes the caller's denies and asks; its own allows never widen" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const project = "{\"rules\":[{\"deny\":\"exec git push *\",\"why\":\"the parent merges\"}," ++
+        "{\"ask\":\"exec rm *\"}]}";
+    var parent = try fixture_gate(&.{ null, null, project }, .main, &clock);
+    defer parent.deinit();
+    var diagnostics: layers.ChainDiagnostics = .{};
+    const own = "{\"rules\":[{\"allow\":\"exec rm *\"},{\"deny\":\"exec curl *\"}]}";
+    const chain = try parent.worker_chain(arena, own, &diagnostics);
+    // The parent's deny and ask, then the start's own deny; the start's allow is dropped.
+    try testing.expectEqualStrings("{\"rules\":[{\"deny\":\"exec git push *\",\"why\":" ++
+        "\"the parent merges\"},{\"ask\":\"exec rm *\"},{\"deny\":\"exec curl *\"}]}", chain);
+    // A start's own policy that does not parse is refused.
+    const bad = "{\"rules\":[{\"allow\":\"Bash(x)\"}]}";
+    try testing.expectError(error.OwnPolicy, parent.worker_chain(arena, bad, &diagnostics));
+    try testing.expectEqualStrings("unparsable rule: Bash(x)", diagnostics.why);
+    // The worker: its session allows all three; the chain is its worker layer.
+    const allows = "{\"rules\":[{\"allow\":\"exec git push *\"},{\"allow\":\"exec rm *\"}," ++
+        "{\"allow\":\"exec curl *\"}]}";
+    var worker = try fixture_gate(&.{ null, null, null, allows, chain }, .worker, &clock);
+    defer worker.deinit();
+    // A parent's deny in the chain blocks the worker's allow.
+    const push = worker.policy.decide(.{ .kind = .exec, .target = "git push origin" });
+    try testing.expectEqual(action.Decision.deny, push.decision);
+    try testing.expectEqualStrings("worker", action.layer_name(push.layer));
+    try expect_routes(
+        &worker,
+        arena,
+        "bash",
+        "{\"command\":\"git push origin\"}",
+        "Blocked by the worker policy: the parent merges (rule \"deny exec git push *\").",
+    );
+    // The start's own deny holds over the worker's allow.
+    const curl = worker.policy.decide(.{ .kind = .exec, .target = "curl x" });
+    try testing.expectEqual(action.Decision.deny, curl.decision);
+    try testing.expectEqualStrings("worker", action.layer_name(curl.layer));
+    try expect_routes(
+        &worker,
+        arena,
+        "bash",
+        "{\"command\":\"curl x\"}",
+        "Blocked by the worker policy rule \"deny exec curl *\".",
+    );
+    // The start's allow does not widen the parent's ask.
+    const remove = worker.policy.decide(.{ .kind = .exec, .target = "rm x" });
+    try testing.expectEqual(action.Decision.ask, remove.decision);
+    try testing.expectEqualStrings("worker", action.layer_name(remove.layer));
+    try testing.expectEqualStrings("Blocked: no user to ask; the policy needs approval for " ++
+        "exec rm x (the worker policy rule \"ask exec rm *\").", try direct_text(
+        &worker,
+        arena,
+        "bash",
+        "{\"command\":\"rm x\"}",
+    ));
+    // A worker's child gets the chain again.
+    const again = try worker.worker_chain(arena, "", &diagnostics);
+    try testing.expect(std.mem.find(u8, again, "{\"deny\":\"exec curl *\"}") != null);
+    try testing.expect(std.mem.find(u8, again, "{\"deny\":\"exec git push *\"") != null);
+    try testing.expect(std.mem.find(u8, again, "\"allow\"") == null);
 }
 
 test "policy_refusal: words, paths, layers, modes, asks and MCP, direct and nested" {
