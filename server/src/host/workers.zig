@@ -1558,8 +1558,12 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
     try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
     try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · done\n" ++
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · worker · done · done: answered · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "worktree: none (worktree=false), works in \n" ++
+        "branch: ymir/branch-only · base main · merged into base: unknown\n" ++
         "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
     try tmp.dir.deleteFile(io, lock);
 

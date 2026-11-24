@@ -7027,7 +7027,11 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try testing.expect(!output.failed);
     // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
     // to the host as a request row.
-    try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|worker cancel: " ++
+    try testing.expectEqualStrings("done yw_c1 (fixer) · worker · done · done: answered · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · " ++
+        "fix the login\ncleanup: none\nworktree: none (worktree=false), works in \n\n" ++
+        "fixed\nmore|fix the login|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
         "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
         "id, cancel, model, effort, brief" ++ comptime trace_tail(
