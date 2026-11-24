@@ -211,6 +211,89 @@ test "sandbox bwrap: library roots protection pins parents before read-only file
         " --unshare-net --die-with-parent -- /bin/true", try std.mem.join(arena, " ", argv));
 }
 
+test "sandbox bwrap: library roots protection leaves files readable and unchanged" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const guard = @import("guard.zig");
+    const Child = @import("../process/root.zig").Child;
+    const SystemClock = @import("../clock.zig").SystemClock;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var system_clock: SystemClock = .init(io);
+    const clock = system_clock.clock();
+    const timeout_ns = 20 * std.time.ns_per_s;
+    const env: []const []const u8 = &.{ "PATH=/usr/bin:/bin", "LC_ALL=C" };
+    var linux = guard.detect(gpa, io, .bwrap);
+    if (!linux.available) return error.SkipZigTest;
+
+    // Detection checks the binary. Probe namespace access before testing the profile.
+    var probe = try Child.run(gpa, io, clock, .{
+        .argv = &.{ BWRAP, "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true" },
+        .env = env,
+    }, timeout_ns);
+    defer probe.deinit(gpa);
+    if (std.mem.startsWith(u8, probe.stderr, "bwrap: No permissions to create a new namespace"))
+        return error.SkipZigTest;
+    const namespace_denied = "bwrap: Creating new namespace failed: Operation not permitted";
+    if (std.mem.startsWith(u8, probe.stderr, namespace_denied)) return error.SkipZigTest;
+    try testing.expect(probe.end.success());
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_file = "project/.ymir/roots.json";
+    const user_file = "home/.ymir/roots.json";
+    try tmp.dir.createDirPath(io, "project/.ymir");
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    try tmp.dir.writeFile(io, .{ .sub_path = project_file, .data = "project\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = user_file, .data = "user\n" });
+    const profile = try profile_module.build(arena, io, .{
+        .write = &.{base},
+        .home = try std.fs.path.join(arena, &.{ base, "home" }),
+        .read_only_files = &.{
+            try std.fs.path.join(arena, &.{ base, project_file }),
+            try std.fs.path.join(arena, &.{ base, user_file }),
+        },
+        .net = .{ .mode = .off },
+    });
+    var system_probe: SystemProbe = .{ .io = io };
+    linux.probe = system_probe.probe();
+    var missing: guard.Capabilities = .empty;
+    const cases = [_]struct { script: []const u8, refusal: ?[]const u8 = null }{
+        .{ .script = "touch project/.ymir/ordinary && cat " ++ project_file ++ " " ++ user_file },
+        .{ .script = "printf changed > " ++ project_file, .refusal = REFUSED },
+        .{ .script = "printf changed > " ++ user_file, .refusal = REFUSED },
+        .{
+            .script = "mv -T -- project/.ymir project/.ymir-moved",
+            .refusal = "Device or resource busy",
+        },
+    };
+    for (cases) |case| {
+        var output = try guard.run(gpa, io, clock, &linux, .{
+            .profile = &profile,
+            .options = .{ .argv = &.{ "/bin/bash", "-c", case.script }, .env = env, .cwd = base },
+        }, timeout_ns, &missing);
+        defer output.deinit(gpa);
+        if (case.refusal) |marker| {
+            try testing.expect(!output.end.success());
+            try testing.expect(std.mem.find(u8, output.stderr, marker) != null);
+        } else {
+            try testing.expect(output.end.success());
+            try testing.expectEqualStrings("project\nuser\n", output.stdout);
+        }
+    }
+    const project_bytes = try tmp.dir.readFileAlloc(io, project_file, arena, .limited(64));
+    const user_bytes = try tmp.dir.readFileAlloc(io, user_file, arena, .limited(64));
+    try testing.expectEqualStrings("project\n", project_bytes);
+    try testing.expectEqualStrings("user\n", user_bytes);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "project/.ymir-moved", .{}),
+    );
+}
+
 test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell under net-relay" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
