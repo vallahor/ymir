@@ -15,6 +15,9 @@ const File = struct { path: []const u8, data: []const u8 };
 const MemoryTree = struct {
     files: []const File,
     reads: u32 = 0,
+    // An edit that lands right after the next read of its file: the read keeps the old text.
+    edit: ?*File = null,
+    edit_data: []const u8 = "",
 
     const VTABLE: tree_module.Tree.VTable = .{ .kind = kind, .list = list, .read = read };
 
@@ -78,6 +81,10 @@ const MemoryTree = struct {
         for (memory.files) |f| {
             if (!std.mem.eql(u8, f.path, path)) continue;
             if (f.data.len > bytes_max) return .{ .too_big = true };
+            if (memory.edit) |file| if (std.mem.eql(u8, file.path, path)) {
+                file.data = memory.edit_data;
+                memory.edit = null;
+            };
             return .{ .data = f.data };
         }
         return .{ .missing = true };
@@ -601,6 +608,10 @@ test "scout tool: a result starts with its recall id; recall checks the session 
         "Evidence s1-ab recalled, not rerun (scope: src; stored 0 min ago).\nSource: unchanged " ++
             "since (1 file checked).\nb (body): ok\n",
     );
+    // A structured codemode call adds json=true; recall still answers with the stored text.
+    const structured = try scout.call(arena, "{\"json\":true,\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!structured.failed);
+    try testing.expect(std.mem.find(u8, structured.text, "return twice(3);") != null);
     files[2].data = "pub fn twice(n: u32) u32 {\n    return n + n;\n}\n";
     const stale = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
     try testing.expect(
@@ -1090,6 +1101,8 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
         "{\"watch\":false}",
         "{\"path\":\"src\",\"watch\":false}",
         "{\"paths\":[\"src\"],\"watch\":false}",
+        // watch=false comes before the focus refusal.
+        "{\"path\":\"src\",\"focus\":\"target\",\"watch\":false}",
     }) |request| {
         const stopped = try fixture.scout.call(arena, request, false);
         try testing.expect(!stopped.failed);
@@ -1103,6 +1116,19 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
             .request = "{\"path\":\"src\",\"watch\":true,\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
             .text = "composed scout watch=true is unsupported",
         },
+    });
+    // focus is removed: the refusal names the calls to use, before any other control.
+    const removed = "focus is not supported; use tools.scout{path=\"src\",queries={{id=\"s\"," ++
+        "op=\"symbols\",symbol=\"Name\"}}} or tools.scout{path=\"src\"} for orientation";
+    try check_refusals(&fixture, arena, &.{
+        .{ .request = "{\"path\":\"src\",\"focus\":\"target\"}", .text = removed },
+        .{ .request = "{\"focus\":\"target\",\"typo\":0}", .text = removed },
+        .{
+            .request = "{\"path\":\"src\",\"focus\":\"x\"," ++
+                "\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
+            .text = removed,
+        },
+        .{ .request = "{\"path\":\"src\",\"focus\":\"x\",\"run\":[]}", .text = removed },
     });
 }
 
@@ -1275,6 +1301,11 @@ test "scout tool: recall keeps its text after the retained target expires" {
         recalled.text,
     );
     try testing.expectEqual(0, fixture.memory.reads);
+    // A clone does not carry the handles either: the receiver gets the same notice.
+    const got = try fixture.store.get(arena, "test", short, fixture.scout.now_ms());
+    var clone: std.Io.Writer.Allocating = .init(arena);
+    try fixture.scout.receive_clone(&clone.writer, arena, got.record, null);
+    try testing.expect(std.mem.find(u8, clone.written(), "Expired: handle " ++ handle) != null);
 }
 
 test "scout tool: recall checks access beyond the hash limit" {
@@ -1344,6 +1375,16 @@ test "scout tool: recall checks directory citations without hashing them" {
     , false);
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, "nested") != null);
+    // The listed file was not read by the query: it is hashed at store time, not stored stale.
+    const fresh = try fixture.scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!fresh.failed);
+    try testing.expect(std.mem.find(u8, fresh.text, "changed or unreadable") == null);
+    const got = try fixture.store.get(arena, "test", "s1-ab", fixture.scout.now_ms());
+    var clone: std.Io.Writer.Allocating = .init(arena);
+    try fixture.scout.receive_clone(&clone.writer, arena, got.record, null);
+    try testing.expect(std.mem.find(u8, clone.written(), "clone of parent s1-ab") != null);
+    try testing.expect(std.mem.find(u8, clone.written(), "changed or unreadable") == null);
+    fixture.memory.reads = 0;
     denied.path = "/checkout/src/nested";
     try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "recall blocked: private source");
     try testing.expectEqual(0, fixture.memory.reads);
@@ -1366,4 +1407,29 @@ test "scout tool: no recall id when a cited path cannot fit" {
     try testing.expect(std.mem.find(u8, result.text, path) != null);
     try expect_text("", (try object(arena, result.details_json)).get("recall").?.string);
     try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "unknown or expired scout id; rerun the query");
+}
+
+test "scout tool: recall compares with the text the query read, not the file at store time" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const before = "pub fn alpha() u32 {\n    return 7;\n}\n";
+    var files = [_]File{.{ .path = "src/a.zig", .data = before }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    // The edit lands between the query's read and the stored evidence.
+    fixture.memory.edit = &files[0];
+    fixture.memory.edit_data = "pub fn alpha() u32 {\n    return 8;\n}\n";
+    const first = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"o","op":"occurrences","pattern":"return 7"}]}
+    , false);
+    try testing.expect(!first.failed);
+    try testing.expect(fixture.memory.edit == null);
+    try testing.expect(std.mem.find(u8, first.text, "return 7") != null);
+    const recalled = try fixture.scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!recalled.failed);
+    try testing.expect(
+        std.mem.find(u8, recalled.text, "Source: changed or unreadable since: src/a.zig") != null,
+    );
 }

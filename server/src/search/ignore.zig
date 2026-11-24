@@ -1,9 +1,11 @@
-//! The `.gitignore` rules of the server's walk (harness/files.zig), so the walk keeps the files
-//! that fff and rg keep. The forms: `#` comments, `!` negation, a trailing `/` for folders only,
-//! a `/` at the start or in the middle anchors the pattern at the folder of its file, `*` and
-//! `?` inside one path part, `**` across parts, `[...]` classes and `\` escapes. A `.gitignore`
-//! applies below its folder; a deeper file wins over a higher one, a later line over an earlier
-//! one. `.git/info/exclude` of the walk's top folder applies under every `.gitignore`.
+//! The ignore rules of the server's walk (harness/files.zig), so the walk keeps the files that
+//! rg keeps. The forms: `#` comments, `!` negation, a trailing `/` for folders only, a `/` at
+//! the start or in the middle anchors the pattern at the folder of its file, `*` and `?` inside
+//! one path part, `**` across parts, `[...]` classes and `\` escapes. An ignore file applies
+//! below its folder; a deeper file wins over a higher one, a later line over an earlier one.
+//! `.git/info/exclude` of the walk's top folder applies under every `.gitignore`. The kinds of
+//! ignore file (`Kind`) are separate chains: the first kind with a rule that matches decides,
+//! as in rg.
 //!
 //! Bounded: at most IGNORE_FILES_MAX files a walk, FILE_BYTES_MAX bytes and LINES_MAX lines a
 //! file, PATTERN_BYTES_MAX bytes a pattern. A longer pattern is left out, the lines and files
@@ -37,6 +39,32 @@ const STOP_CHECK_ITEMS: u32 = 256;
 const GIT_LINK_BYTES_MAX: usize = 4_096;
 
 pub const FILE_NAME = ".gitignore";
+
+/// The kinds of ignore file, in rg's order of precedence: `.rgignore`, then `.ignore`, then
+/// `.gitignore` with `.git/info/exclude` under it. The first kind with a matching rule decides.
+pub const Kind = enum { rg, dot, git };
+
+pub const FILE_NAMES: std.EnumArray(Kind, []const u8) = .init(.{
+    .rg = ".rgignore",
+    .dot = ".ignore",
+    .git = FILE_NAME,
+});
+
+const KIND_OF_NAME: std.StaticStringMap(Kind) = .initComptime(.{
+    .{ ".rgignore", .rg },
+    .{ ".ignore", .dot },
+    .{ FILE_NAME, .git },
+});
+
+/// The kind of the ignore file named `name`; null: not an ignore file.
+pub fn kind_of_name(name: []const u8) ?Kind {
+    return KIND_OF_NAME.get(name);
+}
+
+/// The level of each kind for one folder.
+pub const Levels = std.EnumArray(Kind, Level);
+
+pub const LEVELS_NONE: Levels = .initFill(.none);
 
 pub const Rule = struct {
     /// The pattern without its `!`, its leading `/` and its trailing `/`.
@@ -240,32 +268,53 @@ pub fn exclude(ignore: *Ignore, arena: Allocator, io: Io, top: []const u8) Alloc
     return ignore.enter(arena, io, path, "", .none);
 }
 
-/// The level of the folder `scope` (from `top`, `/` separators; "": the top itself) before
-/// its own file: `.git/info/exclude` of the top, then the `.gitignore` files of the folders
-/// from the top down to the one above `scope`.
-pub fn above(
+/// The levels of the folder `scope` (from `top`, `/` separators; "": the top itself) before
+/// its own files: for each kind the files of the folders from the top down to the one above
+/// `scope`. The `.gitignore` chain starts at `.git/info/exclude` of the top.
+pub fn above_levels(
     ignore: *Ignore,
     arena: Allocator,
     io: Io,
     top: []const u8,
     scope: []const u8,
+) Allocator.Error!Levels {
+    var levels = LEVELS_NONE;
+    for (std.enums.values(Kind)) |kind| {
+        const start: Level = switch (kind) {
+            .git => try ignore.exclude(arena, io, top),
+            .rg, .dot => .none,
+        };
+        levels.set(kind, try ignore.chain(arena, io, top, scope, FILE_NAMES.get(kind), start));
+    }
+    return levels;
+}
+
+/// The files named `name` of the folders from `top` down to the one above `scope`, under
+/// `level`.
+fn chain(
+    ignore: *Ignore,
+    arena: Allocator,
+    io: Io,
+    top: []const u8,
+    scope: []const u8,
+    name: []const u8,
+    level: Level,
 ) Allocator.Error!Level {
-    var level = try ignore.exclude(arena, io, top);
     if (scope.len == 0) return level;
-    level = try ignore.enter(arena, io, try std.fs.path.join(
+    var current = try ignore.enter(arena, io, try std.fs.path.join(
         arena,
-        &.{ top, FILE_NAME },
+        &.{ top, name },
     ), "", level);
     var from: usize = 0;
     while (std.mem.findScalarPos(u8, scope, from, '/')) |slash| {
         const base = scope[0..slash];
-        level = try ignore.enter(arena, io, try std.fs.path.join(
+        current = try ignore.enter(arena, io, try std.fs.path.join(
             arena,
-            &.{ top, base, FILE_NAME },
-        ), base, level);
+            &.{ top, base, name },
+        ), base, current);
         from = slash + 1;
     }
-    return level;
+    return current;
 }
 
 /// The level of the folder `base` (from the top) whose ignore file is `file`, under
@@ -361,10 +410,32 @@ fn add_rules(
 /// `path` (from the top) is ignored at `level`: the deepest file's last matching rule
 /// decides; a `!` rule keeps the path.
 pub fn ignored(ignore: *const Ignore, level: Level, path: []const u8, folder: bool) bool {
-    return ignore.matched(level, path, folder, null) catch |err| switch (err) {
+    const found = ignore.matched(level, path, folder, null) catch |err| switch (err) {
         // No stop is given: the match never ends early.
         error.Canceled, error.Timeout => unreachable,
     };
+    return found orelse false;
+}
+
+/// `path` is ignored at `levels`: the first kind with a matching rule decides.
+pub fn ignored_by(ignore: *const Ignore, levels: Levels, path: []const u8, folder: bool) bool {
+    for (std.enums.values(Kind)) |kind| {
+        const found = ignore.matched(levels.get(kind), path, folder, null) catch |err|
+            switch (err) {
+                // No stop is given: the match never ends early.
+                error.Canceled, error.Timeout => unreachable,
+            };
+        if (found) |hidden| return hidden;
+    }
+    return false;
+}
+
+/// No kind has a rule at `levels`.
+pub fn levels_empty(levels: Levels) bool {
+    for (levels.values) |level| {
+        if (level != .none) return false;
+    }
+    return true;
 }
 
 /// `ignored` with `stop` checked every STOP_CHECK_ITEMS rules.
@@ -375,7 +446,7 @@ pub fn ignored_until(
     folder: bool,
     stop: Stop,
 ) Stop.Error!bool {
-    return ignore.matched(level, path, folder, stop);
+    return (try ignore.matched(level, path, folder, stop)) orelse false;
 }
 
 fn matched(
@@ -384,7 +455,7 @@ fn matched(
     path: []const u8,
     folder: bool,
     stop: ?Stop,
-) Stop.Error!bool {
+) Stop.Error!?bool {
     var current = level;
     var hops: usize = 0;
     var checked: u32 = 0;
@@ -408,7 +479,7 @@ fn matched(
         }
         current = data.parent;
     }
-    return false;
+    return null;
 }
 
 /// `<top>/.git/info/exclude`, or for a `.git` file (a worktree, a submodule) the `info/exclude`
@@ -581,6 +652,40 @@ test "ignore: a deeper file and a later line win; a negation keeps the path" {
         root,
     );
     try testing.expectEqual(root, missing);
+}
+
+test "ignore: the kinds decide in rg's order; in one kind the deeper file wins" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const top = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    try tmp.dir.createDirPath(testing.io, "sub/deep");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitignore", .data = "*.log\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ignore", .data = "!keep.log\ndrop.txt\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/.ignore", .data = "keep.log\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/.rgignore", .data = "!drop.txt\n" });
+    var ignore: Ignore = .{};
+    try testing.expect(levels_empty(LEVELS_NONE));
+    try testing.expectEqual(Kind.dot, kind_of_name(".ignore").?);
+    try testing.expectEqual(null, kind_of_name(".gitattributes"));
+    const root = try ignore.above_levels(arena, testing.io, top, "");
+    try testing.expect(levels_empty(root));
+    // A folder below the top gets every kind's file of the top.
+    const sub = try ignore.above_levels(arena, testing.io, top, "sub");
+    try testing.expect(!levels_empty(sub));
+    // .ignore's negation decides before .gitignore's rule.
+    try testing.expect(!ignore.ignored_by(sub, "sub/keep.log", false));
+    try testing.expect(ignore.ignored_by(sub, "sub/a.log", false));
+    try testing.expect(ignore.ignored_by(sub, "sub/drop.txt", false));
+    // Negative: a path no rule names stays.
+    try testing.expect(!ignore.ignored_by(sub, "sub/main.zig", false));
+    // In one kind the deeper file wins: sub/.ignore hides what the top .ignore keeps.
+    const deep = try ignore.above_levels(arena, testing.io, top, "sub/deep");
+    try testing.expect(ignore.ignored_by(deep, "sub/deep/keep.log", false));
+    // .rgignore decides before .ignore.
+    try testing.expect(!ignore.ignored_by(deep, "sub/deep/drop.txt", false));
 }
 
 test "ignore: a worktree's .git file leads to the common folder's exclude" {

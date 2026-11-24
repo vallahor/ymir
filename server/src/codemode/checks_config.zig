@@ -539,3 +539,106 @@ test "checks config: reread reads the files again and keeps the parsers" {
     try std.testing.expectEqualStrings("return {}", second.parser("mine").?);
     try std.testing.expectEqual(@as(usize, 1), second.files.len);
 }
+
+test "checks config: the runner example follows the project's marker file; none is empty" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The walk up stops at the checkout's root: the fixture is one.
+    try tmp.dir.createDirPath(io, ".git");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const languages = @import("../settings/languages.zig");
+    const table = try languages.merge(arena, &.{});
+    const Case = struct { file: []const u8, want: []const u8 };
+    const PYTEST = "\"-m\",\"pytest\",\"{args}\"],\"format\":\"pytest\"";
+    const cases = [_]Case{
+        .{ .file = "go.mod", .want = "\"run\":[\"go\",\"test\",\"{args}\"],\"format\":\"gotest\"" },
+        .{ .file = "Cargo.toml", .want = "\"run\":[\"cargo\",\"test\",\"{args}\"]" },
+        .{ .file = "package.json", .want = "\"run\":[\"npm\",\"test\",\"--\",\"{args}\"]" },
+        .{ .file = "pyproject.toml", .want = PYTEST },
+        .{ .file = "setup.py", .want = PYTEST },
+        .{ .file = "build.zig", .want = "\"run\":[\"zig\",\"build\",\"test\"]" },
+        .{ .file = "main.odin", .want = "\"run\":[\"odin\",\"test\",\"{args}\"]" },
+    };
+    var failed: u32 = 0;
+    for (cases, 0..) |case, i| {
+        // A folder named after no marker: a marker in a sibling folder's name would match.
+        const name = try arena.print("p{d}", .{i});
+        try tmp.dir.createDirPath(io, name);
+        const sub_path = try std.fs.path.join(arena, &.{ name, case.file });
+        try tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = "x\n" });
+        const folder = try std.fs.path.join(arena, &.{ root, name });
+        const config: Config = .{ .io = io, .launch = folder, .languages = table };
+        const got = try config.example(arena);
+        var bad = !std.mem.startsWith(u8, got, ", e.g. {\"runners\":[{\"id\":\"tests\",") or
+            std.mem.find(u8, got, case.want) == null or
+            std.mem.find(u8, got, "%!") != null;
+        if (!std.mem.eql(u8, case.file, "go.mod") and std.mem.find(u8, got, "\"go\"") != null) {
+            bad = true;
+        }
+        if (bad) {
+            failed += 1;
+            std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.file, got });
+        }
+    }
+    try std.testing.expectEqual(0, failed);
+    try tmp.dir.createDirPath(io, "unknown");
+    try tmp.dir.writeFile(io, .{ .sub_path = "unknown/notes.txt", .data = "x\n" });
+    const unknown: Config = .{
+        .io = io,
+        .launch = try std.fs.path.join(arena, &.{ root, "unknown" }),
+        .languages = table,
+    };
+    try std.testing.expectEqualStrings("", try unknown.example(arena));
+}
+
+test "checks config: the runner example reads the languages setting: a glob marker, no format" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.createDirPath(io, "cs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "cs/app.csproj", .data = "x\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const folder = try std.fs.path.join(arena, &.{ root, "cs" });
+    const languages = @import("../settings/languages.zig");
+    const custom = try languages.merge(arena, &.{
+        "[{\"id\":\"cs\",\"markers\":[\"*.csproj\"],\"test\":{\"run\":[\"dotnet\",\"test\"]}}]",
+    });
+    const with_custom: Config = .{ .io = io, .launch = folder, .languages = custom };
+    try std.testing.expectEqualStrings(
+        ", e.g. {\"runners\":[{\"id\":\"tests\",\"run\":[\"dotnet\",\"test\"]}]}",
+        try with_custom.example(arena),
+    );
+    const none: Config = .{ .io = io, .launch = folder };
+    try std.testing.expectEqualStrings("", try none.example(arena));
+    const built_in: Config = .{
+        .io = io,
+        .launch = folder,
+        .languages = try languages.merge(arena, &.{}),
+    };
+    try std.testing.expectEqualStrings("", try built_in.example(arena));
+}
+
+test "checks config: each spelling of a package path gives the runner's package name" {
+    const dirs: []const []const u8 = &.{ "src/{arg}", "src/gui", "{arg}" };
+    const spellings =
+        [_][]const u8{ "agent", "src/agent", "src/agent/", "./src/agent", "agent/", "./agent" };
+    for (spellings) |x| {
+        try std.testing.expectEqualStrings("agent", package_name(dirs, x));
+    }
+    try std.testing.expectEqualStrings(
+        "platform/local_ipc",
+        package_name(dirs, "platform/local_ipc/"),
+    );
+    try std.testing.expectEqualStrings(".", package_name(dirs, "."));
+    try std.testing.expectEqualStrings(".", package_name(dirs, "./"));
+    try std.testing.expectEqualStrings("src", package_name(dirs, "src/"));
+    try std.testing.expectEqualStrings("src/agent", package_name(&.{"{arg}"}, "src/agent/"));
+}
