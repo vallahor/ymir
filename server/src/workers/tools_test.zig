@@ -680,6 +680,29 @@ test "workers tools: claim discovery uses the native schema and return modes" {
     try testing.expectEqualStrings(expected, result.text);
 }
 
+test "workers tools: claim and decisions carry the reference schema bytes" {
+    const cases = [_]struct { name: []const u8, schema: []const u8 }{
+        .{
+            .name = "claim",
+            .schema = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+                "{\"type\":\"string\",\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":" ++
+                "\"array\",\"items\":{\"type\":\"string\"}},\"priority\":{\"type\":\"integer\"}}}",
+        },
+        .{
+            .name = "decisions",
+            .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}," ++
+                "\"limit\":{\"type\":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"}," ++
+                "\"offset\":{\"type\":\"integer\",\"minimum\":0}}}",
+        },
+    };
+    for (cases) |case| {
+        const tool = for (Coordinator.TOOLS) |tool| {
+            if (std.mem.eql(u8, tool.name, case.name)) break tool;
+        } else return error.TestToolMissing;
+        try testing.expectEqualStrings(case.schema, tool.schema_json);
+    }
+}
+
 test "workers tools: plan with a create action shows the outline" {
     var rig: Rig = undefined;
     try rig.init();

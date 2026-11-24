@@ -362,7 +362,7 @@ pub const TOOLS = [_]Tool{
         .description = "Claim shared writes in this checkout (paths, folders ending /, globs). " ++
             "Busy claims notify when granted. Release when done; no paths releases all; " ++
             "run end releases claims.",
-        .schema_json = schema_of(ClaimArgs),
+        .schema_json = CLAIM_SCHEMA,
         .effect = .write,
         .fields = &.{ "action", "paths", "priority" },
         .strict = true,
@@ -371,7 +371,7 @@ pub const TOOLS = [_]Tool{
         .name = "decisions",
         .description = "Search prior user answers before asking again; may be stale. " ++
             "Page with id/offset.",
-        .schema_json = schema_of(DecisionsArgs),
+        .schema_json = DECISIONS_SCHEMA,
         .effect = .read,
         .fields = &.{ "query", "limit", "id", "offset" },
         .strict = true,
@@ -731,6 +731,16 @@ pub const ClaimArgs = struct {
     paths: []const []const u8 = &.{},
     priority: i64 = 0,
 };
+
+/// The claim tool's schema, in the bytes the model reads.
+const CLAIM_SCHEMA = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+    "{\"type\":\"string\",\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":\"array\"," ++
+    "\"items\":{\"type\":\"string\"}},\"priority\":{\"type\":\"integer\"}}}";
+
+/// The decisions tool's schema, in the bytes the model reads.
+const DECISIONS_SCHEMA = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}," ++
+    "\"limit\":{\"type\":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"},\"offset\":" ++
+    "{\"type\":\"integer\",\"minimum\":0}}}";
 
 pub const DecisionsArgs = struct {
     query: []const u8 = "",
