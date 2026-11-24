@@ -46,7 +46,7 @@ pub fn parse(arena: Allocator, text: []const u8, file_name: []const u8) Allocato
     if (pattern.len == 0) return null;
     if (pattern.len >= 2 and (pattern[0] == '"' or pattern[0] == '\'') and
         pattern[pattern.len - 1] == pattern[0]) pattern = pattern[1 .. pattern.len - 1];
-    // Byte mode, no Unicode decoding: the flags the reference rules compile with.
+    // Byte mode, no Unicode decoding: a pattern matches the bytes of the stream.
     const program = pike.create(arena, pattern, .{ .unicode = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadRegex, error.ProgramTooBig => return null,
