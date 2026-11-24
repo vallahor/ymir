@@ -664,6 +664,30 @@ test "settings files: layers and precedence" {
     try testing.expectEqual(@as(u64, 0), loaded.stamps.get(.session).size);
 }
 
+test "settings files: worker context survives reopen without setting the global scope" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    const session_file = ".ymir/local/runs/yw_worker/settings.json";
+    const global_file = "global/settings.json";
+    const worker: Files = .{ .global = global_file, .session = session_file };
+    const setting: Pair = .{ .key = "context", .value = "{\"at\":190000,\"keep\":120000}" };
+    const refusal = try write(arena, io, tmp.dir, session_file, .session, &.{setting});
+    try testing.expectEqual(null, refusal);
+    _ = memory.reset(.free_all);
+    const loaded = try load(arena, io, tmp.dir, worker, .{ .trusted = null });
+    try testing.expectEqual(0, loaded.bad.len);
+    try testing.expectEqual(190_000, try layers.context_at(arena, &loaded.stack));
+    try testing.expectEqual(120_000, try layers.context_keep(arena, &loaded.stack));
+    const global = try load(arena, io, tmp.dir, .{ .global = global_file }, .untrusted);
+    try testing.expectEqual(0, try layers.context_at(arena, &global.stack));
+    try testing.expectEqual(0, try layers.context_keep(arena, &global.stack));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, global_file, .{}));
+}
+
 test "settings files: write keeps the other keys" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
