@@ -3135,9 +3135,14 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
 }
 
 fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_module.Tool, args_of: bool, report: *Report) LuaFailure!bool {
-    const schema = try parse_schema(ev.arena, tool.schema_json);
+    const target = catalog_module.CallName.decode(tool.name);
+    const scout = target == .builtin and target.builtin == .scout;
+    const schema = try parse_schema(
+        ev.arena,
+        if (scout) help.SCOUT_QUERY_SCHEMA else tool.schema_json,
+    );
     const fields = try schema_fields_of(ev.arena, schema) orelse return false;
-    const source = if (std.mem.eql(u8, name, "scout")) "scout discovery schema" else if (args_of)
+    const source = if (scout) "scout discovery schema" else if (args_of)
         try ev.arena.print("tools.{s} schema", .{tool.name})
     else
         "native schema";

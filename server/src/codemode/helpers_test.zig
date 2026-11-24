@@ -20,6 +20,7 @@ const READ_SCHEMA =
 
 const TOOLS = [_]Tool{
     @import("../lsp/tool.zig").TOOL,
+    @import("../scout/tool.zig").TOOL,
     .{
         .name = "read",
         .description = "Read a file.",
@@ -1327,6 +1328,36 @@ test "codemode helpers: LSP discovery gives the model the complete signature" {
             "navigation?:{items:{path:string, line:integer, column?:integer, name?:string," ++
             " stale?:boolean}[], truncated:boolean}} (structured=true); errors raise.\nAs " ++
             "data (fields, required ones, return modes): contract(\"lsp\").",
+    }});
+}
+
+test "codemode helpers: scout discovery gives the model the complete contract" {
+    try expect_cases(&.{.{
+        .source = "return contract('scout')",
+        .text = "scout args (scout discovery schema): {depth?:integer, " ++
+            "expand?:{limit?:integer, offset?:integer, op:\"body\" | \"occurrences\" | " ++
+            "\"references\", result_id:string, targets:(string)[]}, " ++
+            "investigation_id?:string, json?:boolean, limit?:integer, mode?:\"tree\" | " ++
+            "\"definitions\", offset?:integer, path?:string, paths?:(string)[], " ++
+            "pattern?:string, queries?:({from?:string, id:string, limit?:integer, " ++
+            "offset?:integer, op:\"orient\" | \"files\" | \"symbols\" | \"body\" | \"occurrences\" " ++
+            "| \"search\" | \"grep\" | \"text\" | \"references\" | \"definition\", path?:string, " ++
+            "pattern?:string, query?:string, symbol?:string, target?:{first?:integer, " ++
+            "name?:string, path?:string}, text?:string})[], recall?:string, " ++
+            "run?:(string)[], symbol?:string, view?:\"compact\" | \"full\", " ++
+            "watch?:boolean}\nscout returns text (default): string\nscout returns queries " ++
+            "(structured=true: orientation, symbol/pattern shortcut, queries, expand, or " ++
+            "nonempty run): {queries, collection, retention, partial, usage, " ++
+            "investigation?, metadata?}\nscout returns listing (structured=true with " ++
+            "investigation_id and run=json.array{}): {investigation, metadata?}\nscout " ++
+            "returns stopped (structured=true with a watch=false stop (no query " ++
+            "execution)): {text, metadata?}\nscout returns legacy (structured=true: " ++
+            "mode=tree/definitions, external inventory, or legacy " ++
+            "depth/offset/limit/watch controls without symbol/pattern): {path, items, " ++
+            "text, more, scan_partial?, counts?, depth?, mode?, focus?, coverage?, " ++
+            "offset?, limit?, next?, stage?, next_calls?, note?, retrieval?, " ++
+            "admitted_files?, relations?, lsp?, continued?, paths?, inventories?, " ++
+            "metadata?}",
     }});
 }
 
