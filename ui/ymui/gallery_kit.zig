@@ -128,6 +128,7 @@ chat_cache: @import("message_scroller.zig").Cache = .{},
 chat_count: u32 = 6,
 chat_attachment: bool = true,
 chat_fade_since_ms: ?u64 = null,
+chat_selection: chat_text.Selection = .{ .anchor = 0, .caret = "Café guide".len },
 // content: the example owns only the values; controls manage their own transient state.
 content_search: [80]u8 = undefined,
 content_entry: [80]u8 = undefined,
@@ -1396,7 +1397,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
             try chat_row(ctx, row, view.row_height(row), width);
         }
     }
-    try chat_code_example(ctx, width);
+    try kit.chat_text_examples(ctx, width);
     try kit.chat_stream_example(ctx, width);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .width = .grow });
     defer component.row_end(ctx);
@@ -1412,6 +1413,38 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
         });
         if (result.removed) kit.chat_attachment = false;
     }
+}
+
+fn chat_text_examples(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    const line = ctx.metrics.line;
+    const gap = ctx.metrics.gap(.md);
+    const direction: element.Direction = if (width >= 31 * line + gap) .row else .column;
+    _ = try element.box_begin(ctx, @src(), .{ .direction = direction, .gap = .md });
+    defer element.box_end(ctx);
+    try chat_code_example(ctx, width);
+    try kit.chat_selection_example(ctx, width);
+}
+
+fn chat_selection_example(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    const guide_end = "Café guide".len;
+    const tail = "Café guide can wrap across two lines.";
+    const text: chat_text.Inline = .{
+        .text = tail,
+        .spans = &.{
+            .{ .start = 0, .end = "Café".len, .style = .strong },
+            .{
+                .start = "Café ".len,
+                .end = guide_end,
+                .style = .{ .link = "https://example.test/guide" },
+            },
+        },
+        .highlights = &.{.{ .start = "Café guide ".len, .end = "Café guide can".len }},
+    };
+    const blocks: []const chat_text.Block = &.{.{ .paragraph = text }};
+    _ = try chat_text.text_view_selectable(ctx, @src(), blocks, &kit.chat_selection, .{
+        .tag = "chat_selection",
+        .width = @min(width, 9 * ctx.metrics.line),
+    });
 }
 
 const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);

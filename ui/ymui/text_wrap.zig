@@ -111,6 +111,23 @@ pub fn cut_start(measure: MeasureText, role: TextRole, text: []const u8, offset:
     return position;
 }
 
+/// The nearest grapheme edge on a rendered run, measured from its left edge.
+pub fn nearest_edge(measure: MeasureText, role: TextRole, text: []const u8, x: f32) u32 {
+    assert(text.len <= std.math.maxInt(u32));
+    const stop: u32 = @intCast(text.len);
+    var at: u32 = 0;
+    var left: f32 = 0;
+    for (0..text.len) |_| {
+        if (at == stop) break;
+        const next = grapheme_end(measure, role, text, at, stop);
+        const right = measure_width(measure, role, text[0..next]);
+        if (x < (left + right) / 2) break;
+        at = next;
+        left = right;
+    }
+    return at;
+}
+
 fn measure_width(measure: MeasureText, role: TextRole, bytes: []const u8) f32 {
     if (bytes.len == 0) return 0;
     return measure.function(measure.renderer, role, bytes).width;
