@@ -199,8 +199,13 @@ fn source_of(
     data: []const u8,
     index: u32,
     eager: bool,
-) Allocator.Error!?Source {
-    const defs = (if (eager) try finder.defs_with_metadata(arena, full, data) else try finder.defs(arena, full, data)) orelse return null;
+) Allocator.Error!Source {
+    // A file that no finder knows gets the line-based guesses of any language.
+    const parsed = if (eager)
+        try finder.defs_with_metadata(arena, full, data)
+    else
+        try finder.defs(arena, full, data);
+    const defs = parsed orelse try line_finder.guess_defs(arena, data);
     return .{
         .full = full,
         .shown = shown,
@@ -450,13 +455,7 @@ fn read_form(
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
     if (try files.is_binary(arena, data))
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
-    const source = (try source_of(arena, finder, full, shown, data, 0, source_left != null)) orelse
-        return files.fail(
-            arena,
-            "{s}: no definitions are known for this kind of file; read it without symbol, " ++
-                "outline or region",
-            .{shown},
-        );
+    const source = try source_of(arena, finder, full, shown, data, 0, source_left != null);
     if (names.len > 0 or body) {
         const sources = try arena.dupe(Source, &.{source});
         const all_bodies = body and bodies.count == 0 and names.len == 0 and source_left == null;
@@ -624,7 +623,7 @@ pub fn long_outline(
     data: []const u8,
 ) Allocator.Error!?Result {
     if (finder.language(full) == null) return null;
-    const source = (try source_of(arena, finder, full, shown, data, 0, false)) orelse return null;
+    const source = try source_of(arena, finder, full, shown, data, 0, false);
     if (source.entries.len == 0) return null;
     var out: Io.Writer.Allocating = .init(arena);
     out.writer.print(
@@ -863,7 +862,7 @@ fn name_search(
                 return eager_search_failure(arena, why);
             },
         } else try arena.dupe(u8, probe);
-        const source = (try source_of(
+        const source = try source_of(
             arena,
             finder,
             file_full,
@@ -871,7 +870,7 @@ fn name_search(
             data,
             @intCast(sources.items.len),
             source_left != null,
-        )) orelse continue;
+        );
         try sources.append(arena, source);
         try all.appendSlice(arena, source.entries);
     }
@@ -2553,8 +2552,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
     try fixture.init();
     defer fixture.deinit();
     try put_lang_files(&fixture);
-    // The cases of the reference whose files have a built-in grammar; C and Python grammars
-    // are downloads, and a file with no grammar has no line-based guess here.
+    // The cases of the reference whose files have a built-in grammar or none (line-based
+    // guesses); C and Python grammars are downloads.
     const Case = struct { args: []const u8, bad: bool, want: []const []const u8 };
     const cases = [_]Case{
         // case 1
@@ -2603,6 +2602,24 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .want = &.{
                 "sum · lib/m.c:4-6",
                 "helper · lib/m.c:12-12",
+            },
+        },
+        // case 13
+        .{
+            .args = "{\"path\":\"lib/m.swift\",\"symbols\":[\"run\",\"main\"]}",
+            .bad = false,
+            .want = &.{
+                "run · lib/m.swift:7-8 · 2 lines  [no grammar: a line-based guess]\n" ++
+                    "     7\tfunc run() {\n",
+                "main · lib/m.swift:3-5",
+            },
+        },
+        // case 14
+        .{
+            .args = "{\"path\":\"lib/m.swift\",\"kinds\":[\"function\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 2 definitions in lib/m.swift (8 lines, no grammar: line-based guesses)\n",
             },
         },
         // case 15
