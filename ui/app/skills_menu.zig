@@ -421,11 +421,52 @@ fn skill_rows(
                 .{ .insert = @intCast(index) }
             else
                 .{ .remove = @intCast(index) };
-        } else if (try ymui.list_item(ctx, @src(), name, options)) {
-            clicked = .{ .insert = @intCast(index) };
+        } else {
+            const picked = if (!on and ctx.metrics.unit == .pixel)
+                try submenu_row(ctx, name, options)
+            else
+                try ymui.list_item(ctx, @src(), name, options);
+            if (picked) clicked = .{ .insert = @intCast(index) };
         }
     }
     return clicked;
+}
+
+/// Center the name's ink without moving the selection fill or its hit box.
+fn submenu_row(
+    ctx: *Context,
+    name: []const u8,
+    options: ymui.component.ListItemOptions,
+) Error!bool {
+    const id = try ctx.make_id(@src(), options.key);
+    const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab_index = options.tab_index });
+    const resolved = try ymui.element.resolve_hover(
+        ctx,
+        @src(),
+        id,
+        .list,
+        hit.states(options.selected, false),
+    );
+    // Reserve room for descenders when half the overhang is at least one device pixel.
+    const overhang = ctx.metrics.gap(.label_overhang) * ctx.metrics.density;
+    try ymui.element.styled_open(ctx, id, resolved, .{
+        .height = .{ .fixed = scaled(ctx, options.height) },
+        .width = .grow,
+        .align_y = .center,
+        .padding_x = .md,
+        .padding_bottom = if (overhang >= 2) .label_overhang else null,
+        .overlay_border = true,
+        .tag = options.tag,
+        .semantic = .list_item,
+        .accessible_label = name,
+    });
+    _ = try ymui.label(ctx, @src(), name, .{
+        .color = resolved.text(),
+        .mods = resolved.focus_mark(&ctx.metrics),
+        .wrap = .none,
+    });
+    ymui.box_end(ctx);
+    return hit.fired();
 }
 
 /// A skill's name without its `skill:` prefix.

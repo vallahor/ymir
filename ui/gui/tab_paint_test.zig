@@ -297,7 +297,43 @@ test "app paint: a menu with Shadows off leaves no pixels outside its border" {
     try expect(inside_off > 0);
 }
 
-test "palette paint: a filtered action centers its ink at both densities" {
+fn expect_centered_caption(
+    driver: *Driver,
+    ctx: *Context,
+    tag: []const u8,
+    text: []const u8,
+    density: f32,
+) !void {
+    const row = try box(ctx, tag);
+    const label = try caption(ctx, row, text);
+    var image = try driver.inner.capture(gpa);
+    defer image.deinit(gpa);
+    const fill = gui.paint.pixel_rect(row, density);
+    const text_box = gui.paint.pixel_rect(label, density);
+    const top: u32 = @intCast(fill.y);
+    const end: u32 = @intCast(fill.y + fill.height);
+    const background = image.pixel(@intCast(fill.x + @divTrunc(fill.width, 2)), top).*;
+    const left: u32 = @intCast(text_box.x);
+    const right: u32 = @intCast(text_box.x + text_box.width);
+    var first = end;
+    var last = top;
+    for (top..end) |y| {
+        for (left..right) |x| {
+            if (std.meta.eql(image.pixel(@intCast(x), @intCast(y)).*, background)) continue;
+            first = @min(first, @as(u32, @intCast(y)));
+            last = @max(last, @as(u32, @intCast(y)));
+        }
+    }
+    try expect(first > top and first <= last);
+    try expect(last < end - 1);
+    try std.testing.expectApproxEqAbs(
+        @as(f32, @floatFromInt(first - top)),
+        @as(f32, @floatFromInt(end - 1 - last)),
+        1,
+    );
+}
+
+test "palette paint: Skills action and submenu center their ink at both densities" {
     for ([_]u8{ 1, 2 }) |density| {
         const scale: f32 = @floatFromInt(density);
         var app: App = .init(gpa);
@@ -320,36 +356,17 @@ test "palette paint: a filtered action centers its ink at both densities" {
         _ = try driver.settle(ctx, &app);
         try driver.script.write_text("skills");
         _ = try driver.settle(ctx, &app);
-        const row = try box(ctx, "palette_selected");
-        const label = try caption(ctx, row, "Skills");
-        var image = try driver.inner.capture(gpa);
-        defer image.deinit(gpa);
-        const fill = gui.paint.pixel_rect(row, scale);
-        const text_box = gui.paint.pixel_rect(label, scale);
-        const top: u32 = @intCast(fill.y);
-        const end: u32 = @intCast(fill.y + fill.height);
-        const background = image.pixel(@intCast(fill.x + @divTrunc(fill.width, 2)), top).*;
-        const left: u32 = @intCast(text_box.x);
-        const right: u32 = @intCast(text_box.x + text_box.width);
-        var first = end;
-        var last = top;
-        for (top..end) |y| {
-            for (left..right) |x| {
-                if (std.meta.eql(image.pixel(@intCast(x), @intCast(y)).*, background)) continue;
-                first = @min(first, @as(u32, @intCast(y)));
-                last = @max(last, @as(u32, @intCast(y)));
-            }
-        }
-        try expect(first > top and first <= last);
-        try expect(last < end - 1);
-        try std.testing.expectApproxEqAbs(
-            @as(f32, @floatFromInt(first - top)),
-            @as(f32, @floatFromInt(end - 1 - last)),
-            1,
-        );
+        try expect_centered_caption(&driver, ctx, "palette_selected", "Skills", scale);
         try driver.script.click_tag(ctx, "palette_selected");
         _ = try driver.settle(ctx, &app);
         try expect(app.skills.shown);
+        try driver.script.press_key(.right, .{});
+        _ = try driver.settle(ctx, &app);
+        try expect_centered_caption(&driver, ctx, "skill_selected", "pdf", scale);
+        try driver.script.click_tag(ctx, "skill_selected");
+        _ = try driver.settle(ctx, &app);
+        try expect(!app.skills.shown);
+        try std.testing.expectEqualStrings("/skill:pdf ", app.composer.text());
     }
 }
 
