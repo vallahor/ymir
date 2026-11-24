@@ -225,7 +225,10 @@ fn end_text_write(
         ),
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
-    const active_s = if (run.state == .died and run.started_ms == 0) 0 else @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
+    const active_s = if (run.started_ms == 0)
+        0
+    else
+        @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
     try w.print(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
         .{ run.turns, subtree.input + subtree.output, active_s },
@@ -240,30 +243,64 @@ fn end_text_write(
     }
     if (evidence) |report| try red_green.write_notice(w, report);
     if (review.len != 0) try w.print("\n\n{s}", .{review});
-    if (run.state == .died) {
-        try write_exit_status(w, run);
+    // A run that did not simply end well leads its answer with its status and what the
+    // parent can do.
+    const status = Status.status_of(run, .{});
+    if (status.phase != .done) {
+        try write_status(w, run, status);
         try w.print("\n\n{s}", .{answer});
     } else if (answer.len != 0) {
         try w.print("\n\n{s}", .{answer});
     }
 }
 
-fn write_exit_status(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!void {
-    const status = Status.status_of(run, .{});
+/// "Status: idle: no_report (nudged once)" and the parent's next step, when it has one.
+fn write_status(
+    w: *std.Io.Writer,
+    run: *const Run,
+    status: Status,
+) std.Io.Writer.Error!void {
     try w.print("\n\nStatus: {t}: {t}", .{ status.phase, status.reason });
-    const next = switch (status.reason) {
-        .provider => next: {
-            try w.print(" ({t})", .{run.cause});
-            break :next "fix the provider (login, quota, network), then worker resume";
-        },
-        .context_limit => "start a fresh worker from brief_of{id}",
-        .needs_user => "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
-        .limit => "read the historical error; resume it if the task still applies",
-        .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the cause is fixed, or do the task another way",
-        else => return,
-    };
-    try w.print("\nNext: {s}", .{next});
+    switch (status.reason) {
+        .slot => try w.print(" ({t} limit {d})", .{ run.held, run.held_max }),
+        .retry_wait, .provider => try w.print(" ({t})", .{run.cause}),
+        .retrying_provider => if (run.retry_of > 0)
+            try w.print(" (attempt {d} of {d})", .{ run.retry_n, run.retry_of }),
+        .no_report => if (run.nudged) try w.writeAll(" (nudged once)"),
+        else => {},
+    }
+    const next = STATUS_NEXT.get(status.reason);
+    if (next.len != 0) try w.print("\nNext: {s}", .{next});
 }
+
+/// What the parent can do in each status; "": nothing, it goes on by itself.
+const STATUS_NEXT: std.EnumArray(Status.Reason, []const u8) = .initDefault("", .{
+    .slot = "it starts when a slot frees; worker limit raises the tree's limit, or cancel it",
+    .retry_wait = "the host resumes it after a backoff; cancel it to stop",
+    .report_nudge = "it was asked once to call report{}; its end comes next",
+    .waiting_lock = "it waits for a claim another run holds; the holder's end or release " ++
+        "frees it",
+    .retrying_provider = "its runner retries the provider; steer or cancel it if this lasts",
+    .stalled = "steer it (worker steer) or cancel it",
+    .waiting_message = "a message wakes it (msg send)",
+    .paused = "resume it (worker resume)",
+    .no_report = "read its answer; resume it with text that asks for report{}, or accept " ++
+        "the answer",
+    .needs_user = "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
+    .needs_answer = "answer its call (msg reply)",
+    .reported_blocked = "read its summary; remove what blocks it and resume it, or reassign " ++
+        "the work",
+    .provider = "fix the provider (login, quota, network), then worker resume",
+    .context_limit = "start a fresh worker from brief_of{id}",
+    .limit = "read the historical error; resume it if the task still applies",
+    .crash = RESUME_FIXED,
+    .start = RESUME_FIXED,
+    .tool = RESUME_FIXED,
+    .host_restart = RESUME_FIXED,
+    .other = RESUME_FIXED,
+});
+const RESUME_FIXED = "read its error; resume it once the cause is fixed, or do the task " ++
+    "another way";
 
 pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
     if (cost <= 0) return w.writeAll("cost unknown");
