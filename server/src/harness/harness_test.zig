@@ -2253,6 +2253,87 @@ test "harness: a missing read shows the path relative in each read mode" {
     try testing.expectEqual(0, failed);
 }
 
+test "harness: a moved path lists its candidates, reads its one match and edit names it" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    // The fixture's own repository: the guess lists its files, not the checkout's around it.
+    const init = fixture.bash(
+        \\{"command":"git init -q"}
+    );
+    if (init.failed) return error.SkipZigTest;
+    try put_file(root, "src/one/moved.odin", "package one\n");
+    try put_file(root, "src/two/moved.odin", "package two\n");
+    try put_file(root, "src/three/only.odin", "package three\n");
+    const absolute = try arena.print("{s}/src/gui/moved.odin", .{root});
+    const Case = struct { tool: catalog.Kind, args: []const u8, text: []const u8, failed: bool };
+    for ([_]Case{
+        .{
+            .tool = .read,
+            .args = "{\"path\":\"src/gui/moved.odin\"}",
+            .text = "cannot read src/gui/moved.odin: no such file\nno file src/gui/moved.odin; " ++
+                "it may be one of: src/one/moved.odin, src/two/moved.odin (give the full path)",
+            .failed = true,
+        },
+        .{
+            .tool = .read,
+            .args = try arena.print("{{\"path\":\"{s}\"}}", .{absolute}),
+            .text = try arena.print("cannot read src/gui/moved.odin: no such file\nno file {s}; " ++
+                "it may be one of: src/one/moved.odin, src/two/moved.odin (give the full path)", .{
+                absolute,
+            }),
+            .failed = true,
+        },
+        .{
+            .tool = .read,
+            .args = "{\"path\":\"only.odin\"}",
+            .text = "[src/three/only.odin resolved from only.odin]\npath: src/three/only.odin\n" ++
+                "lines: 1-1 of 1\ntext[1\t]{line\ttext:raw}:\n  1\tpackage three\n",
+            .failed = false,
+        },
+        .{
+            .tool = .grep,
+            .args = "{\"pattern\":\"package\",\"path\":\"only.odin\"}",
+            .text = "[src/three/only.odin resolved from only.odin]\n" ++
+                "summary: 1 occurrence of package in 1 file\nshown: all\n" ++
+                "\"src/three/only.odin\"[1]{line,role,text:raw}:\n  1,ref,package three\n",
+            .failed = false,
+        },
+        .{
+            .tool = .edit,
+            .args = "{\"path\":\"only.odin\",\"oldText\":\"three\",\"newText\":\"four\"}",
+            .text = "cannot read only.odin: no such file; did you mean " ++
+                "path=\"src/three/only.odin\"? Resend the edit with that path.",
+            .failed = true,
+        },
+    }) |case| {
+        const got =
+            fixture.harness.run(arena, case.tool, case.args, false, &fixture.no_stop, .direct);
+        errdefer std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{
+            case.tool,
+            case.args,
+            got.text,
+        });
+        try testing.expectEqual(case.failed, got.failed);
+        try testing.expectEqualStrings(case.text, got.text);
+    }
+    // A name with folders and one match by its name alone is not taken: it is listed.
+    const nested = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"gui/only.odin\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(nested.failed);
+    try testing.expectEqualStrings("cannot read gui/only.odin: no such file\nno file " ++
+        "gui/only.odin; it may be one of: src/three/only.odin (give the full path)", nested.text);
+}
+
 test "harness: the scratch folder and ymir's state stay out of find and grep" {
     var fixture: Fixture = undefined;
     try fixture.init();
