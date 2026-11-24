@@ -3210,8 +3210,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
     try fixture.init();
     defer fixture.deinit();
     try put_lang_files(&fixture);
-    // The cases of the reference whose files have a built-in grammar or none (line-based
-    // guesses); C and Python grammars are downloads.
+    // The cases of the reference: Odin, Python, TypeScript and C have built-in grammars; the
+    // Swift file has none (line-based guesses).
     const Case = struct { args: []const u8, bad: bool, want: []const []const u8 };
     const cases = [_]Case{
         // case 1
@@ -3364,6 +3364,97 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .want = &.{
                 "{\"items\":[],\"ambiguous\":[{\"name\":\"Thing\",\"items\":[{\"path\":\"" ++
                     "a.odin\",\"name\":\"Thing\"",
+            },
+        },
+        // The Python and C cases.
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"symbols\":[\"top\",\"Box.put\",\"nope\"]}",
+            .bad = false,
+            .want = &.{
+                "top · lib/m.py:4-5 · 2 lines + 1 doc line\n     3\t# Doc of top.\n",
+                "Box.put · lib/m.py:14-15 · 2 lines\n    14\t    def put(self, x):\n",
+                "no definition \"nope\" in lib/m.py (4 definitions); nearest:\n" ++
+                    "top (function) lib/m.py:4-5",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"kinds\":[\"class\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 1 definition in lib/m.py (15 lines, python)\nshown: all\n" ++
+                    "symbols[1]{lines,kind,name}:\n  8-15,class,Box\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"kinds\":[\"method\"],\"body\":true}",
+            .bad = false,
+            .want = &.{
+                "Box.get · lib/m.py:11-12 · 2 lines\n    11\t",
+                "Box.put · lib/m.py:14-15 · 2 lines\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"symbols\":[\"sum\",\"helper\"]}",
+            .bad = false,
+            .want = &.{
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3\t// Doc of sum.\n",
+                "helper · lib/m.c:12-12 · 1 line\n    12\tstatic void helper(void) {}\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"kinds\":[\"struct\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 1 definition in lib/m.c (12 lines, c)\n",
+                "  8-10,struct,point\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\".\",\"symbols\":[\"helper\",\"sum\",\"Thing\"]}",
+            .bad = false,
+            .want = &.{
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n",
+                "2 definitions of \"helper\"; name one with Parent.Name or path=\n" ++
+                    "helper (function) a.odin:4-6\nhelper (function) lib/m.c:12-12\n",
+                "2 definitions of \"Thing\"",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib\",\"symbols\":[\"Box.get\",\"Shape\"]}",
+            .bad = false,
+            .want = &.{
+                "Box.get · lib/m.py:11-12 · 2 lines\n",
+                "Shape · lib/m.ts:6-10 · 5 lines\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib\",\"kinds\":[\"function\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 4 definitions in 3 files under lib\nshown: all\n",
+                "\"lib/m.c\"[2]{lines,kind,name}:\n  4-6,function,sum\n" ++
+                    "  12-12,function,helper\n",
+                "\"lib/m.py\"[1]:\n  4-5,function,top\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"symbols\":[\"top\",\"nope\"],\"json\":true}",
+            .bad = false,
+            .want = &.{
+                "{\"items\":[{\"path\":\"lib/m.py\",\"name\":\"top\",\"kind\":\"function\"," ++
+                    "\"first\":3,\"last\":5,\"line\":4,\"signature\":\"def top(a):\"," ++
+                    "\"label\":\"def top\",\"depth\":0,\"text\":\"# Doc of top.\\ndef top(a):" ++
+                    "\\n    return a\"}],\"missing\":[{\"name\":\"nope\",\"nearest\":[{\"path\":" ++
+                    "\"lib/m.py\",\"name\":\"top\"",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"kinds\":[\"function\"],\"body\":true,\"json\":true}",
+            .bad = false,
+            .want = &.{
+                "\"name\":\"sum\"",
+                "\"text\":\"// Doc of sum.\\nint sum(int a, int b) {\\n\\treturn a + b;\\n}\"",
+                "\"name\":\"helper\"",
             },
         },
     };

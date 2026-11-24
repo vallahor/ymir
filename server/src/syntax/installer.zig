@@ -1,9 +1,9 @@
-//! The grammar store (`~/.ymir/grammars`): the grammars that are not built in. A pinned grammar
-//! (grammars.DOWNLOADS) is downloaded file by file, each file checked against its sha256, and
-//! compiled into a shared library with the first C compiler found; the library is loaded at run
-//! time. A user's own grammar (`<id>/local/`) needs no download and no hash, and it wins over
-//! every other grammar of the same id. Each failure gives one line (`note_of`) and the line
-//! finder reads the files.
+//! The grammar store (`~/.ymir/grammars`): the grammars that are not built in. No grammar is
+//! pinned now (grammars.DOWNLOADS is empty); a pinned grammar is downloaded file by file, each
+//! file checked against its sha256, and compiled into a shared library with the first C
+//! compiler found; the library is loaded at run time. A user's own grammar (`<id>/local/`)
+//! needs no download and no hash, and it wins over every other grammar of the same id. Each
+//! failure gives one line (`note_of`) and the line finder reads the files.
 //!
 //! The network and the compiler are passed in. In the server the server runs them itself, not
 //! the agent's bash (`InstallTools`): a download goes only to a host the `net` policy rules

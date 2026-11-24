@@ -162,8 +162,6 @@ test "highlight: no grammar, or a grammar with no highlight query, gives no span
     defer highlighter.deinit();
     try testing.expectEqual(null, highlighter.grammar_of_path("a.unknown"));
     try testing.expectEqual(null, highlighter.grammar_of_path("Makefile"));
-    // A pinned download with no store: the server does not have it.
-    try testing.expectEqual(null, highlighter.grammar_of_path("a.py"));
     var grammar = highlighter.grammar_of_path("a.lua").?;
     grammar.highlights = "";
     var budget: highlight.Budget = .{};
@@ -259,7 +257,8 @@ test "highlight markdown: a fenced block with a known language gets spans; the p
         role_at(try highlighter.markdown_spans(arena, open, &open_budget), open, "local"),
     );
     try testing.expect(highlighter.grammar_of_language("C++") != null);
-    try testing.expect(highlighter.grammar_of_language("py") == null);
+    try testing.expect(highlighter.grammar_of_language("py") != null);
+    try testing.expect(highlighter.grammar_of_language("nim") == null);
 }
 
 /// The role of the first byte of `needle` in the text of `found`'s spans.
