@@ -80,6 +80,129 @@ test "policy_decide_layers: inside a layer deny beats ask beats allow, then the 
     );
 }
 
+fn expect_verdict(
+    decision: policy_module.Decision,
+    layer_name: []const u8,
+    rule: []const u8,
+    verdict: policy_module.Verdict,
+) !void {
+    try testing.expectEqual(decision, verdict.decision);
+    try testing.expectEqualStrings(layer_name, policy_module.action.layer_name(verdict.layer));
+    try testing.expectEqualStrings(rule, verdict.rule);
+}
+
+test "policy_decide_layers: the reference layer pairs, one layer's order, the call's actions" {
+    const global_ask = "{\"rules\":[{\"ask\":\"exec git push *\"}]}";
+    const global_deny = "{\"rules\":[{\"deny\":\"exec git *\"}]}";
+    const local_allow = "{\"rules\":[{\"allow\":\"exec git push *\"}]}";
+    const session_ask = "{\"rules\":[{\"ask\":\"exec git push *\"}]}";
+    const session_allow = "{\"rules\":[{\"allow\":\"exec git *\"}]}";
+    const shared_deny = "{\"rules\":[{\"deny\":\"exec git push *\"}]}";
+    const shared_allow = "{\"rules\":[{\"allow\":\"exec git *\"}]}";
+    const chain_deny = "{\"rules\":[{\"deny\":\"exec git push *\"}]}";
+    const Case = struct {
+        layers: []const ?[]const u8,
+        decision: policy_module.Decision,
+        layer: []const u8,
+        rule: []const u8,
+    };
+    const cases = [_]Case{
+        // The most local user-owned layer with a match decides.
+        .{
+            .layers = &.{ global_ask, null, local_allow },
+            .decision = .allow,
+            .layer = "project",
+            .rule = "allow exec git push *",
+        },
+        .{
+            .layers = &.{ global_deny, null, local_allow },
+            .decision = .allow,
+            .layer = "project",
+            .rule = "allow exec git push *",
+        },
+        .{
+            .layers = &.{ null, null, local_allow, session_ask },
+            .decision = .ask,
+            .layer = "session",
+            .rule = "ask exec git push *",
+        },
+        // The narrow layers add their deny and ask; their allow widens nothing.
+        .{
+            .layers = &.{ null, shared_deny, local_allow },
+            .decision = .deny,
+            .layer = "project_shared",
+            .rule = "deny exec git push *",
+        },
+        .{
+            .layers = &.{ global_ask, shared_allow },
+            .decision = .ask,
+            .layer = "global",
+            .rule = "ask exec git push *",
+        },
+        .{
+            .layers = &.{ null, null, null, session_allow, chain_deny },
+            .decision = .deny,
+            .layer = "worker",
+            .rule = "deny exec git push *",
+        },
+    };
+    for (cases) |case| {
+        var policy = try load(case.layers);
+        defer policy.deinit();
+        try expect_verdict(
+            case.decision,
+            case.layer,
+            case.rule,
+            decide(&policy, .exec, "git push origin"),
+        );
+    }
+    // Inside one layer deny > ask > allow: the literal deny, then without it the ask.
+    var one = try load(&.{"{\"rules\":[{\"allow\":\"exec git *\"},{\"ask\":\"exec git push *\"}," ++
+        "{\"deny\":\"exec git push origin\"}]}"});
+    defer one.deinit();
+    try expect_verdict(
+        .deny,
+        "global",
+        "deny exec git push origin",
+        decide(&one, .exec, "git push origin"),
+    );
+    var two = try load(&.{"{\"rules\":[{\"allow\":\"exec git *\"},{\"ask\":\"exec git push *\"}]}"});
+    defer two.deinit();
+    try expect_verdict(.ask, "global", "ask exec git push *", decide(&two, .exec, "git push origin"));
+    // No match in any layer: no rule, the mode decides.
+    var none = try load(&.{ global_deny, shared_deny, null, session_ask });
+    defer none.deinit();
+    try expect_verdict(.allow, "mode", "", decide(&none, .file_write, "/p/docs/a.md"));
+    // The most specific rule of the winning decision.
+    var specific = try load(&.{"{\"rules\":[{\"deny\":\"exec git *\"},{\"deny\":\"exec git push *\"}]}"});
+    defer specific.deinit();
+    try expect_verdict(.deny, "global", "deny exec git push *", decide(&specific, .exec, "git push x"));
+}
+
+test "policy_decide_layers: two actions of one call" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: policy_module.check.Call = .{
+        .tool = "bash",
+        .args = "{\"command\":\"git status > docs/a.md\"}",
+    };
+    const low = "{\"rules\":[{\"allow\":\"exec git status|diff|log *\"}]}";
+    // An allow on one action and no rule on the other: the mode decides the other.
+    var policy = try load(&.{ null, null, low });
+    defer policy.deinit();
+    policy.mode = .ask;
+    const asked = try policy_module.check.check(arena, &policy, call, .main, .{}, .{});
+    try testing.expectEqual(policy_module.Decision.ask, asked.decision);
+    try testing.expectEqual(policy_module.Layer.mode, asked.verdict.layer);
+    // A deny on any action denies the call.
+    var denied = try load(&.{ null, null, low, "{\"rules\":[{\"deny\":\"file.write docs/**\"}]}" });
+    defer denied.deinit();
+    const refused = try policy_module.check.check(arena, &denied, call, .main, .{}, .{});
+    try testing.expectEqual(policy_module.Decision.deny, refused.decision);
+    try testing.expectEqualStrings("deny file.write docs/**", refused.verdict.rule);
+}
+
 test "policy_floor: nothing overrides the floor, full mode keeps it" {
     var policy = try load(&.{
         null, null,
