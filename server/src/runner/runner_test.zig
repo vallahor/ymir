@@ -1811,8 +1811,8 @@ const NoticeAgent = struct {
         return notice_agent.fake.agent().next();
     }
 
-    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        of(context).fake.agent().answer(call_id, allow);
+    fn answer(context: *anyopaque, key: agent_seam.ApprovalKey, allow: bool) void {
+        of(context).fake.agent().answer(key, allow);
     }
 
     fn stats(context: *anyopaque) agent_seam.Stats {
@@ -1958,8 +1958,8 @@ const ScriptCallsAgent = struct {
         return script_agent.fake.agent().next();
     }
 
-    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        of(context).fake.agent().answer(call_id, allow);
+    fn answer(context: *anyopaque, key: agent_seam.ApprovalKey, allow: bool) void {
+        of(context).fake.agent().answer(key, allow);
     }
 
     fn stats(context: *anyopaque) agent_seam.Stats {
@@ -2578,8 +2578,8 @@ const ListAgent = struct {
         return of(context).fake.agent().next();
     }
 
-    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        of(context).fake.agent().answer(call_id, allow);
+    fn answer(context: *anyopaque, key: agent_seam.ApprovalKey, allow: bool) void {
+        of(context).fake.agent().answer(key, allow);
     }
 
     fn stats(context: *anyopaque) agent_seam.Stats {

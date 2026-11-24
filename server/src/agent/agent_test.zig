@@ -178,7 +178,10 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 "", if (end.details.len > 0) " details " else "", end.details }),
             .approval => |approval| {
                 try w.print("approval {s}\n", .{approval.what});
-                agent.answer(approval.call_id, answer orelse return);
+                agent.answer(.{
+                    .call_id = approval.call_id,
+                    .nonce = approval.nonce,
+                }, answer orelse return);
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
@@ -1136,7 +1139,7 @@ test "agent core: a direct special tool meets the gate; a refused one never runs
     try h.finish();
 }
 
-test "agent core: an answer to another call id leaves the ask open" {
+test "agent core: approval rejects stale nonces even with the same call id" {
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
@@ -1157,6 +1160,7 @@ test "agent core: an answer to another call id leaves the ask open" {
     try agent.prompt(.{ .text = "one" });
     var call_id: [64]u8 = undefined;
     var call_id_len: usize = 0;
+    var nonce: seam.ApprovalNonce = .none;
     var waited: u32 = 0;
     while (call_id_len == 0) : (waited += 1) {
         if (waited >= 10_000) return error.Timeout;
@@ -1165,15 +1169,18 @@ test "agent core: an answer to another call id leaves the ask open" {
             .approval => |approval| {
                 call_id_len = approval.call_id.len;
                 @memcpy(call_id[0..call_id_len], approval.call_id);
+                nonce = approval.nonce;
             },
             else => try testing.io.sleep(.fromMilliseconds(1), .awake),
         }
     }
-    agent.answer("not-this-call", true);
+    try testing.expect(nonce != .none);
+    agent.answer(.{ .call_id = "not-this-call", .nonce = nonce }, true);
+    agent.answer(.{ .call_id = call_id[0..call_id_len] }, true);
     try testing.io.sleep(.fromMilliseconds(50), .awake);
     try testing.expectEqual(@as(?seam.Output, .pending), agent.next());
     try testing.expectEqualStrings("", t.runs.items);
-    agent.answer(call_id[0..call_id_len], true);
+    agent.answer(.{ .call_id = call_id[0..call_id_len], .nonce = nonce }, true);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try pull(&h.native, &out, null);
@@ -4354,15 +4361,15 @@ test "agent core: context/compact during approval folds before the next request"
     h.native.gate = .{ .context = null, .check_fn = Gate.check };
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "Ship it." });
-    const call_id = wait: for (0..10_000) |_| {
+    const approval = wait: for (0..10_000) |_| {
         const output = agent.next() orelse return error.TestUnexpectedResult;
-        if (output == .approval) break :wait output.approval.call_id;
+        if (output == .approval) break :wait output.approval;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     } else return error.Timeout;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     try testing.expectEqual(.none, try agent.compact(memory.allocator()));
-    agent.answer(call_id, true);
+    agent.answer(.{ .call_id = approval.call_id, .nonce = approval.nonce }, true);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try pull(&h.native, &out, null);

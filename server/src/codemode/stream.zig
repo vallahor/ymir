@@ -76,6 +76,8 @@ run_memory: std.heap.ArenaAllocator,
 run: codemode.Streamed = undefined,
 /// The run ran out of memory.
 run_failed: bool = false,
+/// Only the run thread checks policy or changes this flag.
+approval_denied: bool = false,
 /// The calls of the run as its observer saw them, in `run_memory`: the call's items at its
 /// end. Only the run thread writes them; the run's call limit bounds their count.
 recorded: std.ArrayList(Recorded) = .empty,
@@ -126,6 +128,9 @@ pub const Probe = struct {
 pub const Config = struct {
     mode: Mode = .reads,
     gate: seam.Gate = .none,
+    /// The outer call owns the approval request. Its id lives until the stream is destroyed.
+    call_id: []const u8 = "",
+    approval: ?seam.ApprovalWait = null,
     steered: ?*const std.atomic.Value(bool) = null,
     /// The one check of the held statements before they run (`on` mode).
     prerun: ?codemode.Prerun = null,
@@ -485,14 +490,24 @@ fn check_gate(
     args_json: []const u8,
 ) Allocator.Error![]const u8 {
     const stream: *Stream = @ptrCast(@alignCast(context));
-    const call: seam.ToolCall = .{ .id = "", .name = name, .args = args_json, .stop = &stream.stop };
+    const call: seam.ToolCall = .{
+        .id = stream.config.call_id,
+        .name = name,
+        .args = args_json,
+        .stop = &stream.stop,
+    };
     if (stream.config.gate.allows_early(call)) return "";
     // A check that can ask must not block or publish an approval during the answer.
     stream.mutex.lockUncancelable(stream.io);
     while (!stream.ended) stream.changed.waitUncancelable(stream.io, &stream.mutex);
     stream.mutex.unlock(stream.io);
     if (stream.stop.load(.acquire)) return "interrupted";
-    return stream.config.gate.nested_refusal(arena, call);
+    return stream.config.gate.nested_refusal(
+        arena,
+        call,
+        stream.config.approval,
+        &stream.approval_denied,
+    );
 }
 
 fn run_main(stream: *Stream) void {

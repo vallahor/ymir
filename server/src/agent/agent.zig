@@ -182,6 +182,8 @@ waiting_approval: bool = false,
 /// The id of the call whose ask waits (empty: none), owned by `gpa`: only an answer to
 /// this call lets the turn go on.
 waiting_call: []u8 = &.{},
+/// Increases for each approval wait. It is not reset between turns.
+approval_nonce: seam.ApprovalNonce = .none,
 // Owned by the runner's thread.
 current: ?Item = null,
 /// The runner's view: a turn runs until `done` or `failure` was pulled, or an abort.
@@ -196,7 +198,7 @@ abort_call: transport.Abort = .{},
 answer_event: std.Io.Event = .unset,
 /// Set when the runner asks for output after the message boundary.
 boundary_event: std.Io.Event = .unset,
-answer_allow: bool = false,
+answer_allow: ?bool = null,
 
 /// The most model requests of one turn.
 pub const STEPS_MAX: u32 = 256;
@@ -357,6 +359,7 @@ const Item = struct {
     e: []u8 = &.{},
     flag: bool = false,
     audit: i64 = 0,
+    approval_nonce: seam.ApprovalNonce = .none,
     tokens_after: i64 = 0,
     retry: union { start: types.Retry, end: types.RetryEnd } = undefined,
     user_input: ?OwnedInput = null,
@@ -427,6 +430,7 @@ const Item = struct {
                 .policy = item.d,
                 .asked = item.e,
                 .audit_id = item.audit,
+                .nonce = item.approval_nonce,
             } },
             .failure => .{ .failure = .{ .text = item.a, .provider_end = item.provider_end } },
             .done => .done,
@@ -852,14 +856,15 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     return native.current.?.output();
 }
 
-fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+fn vt_answer(context: *anyopaque, key: seam.ApprovalKey, allow: bool) void {
     const native = from(context);
     native.lock();
-    const waits = native.waiting_approval and std.mem.eql(u8, native.waiting_call, call_id);
-    if (waits) native.answer_allow = allow;
-    native.unlock();
-    // An answer to another call (a stale or a wrong one) changes nothing.
-    if (waits) native.answer_event.set(native.io);
+    defer native.unlock();
+    if (!native.waiting_approval or native.answer_allow != null) return;
+    if (key.nonce != native.approval_nonce) return;
+    if (!std.mem.eql(u8, native.waiting_call, key.call_id)) return;
+    native.answer_allow = allow;
+    native.answer_event.set(native.io);
 }
 
 fn vt_stats(context: *anyopaque) seam.Stats {
@@ -3030,41 +3035,67 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
             return false;
         },
         .ask => |approval| {
-            const waiting_call = try native.gpa.dupe(u8, slot.call.id);
-            native.answer_event.reset();
-            native.lock();
-            native.waiting_approval = true;
-            native.waiting_call = waiting_call;
-            native.unlock();
-            defer {
-                native.lock();
-                native.waiting_approval = false;
-                native.gpa.free(native.waiting_call);
-                native.waiting_call = &.{};
-                native.unlock();
-            }
-            var item = try Item.copy(
-                native.gpa,
-                .approval,
-                &.{
-                    approval.call_id,
-                    approval.what,
-                    approval.tool,
-                    approval.policy,
-                    approval.asked,
-                },
-            );
-            item.audit = approval.audit_id;
-            try native.push(item);
-            native.wake.call();
-            native.answer_event.waitUncancelable(native.io);
+            if (try native.wait_approval(approval)) return true;
             if (native.stopped()) return false;
-            if (native.answer_allow) return true;
             slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
             slot.refused = true;
             return false;
         },
     }
+}
+
+fn wait_approval(
+    native: *Native,
+    approval: seam.Approval,
+) error{ OutOfMemory, QueueFull }!bool {
+    const waiting_call = try native.gpa.dupe(u8, approval.call_id);
+    native.lock();
+    assert(!native.waiting_approval);
+    native.answer_event.reset();
+    native.answer_allow = null;
+    const nonce: seam.ApprovalNonce = @fromBackingInt(@backingInt(native.approval_nonce) + 1);
+    native.approval_nonce = nonce;
+    native.waiting_approval = true;
+    native.waiting_call = waiting_call;
+    native.unlock();
+    defer {
+        native.lock();
+        native.waiting_approval = false;
+        native.gpa.free(native.waiting_call);
+        native.waiting_call = &.{};
+        native.unlock();
+    }
+    // A stop may have set the event before it was reset above.
+    if (native.stopped()) return false;
+    var item = try Item.copy(native.gpa, .approval, &.{
+        approval.call_id,
+        approval.what,
+        approval.tool,
+        approval.policy,
+        approval.asked,
+    });
+    item.audit = approval.audit_id;
+    item.approval_nonce = nonce;
+    try native.push(item);
+    native.wake.call();
+    native.answer_event.waitUncancelable(native.io);
+    if (native.stopped()) return false;
+    native.lock();
+    defer native.unlock();
+    return native.answer_allow orelse false;
+}
+
+fn nested_approval(
+    context: *anyopaque,
+    approval: seam.Approval,
+) Allocator.Error!seam.ApprovalWait.Outcome {
+    const native = from(context);
+    const allowed = native.wait_approval(approval) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.QueueFull => return .unavailable,
+    };
+    if (native.stopped()) return .stopped;
+    return if (allowed) .allow else .deny;
 }
 
 fn run_one(native: *Native, slot: *Slot) TurnError!void {
@@ -3077,6 +3108,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
+        call.approval = .{ .context = native, .wait = nested_approval };
         if (slot.first and !streamed and native.config.descriptor.wire != .custom and
             std.mem.eql(u8, call.name, CODEMODE_NAME))
         {
@@ -3085,6 +3117,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
                 .name = call.name,
                 .args_json = call.args_json,
                 .rewind = native.rewind_tools(),
+                .approval = call.approval,
             });
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
@@ -3364,6 +3397,7 @@ const Collect = struct {
             .args_json = args,
             .rewind = collect.native.rewind_tools(),
             .steered = &collect.native.steered,
+            .approval = .{ .context = collect.native, .wait = nested_approval },
         };
     }
 
