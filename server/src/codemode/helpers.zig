@@ -1018,6 +1018,9 @@ fn check_named_form(
             try ev.arena.print("{s} is required", .{required.field}));
     }
     if (problems.items.len > 0) {
+        if (helper == .search and taken_count == 0 and !search_has_query(ev, t.u.t)) {
+            return fail_at(ev, helper, from_lua, SEARCH_NEEDS_QUERY, .{});
+        }
         const joined = try std.mem.join(ev.arena, "; ", problems.items);
         return fail_at(
             ev,
@@ -1349,7 +1352,7 @@ const Call = struct {
         return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
     }
 
-    const ToolMode = enum { plain, structured, test_runner, git_query };
+    const ToolMode = enum { plain, structured, test_runner, git_query, stack_query };
 
     fn call_tool_with(c: Call, tool_name: []const u8, args: Value, mode: ToolMode) LuaFailure!Value {
         const ev = c.ev;
@@ -1371,6 +1374,7 @@ const Call = struct {
             .plain, .structured => try eval.call_value(ev, f, argv[0..count]),
             .test_runner => try c.context.helper_bash(ev, f, &argv, .test_runner),
             .git_query => try c.context.helper_bash(ev, f, &argv, .git_query),
+            .stack_query => try c.context.helper_bash(ev, f, &argv, .stack_query),
         };
         return if (r.len > 0) r[0] else NIL;
     }
@@ -3162,9 +3166,14 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
 }
 
 fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_module.Tool, args_of: bool, report: *Report) LuaFailure!bool {
-    const schema = try parse_schema(ev.arena, tool.schema_json);
+    const target = catalog_module.CallName.decode(tool.name);
+    const scout = target == .scout;
+    const schema = try parse_schema(
+        ev.arena,
+        if (scout) help.SCOUT_QUERY_SCHEMA else tool.schema_json,
+    );
     const fields = try schema_fields_of(ev.arena, schema) orelse return false;
-    const source = if (std.mem.eql(u8, name, "scout")) "scout discovery schema" else if (args_of)
+    const source = if (scout) "scout discovery schema" else if (args_of)
         try ev.arena.print("tools.{s} schema", .{tool.name})
     else
         "native schema";
@@ -3187,7 +3196,6 @@ fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_modu
     try report.appendSlice(ev.arena, "}\n");
     try put_text(ev, data, "source", source);
     // Read checks fields but ignores unrecognized optional fields with a note.
-    const target = catalog_module.CallName.decode(tool.name);
     const strict = tool.strict and !(target == .builtin and target.builtin == .read);
     try put(ev, data, "strict", bool_value(strict));
     try put(ev, data, "types", value.table_value(types));
@@ -5380,7 +5388,7 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     const own: i64 = std.c.getpid();
     const ps_args = try new_table(ev);
     try put_text(ev, ps_args, "command", "ps -eo pid=,ppid=,etime=,rss=,args=");
-    const ps = try c.call_tool("bash", value.table_value(ps_args), true);
+    const ps = try c.call_tool_with("bash", value.table_value(ps_args), .stack_query);
     const ps_output_value = either(try get_field(ev, ps, "output"), try get_field(ev, ps, "text"));
     const ps_output = if (ps_output_value.kind == .nil) "" else try tostring(ev, ps_output_value);
     if (!value.truthy(try get_field(ev, ps, "ok"))) return c.failf("stacks: {s}", .{ps_output});
@@ -5408,7 +5416,7 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     );
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", command);
-    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    const r = try c.call_tool_with("bash", value.table_value(bash_args), .stack_query);
     const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
     const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
     if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
@@ -5462,7 +5470,12 @@ fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
     return copy;
 }
 
-/// A whole number field of git, or its default.
+fn git_flag(ev: *Eval, t: TableId, field: []const u8) bool {
+    const item = get(ev, t, field);
+    return item.kind == .bool and value.truthy(item);
+}
+
+/// A whole number field of git, or its default when the field is not numeric.
 fn git_count(c: Call, t: TableId, field: []const u8, default: i64) LuaFailure!i64 {
     const v = get(c.ev, t, field);
     return switch (v.kind) {
@@ -5471,7 +5484,11 @@ fn git_count(c: Call, t: TableId, field: []const u8, default: i64) LuaFailure!i6
             "{s}: {s} is a whole number",
             .{ c.name(), field },
         ),
-        else => c.failf("{s}: {s} is a whole number", .{ c.name(), field }),
+        .float => if (std.math.isFinite(v.u.f) and v.u.f >= 0 and v.u.f <= 100_000)
+            @intFromFloat(v.u.f)
+        else
+            c.failf("{s}: {s} is a whole number", .{ c.name(), field }),
+        else => default,
     };
 }
 
@@ -5743,8 +5760,8 @@ fn git_worktree(
         const q = try quote(arena, name);
         try cmd.print(
             arena,
-            " && fork=$({s} merge-base {s} HEAD) && printf '%s\\n' \"$fork\"" ++
-                " && {s} rev-list --left-right --count {s}...HEAD",
+            " && {{ fork=$({s} merge-base -- {s} HEAD 2>/dev/null) || exit 123; }}" ++
+                " && printf '%s\\n' \"$fork\" && {s} rev-list --left-right --count {s}...HEAD",
             .{ g, q, g, q },
         );
     }
@@ -5805,11 +5822,11 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         &.{ "blame", "dir" },
         "blame takes no other field",
     );
-    if (value.truthy(get(ev, t, "audit")) and get(ev, t, "rev").kind != .nil) return c.failf(
+    if (git_flag(ev, t, "audit") and get(ev, t, "rev").kind != .nil) return c.failf(
         "{s}: audit takes base= or nothing (the worktree), not rev=",
         .{c.name()},
     );
-    const symbols = value.truthy(get(ev, t, "symbols"));
+    const symbols = git_flag(ev, t, "symbols");
     const dir = get(ev, t, "dir");
     const g = if (dir.kind == .string) try arena.print(
         "git -C {s}",
@@ -5829,12 +5846,12 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             );
         }
     }
-    if (value.truthy(get(ev, t, "audit"))) return git_audit_command(c, t, g, scope.items);
-    const files = value.truthy(get(ev, t, "files"));
+    if (git_flag(ev, t, "audit")) return git_audit_command(c, t, g, scope.items);
+    const files = git_flag(ev, t, "files");
     if ((files or symbols) and scope.items.len == 0) try scope.appendSlice(arena, " --");
     const log = try git_log_limit(c, t, files);
     const context = try git_count(c, t, "context", 3);
-    const hunks = value.truthy(get(ev, t, "hunks")) or filtered;
+    const hunks = git_flag(ev, t, "hunks") or filtered;
     const show = get(ev, t, "show");
     if (show.kind == .string) {
         if (symbols) return git_show_symbols_command(c, g, value.as_str(&ev.o, show));
@@ -5890,23 +5907,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     var source: []const u8 = undefined;
     if (rev.kind == .string) {
         const r = try quote(arena, value.as_str(&ev.o, rev));
-        const dir_text = if (dir.kind == .string) value.as_str(&ev.o, dir) else ".";
-        const location = if (std.fs.path.isAbsolute(dir_text))
-            try quote(arena, dir_text)
-        else if (dir.kind == .string)
-            try arena.print("\"$PWD\"/{s}", .{try quote(arena, dir_text)})
-        else
-            "\"$PWD\"";
-        try command.print(
-            arena,
-            "why=$(LC_ALL=C {s} rev-parse --git-dir 2>&1)" ++
-                " || {{ code=$?; case \"$why\" in " ++
-                "*'No such file or directory'|*'not a git repository'*)" ++
-                " printf 'git status failed in %s (exit %s): not a git repository?'" ++
-                " {s} \"$code\"; exit 121;;" ++
-                " *) printf '%s' \"$why\"; exit \"$code\";; esac; }}; ",
-            .{ g, location },
-        );
+        try command.appendSlice(arena, try git_directory_check(ev, dir, g));
         try command.print(
             arena,
             "commit=$({s} rev-parse --verify --quiet --end-of-options" ++
@@ -5921,6 +5922,11 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         });
     } else if (range.kind == .string) {
         const range_text = value.as_str(&ev.o, range);
+        if (range_text.len > 0) {
+            if (std.mem.find(u8, range_text, "..") == null) {
+                return c.failf("range {s}: give A..B or A...B", .{try json.encode(ev, &.{range})});
+            }
+        }
         if ((files or symbols) and std.mem.startsWith(u8, range_text, "-")) {
             return c.failf("{s}: bad range", .{c.name()});
         }
@@ -5931,17 +5937,21 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         try command.print(arena, "{s} diff --stat {s}{s}", .{ g, r, scope.items });
         source = r;
         patch_of = try arena.print("{s} diff -U{d} {s}{s}", .{ g, context, r, scope.items });
-    } else return git_worktree(
-        arena,
-        g,
-        scope.items,
-        if (base.kind == .string) value.as_str(&ev.o, base) else null,
-        log + @as(i64, @intFromBool(c.helper == .git_data or files)),
-        context,
-        hunks,
-        files,
-        symbols,
-    );
+    } else {
+        const worktree = try git_worktree(
+            arena,
+            g,
+            scope.items,
+            if (base.kind == .string) value.as_str(&ev.o, base) else null,
+            log + @as(i64, @intFromBool(c.helper == .git_data or files)),
+            context,
+            hunks,
+            files,
+            symbols,
+        );
+        if (dir.kind != .string) return worktree;
+        return std.mem.concat(arena, u8, &.{ try git_directory_check(ev, dir, g), worktree });
+    }
     if (c.helper == .git_data or files) {
         try git_history_records(arena, &command, .{
             .git = g,
@@ -5974,6 +5984,26 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     }
     if (hunks) try command.print(arena, " && {s} | head -n 2000", .{patch_of});
     return command.items;
+}
+
+fn git_directory_check(ev: *Eval, dir: Value, g: []const u8) Allocator.Error![]const u8 {
+    const arena = ev.arena;
+    const dir_text = if (dir.kind == .string) value.as_str(&ev.o, dir) else ".";
+    const location = if (std.fs.path.isAbsolute(dir_text))
+        try quote(arena, dir_text)
+    else if (dir.kind == .string)
+        try arena.print("\"$PWD\"/{s}", .{try quote(arena, dir_text)})
+    else
+        "\"$PWD\"";
+    return arena.print(
+        "why=$(LC_ALL=C {s} rev-parse --git-dir 2>&1)" ++
+            " || {{ code=$?; case \"$why\" in " ++
+            "*'No such file or directory'|*'not a git repository'*)" ++
+            " printf 'git status failed in %s (exit %s): not a git repository?'" ++
+            " {s} \"$code\"; exit 121;;" ++
+            " *) printf '%s' \"$why\"; exit \"$code\";; esac; }}; ",
+        .{ g, location },
+    );
 }
 
 fn git_append_symbol_patch(
@@ -6157,17 +6187,21 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         {
             return c.fail(try text_of(ev, try get_field(ev, r, "text")));
         }
-        if (get(ev, t, "rev").kind == .string) switch (exit.u.i) {
-            121 => if (std.mem.startsWith(u8, output, "git status failed in ")) {
-                return c.fail(std.mem.trimEnd(u8, output, "\r\n"));
-            },
-            122 => if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
-                return c.failf("unknown commit {s}", .{
-                    try json.encode(ev, &.{get(ev, t, "rev")}),
-                });
-            },
-            else => {},
-        };
+        const base = get(ev, t, "base");
+        if (exit.u.i == 123 and base.kind == .string) {
+            return c.failf("no fork point of {s} and HEAD (unknown ref?)", .{
+                try json.encode(ev, &.{base}),
+            });
+        }
+        if (exit.u.i == 121 and std.mem.startsWith(u8, output, "git status failed in ")) {
+            return c.fail(std.mem.trimEnd(u8, output, "\r\n"));
+        }
+        const rev = get(ev, t, "rev");
+        if (exit.u.i == 122 and rev.kind == .string) {
+            if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
+                return c.failf("unknown commit {s}", .{try json.encode(ev, &.{rev})});
+            }
+        }
         return c.failf("{s}: {s}", .{ c.name(), output });
     }
     if (value.truthy(try get_field(ev, r, "truncated"))) {
@@ -6290,7 +6324,7 @@ fn git_answer(
     out: ?TableId,
 ) LuaFailure![]const u8 {
     const ev = c.ev;
-    const symbols = value.truthy(get(ev, t, "symbols"));
+    const symbols = git_flag(ev, t, "symbols");
     const show = get(ev, t, "show");
     if (show.kind == .string) {
         if (symbols) return git_show_symbols_answer(c, value.as_str(&ev.o, show), output, out);
@@ -6302,14 +6336,14 @@ fn git_answer(
         if (out) |table| return git_data_blame(c, table, blame.u.t, output);
         return output;
     }
-    if (value.truthy(get(ev, t, "audit"))) return git_audit_answer(c, output, out);
+    if (git_flag(ev, t, "audit")) return git_audit_answer(c, output, out);
     const rev = try text_of(ev, get(ev, t, "rev"));
     const range = try text_of(ev, get(ev, t, "range"));
     const base = try text_of(ev, get(ev, t, "base"));
     const worktree = get(ev, t, "rev").kind != .string and
         get(ev, t, "range").kind != .string;
-    const patch = value.truthy(get(ev, t, "hunks")) or names.len > 0;
-    const files = value.truthy(get(ev, t, "files"));
+    const patch = git_flag(ev, t, "hunks") or names.len > 0;
+    const files = git_flag(ev, t, "files");
     if (out == null and names.len == 0 and !files and !symbols) {
         if (!worktree) return output;
         return git_worktree_text(c, output, base, patch, null);
@@ -6552,6 +6586,18 @@ fn list_of(ev: *Eval, v: Value) LuaFailure!Value {
     return value.table_value(list);
 }
 
+const SEARCH_NEEDS_QUERY = "search: query is required (q= and text= work too); fields: " ++
+    "query, q, text, in, limit, k, n";
+
+fn search_query(ev: *Eval, t: TableId) Value {
+    return either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
+}
+
+fn search_has_query(ev: *Eval, t: TableId) bool {
+    const query = search_query(ev, t);
+    return query.kind == .string and query.n > 0;
+}
+
 /// search{query=, in=, limit=} (or search("query")): the ranked hits of the project's search
 /// index over its lessons, plan entries and worker reports, as {items, text}. q= and text=
 /// are query, k= and n= limit; in= a string is a list of one.
@@ -6559,11 +6605,8 @@ fn lua_search(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     const c: Call = .of(ev, f);
     const named = try c.named_noted(try wrapped(ev, lib.arg(args, 0), "query", null));
     const t = named.table;
-    const query = either(either(get(ev, t, "query"), get(ev, t, "q")), get(ev, t, "text"));
-    if (query.kind != .string or query.n == 0) return c.fail(
-        "search: query is required (q= and text= work too); fields: query, q, text, in, limit, " ++
-            "k, n",
-    );
+    const query = search_query(ev, t);
+    if (!search_has_query(ev, t)) return c.fail(SEARCH_NEEDS_QUERY);
     const out = try new_table(ev);
     try put(ev, out, "query", query);
     try put(ev, out, "in", try list_of(ev, get(ev, t, "in")));

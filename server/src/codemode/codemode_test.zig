@@ -1778,6 +1778,34 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
 }
 
+test "codemode stream on: a local function before a syntax error ran no code" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"local function show(v)\\n  text(v)\\nend\\n" ++
+        "local a, b, c = pcall(search, {in = \\\"x\\\"})\\nshow(a)\\nshow(b)\\nshow(c)\"}";
+    stream_in_pieces(tools, "y1", args);
+    const result = tools.run(
+        r.arena.allocator(),
+        .{ .id = "y1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings(
+        "[syntax error: no code ran]\n" ++
+            "[string \"codemode\"]:4: unexpected symbol near 'in'\n" ++
+            ">    4 | local a, b, c = pcall(search, {in = \"x\"})",
+        result.text,
+    );
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode stream on: a syntax error after a statement ran names what ran and stops" {
     var r: Run = .init();
     defer r.deinit();

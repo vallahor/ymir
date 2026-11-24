@@ -1018,7 +1018,10 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
     runner.statements = &.{};
     if (s.end.syntax_error) {
         const body = if (runner.err.len > 0) runner.err else "the script does not parse";
-        if (s.end.statements == 0) return syntax_refusal(arena, source, body, runner.catalog);
+        const declarations_only = !parsed and only_local_functions(&parser, s.end.statements);
+        if (s.end.statements == 0 or declarations_only) {
+            return syntax_refusal(arena, source, body, runner.catalog);
+        }
         runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
         if (hint.len > 0) runner.err = try arena.print("{s}\nhint: {s}", .{ body, hint });
@@ -1026,6 +1029,15 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
     }
     return report(runner, try gate_end(runner, s.end.end), source);
+}
+
+/// A local function declaration binds a name but does not run the function's body.
+fn only_local_functions(parser: *const Parser, count: u32) bool {
+    if (count > parser.ast.top_spans.items.len or count > parser.stack.items.len) return false;
+    for (parser.stack.items[0..count]) |node| {
+        if (parser.ast.get(node, .kind) != .local_function) return false;
+    }
+    return true;
 }
 
 /// The result of a script that did not run.
@@ -1846,7 +1858,10 @@ fn begin_nested(
         .number = number,
         .traced = traced,
         .hide_unchanged_trace = target == .builtin and target.builtin == .bash and
-            runner.bash_purpose == .git_query,
+            switch (runner.bash_purpose) {
+                .git_query, .stack_query => true,
+                .tool, .test_runner => false,
+            },
         .change = change,
         .untimed_from = untimed_from,
         .refused = runner.gate_refused,

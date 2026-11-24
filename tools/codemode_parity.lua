@@ -822,12 +822,8 @@ local function case_43_rows()
   row("w4",66,66); row("w5",67,67)
   for i = 1, 7 do row("c" .. i, 67 + i, 67 + i) end
   row("separator",75,75)
-  row("trace header",76,76,"trace[16]{line,call,outcome,effect:raw}:", "B6:331-336; 12 retained + 4 public calls")
-  -- Only the four stack reads add public bash rows. The Git reads leave the tree unchanged.
-  for _, line in ipairs({15,16,17,21}) do
-    row("public call " .. line,77,76,("  %d,bash,ok,-"):format(line),
-      "B6:331-336; case 43 script line " .. line)
-  end
+  -- The live reference has no shell rows for the internal stack reads.
+  row("trace header",76,76)
   for i = 77, 88 do row("retained call R" .. i, i, i) end
   row("balance",89,89); row("verification",90,90); row("guide",91,91)
   return rows

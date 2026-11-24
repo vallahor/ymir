@@ -19,6 +19,8 @@ const READ_SCHEMA =
 ;
 
 const TOOLS = [_]Tool{
+    @import("../lsp/tool.zig").TOOL,
+    @import("../scout/tool.zig").TOOL,
     .{
         .name = "read",
         .description = "Read a file.",
@@ -1313,6 +1315,58 @@ test "codemode helpers: fmt, signature and contract" {
     });
 }
 
+test "codemode helpers: LSP discovery gives the model the complete signature" {
+    try expect_cases(&.{.{
+        .source = "return signature('lsp')",
+        .text = "tools.lsp(args:{action:\"definition\" |" ++
+            " \"references\" | \"hover\" | \"symbols\" | " ++
+            "\"diagnostics\", column?:integer (1-based, without symbol), line?:integer " ++
+            "(1-based (default: symbol's line)), path?:string, query?:string (symbols: " ++
+            "project search), server?:string (when a result asks), symbol?:string}, " ++
+            "options?:{structured?:boolean}) -> string (default) | {text:string, " ++
+            "metadata?:{outcome?:string, count?:integer, task_id?:string|integer, " ++
+            "mail_id?:string|integer, reply_to?:string|integer, plan?:integer}, " ++
+            "navigation?:{items:{path:string, line:integer, column?:integer, name?:string," ++
+            " stale?:boolean}[], truncated:boolean}} (structured=true); errors raise.",
+    }});
+}
+
+test "codemode helpers: scout discovery gives the model the complete contract" {
+    try expect_cases(&.{.{
+        .source = "return contract('scout')",
+        .text = "scout args (scout discovery schema): {depth?:integer, " ++
+            "expand?:{limit?:integer, offset?:integer, op:\"body\" | \"occurrences\" | " ++
+            "\"references\", result_id:string, targets:(string)[]}, " ++
+            "investigation_id?:string, json?:boolean, limit?:integer, mode?:\"tree\" | " ++
+            "\"definitions\", offset?:integer, path?:string, paths?:(string)[], " ++
+            "pattern?:string, queries?:({from?:string, id:string, limit?:integer, " ++
+            "offset?:integer, op:\"orient\" | \"files\"" ++
+            " | \"symbols\" | \"body\" | \"occurrences\" " ++
+            "| \"search\" | \"grep\" | \"text\" | \"refer" ++
+            "ences\" | \"definition\", path?:string, " ++
+            "pattern?:string, query?:string, symbol?:string, target?:{first?:integer, " ++
+            "name?:string, path?:string}, text?:string})[], recall?:string, " ++
+            "run?:(string)[], symbol?:string, view?:\"compact\" | \"full\", " ++
+            "watch?:boolean}\nscout returns text (default): string\nscout returns queries " ++
+            "(structured=true: orientation, symbol/pattern shortcut, queries, expand, or " ++
+            "nonempty run): {queries, collection, retention, partial, usage, " ++
+            "investigation?, metadata?}\nscout returns listing (structured=true with " ++
+            "investigation_id and run=json.array{}): {investigation, metadata?}\nscout " ++
+            "returns stopped (structured=true with a watch=false stop (no query " ++
+            "execution)): {text, metadata?}\nscout returns legacy (structured=true: " ++
+            "mode=tree/definitions, external inventory, or legacy " ++
+            "depth/offset/limit/watch controls without symbol/pattern): {path, items, " ++
+            "text, more, scan_partial?, counts?, depth?, mode?, focus?, coverage?, " ++
+            "offset?, limit?, next?, stage?, next_calls?, note?, retrieval?, " ++
+            "admitted_files?, relations?, lsp?, continued?, paths?, inventories?, " ++
+            "metadata?}\nqueries[].status=no_match with partial=true is not absence; " ++
+            "narrow path and rerun. more=true pages via next offset. retention.result_id " ++
+            "plus targets[].id feeds expand; run instead returns investigation.id and " ++
+            "names for session-local recipe reuse with the same roots; handles can " ++
+            "expire.",
+    }});
+}
+
 test "codemode helpers: signature and contract name an unknown tool with the exact discovery text" {
     try expect_cases(&.{
         // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
@@ -2139,6 +2193,36 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
     });
 }
 
+test "codemode helpers: stacks adds no shell rows to the model trace" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var workspace: @import("trace.zig").Workspace = .{ .io = testing.io, .root = root };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const source = try arena.print(
+        "text(select(2, pcall(stacks, 4194304)))\ntext(stacks({d}))",
+        .{std.c.getpid()},
+    );
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .files = workspace.files() },
+    );
+    try testing.expectEqualStrings(
+        "stacks: pid 4194304 is not a running process this agent started\n" ++
+            "Thread_0: main\n  frame 1",
+        result.text,
+    );
+    try testing.expectEqual(3, fake.results.items.len);
+}
+
 test "codemode helpers: stacks of this server's own process reads the stack through bash" {
     // stacks refuses on Windows before it reads a pid.
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
@@ -2230,6 +2314,35 @@ test "codemode helpers: git case 43 reads one private repository through public 
     for ([_]Case{
         .{ .source = "return git()", .text = clean },
         .{ .source = "return git(false)", .text = clean },
+        .{
+            .source = "return select(2, pcall(git, {dir='x'}))",
+            .text = try arena.print(
+                "git status failed in {s}/x (exit 128): not a git repository?",
+                .{root},
+            ),
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {dir='x'}))",
+            .text = try arena.print(
+                "git status failed in {s}/x (exit 128): not a git repository?",
+                .{root},
+            ),
+        },
+        .{
+            .source = "return select(2, pcall(git, {base='x'}))",
+            .text = "no fork point of \"x\" and HEAD (unknown ref?)",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {base='x'}))",
+            .text = "no fork point of \"x\" and HEAD (unknown ref?)",
+        },
+        .{ .source = "return git{symbols='x'}", .text = clean },
+        .{ .source = "return git_data{hunks='x'}.text", .text = clean },
+        .{ .source = "return git_data{log='x'}.text", .text = clean },
+        .{ .source = "return git_data{files='x'}.text", .text = clean },
+        .{ .source = "return git_data{context='x'}.text", .text = clean },
+        .{ .source = "return git_data{audit='x'}.text", .text = clean },
+        .{ .source = "return git_data{symbols='x'}.text", .text = clean },
         .{ .source = "return git{hunks=true,bse='main'}", .text = g4 },
         .{
             .source = "return select(2,pcall(git,{cwd='d',show='HEAD'}))",
@@ -2292,6 +2405,21 @@ test "codemode helpers: git case 43 reads one private repository through public 
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
     }
+}
+
+test "codemode helpers: a Git range needs a separator" {
+    try expect_cases(&.{
+        .{
+            .source = "return select(2, pcall(git, {range='x'}))",
+            .text = "range \"x\": give A..B or A...B",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {range='x'}))",
+            .text = "range \"x\": give A..B or A...B",
+            .calls = "",
+        },
+    });
 }
 
 test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
@@ -2605,7 +2733,8 @@ test "codemode helpers: git and git_data run git through bash" {
             .text = "main @ abc1234, base main (fork abc1234): 0 ahead, 0 behind\nstatus: " ++
                 "0\ndiff (vs fork point): 0 files, +0 -0\ncheck: clean",
             .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
-                "--short HEAD && fork=$(git merge-base 'main' HEAD) && printf " ++
+                "--short HEAD && { fork=$(git merge-base -- 'main' HEAD 2>/dev/null) " ++
+                "|| exit 123; } && printf " ++
                 "'%s\\\\n' \\\"$fork\\\" && git rev-list --left-right --count " ++
                 "'main'...HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git " ++
                 "status --porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && " ++
@@ -2701,8 +2830,15 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
                 "in, limit, k, n",
         },
         .{
+            .source = "return select(2, pcall(search, {zz=1}))",
+            .text = "search: query is required (q= and text= work too); fields: query, q, text, " ++
+                "in, limit, k, n",
+            .calls = "",
+        },
+        .{
             .source = "return select(2, pcall(search, {query='x', zz=1}))",
             .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n",
+            .calls = "",
         },
         .{
             .source = "return select(2, pcall(lessons, 'about'))",
