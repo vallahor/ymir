@@ -129,7 +129,7 @@ pub const Fixture = struct {
         try environ_map.put("YMIR_PROVIDER_FAKE_URL", url);
         fixture.host = try discover.start_host(io, .{
             .server_path = server,
-            .args = &.{ "--project", project_path },
+            .args = &.{ "--project", project_path, "--state", state },
             .environ_map = &environ_map,
             .cwd = fixture.project(),
             .timeout_ms = TIMEOUT_MS,

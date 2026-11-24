@@ -18,17 +18,16 @@ const Client = ymir_client.Client;
 const discover = ymir_client.discover;
 const wire = ymir_client.wire;
 
-pub const USAGE =
-    \\usage: ymir-tui -p PROMPT [--output-format text|json|stream-json] [--mode read-only|ask|auto|full] [--model PROVIDER/ID] [--max-cost USD] [dir]
-    \\  -p PROMPT  the prompt (- = read it from stdin); --print is the same flag
-    \\  --output-format  text: the answer (default); json: one result object; stream-json: one event per line, then the result object
-    \\  --mode  the session's security mode (default: the project's)
-    \\  --model  the model, as provider/id (default: the session's)
-    \\  --max-cost USD  stop the run when it costs this much (exit code 3)
-    \\  dir  the working folder (default: the current folder)
-    \\  exit codes: 0 done, 1 error (the run failed, no host), 2 usage, 3 the cost cap stopped the run
-    \\
-;
+pub const USAGE = "usage: ymir -p PROMPT [--output-format text|json|stream-json] " ++
+    "[--mode read-only|ask|auto|full] [--model PROVIDER/ID] [--max-cost USD] [dir]\n" ++
+    "  -p PROMPT  the prompt (- = read it from stdin); --print is the same flag\n" ++
+    "  --output-format  text: the answer (default); json: one result object; stream-json: " ++
+    "one session API event per line, then the result object\n" ++
+    "  --mode  the session's security mode (default: the project's)\n" ++
+    "  --model  the model, as provider/id (default: the session's)\n" ++
+    "  --max-cost USD  stop the run and its workers when they cost this much (exit code 3)\n" ++
+    "  exit codes: 0 done, 1 error (the run failed, no host), 2 usage, " ++
+    "3 the cost cap stopped the run\n";
 
 /// The exit code of a run.
 pub const Exit = enum(u8) { done = 0, failed = 1, usage = 2, capped = 3 };
@@ -59,7 +58,7 @@ const MESSAGES_PER_PASS_MAX: u32 = 256;
 const PASSES_MAX: u64 = 1 << 40;
 const PATH_BYTES_MAX = 4096;
 const NOTE_BYTES_MAX = 512;
-const NAME = "ymir-tui -p";
+const NAME = "ymir -p";
 const CAP_NOTE = "the one-shot run reached its cost cap (--max-cost)";
 const NOT_ENDED = "the turn did not end";
 const HOST_CLOSED = "the host closed the connection";
@@ -75,7 +74,7 @@ pub const Options = struct {
     /// US$; null: no cap.
     max_cost: ?f64 = null,
     /// The working folder: the session's project holds it.
-    dir: []const u8 = ".",
+    dir: ?[]const u8 = null,
     help: bool = false,
 };
 
@@ -121,16 +120,14 @@ pub fn wanted(args: []const []const u8) bool {
 pub fn parse(args: []const []const u8) ParseError!Options {
     var options: Options = .{};
     var have_prompt = false;
-    var have_dir = false;
     var flags = true;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
         const flag = (if (flags) std.meta.stringToEnum(Flag, arg) else null) orelse {
             if (flags and arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
-            if (have_dir) return error.TwoDirs;
+            if (options.dir != null) return error.TwoDirs;
             options.dir = arg;
-            have_dir = true;
             continue;
         };
         switch (flag) {
@@ -233,9 +230,10 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
         return @backingInt(Exit.usage);
     }
     var dir_buffer: [PATH_BYTES_MAX]u8 = undefined;
-    const dir = discover.real_folder(io, options.dir, &dir_buffer) catch |err| {
+    const folder = options.dir orelse ".";
+    const dir = discover.real_folder(io, folder, &dir_buffer) catch |err| {
         var text_buffer: [PATH_BYTES_MAX + 64]u8 = undefined;
-        const folder_text = discover.folder_error_text(&text_buffer, options.dir, err);
+        const folder_text = discover.folder_error_text(&text_buffer, folder, err);
         return fail(err_out, "{s}\n", .{folder_text});
     };
 
@@ -253,6 +251,7 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     var client: Client = try .init(init.gpa, io, .{ .name = "ymir-tui" });
     defer client.deinit();
     _ = discover.connect_or_start(&client, io, socket_path, .{
+        .environ_map = init.environ_map,
         .server_path = server_path,
         .args = &.{ "--project", dir },
     }) catch |err| return fail(err_out, "no host at {s}: {t}\n", .{ socket_path, err });
@@ -260,7 +259,22 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     defer arena_state.deinit();
     _ = client.handshake(arena_state.allocator()) catch |err|
         return @backingInt(try call_failed(&client, err_out, "initialize", err));
-    const exit = try run(init.gpa, &client, options, dir, out, err_out);
+    // The host resolves root to its project. An absent cwd starts the runner at that root.
+    const cwd: ?[]const u8 = if (options.dir != null) dir else blk: {
+        var settings = try @import("state_store").Persistence.open(
+            init.gpa,
+            io,
+            init.environ_map,
+            false,
+        );
+        defer settings.close(io);
+        break :blk switch (settings.state.settings.start_at) {
+            .launch => dir,
+            .git_root => null,
+        };
+    };
+    const project: wire.SessionCreateParams = .{ .root = dir, .cwd = cwd };
+    const exit = try run(init.gpa, &client, options, project, out, err_out);
     try out.flush();
     try err_out.flush();
     return @backingInt(exit);
@@ -505,7 +519,7 @@ pub fn run(
     gpa: Allocator,
     client: *Client,
     options: Options,
-    root: []const u8,
+    project: wire.SessionCreateParams,
     out: *Writer,
     err_out: *Writer,
 ) !Exit {
@@ -516,7 +530,7 @@ pub fn run(
     var pass_state: std.heap.ArenaAllocator = .init(gpa);
     defer pass_state.deinit();
 
-    const created = client.call(arena, .@"session/create", .{ .root = root }) catch |err|
+    const created = client.call(arena, .@"session/create", project) catch |err|
         return call_failed(client, err_out, "session/create", err);
     const session = created.session.id;
     _ = client.subscribe(arena, .{ .session = session, .snapshot = .none }) catch |err|
@@ -874,7 +888,7 @@ test "oneshot: a run with no ended turn has an empty status and the error that s
     ;
     try expect_output(.text, null, events,
         \\--
-        \\ymir-tui -p: the turn did not end
+        \\ymir -p: the turn did not end
         \\
     );
     try expect_output(.json, null, events,
@@ -899,7 +913,7 @@ test "oneshot: a run that --max-cost stops has the cap note: with the costs on s
     try expect_output(.text, 1.0, events,
         \\half
         \\--
-        \\ymir-tui -p: the one-shot run reached its cost cap (--max-cost) ($1.5000 of $1.0000)
+        \\ymir -p: the one-shot run reached its cost cap (--max-cost) ($1.5000 of $1.0000)
         \\
     );
     try expect_output(.json, 1.0, events,
@@ -974,7 +988,7 @@ test "oneshot: an interrupted turn with no error text is an error with no error 
     try expect_output(.text, null, events,
         \\half
         \\--
-        \\ymir-tui -p: the turn ended interrupted
+        \\ymir -p: the turn ended interrupted
         \\
     );
     try expect_output(.json, null, events,

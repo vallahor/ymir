@@ -323,6 +323,7 @@ pub const ProjectSessionsResult = struct {
 
 /// `project` (an id) or `root` (an absolute folder) names the project.
 pub const SessionCreateParams = struct {
+    cwd: ?[]const u8 = null,
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
     title: ?[]const u8 = null,

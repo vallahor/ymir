@@ -53,7 +53,8 @@ fn run_in(fixture: *const Fixture, options: oneshot.Options) !Ran {
     defer out.deinit();
     var err: std.Io.Writer.Allocating = .init(gpa);
     defer err.deinit();
-    const exit = try oneshot.run(gpa, &client, options, fixture.project(), &out.writer, &err.writer);
+    const params: ymir_client.wire.SessionCreateParams = .{ .root = fixture.project() };
+    const exit = try oneshot.run(gpa, &client, options, params, &out.writer, &err.writer);
     const out_bytes = try out.toOwnedSlice();
     errdefer gpa.free(out_bytes);
     return .{ .exit = exit, .out = out_bytes, .err = try err.toOwnedSlice() };
@@ -167,7 +168,7 @@ test "oneshot: a turn that fails exits 1 with the provider's error on stderr" {
     var text = try run_alone(&.{ "--replay", replay.path() }, .{ .prompt = "hello" });
     defer text.deinit();
     try testing.expectEqual(Exit.failed, text.exit);
-    try testing.expect(std.mem.startsWith(u8, text.err, "ymir-tui -p: "));
+    try testing.expect(std.mem.startsWith(u8, text.err, "ymir -p: "));
     try testing.expect(std.mem.find(u8, text.err, "boom") != null);
 
     var json = try run_alone(&.{ "--replay", replay.path() }, .{ .prompt = "hello", .format = .json });
@@ -315,6 +316,67 @@ test "oneshot: ymir-tui -p - reads the prompt on stdin, finds the host of its st
     try testing.expectEqualStrings("t t t \n", out);
 }
 
+test "oneshot start folder: print uses the launch folder" {
+    try expect_start_folder(.launch);
+}
+
+test "oneshot start folder: print uses the selected git root" {
+    try expect_start_folder(.git_root);
+}
+
+test "oneshot start folder: an explicit dot wins over git root" {
+    try expect_start_folder(.explicit);
+}
+
+const FolderCase = enum { launch, git_root, explicit };
+
+fn expect_start_folder(case: FolderCase) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = .{ .capture_body = true };
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "ok" });
+    const cwd = std.Io.Dir.cwd();
+    const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+    const sub = try std.fs.path.join(arena, &.{ project, "sub" });
+    try cwd.createDir(io, sub, .default_dir);
+    const state_file = try std.fs.path.join(arena, &.{ fixture.state_dir(), "state.json" });
+    try cwd.writeFile(io, .{
+        .sub_path = state_file,
+        .data = switch (case) {
+            .launch => "{\"version\":1,\"settings\":{\"start_at\":\"launch\"}}",
+            .git_root, .explicit => "{\"version\":1,\"settings\":{\"start_at\":\"git_root\"}}",
+        },
+    });
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", try std.fs.path.join(arena, &.{ fixture.root(), "h" }));
+    try env.put("YMIR_STATE_DIR", fixture.state_dir());
+    try env.put("TMPDIR", fixture.root());
+    try env.put("PATH", "/usr/bin:/bin");
+    const args: []const []const u8 = &.{ fixture.server_path(), "-p", "hello", "." };
+    const result = try std.process.run(arena, io, .{
+        .argv = if (case == .explicit) args else args[0..3],
+        .cwd = .{ .path = sub },
+        .environ_map = &env,
+        .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    });
+    if (!result.term.success()) std.log.err("print: {s}", .{result.stderr});
+    try testing.expect(result.term.success());
+    const body_path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
+    const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
+    const folder = if (case == .git_root) project else sub;
+    const working = try arena.print("Working directory: {s}\\n", .{folder});
+    try testing.expect(std.mem.find(u8, body, working) != null);
+    const root_line = try arena.print(
+        "Project root: {s} (relative paths start at the working directory)",
+        .{project},
+    );
+    try testing.expectEqual(case != .git_root, std.mem.find(u8, body, root_line) != null);
+}
+
 test "oneshot: the command line" {
     try testing.expect(oneshot.wanted(&.{ "-p", "hi" }));
     try testing.expect(oneshot.wanted(&.{ "--mode", "ask", "--print", "hi" }));
@@ -327,17 +389,18 @@ test "oneshot: the command line" {
     try testing.expectEqual(@as(?oneshot.Mode, .@"read-only"), options.mode);
     try testing.expectEqualStrings("fake/m", options.model.?);
     try testing.expectEqual(@as(?f64, 0.5), options.max_cost);
-    try testing.expectEqualStrings("work", options.dir);
+    try testing.expectEqualStrings("work", options.dir.?);
 
     const defaults = try oneshot.parse(&.{ "-p", "hi" });
     try testing.expectEqual(oneshot.OutputFormat.text, defaults.format);
     try testing.expectEqual(null, defaults.mode);
     try testing.expectEqual(null, defaults.model);
     try testing.expectEqual(null, defaults.max_cost);
-    try testing.expectEqualStrings(".", defaults.dir);
+    try testing.expectEqual(null, defaults.dir);
     try testing.expect((try oneshot.parse(&.{"--help"})).help);
     // After `--` a word that starts with a dash is the dir.
-    try testing.expectEqualStrings("-dir", (try oneshot.parse(&.{ "-p", "hi", "--", "-dir" })).dir);
+    const escaped = try oneshot.parse(&.{ "-p", "hi", "--", "-dir" });
+    try testing.expectEqualStrings("-dir", escaped.dir.?);
 
     try testing.expectError(error.MissingValue, oneshot.parse(&.{"-p"}));
     try testing.expectError(error.TwoPrompts, oneshot.parse(&.{ "-p", "a", "--print", "b" }));

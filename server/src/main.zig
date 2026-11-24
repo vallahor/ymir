@@ -4,6 +4,7 @@ const ymir_server = @import("ymir_server");
 
 const USAGE =
     \\usage: ymir-server [--version]
+    \\       ymir-server -p PROMPT [OPTIONS] [DIR]
     \\       ymir-server script FILE [ARG...]
     \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
     \\       ymir-server provider-check FILE [--model M]
@@ -72,6 +73,9 @@ pub fn main(os_init: std.process.Init) !u8 {
         if (code != 0 or args.len == 3) return code;
         first = 3;
         command = if (args.len > first) std.meta.stringToEnum(Command, args[first]) else null;
+    }
+    if (command == null and @import("oneshot").wanted(args[first..])) {
+        return @import("oneshot").main_run(init, args[first..]);
     }
     if (command == null or command == .@"--trust" or command == .@"--trust-save" or
         (command == .@"--version" and args.len != first + 1))
