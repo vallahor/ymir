@@ -1323,9 +1323,11 @@ test "harness: a script's grep, find or ls past the cap ends with the cut marker
         try testing.expect(whole.len > at);
         // A head cut inside a line gets a line end of its own.
         try testing.expect(std.mem.startsWith(u8, whole, got.text[0 .. at - 1]));
-        // A direct call is not cut here.
+        // A direct call keeps the head and ends with the cut line, not the script marker.
         const direct = fixture.harness.run(arena, call.kind, call.args, false, stop, .direct);
         try testing.expect(std.mem.find(u8, direct.text, mark) == null);
+        try testing.expect(direct.text.len < 50 * 1024 + 300);
+        try testing.expect(std.mem.endsWith(u8, direct.text, " — read/grep it]\n"));
     }
     // A text within the cap stays whole.
     const small_args = "{\"path\":\"many\",\"limit\":3}";
@@ -1559,19 +1561,20 @@ test "harness: grep names the regex syntax it refuses with the pattern and the r
         );
         try testing.expect(got.failed);
         try testing.expectStringStartsWith(got.text, unsupported ++ "\"aaaa");
-        // A script's call is cut here; a direct call is cut later, by the tool's cap.
+        // Both calls are cut here: the spill file keeps the whole refusal.
         const note = "whole output: ";
-        const whole = if (std.mem.find(u8, got.text, note)) |found| whole: {
-            try testing.expectEqual(bash_module.Presentation.script, presentation);
-            const at = found + note.len;
-            const path_end = std.mem.findScalarPos(u8, got.text, at, ';').?;
-            break :whole try Io.Dir.cwd().readFileAlloc(
-                testing.io,
-                got.text[at..path_end],
-                arena,
-                .limited(1 << 18),
-            );
-        } else got.text;
+        const at = (std.mem.find(u8, got.text, note) orelse
+            return error.TestUnexpectedResult) + note.len;
+        const path_end = switch (presentation) {
+            .script => std.mem.findPos(u8, got.text, at, "; read that file").?,
+            else => std.mem.findPos(u8, got.text, at, " — read/grep it]\n").?,
+        };
+        const whole = try Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            got.text[at..path_end],
+            arena,
+            .limited(1 << 18),
+        );
         try testing.expectStringStartsWith(whole, unsupported ++ "\"aaaa");
         try testing.expectStringEndsWith(whole, "\": too many classes and escapes" ++ rewrite);
     }
@@ -2171,7 +2174,7 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     try testing.expectEqual(0, failed);
 }
 
-test "harness: a script's grep past the cap names its spill file; a read stops at the read cap" {
+test "harness: a grep past the cap names its spill file; a read stops at the read cap" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2179,22 +2182,20 @@ test "harness: a script's grep past the cap names its spill file; a read stops a
     var big: std.Io.Writer.Allocating = .init(arena);
     for (1..5001) |line| try big.writer.print("{d:0>9}\n", .{line});
     try put_file(fixture.root, "big.txt", big.written());
-    const grep = fixture.harness.run(
-        arena,
-        .grep,
-        "{\"pattern\":\"0\",\"path\":\"big.txt\",\"limit\":10000}",
-        false,
-        &fixture.no_stop,
-        .script,
-    );
-    try testing.expect(!grep.failed);
-    try testing.expect(grep.text.len < cap_module.CAP + 300);
-    const end = "; read that file, not this text]\n";
-    try testing.expect(std.mem.endsWith(u8, grep.text, end));
-    const named = std.mem.findLast(u8, grep.text, "whole output: ").?;
-    const spill = grep.text[named + "whole output: ".len .. grep.text.len - end.len];
-    const whole = try Io.Dir.cwd().readFileAlloc(testing.io, spill, arena, .unlimited);
-    try testing.expect(std.mem.count(u8, whole, "\n") >= 5000);
+    const args = "{\"pattern\":\"0\",\"path\":\"big.txt\",\"limit\":10000}";
+    const ends = [_][]const u8{ " — read/grep it]\n", "; read that file, not this text]\n" };
+    for ([_]bash_module.Presentation{ .direct, .script }, ends) |presentation, end| {
+        const grep = fixture.harness.run(arena, .grep, args, false, &fixture.no_stop, presentation);
+        try testing.expect(!grep.failed);
+        try testing.expect(grep.text.len < cap_module.CAP + 300);
+        try testing.expect(std.mem.endsWith(u8, grep.text, end));
+        const named = std.mem.findLast(u8, grep.text, "whole output: ").?;
+        const spill = grep.text[named + "whole output: ".len .. grep.text.len - end.len];
+        const whole = try Io.Dir.cwd().readFileAlloc(testing.io, spill, arena, .unlimited);
+        try testing.expect(std.mem.count(u8, whole, "\n") >= 5000);
+        // The head only: the kept text is the start of the whole text.
+        try testing.expect(std.mem.startsWith(u8, whole, grep.text[0..named][0..1000]));
+    }
     const read = fixture.harness.run(
         arena,
         .read,
