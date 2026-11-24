@@ -1360,7 +1360,23 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
     }
     const named = try check_named(ev, helper, input, ev.builtin_lua);
+    if (helper == .transcript) try transcript_limit(ev, named);
     return value.table_value(named);
+}
+
+/// transcript's row count is `last or limit`: a number or a numeric string, else the arithmetic
+/// error that `limit + 1` gives. A false last or limit is no value.
+fn transcript_limit(ev: *Eval, t: TableId) LuaFailure!void {
+    if (!value.truthy(get(ev, t, "last"))) try put(ev, t, "last", NIL);
+    if (!value.truthy(get(ev, t, "limit"))) try put(ev, t, "limit", NIL);
+    const key = if (get(ev, t, "last").kind == .nil) "limit" else "last";
+    const given = get(ev, t, key);
+    if (given.kind == .nil) return;
+    const number = value.to_number(&ev.o, given) orelse return eval.throw(ev, try ev.arena.print(
+        "attempt to perform arithmetic on a {s} value (local 'limit')",
+        .{value.type_name(given)},
+    ));
+    try put(ev, t, key, if (number.kind == .float) num_value(number.u.f) else number);
 }
 
 const DB_NEEDS_SQL = "db: sql is required (one SELECT, or schema=true); " ++
@@ -3542,11 +3558,11 @@ fn lua_runner(
         try strings_into(ev, &items, if (list.kind == .nil) a else list);
         try strings_into(ev, &names, get(ev, checked, "names"));
         seconds = get(ev, checked, "seconds");
-    } else if (a.kind != .nil) {
-        return c.failf(
-            "{s}: a {s} name or a table of fields; fields: {s}",
-            .{ c.name(), list_key, FIELD_TEXT.get(c.helper) },
-        );
+    } else if (value.truthy(a)) {
+        return eval.throw(ev, try ev.arena.print(
+            "attempt to index a {s} value (local 'a')",
+            .{value.type_name(a)},
+        ));
     }
     const result = try run_runner(c, kind, items.items, names.items, seconds);
     return lib.ret1(ev, text_result(ev, result));
@@ -4091,17 +4107,23 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     const c: Call = .of(ev, f);
     const given = lib.arg(args, 0);
     const t = if (given.kind == .nil) try new_table(ev) else try c.named(given);
-    const seconds = get(ev, t, "seconds");
-    if (seconds.kind != .nil and number_of(seconds) == null) return c.fail(
-        "gate: seconds is a number of seconds",
-    );
+    // A false seconds or wait is no value, as `a.seconds or 600` takes it.
+    const seconds = truthy_or_nil(get(ev, t, "seconds"));
     c.context.checks = try c.context.checks.reread(ev.arena);
-    const wait = number_of(either(get(ev, t, "wait"), value.int_value(GATE_WAIT_SECONDS))) orelse
-        return c.fail("gate: wait is a number of seconds (150)");
+    const wait_given = either(get(ev, t, "wait"), value.int_value(GATE_WAIT_SECONDS));
+    const wait: ?f64 = if (value.to_number(&ev.o, wait_given)) |n| number_of(n) else null;
     const list = try gate_list(c, seconds);
     if (list.len == 0) return c.fail(NO_GATE);
     const job = get(ev, t, "job");
-    if (value.truthy(job)) return gate_job(c, job, wait, list, 0);
+    if (value.truthy(job)) return gate_job(c, job, wait orelse
+        return wait_error(c, wait_given), list, 0);
+    // A command step adds its seconds to the job's limit: they must be a number.
+    if (seconds.kind != .nil and value.to_number(&ev.o, seconds) == null) {
+        for (list) |s| if (s.runner == null) return eval.throw(
+            ev,
+            "attempt to perform arithmetic on a non-number value (field 'seconds')",
+        );
+    }
     var limit: i64 = 0;
     for (list) |s| limit +|= s.seconds;
     if (c.context.log_dir.len == 0) {
@@ -4117,7 +4139,20 @@ fn lua_gate(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         "gate: the background job did not start: {s}",
         .{try text_of(ev, try get_field(ev, b, "text"))},
     );
-    return gate_job(c, id, wait, list, 1);
+    return gate_job(c, id, wait orelse return wait_error(c, wait_given), list, 1);
+}
+
+/// gate's error when wait is no number: the job polls with math.min(wait, 120).
+fn wait_error(c: Call, wait: Value) LuaFailure![]const Value {
+    return eval.throw(c.ev, try c.ev.arena.print(
+        "bad argument #1 to 'min' (number expected, got {s})",
+        .{value.type_name(wait)},
+    ));
+}
+
+/// The value, or nil when it is false.
+fn truthy_or_nil(v: Value) Value {
+    return if (value.truthy(v)) v else NIL;
 }
 
 /// A gate command that is not a runner (a build): longer than bash's default.
@@ -4165,7 +4200,14 @@ fn num_value(x: f64) Value {
 /// a shell command named by its program (or a shell's script).
 fn gate_list(c: Call, seconds: Value) LuaFailure![]const GateStep {
     const ev = c.ev;
-    const given: ?i64 = if (number_of(seconds)) |s| @intFromFloat(@ceil(@max(s, 0))) else null;
+    // A command takes seconds as tonumber does; a runner takes a number's whole part when it is
+    // positive, else its own timeout.
+    const number = value.to_number(&ev.o, seconds) orelse NIL;
+    const given: ?i64 = if (number_of(number)) |s| @intFromFloat(@ceil(@max(s, 0))) else null;
+    const runner_given: ?i64 = if (number_of(seconds)) |s|
+        (if (s >= 1) @as(i64, @intFromFloat(@trunc(s))) else null)
+    else
+        null;
     var list: std.ArrayList(GateStep) = .empty;
     for (c.context.checks.gate) |g| {
         if (std.meta.stringToEnum(checks_config.Kind, g)) |kind| {
@@ -4185,7 +4227,7 @@ fn gate_list(c: Call, seconds: Value) LuaFailure![]const GateStep {
                     .name = g,
                     .command = try checks_config.words(ev.arena, r, &.{}, &.{}),
                     .runner = kind,
-                    .seconds = given orelse default_s,
+                    .seconds = runner_given orelse default_s,
                 },
             );
             continue;
