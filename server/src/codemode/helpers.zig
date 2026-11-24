@@ -5873,23 +5873,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     var source: []const u8 = undefined;
     if (rev.kind == .string) {
         const r = try quote(arena, value.as_str(&ev.o, rev));
-        const dir_text = if (dir.kind == .string) value.as_str(&ev.o, dir) else ".";
-        const location = if (std.fs.path.isAbsolute(dir_text))
-            try quote(arena, dir_text)
-        else if (dir.kind == .string)
-            try arena.print("\"$PWD\"/{s}", .{try quote(arena, dir_text)})
-        else
-            "\"$PWD\"";
-        try command.print(
-            arena,
-            "why=$(LC_ALL=C {s} rev-parse --git-dir 2>&1)" ++
-                " || {{ code=$?; case \"$why\" in " ++
-                "*'No such file or directory'|*'not a git repository'*)" ++
-                " printf 'git status failed in %s (exit %s): not a git repository?'" ++
-                " {s} \"$code\"; exit 121;;" ++
-                " *) printf '%s' \"$why\"; exit \"$code\";; esac; }}; ",
-            .{ g, location },
-        );
+        try command.appendSlice(arena, try git_directory_check(ev, dir, g));
         try command.print(
             arena,
             "commit=$({s} rev-parse --verify --quiet --end-of-options" ++
@@ -5919,17 +5903,21 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         try command.print(arena, "{s} diff --stat {s}{s}", .{ g, r, scope.items });
         source = r;
         patch_of = try arena.print("{s} diff -U{d} {s}{s}", .{ g, context, r, scope.items });
-    } else return git_worktree(
-        arena,
-        g,
-        scope.items,
-        if (base.kind == .string) value.as_str(&ev.o, base) else null,
-        log + @as(i64, @intFromBool(c.helper == .git_data or files)),
-        context,
-        hunks,
-        files,
-        symbols,
-    );
+    } else {
+        const worktree = try git_worktree(
+            arena,
+            g,
+            scope.items,
+            if (base.kind == .string) value.as_str(&ev.o, base) else null,
+            log + @as(i64, @intFromBool(c.helper == .git_data or files)),
+            context,
+            hunks,
+            files,
+            symbols,
+        );
+        if (dir.kind != .string) return worktree;
+        return std.mem.concat(arena, u8, &.{ try git_directory_check(ev, dir, g), worktree });
+    }
     if (c.helper == .git_data or files) {
         try git_history_records(arena, &command, .{
             .git = g,
@@ -5962,6 +5950,26 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     }
     if (hunks) try command.print(arena, " && {s} | head -n 2000", .{patch_of});
     return command.items;
+}
+
+fn git_directory_check(ev: *Eval, dir: Value, g: []const u8) Allocator.Error![]const u8 {
+    const arena = ev.arena;
+    const dir_text = if (dir.kind == .string) value.as_str(&ev.o, dir) else ".";
+    const location = if (std.fs.path.isAbsolute(dir_text))
+        try quote(arena, dir_text)
+    else if (dir.kind == .string)
+        try arena.print("\"$PWD\"/{s}", .{try quote(arena, dir_text)})
+    else
+        "\"$PWD\"";
+    return arena.print(
+        "why=$(LC_ALL=C {s} rev-parse --git-dir 2>&1)" ++
+            " || {{ code=$?; case \"$why\" in " ++
+            "*'No such file or directory'|*'not a git repository'*)" ++
+            " printf 'git status failed in %s (exit %s): not a git repository?'" ++
+            " {s} \"$code\"; exit 121;;" ++
+            " *) printf '%s' \"$why\"; exit \"$code\";; esac; }}; ",
+        .{ g, location },
+    );
 }
 
 fn git_append_symbol_patch(
@@ -6151,17 +6159,15 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
                 try json.encode(ev, &.{base}),
             });
         }
-        if (get(ev, t, "rev").kind == .string) switch (exit.u.i) {
-            121 => if (std.mem.startsWith(u8, output, "git status failed in ")) {
-                return c.fail(std.mem.trimEnd(u8, output, "\r\n"));
-            },
-            122 => if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
-                return c.failf("unknown commit {s}", .{
-                    try json.encode(ev, &.{get(ev, t, "rev")}),
-                });
-            },
-            else => {},
-        };
+        if (exit.u.i == 121 and std.mem.startsWith(u8, output, "git status failed in ")) {
+            return c.fail(std.mem.trimEnd(u8, output, "\r\n"));
+        }
+        const rev = get(ev, t, "rev");
+        if (exit.u.i == 122 and rev.kind == .string) {
+            if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
+                return c.failf("unknown commit {s}", .{try json.encode(ev, &.{rev})});
+            }
+        }
         return c.failf("{s}: {s}", .{ c.name(), output });
     }
     if (value.truthy(try get_field(ev, r, "truncated"))) {

@@ -2297,7 +2297,19 @@ test "codemode helpers: git case 43 reads one private repository through public 
     var fake: Fake = .{ .arena = arena, .git_root = root };
     for ([_]Case{
         .{ .source = "return git()", .text = clean },
-        .{ .source = "return git(false)", .text = clean },
+        .{ .source = "return git(false)", .text = clean },        .{
+            .source = "return select(2, pcall(git, {dir='x'}))",
+            .text = try arena.print(
+                "git status failed in {s}/x (exit 128): not a git repository?",
+                .{root},
+            ),
+        },        .{
+            .source = "return select(2, pcall(git_data, {dir='x'}))",
+            .text = try arena.print(
+                "git status failed in {s}/x (exit 128): not a git repository?",
+                .{root},
+            ),
+        },
         .{
             .source = "return select(2, pcall(git, {base='x'}))",
             .text = "no fork point of \"x\" and HEAD (unknown ref?)",
