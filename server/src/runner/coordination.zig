@@ -57,8 +57,8 @@ ask_card: ?*ask_card_module.Card = null,
 backlog_project: []const u8 = "",
 /// The risk review settings of a worker's done{}; off: no review.
 risk: risk_review.Settings = .{},
-/// The worker's agent: with `review_model` unset, its model and the models it lists pick
-/// the reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
+/// The worker's agent: with `review_model` unset and no reviewer route, its model is the
+/// reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
 agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
 
@@ -2494,17 +2494,10 @@ fn risk_classify(
         coordination.risk,
         report,
     ) orelse return "";
-    if (found.model.len == 0) if (coordination.agent) |agent| {
-        const models = try agent.models(arena);
-        const names = try arena.alloc([]const u8, models.len);
-        for (models, names) |model, *name| name.* = try arena.print(
-            "{s}/{s}",
-            .{ model.provider, model.id },
-        );
-        const choice = risk_review.reviewer_model(try agent.selected(arena), names);
-        found.model = choice.model;
-        found.same_model = choice.same;
-    };
+    if (found.model.len == 0) {
+        const own = if (coordination.agent) |agent| try agent.selected(arena) else "";
+        found.model = risk_review.reviewer_model(coordination.coordinator.reviewer_route, own);
+    }
     return found.encode(arena);
 }
 

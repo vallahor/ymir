@@ -570,22 +570,21 @@ the end (`server/src/workers/risk_review.zig`).
   pending.
 - The scheduler's `NoticeHook` holds the end notice of a done run whose review is pending or running. The host's
   loop then starts the reviewer: a read-only, temporary `reviewer` child of the worker in its checkout, on
-  `review_model`. Unset, the reviewer takes the next model of the worker's provider after the worker's own in the
-  agent's model list, wrapping around; when the provider lists no other model it takes the worker's own, and the
-  notice says so. Its brief names the reasons and the reviewed range `git diff FORK HEAD`, with HEAD read again
-  when the reviewer starts. Its usage counts in the worker's subtree; its own end mail is marked read.
-- The host reads the checkout's HEAD (and the `--stat` of a moved head) on its pool, never on its loop: at most 4
-  reads run at once per project (`HEAD_READS_MAX`). A review whose read runs, or waits for a free read, stays
-  pending; the read's end moves it on at once. A slow git delays only its own review, never a reply.
+  `review_model`. Unset, the reviewer takes the model of the Workers' reviewer route (`YMIR_WORKERS`) when it is
+  not a Claude model, else the worker's own model. Its brief names the reasons and the reviewed range
+  `git diff FORK HEAD`, with the HEAD of `done{}`. Its usage counts in the worker's subtree; its own end mail is
+  marked read.
+- The host reads the checkout's HEAD on its pool when the review ends, never on its loop: at most 4 reads run at
+  once per project (`HEAD_READS_MAX`). A review whose read runs, or waits for a free read, stays held; the read's
+  end moves it on at once. A slow git delays only its own review, never a reply.
 - The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
   answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
   is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
-  "Risk review (reasons) by model:" (", round N of 3" from the second round) and the verdict after the
-  "Result:" line, before the answer. The cleanup ask names the reviewed head.
-- When the head of the checkout moved while the reviewer ran, the verdict covers an older head: the review is
-  pending again and the next round starts on the new head, at most 3 rounds (`ROUNDS_MAX`). A head that moved after
-  the last round adds "Risk review covers OLD; the branch moved to NEW after it: review again before merging"
-  (8 hex digits each), and the notice is urgent.
+  "Risk review (reasons) by model:" and the verdict after the "Result:" line, before the answer. The cleanup ask
+  names the reviewed head.
+- One review covers the head of `done{}`. When the head of the checkout moved after it, the notice adds
+  "Risk review covers OLD; the branch moved to NEW after it: review again before merging" (8 hex digits each), and
+  the notice is urgent.
 - While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
   A `wait{}` with ids ends only when the held notice goes, and returns the verdict with the end notice. A resume
   of the worker clears the review: its next `done{}` classifies again. A cancel of the worker while its notice is
@@ -603,8 +602,8 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
 `server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
 `server/src/workers/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
-`server/src/workers/risk_review.zig` "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own",
-`server/src/workers/risk_review.zig` "risk review: a head that moves during a round starts the next one; after the last the notice says review again",
+`server/src/workers/risk_review.zig` "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the worker's own",
+`server/src/workers/risk_review.zig` "risk review: a head that moves during the review: the notice says review again and is urgent",
 `server/src/workers/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
 `server/src/runner/coordination.zig` "risk review: wait{} on a held worker ends only at the release and gives the verdict" and
 `server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
