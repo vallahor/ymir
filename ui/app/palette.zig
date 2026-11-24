@@ -155,6 +155,7 @@ pub const Action = union(enum) {
     compact,
     copy_session_path,
     manage_skills,
+    skills_menu,
 };
 
 pub const Row = struct {
@@ -483,7 +484,7 @@ pub const Palette = struct {
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
-            .toggle_changes, .compact, .copy_session_path, .manage_skills => null,
+            .toggle_changes, .compact, .copy_session_path, .manage_skills, .skills_menu => null,
         };
     }
 
@@ -745,6 +746,12 @@ pub const Palette = struct {
             // The filter line is the typed value.
             .edit => return buffer[0..0],
             .command => {
+                if (!palette.skill_rows) for (palette.entries.items) |entry| {
+                    if (entry.kind != .skill) continue;
+                    buffer[count] = .{ .label = "Skills…", .action = .skills_menu };
+                    count += 1;
+                    break;
+                };
                 if (palette.can_install_skills) {
                     buffer[count] = .{ .label = "Manage skills…", .action = .manage_skills };
                     count += 1;
@@ -988,6 +995,10 @@ pub const Palette = struct {
             .models => {
                 palette.open_models();
                 return null;
+            },
+            .skills_menu => {
+                palette.close();
+                return action;
             },
             .page, .toggle_changes, .compact, .copy_session_path, .manage_skills => {
                 palette.close();

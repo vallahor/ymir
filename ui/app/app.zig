@@ -1913,7 +1913,8 @@ pub const App = struct {
                 app.focus = .composer;
             },
             .settings, .themes, .grammars, .open, .chosen, .models, .page => unreachable,
-            .toggle_changes, .compact, .copy_session_path, .manage_skills => unreachable,
+            .toggle_changes, .compact, .copy_session_path => unreachable,
+            .manage_skills, .skills_menu => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
     }
@@ -2120,6 +2121,11 @@ pub const App = struct {
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
             .page => |page| app.show_settings_window(ctx, page),
             .manage_skills => app.show_settings_window(ctx, .skills),
+            .skills_menu => {
+                app.skills.open();
+                app.focus = .composer;
+                ctx.refresh(@src());
+            },
             .toggle_changes => app.toggle_changes(ctx),
             .copy_session_path => if (app.session_path_len > 0) {
                 try ctx.copy(app.session_path[0..app.session_path_len]);
