@@ -26,6 +26,7 @@ const progress = @import("progress.zig");
 const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
+const planner = @import("planner.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -155,15 +156,25 @@ const ANSWER_KEPT_BYTES_MAX = sources.REPORT_BYTES_MAX;
 /// The head of the mail that tells a parent a limit decision or a failed limit call.
 pub const LIMIT_PREFIX = "[ymir limit] ";
 
+/// What a parent reads when review run `{s}` ended without its verdict: its report is not
+/// an approval.
+pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without a " ++
+    "kind=review entry, so its report is not an approval. Resume the reviewer to record its " ++
+    "verdict: tools.worker{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
+    "A verdict you record yourself must come from your own review of the diff; it shows as " ++
+    "recorded by you.";
+
 /// The end notice the parent reads (04 §2.4). Readers match the prefix `[ymir_worker ` and
 /// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
 /// `subtree`: the totals of the run and every run under it; the token count and the
-/// subtree cost come from them, the own cost from the run.
+/// subtree cost come from them, the own cost from the run. `unjudged`: a review run ended
+/// without its verdict.
 pub fn end_text(
     gpa: std.mem.Allocator,
     run: *const Run,
     subtree: run_module.Usage,
     answer: []const u8,
+    unjudged: bool,
     config: actor_module.Config,
 ) error{OutOfMemory}![]u8 {
     var review_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -175,7 +186,7 @@ pub fn end_text(
         std.json.parseFromSliceLeaky(red_green.Report, review_arena.allocator(), run.report_red_green, .{ .ignore_unknown_fields = true }) catch null
     else
         null;
-    end_text_write(&out.writer, run, subtree, answer, review, evidence, config) catch
+    end_text_write(&out.writer, run, subtree, answer, review, evidence, unjudged, config) catch
         return error.OutOfMemory;
     return out.toOwnedSlice();
 }
@@ -187,6 +198,7 @@ fn end_text_write(
     answer: []const u8,
     review: []const u8,
     evidence: ?red_green.Report,
+    unjudged: bool,
     config: actor_module.Config,
 ) std.Io.Writer.Error!void {
     const head = switch (run.state) {
@@ -208,6 +220,7 @@ fn end_text_write(
         const n = run.retries.counts[@backingInt(run.cause)];
         if (n > 0) try w.print(", {d} automatic retr{s} spent", .{ n, if (n == 1) "y" else "ies" });
     }
+    if (unjudged) try w.print("\n" ++ NO_VERDICT_TEXT, .{run.id});
     if (run.state == .died) switch (run.restart) {
         .temporary => try w.writeAll("\n\nIt was temporary: not restarted."),
         .transient => try w.print(
@@ -823,26 +836,39 @@ fn status_refresh(scheduler: *Scheduler, index: u32) void {
 
 const STATUS_EVENT_BYTES_MAX = 256;
 
-/// The plan progress of `run`'s end notice, in `arena`; empty: none, or planner.db does not
-/// read (the notice goes without it).
-fn progress_of(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) []const u8 {
+/// What planner.db adds to an end notice: the plan progress (empty: none) and whether a
+/// review run ended without its verdict.
+const PlanFacts = struct { progress: []const u8 = "", unjudged: bool = false };
+
+/// The plan facts of `run`'s end notice, in `arena`; none when planner.db does not read
+/// (the notice goes without them, and makes no claim about a verdict).
+fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) PlanFacts {
     const root = scheduler.options.state_root;
-    if (root.len == 0) return "";
-    const file = std.fs.path.join(arena, &.{ root, "planner.db" }) catch return "";
-    const path = arena.dupeSentinel(u8, file, 0) catch return "";
+    if (root.len == 0) return .{};
+    const file = std.fs.path.join(arena, &.{ root, "planner.db" }) catch return .{};
+    const path = arena.dupeSentinel(u8, file, 0) catch return .{};
     var refusal: store.Refusal = .{};
     var db = store.open(.planner, path, .read_only, &refusal) catch |err| switch (err) {
-        error.CantOpen => return "",
+        error.CantOpen => return .{},
         else => {
             std.log.warn("workers: planner.db did not open for {s}: {t}", .{ run.id, err });
-            return "";
+            return .{};
         },
     };
     defer db.close();
-    return progress.terminal_text(arena, db, run) catch |err| {
+    var facts: PlanFacts = .{};
+    facts.progress = progress.terminal_text(arena, db, run) catch |err| text: {
         std.log.warn("workers: the plan progress of {s} was not read: {t}", .{ run.id, err });
-        return "";
+        break :text "";
     };
+    if (run.of.len > 0) {
+        const verdict = planner.review_verdict(db, run.id) catch |err| verdict: {
+            std.log.warn("workers: the verdict of {s} was not read: {t}", .{ run.id, err });
+            break :verdict null;
+        };
+        if (verdict) |given| facts.unjudged = given == .none;
+    }
+    return facts;
 }
 
 /// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
@@ -861,7 +887,8 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     defer gpa.free(answer);
     var progress_arena: std.heap.ArenaAllocator = .init(gpa);
     defer progress_arena.deinit();
-    const snapshot = scheduler.progress_of(progress_arena.allocator(), run);
+    const facts = scheduler.plan_facts(progress_arena.allocator(), run);
+    const snapshot = facts.progress;
     const prose = if (answer.len != 0) answer else run.result;
     const text = try end_text(
         gpa,
@@ -872,6 +899,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             u8,
             &.{ snapshot, "\n\n", prose },
         ),
+        facts.unjudged,
         scheduler.actor.config,
     );
     defer gpa.free(text);
@@ -1452,16 +1480,25 @@ test "workers scheduler: the end notice: status, result and review come before t
     };
     const usage_line = "\nUsage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
         "subtree: cost unknown (excludes summaries and keepwarm)";
-    const done = try end_text(testing.allocator, &run, .{}, "the answer", .{});
+    const done = try end_text(testing.allocator, &run, .{}, "the answer", false, .{});
     defer testing.allocator.free(done);
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
         usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\nRisk review (security: " ++
         "src/auth.zig) by p/m:\nno findings\nVerdict: approve\n\nthe answer", done);
+    // A review run without its verdict: the line comes under the head line.
+    const unjudged = try end_text(testing.allocator, &run, .{}, "the answer", true, .{});
+    defer testing.allocator.free(unjudged);
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
+        "\nNo verdict recorded: this review run ended without a kind=review entry, so its " ++
+        "report is not an approval. Resume the reviewer to record its verdict: tools.worker{" ++
+        "action=\"resume\", id=\"yw_t\", text=\"record your verdict\"}. A verdict you record " ++
+        "yourself must come from your own review of the diff; it shows as recorded by you." ++
+        usage_line, unjudged[0..std.mem.find(u8, unjudged, "\n\nResult").?]);
     // A blocked report: the status and the next step come first.
     run.report = .blocked;
     run.report_red_green = "{\"line\":\"blocked · 01234567 · no key\",\"evidence\":[]}";
     run.risk_review_state = .none;
-    const blocked = try end_text(testing.allocator, &run, .{}, "", .{});
+    const blocked = try end_text(testing.allocator, &run, .{}, "", false, .{});
     defer testing.allocator.free(blocked);
     const blocked_head = "\n\nStatus: blocked: reported_blocked\nNext: read its summary; " ++
         "remove what blocks it and resume it, or reassign the work\n";
@@ -1472,7 +1509,7 @@ test "workers scheduler: the end notice: status, result and review come before t
     run.risk_review_state = .done;
     run.risk_review = "{\"reasons\":[\"gate: build.zig\"],\"head\":\"0123456789abcdef\"," ++
         "\"moved\":\"fedcba9876543210\",\"verdict\":\"Verdict: approve\"}";
-    const moved = try end_text(testing.allocator, &run, .{}, "ok", .{});
+    const moved = try end_text(testing.allocator, &run, .{}, "ok", false, .{});
     defer testing.allocator.free(moved);
     try testing.expect(std.mem.endsWith(u8, moved, "\nRisk review (gate: build.zig):\n" ++
         "Verdict: approve\nRisk review covers 01234567; the branch moved to fedcba98 after it: " ++
@@ -1483,7 +1520,6 @@ test "workers scheduler: the end notice: status, result and review come before t
 }
 
 test "workers scheduler: the end notice shows the open steps of the run's plan before the answer" {
-    const planner = @import("planner.zig");
     var rig = try Rig.init();
     defer rig.deinit();
     var tmp = testing.tmpDir(.{});
@@ -1518,6 +1554,16 @@ test "workers scheduler: the end notice shows the open steps of the run's plan b
         "P{d}.1 Build: incomplete\nThis snapshot is status: it authorizes no restart or " ++
         "resend by itself; your task decides whether to resume this worker.\n\nok", .{plan});
     try testing.expect(std.mem.endsWith(u8, mails[0].text, want));
+    // A review run that wrote no review entry: its notice says its report is no approval.
+    var review = try new_run("yw_r", "sup:s1", false);
+    review.of = try testing.allocator.dupe(u8, "yw_w");
+    const r = try s.start(review);
+    try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "fine" } } });
+    const told = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, told);
+    try testing.expectEqual(@as(usize, 1), told.len);
+    try testing.expect(std.mem.startsWith(u8, told[0].text, "[ymir_worker completed] " ++
+        "**worker** (runId `yw_r`, exit 0)\nNo verdict recorded: this review run ended"));
 }
 
 test "workers scheduler: a drift sets the status; its second level tells the parent once" {

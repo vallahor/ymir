@@ -607,6 +607,17 @@ fn step_count(db: Db, id: i64) Error!?u32 {
     return @intCast(statement.column_int(0));
 }
 
+/// The verdict of `author`'s latest review entry on any plan; none when it wrote none.
+pub fn review_verdict(db: Db, author: []const u8) Error!Verdict {
+    if (author.len == 0) return .none;
+    var statement = try db.prepare("SELECT verdict FROM entry WHERE kind = 2 AND author = ?1 " ++
+        "ORDER BY id DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, author);
+    if (!try statement.step()) return .none;
+    return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
+}
+
 /// The latest review verdict of step `n`; none when no review was written.
 pub fn last_verdict(db: Db, id: i64, n: u32) Error!Verdict {
     var statement = try db.prepare("SELECT verdict FROM entry WHERE plan = ?1 AND n = ?2 AND " ++

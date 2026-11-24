@@ -3262,6 +3262,16 @@ const WorkerText = struct {
     ended: bool,
 };
 
+/// Review run `id` ended without its verdict entry. False: it has one, or planner.db does not
+/// read (no claim then).
+fn unjudged(coordination: *Coordination, id: []const u8) bool {
+    const verdict = planner.review_verdict(coordination.planner_db, id) catch |err| {
+        std.log.warn("coordination: the verdict of {s} was not read: {t}", .{ id, err });
+        return false;
+    };
+    return verdict == .none;
+}
+
 /// The text a parent reads for run `found`: its line, then what the parent can do next;
 /// (status) its cleanup, worktree, branch and last events; report{}'s line and its risk
 /// review once it ended; then its answer once it ended, or why the wait ended before
@@ -3287,6 +3297,9 @@ fn worker_text(
     run_line_write(w, run, status, tree) catch
         return error.OutOfMemory;
     if (next.len > 0) w.print("\nnext: {s}", .{next}) catch return error.OutOfMemory;
+    if (end and run.of.len > 0 and coordination.unjudged(run.id)) {
+        w.print("\n" ++ Scheduler.NO_VERDICT_TEXT, .{run.id}) catch return error.OutOfMemory;
+    }
     if (view == .status) {
         w.writeByte('\n') catch return error.OutOfMemory;
         try coordination.status_lines_write(w, arena, run);
@@ -5012,6 +5025,52 @@ test "runner coordination: mail that ends a wait names itself; plain sends do no
     try testing.expect(std.mem.find(u8, called.details_json, "Still going: you get a " ++
         "message when it ends. A call from yw_other came for you; It joins your " ++
         "conversation when this script ends;") != null);
+}
+
+test "runner coordination: a review run that ended without a verdict says so in its wait" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_main", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_rev",
+        .parent = "yw_main",
+        .agent = .reviewer,
+        .of = "yw_work",
+        .state = .done,
+    }, "s_1", null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"ids\":[\"yw_rev\"],\"seconds\":0}";
+    const no_verdict = "No verdict recorded: this review run ended without a kind=review " ++
+        "entry, so its report is not an approval. Resume the reviewer to record its verdict: " ++
+        "tools.worker{action=\\\"resume\\\", id=\\\"yw_rev\\\", text=\\\"record your verdict\\\"}.";
+    const bare = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(!bare.failed);
+    try testing.expect(std.mem.find(u8, bare.details_json, "\\n" ++ no_verdict) != null);
+    // Its own review entry is its verdict: the line goes.
+    const steps: []const planner.StepIn = &.{.{ .title = "Review", .who = "yw_rev" }};
+    const plan_id =
+        (try planner.create(coordination.planner_db, "/p", "s_1", "Fix", "", steps, 1)).ok;
+    _ = (try planner.add_entry(
+        coordination.planner_db,
+        plan_id,
+        1,
+        .review,
+        .approve,
+        "looks right",
+        "yw_rev",
+        2,
+    )).ok;
+    const judged = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(std.mem.find(u8, judged.details_json, "No verdict recorded") == null);
 }
 
 test "runner coordination: a stop ends wait{} at once" {
