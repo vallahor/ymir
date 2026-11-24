@@ -489,6 +489,34 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
     try testing.expectEqualStrings("a\nb\n", small.text);
 }
 
+test "harness bash: script details keep the last whole character and the last thirty lines" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const long = fixture.bash(
+        \\{"command":"for ((i=0;i<1024;i++)); do printf é; done; echo z"}
+    );
+    try testing.expect(!long.failed);
+    const bytes = try std.json.parseFromSlice(std.json.Value, arena, long.details_json, .{});
+    const tail = bytes.value.object.get("tail") orelse return error.MissingTail;
+    // The 2048-byte suffix starts inside the first é. Only the next 1023 and the z fit.
+    var expected: std.ArrayList(u8) = .empty;
+    for (0..1023) |_| try expected.appendSlice(arena, "é");
+    try expected.append(arena, 'z');
+    try testing.expectEqualStrings(expected.items, tail.string);
+
+    const lines = fixture.bash(
+        \\{"command":"seq 32"}
+    );
+    try testing.expect(!lines.failed);
+    const details = try std.json.parseFromSlice(std.json.Value, arena, lines.details_json, .{});
+    const last = details.value.object.get("tail") orelse return error.MissingTail;
+    try testing.expectEqualStrings("3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n" ++
+        "20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n30\n31\n32", last.string);
+}
+
 test "harness bash: a direct call shows paths under its folder relative, a script's call not" {
     try skip_windows();
     var fixture: Fixture = undefined;

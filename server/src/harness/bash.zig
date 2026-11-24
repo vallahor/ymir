@@ -1499,6 +1499,33 @@ fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) Proc
     };
 }
 
+test "harness bash: a short spill uses the raw totals in the script cut marker" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const raw = try arena.alloc(u8, 64_000);
+    for (0..16_000) |i| raw[i * 4 ..][0..4].* = "ab\r\n".*;
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ dir, "out" });
+    var spill: Spill = .{ .io = testing.io, .dir = dir, .run = 1 };
+    var finished = split_finished(raw, "", path);
+    finished.head = raw[0..Procs.HEAD_MAX];
+    finished.output = raw[raw.len - Procs.TAIL_MAX ..];
+    finished.cut = true;
+    for ([_]usize{ raw.len, raw.len / 2 }, [_][]const u8{ "48,000", "64,000" }) |len, total| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "out", .data = raw[0..len] });
+        const result = try script_output(arena, &spill, "out", finished);
+        try testing.expectEqualStrings(try arena.print(
+            "[ymir: output cut here; this text is incomplete: 6,000 of {s} bytes, " ++
+                "lines 1–2000 of 16000; whole output: {s}; read that file, not this text]\n",
+            .{ total, path },
+        ), result.mark);
+    }
+}
+
 test "harness bash: stdout, then [stderr] and stderr; both streams over the cap are cut apart" {
     const testing = std.testing;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

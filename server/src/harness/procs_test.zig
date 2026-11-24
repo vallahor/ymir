@@ -217,6 +217,36 @@ test "harness procs: a plain slot refills with a profiled warm shell" {
     try testing.expect(std.mem.find(u8, confined.output, "Operation not permitted") != null);
 }
 
+test "harness procs: a warm shell cannot grant another profile its write access" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    if (!seatbelt.available) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    defer fixture.arena_state.deinit();
+    try fixture.start(seatbelt, &.{
+        .{ .write_roots = &.{fixture.root} },
+        .{ .write_roots = &.{fixture.home} },
+    }, null);
+    defer fixture.procs.deinit();
+    for ([_]u8{ 1, 0, 1 }) |profile| {
+        try fixture.wait_warm(2);
+        const call = try fixture.run(.{ .profile = profile, .command = "echo ok > probe" });
+        if (profile == 0) {
+            try testing.expect(call.end.success());
+            var bytes: [8]u8 = undefined;
+            try testing.expectEqualStrings("ok\n", try fixture.tmp.dir.readFile(io, "root/probe", &bytes));
+            try fixture.tmp.dir.deleteFile(io, "root/probe");
+        } else {
+            try testing.expect(!call.end.success());
+            try testing.expect(std.mem.find(u8, call.output, "Operation not permitted") != null);
+            try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/probe", .{}));
+        }
+    }
+}
+
 test "harness procs: a new environment reaches the next shell; the warm shell of the old one goes" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -584,6 +614,29 @@ fn job_pid(procs: *Procs, arena: std.mem.Allocator, id: Procs.SlotId) !u32 {
         try testing.io.sleep(.fromMilliseconds(10), .awake);
     }
     return error.TestUnexpectedResult;
+}
+
+test "harness procs: successive runs reuse the owner only after its job has ended" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+    defer fixture.arena_state.deinit();
+    const arena = fixture.arena_state.allocator();
+    var pids: [2]std.c.pid_t = undefined;
+    for (&pids, 0..) |*pid, run| {
+        // deinit joins this owner's thread before start can reuse the same storage.
+        try start_plain(&fixture, false);
+        defer fixture.procs.deinit();
+        const id = try fixture.procs.submit(.{ .command = "echo $$; exec sleep 600", .job = true });
+        pid.* = @intCast(try job_pid(&fixture.procs, arena, id));
+        if (run == 1) {
+            try testing.expect(pid.* != pids[0]);
+            try testing.expectEqual(std.posix.E.SRCH, std.posix.errno(std.c.kill(pids[0], @fromBackingInt(0))));
+        }
+        try testing.expectEqual(0, std.c.kill(pid.*, @fromBackingInt(0)));
+    }
+    try testing.expectEqual(std.posix.E.SRCH, std.posix.errno(std.c.kill(pids[1], @fromBackingInt(0))));
 }
 
 test "harness procs: what a command leaves ends with it; one thread's end ends only its jobs" {
