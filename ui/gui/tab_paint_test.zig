@@ -152,6 +152,13 @@ fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) 
     const panel = ctx.options.theme.rgba(.surface);
     const active = Color{ panel.r, panel.g, panel.b, panel.a };
     const inset: f32 = 0.75; // 1.5 device pixels: inside the box, outside the rounded corner.
+    // An active Main tab over an empty timeline paints an accent line on its bottom edge.
+    const accent = ctx.options.theme.rgba(.accent);
+    const line = if (ctx.find_tag("active_tab_line")) |_| try box(ctx, "active_tab_line") else null;
+    const edge = if (line != null and tab.contains(line.?.center()))
+        Color{ accent.r, accent.g, accent.b, accent.a }
+    else
+        active;
     try std.testing.expectApproxEqAbs(@as(f32, 30), tab.height, 0.01);
     switch (state) {
         .active => {
@@ -160,7 +167,7 @@ fn check_tab(ctx: *Context, image: Image, tab: Rect, state: State, first: bool) 
             for ([_]f32{ x + inset, right - inset }) |side| {
                 try expect_pixel(image, side, y + inset, ground);
                 try expect_pixel(image, side, y + 6, active);
-                try expect_pixel(image, side, bottom - inset, active);
+                try expect_pixel(image, side, bottom - inset, edge);
             }
             // A concave 5 pt foot: panel below the arc, strip above it. A square
             // extension paints both probes; a plain round rectangle paints neither.
@@ -511,7 +518,9 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
     const ctx = try Context.create(gpa, .{ .reduce_motion = true });
     defer ctx.destroy(gpa);
     _ = try driver.settle(ctx, &app);
-    try expect(ctx.find_tag("worker_tab_0") == null);
+    // A running worker gets an automatic tab before the user opens it.
+    _ = try box(ctx, "worker_tab_0");
+    try expect(!app.worker_tab_pinned(0));
     try driver.script.click_tag(ctx, "center_plus");
     _ = try driver.settle(ctx, &app);
     try driver.script.click_tag(ctx, "worker_open_0");
@@ -535,6 +544,10 @@ test "tab paint: Main and a wire worker select, hover, pin and close" {
     _ = try driver.settle(ctx, &app);
     try expect(ctx.find_tag("worker_tab_0") == null);
     try expect(ctx.find_tag("worker_close") == null);
+    // A closed tab stays closed while the worker still runs.
+    _ = try ymir_app.link.apply(&app, arena.allocator(), .{ .event = event });
+    _ = try driver.settle(ctx, &app);
+    try expect(ctx.find_tag("worker_tab_0") == null);
     var image = try driver.inner.capture(gpa);
     defer image.deinit(gpa);
     _ = try check_tab(ctx, image, try box(ctx, "main_tab"), .active, true);

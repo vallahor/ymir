@@ -7946,7 +7946,8 @@ test "runner process: case 35 control refusals and the worker brief" {
         \\local w = worker{id='yw_1', brief=true}
         \\assert(w.id == 'yw_1' and w.text == 'look')
         \\refuses(worker, {brief=true}, 'id is required')
-        \\refuses(done, {}, 'is not one of')
+        \\refuses(done, {}, 'status is required')
+        \\refuses(done, {status='x'}, 'is not one of')
         \\refuses(done, 'x', 'done refused: bad arguments')
         \\return 'checked'
     );

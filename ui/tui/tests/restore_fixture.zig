@@ -20,6 +20,15 @@ pub fn main(init: std.process.Init) !u8 {
     const errors_fd = c.open(path, .{ .ACCMODE = .WRONLY, .NOCTTY = true });
     if (errors_fd < 0) return 2;
     if (c.dup2(errors_fd, 2) < 0) return 2;
+    // A parent that starts the tests in a background job (`cmd &` without job control) leaves
+    // SIGINT ignored, and the terminal keeps an ignored signal ignored. The signal cases test
+    // the handlers, so the fixture starts with the default actions.
+    const default: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    for ([_]std.posix.SIG{ .INT, .TERM, .HUP }) |sig| std.posix.sigaction(sig, &default, null);
 
     var terminal: tui.tty.Tty = undefined;
     try terminal.open(.{ .path = path });
