@@ -112,7 +112,9 @@ pub const Set = struct {
     }
 
     /// Reads the `*.md` files of `dirs` once per set, up to `RULES_MAX` rules. A folder or a
-    /// file that cannot be read and a file without a rule are left out.
+    /// file that cannot be read and a file without a rule are left out. The files of a folder
+    /// come in the order the folder lists them, not sorted: the reference reads them the same
+    /// way.
     pub fn load(
         set: *Set,
         gpa: Allocator,
@@ -290,4 +292,42 @@ test "stream rules: a load reads the md files of each folder once, up to the lim
     try tmp.dir.writeFile(io, .{ .sub_path = "user/four.md", .data = "---\nttsr: four\n---\n" });
     try set.load(gpa, io, &dirs);
     try testing.expectEqual(2, set.count());
+}
+
+test "stream rules: the rules of a folder keep the folder's listing order, not sorted" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "m", "b", "z", "a", "q", "c", "y", "d" };
+    for (names) |name| {
+        var path_buffer: [16]u8 = undefined;
+        const path = try std.mem.print(&path_buffer, "{s}.md", .{name});
+        var text_buffer: [32]u8 = undefined;
+        const text = try std.mem.print(&text_buffer, "---\nttsr: {s}\n---\n", .{name});
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = text });
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The order the folder lists its files in.
+    var listed: std.ArrayList([]const u8) = .empty;
+    {
+        var dir = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+        defer dir.close(io);
+        var entries = dir.iterate();
+        for (0..names.len + 1) |_| {
+            const entry = try entries.next(io) orelse break;
+            try listed.append(arena, try arena.dupe(u8, entry.name[0 .. entry.name.len - 3]));
+        }
+    }
+    try testing.expectEqual(names.len, listed.items.len);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var set: Set = .init(gpa);
+    defer set.deinit(gpa);
+    try set.load(gpa, io, &.{base});
+    try testing.expectEqual(names.len, set.count());
+    for (listed.items, set.rules.items) |name, rule| {
+        try testing.expectEqualStrings(name, rule.name);
+    }
 }
