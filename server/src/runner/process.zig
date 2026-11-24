@@ -3763,6 +3763,152 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     try testing.expectEqual(@as(usize, 0), models.native.policy_now.len);
 }
 
+test "runner process: settings write and clear switch the live roots file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "project" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    try tmp.dir.createDirPath(io, "project/default");
+    try tmp.dir.createDirPath(io, "project/alternate");
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    const default_bytes = "from the default roots file\n";
+    const alternate_bytes = "from the configured roots file\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/default/data.txt", .data = default_bytes });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/alternate/data.txt",
+        .data = alternate_bytes,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.ymir/roots.json",
+        .data = "{\"roots\":{\"fixture\":\"default\"}}",
+    });
+    const configured_file = try std.fs.path.join(arena, &.{ root, "alternate-roots.json" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/alternate-roots.json",
+        .data = "{\"roots\":{\"fixture\":\"alternate\"}}",
+    });
+
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    const roots: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
+    const stack = settings_layers.empty_stack();
+    const policy = try PolicyGate.load_settings(gpa, &stack, roots, .full, .main, null);
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    gate.mode_override = .full;
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = home,
+        .env = &.{},
+        .spill_dir = base,
+        .bash = "",
+    });
+    defer harness.deinit();
+    var mcp_set: mcp.tools.Set = try .build(arena, agent_tools.of(&harness), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+        .env = &.{},
+        .path_env = "",
+        .guard = guard,
+        .profile = null,
+        .session = "s_1",
+        .policy = &gate,
+    });
+    defer catalog.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var models: Models = .init(gpa, io, clock.clock(), &env, true, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = root, .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    var feed: PolicyFeed = .{
+        .gate = &gate,
+        .models = &models,
+        .section_on = false,
+        .catalog = &catalog,
+    };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_1",
+        .launch_folder = root,
+        .settings_files = .{ .global = try std.fs.path.join(arena, &.{ home, "settings.json" }) },
+        .agent = models.agent(),
+        .clock = clock.clock(),
+        .policy = feed.sink(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+
+    // The same live harness reads the default, then the override, then the default again.
+    const configured_json = try arena.print("{f}", .{std.json.fmt(configured_file, .{})});
+    const values = [_]?[]const u8{ null, configured_json, "null" };
+    const expected_bytes = [_][]const u8{ default_bytes, alternate_bytes, default_bytes };
+    const expected_writes = [_]std.meta.Tag(agent_module.GateResult){ .allow, .deny, .allow };
+    const write_call: agent_module.ToolCall = .{
+        .id = "write-roots",
+        .name = "write",
+        .args = try arena.print(
+            "{{\"path\":{s},\"content\":\"replacement\"}}",
+            .{configured_json},
+        ),
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    for (values, expected_bytes, expected_writes) |value, expected, expected_write| {
+        if (value) |json| {
+            const offset = out.written().len;
+            const request = try arena.print(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"settings/write\",\"params\":" ++
+                    "{{\"session\":\"s_1\",\"scope\":\"global\",\"key\":\"roots_file\"," ++
+                    "\"value\":{s}}}}}",
+                .{json},
+            );
+            try runner.handle_line(request);
+            try testing.expect(std.mem.find(u8, out.written()[offset..], "\"result\":") != null);
+        }
+        const read = harness.run(
+            arena,
+            .read,
+            "{\"path\":\"fixture:data.txt\",\"raw\":true}",
+            true,
+            &stop,
+            .script,
+        );
+        try testing.expectEqualStrings(expected, read.text);
+        try testing.expect(!read.failed);
+        const verdict = try gate.decide(write_call, .model);
+        try testing.expectEqual(expected_write, std.meta.activeTag(verdict));
+    }
+}
+
 test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, then tools_mode; each select and each settings change" {
     const testing = std.testing;
     var env: std.process.Environ.Map = .init(testing.allocator);
