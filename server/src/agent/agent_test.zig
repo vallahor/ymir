@@ -3197,7 +3197,9 @@ test "agent core: codemode checkpoint and rewind schedule changes after the scri
             .{step_outcome},
         ), try last_user_text(arena, last));
         const saved = (try rewind_planner.load(plan.db, arena, plan.id)).?;
-        try testing.expectEqualStrings(if (mode == .off) "" else "compact clue", saved.steps[0].brief);
+        // Each rewind writes the step at its call: the refused done keeps the first brief.
+        const brief = if (mode == .off) "discarded first report" else "compact clue";
+        try testing.expectEqualStrings(brief, saved.steps[0].brief);
         const first_state: rewind_planner.StepState = if (mode == .off) .active else .done;
         const next_state: rewind_planner.StepState = if (mode == .off) .todo else .active;
         try testing.expectEqual(first_state, saved.steps[0].state);
