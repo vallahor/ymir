@@ -1812,3 +1812,122 @@ test "harness: grep and find fail on a file or folder they cannot read; a link s
     try testing.expect(!back.failed);
     try testing.expectEqualStrings("local/hit.odin:2:Target :: 1\n", back.text);
 }
+
+test "harness: a path inside the root shows relative, a path outside stays absolute" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    var other_dir = testing.tmpDir(.{});
+    defer other_dir.cleanup();
+    const other = try paths.real_path(
+        arena,
+        io,
+        try other_dir.dir.realPathFileAlloc(io, ".", arena),
+    );
+    try put_file(fixture.root, "src/a.odin", "package a\n\nalpha :: proc() {}\n");
+    try put_file(other, "b.odin", "package b\n\nbeta :: proc() {}\n");
+    const root = fixture.root;
+    const inside = try arena.print("{s}/src/a.odin", .{root});
+    const outside = try arena.print("{s}/b.odin", .{other});
+    const Case = struct { tool: catalog.Kind, args: []const u8, want: []const u8, in_tree: bool };
+    const cases = [_]Case{
+        .{
+            .tool = .read,
+            .args = try arena.print("{{\"path\":\"{s}/src/none.odin\"}}", .{root}),
+            .want = "cannot read src/none.odin: Not_Exist\nNearest folder that exists: src.",
+            .in_tree = true,
+        },
+        .{
+            .tool = .read,
+            .args = try arena.print("{{\"path\":\"{s}\",\"symbol\":\"nothing_here\"}}", .{inside}),
+            .want = "",
+            .in_tree = true,
+        },
+        .{
+            .tool = .grep,
+            .args = try arena.print("{{\"pattern\":\"alpha\",\"path\":\"{s}/src\"}}", .{root}),
+            .want = "\"src/a.odin\"[1]",
+            .in_tree = true,
+        },
+        .{
+            .tool = .grep,
+            .args = try arena.print("{{\"pattern\":\"alpha\",\"path\":\"{s}/gone\"}}", .{root}),
+            .want = "search path \"gone\": Not_Exist",
+            .in_tree = true,
+        },
+        .{
+            .tool = .ls,
+            .args = try arena.print("{{\"path\":\"{s}/gone\"}}", .{root}),
+            .want = "cannot list gone: Not_Exist",
+            .in_tree = true,
+        },
+        .{
+            .tool = .edit,
+            .args = try arena.print(
+                "{{\"path\":\"{s}\",\"oldText\":\"zzz\",\"newText\":\"y\"}}",
+                .{inside},
+            ),
+            .want = "edit 1: oldText not found in src/a.odin ",
+            .in_tree = true,
+        },
+        .{
+            .tool = .edit,
+            .args = try arena.print(
+                "{{\"path\":\"{s}\",\"oldText\":\"alpha\",\"newText\":\"alpha2\"}}",
+                .{inside},
+            ),
+            .want = "Edited src/a.odin (1 change)",
+            .in_tree = true,
+        },
+        .{
+            .tool = .write,
+            .args = try arena.print("{{\"path\":\"{s}/src/c.txt\",\"content\":\"x\\n\"}}", .{root}),
+            .want = "Created src/c.txt (1 lines)",
+            .in_tree = true,
+        },
+        .{
+            .tool = .read,
+            .args = try arena.print("{{\"path\":\"{s}/none.odin\"}}", .{other}),
+            .want = try arena.print(
+                "cannot read {s}/none.odin: Not_Exist\nNearest folder that exists: {s}.",
+                .{ other, other },
+            ),
+            .in_tree = false,
+        },
+        .{
+            .tool = .edit,
+            .args = try arena.print(
+                "{{\"path\":\"{s}\",\"oldText\":\"beta\",\"newText\":\"beta2\"}}",
+                .{outside},
+            ),
+            .want = try arena.print("Edited {s} (1 change)", .{outside}),
+            .in_tree = false,
+        },
+        .{
+            .tool = .grep,
+            .args = try arena.print("{{\"pattern\":\"beta\",\"path\":\"{s}\"}}", .{other}),
+            .want = try arena.print("\"{s}/b.odin\"[1]", .{other}),
+            .in_tree = false,
+        },
+    };
+    var failed: u32 = 0;
+    for (cases) |case| {
+        const got = fixture.harness.run(
+            arena,
+            case.tool,
+            case.args,
+            false,
+            &fixture.no_stop,
+            .direct,
+        );
+        var bad = std.mem.find(u8, got.text, case.want) == null;
+        if (case.in_tree and std.mem.find(u8, got.text, root) != null) bad = true;
+        if (bad) {
+            failed += 1;
+            std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{ case.tool, case.args, got.text });
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
