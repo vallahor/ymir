@@ -1489,7 +1489,13 @@ test "worker delete receiver: database failure, reply failure and a committed de
 
     // Keep the request connection open but give the pool read a root without a DB.
     fixture.h.projects.items[0].root = tree;
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), "the delete could not look at the runs (the workers' database does not open)", true);
+    // The pool read logs one warning (CantOpen) here; the outcome below asserts that failure.
+    // Errors still reach the test output.
+    const level = testing.log_level;
+    testing.log_level = .err;
+    const no_db = fixture.receive(arena, DeleteReceiver.ARGS, true);
+    testing.log_level = level;
+    try DeleteReceiver.outcome(try no_db, housekeeping.DB_FAILED, true);
     fixture.h.projects.items[0].root = root;
     try fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
@@ -1499,7 +1505,12 @@ test "worker delete receiver: database failure, reply failure and a committed de
     try db.exec("CREATE TEMP TRIGGER reject_delete_answer BEFORE INSERT ON mail " ++
         "WHEN NEW.sender='host' AND json_type(NEW.text,'$.housekeep')='object' " ++
         "BEGIN SELECT RAISE(ABORT,'fixture cannot write the answer'); END");
-    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true}", true), "the delete's answer could not be written", true);
+    // The rejected answer logs one warning (Constraint); the outcome asserts the plain failure.
+    testing.log_level = .err;
+    const no_answer = fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, " ++
+        "discard=true}", true);
+    testing.log_level = level;
+    try DeleteReceiver.outcome(try no_answer, housekeeping.ENCODE_FAILED, true);
     try db.exec("DROP TRIGGER reject_delete_answer");
     const dry_row = try DeleteReceiver.row(arena, tree, head, " · 0 min · \"two\" → delete");
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true, expect=1}", true), try arena.print("dry run: 1 would go.\n{s}", .{dry_row}), false);
