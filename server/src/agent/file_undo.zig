@@ -1669,3 +1669,123 @@ test "file undo: the refusal texts" {
         try Outcome.refusal(.{ .failed = "no tree" }, arena),
     );
 }
+
+test "file undo: outside changes between batches stay; a later outside change is uncertain" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    for ([_][]const u8{ "a.txt", "b.txt", "ext.txt", "mixed.txt", "twice.txt" }) |name|
+        try f.put(name, "orig\n");
+    try write_batch(&f, &undo, &.{ .{ "a.txt", "ymir\n" }, .{ "twice.txt", "ymir\n" } });
+    // Between the batches, outside ymir.
+    for ([_][]const u8{ "ext.txt", "gapnew.txt", "mixed.txt", "twice.txt" }) |name|
+        try f.put(name, "user\n");
+    try write_batch(&f, &undo, &.{ .{ "b.txt", "ymir\n" }, .{ "mixed.txt", "ymir\n" } });
+    end_turn(&undo);
+    const missing = try undo.undo_files(f.arena(), .{ .files = &.{"nothere.txt"} });
+    try testing.expectEqualStrings(
+        "not an uncertain file of the last turn: nothere.txt",
+        try missing.refusal(f.arena()),
+    );
+    const certain = try undo.undo_files(f.arena(), .{ .files = &.{"a.txt"} });
+    try testing.expectEqualStrings(
+        "not an uncertain file of the last turn: a.txt",
+        try certain.refusal(f.arena()),
+    );
+    const done = (try undo.undo_files(f.arena(), .{})).done;
+    try testing.expectEqualStrings("Files restored (3): a.txt, b.txt, mixed.txt\nLeft as they " ++
+        "are (uncertain: a background job ran while the turn changed them, or a change " ++
+        "outside ymir mixed in): twice.txt. /ymir-undo FILE puts one back too.", done.text);
+    try testing.expectEqualStrings("orig\n", try f.get("a.txt"));
+    try testing.expectEqualStrings("orig\n", try f.get("b.txt"));
+    // Its state before the batch that changed it.
+    try testing.expectEqualStrings("user\n", try f.get("mixed.txt"));
+    try testing.expectEqualStrings("user\n", try f.get("ext.txt"));
+    try testing.expectEqualStrings("user\n", try f.get("gapnew.txt"));
+    try testing.expectEqualStrings("user\n", try f.get("twice.txt"));
+    const by_name = (try undo.undo_files(f.arena(), .{ .files = &.{"twice.txt"} })).done;
+    try testing.expectEqualStrings("Files restored (1): twice.txt", by_name.text);
+    try testing.expectEqualStrings("orig\n", try f.get("twice.txt"));
+}
+
+test "file undo: redo puts back the undo with its picked file; a later outside change stops it" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    try f.put("f.txt", "one\n");
+    try f.put("u.txt", "one\n");
+    try testing.expect(try undo.undo_files(f.arena(), .{ .redo = true }) == .no_undo);
+    try write_batch(&f, &undo, &.{
+        .{ "f.txt", "ymir\n" },
+        .{ "u.txt", "ymir\n" },
+        .{ "new.txt", "new\n" },
+    });
+    // u.txt changes outside after the turn changed it: the next batch marks it uncertain.
+    try f.put("u.txt", "user\n");
+    try write_batch(&f, &undo, &.{});
+    end_turn(&undo);
+    const first = (try undo.undo_files(f.arena(), .{})).done;
+    try testing.expect(
+        std.mem.startsWith(u8, first.text, "Files restored (2): f.txt, new.txt\nLeft as they are"),
+    );
+    const picked = (try undo.undo_files(f.arena(), .{ .files = &.{"u.txt"} })).done;
+    try testing.expectEqualStrings("Files restored (1): u.txt", picked.text);
+    try testing.expectEqualStrings("one\n", try f.get("u.txt"));
+    const redone = (try undo.undo_files(f.arena(), .{ .redo = true })).done;
+    try testing.expectEqualStrings(
+        "Undo undone. Files restored (3): f.txt, new.txt, u.txt",
+        redone.text,
+    );
+    try testing.expectEqualStrings("ymir\n", try f.get("f.txt"));
+    try testing.expectEqualStrings("new\n", try f.get("new.txt"));
+    try testing.expectEqualStrings("user\n", try f.get("u.txt"));
+    // The redone turn is the last one again.
+    const again = (try undo.undo_files(f.arena(), .{})).done;
+    try testing.expect(std.mem.startsWith(u8, again.text, "Files restored (2): f.txt, new.txt"));
+    try testing.expectEqualStrings("one\n", try f.get("f.txt"));
+    try f.put("f.txt", "later\n");
+    const stopped = try undo.undo_files(f.arena(), .{ .redo = true });
+    try testing.expectEqualStrings("Files not restored: changed outside ymir after its last " ++
+        "write: f.txt. /ymir-undo redo force puts them back anyway.", try stopped.refusal(
+        f.arena(),
+    ));
+    try testing.expectEqualStrings("later\n", try f.get("f.txt"));
+    _ = (try undo.undo_files(f.arena(), .{ .redo = true, .force = true })).done;
+    try testing.expectEqualStrings("ymir\n", try f.get("f.txt"));
+    try testing.expect(try undo.undo_files(f.arena(), .{ .redo = true }) == .no_undo);
+}
+
+test "file undo: a batch during a background job leaves its files uncertain; named they go back" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    var running = false;
+    undo.jobs = .{ .context = &running, .running_fn = fake_running };
+    try f.put("f.txt", "one\n");
+    // A turn without a job: its file is certain.
+    try write_batch(&f, &undo, &.{.{ "f.txt", "two\n" }});
+    end_turn(&undo);
+    running = true;
+    try write_batch(&f, &undo, &.{ .{ "f.txt", "three\n" }, .{ "g.txt", "new\n" } });
+    running = false;
+    end_turn(&undo);
+    const by_name = (try undo.undo_files(f.arena(), .{ .files = &.{"g.txt"} })).done;
+    try testing.expectEqualStrings("Files restored (1): g.txt\nLeft as they are (uncertain: a " ++
+        "background job ran while the turn changed them, or a change outside ymir mixed in): " ++
+        "f.txt. /ymir-undo FILE puts one back too.", by_name.text);
+    try testing.expect(!f.exists("g.txt"));
+    try testing.expectEqualStrings("three\n", try f.get("f.txt"));
+    const left = (try undo.undo_files(f.arena(), .{ .files = &.{"f.txt"} })).done;
+    try testing.expectEqualStrings("Files restored (1): f.txt", left.text);
+    try testing.expectEqualStrings("two\n", try f.get("f.txt"));
+    // The turn before had no job: an undo puts its file back with no name.
+    const before = (try undo.undo_files(f.arena(), .{})).done;
+    try testing.expectEqualStrings("Files restored (1): f.txt", before.text);
+    try testing.expectEqualStrings("one\n", try f.get("f.txt"));
+}

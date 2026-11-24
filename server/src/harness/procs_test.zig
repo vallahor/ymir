@@ -518,7 +518,7 @@ test "harness procs: a background job runs in its own group and can be ended" {
     const id = try fixture.procs.submit(.{ .command = command, .job = true });
     const number = fixture.procs.job_number(id);
     try testing.expect(number > 0);
-    try testing.expectEqual(@as(?Procs.SlotId, id), fixture.procs.find_job(number));
+    try testing.expectEqual(@as(?Procs.Job, .{ .slot = id }), fixture.procs.find_job(number));
     try testing.expect(!fixture.procs.wait(id, &fixture.no_stop, 300 * std.time.ns_per_ms, false));
     const peek = try fixture.procs.peek(id, arena);
     try testing.expect(peek.running);
@@ -534,7 +534,7 @@ test "harness procs: a background job runs in its own group and can be ended" {
     const ended = try fixture.procs.take(id, arena);
     try testing.expectEqual(Procs.Stop.kill, ended.stop);
     try testing.expect(ended.end == .signaled);
-    try testing.expectEqual(@as(?Procs.SlotId, null), fixture.procs.find_job(number));
+    try testing.expectEqual(@as(?Procs.Job, null), fixture.procs.find_job(number));
 }
 
 fn start_plain(fixture: *Fixture, warm: bool) !void {

@@ -283,9 +283,17 @@ The process limits come from the process layer (`server/src/process/child.zig:Li
 (file size, CPU seconds, processes, address space) and the job object on Windows (CPU time, active
 processes, job memory).
 
-When the sandbox refuses an operation, the command's result gets one line
-(`server/src/sandbox/guard.zig:explain`). The line names the path and what refused it: the deny rule and its
-layer, a read-only tree, or the writable trees. A hidden path gets no line, so its name stays private.
+When a sandboxed command fails and its output shows a refusal, the command's result gets the sandbox lines of
+`server/src/sandbox/guard.zig`:
+
+- `hint`: what the sandbox allows, and to work inside the project or ask the user to turn the sandbox off.
+- `refused_line`: the path that the output names and what refused it: a deny rule of the policy, a read-only
+  tree, or the writable trees. It gives no line for a hidden path, so the refusal line never names one.
+- `secret_line`: for a hidden path that the output names, the answer of the grant card (`SecretGrant`), which
+  asks the user to allow that path. Without a named hidden path, a run that has `ask_user{}` gets `ASK_PATH`:
+  ask the user for the exact file. A run without a grant or without `ask_user{}` gets no line.
+- `change_line`: when the sandbox state changed since the last bash command, the new state and the count of
+  commands and background jobs that still run under the old profile.
 
 The tests are in `server/src/sandbox/guard.zig` and `server/src/sandbox/macos_test.zig`. The macOS tests run
 the real `sandbox-exec` in a private temp folder with a private HOME, for example

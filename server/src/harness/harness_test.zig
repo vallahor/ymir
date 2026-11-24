@@ -320,7 +320,7 @@ test "harness bash: a known check or test command gets its block in place of the
                 try testing.expect(std.mem.find(u8, piped.text, "[exit 0") != null);
                 try testing.expect(block != null);
             },
-            .script => try testing.expect(block == null),
+            .script, .user => try testing.expect(block == null),
         }
         const other = fixture.bash_as(
             \\{"command":"PATH=$PWD:$PATH odin version; echo fine"}
@@ -414,6 +414,100 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
         \\{"command":"printf 'a\\nb\\n'"}
     , .script);
     try testing.expectEqualStrings("a\nb\n", small.text);
+}
+
+test "harness bash: a direct call shows paths under its folder relative, a script's call not" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const command =
+        \\{"command":"printf '%s/src/a.zig:3:1: error: x\\n' \"$PWD\"; exit 1","structured":true}
+    ;
+    const direct = fixture.bash_as(command, .direct);
+    try testing.expect(direct.failed);
+    try testing.expect(std.mem.startsWith(u8, direct.text, "src/a.zig:3:1: error: x\n[exit 1 · "));
+    try testing.expect(std.mem.find(u8, direct.text, fixture.root) == null);
+    // The details keep the absolute path.
+    const absolute = try std.fs.path.join(
+        fixture.arena_state.allocator(),
+        &.{ fixture.root, "src/a.zig" },
+    );
+    const details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        direct.details_json,
+        .{},
+    );
+    defer details.deinit();
+    const errors = details.value.object.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqualStrings(absolute, errors[0].object.get("file").?.string);
+
+    const script = fixture.bash_as(command, .script);
+    try testing.expect(std.mem.startsWith(u8, script.text, absolute));
+}
+
+test "harness bash: a direct call's cap decides on the relative text, not on the raw bytes" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // Each stream stays in memory; both raw are over the cap, both relative are far under it.
+    const line_bytes = fixture.root.len + "/x\n".len;
+    const count = @min(40_000 / line_bytes, 900);
+    try testing.expect(2 * count * line_bytes > 51_200);
+    const command = try arena.print(
+        "{{\"command\":\"for i in $(seq 1 {d}); do echo \\\"$PWD/x\\\"; " ++
+            "echo \\\"$PWD/y\\\" >&2; done\"}}",
+        .{count},
+    );
+    const direct = fixture.bash_as(command, .direct);
+    try testing.expect(!direct.failed);
+    var want: std.ArrayList(u8) = .empty;
+    for (0..count) |_| try want.appendSlice(arena, "x\n");
+    try want.appendSlice(arena, "[stderr]\n");
+    for (0..count) |_| try want.appendSlice(arena, "y\n");
+    try want.appendSlice(arena, "[exit 0 · ");
+    if (!std.mem.startsWith(u8, direct.text, want.items)) {
+        std.debug.print("got: {s}\n", .{direct.text});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "harness bash: binary output is a note with its size; the spill file keeps the bytes" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const command = "{\"command\":\"printf '\\\\000\\\\377\\\\376\\\\001binary\\\\000\\\\002" ++
+        "\\\\003'; printf 'warn \\\\033[1mbold\\\\033[0m\\\\n' >&2\",\"structured\":true}";
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const result = fixture.bash_as(command, presentation);
+        try testing.expect(!result.failed);
+        const note = "[binary output: 13 bytes; whole output: ";
+        const at = std.mem.find(u8, result.text, note) orelse {
+            std.debug.print("got: {s}\n", .{result.text});
+            return error.TestUnexpectedResult;
+        };
+        try testing.expectEqual(@as(usize, 0), at);
+        const path_end = std.mem.findScalarPos(u8, result.text, at, ']').?;
+        const spill_path = result.text[at + note.len .. path_end];
+        try testing.expect(std.mem.startsWith(u8, result.text[path_end..], "]\n[stderr]\n" ++
+            "warn bold\n"));
+        try testing.expect(std.unicode.utf8ValidateSlice(result.text));
+        const spilled = try Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            spill_path,
+            testing.allocator,
+            .limited(1 << 16),
+        );
+        defer testing.allocator.free(spilled);
+        try testing.expectEqualStrings("\x00\xff\xfe\x01binary\x00\x02\x03\n[stderr]\n" ++
+            "warn \x1b[1mbold\x1b[0m\n", spilled);
+        try testing.expect(std.mem.find(u8, result.details_json, spill_path) != null);
+    }
 }
 
 /// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.
@@ -553,53 +647,143 @@ test "harness bash: the facts line in each presentation, the stop texts and an e
     }
 }
 
+/// The output file a job's start text names.
+fn job_file(started: []const u8) ![]const u8 {
+    const marker = "; its output goes to ";
+    const at = (std.mem.find(u8, started, marker) orelse {
+        std.debug.print("got: {s}\n", .{started});
+        return error.TestUnexpectedResult;
+    }) + marker.len;
+    const end = std.mem.findScalarPos(u8, started, at, '\n') orelse return error.NoPath;
+    return started[at..end];
+}
+
+/// Waits until the job's output file has `want`.
+fn wait_file(path: []const u8, want: []const u8) !void {
+    var waited: u32 = 0;
+    while (waited < 100) : (waited += 1) {
+        const so_far = try Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            path,
+            testing.allocator,
+            .limited(1024),
+        );
+        defer testing.allocator.free(so_far);
+        if (std.mem.eql(u8, want, so_far)) return;
+        try testing.io.sleep(.fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
+
 test "harness bash: a background job is started, read and killed" {
     try skip_windows();
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
 
     const started = fixture.bash(
         \\{"command":"echo one; sleep 30","background":true}
     );
     try testing.expect(!started.failed);
+    try testing.expect(std.mem.startsWith(u8, started.text, "started background job b1 (pid "));
+    const path = try job_file(started.text);
     try testing.expectEqualStrings(
-        "job 1 started; job=1 with wait=seconds or kill=true",
-        started.text,
+        "\nbash{job=\"b1\"} gives its state and output tail, bash{job=\"b1\", wait=60} waits " ++
+            "up to 60 s for its end, bash{job=\"b1\", kill=true} ends it. It has no timeout. " ++
+            "It ends with the session.\n",
+        started.text[std.mem.find(u8, started.text, path).? + path.len ..],
     );
+    const started_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        started.details_json,
+        .{},
+    );
+    defer started_details.deinit();
+    try expect_keys(
+        &.{ "job", "state", "exit", "ms", "lines", "bytes", "tail", "spill" },
+        started_details.value.object,
+    );
+    try testing.expectEqualStrings(path, started_details.value.object.get("spill").?.string);
+    try wait_file(path, "one\n");
+    const tail_end = try arena.print(" · whole output: {s}]\n", .{path});
     const running = fixture.bash(
-        \\{"job":"1","wait":0.3}
+        \\{"job":"b1","wait":0.3}
     );
-    try testing.expect(std.mem.startsWith(u8, running.text, "job 1 running for "));
-    try testing.expect(std.mem.endsWith(u8, running.text, "\none\n"));
+    try testing.expect(!running.failed);
+    try expect_facts(running.text, "one\n[job b1 · running · ", tail_end);
+    const running_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        running.details_json,
+        .{},
+    );
+    defer running_details.deinit();
+    const fields = running_details.value.object;
+    try expect_keys(&.{ "job", "state", "exit", "ms", "spill", "bytes", "tail", "lines" }, fields);
+    try testing.expectEqual(@as(i64, 4), fields.get("bytes").?.integer);
+    try testing.expectEqualStrings("one", fields.get("tail").?.string);
+    try testing.expectEqual(@as(i64, 1), fields.get("lines").?.integer);
     const killed = fixture.bash(
-        \\{"job":1,"kill":true}
+        \\{"job":"b1","kill":true}
     );
     try testing.expect(killed.failed);
-    try testing.expectEqualStrings(
-        "job 1 ended\none\nkilled by ymir: the call asked to kill the job\n",
-        killed.text,
+    try expect_facts(killed.text, "one\n[job b1 · cancelled · ", tail_end);
+    const killed_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        killed.details_json,
+        .{},
     );
-    const gone = fixture.bash(
-        \\{"job":"1"}
+    defer killed_details.deinit();
+    try expect_keys(
+        &.{ "job", "state", "exit", "ms", "spill", "bytes", "tail", "lines", "killed" },
+        killed_details.value.object,
     );
+    // The ended job keeps its record: a later read gives the same end.
+    const again = fixture.bash(
+        \\{"job":"b1"}
+    );
+    try testing.expect(again.failed);
+    try expect_facts(again.text, "one\n[job b1 · cancelled · ", tail_end);
+    // A job id is a string: a number names no job, and the call has no command.
+    try testing.expectEqualStrings("command is empty", fixture.bash(
+        \\{"job":1}
+    ).text);
     try testing.expectEqualStrings(
-        "no background job \"1\" in this session (jobs: none); a job ends with the session",
-        gone.text,
+        "no background job \"b9\" in this session (jobs: b1); a job ends with the session",
+        fixture.bash(
+            \\{"job":"b9"}
+        ).text,
     );
 
     const quick = fixture.bash(
-        \\{"command":"echo two","background":true}
+        \\{"command":"echo two","background":true,"timeout":0.5}
     );
-    try testing.expectEqualStrings(
-        "job 2 started; job=2 with wait=seconds or kill=true",
-        quick.text,
-    );
+    try testing.expect(std.mem.endsWith(u8, quick.text, "ends it. Its timeout is 0.5 s; " ++
+        "wait does not extend it. It ends with the session.\n"));
     const done = fixture.bash(
-        \\{"job":"job 2","wait":10}
+        \\{"job":"b2","wait":10}
     );
     try testing.expect(!done.failed);
-    try testing.expectEqualStrings("job 2 ended\ntwo\n", done.text);
+    try expect_facts(
+        done.text,
+        "two\n[job b2 · exit 0 · ",
+        try arena.print(" · whole output: {s}]\n", .{try job_file(quick.text)}),
+    );
+    const bad = fixture.bash(
+        \\{"command":"echo bad; exit 3","background":true}
+    );
+    const bad_end = fixture.bash(
+        \\{"job":"b3","wait":10}
+    );
+    try testing.expect(bad_end.failed);
+    try expect_facts(
+        bad_end.text,
+        "bad\n[job b3 · exit 3 · ",
+        try arena.print(" · whole output: {s}]\n", .{try job_file(bad.text)}),
+    );
 }
 
 /// The object has these keys in this order.
@@ -626,9 +810,9 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
         \\{"command":"echo one; sleep 30","background":true}
     );
     const running = fixture.bash(
-        \\{"job":"1","status_only":true}
+        \\{"job":"b1","status_only":true}
     );
-    try testing.expect(std.mem.startsWith(u8, running.text, "[job 1 · running · "));
+    try testing.expect(std.mem.startsWith(u8, running.text, "[job b1 · running · "));
     // The status names the file that has the job's whole output from its start.
     const marker = " · whole output: ";
     const path_at = (std.mem.find(
@@ -647,7 +831,7 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
     defer running_details.deinit();
     const fields = running_details.value.object;
     try expect_keys(&.{ "job", "state", "exit", "ms", "spill" }, fields);
-    try testing.expectEqualStrings("1", fields.get("job").?.string);
+    try testing.expectEqualStrings("b1", fields.get("job").?.string);
     try testing.expectEqualStrings("running", fields.get("state").?.string);
     try testing.expectEqual(@as(i64, -1), fields.get("exit").?.integer);
     try testing.expectEqualStrings(path, fields.get("spill").?.string);
@@ -664,9 +848,9 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
         try testing.io.sleep(.fromMilliseconds(50), .awake);
     } else return error.TestUnexpectedResult;
     const killed = fixture.bash(
-        \\{"job":"1","kill":true,"status_only":true}
+        \\{"job":"b1","kill":true,"status_only":true}
     );
-    try testing.expect(std.mem.startsWith(u8, killed.text, "[job 1 · cancelled · "));
+    try testing.expect(std.mem.startsWith(u8, killed.text, "[job b1 · cancelled · "));
     const killed_details = try std.json.parseFromSlice(
         std.json.Value,
         testing.allocator,
@@ -684,9 +868,9 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
         \\{"command":"echo two","background":true}
     );
     const ended = fixture.bash(
-        \\{"job":"2","wait":10,"status_only":true}
+        \\{"job":"b2","wait":10,"status_only":true}
     );
-    try testing.expect(std.mem.startsWith(u8, ended.text, "[job 2 · exit 0 · "));
+    try testing.expect(std.mem.startsWith(u8, ended.text, "[job b2 · exit 0 · "));
     const ended_details = try std.json.parseFromSlice(
         std.json.Value,
         testing.allocator,
@@ -699,9 +883,9 @@ test "harness bash: status_only needs a job, reads it and keeps it; kill=true st
     try testing.expectEqual(@as(i64, 0), ended_details.value.object.get("exit").?.integer);
     // The status read did not take the job: a plain read still finds it.
     const taken = fixture.bash(
-        \\{"job":"1"}
+        \\{"job":"b1"}
     );
-    try testing.expect(std.mem.startsWith(u8, taken.text, "job 1 ended\n"));
+    try testing.expect(std.mem.startsWith(u8, taken.text, "one\n[job b1 · cancelled · "));
 }
 
 test "harness bash: a job read names each end state with the model's word" {
@@ -796,7 +980,8 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
         \\{"command":"echo hi"}
     }, &fixture.no_stop);
     try testing.expect(!echo.is_error);
-    try testing.expectEqualStrings("hi\n", echo.text);
+    // A direct call ends with the exit trailer.
+    try expect_facts(echo.text, "hi\n[exit 0 · ", "]\n");
     // A direct write and edit give their details with the patch; a read gives none.
     const wrote = tools.run(arena, .{ .id = "4", .name = "write", .args_json =
         \\{"path":"p.txt","content":"a\nb\n"}
@@ -953,6 +1138,9 @@ test "harness agent tools: a refused bash shows the sandbox hint and the path li
             "writable trees ({s}, the temp dir and tool caches).\n", .{ base, root }),
     });
     try testing.expect(std.mem.find(u8, outside.text, outside_lines) != null);
+    // The sandbox lines end stderr: the trailer comes after them.
+    try testing.expect(std.mem.find(u8, outside.text, outside_lines).? <
+        std.mem.find(u8, outside.text, "\n[exit ").?);
     // A hidden file: the hint, then the grant's answer for that exact path.
     const hidden = tools.run(arena, .{
         .id = "2",
@@ -971,7 +1159,8 @@ test "harness agent tools: a refused bash shows the sandbox hint and the path li
     const passed = tools.run(arena, .{ .id = "3", .name = "bash", .args_json =
         \\{"command":"echo ok"}
     }, &no_stop);
-    try testing.expectEqualStrings("ok\n", passed.text);
+    try testing.expectStringStartsWith(passed.text, "ok\n[exit 0 · ");
+    try testing.expect(std.mem.find(u8, passed.text, guard.HINT) == null);
 }
 
 test "harness check: each state that is not a normal end has its exact report" {
@@ -1086,4 +1275,59 @@ test "harness check: a full disk on a small RAM volume is a machine problem" {
         "machine problem: disk full (no space left on device)",
         full.report,
     );
+}
+
+test "harness: a script's grep, find or ls past the cap ends with the cut marker" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const folder = try std.fs.path.join(arena, &.{ fixture.root, "many" });
+    try Io.Dir.cwd().createDirPath(io, folder);
+    for (0..2100) |index| {
+        // Long names: find lists a folder's names on one line, so its text passes the bytes.
+        const name = try arena.print("f{d:0>4}-a-long-name-for-the-byte-cap.txt", .{index});
+        try Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ folder, name }),
+            .data = "hit\n",
+        });
+    }
+    const stop = &fixture.no_stop;
+    const calls = [_]struct { kind: @import("catalog.zig").Kind, args: []const u8 }{
+        .{ .kind = .grep, .args = "{\"pattern\":\"hit\",\"path\":\"many\",\"limit\":5000}" },
+        .{ .kind = .find, .args = "{\"pattern\":\"many/*.txt\",\"limit\":5000}" },
+        .{ .kind = .ls, .args = "{\"path\":\"many\",\"limit\":5000}" },
+    };
+    const mark = "[ymir: output cut here; this text is incomplete: ";
+    for (calls) |call| {
+        const got = fixture.harness.run(arena, call.kind, call.args, false, stop, .script);
+        try testing.expect(!got.failed);
+        try testing.expect(std.mem.endsWith(u8, got.text, "; read that file, not this text]\n"));
+        const at = std.mem.find(u8, got.text, mark) orelse return error.TestUnexpectedResult;
+        try testing.expect(at > 0 and got.text[at - 1] == '\n');
+        try testing.expectEqual(1, std.mem.count(u8, got.text, mark));
+        try testing.expect(std.mem.find(u8, got.text[at..], " bytes, lines 1–") != null);
+        // The spill file holds the whole text; the kept head is its start.
+        const from = (std.mem.find(u8, got.text[at..], "whole output: ") orelse
+            return error.TestUnexpectedResult) + at + "whole output: ".len;
+        const to = std.mem.find(u8, got.text[from..], "; read that file") orelse
+            return error.TestUnexpectedResult;
+        const whole = try Io.Dir.cwd().readFileAlloc(
+            io,
+            got.text[from..][0..to],
+            arena,
+            .limited(1 << 20),
+        );
+        try testing.expect(whole.len > at);
+        // A head cut inside a line gets a line end of its own.
+        try testing.expect(std.mem.startsWith(u8, whole, got.text[0 .. at - 1]));
+        // A direct call is not cut here.
+        const direct = fixture.harness.run(arena, call.kind, call.args, false, stop, .direct);
+        try testing.expect(std.mem.find(u8, direct.text, mark) == null);
+    }
+    // A text within the cap stays whole.
+    const small_args = "{\"path\":\"many\",\"limit\":3}";
+    const small = fixture.harness.run(arena, .ls, small_args, false, stop, .script);
+    try testing.expect(std.mem.find(u8, small.text, mark) == null);
 }

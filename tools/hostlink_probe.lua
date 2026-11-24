@@ -662,7 +662,7 @@ local function case_restart(home, project)
 end
 
 -- cleanup: a worker in a worktree leaves a file there. When its run ends, the host checks the tree off the loop:
--- it holds work, so the host asks the parent by mail and the tree stays. The work is then committed on the run's
+-- it holds work, so the cleanup waits with a why in the run's row and the tree stays. No mail goes to the parent. The work is then committed on the run's
 -- branch (not merged), and the parent's approval (a cleanup request row; the sqlite3 command line writes it here)
 -- removes the tree. The branch, not merged, stays. The repository's .ymir/worktree-include list brings an ignored local
 -- file into the tree; a missing one is named in the worker's first prompt.
@@ -700,16 +700,22 @@ local function case_cleanup(home, project)
       " FROM run WHERE id = '%s'"):format(run))
     return rows and rows[1] and rows[1][1], rows and rows[1] and rows[1][2]
   end
-  local asked, why
+  -- Any cleanup mail to the parent; the cleanup sends none.
+  local function cleanup_mail()
+    local mails = project_rows(project, ("SELECT text FROM mail WHERE recipient = 'sup:%s' AND text LIKE " ..
+      "'[ymir cleanup]%%'"):format(session))
+    return mails and mails[1] and mails[1][1]
+  end
+  -- The cleanup is first pending (the run ended), then waits once the tree check is done.
+  local WAITS_WHY = "cleanup waits for approval: the worktree holds files"
+  local waiting, waiting_why, why
   local deadline = time.now() + WAIT_MS / 1000
   while time.now() < deadline do
-    local mails = project_rows(project, ("SELECT text FROM mail WHERE recipient = 'sup:%s' AND text LIKE " ..
-      "'[ymir cleanup] %s%%'"):format(session, run))
-    asked = mails and mails[1] and mails[1][1]
-    if asked then break end
+    waiting, waiting_why = cleanup_of()
+    if waiting == "waiting" and waiting_why == WAITS_WHY then break end
     time.sleep(0.05)
   end
-  local waiting, waiting_why = cleanup_of()
+  local mailed = cleanup_mail()
   local kept = fs.exists(path.join(tree, "made.txt"))
   local copied = fs.exists(path.join(tree, "local.env"))
   local session_db = path.join(project, ".ymir", "local", "runs", run, "session.db")
@@ -730,6 +736,7 @@ local function case_cleanup(home, project)
     if done == "done" then break end
     time.sleep(0.05)
   end
+  local mailed_after = cleanup_mail()
   local gone = not fs.exists(tree)
   local branch = git(project, "rev-parse", "--verify", "-q", "ymir/" .. run)
   c.conn:close()
@@ -738,9 +745,13 @@ local function case_cleanup(home, project)
   if not base.ok then return "git commit: " .. tostring(base.error) end
   if not started.ok then return "sqlite3: " .. tostring(started.error) end
   if state ~= "done" then return "the run is " .. tostring(state) .. ": " .. tostring(data) end
-  if not asked then return "no cleanup ask to the parent; cleanup " .. tostring(waiting) .. ": " .. tostring(waiting_why) end
-  if not asked:find("the worktree holds files", 1, true) then return "the ask: " .. asked end
-  if waiting ~= "waiting" then return "before the approval the cleanup is " .. tostring(waiting) end
+  if waiting ~= "waiting" then
+    return "before the approval the cleanup is " .. tostring(waiting) .. ": " .. tostring(waiting_why)
+  end
+  if waiting_why ~= WAITS_WHY then
+    return "the cleanup why: " .. tostring(waiting_why)
+  end
+  if mailed then return "a cleanup mail to the parent: " .. mailed end
   if not kept then return "the tree went before the approval" end
   if not copied then return "local.env was not copied into the tree" end
   if not dumped:find("skipped missing inputs: nope.txt", 1, true) then
@@ -749,6 +760,7 @@ local function case_cleanup(home, project)
   if not committed.ok then return "git commit in the tree: " .. tostring(committed.error) end
   if not approved.ok then return "sqlite3: " .. tostring(approved.error) end
   if done ~= "done" then return "after the approval the cleanup is " .. tostring(done) .. ": " .. tostring(why) end
+  if mailed_after then return "a cleanup mail to the parent: " .. mailed_after end
   if not gone then return "the tree is still there: " .. tree end
   if not branch.ok then return "the branch that is not merged went" end
 end

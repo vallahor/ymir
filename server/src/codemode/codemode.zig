@@ -383,6 +383,8 @@ const Runner = struct {
     /// no hint lines, as a helper's command with its log in the spill folder gets none.
     runner_depth: u32 = 0,
     bash_purpose: catalog_module.BashPurpose = .tool,
+    /// A helper's own tool call runs: StartOptions.helper.
+    helper_call: bool = false,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
@@ -1944,11 +1946,13 @@ fn call_helper_bash(
     args: []const Value,
     purpose: catalog_module.BashPurpose,
 ) LuaFailure![]const Value {
-    assert(purpose != .tool);
     const runner = runner_of(ev);
     const previous = runner.bash_purpose;
+    const previous_helper = runner.helper_call;
     runner.bash_purpose = purpose;
+    runner.helper_call = true;
     defer runner.bash_purpose = previous;
+    defer runner.helper_call = previous_helper;
     return eval.call_value(ev, bash, args);
 }
 
@@ -3186,7 +3190,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     var call_json = args_json;
     const waits = helper == .wait or helper == .wait_workers;
     if (waits) {
-        if (runner.wait_interrupted) return eval.throw(ev, WAIT_INTERRUPTED);
+        if (runner.wait_interrupted and !mail_poll(ev, helper, fields)) {
+            return eval.throw(ev, WAIT_INTERRUPTED);
+        }
         const cap_ms = runner.options.script_wait_cap_ms;
         if (runner.waited_ms >= cap_ms) {
             const cap_text = try duration_text(ev.arena, cap_ms);
@@ -3356,6 +3362,23 @@ fn textual(helper: helpers.Helper) bool {
 
 const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the script to " ++
     "read it, then wait again";
+
+/// A wait{} for mail with seconds <= 0 and no call=: it takes mail that came and does not wait,
+/// so a wait that ended for mail does not refuse it (the reference waits only a positive time).
+fn mail_poll(ev: *Eval, helper: helpers.Helper, fields: Value) bool {
+    if (helper != .wait) return false;
+    if (fields.kind != .table) return false;
+    const mail = value.raw_get_str(&ev.o, fields.u.t, "mail");
+    const ids = value.raw_get_str(&ev.o, fields.u.t, "ids");
+    if (!value.truthy(mail) and value.truthy(ids)) return false;
+    if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "call"))) return false;
+    const seconds = value.raw_get_str(&ev.o, fields.u.t, "seconds");
+    return switch (seconds.kind) {
+        .int => seconds.u.i <= 0,
+        .float => seconds.u.f <= 0,
+        else => false,
+    };
+}
 
 /// The details of a wait hold a nonempty `notice`: mail ended the wait.
 fn has_notice(arena: Allocator, details_json: []const u8) Allocator.Error!bool {
@@ -3706,7 +3729,12 @@ fn start_catalog(
     const id = runner.catalog.start_with(
         name,
         args_json,
-        .{ .structured = structured, .bash_purpose = runner.bash_purpose, .script = true },
+        .{
+            .structured = structured,
+            .bash_purpose = runner.bash_purpose,
+            .script = true,
+            .helper = runner.helper_call,
+        },
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,

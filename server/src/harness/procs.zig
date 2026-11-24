@@ -76,6 +76,9 @@ allow_inherited_sandbox: bool,
 sandbox_last: ?bool = null,
 warm_failures: u32 = 0,
 job_counter: u32 = 0,
+/// The ended jobs a call read, so a later read of the same job still answers; a ring.
+records: [RECORDS_MAX]JobRecord = @splat(.{}),
+records_next: u32 = 0,
 
 loop: Loop = undefined,
 thread: ?std.Thread = null,
@@ -94,6 +97,15 @@ pub const SLOTS_MAX: u32 = 16;
 pub const JOBS_MAX: u32 = 8;
 /// The most profiles one harness keeps warm shells for.
 pub const PROFILES_MAX: u32 = 4;
+/// The ended jobs whose records stay readable; the oldest goes first.
+pub const RECORDS_MAX: u32 = 32;
+/// The most job numbers a session can read at once: its slots and its records.
+pub const JOB_NUMBERS_MAX: u32 = SLOTS_MAX + RECORDS_MAX;
+/// The longest output file path a job record keeps.
+const RECORD_PATH_MAX: u32 = 1024;
+/// The polls of `job_start` (POLL_START_MS each) before it reads the job as it is.
+const JOB_START_POLLS: u32 = 2000;
+const POLL_START_MS = 5;
 /// The longest command.
 pub const COMMAND_MAX: u32 = 64 * 1024;
 /// Output bytes kept in memory; past them the output goes to a spill file. A text up to the
@@ -265,9 +277,9 @@ const Output = struct {
             .{},
         ) catch |err| {
             if (err == error.NoSpaceLeft) output.machine = .disk_full;
-            output.spill_path.clearRetainingCapacity();
-            output.spill_path.appendSlice(procs.gpa, "-") catch |append_err| switch (append_err) {
-                error.OutOfMemory => {},
+            // A leading '-' marks the spill as lost and keeps the path for the job's report.
+            output.spill_path.insert(procs.gpa, 0, '-') catch |insert_err| switch (insert_err) {
+                error.OutOfMemory => output.spill_path.clearRetainingCapacity(),
             };
             return;
         };
@@ -331,7 +343,14 @@ const Output = struct {
     }
 
     fn has_spill(output: *const Output) bool {
-        return output.spill_path.items.len > 1;
+        return output.spill_path.items.len > 1 and output.spill_path.items[0] != '-';
+    }
+
+    /// The path of a spill file that did not open; "" when none failed.
+    fn lost_spill(output: *const Output) []const u8 {
+        const path = output.spill_path.items;
+        if (path.len > 1 and path[0] == '-') return path[1..];
+        return "";
     }
 
     /// Closes and removes the spill file.
@@ -432,6 +451,8 @@ const Slot = struct {
     /// See `Request.plain`.
     plain: bool = false,
     job_number: u32 = 0,
+    /// A job's command was sent (its output file is open) or the job ended: `job_start`.
+    job_sent: std.atomic.Value(bool) = .init(false),
     /// Set by a caller; the thread acts on it.
     cancel: outcome.Stop = .none,
     command: std.ArrayList(u8) = .empty,
@@ -594,6 +615,34 @@ pub const Peek = struct {
     end: ?End,
     stop: outcome.Stop,
     machine: outcome.Machine,
+    /// The job's time limit; 0: none.
+    limit_ns: u64,
+};
+
+/// An ended job a call read: what a later read of it gives.
+pub const JobRecord = struct {
+    /// 0: an empty place in the ring.
+    number: u32 = 0,
+    end: End = .{ .exited = 0 },
+    stop: outcome.Stop = .none,
+    ms: u64 = 0,
+    limit_ns: u64 = 0,
+    spill_buffer: [RECORD_PATH_MAX]u8 = undefined,
+    spill_len: u32 = 0,
+};
+
+/// A job a call names: one in its slot, or the record of one that ended and was read.
+pub const Job = union(enum) { slot: SlotId, record: u32 };
+
+/// A started job: its shell's pid and its output file, or why it did not start.
+pub const JobStart = struct {
+    pid: i32,
+    /// The file with the job's output; "" when it did not open.
+    spill: []const u8,
+    /// The path of an output file that did not open; "" none.
+    lost_spill: []const u8,
+    /// The start failed before a shell existed.
+    failed: ?process.Child.StartFailure,
 };
 
 pub const Options = struct {
@@ -812,6 +861,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.sandbox_change = if (request.track_sandbox) procs.sandbox_changed(index) else null;
     slot.cancel = .none;
     slot.done.reset();
+    slot.job_sent.store(false, .release);
     if (request.job) {
         procs.job_counter += 1;
         slot.job_number = procs.job_counter;
@@ -945,22 +995,26 @@ pub fn jobs_running(procs: *Procs) bool {
     return false;
 }
 
-/// The slot of a job by its number, or null.
-pub fn find_job(procs: *Procs, number: u32) ?SlotId {
+/// A job by its number: in its slot, or its record; null when the session has none.
+pub fn find_job(procs: *Procs, number: u32) ?Job {
+    assert(number > 0);
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     for (procs.slots, 0..) |slot, index| {
         if (slot.job and slot.job_number == number and
             slot.phase != .free and slot.phase != .releasing)
         {
-            return @fromBackingInt(@intCast(index));
+            return .{ .slot = @fromBackingInt(@intCast(index)) };
         }
+    }
+    for (procs.records, 0..) |record, index| {
+        if (record.number == number) return .{ .record = @intCast(index) };
     }
     return null;
 }
 
-/// The numbers of the jobs that a call can still read, in slot order.
-pub fn job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
+/// The numbers of the jobs that a call can still read, in start order.
+pub fn job_numbers(procs: *Procs, out: *[JOB_NUMBERS_MAX]u32) []const u32 {
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     var count: usize = 0;
@@ -970,7 +1024,68 @@ pub fn job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
             count += 1;
         }
     }
+    for (procs.records) |record| {
+        if (record.number == 0) continue;
+        out[count] = record.number;
+        count += 1;
+    }
+    std.mem.sort(u32, out[0..count], {}, std.sort.asc(u32));
     return out[0..count];
+}
+
+/// Waits until the thread sent a job's command (its output file open) or the job ended, at
+/// most JOB_START_POLLS polls; then reads its pid and its output file.
+pub fn job_start(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemory}!JobStart {
+    const slot = &procs.slots[@backingInt(id)];
+    assert(slot.job);
+    var polls: u32 = 0;
+    while (!slot.job_sent.load(.acquire) and polls < JOB_START_POLLS) : (polls += 1) {
+        procs.io.sleep(.fromMilliseconds(POLL_START_MS), .awake) catch |err| switch (err) {
+            error.Canceled => break,
+        };
+    }
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    const output = &slot.output;
+    const failed: ?process.Child.StartFailure = if (slot.phase == .ended) switch (slot.end_of()) {
+        .failed_start => |failure| failure,
+        .exited, .signaled, .crashed => null,
+    } else null;
+    return .{
+        .pid = slot.pid.load(.acquire),
+        .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
+        .lost_spill = try arena.dupe(u8, output.lost_spill()),
+        .failed = failed,
+    };
+}
+
+/// Keeps the record of an ended job a call read and gives its slot back to the thread. A full
+/// ring drops its oldest record.
+pub fn retire(procs: *Procs, id: SlotId) void {
+    const slot = &procs.slots[@backingInt(id)];
+    assert(slot.done.isSet());
+    assert(slot.job);
+    procs.mutex.lockUncancelable(procs.io);
+    defer {
+        slot.phase = .releasing;
+        procs.mutex.unlock(procs.io);
+        procs.wake();
+    }
+    assert(slot.phase == .ended);
+    const record = &procs.records[procs.records_next];
+    procs.records_next = (procs.records_next + 1) % RECORDS_MAX;
+    record.* = .{
+        .number = slot.job_number,
+        .end = slot.end_of(),
+        .stop = slot.stop,
+        .ms = (slot.ended_ns -| slot.started_ns) / std.time.ns_per_ms,
+        .limit_ns = slot.timeout_ns,
+    };
+    const path = if (slot.output.has_spill()) slot.output.spill_path.items else "";
+    if (path.len <= RECORD_PATH_MAX) {
+        @memcpy(record.spill_buffer[0..path.len], path);
+        record.spill_len = @intCast(path.len);
+    }
 }
 
 pub fn job_number(procs: *Procs, id: SlotId) u32 {
@@ -997,6 +1112,30 @@ pub fn command_tail(procs: *Procs, buffer: []u8) ?[]const u8 {
     return null;
 }
 
+/// A job's state: its slot's (`peek`) or its record's.
+pub fn peek_job(procs: *Procs, job: Job, arena: std.mem.Allocator) error{OutOfMemory}!Peek {
+    const index = switch (job) {
+        .slot => |id| return procs.peek(id, arena),
+        .record => |index| index,
+    };
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    const record = &procs.records[index];
+    return .{
+        .running = false,
+        .tail = "",
+        .head = "",
+        .total = 0,
+        .newlines = 0,
+        .spill = try arena.dupe(u8, record.spill_buffer[0..record.spill_len]),
+        .ms = record.ms,
+        .end = record.end,
+        .stop = record.stop,
+        .machine = .none,
+        .limit_ns = record.limit_ns,
+    };
+}
+
 /// A job's output so far.
 pub fn peek(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemory}!Peek {
     const slot = &procs.slots[@backingInt(id)];
@@ -1016,6 +1155,7 @@ pub fn peek(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemo
         .end = if (slot.phase == .ended) slot.end_of() else null,
         .stop = slot.stop,
         .machine = output.machine,
+        .limit_ns = slot.timeout_ns,
     };
 }
 
@@ -1421,6 +1561,7 @@ fn send_command(procs: *Procs, index: usize) void {
         if (!slot.output.has_spill()) slot.output.open_spill(procs);
         procs.mutex.unlock(procs.io);
     }
+    if (slot.job) slot.job_sent.store(true, .release);
     if (slot.timeout_ns > 0 and slot.child_live and slot.child.end == null) {
         slot.timer = timer_or_null(
             procs.loop.timer_after(slot.timeout_ns, token(index, PART_TIMER)),
@@ -1526,6 +1667,7 @@ fn finish(procs: *Procs, index: usize) void {
     slot.ended_ns = procs.clock.monotonic_ns();
     slot.phase = .ended;
     procs.mutex.unlock(procs.io);
+    slot.job_sent.store(true, .release);
     slot.done.set(procs.io);
 }
 
