@@ -181,6 +181,9 @@ pub const DiffView = struct {
     launcher_choice: ?LauncherChoice = null,
     terminal_requested: bool = false,
     pull_tab: ?@import("github.zig").Number = null,
+    source: enum { pending, git, recorded } = .pending,
+    probe_source: bool = false,
+    jump: ?u32 = null,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
     files: [FILES_MAX]File = undefined,
@@ -237,6 +240,8 @@ pub const DiffView = struct {
         for (files) |file| bytes += file.path.len;
         if (bytes > PATH_BYTES_MAX) return error.PathsTooLong;
         try view.rows.load(view.gpa, files);
+        view.source = .git;
+        view.jump = null;
         view.body = .{};
         view.paths_len = 0;
         for (files, 0..) |file, index| {
@@ -288,6 +293,24 @@ pub const DiffView = struct {
             if (std.mem.eql(u8, view.path(index), path_bytes)) return index;
         }
         return null;
+    }
+
+    /// The file chip opens at an exact or nearest new-side line.
+    pub fn focus_recorded(view: *DiffView, path_bytes: []const u8, line: ?u32) bool {
+        if (view.source != .recorded) return false;
+        const file = view.find_path(path_bytes) orelse return false;
+        var first: u32 = 0;
+        for (view.files[0..file], 0..) |other, i| {
+            first += 1;
+            if (other.open) first += view.rows.section(@intCast(i)).count;
+        }
+        view.files[file].open = true;
+        view.body.selection = null;
+        const row = if (line) |number| view.rows.line_row(file, number) else null;
+        view.body.revealed_row = row;
+        view.jump = first + if (row) |index| 1 + index - view.rows.section(file).first else 0;
+        view.surface = .diff;
+        return true;
     }
 
     fn reveal_tint(view: *DiffView, ctx: *Context) Error!?RevealTint {
@@ -360,8 +383,25 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    const files_action = try draw_files(view, ctx, sizes, options.code_font);
-    if (view.tree) try draw_tree(view, ctx, sizes);
+    const files_action: Action = if (view.source == .recorded and view.count == 0) empty: {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_x = .center,
+            .align_y = .center,
+            .padding_x = .md,
+            .gap = .sm,
+        });
+        const icon: Icon = .file_diff;
+        _ = try ymui.label(ctx, @src(), icon.glyph(), .{ .icon = icon, .color = .faint });
+        _ = try ymui.label(ctx, @src(), "No recorded patches.", .{
+            .role = .small,
+            .color = .faint,
+        });
+        ymui.column_end(ctx);
+        break :empty .none;
+    } else try draw_files(view, ctx, sizes, options.code_font);
+    if (view.tree and view.count > 0) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
     ymui.column_end(ctx);
@@ -392,14 +432,16 @@ fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
+const PanelTab = enum { panel_tab, open_file_tab };
+
 fn tab_begin(
     ctx: *Context,
     sizes: Sizes,
-    tag: []const u8,
+    tab: PanelTab,
     insets: ymui.element.Insets,
 ) Error!ymui.Id {
     const id = try ymui.row_begin(ctx, @src(), .{
-        .tag = tag,
+        .tag = @tagName(tab),
         .height = .{ .fixed = sizes.tab_height },
         .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
@@ -408,7 +450,11 @@ fn tab_begin(
         .radius = .round,
         .align_y = .center,
     });
-    try space(ctx, @src(), sizes.tab_pad);
+    const inset = switch (tab) {
+        .panel_tab => sizes.tab_pad,
+        .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
+    };
+    try space(ctx, @src(), inset);
     return id;
 }
 
@@ -421,6 +467,7 @@ const CenterTab = struct {
     pinned: bool = false,
     icon_color: ColorToken = .muted,
     active: bool,
+    underlined: bool = false,
 };
 
 /// The hit box stays the full height, even when its background is the shorter hover pill.
@@ -474,6 +521,21 @@ fn center_tab(view: *DiffView, ctx: *Context, sizes: Sizes, tab: CenterTab) Erro
     }
     try space(ctx, @src(), if (tab.worker) sizes.tab_pad / 2 else sizes.tab_pad);
     ymui.row_end(ctx);
+    if (tab.underlined) {
+        const thickness: f32 = @floatFromInt(ctx.metrics.border(.thin));
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .height = .{ .fixed = sizes.tab_height - sizes.hover_top -
+                sizes.hover_height - thickness },
+        });
+        ymui.box_end(ctx);
+        _ = try ymui.box_begin(ctx, @src(), .{
+            .tag = "active_tab_line",
+            .width = .grow,
+            .height = .{ .fixed = thickness },
+            .fill = .accent,
+        });
+        ymui.box_end(ctx);
+    }
     const pin = if (tab.worker) try worker_menu(view, ctx, id, hit, tab.pinned) else false;
     ymui.box_end(ctx);
     if (pin) return .pin;
@@ -525,7 +587,13 @@ fn worker_menu(
     return false;
 }
 
-pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error!bool {
+pub fn main_strip(
+    view: *DiffView,
+    ctx: *Context,
+    sizes: Sizes,
+    app: *App,
+    underlined: bool,
+) Error!bool {
     try strip_begin(ctx, sizes, "center_tabs");
     const active = app.active_worker_tab();
     const main = try center_tab(view, ctx, sizes, .{
@@ -533,6 +601,7 @@ pub fn main_strip(view: *DiffView, ctx: *Context, sizes: Sizes, app: *App) Error
         .tag = "main_tab",
         .label = "Main",
         .active = active == null,
+        .underlined = underlined,
     });
     if (main == .select and active != null) {
         app.activate_worker_tab(null);
@@ -618,7 +687,7 @@ pub fn panel_strip(
 ) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    const base = try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
+    const base = try tab_begin(ctx, sizes, .panel_tab, .{ .top = .xs, .bottom = .tab_gap });
     const icon: Icon = switch (view.surface) {
         .diff => .file_diff,
         .files => .folder,
@@ -662,7 +731,7 @@ pub fn panel_strip(
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
     if (opened) |name| {
-        _ = try tab_begin(ctx, sizes, "open_file_tab", .{ .top = .xs, .bottom = .tab_gap });
+        _ = try tab_begin(ctx, sizes, .open_file_tab, .{ .top = .xs, .bottom = .tab_gap });
         _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
             .color = .text,
             .role = .small,
@@ -877,6 +946,7 @@ fn draw_toolbar(
     });
     const totals = view.totals();
     const key = view_key.hash(.{ .toolbar = .{
+        .recorded = view.source == .recorded,
         .width = width,
         .narrow = pane_width <= sizes.narrow,
         .head = view.head(),
@@ -888,9 +958,8 @@ fn draw_toolbar(
     } });
     if (try ymui.view.begin(ctx, @src(), key)) {
         defer ymui.view.end(ctx);
-        // The source picker's menu (Uncommitted, All recorded edits, Last run) comes with the
-        // sources: the data gives the branch changes only.
-        _ = try label_button(ctx, @src(), sizes, "source", "Changes", .ui);
+        const source = if (view.source == .recorded) "All recorded edits" else "Changes";
+        _ = try label_button(ctx, @src(), sizes, "source", source, .ui);
         if (view.head_len > 0) try draw_branches(view, ctx, sizes, pane_width);
         try ymui.spacer(ctx, @src(), .none);
         if (view.count > 0) {
@@ -1029,6 +1098,13 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
             tail += 1;
             left -= sizes.row;
         }
+    }
+    if (view.jump) |index| {
+        if (ctx.box_of(list) != null) {
+            const above: u32 = @intFromFloat(@max(0, @floor(height / (3 * g.pitch))));
+            body.first = index -| above;
+            view.jump = null;
+        } else ctx.refresh(@src());
     }
     body.first = @min(body.first, total -| @max(1, tail));
     var skip = body.first;
@@ -1193,7 +1269,8 @@ fn draw_tree(view: *const DiffView, ctx: *Context, sizes: Sizes) Error!void {
         .tag = "files_tree",
         .width = .{ .fixed = sizes.tree },
         .height = .grow,
-        .padding = .sm,
+        .padding = .md,
+        .padding_y = .sm,
         .border = .thin,
         .border_sides = .{ .right = false, .top = false, .bottom = false },
         .clip_x = true,

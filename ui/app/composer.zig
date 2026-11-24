@@ -60,6 +60,7 @@ const footer = @import("prompt_footer.zig");
 
 pub const DrawOptions = struct {
     can_find_files: bool,
+    project_draft: bool = false,
     status: *const @import("status.zig").Status,
     running: bool,
     allow_drop: bool,
@@ -1041,6 +1042,7 @@ pub const Composer = struct {
             ctx,
             options.status,
             options.width,
+            options.project_draft,
             composer.footer_state(options.running),
             input.focused and composer.history_cursor != null and !input.changed,
             if (composer.image_io != null) &composer.attach_open else null,
