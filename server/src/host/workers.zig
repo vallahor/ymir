@@ -216,6 +216,7 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
         .notice = risk_review.hook(),
         .cleaner = &project.cleaner,
+        .state_root = h.config.state_root,
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(

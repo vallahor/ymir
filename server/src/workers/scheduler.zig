@@ -22,7 +22,8 @@ const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
-const git_facts = @import("git_facts.zig");
+const progress = @import("progress.zig");
+const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
 
@@ -141,6 +142,8 @@ pub const Options = struct {
     limit: ?limit_module.Hook = null,
     /// The host holds this reservation until the last cleanup job returns.
     cleaner: ?*const cleanup_module.Cleaner = null,
+    /// The folder of planner.db, for the plan progress of an end notice; empty: none.
+    state_root: []const u8 = "",
 };
 
 /// The most bytes the usage arena keeps between two usage events.
@@ -166,24 +169,15 @@ pub fn end_text(
     var review_arena: std.heap.ArenaAllocator = .init(gpa);
     defer review_arena.deinit();
     const review = try risk_review.notice_of(review_arena.allocator(), run);
-    const git = git_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const evidence = if (run.report_red_green.len > 0)
         std.json.parseFromSliceLeaky(red_green.Report, review_arena.allocator(), run.report_red_green, .{ .ignore_unknown_fields = true }) catch null
     else
         null;
-    end_text_write(&out.writer, run, subtree, answer, review, git, evidence, config) catch
+    end_text_write(&out.writer, run, subtree, answer, review, evidence, config) catch
         return error.OutOfMemory;
     return out.toOwnedSlice();
-}
-
-/// The git facts of a done run's report; null: none, or the row's JSON does not read.
-fn git_of(arena: std.mem.Allocator, run: *const Run) ?git_facts.GitFacts {
-    if (run.state != .done or run.report_git.len == 0) return null;
-    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const GitFacts = git_facts.GitFacts;
-    return std.json.parseFromSliceLeaky(GitFacts, arena, run.report_git, options) catch null;
 }
 
 fn end_text_write(
@@ -192,7 +186,6 @@ fn end_text_write(
     subtree: run_module.Usage,
     answer: []const u8,
     review: []const u8,
-    git: ?git_facts.GitFacts,
     evidence: ?red_green.Report,
     config: actor_module.Config,
 ) std.Io.Writer.Error!void {
@@ -234,10 +227,6 @@ fn end_text_write(
     try w.writeAll("; subtree: ");
     try cost_text(w, subtree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
-    if (git) |facts| {
-        try w.writeByte('\n');
-        try git_facts.write_line(w, &facts);
-    }
     // The lines before the answer: unless the run simply ended well, its status and what the
     // parent can do; then report{}'s result and its risk review.
     const status = Status.status_of(run, .{});
@@ -797,6 +786,28 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
     entry.answer_unsaved = null;
 }
 
+/// The plan progress of `run`'s end notice, in `arena`; empty: none, or planner.db does not
+/// read (the notice goes without it).
+fn progress_of(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) []const u8 {
+    const root = scheduler.options.state_root;
+    if (root.len == 0) return "";
+    const file = std.fs.path.join(arena, &.{ root, "planner.db" }) catch return "";
+    const path = arena.dupeSentinel(u8, file, 0) catch return "";
+    var refusal: store.Refusal = .{};
+    var db = store.open(.planner, path, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => return "",
+        else => {
+            std.log.warn("workers: planner.db did not open for {s}: {t}", .{ run.id, err });
+            return "";
+        },
+    };
+    defer db.close();
+    return progress.terminal_text(arena, db, run) catch |err| {
+        std.log.warn("workers: the plan progress of {s} was not read: {t}", .{ run.id, err });
+        return "";
+    };
+}
+
 /// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
 /// each run that monitors it, rings them, and feeds `told` back to the actor.
 fn tell(scheduler: *Scheduler, index: u32) Error!void {
@@ -811,11 +822,19 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     };
     const answer = stored orelse try gpa.dupe(u8, "");
     defer gpa.free(answer);
+    var progress_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer progress_arena.deinit();
+    const snapshot = scheduler.progress_of(progress_arena.allocator(), run);
+    const prose = if (answer.len != 0) answer else run.result;
     const text = try end_text(
         gpa,
         run,
         scheduler.actor.subtree_usage(index),
-        if (answer.len != 0) answer else run.result,
+        if (snapshot.len == 0) prose else try std.mem.concat(
+            progress_arena.allocator(),
+            u8,
+            &.{ snapshot, "\n\n", prose },
+        ),
         scheduler.actor.config,
     );
     defer gpa.free(text);
@@ -1424,6 +1443,44 @@ test "workers scheduler: the end notice: status, result and review come before t
     try testing.expect(try end_urgent(testing.allocator, &run));
     run.risk_review_state = .none;
     try testing.expect(!try end_urgent(testing.allocator, &run));
+}
+
+test "workers scheduler: the end notice shows the open steps of the run's plan before the answer" {
+    const planner = @import("planner.zig");
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [256]u8 = undefined;
+    const root = try std.mem.print(&root_buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const plan = plan: {
+        var path_buffer: [256]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buffer, "{s}/planner.db", .{root}, 0);
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.planner, path, .read_write, &refusal);
+        defer db.close();
+        const steps: []const planner.StepIn = &.{.{ .title = "Build", .who = "yw_w" }};
+        break :plan (try planner.create(db, "/p", "s1", "Parser", "", steps, 10)).ok;
+    };
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .state_root = root,
+    });
+    defer s.deinit();
+    var run = try new_run("yw_w", "sup:s1", false);
+    run.plan = plan;
+    run.step = 1;
+    const w = try s.start(run);
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "ok" } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    var want_buffer: [512]u8 = undefined;
+    const want = try std.mem.print(&want_buffer, "(excludes summaries and keepwarm)\n\n" ++
+        "P{d}.1 Build: incomplete\nThis snapshot is status: it authorizes no restart or " ++
+        "resend by itself; your task decides whether to resume this worker.\n\nok", .{plan});
+    try testing.expect(std.mem.endsWith(u8, mails[0].text, want));
 }
 
 test "workers scheduler: a drift sets the status; its second level tells the parent once" {

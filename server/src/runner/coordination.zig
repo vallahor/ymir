@@ -4468,7 +4468,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     );
     try testing.expect(!mail.is_error);
     const want_notice = try arena.print(
-        \\Git: branch ymir/w · head {s} · 3 ahead, 0 behind main · 2 uncommitted files
+        \\(excludes summaries and keepwarm)
         \\
         \\Result: {s}
         \\Red-green: pkg.regression: verified (history: red at {s} (uncommitted edits), green at {s} (uncommitted edits); the code changed since)
@@ -4476,7 +4476,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
         \\Red-green: pkg.new: verified (base_run: no red run recorded; fails at base {s} (pkg.new); passes at head {s})
         \\Red-green: pkg.other: not_red_at_base (base_run: no red run recorded; passes at base {s} with the head's 1 test file(s): it proves nothing)
         \\Red-green: pkg.limit: could_not_run (base_run: no red run recorded; at most 3 tests are run per report{{}})
-    , .{ history.head, want, history.head, history.head, history.base, history.base, history.head, history.base });
+    , .{ want, history.head, history.head, history.base, history.base, history.head, history.base });
     if (std.mem.find(u8, mail.text, want_notice) == null) {
         std.debug.print("missing notice:\n{s}\nresult:\n{s}\n", .{ want_notice, mail.text });
         return error.MissingResultLine;

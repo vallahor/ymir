@@ -748,7 +748,10 @@ stops, holds or asks to confirm a start.
 
 **End notice.** When a run ends, its parent gets one mail row from `ymir`:
 ``[ymir_worker completed|cancelled|FAILED] **agent** (runId `id`, exit N)``, a usage line, then the run's full last
-answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.zig:end_text`). A session's own
+answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.zig:end_text`). Before the answer
+come the open steps of the run's plan step and of the newest plan the run made, one line each
+(`P3.1 Build: blocked (no key); acceptance 1 unchecked, 0 failed`), and a line that the snapshot is status only
+(`server/src/workers/progress.zig:terminal_text`). A session's own
 workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
 The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
 until the scheduler releases it.
@@ -758,8 +761,7 @@ the HEAD commit, the branch, the base (the branch of the main checkout), the com
 base, and the count of uncommitted files (`server/src/workers/git_facts.zig:read`). Each fact is one git command
 with a 10 s timeout and a 1 MiB output limit; a fact that git does not give stays unknown, and `done{}` goes on.
 The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 check ok · uncommitted`), the
-`done{}` details get `git`, the run row keeps them (`report_git`), and the end notice gets a line
-`Git: branch ymir/w · head 3f2a1b0c · 2 ahead, 0 behind main · 1 uncommitted file`. A checkout with no commit
+`done{}` details get `git`, and the run row keeps them (`report_git`). A checkout with no commit
 since the base and no uncommitted file has no changes: a pass needs no checks, the line says
 `no changes; no checks needed`, and no risk review runs. Tests:
 `server/src/workers/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
