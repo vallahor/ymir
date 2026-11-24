@@ -301,6 +301,8 @@ fn preview_split(
     finished: Procs.Finished,
     base: []const u8,
 ) error{OutOfMemory}!Preview {
+    if (!finished.cut and !finished.err.cut)
+        return preview_whole(arena, spill, kind, finished, base);
     const out = parts_of(finished);
     const err = stream_parts(finished.err);
     if (err.total == 0) return preview_of(arena, spill, kind, out, finished.spill, base);
@@ -327,6 +329,76 @@ fn preview_split(
         .cut = over,
         .spill = path,
     };
+}
+
+/// `preview_split` of two streams that memory kept whole: each is cleaned (a binary one is its
+/// note) and shows its paths relative first, so the cap decides on the text the model reads.
+fn preview_whole(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    finished: Procs.Finished,
+    base: []const u8,
+) error{OutOfMemory}!Preview {
+    assert(!finished.cut and !finished.err.cut);
+    const out_clean = try model_text.clean(arena, finished.output);
+    const err_clean = try model_text.clean(arena, finished.err.output);
+    var path: []const u8 = "";
+    if (out_clean.binary or err_clean.binary) path = try whole_spill(arena, spill, kind, finished);
+    const out_text = try cwd_relative(arena, if (out_clean.binary)
+        try binary_note(arena, finished.total, path)
+    else
+        out_clean.text, base);
+    const err_text = try cwd_relative(arena, if (err_clean.binary)
+        try binary_note(arena, finished.err.total, path)
+    else
+        err_clean.text, base);
+    const out_size: cap.Size = .of_text(out_text);
+    const err_size: cap.Size = .of_text(err_text);
+    const sep = if (out_text.len > 0 and err_text.len > 0 and out_text[out_text.len - 1] != '\n')
+        "\n"
+    else
+        "";
+    const err_head = if (err_text.len > 0) "[stderr]\n" else "";
+    const over = out_size.bytes + err_size.bytes > cap.CAP or
+        out_size.lines + err_size.lines > cap.OUT_LINES;
+    if (!over) return .{
+        .text = try std.mem.concat(arena, u8, &.{ out_text, sep, err_head, err_text }),
+        .cut = false,
+        .spill = path,
+    };
+    if (path.len == 0) path = try whole_spill(arena, spill, kind, finished);
+    const bytes = share(out_size.bytes, err_size.bytes, cap.CAP);
+    const lines = share(out_size.lines, err_size.lines, cap.OUT_LINES);
+    const err_line0 = std.mem.count(u8, out_text, "\n") + sep.len + 1;
+    return .{ .text = try std.mem.concat(arena, u8, &.{
+        try cut_text(arena, out_text, bytes.out, lines.out, path, 0),
+        sep,
+        err_head,
+        try cut_text(arena, err_text, bytes.err, lines.err, path, err_line0),
+    }), .cut = true, .spill = path };
+}
+
+/// `text` cut to `max` bytes and `lines_max` lines, a quarter from its head; `text` when it fits.
+fn cut_text(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    max: u64,
+    lines_max: u64,
+    path: []const u8,
+    line0: u64,
+) error{OutOfMemory}![]const u8 {
+    const bytes_max: u32 = @intCast(@min(max, cap.CAP));
+    const kept = (try cap.cut(
+        arena,
+        .of_text(text),
+        bytes_max,
+        bytes_max / 4,
+        @intCast(@min(lines_max, cap.OUT_LINES)),
+        path,
+        line0,
+    )) orelse return text;
+    return std.mem.concat(arena, u8, &.{ kept.head, kept.note, kept.tail });
 }
 
 /// A script's output and the end marker of its cut ("" when it is whole).

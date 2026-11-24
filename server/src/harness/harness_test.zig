@@ -447,6 +447,34 @@ test "harness bash: a direct call shows paths under its folder relative, a scrip
     try testing.expect(std.mem.startsWith(u8, script.text, absolute));
 }
 
+test "harness bash: a direct call's cap decides on the relative text, not on the raw bytes" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // Each stream stays in memory; both raw are over the cap, both relative are far under it.
+    const line_bytes = fixture.root.len + "/x\n".len;
+    const count = @min(40_000 / line_bytes, 900);
+    try testing.expect(2 * count * line_bytes > 51_200);
+    const command = try arena.print(
+        "{{\"command\":\"for i in $(seq 1 {d}); do echo \\\"$PWD/x\\\"; " ++
+            "echo \\\"$PWD/y\\\" >&2; done\"}}",
+        .{count},
+    );
+    const direct = fixture.bash_as(command, .direct);
+    try testing.expect(!direct.failed);
+    var want: std.ArrayList(u8) = .empty;
+    for (0..count) |_| try want.appendSlice(arena, "x\n");
+    try want.appendSlice(arena, "[stderr]\n");
+    for (0..count) |_| try want.appendSlice(arena, "y\n");
+    try want.appendSlice(arena, "[exit 0 · ");
+    if (!std.mem.startsWith(u8, direct.text, want.items)) {
+        std.debug.print("got: {s}\n", .{direct.text});
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "harness bash: binary output is a note with its size; the spill file keeps the bytes" {
     try skip_windows();
     var fixture: Fixture = undefined;
