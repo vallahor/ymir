@@ -245,7 +245,7 @@ test "claude settings: left out: a path glob with a class or braces" {
 /// The profile of Claude's own trees with `config_dir` ($CLAUDE_CONFIG_DIR, "" for none).
 fn own_profile(arena: std.mem.Allocator, config_dir: []const u8) !Profile {
     const own = try claude_settings.own_trees(arena, "/h", config_dir);
-    return claude_settings.sandbox_profile(.{ .write_roots = &.{"/p"} }, own);
+    return claude_settings.sandbox_profile(arena, .{ .write_roots = &.{"/p"} }, own);
 }
 
 test "claude settings: own trees: $CLAUDE_CONFIG_DIR is writable" {
@@ -271,12 +271,65 @@ test "claude settings: own trees: Claude's data, state and cache folders are alw
         profile.writable("/h/.local/state/claude/a") and profile.writable("/h/.cache/claude/a"));
 }
 
+test "claude settings: sandbox text: Claude's own tree is writable and its credentials not hidden" {
+    const builtin = @import("builtin");
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const seatbelt = @import("../sandbox/seatbelt.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "h/.claude");
+    try tmp.dir.createDirPath(testing.io, "h/.ssh");
+    try tmp.dir.createDirPath(testing.io, "p");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "h" });
+    const credentials = try std.fs.path.join(arena, &.{ home, ".claude/.credentials.json" });
+    const base = try Profile.build(arena, testing.io, .{
+        .write = &.{try std.fs.path.join(arena, &.{ root, "p" })},
+        .home = home,
+        .hide = &.{
+            .{ .path = try std.fs.path.join(arena, &.{ home, ".ssh" }), .tree = true },
+            .{ .path = credentials, .tree = false },
+        },
+    });
+    const own_tree = try std.fs.path.join(arena, &.{ home, ".claude" });
+    const own = try claude_settings.own_trees(arena, home, "");
+    const profile = try claude_settings.sandbox_profile(arena, base, own);
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try seatbelt.write_profile(&text.writer, &profile);
+    const sbpl = text.written();
+    const contains = struct {
+        fn in(haystack: []const u8, part: []const u8) bool {
+            return std.mem.find(u8, haystack, part) != null;
+        }
+    }.in;
+    try testing.expect(contains(sbpl, try arena.print("(subpath \"{s}\")", .{own_tree})));
+    try testing.expect(contains(sbpl, "(regex #\"^"));
+    try testing.expect(contains(sbpl, "/.ssh"));
+    try testing.expect(!contains(sbpl, "deny network-outbound (remote ip"));
+    try testing.expect(!contains(sbpl, credentials));
+    // Without its own trees the floor hides the credentials.
+    var plain_text: std.Io.Writer.Allocating = .init(arena);
+    try seatbelt.write_profile(&plain_text.writer, &base);
+    try testing.expect(contains(plain_text.written(), credentials));
+    // The child's argv starts under sandbox-exec with this profile; the command comes last.
+    const argv = try seatbelt.wrap(arena, &profile, &.{ "/usr/local/bin/claude", "-p" }, "");
+    try testing.expect(argv.len > 3);
+    try testing.expectEqualStrings(seatbelt.SANDBOX_EXEC, argv[0]);
+    try testing.expectEqualStrings("-p", argv[1]);
+    try testing.expectEqualStrings(sbpl, argv[2]);
+    try testing.expectEqualStrings("/usr/local/bin/claude", argv[argv.len - 2]);
+    try testing.expectEqualStrings("-p", argv[argv.len - 1]);
+}
+
 test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const own = try claude_settings.own_trees(arena_state.allocator(), "/h", "");
     const base: Profile = .{ .write_roots = &.{"/p"} };
-    const profile = claude_settings.sandbox_profile(base, own);
+    const profile = try claude_settings.sandbox_profile(arena_state.allocator(), base, own);
     try testing.expect(profile.net.effective() == .on and profile.writable(
         "/h/.claude/settings.json",
     ) and profile.writable("/h/.claude.json") and profile.writable("/p/a") and

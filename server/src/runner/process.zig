@@ -1143,7 +1143,7 @@ pub fn run(
         init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "",
     );
     var claude_profile: ?Profile = if (session_tools.start_profile()) |profile|
-        claude_settings.sandbox_profile(profile, claude_own)
+        try claude_settings.sandbox_profile(arena, profile, claude_own)
     else
         null;
     const effects = safe_root.check_account_effect(init.environ_map);

@@ -236,11 +236,31 @@ pub fn own_trees(
 }
 
 /// The claude child's profile: the shells' `base`, the network on (Claude calls its API), and
-/// `own` writable.
-pub fn sandbox_profile(base: Profile, own: []const []const u8) Profile {
+/// `own` writable. The floor's hidden paths inside `own` (Claude's credentials file) stay
+/// visible: Claude reads its own login. The list is in `arena`.
+pub fn sandbox_profile(
+    arena: std.mem.Allocator,
+    base: Profile,
+    own: []const []const u8,
+) std.mem.Allocator.Error!Profile {
     var profile = base;
     profile.net = .{ .mode = .on };
     profile.own = own;
+    var hide: std.ArrayList(Profile.Hide) = .empty;
+    for (base.hide) |item| {
+        if (!in_any(own, item.path)) try hide.append(arena, item);
+    }
+    profile.hide = hide.items;
     assert(profile.net.effective() == .on);
+    assert(profile.hide.len <= base.hide.len);
     return profile;
+}
+
+/// True when `path` is one of `trees` or inside one.
+fn in_any(trees: []const []const u8, path: []const u8) bool {
+    for (trees) |tree| {
+        if (!std.mem.startsWith(u8, path, tree)) continue;
+        if (path.len == tree.len or std.fs.path.isSep(path[tree.len])) return true;
+    }
+    return false;
 }
