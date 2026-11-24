@@ -423,55 +423,54 @@ fn cut_text(
 /// A script's output and the end marker of its cut ("" when it is whole).
 const ScriptOutput = struct { preview: Preview, mark: []const u8 };
 
-/// The output of a script's call: whole, or past the tool cap its head and the marker of
-/// `cap.script_cut`. The spill file gets the whole output first, so the marker can name it.
-/// A binary stream is a note with its size and the spill file. Paths stay absolute. A stream
-/// that memory did not keep whole counts its bytes and lines as written.
+fn clean_stream(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+    cut: bool,
+    captured: ?Procs.CleanText,
+) error{OutOfMemory}!Procs.CleanText {
+    if (cut) return captured.?;
+    const clean = try model_text.clean(arena, bytes);
+    return measured(clean.text, clean.binary);
+}
+
+fn measured(text: []const u8, binary: bool) Procs.CleanText {
+    return .{
+        .head = text,
+        .bytes = text.len,
+        .newlines = std.mem.count(u8, text, "\n"),
+        .ends_line = std.mem.endsWith(u8, text, "\n"),
+        .binary = binary,
+    };
+}
+
+/// Render the captured streams. Counts describe the model text, not the saved file, which
+/// can be masked, short or absent. Binary streams contribute their rendered notes instead.
 fn script_output(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
     finished: Procs.Finished,
 ) error{OutOfMemory}!ScriptOutput {
-    const out = parts_of(finished);
-    const err = stream_parts(finished.err);
-    const whole_here = !finished.cut and !finished.err.cut;
-    const out_clean = try model_text.clean(arena, out.head);
-    const err_clean = try model_text.clean(arena, err.head);
+    var out = try clean_stream(arena, finished.output, finished.cut, finished.clean);
+    var err = try clean_stream(arena, finished.err.output, finished.err.cut, finished.err.clean);
     var path: []const u8 = "";
-    if (out_clean.binary or err_clean.binary) path = try whole_spill(arena, spill, kind, finished);
-    const out_text = if (out_clean.binary)
-        try binary_note(arena, out.total, path)
+    if (out.binary or err.binary) path = try whole_spill(arena, spill, kind, finished);
+    if (out.binary) out = measured(try binary_note(arena, finished.total, path), false);
+    if (err.binary) err = measured(try binary_note(arena, finished.err.total, path), false);
+    const label = if (err.bytes == 0) "" else if (out.bytes == 0 or out.ends_line)
+        "[stderr]\n"
     else
-        out_clean.text;
-    const err_text = if (err_clean.binary)
-        try binary_note(arena, err.total, path)
-    else
-        err_clean.text;
-    // The line between stdout and `[stderr]`, as the model reads them.
-    const has_err = err_text.len > 0;
-    const sep = if (has_err and out_text.len > 0 and out_text[out_text.len - 1] != '\n')
-        "\n"
-    else
-        "";
-    const err_head = if (has_err) "[stderr]\n" else "";
-    const text = if (finished.cut) out_text else try std.mem.concat(arena, u8, &.{
-        out_text, sep, err_head, err_text,
-    });
-    const raw_err = err.total > 0;
-    const raw_size: cap.Size = .{
-        .bytes = out.total + (if (raw_err) stderr_sep(out).len + "[stderr]\n".len else 0) +
-            err.total,
-        .lines = line_count(out) + line_count(err) + @intFromBool(raw_err),
+        "\n[stderr]\n";
+    const size: cap.Size = .{
+        .bytes = out.bytes + label.len + err.bytes,
+        .lines = out.newlines + err.newlines + @intFromBool(out.bytes > 0 and !out.ends_line) +
+            @intFromBool(err.bytes > 0) + @intFromBool(err.bytes > 0 and !err.ends_line),
     };
-    // The marker counts the text the model would read whole: past HEAD_MAX, the clean bytes
-    // and lines of the spill file.
-    const size: cap.Size = if (whole_here)
-        .of_text(text)
-    else if (out_clean.binary or err_clean.binary)
-        raw_size
+    const text = if (err.bytes == 0 or out.head.len < out.bytes)
+        out.head
     else
-        try clean_size(arena, spill.io, finished.spill, raw_size.bytes) orelse raw_size;
+        try std.mem.concat(arena, u8, &.{ out.head, label, err.head });
     if (!size.over()) return .{
         .preview = .{ .text = text, .cut = false, .spill = path },
         .mark = "",
@@ -479,54 +478,6 @@ fn script_output(
     if (path.len == 0) path = try whole_spill(arena, spill, kind, finished);
     const cut = (try cap.script_cut(arena, text, size, path)).?;
     return .{ .preview = .{ .text = cut.kept, .cut = true, .spill = path }, .mark = cut.mark };
-}
-
-/// The bytes of one read of `clean_size`.
-const CLEAN_CHUNK: u32 = 1 << 20;
-
-/// The size of the whole output in `path` (stdout, `[stderr]`, stderr) as `model_text.clean`
-/// leaves it. Null when the file is not `raw_bytes` long (a short or masked spill) or a read
-/// fails: the caller keeps the raw size.
-fn clean_size(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    raw_bytes: u64,
-) error{OutOfMemory}!?cap.Size {
-    if (path.len == 0) return null;
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
-    defer file.close(io);
-    const file_size = (file.stat(io) catch return null).size;
-    if (file_size != raw_bytes) return null;
-    assert(file_size <= Procs.SPILL_MAX);
-    const buffer = try arena.alloc(u8, CLEAN_CHUNK);
-    var scratch: std.heap.ArenaAllocator = .init(arena);
-    defer scratch.deinit();
-    var size: cap.Size = .{ .bytes = 0, .lines = 0 };
-    var last: u8 = '\n';
-    var offset: u64 = 0;
-    var filled: usize = 0;
-    while (offset < file_size) {
-        const got = file.readPositionalAll(io, buffer[filled..], offset) catch return null;
-        if (got == 0) return null;
-        offset += got;
-        filled += got;
-        // A piece ends after its last line end, so no escape or UTF-8 sequence is split.
-        var end = filled;
-        if (offset < file_size) {
-            if (std.mem.findScalarLast(u8, buffer[0..filled], '\n')) |newline| end = newline + 1;
-        }
-        const piece = try model_text.clean(scratch.allocator(), buffer[0..end]);
-        size.bytes += piece.text.len;
-        size.lines += std.mem.count(u8, piece.text, "\n");
-        if (piece.text.len > 0) last = piece.text[piece.text.len - 1];
-        @memmove(buffer[0 .. filled - end], buffer[end..filled]);
-        filled -= end;
-        _ = scratch.reset(.retain_capacity);
-    }
-    assert(filled == 0);
-    size.lines += @intFromBool(last != '\n');
-    return size;
 }
 
 /// The folder a command ended in as its exit line shows it: null when it is unknown or the
@@ -1499,7 +1450,7 @@ fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) Proc
     };
 }
 
-test "harness bash: a short spill uses the raw totals in the script cut marker" {
+test "harness bash: a short spill does not change the script cut counts" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1512,16 +1463,24 @@ test "harness bash: a short spill uses the raw totals in the script cut marker" 
     const path = try std.fs.path.join(arena, &.{ dir, "out" });
     var spill: Spill = .{ .io = testing.io, .dir = dir, .run = 1 };
     var finished = split_finished(raw, "", path);
+    const clean = try model_text.clean(arena, raw);
+    finished.clean = measured(clean.text, clean.binary);
     finished.head = raw[0..Procs.HEAD_MAX];
     finished.output = raw[raw.len - Procs.TAIL_MAX ..];
     finished.cut = true;
-    for ([_]usize{ raw.len, raw.len / 2 }, [_][]const u8{ "48,000", "64,000" }) |len, total| {
+    for ([_]usize{ raw.len, raw.len / 2 }) |len| {
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "out", .data = raw[0..len] });
+        // As in Procs.take, an incomplete capture supplies no whole-output path.
+        finished.spill = if (len == raw.len) path else "";
         const result = try script_output(arena, &spill, "out", finished);
+        const saved = if (len == raw.len)
+            try arena.print("whole output: {s}; read that file, not this text", .{path})
+        else
+            "the whole output was not saved";
         try testing.expectEqualStrings(try arena.print(
-            "[ymir: output cut here; this text is incomplete: 6,000 of {s} bytes, " ++
-                "lines 1–2000 of 16000; whole output: {s}; read that file, not this text]\n",
-            .{ total, path },
+            "[ymir: output cut here; this text is incomplete: 6,000 of 48,000 bytes, " ++
+                "lines 1–2000 of 16000; {s}]\n",
+            .{saved},
         ), result.mark);
     }
 }

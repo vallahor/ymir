@@ -36,6 +36,7 @@ const Proxy = proxy_module;
 const fd_module = @import("../loop/fd.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
+const CleanScanner = @import("model_text.zig").CleanScanner;
 const secret_mask = @import("../agent/secret_mask.zig");
 const status = @import("status.zig");
 const home_secrets = @import("../platform/secrets.zig");
@@ -128,8 +129,6 @@ comptime {
 /// tool's 3,600 s) and a minute for the kill and the drain. A command still running then has a
 /// stuck watcher; the wait asks a kill and gives up.
 pub const WAIT_NS_MAX: u64 = (3600 + 60) * std.time.ns_per_s;
-/// Windows: the bytes captured per stream.
-const CAPTURE_MAX: u32 = 4 << 20;
 /// A cancel asks the group to stop, then kills it after this.
 const GRACE_NS: u64 = 500 * std.time.ns_per_ms;
 /// After the shell's exit, its output is read for at most this long.
@@ -230,6 +229,38 @@ const Phase = enum(u8) {
     releasing,
 };
 
+/// What a script would see if a stream fit in memory. The prefix has at most OUT_MAX bytes
+/// plus one character of lookahead for the cut at a UTF-8 boundary.
+pub const CleanText = struct {
+    head: []const u8,
+    bytes: u64,
+    newlines: u64,
+    ends_line: bool,
+    binary: bool,
+};
+
+const CleanCapture = struct {
+    scanner: CleanScanner = .{},
+    head: std.ArrayList(u8) = .empty,
+    bytes: u64 = 0,
+    newlines: u64 = 0,
+    ends_line: bool = false,
+    failed: bool = false,
+
+    fn feed(capture: *CleanCapture, gpa: std.mem.Allocator, raw: []const u8, final: bool) void {
+        var rest = raw;
+        while (capture.scanner.next(&rest, final)) |part| {
+            const room = cap.OUT_MAX + 4 - capture.head.items.len;
+            capture.head.appendSlice(gpa, part[0..@min(room, part.len)]) catch {
+                capture.failed = true;
+            };
+            capture.bytes += part.len;
+            capture.newlines += std.mem.count(u8, part, "\n");
+            capture.ends_line = part[part.len - 1] == '\n';
+        }
+    }
+};
+
 /// One command's output: the first bytes in memory, then a spill file; always the last bytes.
 const Output = struct {
     head: std.ArrayList(u8) = .empty,
@@ -240,11 +271,20 @@ const Output = struct {
     spill_file: ?Io.File = null,
     spill_path: std.ArrayList(u8) = .empty,
     spill_written: u64 = 0,
+    spill_incomplete: bool = false,
+    clean: ?CleanCapture = null,
     /// The spill file gets the output with its secrets masked, also one split between reads.
     mask: secret_mask.FileMask = .{},
     machine: outcome.Machine = .none,
 
     fn append(output: *Output, procs: *Procs, bytes: []const u8) void {
+        // While raw output fits it can be cleaned whole. At the first overflow feed the
+        // saved prefix once, then every read, before either the mask or the disk cap.
+        if (output.clean == null and output.total + bytes.len > HEAD_MAX) {
+            output.clean = .{};
+            output.clean.?.feed(procs.gpa, output.head.items, false);
+        }
+        if (output.clean) |*capture| capture.feed(procs.gpa, bytes, false);
         output.total += bytes.len;
         output.newlines += std.mem.count(u8, bytes, "\n");
         keep_tail(&output.tail, procs.gpa, bytes);
@@ -255,7 +295,10 @@ const Output = struct {
         const first = bytes[0..@min(room, bytes.len)];
         // With no memory the head keeps what it has; the tail and the spill still get the bytes.
         output.head.appendSlice(procs.gpa, first) catch |err| switch (err) {
-            error.OutOfMemory => {},
+            error.OutOfMemory => {
+                output.spill_incomplete = true;
+                if (output.clean == null) output.clean = .{ .failed = true };
+            },
         };
         if (opened) return output.spill(procs, bytes);
         if (first.len == bytes.len) return;
@@ -269,7 +312,10 @@ const Output = struct {
             procs.gpa,
             "{s}{c}bash-{d}-{d}.log",
             .{ procs.spill_dir, std.fs.path.sep, procs.spill_run, procs.spill_number },
-        ) catch return;
+        ) catch {
+            output.spill_incomplete = true;
+            return;
+        };
         // A missing folder makes the createFile below fail, which marks the spill as lost.
         Io.Dir.cwd().createDirPath(
             procs.io,
@@ -281,6 +327,7 @@ const Output = struct {
             .{},
         ) catch |err| {
             if (err == error.NoSpaceLeft) output.machine = .disk_full;
+            output.spill_incomplete = true;
             // A leading '-' marks the spill as lost and keeps the path for the job's report.
             output.spill_path.insert(procs.gpa, 0, '-') catch |insert_err| switch (insert_err) {
                 error.OutOfMemory => output.spill_path.clearRetainingCapacity(),
@@ -298,7 +345,11 @@ const Output = struct {
     fn spill_masked(output: *Output, procs: *Procs, bytes: []const u8, final: bool) void {
         const file = output.spill_file orelse return;
         const room = SPILL_MAX -| output.spill_written;
-        if (room == 0) return;
+        if (room == 0) {
+            if (bytes.len > 0 or output.mask.kept.items.len > output.mask.from)
+                output.spill_incomplete = true;
+            return;
+        }
         var scratch: std.heap.ArenaAllocator = .init(procs.gpa);
         defer scratch.deinit();
         const masked = output.mask.feed(
@@ -310,15 +361,18 @@ const Output = struct {
         ) catch |err| switch (err) {
             // Unmasked bytes must not reach the file: it ends here, like a failed write.
             error.OutOfMemory => {
+                output.spill_incomplete = true;
                 file.close(procs.io);
                 output.spill_file = null;
                 return;
             },
         };
         const keep = masked[0..@intCast(@min(room, masked.len))];
+        if (keep.len < masked.len) output.spill_incomplete = true;
         if (keep.len == 0) return;
         file.writeStreamingAll(procs.io, keep) catch |err| {
             if (err == error.NoSpaceLeft) output.machine = .disk_full;
+            output.spill_incomplete = true;
             file.close(procs.io);
             output.spill_file = null;
             return;
@@ -328,6 +382,7 @@ const Output = struct {
 
     /// The end of the output: the held tail goes to the spill file, then the file closes.
     fn finish(output: *Output, procs: *Procs) void {
+        if (output.clean) |*capture| capture.feed(procs.gpa, "", true);
         output.spill_masked(procs, "", true);
         output.close(procs.io);
     }
@@ -339,6 +394,7 @@ const Output = struct {
 
     fn deinit(output: *Output, gpa: std.mem.Allocator, io: Io) void {
         output.close(io);
+        if (output.clean) |*capture| capture.head.deinit(gpa);
         output.mask.deinit(gpa);
         output.head.deinit(gpa);
         output.tail.deinit(gpa);
@@ -382,9 +438,13 @@ const Output = struct {
         if (output.total > 0 and output.tail.items.len > 0 and
             output.tail.items[output.tail.items.len - 1] != '\n') output.spill(procs, "\n");
         output.spill(procs, "[stderr]\n");
-        if (!err.has_spill()) return output.spill(procs, err.head.items);
+        if (!err.has_spill()) {
+            if (err.total != err.head.items.len) output.spill_incomplete = true;
+            return output.spill(procs, err.head.items);
+        }
         // The held tail of stderr's mask goes to its file before the copy.
         err.finish(procs);
+        if (err.spill_incomplete) output.spill_incomplete = true;
         const file = Io.Dir.cwd().openFile(procs.io, err.spill_path.items, .{}) catch |open_err| {
             std.log.debug("procs: stderr spill: {t}", .{open_err});
             return output.drop_spill(procs.io);
@@ -398,7 +458,10 @@ const Output = struct {
                 std.log.debug("procs: stderr spill: {t}", .{read_err});
                 return output.drop_spill(procs.io);
             };
-            if (n == 0) break;
+            if (n == 0) {
+                output.spill_incomplete = true;
+                break;
+            }
             output.spill(procs, buffer[0..n]);
             offset += n;
         }
@@ -417,6 +480,16 @@ const Output = struct {
             .total = output.total,
             .newlines = output.newlines,
             .cut = cut,
+            .clean = if (output.clean) |*capture| blk: {
+                if (capture.failed) return error.OutOfMemory;
+                break :blk .{
+                    .head = try arena.dupe(u8, capture.head.items),
+                    .bytes = capture.bytes,
+                    .newlines = capture.newlines,
+                    .ends_line = capture.ends_line,
+                    .binary = capture.scanner.binary(output.total),
+                };
+            } else null,
         };
     }
 };
@@ -567,6 +640,7 @@ pub const Stream = struct {
     newlines: u64 = 0,
     /// `output` is not the whole stream.
     cut: bool = false,
+    clean: ?CleanText = null,
 };
 
 /// What a finished command left. Texts are in the arena of `take`.
@@ -593,6 +667,7 @@ pub const Finished = struct {
     newlines: u64,
     /// `output` is not the whole output.
     cut: bool,
+    clean: ?CleanText = null,
     /// stderr of a `Streams.split` command; empty otherwise.
     err: Stream,
     /// The file with the whole output; "" none. For a split command: stdout, a line end when
@@ -996,8 +1071,12 @@ pub fn take(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemo
         .total = out.total,
         .newlines = out.newlines,
         .cut = out.cut,
+        .clean = out.clean,
         .err = try slot.err_output.stream(arena),
-        .spill = if (output.has_spill()) try arena.dupe(u8, output.spill_path.items) else "",
+        .spill = if (output.has_spill() and !output.spill_incomplete)
+            try arena.dupe(u8, output.spill_path.items)
+        else
+            "",
         .cwd = if (slot.cwd_over) "" else try arena.dupe(u8, slot.cwd.items),
         .ms = (slot.ended_ns -| slot.started_ns) / std.time.ns_per_ms,
     };
@@ -1244,7 +1323,21 @@ fn dispatch(procs: *Procs, ev: Event) void {
     if (index >= SLOTS_MAX) return;
     const slot = &procs.slots[index];
     if (part < process.Child.TOKEN_SPAN) {
-        if (slot.child_live and slot.child.owns(ev.token)) slot.child.handle(ev);
+        if (slot.child_live and slot.child.owns(ev.token)) {
+            slot.child.handle(ev);
+            // Each Windows pipe event holds one bounded read. Consume it before the next
+            // event so even a stream larger than the child's buffer is counted in full.
+            if (IS_WINDOWS) {
+                procs.mutex.lockUncancelable(procs.io);
+                defer procs.mutex.unlock(procs.io);
+                const pipes = [_]*Child.Capture{ &slot.child.stdout, &slot.child.stderr };
+                for ([_]Channel{ .socket, .err }, pipes) |channel, capture| {
+                    if (capture.data.items.len == 0) continue;
+                    slot.keep(procs, channel, capture.data.items);
+                    capture.data.clearRetainingCapacity();
+                }
+            }
+        }
         if (slot.child_live and slot.child.end != null and slot.has_channels() and !slot.draining) {
             procs.cancel_timer(index);
             slot.draining = true;
@@ -1438,7 +1531,7 @@ fn start_windows(
         .argv = &.{ procs.bash, "--noprofile", "--norc", "-c", slot.command.items },
         .env = env,
         .cwd = procs.root,
-        .capture_max = CAPTURE_MAX,
+        .capture_max = Child.STDOUT_BURST_MAX,
     };
     procs.spawn(index, arena, profile, options);
 }
@@ -1673,16 +1766,6 @@ fn finish(procs: *Procs, index: usize) void {
     procs.cancel_timer(index);
     procs.close_channels(index);
     procs.mutex.lockUncancelable(procs.io);
-    if (IS_WINDOWS and slot.child_live) {
-        slot.output.append(procs, slot.child.stdout.data.items);
-        slot.output.total += slot.child.stdout.total - slot.child.stdout.data.items.len;
-        const err = switch (slot.streams) {
-            .merged => &slot.output,
-            .split => &slot.err_output,
-        };
-        err.append(procs, slot.child.stderr.data.items);
-        err.total += slot.child.stderr.total - slot.child.stderr.data.items.len;
-    }
     if (slot.streams == .split) slot.output.join(&slot.err_output, procs);
     slot.output.finish(procs);
     slot.err_output.finish(procs);

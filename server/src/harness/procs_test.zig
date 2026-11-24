@@ -237,12 +237,16 @@ test "harness procs: a warm shell cannot grant another profile its write access"
         if (profile == 0) {
             try testing.expect(call.end.success());
             var bytes: [8]u8 = undefined;
-            try testing.expectEqualStrings("ok\n", try fixture.tmp.dir.readFile(io, "root/probe", &bytes));
+            const written = try fixture.tmp.dir.readFile(io, "root/probe", &bytes);
+            try testing.expectEqualStrings("ok\n", written);
             try fixture.tmp.dir.deleteFile(io, "root/probe");
         } else {
             try testing.expect(!call.end.success());
             try testing.expect(std.mem.find(u8, call.output, "Operation not permitted") != null);
-            try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "root/probe", .{}));
+            try testing.expectError(
+                error.FileNotFound,
+                fixture.tmp.dir.access(io, "root/probe", .{}),
+            );
         }
     }
 }
@@ -632,11 +636,13 @@ test "harness procs: successive runs reuse the owner only after its job has ende
         pid.* = @intCast(try job_pid(&fixture.procs, arena, id));
         if (run == 1) {
             try testing.expect(pid.* != pids[0]);
-            try testing.expectEqual(std.posix.E.SRCH, std.posix.errno(std.c.kill(pids[0], @fromBackingInt(0))));
+            const gone = std.c.kill(pids[0], @fromBackingInt(0));
+            try testing.expectEqual(std.posix.E.SRCH, std.posix.errno(gone));
         }
         try testing.expectEqual(0, std.c.kill(pid.*, @fromBackingInt(0)));
     }
-    try testing.expectEqual(std.posix.E.SRCH, std.posix.errno(std.c.kill(pids[1], @fromBackingInt(0))));
+    const gone = std.c.kill(pids[1], @fromBackingInt(0));
+    try testing.expectEqual(std.posix.E.SRCH, std.posix.errno(gone));
 }
 
 test "harness procs: what a command leaves ends with it; one thread's end ends only its jobs" {

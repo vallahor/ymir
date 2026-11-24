@@ -489,6 +489,23 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
     try testing.expectEqualStrings("a\nb\n", small.text);
 }
 
+test "harness bash: a failed spill save keeps the clean counts and names no file" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // The capture cannot create a log under a regular file.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "spill", .data = "blocked" });
+    const result = fixture.bash(
+        \\{"command":"awk 'BEGIN {for (i=0;i<16000;i++) printf \"ab\\r\\n\"}'"}
+    );
+    try testing.expect(!result.failed);
+    const marker = "[ymir: output cut here; this text is incomplete: " ++
+        "6,000 of 48,000 bytes, lines 1–2000 of 16000; the whole output was not saved]\n";
+    try testing.expectEqual(6000 + marker.len, result.text.len);
+    try testing.expectEqualStrings(marker, result.text[6000..]);
+}
+
 test "harness bash: script details keep the last whole character and the last thirty lines" {
     try skip_windows();
     var fixture: Fixture = undefined;
@@ -513,8 +530,9 @@ test "harness bash: script details keep the last whole character and the last th
     try testing.expect(!lines.failed);
     const details = try std.json.parseFromSlice(std.json.Value, arena, lines.details_json, .{});
     const last = details.value.object.get("tail") orelse return error.MissingTail;
-    try testing.expectEqualStrings("3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n" ++
-        "20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n30\n31\n32", last.string);
+    const expected_lines = "3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n" ++
+        "20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n30\n31\n32";
+    try testing.expectEqualStrings(expected_lines, last.string);
 }
 
 test "harness bash: a direct call shows paths under its folder relative, a script's call not" {
