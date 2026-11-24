@@ -237,6 +237,58 @@ test "syntax finder: JavaScript and TypeScript outlines use the built-in parsers
     try testing.expectEqualStrings("value", ts_defs[1].name);
 }
 
+test "syntax finder: Markdown sections come from the built-in grammar; bash has no outline" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    const finder = finder_state.finder();
+    const Want = struct { name: []const u8, first: u32, last: u32 };
+    const small = "# Title\n\nText.\n\n## One\n\nBody.\n\n## Two\nMore.\n";
+    // ATX headings of each level, with their section ranges. Setext headings, a heading in a
+    // fence or in indented code and `#Not` are not sections.
+    const levels = "---\ntitle: x\n---\n\nTitle\n=====\n\nIntro.\n\nSub *one*\n---------\n\n" ++
+        "# H1 `code` name\n\n## H2 [link](http://x) text\n\n### H3 ###\n\n" ++
+        "#### H4 [ref][r] and ![img](a.png)\n\n##### H5 **bold** `a::b`\n\n###### H6\n\n" ++
+        "#Not a heading\n\n    # indented code\n\n```\n# in fence\n```\n\nMulti\n" ++
+        "line setext\n===========\n\n[r]: http://y\n";
+    const cases = [_]struct { source: []const u8, want: []const Want }{
+        .{ .source = small, .want = &.{
+            .{ .name = "Title", .first = 1, .last = 10 },
+            .{ .name = "One", .first = 5, .last = 8 },
+            .{ .name = "Two", .first = 9, .last = 10 },
+        } },
+        .{ .source = levels, .want = &.{
+            .{ .name = "H1 `code` name", .first = 13, .last = 37 },
+            .{ .name = "H2 [link](http://x) text", .first = 15, .last = 37 },
+            .{ .name = "H3 ###", .first = 17, .last = 37 },
+            .{ .name = "H4 [ref][r] and ![img](a.png)", .first = 19, .last = 37 },
+            .{ .name = "H5 **bold** `a::b`", .first = 21, .last = 37 },
+            .{ .name = "H6", .first = 23, .last = 37 },
+        } },
+    };
+    for (cases) |case| {
+        const found = (try finder.defs(arena, "doc/a.md", case.source)).?;
+        try testing.expectEqual(case.want.len, found.len);
+        for (case.want, found) |want, got| {
+            try testing.expectEqualStrings(want.name, got.name);
+            try testing.expectEqual(DefKind.section, got.kind);
+            try testing.expectEqual(want.first, got.first);
+            try testing.expectEqual(want.last, got.last);
+        }
+    }
+    try testing.expectEqualStrings("markdown", finder.language("doc/a.md").?);
+    // Bash is built in for highlights only: the line finder gives its definitions.
+    const script = "set -e\n# say hi\nhi() {\n\techo hi\n}\n";
+    var lines: line_finder.LineFinder = .{};
+    const from_lines = (try lines.finder().defs(arena, "a.sh", script)).?;
+    try testing.expectEqual(1, from_lines.len);
+    try testing.expectEqualDeep(from_lines, (try finder.defs(arena, "a.sh", script)).?);
+    try testing.expectEqual(@as(?[]const u8, null), finder.language("a.sh"));
+    try testing.expect(grammars.builtin_grammar(.bash).highlights.len > 0);
+}
+
 test "syntax finder: a language with no grammar gets the line finder's definitions" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -480,14 +532,15 @@ test "syntax census: the status of each language: built in, a user grammar, unkn
     });
     const counted = try census.count(
         arena,
-        &.{ "a.zig", "b.json", "c.json", "d.c", "e.h", "f.nim", "g.md" },
+        &.{ "a.zig", "b.json", "c.json", "d.c", "e.h", "f.nim", "g.md", "h.txt" },
     );
     census.classify(counted.languages, &fixture.store);
     const expected = [_]struct { []const u8, census.Status, u32 }{
         .{ "c", .builtin, 2 },
         .{ "json", .builtin, 2 },
         .{ "zig", .builtin, 1 },
-        .{ "md", .unknown, 1 },
+        .{ "markdown", .builtin, 1 },
+        .{ "txt", .unknown, 1 },
         .{ "nim", .installed, 1 },
     };
     try testing.expectEqual(expected.len, counted.languages.len);
@@ -824,6 +877,8 @@ test "syntax metric: defs time on a 10k-line file, tree-sitter against the line 
         .c = "struct Point {\n  int x;\n};\n",
         .python = "class Point:\n    def run(self):\n        pass\n",
         .json = "{\"name\": 1}\n",
+        .markdown = "# Title\n\n## Part\n\nText.\n",
+        .bash = "build() {\n  make\n}\n",
     });
     inline for (comptime std.enums.values(grammars.Builtin)) |id| {
         const grammar = grammars.builtin_grammar(id);

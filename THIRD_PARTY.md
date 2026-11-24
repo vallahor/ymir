@@ -29,6 +29,8 @@ The release includes both licences.
 | tree-sitter-c | tree-sitter, pinned commit (`server/vendor/tree_sitter/c`) | ymir-server | MIT | `server/vendor/tree_sitter/c/LICENSE` |
 | tree-sitter-python | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-json | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-markdown (the block grammar) | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-bash | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-zig | crate 1.1.2 | ymir-server | MIT | `licenses/tree-sitter-zig-LICENSE` (the crate has no licence file) |
 | tree-sitter-d2ca8efb | tree-sitter-grammars, revision `d2ca8efb4487e156a60d5bd6db2598b872629403` in `build.zig.zon` | ymir-server | MIT | `LICENSE` of the package (Amaan Qureshi) |
 | zed-queries-d2ca8efb (highlights and outline for that grammar) | Zed extension v0.3.16 | ymir-server, embedded | MIT | `LICENSE-zed` beside the query files (Mo Nematzadeh) |
