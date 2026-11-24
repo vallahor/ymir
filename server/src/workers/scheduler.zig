@@ -457,9 +457,10 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     // The full last answer goes on the row before the end notice reads it.
     // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
     // the message.
-    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(
+    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.turn_answer_put(
         msg.turn_ended.run,
         msg.turn_ended.end.done,
+        nudged_turn(scheduler.actor.get(msg.turn_ended.run)),
     );
     var effects: Effects = .{};
     try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
@@ -502,13 +503,15 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
         // A programmer error: the other messages go through `send`.
         else => unreachable,
     };
+    const nudged = nudged_turn(scheduler.actor.get(index));
     var effects: Effects = .{};
     scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
         std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
     };
-    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(
+    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.turn_answer_put(
         index,
         msg.turn_ended.end.done,
+        nudged,
     );
     for (effects.slice()) |effect| {
         scheduler.run_effect(effect) catch |err| {
@@ -549,6 +552,30 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
         std.log.warn("workers: the answer of run {s} is lost: {t}", .{ entry.run.id, err });
         return;
     };
+}
+
+/// Whether the running turn of `run` is the one the report nudge started.
+fn nudged_turn(run: *const Run) bool {
+    if (run.state != .running or !run.nudged) return false;
+    return std.mem.eql(u8, run.resume_text, actor_module.NUDGE_TEXT);
+}
+
+/// Writes the answer of a turn of `index`. The turn that the report nudge started adds its
+/// text to the answer of the turn before it: the parent reads both.
+fn turn_answer_put(scheduler: *Scheduler, index: u32, text: []const u8, nudged: bool) void {
+    if (!nudged) return scheduler.answer_put(index, text);
+    const gpa = scheduler.gpa;
+    const read = scheduler.answer_read(gpa, index) catch |err| read: {
+        std.log.warn("workers: the answer of run {d} was not read: {t}", .{ index, err });
+        break :read null;
+    };
+    const before = read orelse return scheduler.answer_put(index, text);
+    defer gpa.free(before);
+    if (before.len == 0) return scheduler.answer_put(index, text);
+    const joined = gpa.print("{s}\n\n{s}", .{ before, text }) catch
+        return scheduler.answer_put(index, text);
+    defer gpa.free(joined);
+    scheduler.answer_put(index, joined);
 }
 
 /// The full last answer of `index` (owned by `gpa`): the kept one whose write failed, else
@@ -1421,6 +1448,14 @@ test "workers scheduler: a turn without report tells the parent its last text, t
         u8,
         mails[0].text,
         "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa",
+    ));
+    // The status leads, then the answers of both turns.
+    try testing.expect(std.mem.endsWith(
+        u8,
+        mails[0].text,
+        "(excludes summaries and keepwarm)\n\nStatus: idle: no_report (nudged once)\nNext: " ++
+            "read its answer; resume it with text that asks for report{}, or accept the " ++
+            "answer\n\nREPORT ALPHA\n\n\nok",
     ));
 }
 
