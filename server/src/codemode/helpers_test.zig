@@ -21,6 +21,9 @@ const READ_SCHEMA =
 const TOOLS = [_]Tool{
     .{ .name = "read", .description = "Read a file.", .schema_json = READ_SCHEMA, .effect = .read },
     .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "find", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "ls", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "scout", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "msg", .description = "", .schema_json = "{}", .effect = .agents },
@@ -1290,29 +1293,35 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
     });
 }
 
-test "library roots: signature shows the exact hint after each read form" {
-    const expected = "\npath also takes a library root NAME:REL " ++
+test "library roots: signature shows exact suffixes without changing contracts" {
+    const hint = "\npath also takes a library root NAME:REL " ++
         "(read-only, e.g. \"lib:pkg/file\"); results show that form; " ++
         "ls{path=\":\"} lists the roots.";
-    const source =
-        \\local names = {'read', 'tools.read', 'async.read'}
-        \\local lines = {}
-        \\for _, name in ipairs(names) do
-        \\  local body = signature(name)
-        \\  local first = string.find(body, '\npath also takes', 1, true)
-        \\  lines[#lines+1] = string.sub(body, first)
-        \\end
-        \\return table.concat(lines)
-    ;
+    const read = "tools.read{offset?:integer, path:string}: Read a file.";
+    const recipes = @embedFile("scout_recipes.txt");
     try expect_cases(&.{
-        .{ .source = source, .text = expected ++ expected ++ expected },
+        .{ .source = "return signature('read')", .text = read ++ hint },
+        .{ .source = "return signature('tools.read')", .text = read ++ hint },
+        .{ .source = "return signature('async.read')", .text = read ++ hint },
+        .{ .source = "return signature('grep')", .text = "tools.grep{...}" ++ hint },
+        .{ .source = "return signature('find')", .text = "tools.find{...}" ++ hint },
+        .{ .source = "return signature('ls')", .text = "tools.ls{...}" ++ hint },
+        .{
+            .source = "return signature('scout')",
+            .text = "tools.scout{...}" ++ recipes ++ hint,
+        },
+        .{
+            .source =
+            \\local lines = {}
+            \\for _, name in ipairs({'read', 'grep', 'find', 'ls', 'scout'}) do
+            \\  lines[#lines+1] = tostring(contract(name))
+            \\end
+            \\return table.concat(lines, '\n')
+            ,
+            .text = read ++ "\ntools.grep{...}\ntools.find{...}\ntools.ls{...}\ntools.scout{...}",
+        },
     });
     const root_hint = @import("root_signature.zig");
-    try testing.expectEqualStrings(expected, root_hint.of("read"));
-    try testing.expectEqualStrings(expected, root_hint.of("grep"));
-    try testing.expectEqualStrings(expected, root_hint.of("find"));
-    try testing.expectEqualStrings(expected, root_hint.of("ls"));
-    try testing.expectEqualStrings(expected, root_hint.of("scout"));
     try testing.expectEqualStrings("", root_hint.of("write"));
     try testing.expectEqualStrings("", root_hint.of("edit"));
     try testing.expectEqualStrings("", root_hint.of("bash"));
