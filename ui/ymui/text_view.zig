@@ -6,6 +6,8 @@ const element = @import("element.zig");
 const metrics = @import("metrics.zig");
 const wrap = @import("text_wrap.zig");
 const buttons = @import("buttons.zig");
+pub const Selection = @import("text_selection.zig");
+const Id = @import("id.zig").Id;
 const image = @import("image.zig");
 const animation = @import("animation.zig");
 const Key = @import("id.zig").Key;
@@ -148,16 +150,73 @@ pub const Result = struct {
 };
 
 /// Render already-parsed blocks. Code blocks have a Copy action by default.
-/// Drag selection across styled runs is not provided here.
 pub fn text_view(
     ctx: *Context,
     src: std.lang.SourceLocation,
     blocks: []const Block,
     options: TextViewOptions,
 ) Error!Result {
+    return draw(ctx, src, blocks, options, null, &.{}, "");
+}
+
+/// Add read-only selection and Copy. Byte offsets count the source text, with one LF
+/// between text blocks and list items. Soft wraps add no bytes. Images, custom blocks,
+/// list markers and code headers add none. Reset selection if the source changes identity.
+pub fn text_view_selectable(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    blocks: []const Block,
+    selection: *Selection,
+    options: TextViewOptions,
+) Error!Result {
+    if (blocks.len > BLOCKS_MAX) return error.TextViewLimit;
+    var bytes: [TEXT_BYTES_MAX]u8 = undefined;
+    var offsets: [BLOCKS_MAX]u32 = undefined;
+    const source = try selection_source(blocks, &bytes, offsets[0..blocks.len]);
+    return draw(ctx, src, blocks, options, selection, offsets[0..blocks.len], source);
+}
+
+fn selection_source(
+    blocks: []const Block,
+    buffer: []u8,
+    offsets: []u32,
+) Error![]const u8 {
+    var bytes: std.ArrayList(u8) = .initBuffer(buffer);
+    for (blocks, offsets) |block, *offset| {
+        offset.* = @intCast(bytes.items.len);
+        switch (block) {
+            .paragraph, .quote => |inline_text| try source_add(&bytes, inline_text.text),
+            .heading => |heading| try source_add(&bytes, heading.text.text),
+            .code => |code| try source_add(&bytes, code.text),
+            .list => |items| {
+                if (items.len > ITEMS_MAX) return error.TextViewLimit;
+                for (items) |item| try source_add(&bytes, item.text.text);
+            },
+            .image, .custom => {},
+        }
+    }
+    return if (bytes.items.len == 0) "" else bytes.items[0 .. bytes.items.len - 1];
+}
+
+fn source_add(bytes: *std.ArrayList(u8), value: []const u8) Error!void {
+    if (value.len >= bytes.capacity - bytes.items.len) return error.TextViewLimit;
+    if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidTextView;
+    bytes.appendSliceAssumeCapacity(value);
+    bytes.appendAssumeCapacity('\n');
+}
+
+fn draw(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    blocks: []const Block,
+    options: TextViewOptions,
+    selection: ?*Selection,
+    offsets: []const u32,
+    source: []const u8,
+) Error!Result {
     if (blocks.len > BLOCKS_MAX) return error.TextViewLimit;
     if (!std.math.isFinite(options.width) or options.width < 0) return error.InvalidTextView;
-    _ = try element.box_begin(ctx, src, .{
+    const id = try element.box_begin(ctx, src, .{
         .key = options.key,
         .tag = options.tag,
         .direction = .column,
@@ -167,12 +226,20 @@ pub fn text_view(
         .semantic = .group,
     });
     defer element.box_end(ctx);
-    var view: View = .{ .options = options, .remaining = options.clamp_lines orelse LINES_MAX };
+    var view: View = .{
+        .options = options,
+        .remaining = options.clamp_lines orelse LINES_MAX,
+        .selection = selection,
+    };
+    if (selection) |state| {
+        view.clicked_link = try state.read(ctx, id, source, options.disabled, options.tab_index);
+    }
     for (blocks, 0..) |block, index| {
         if (view.remaining == 0) {
             view.result.clamped = true;
             break;
         }
+        if (selection != null) view.source_offset = offsets[index];
         try draw_block(ctx, &view, index, block);
     }
     if (view.result.clamped) _ = try element.label(ctx, @src(), "…", .{ .color = .muted });
@@ -183,6 +250,9 @@ const View = struct {
     options: TextViewOptions,
     remaining: u16,
     result: Result = .{},
+    selection: ?*Selection = null,
+    source_offset: u32 = 0,
+    clicked_link: Id = .none,
 };
 
 const Face = struct { role: metrics.TextRole = .ui, color: command.ColorToken = .text };
@@ -227,6 +297,9 @@ fn draw_block(ctx: *Context, view: *View, index: usize, block: Block) Error!void
                     break;
                 }
                 try draw_item(ctx, view, item, item_index, width);
+                if (view.selection != null) {
+                    view.source_offset += @intCast(item.text.text.len + 1);
+                }
             }
         },
         .code => |code| try draw_code(ctx, view, block_index, code, width),
@@ -503,15 +576,18 @@ fn draw_run(
         .underline = link.len != 0,
         .bold = style == .strong,
     };
+    var link_id: Id = .none;
     if (link.len != 0) {
         const id = try ctx.make_id(@src(), key);
+        link_id = id;
         const hit = try element.interact(ctx, @src(), id, .{
             .disabled = view.options.disabled,
             .tab = if (tab) .stop else null,
             .tab_index = view.options.tab_index,
+            .click = view.selection == null,
         });
         mods.bold = hit.ring;
-        if (hit.fired()) view.result.link = link;
+        if (hit.fired() or view.clicked_link == id) view.result.link = link;
         try element.box_open(ctx, id, .{
             .border = if (hit.ring) .focus else .none,
             .border_color = .focus,
@@ -519,9 +595,10 @@ fn draw_run(
         });
     }
     defer if (link.len != 0) element.box_end(ctx);
-    try paint_run(ctx, bytes, bounds, paint, .{
+    const color = if (view.selection != null and link.len > 0) .strong else run.face.color;
+    try paint_run(ctx, bytes, bounds, paint, view, link_id, .{
         .role = run.face.role,
-        .color = if (view.options.disabled) .faint else run.face.color,
+        .color = if (view.options.disabled) .faint else color,
         .mods = mods,
         .link = if (view.options.disabled) "" else link,
         .wrap = .none,
@@ -535,11 +612,13 @@ fn paint_run(
     bytes: []const u8,
     bounds: wrap.Piece,
     paint: *Paint,
+    view: *const View,
+    link: Id,
     label: element.LabelOptions,
 ) Error!void {
     std.debug.assert(bytes.len == bounds.end - bounds.start);
     var start = bounds.start;
-    for (0..PAINT_RANGES_MAX * 2 + 2) |_| {
+    for (0..PAINT_RANGES_MAX * 2 + 4) |_| {
         if (start == bounds.end) return;
         var end = bounds.end;
         if (paint.fade) |fade| {
@@ -555,8 +634,21 @@ fn paint_run(
             if (range.start <= start) {
                 end = @min(end, range.end);
                 fill = range.fill;
-                if (end == range.end) paint.index += 1;
             } else end = @min(end, range.start);
+        }
+        if (view.selection) |selection| {
+            if (!view.options.disabled) {
+                const chosen = selection.range();
+                const absolute = view.source_offset + start;
+                if (chosen.start == chosen.end) {
+                    // An empty selection does not split a ligature or kerning pair.
+                } else if (absolute < chosen.start) {
+                    end = @min(end, chosen.start - view.source_offset);
+                } else if (absolute < chosen.end) {
+                    end = @min(end, chosen.end - view.source_offset);
+                    if (fill == .none) fill = .selection;
+                }
+            }
         }
         std.debug.assert(start < end);
         var options = label;
@@ -570,7 +662,16 @@ fn paint_run(
         });
         defer if (fill != .none) element.box_end(ctx);
         const fragment = bytes[start - bounds.start .. end - bounds.start];
-        _ = try element.label(ctx, @src(), fragment, options);
+        const id = try element.label(ctx, @src(), fragment, options);
+        if (view.selection) |selection| {
+            if (!view.options.disabled) try selection.record(id, link, .{
+                .start = view.source_offset + start,
+                .end = view.source_offset + end,
+            }, options.role);
+        }
+        if (paint.index < paint.ranges.len) {
+            if (end == paint.ranges[paint.index].end) paint.index += 1;
+        }
         start = end;
     }
     std.debug.assert(start == bounds.end);

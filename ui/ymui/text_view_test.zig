@@ -471,3 +471,140 @@ test "ymui text_view: clamped code has no action and the visible action accepts 
     try std.testing.expectEqual(@as(text.BlockIndex, @fromBackingInt(0)), picked.block);
     try std.testing.expectEqual(INSPECT, picked.action);
 }
+const Selectable = struct {
+    state: *text.Selection,
+    result: *text.Result,
+    disabled: bool = false,
+
+    pub fn run(screen: Selectable, ctx: *context.Context) text.Error!void {
+        screen.result.* = try text.text_view_selectable(ctx, @src(), &.{
+            .{ .paragraph = .{
+                .text = "Café guide note",
+                .spans = &.{
+                    .{ .start = 0, .end = "Café".len, .style = .{ .link = Target } },
+                    .{ .start = "Café ".len, .end = "Café guide".len, .style = .strong },
+                },
+                .highlights = &.{.{ .start = "Café guide ".len, .end = "Café guide note".len }},
+            } },
+            .{ .paragraph = .{ .text = "End" } },
+        }, screen.state, .{
+            .tag = "selectable",
+            .width = if (ctx.metrics.unit == .cell) 8 else 64,
+            .disabled = screen.disabled,
+        });
+    }
+};
+
+fn text_box(frame: *const @import("command.zig").Frame, bytes: []const u8) !metrics.Rect {
+    for (frame.commands) |item| {
+        if (item.kind != .text) continue;
+        if (std.mem.eql(u8, bytes, frame.bytes(item.kind.text.text))) return item.box;
+    }
+    return error.MissingText;
+}
+
+fn point_in(box: metrics.Rect, part: f32) metrics.Point {
+    return .{ .x = box.x + part * box.width, .y = box.y + box.height / 2 };
+}
+
+fn copy_key(setup: *Testing) !void {
+    const key: @import("event.zig").Key = .{
+        .code = .codepoint,
+        .codepoint = 'c',
+        .mods = .{ .ctrl = true },
+    };
+    try setup.push(.{ .key = key });
+}
+
+test "ymui text_view selection: drag and Shift cross wraps without opening a link" {
+    const run_frame = @import("renderer.zig").run_frame;
+    const pixels: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+    for ([_]metrics.Metrics{ .cells(48, 18), pixels, pixels.with_density(2) }) |frame_metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, frame_metrics);
+        defer setup.deinit();
+        var state: text.Selection = .{};
+        var result: text.Result = .{};
+        const screen: Selectable = .{ .state = &state, .result = &result };
+        const frame = try run_frame(ctx, &setup, screen);
+        const link_box = try text_box(&frame, "Café");
+        const guide = try text_box(&frame, "guide");
+        const note = try text_box(&frame, "note");
+        const end = try text_box(&frame, "End");
+        try std.testing.expect(guide.y > link_box.y);
+        const start = point_in(link_box, 0.1);
+        const stop = point_in(guide, 0.95);
+        try setup.push(.{ .mouse = .{ .button = .left, .action = .press, .position = start } });
+        try setup.push(.{ .motion = .{ .position = stop, .button = .left } });
+        try setup.push(.{ .mouse = .{ .button = .left, .action = .release, .position = stop } });
+        _ = try run_frame(ctx, &setup, screen);
+        try std.testing.expectEqual(0, state.range().start);
+        try std.testing.expectEqual("Café guide".len, state.range().end);
+        try std.testing.expectEqual(null, result.link);
+        try std.testing.expect(std.mem.find(u8, setup.recorded(), "color=selection") != null);
+        try std.testing.expect(std.mem.find(u8, setup.recorded(), "color=text_selection") != null);
+        try copy_key(&setup);
+        _ = try run_frame(ctx, &setup, screen);
+        try std.testing.expectEqualStrings("Café guide", setup.clipboard_text());
+        try std.testing.expectEqual(null, result.link);
+        try setup.press_key(.right, .{ .shift = true });
+        _ = try run_frame(ctx, &setup, screen);
+        try std.testing.expectEqual("Café guide ".len, state.range().end);
+        const farther = point_in(end, 0.95);
+        const mods: @import("event.zig").Modifiers = .{ .shift = true };
+        try setup.push(.{ .mouse = .{
+            .position = farther,
+            .button = .left,
+            .action = .press,
+            .mods = mods,
+        } });
+        try setup.push(.{ .mouse = .{
+            .position = farther,
+            .button = .left,
+            .action = .release,
+            .mods = mods,
+        } });
+        try copy_key(&setup);
+        _ = try run_frame(ctx, &setup, screen);
+        try std.testing.expectEqualStrings("Café guide note\nEnd", setup.clipboard_text());
+        try std.testing.expectEqual(null, result.link);
+        try std.testing.expectEqual(0, state.range().start);
+        try std.testing.expect(note.y < end.y);
+    }
+}
+
+test "ymui text_view selection: only a click activates a link" {
+    const ctx = try context.Context.create(gpa, .{});
+    defer ctx.destroy(gpa);
+    var setup: Testing = .init(gpa, .cells(48, 18));
+    defer setup.deinit();
+    var state: text.Selection = .{};
+    var result: text.Result = .{};
+    const screen: Selectable = .{ .state = &state, .result = &result };
+    const run_frame = @import("renderer.zig").run_frame;
+    const frame = try run_frame(ctx, &setup, screen);
+    const link_box = try text_box(&frame, "Café");
+    const origin = point_in(link_box, 0.9);
+    const left = point_in(link_box, 0.1);
+    try setup.push(.{ .mouse = .{ .position = origin, .button = .left, .action = .press } });
+    try setup.push(.{ .motion = .{ .position = left, .button = .left } });
+    _ = try run_frame(ctx, &setup, screen);
+    try std.testing.expect(state.range().end > state.range().start);
+    try setup.push(.{ .mouse = .{ .position = origin, .button = .left, .action = .release } });
+    _ = try run_frame(ctx, &setup, screen);
+    try std.testing.expectEqual(null, result.link);
+    try setup.click(origin);
+    _ = try run_frame(ctx, &setup, screen);
+    try std.testing.expectEqualStrings(Target, result.link.?);
+    try setup.press_key(.left, .{ .shift = true });
+    try copy_key(&setup);
+    _ = try run_frame(ctx, &setup, screen);
+    try std.testing.expectEqualStrings("é", setup.clipboard_text());
+    try std.testing.expectEqual(null, result.link);
+    var disabled = screen;
+    disabled.disabled = true;
+    try setup.click(origin);
+    _ = try run_frame(ctx, &setup, disabled);
+    try std.testing.expectEqual(null, result.link);
+}
