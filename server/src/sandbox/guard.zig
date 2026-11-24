@@ -91,6 +91,9 @@ pub const Guard = struct {
     /// Seatbelt: the folder of the signed `ps` copy that goes first on PATH in the sandbox
     /// (`seatbelt.PS_FOLDER`); empty: none.
     ps_dir: []const u8 = "",
+    /// Seatbelt: the copy made at the first sandboxed start; it comes before `ps_dir`. The
+    /// owner keeps it alive while a copy of this guard is in use.
+    ps: ?*PsCopy = null,
 
     /// The capabilities a profile gets here: the backend's when it works, else the
     /// pass-through's.
@@ -150,6 +153,12 @@ pub const Guard = struct {
             return NET_CLOSED_NO_SOCKET;
         }
         return null;
+    }
+
+    /// The folder of the signed `ps` copy; empty: none.
+    fn ps_folder(guard: *const Guard) []const u8 {
+        if (guard.ps) |copy| return copy.folder();
+        return guard.ps_dir;
     }
 
     fn kind_note(guard: *const Guard) []const u8 {
@@ -319,6 +328,49 @@ pub fn add_ps(
     guard.ps_dir = dir;
 }
 
+/// The most bytes of the `ps` copy's folder.
+pub const PS_DIR_MAX = 1024;
+
+/// Seatbelt: the signed `ps` copy under `home`, made once, at the first sandboxed start, not
+/// at the session start. The session runner owns it and keeps it alive while a guard that
+/// points at it is in use. The copy runs on the thread of that start, so no work of it is
+/// left at shutdown and nothing ends it.
+pub const PsCopy = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    mutex: std.Io.Mutex = .init,
+    done: bool = false,
+    dir: [PS_DIR_MAX]u8 = undefined,
+    dir_len: u32 = 0,
+
+    /// The folder of the copy; empty: none. The first call makes the copy when it is missing;
+    /// a call at the same time waits for it.
+    pub fn folder(copy: *PsCopy) []const u8 {
+        copy.mutex.lockUncancelable(copy.io);
+        defer copy.mutex.unlock(copy.io);
+        if (!copy.done) {
+            copy.done = true;
+            copy.make();
+        }
+        return copy.dir[0..copy.dir_len];
+    }
+
+    fn make(copy: *PsCopy) void {
+        var arena_state: std.heap.ArenaAllocator = .init(copy.gpa);
+        defer arena_state.deinit();
+        var made: Guard = .{ .kind = .seatbelt, .available = true };
+        // No memory: no copy, as when the copy cannot be made.
+        add_ps(&made, arena_state.allocator(), copy.gpa, copy.io, copy.home) catch |err|
+            switch (err) {
+                error.OutOfMemory => return,
+            };
+        if (made.ps_dir.len > copy.dir.len) return;
+        @memcpy(copy.dir[0..made.ps_dir.len], made.ps_dir);
+        copy.dir_len = @intCast(made.ps_dir.len);
+    }
+};
+
 /// Best effort: a copy that stays is only a stale file next to the `ps` folder.
 fn remove_temp(io: std.Io, temp: []const u8) void {
     std.Io.Dir.cwd().deleteFile(
@@ -453,7 +505,7 @@ pub fn prepare(
     var system: bwrap.SystemProbe = undefined;
     if (guard.available) {
         options.argv = switch (guard.kind) {
-            .seatbelt => try seatbelt.wrap(arena, &effective, options.argv, guard.ps_dir),
+            .seatbelt => try seatbelt.wrap(arena, &effective, options.argv, guard.ps_folder()),
             .bwrap => try bwrap.wrap(
                 arena,
                 guard.bwrap_probe(&system),

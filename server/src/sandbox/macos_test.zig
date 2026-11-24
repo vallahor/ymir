@@ -177,6 +177,32 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
     try testing.expectEqualStrings(fixture.seatbelt.ps_dir, again.ps_dir);
 }
 
+test "sandbox macos: the ps copy comes at the first sandboxed start, once" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const p = try fixture.profile(.{ .mode = .off });
+    // A copy that no start asked for makes nothing and leaves nothing to end.
+    var unused: guard.PsCopy = .{ .gpa = testing.allocator, .io = testing.io, .home = fixture.home };
+    fixture.seatbelt.ps = &unused;
+    try testing.expect(!fixture.exists("home/Library/Caches/ymir/sandbox-bin/ps"));
+
+    var copy: guard.PsCopy = .{ .gpa = testing.allocator, .io = testing.io, .home = fixture.home };
+    fixture.seatbelt.ps = &copy;
+    var first = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
+    defer first.deinit(testing.allocator);
+    try testing.expect(first.end.success());
+    try testing.expect(std.mem.find(u8, first.stdout, "sandbox-bin/ps\n") != null);
+    try testing.expect(copy.done);
+    const made = copy.folder();
+    // The next start uses the same copy.
+    var second = try fixture.bash(&p, "command -v ps");
+    defer second.deinit(testing.allocator);
+    try testing.expect(second.end.success());
+    try testing.expectEqualStrings(made, copy.folder());
+    try testing.expect(!unused.done);
+}
+
 test "sandbox macos: python, nested bash and a link do not leave the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;
