@@ -4,7 +4,6 @@ real_approval: the fake provider has no --rules (the model's write call)
 real_reconnect: right pane: no host strip and no Restart host flow
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
-a11y_keys_header: the Actions menu: does not draw "Actions" (line 9)
 a11y_keys_menus: needs host state: workers
 a11y_keys_palette: menus: the Actions menu: does not draw "Actions" (line 7)
 a11y_keys_skills: menus: the Actions menu: does not draw "Actions" (line 11)

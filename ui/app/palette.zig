@@ -199,6 +199,10 @@ pub const Palette = struct {
     /// ⌘A selected the whole filter: the next typed text or Backspace replaces it.
     filter_all: bool = false,
     cursor: u32 = 0,
+    /// The mode menu opens without a selected row. Pointer movement and keys share this pick.
+    access_selection: ?status_file.Mode = null,
+    access_targets: std.EnumArray(status_file.Mode, ymui.Id) = .initFill(.none),
+    access_layer: ymui.layer.Layer = .page,
     /// The lists of the open session came.
     loaded: bool = false,
     /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
@@ -298,6 +302,8 @@ pub const Palette = struct {
 
     fn top(palette: *Palette) void {
         palette.from_footer = false;
+        palette.access_selection = null;
+        palette.access_targets = .initFill(.none);
         palette.depth = 0;
         palette.filter_all = false;
         palette.level = .settings;
@@ -704,13 +710,11 @@ pub const Palette = struct {
             .access => {
                 for (status_file.MODE_NAMES, status_file.MODE_DETAILS, 0..) |label, detail, index| {
                     const value: u8 = @intCast(index);
-                    const mode = status_file.MODE_SETTING;
-                    const chosen: Chosen = .{ .setting = .{ .setting = mode, .value = value } };
                     buffer[count] = .{
                         .label = label,
                         .detail = detail,
-                        .marked = status.current[mode] == value,
-                        .action = .{ .chosen = chosen },
+                        .marked = status.current[status_file.MODE_SETTING] == value,
+                        .action = mode_action(@fromBackingInt(value)),
                     };
                     count += 1;
                 }
@@ -744,6 +748,18 @@ pub const Palette = struct {
                             .split = "Thinking level".len,
                             .marked = status.thinking_level() == level_value,
                             .action = thinking_action(level_value),
+                        };
+                        count += 1;
+                    }
+                }
+                if (status.current[status_file.MODE_SETTING]) |current| {
+                    for (std.enums.values(status_file.Mode)) |mode| {
+                        const index = @backingInt(mode);
+                        buffer[count] = .{
+                            .label = MODE_ACTIONS.get(mode),
+                            .split = "Mode:".len,
+                            .marked = current == index,
+                            .action = mode_action(mode),
                         };
                         count += 1;
                     }
@@ -821,10 +837,51 @@ pub const Palette = struct {
                     chosen = palette.press(ctx, key, status);
                 },
                 .paste => ctx.handle(event, @src()),
+                .motion => |motion| {
+                    if (palette.shown and palette.level == .access and chosen == null) {
+                        palette.access_motion(ctx, motion.position);
+                    }
+                },
                 else => {},
             }
         }
         return chosen;
+    }
+
+    fn access_motion(palette: *Palette, ctx: *Context, point: ymui.event.Point) void {
+        var selection: ?status_file.Mode = null;
+        for (std.enums.values(status_file.Mode)) |mode| {
+            var target = ctx.target_of(palette.access_targets.get(mode)) orelse continue;
+            // Input runs at page level, before the menu sets the context layer for drawing.
+            target.layer = palette.access_layer;
+            if (ctx.match_point(point, target) != .yes) continue;
+            selection = mode;
+            break;
+        }
+        if (selection != palette.access_selection) ctx.refresh(@src());
+        palette.access_selection = selection;
+    }
+
+    fn access_key(palette: *Palette, key: ymui.event.Key, status: *const Status) ?Action {
+        const mode = palette.access_selection;
+        const count = status_file.MODE_NAMES.len;
+        switch (key.code) {
+            .escape => palette.close(),
+            .home => palette.access_selection = .read_only,
+            .end => palette.access_selection = .full,
+            .up, .down => {
+                const up = key.code == .up;
+                const index = if (mode) |current|
+                    step_cursor(@backingInt(current), count, up)
+                else if (up) count - 1 else 0;
+                palette.access_selection = @fromBackingInt(@as(u8, @intCast(index)));
+            },
+            .enter => if (key.action == .press) {
+                if (mode) |picked| return palette.take(mode_action(picked), status);
+            },
+            else => {},
+        }
+        return null;
     }
 
     fn press(
@@ -833,6 +890,7 @@ pub const Palette = struct {
         pressed: ymui.event.Key,
         status: *const Status,
     ) ?Action {
+        if (palette.level == .access) return palette.access_key(pressed, status);
         const typing = !pressed.mods.ctrl and !pressed.mods.alt and !pressed.mods.super;
         const all = palette.filter_all;
         palette.filter_all = false;
@@ -870,7 +928,7 @@ pub const Palette = struct {
                 if (listed.len == 0) return null;
                 return palette.take(listed[@min(palette.cursor, listed.len - 1)].action, status);
             },
-            .codepoint => if (typing and palette.level != .access) {
+            .codepoint => if (typing) {
                 const typed_text = ctx.event_text(pressed.text);
                 if (palette.filter_len + typed_text.len <= FILTER_BYTES_MAX) {
                     const room = palette.filter_bytes[palette.filter_len..];
@@ -1117,8 +1175,20 @@ pub const Palette = struct {
         const first = (palette.cursor + 1) -| rows_shown;
         const end = @min(listed.len, first + rows_shown);
         const grouped = palette.level == .models;
+        const access = palette.level == .access;
+        if (access) {
+            palette.access_targets = .initFill(.none);
+            palette.access_layer = ctx.layer;
+        }
         for (listed[first..end], first..) |row, index| {
-            const selected = index == palette.cursor;
+            const mode: ?status_file.Mode = if (access)
+                @fromBackingInt(@as(u8, @intCast(index)))
+            else
+                null;
+            const selected = if (mode) |value|
+                palette.access_selection == value
+            else
+                index == palette.cursor;
             // A heading over each provider's models, and over the first row in view.
             if (grouped) if (row_provider(row)) |provider| {
                 const before = if (index > first) row_provider(listed[index - 1]) else null;
@@ -1134,6 +1204,7 @@ pub const Palette = struct {
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
+            if (mode) |value| palette.access_targets.set(value, row_id);
             if (clickable) {
                 const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
                 if (hit.fired()) picked = row.action;
@@ -1352,6 +1423,20 @@ fn provider_label(provider: []const u8) []const u8 {
 
 fn provider_less(_: void, left: Row, right: Row) bool {
     return std.mem.lessThan(u8, row_provider(left).?, row_provider(right).?);
+}
+
+const MODE_ACTIONS: std.EnumArray(status_file.Mode, []const u8) = .init(.{
+    .read_only = "Mode: " ++ status_file.MODE_NAMES[0],
+    .ask = "Mode: " ++ status_file.MODE_NAMES[1],
+    .auto = "Mode: " ++ status_file.MODE_NAMES[2],
+    .full = "Mode: " ++ status_file.MODE_NAMES[3],
+});
+
+fn mode_action(mode: status_file.Mode) Action {
+    return .{ .chosen = .{ .setting = .{
+        .setting = status_file.MODE_SETTING,
+        .value = @backingInt(mode),
+    } } };
 }
 
 const THINKING_ACTIONS: std.EnumArray(Thinking, []const u8) = .init(.{
