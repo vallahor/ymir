@@ -172,6 +172,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     fixture_options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
+    const provider_fixture = b.addLibrary(.{
+        .name = "provider_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/provider_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymir_plugin_h", .module = plugin_header }},
+        }),
+    });
+    fixture_options.addOptionPath("provider_fixture", provider_fixture.getEmittedBin());
     const hello_c = b.addLibrary(.{
         .name = "hello_c",
         .linkage = .dynamic,
@@ -928,6 +939,7 @@ const FIXTURE_NAMES = [_][]const u8{
     "fake_mcp",
     "fake_claude",
     "custom_wire_native",
+    "provider_fixture",
     "hello_c",
     "fake_fff",
     "fake_rg",

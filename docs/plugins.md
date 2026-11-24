@@ -85,8 +85,10 @@ limit of 64 MiB and at most 256 harness calls.
    load yet: the server refuses them.
 2. **Install, trust and enable.** A package runs only after the user trusts and enables it for the working tree.
    Opening a repository never runs its plugin files (`server/src/plugin/host.zig`).
-   - `ymir-server plugin install DIR` copies the manifest, the entry and the modules to `<state>/plugins/<id>/`. It
-     runs no plugin code and enables nothing. A second install of one id is refused.
+   - `ymir-server plugin install DIR` copies the manifest, entry and modules. New native packages
+     go to `<state>/plugins/native/<id>/`. Lua installs and legacy packages use
+     `<state>/plugins/<id>/`. Install runs no plugin code and enables nothing. The host refuses
+     an ID with packages in both locations.
    - `ymir-server plugin trust ID`, then `ymir-server plugin enable ID`, for the working tree of `--root DIR` (default:
      the current folder). Trust names the installed content: a change of the manifest, the entry or a module drops
      it, and enable needs the trust of the current content.
@@ -130,8 +132,9 @@ emit of JSON text.
 
 ### Provider
 
-The descriptor:
-`{"kind":"provider","id","wire","base","key_env","credential_strategy","models":[{"id","name","window"}],"hook","provider_api","framing","description","override"}`.
+A provider descriptor has `kind: "provider"`, `id`, `wire` and `base`. Optional fields are
+`key_env`, `credential_strategy`, `models` (rows with `id`, `name` and `window`), `hook`,
+`provider_api`, `framing`, `description`, `override`, `models_api`, `usage_api` and `usage_origin`.
 `wire` is `anthropic`, `responses`, `openai` or `custom`. With `custom`, the plugin builds the request and reads the
 frames, and the descriptor has `"provider_api":1`; the server owns HTTP, framing (`ndjson` or `sse`) and
 cancellation.
@@ -161,6 +164,53 @@ tool starts that the request did not offer, when an event comes after `stop` or 
 without one of them. Counts are nonnegative integers. `examples/plugins/custom_wire_lua/plugin.lua` and
 `examples/plugins/custom_wire_native/plugin.zig` are the same provider in Lua and in Zig; the tests in
 `server/src/plugin/custom_wire_test.zig` stream both through the server's runner.
+
+On a known wire, `"hook":"response"` enables the request hook and the response hook. The server
+keeps the mapped request for a login resend and changes only its authorization header. The response
+hook gets `{"message":{"role":"assistant","content":[...]},"tools":[...]}` after the answer is
+assembled. Tools have `name`, `description` and `parameters` (a JSON Schema object). The hook
+returns the assistant message. It can restore tool names to names offered in `tools`; the server
+keeps the original call ids, arguments, text and thinking. No tool runs before this check.
+
+### Provider model catalog
+
+A native provider on a known wire can declare `"models_api":1`. Its `base` must use HTTPS.
+Only the enabled owner of the published provider gets the catalog calls.
+
+1. `provider.<id>.models.request` gets `{"version":1}`. It emits `{"method":"GET","path":TEXT}`.
+   The path starts with one `/` and has at most 2048 bytes. The host chooses the origin from
+   `base` and supplies credentials and headers. It does not follow redirects.
+2. On HTTP 200, `provider.<id>.models.response` gets `{"version":1,"status":200,"body":TEXT}`.
+   The body is UTF-8, at most 128 KiB before encoding. The hook emits
+   `{"version":1,"models":[{"id":TEXT,"name":TEXT,"window":UINT32}]}`. A window of zero is
+   unknown. At most 256 distinct rows are accepted.
+
+The callbacks do no I/O and receive no credential. `model/list` uses validated live rows in
+place of the descriptor rows. On a failed refresh it keeps the last good rows for the same
+credential and publication, or uses the descriptor rows if no read has succeeded.
+
+### Provider account usage
+
+A native provider can declare `"usage_api":1` and `"usage_origin":"https://api.example.com"`.
+The origin has no user, path, query or fragment. Only the enabled package that owns the
+session's published provider gets the account calls. The server does not use a built-in account
+reader in place of a published override that cannot read usage.
+
+1. `provider.<id>.usage.request` gets `{"version":1}`. It emits one object with `"method":"GET"`
+   and a `path` that starts with one `/` and has at most 2048 bytes. It cannot set a body, headers
+   or an origin. The server checks the path and sends a single request without redirects.
+2. The host reads the provider's configured `key_env` through the host key store and adds the
+   Bearer header. It does not send the credential to either operation. Named login strategies
+   are not used for account reads in this version. A refusal does not start a sign-in or renewal.
+3. Only on HTTP 200, `provider.<id>.usage.response` gets `{"version":1,"status":200,"body":TEXT}`.
+   `body` is the UTF-8 response as a JSON string, at most 8 KiB before encoding. The callback
+   emits one normalized snapshot with `version`, optional `updated_at_ms`, and `windows`.
+   See [Provider account usage](api/provider-usage.md) for the snapshot rules.
+
+Both callbacks must return promptly and do no I/O. Native plugins are trusted in-process code;
+this is not a sandbox. The host checks consent and publication again after HTTP and checks the
+whole snapshot before publishing it. A refusal, redirect, bad result or timeout does not expose
+HTTP details to the client. HTTP 429 keeps the last good snapshot and can delay the next read.
 
 ### Tool
 

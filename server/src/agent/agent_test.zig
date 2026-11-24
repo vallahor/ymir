@@ -27,6 +27,7 @@ const fold = @import("fold.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const FakeClock = @import("../clock.zig").FakeClock;
 const transport = @import("../providers/transport.zig");
+const provider_hook = @import("../plugin/provider_hook.zig");
 const recover = @import("../providers/recover.zig");
 const Credential = @import("../providers/adapter.zig").Credential;
 const tools_module = @import("tools.zig");
@@ -1890,6 +1891,108 @@ test "agent login: a refused request renews once and sends the same body with th
     try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
     try testing.expectEqual(1, login.prepared);
     try testing.expectEqual(1, login.renewals);
+}
+
+const LoginHook = struct {
+    requests: u32 = 0,
+    responses: u32 = 0,
+
+    fn link(hook: *LoginHook) provider_hook.Link {
+        return .{
+            .context = hook,
+            .owner = .{ .entry = @fromBackingInt(0), .generation = 1 },
+            .invoke_fn = invoke,
+        };
+    }
+
+    fn invoke(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        _: provider_hook.Owner,
+        phase: provider_hook.Phase,
+        input: []const u8,
+    ) provider_hook.Error![]const u8 {
+        const hook: *LoginHook = @ptrCast(@alignCast(context));
+        switch (phase) {
+            .request => {
+                hook.requests += 1;
+                const Built = struct { url: []const u8, credential: []const u8 };
+                const built = std.json.parseFromSliceLeaky(Built, arena, input, .{
+                    .ignore_unknown_fields = true,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.ProviderHookRefused,
+                };
+                if (!std.mem.eql(u8, built.credential, "test-key"))
+                    return error.ProviderHookRefused;
+                return std.json.Stringify.valueAlloc(arena, .{
+                    .url = built.url,
+                    .headers = .{
+                        .{ .name = "authorization", .value = "Bearer test-key" },
+                        .{ .name = "session_id", .value = "mapped-session" },
+                    },
+                    .body = "{\"mapped\":true}",
+                }, .{});
+            },
+            .response => {
+                hook.responses += 1;
+                return "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}]}";
+            },
+            .models_request, .models_response => return error.ProviderHookRefused,
+        }
+    }
+};
+
+test "agent login: a clean refusal reuses the mapped request and changes only authorization" {
+    const replies = [_]fake.Reply{ LOGIN_REFUSED, HANDOFF_FINAL, RECOVERY_SPARE };
+    var login: TestLogin = .{};
+    var hook: LoginHook = .{};
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    h.native.config.transport.provider = hook.link();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Send the mapped request." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "end finished the task\ndone\n");
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(2, bodies.len);
+    for (bodies) |body| try testing.expectEqualStrings("{\"mapped\":true}", body);
+    const routes = h.server.routes.items;
+    try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
+    try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
+    for (routes) |route| try testing.expectEqualStrings("mapped-session", route.session);
+    try testing.expectEqual(1, hook.requests);
+    try testing.expectEqual(1, hook.responses);
+    try testing.expectEqual(1, login.renewals);
+}
+
+test "agent login: a partial hooked result is not sent again" {
+    const replies = [_]fake.Reply{ .{ .disconnect = RECOVERY_TEXT }, RECOVERY_SPARE };
+    var login: TestLogin = .{};
+    var hook: LoginHook = .{};
+    var tools: TestTools = .{};
+    defer tools.runs.deinit(testing.allocator);
+    var h: Harness = undefined;
+    try h.start_recovery(&replies, &tools);
+    defer h.close();
+    h.native.config.login = login.login();
+    h.native.config.transport.provider = hook.link();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "Send once." });
+    try pull(&h.native, &out, null);
+    try expect_body(out.written(), "delta partial answer\n");
+    try expect_body(out.written(), "failure ");
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(1, bodies.len);
+    try testing.expectEqual(1, hook.requests);
+    try testing.expectEqual(0, hook.responses);
+    try testing.expectEqual(0, login.renewals);
 }
 
 test "agent login: a login with no credential fails the request before a send" {

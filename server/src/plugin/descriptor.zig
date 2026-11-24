@@ -19,7 +19,8 @@ pub const ContextHook = enum { before_request, before_fold, after_fold };
 /// `claude-subscription`: the user's Claude login (`CLAUDE_CODE_OAUTH_TOKEN`, else the Claude
 /// Code login). Only the provider `claude-subscription` on the Anthropic wire with
 /// `override: true` may use it.
-pub const CredentialStrategy = enum { @"claude-subscription" };
+pub const CredentialStrategy = enum { @"claude-subscription", @"chatgpt-oauth" };
+pub const CHATGPT_ID = "openai-chatgpt";
 /// The one provider id that may use the `claude-subscription` strategy.
 pub const CLAUDE_SUBSCRIPTION_ID = "claude-subscription";
 
@@ -38,6 +39,8 @@ pub const Model = struct {
     window: u32,
 };
 
+pub const USAGE_API_VERSION = 1;
+
 pub const Provider = struct {
     id: []const u8,
     wire: Wire,
@@ -47,6 +50,9 @@ pub const Provider = struct {
     key_env: []const u8 = "",
     /// null: the credential comes from `key_env`.
     credential_strategy: ?CredentialStrategy = null,
+    /// A fixed HTTPS origin, present only for usage API version 1.
+    usage_origin: ?[]const u8 = null,
+    models_origin: ?[]const u8 = null,
     models: []const Model = &.{},
     hook: ?ProviderHook = null,
     /// The custom wire's framing; the host owns HTTP and splits the frames.
@@ -176,6 +182,9 @@ fn FieldsOf(comptime kind: Kind) type {
             models,
             hook,
             provider_api,
+            usage_api,
+            models_api,
+            usage_origin,
             framing,
             description,
             override,
@@ -285,6 +294,12 @@ fn fields_of(
     }
 }
 
+fn models_origin_of(base: []const u8) ?[]const u8 {
+    const authority = std.mem.cutPrefix(u8, base, "https://") orelse return null;
+    const end = std.mem.findScalar(u8, authority, '/') orelse authority.len;
+    return usage_origin_of(base[0 .. "https://".len + end]);
+}
+
 fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) Allocator.Error!One {
     const wire_value = object.get("wire") orelse return one_refused(
         arena,
@@ -340,8 +355,32 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
                     .{id},
                 );
             },
+            .@"chatgpt-oauth" => {
+                if (wire != .responses or !provider.override or
+                    !std.mem.eql(u8, id, CHATGPT_ID) or
+                    !std.mem.eql(u8, provider.base, "https://api.openai.com/v1"))
+                {
+                    return one_refused(arena, "provider {s}: invalid ChatGPT login route", .{id});
+                }
+            },
         }
         provider.credential_strategy = strategy;
+    }
+    if (object.get("models_api")) |version| {
+        if (version != .integer or version.integer != 1 or wire == .custom)
+            return one_refused(arena, "provider {s}: invalid models_api", .{id});
+        provider.models_origin = models_origin_of(provider.base) orelse
+            return one_refused(arena, "provider {s}: catalog base needs HTTPS", .{id});
+    }
+    const usage_api = object.get("usage_api");
+    if (usage_api != null or object.get("usage_origin") != null) {
+        const version = usage_api orelse
+            return one_refused(arena, "provider {s}: usage_origin needs usage_api 1", .{id});
+        if (version != .integer or version.integer != USAGE_API_VERSION)
+            return one_refused(arena, "provider {s}: usage_api is not 1", .{id});
+        const origin = text_field(object, "usage_origin") orelse "";
+        provider.usage_origin = usage_origin_of(origin) orelse
+            return one_refused(arena, "provider {s}: usage needs one HTTPS origin", .{id});
     }
     if (object.get("hook")) |v| {
         provider.hook = enum_field(
@@ -382,6 +421,12 @@ fn provider_of(arena: Allocator, id: []const u8, object: std.json.ObjectMap) All
         provider.models = models;
     }
     return .{ .descriptor = .{ .provider = provider } };
+}
+
+fn usage_origin_of(text: []const u8) ?[]const u8 {
+    const origin = service_module.origin_of(text) orelse return null;
+    if (!std.mem.startsWith(u8, origin, "https://")) return null;
+    return origin;
 }
 
 fn model_of(item: std.json.Value) ?Model {

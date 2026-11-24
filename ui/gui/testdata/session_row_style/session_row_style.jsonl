@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":1,"session":"s2_alpha","type":"session.updated","at":"2026-01-01T10:00:00.001Z","data":{"title":"Alpha session"}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":1,"session":"s2_beta","type":"session.updated","at":"2026-01-01T10:00:01.001Z","data":{"title":"Beta session"}}}
