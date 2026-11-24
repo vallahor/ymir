@@ -89,6 +89,26 @@ const Screen = struct {
         return false;
     }
 
+    /// The data of the one icon drawn inside the row `tag`.
+    fn row_icon(s: *Screen, tag: []const u8) !ymui.command.UserData {
+        const id = s.ctx.find_tag(tag) orelse return error.TagNotFound;
+        const row = s.ctx.box_of(id) orelse return error.TagNotFound;
+        var found: ?ymui.command.UserData = null;
+        for (s.ctx.commands.items) |c| {
+            if (c.kind != .text or c.data == .none) continue;
+            const data = s.ctx.data.items[@backingInt(c.data)];
+            if (data.icon == .none) continue;
+            const center: ymui.metrics.Point = .{
+                .x = c.box.x + c.box.width / 2,
+                .y = c.box.y + c.box.height / 2,
+            };
+            if (!row.contains(center)) continue;
+            if (found != null) return error.TooManyIcons;
+            found = data;
+        }
+        return found orelse error.IconNotFound;
+    }
+
     fn owner(s: *Screen) !void {
         try s.app.set_sessions(&.{.{ .id = "root", .status = .idle }});
         try s.app.set_current("root");
@@ -110,6 +130,15 @@ test "sidebar session row: selection fill follows the open session" {
     try s.frame();
     try T.expect(try s.selected("session_0"));
     try T.expect(!(try s.selected("session_1")));
+    // The current row keeps the pyramid and takes the current tint; the other row has none.
+    const current_ink = s.ctx.options.theme.session_current_ink orelse return error.NoCurrentInk;
+    const current_icon = try s.row_icon("session_0");
+    try T.expectEqual(.pyramid, current_icon.icon);
+    try T.expectEqual(.focus, current_icon.color);
+    try T.expectEqual(current_ink, current_icon.ink_override.?);
+    const other_icon = try s.row_icon("session_1");
+    try T.expectEqual(.pyramid, other_icon.icon);
+    try T.expectEqual(null, other_icon.ink_override);
 
     try s.click("session_1");
     const intent = s.app.take_intent();
