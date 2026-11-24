@@ -67,13 +67,21 @@ const Fixture = struct {
     }
 
     fn bash(fixture: *Fixture, args_json: []const u8) catalog.Result {
+        return fixture.bash_as(args_json, .script);
+    }
+
+    fn bash_as(
+        fixture: *Fixture,
+        args_json: []const u8,
+        presentation: bash_module.Presentation,
+    ) catalog.Result {
         return fixture.harness.run(
             fixture.arena_state.allocator(),
             .bash,
             args_json,
             true,
             &fixture.no_stop,
-            .script,
+            presentation,
         );
     }
 
@@ -136,7 +144,8 @@ test "harness bash: output, exit, time limit and structured details" {
         \\{"command":"sleep 30","timeout":1}
     );
     try testing.expect(timed.failed);
-    try testing.expectEqualStrings("timed out (the check's time limit passed)\n", timed.text);
+    try testing.expect(std.mem.startsWith(u8, timed.text, "(no output)\n[exit 137 · "));
+    try testing.expect(std.mem.find(u8, timed.text, " · timed out after 1 s]\n") != null);
 
     // 100,000 lines (588,895 bytes): the line cap keeps 500 lines from the head (1,892 bytes)
     // and 1,500 from the end (9,001 bytes); the cut line names the spill file.
@@ -172,7 +181,102 @@ test "harness bash: output, exit, time limit and structured details" {
         \\{"timeout":5}
     );
     try testing.expect(missing.failed);
-    try testing.expectEqualStrings("bash needs command (or job)", missing.text);
+    try testing.expectEqualStrings("command is empty", missing.text);
+}
+
+/// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.
+fn expect_facts(text: []const u8, before: []const u8, after: []const u8) !void {
+    if (!std.mem.startsWith(u8, text, before) or !std.mem.endsWith(u8, text, after)) {
+        std.debug.print("got: {s}\n", .{text});
+        return error.TestUnexpectedResult;
+    }
+    const time = text[before.len .. text.len - after.len];
+    try testing.expect(time.len > 0 and time.len < 12);
+    try testing.expect(std.mem.endsWith(u8, time, " ms") or std.mem.endsWith(u8, time, " s"));
+}
+
+test "harness bash: the facts line in each presentation, the stop texts and an empty command" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // A direct call always ends with the facts line, also on exit 0.
+    const direct = fixture.bash_as(
+        \\{"command":"echo hi; echo err >&2"}
+    , .direct);
+    try testing.expect(!direct.failed);
+    try expect_facts(direct.text, "hi\n[stderr]\nerr\n[exit 0 · ", "]\n");
+    const silent = fixture.bash_as(
+        \\{"command":"true"}
+    , .direct);
+    try expect_facts(silent.text, "(no output)\n[exit 0 · ", "]\n");
+    // A script's call that ends well gives its output alone, as written.
+    const plain = fixture.bash_as(
+        \\{"command":"printf abc"}
+    , .script);
+    try testing.expect(!plain.failed);
+    try testing.expectEqualStrings("abc", plain.text);
+    const empty = fixture.bash_as(
+        \\{"command":"true"}
+    , .script);
+    try testing.expectEqualStrings("", empty.text);
+    // A failure gives the trailer in both.
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const failed = fixture.bash_as(
+            \\{"command":"exit 3"}
+        , presentation);
+        try testing.expect(failed.failed);
+        try expect_facts(failed.text, "(no output)\n[exit 3 · ", "]\n");
+        const moved = fixture.bash_as(
+            \\{"command":"mkdir -p sub && cd sub && printf x && exit 4"}
+        , presentation);
+        try expect_facts(moved.text, "x\n[exit 4 · ", " · ended in sub]\n");
+        // A fraction of a second is a limit too.
+        const timed = fixture.bash_as(
+            \\{"command":"sleep 30","timeout":0.5}
+        , presentation);
+        try testing.expect(timed.failed);
+        try expect_facts(timed.text, "(no output)\n[exit 137 · ", " · timed out after 0.5 s]\n");
+        // The shell itself ended: a signal to it, not a stop of ymir.
+        const shell = fixture.bash_as(
+            \\{"command":"echo before; kill -9 $$"}
+        , presentation);
+        try testing.expect(shell.failed);
+        try expect_facts(
+            shell.text,
+            "before\n[exit -1 · ",
+            " · the shell ended (signal 9), not a cancel]\n",
+        );
+    }
+    // A limit that is not a number above 0 is the default, not an error.
+    for ([_][]const u8{
+        \\{"command":"echo ok","timeout":0}
+        ,
+        \\{"command":"echo ok","timeout":-3}
+        ,
+        \\{"command":"echo ok","timeout":"5"}
+    }) |args| {
+        const result = fixture.bash_as(args, .script);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings("ok\n", result.text);
+    }
+    // No command, a command that is not a string and a blank one: one error.
+    for ([_][]const u8{
+        \\{}
+        ,
+        \\{"command":5}
+        ,
+        \\{"command":" \t\n"}
+        ,
+        \\{"command":"","timeout":-1}
+    }) |args| {
+        for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+            const result = fixture.bash_as(args, presentation);
+            try testing.expect(result.failed);
+            try testing.expectEqualStrings("command is empty", result.text);
+        }
+    }
 }
 
 test "harness bash: a background job is started, read and killed" {
