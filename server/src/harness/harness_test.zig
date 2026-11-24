@@ -1683,7 +1683,7 @@ test "harness: grep and find keep a spaced scope; a missing root or a file stays
     }
 }
 
-test "harness: grep and find fail on a file or folder they cannot read; a link stays skipped" {
+test "harness: grep, find and read recovery fail on a file or folder they cannot read" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -1767,6 +1767,31 @@ test "harness: grep and find fail on a file or folder they cannot read; a link s
                 errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ args, got.text });
                 try testing.expect(got.failed);
                 try testing.expectEqualStrings(want, got.text);
+                // A missing file's recovery search fails the same way, with no partial answer.
+                const read_args = try arena.print(
+                    "{{\"path\":\"local/missing.odin\",\"symbol\":\"{s}\"}}",
+                    .{pattern},
+                );
+                const recovered = fixture.harness.run(
+                    arena,
+                    .read,
+                    read_args,
+                    false,
+                    &fixture.no_stop,
+                    .direct,
+                );
+                errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{
+                    read_args,
+                    recovered.text,
+                });
+                try testing.expect(recovered.failed);
+                try testing.expectEqualStrings(
+                    try arena.print(
+                        "local/missing.odin does not exist; recovery search failed: {s}",
+                        .{want},
+                    ),
+                    recovered.text,
+                );
             }
             if (directory) {
                 for ([_][]const u8{ "*.none", "*.odin" }) |pattern| {
@@ -1811,6 +1836,19 @@ test "harness: grep and find fail on a file or folder they cannot read; a link s
     );
     try testing.expect(!back.failed);
     try testing.expectEqualStrings("local/hit.odin:2:Target :: 1\n", back.text);
+    const found = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"local/missing.odin\",\"symbol\":\"Target\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    errdefer std.debug.print("FOUND\n---\n{s}\n===\n", .{found.text});
+    // The folder opens again: the search reaches the file. Without a parser here its answer
+    // rests on line-based guesses, which name the file and establish no absence.
+    try testing.expect(std.mem.find(u8, found.text, "cannot list") == null);
+    try testing.expect(std.mem.find(u8, found.text, "local/hit.odin") != null);
 }
 
 test "harness: a path inside the root shows relative, a path outside stays absolute" {

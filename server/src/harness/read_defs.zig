@@ -14,6 +14,7 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
+const missing_path = @import("missing.zig");
 const model_text = @import("model_text.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
@@ -1324,6 +1325,8 @@ fn collect(
     guessed: ?*?[]const u8,
 ) Allocator.Error!?[]const u8 {
     const walked = try files.walk_for(arena, context, full);
+    // A folder the walk cannot open, or a file it cannot read, would hide its definitions.
+    if (walked.unlisted) |unlisted| return (try files.unlisted_failure(arena, unlisted)).text;
     const prefix = try files.walk_prefix(arena, context, full);
     // Discovery first, as a grep for each name: the files with a line that holds a name, in
     // any case. The match count is checked before the candidate count.
@@ -1338,8 +1341,18 @@ fn collect(
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(arena, &.{ full, relative });
         // Discovery nominates paths only. The bounded read supplies the eager snapshot.
-        const probe = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch
-            continue;
+        const loaded = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX);
+        const probe = loaded catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => continue,
+            else => |cause| {
+                if (context.library_root != null or files.is_link(context.io, file_full)) continue;
+                return try arena.print(
+                    "cannot read {s}: {s}",
+                    .{ file_full, missing_path.word(cause) },
+                );
+            },
+        };
         if (source_left == null and
             (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe))) continue;
         if (!holds_any(probe, names)) continue;

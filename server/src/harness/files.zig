@@ -1080,7 +1080,10 @@ pub const Walk = struct {
     pub const Unlisted = struct { path: []const u8, cause: Io.Dir.OpenError };
 };
 
-fn unlisted_failure(arena: std.mem.Allocator, unlisted: Walk.Unlisted) error{OutOfMemory}!Result {
+pub fn unlisted_failure(
+    arena: std.mem.Allocator,
+    unlisted: Walk.Unlisted,
+) error{OutOfMemory}!Result {
     return fail(arena, "cannot list {s}: {s}", .{
         unlisted.path,
         missing_path.word(unlisted.cause),
@@ -1088,7 +1091,7 @@ fn unlisted_failure(arena: std.mem.Allocator, unlisted: Walk.Unlisted) error{Out
 }
 
 /// A link in a walk: its target can be gone or a folder, and grep skips it.
-fn is_link(io: Io, full: []const u8) bool {
+pub fn is_link(io: Io, full: []const u8) bool {
     const stat = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch return false;
     return stat.kind == .sym_link;
 }
