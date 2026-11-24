@@ -362,3 +362,94 @@ test "policy_guide_once: the first refusal by a rule gets the guide line" {
     try testing.expectEqualStrings(GUIDE_WORKER, guide.line("deny exec curl *", true, true).?);
     try testing.expect(guide.line("deny exec x *", false, false) == null);
 }
+
+test "policy_section_absent: no policy key gives no block and no notice" {
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p" });
+    defer policy.deinit();
+    const block = try section_of(&policy);
+    defer testing.allocator.free(block);
+    try testing.expectEqual(0, block.len);
+    try testing.expect(std.mem.find(u8, block, "<security_policy>") == null);
+    try testing.expect((try change_notice(testing.allocator, block, block)) == null);
+}
+
+test "policy_section_rules: forty long rules: the first listed, the last counted" {
+    var json: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer json.deinit();
+    try json.writer.writeAll("{\"rules\":[");
+    for (0..40) |i| {
+        if (i > 0) try json.writer.writeByte(',');
+        try json.writer.print("{{\"deny\":\"exec tool{d:0>2} run *\",\"why\":\"rule number " ++
+            "{d:0>2} of a long list of rules\"}}", .{ i, i });
+    }
+    try json.writer.writeAll("]}");
+    var policy = try Policy.load(testing.allocator, &.{json.written()}, .{ .workspace = "/p" });
+    defer policy.deinit();
+    const block = try section_of(&policy);
+    defer testing.allocator.free(block);
+    try testing.expect(std.mem.find(
+        u8,
+        block,
+        "\ndeny exec tool00 run *  (rule number 00 of a long list of rules)\n",
+    ) != null);
+    try testing.expect(std.mem.find(u8, block, "tool39") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        block,
+        "more rules not listed; a refusal names its rule.",
+    ) != null);
+    try testing.expect(block.len < SECTION_BYTES_MAX + 600);
+    try testing.expect(std.mem.find(u8, block, "allow") == null);
+}
+
+test "policy_section_effective: a project deny under a session allow goes, an uncovered ask stays" {
+    var policy = try Policy.load(testing.allocator, &.{
+        null,
+        null,
+        "{\"rules\":[{\"deny\":\"exec git push *\"},{\"ask\":\"exec npm publish *\"}]}",
+        "{\"rules\":[{\"allow\":\"exec git *\"}]}",
+    }, .{ .workspace = "/p" });
+    defer policy.deinit();
+    const block = try section_of(&policy);
+    defer testing.allocator.free(block);
+    try testing.expect(std.mem.find(u8, block, "git push") == null);
+    try testing.expect(std.mem.find(u8, block, "\nask exec npm publish *\n") != null);
+}
+
+test "policy_section_change: the replacement lists the new block; equal blocks and a clear" {
+    var sent_policy = try Policy.load(
+        testing.allocator,
+        &.{ null, null, "{\"rules\":[{\"deny\":\"exec git push *\"}]}" },
+        .{ .workspace = "/p" },
+    );
+    defer sent_policy.deinit();
+    var fresh_policy = try Policy.load(testing.allocator, &.{
+        null,
+        null,
+        "{\"rules\":[{\"deny\":\"exec git push *\"}]}",
+        "{\"rules\":[{\"ask\":\"exec npm publish *\"}]}",
+    }, .{ .workspace = "/p" });
+    defer fresh_policy.deinit();
+    const sent = try section_of(&sent_policy);
+    defer testing.allocator.free(sent);
+    const fresh = try section_of(&fresh_policy);
+    defer testing.allocator.free(fresh);
+    try testing.expect(std.mem.find(u8, fresh, "ask exec npm publish *") != null);
+    try testing.expect(std.mem.find(u8, sent, "npm publish") == null);
+    try testing.expect((try change_notice(testing.allocator, sent, sent)) == null);
+    const notice = (try change_notice(testing.allocator, sent, fresh)).?;
+    defer testing.allocator.free(notice);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        notice,
+        "[ymir policy] The security policy changed; this list replaces",
+    ));
+    try testing.expect(std.mem.find(u8, notice, "\nask exec npm publish *\n") != null);
+    try testing.expect(std.mem.find(u8, notice, "\ndeny exec git push *\n") != null);
+    // The pin adopts the fresh block: nothing to tell.
+    try testing.expect((try change_notice(testing.allocator, fresh, fresh)) == null);
+    // The policy goes away: one notice says so.
+    const cleared = (try change_notice(testing.allocator, fresh, "")).?;
+    defer testing.allocator.free(cleared);
+    try testing.expect(std.mem.find(u8, cleared, "no deny or ask rules apply now") != null);
+}

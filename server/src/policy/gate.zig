@@ -608,14 +608,17 @@ fn serve_held(
 }
 
 /// A deny's text, with the guide line the first time this session refuses by its rule. A
-/// hard lock's text stays as it is.
+/// hard lock's text stays as it is, and so does an ask with no one to answer it: a later ask
+/// of the same rule may be allowed.
 fn guided(
     gate: *PolicyGate,
     arena: std.mem.Allocator,
     outcome: *const check_module.Outcome,
 ) std.mem.Allocator.Error![]const u8 {
     const verdict = outcome.verdict;
-    if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode) {
+    if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode or
+        verdict.decision == .ask)
+    {
         return outcome.text;
     }
     const key = try std.mem.concat(
@@ -1012,6 +1015,60 @@ test "policy gate: the first refusal by a rule gets the guide line, a worker its
         off.agent_gate().check(write).deny,
         "[ymir guide]",
     ) == null);
+}
+
+test "policy_guide_once: the reason stays on each refusal, the guide only on a rule's first" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const rules = "{\"rules\":[{\"deny\":\"exec rm *\",\"why\":\"no deletes\"}," ++
+        "{\"deny\":\"file.write secret/**\"},{\"ask\":\"exec npm publish *\"}]}";
+    const roots: layers.Roots = .{ .workspace = "/p", .project = "/p" };
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{rules}, roots),
+        .main,
+        clock.clock(),
+    );
+    defer gate.deinit();
+    const Call = agent_module.ToolCall;
+    const first = gate.agent_gate().check(Call{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"rm -f a\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, first, "no deletes") != null);
+    try testing.expect(std.mem.find(u8, first, "\n[ymir guide] ") != null);
+    try testing.expect(std.mem.endsWith(u8, first, "\n" ++ section.GUIDE));
+    const second = gate.agent_gate().check(Call{
+        .id = "c2",
+        .name = "bash",
+        .args = "{\"command\":\"rm -rf b\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, second, "no deletes") != null);
+    try testing.expect(std.mem.find(u8, second, "[ymir guide]") == null);
+    const other = gate.agent_gate().check(Call{
+        .id = "c3",
+        .name = "write",
+        .args = "{\"path\":\"secret/a.txt\",\"content\":\"x\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, other, "file.write secret/**") != null);
+    try testing.expect(std.mem.find(u8, other, "[ymir guide]") != null);
+    // A worker's unanswered ask is no final deny: no guide line.
+    var worker: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{rules}, roots),
+        .worker,
+        clock.clock(),
+    );
+    defer worker.deinit();
+    const asked = worker.agent_gate().check(Call{
+        .id = "c4",
+        .name = "bash",
+        .args = "{\"command\":\"npm publish\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, asked, "no user to ask") != null);
+    try testing.expect(std.mem.find(u8, asked, "[ymir guide]") == null);
 }
 
 test "policy gate: layered is true only with a policy layer" {
