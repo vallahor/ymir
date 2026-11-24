@@ -122,10 +122,21 @@ pub fn origin_of(url: []const u8) []const u8 {
 pub const Meta = struct {
     /// Milliseconds since 1970 (the wall clock).
     ts_ms: i64,
+    provider: []const u8 = "",
     model: []const u8,
-    /// The session id (the agent has no session path).
+    /// The session database path, when the caller has one.
     session: []const u8,
     cwd: []const u8 = "",
+
+    fn write_model(meta: Meta, w: *Writer) Writer.Error!void {
+        try w.writeByte('"');
+        if (meta.provider.len > 0) {
+            try codec.write_string_inner(w, meta.provider);
+            try w.writeByte('/');
+        }
+        try codec.write_string_inner(w, meta.model);
+        try w.writeByte('"');
+    }
 };
 
 pub const Usage = struct {
@@ -302,7 +313,7 @@ pub const RunStats = struct {
 
     pub fn write(stats: *const RunStats, w: *Writer, meta: Meta, now_ns: u64) Writer.Error!void {
         try w.print("{{\"type\":\"run_stats\",\"ts\":{d},\"model\":", .{meta.ts_ms});
-        try codec.write_string(w, meta.model);
+        try meta.write_model(w);
         try w.writeAll(",\"session\":");
         try codec.write_string(w, meta.session);
         try w.writeAll(",\"cwd\":");
@@ -366,7 +377,7 @@ pub fn write_call(
     meta: Meta,
 ) Writer.Error!void {
     try w.print("{{\"type\":\"call_stats\",\"ts\":{d},\"model\":", .{meta.ts_ms});
-    try codec.write_string(w, meta.model);
+    try meta.write_model(w);
     try w.writeAll(",\"session\":");
     try codec.write_string(w, meta.session);
     try w.print(",\"n\":{d},\"status\":{d},\"error\":", .{ clock.n, call.status });

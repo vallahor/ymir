@@ -210,9 +210,7 @@ fn app_loop(
         events.clear();
         // A call may have queued events while it waited for its reply.
         const updated = try app.read_host(client, arena, &again);
-        const clock = @import("ymir_app").ProviderUsage.Clock.read(client.io);
-        const usage_changed = try app.update_usage(client, clock);
-        if (redraw or updated or usage_changed) {
+        if (redraw or updated) {
             try screen.draw(arena, terminal, app, .{
                 .columns = renderer.front.cols,
                 .rows = renderer.front.rows,
@@ -224,8 +222,7 @@ fn app_loop(
             handles[0] = @intCast(handle);
             break :ready &handles;
         } else &.{};
-        const delay = if (app.session_len > 0) app.status.usage.wait_ms(clock) else null;
-        _ = try renderer.wait(if (again) 0 else delay, ready);
+        _ = try renderer.wait(if (again) 0 else null, ready);
     }
 }
 

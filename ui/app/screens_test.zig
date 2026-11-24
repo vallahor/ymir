@@ -572,75 +572,6 @@ const snapshot_json =
     \\ ]}
 ;
 
-test "empty center panel: hint and tab underline at both scales" {
-    for ([_]f32{ 1, 2 }) |density| {
-        var app: App = .init(gpa);
-        defer app.deinit();
-        const ctx = try Context.create(gpa, .{});
-        defer ctx.destroy(gpa);
-        var metrics = Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
-        metrics.density = density;
-        var t: Testing = .init(gpa, metrics);
-        defer t.deinit();
-        _ = try t.settle(ctx, &app);
-        const theme = &ctx.options.theme;
-        theme.colors.set(.pane_border, theme.rgba(.border));
-        const frame = try ymui.renderer.run_frame(ctx, &t, &app);
-        const track = try box_of(ctx, "timeline");
-        const strip = try box_of(ctx, "center_tabs");
-        const tab = try box_of(ctx, "main_tab");
-        const line = try box_of(ctx, "active_tab_line");
-        try testing.expectEqual(strip.y + strip.height, track.y);
-        try testing.expectEqual(tab.x, line.x);
-        try testing.expectEqual(tab.width, line.width);
-        try testing.expectEqual(tab.y + tab.height, line.y + line.height);
-        try testing.expectEqual(1, line.height);
-        try testing.expect(line.width < strip.width);
-        try testing.expectEqual(null, app.current());
-        try testing.expectEqual(app_file.Intent.none, app.take_intent());
-        try testing.expect(ctx.find_tag("prompt_card") != null);
-        try testing.expect(std.mem.find(u8, t.recorded(), "Select model") != null);
-        try expect_empty_panel_ink(&frame, theme, track, line);
-    }
-}
-
-fn expect_empty_panel_ink(
-    frame: *const ymui.command.Frame,
-    theme: *const ymui.command.Theme,
-    track: ymui.metrics.Rect,
-    line: ymui.metrics.Rect,
-) !void {
-    var hints: u32 = 0;
-    var lines: u32 = 0;
-    for (frame.commands) |command| switch (command.kind) {
-        .text => |ink| {
-            if (!track.contains(command.box.center())) continue;
-            try testing.expectEqualStrings("Send a prompt to start", frame.bytes(ink.text));
-            try testing.expectEqual(theme.rgba(.muted), ink.color);
-            const indent = (track.width - command.box.width) / 2;
-            try testing.expect(indent > 0);
-            try testing.expectApproxEqAbs(track.x + indent, command.box.x, 0.5);
-            const text_inset = (frame.metrics.line - command.box.height) / 2;
-            try testing.expectEqual(track.y + 40 + text_inset, command.box.y);
-            hints += 1;
-        },
-        .rectangle => |fill| {
-            if (command.box.y != line.y or command.box.height != line.height) continue;
-            if (!std.meta.eql(fill.color, theme.rgba(.accent))) continue;
-            try testing.expectEqual(line, command.box);
-            lines += 1;
-        },
-        .border => |border| {
-            if (command.box.y == track.y and command.box.width == track.width) {
-                try testing.expectEqual(0, border.width.top);
-            }
-        },
-        else => {},
-    };
-    try testing.expectEqual(1, hints);
-    try testing.expectEqual(1, lines);
-}
-
 test "center: tabs, bubble and working line" {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1895,16 +1826,11 @@ test "app right pane: a row's buttons copy its path and toggle its section" {
     t.clock_ms += 2000;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(null, app.diff.copied);
-    // Open requests the file without changing the diff section's expansion.
+    // Design gap: the file's own tab comes with the surfaces; Open changes nothing yet.
     try t.click_tag(ctx, "open_1");
     _ = try t.settle(ctx, &app);
     try testing.expect(app.diff.files[1].open);
-    try testing.expectEqual(.files, app.diff.surface);
-    try testing.expectEqual(.read_path, app.take_intent());
-    try testing.expectEqualStrings("ui/app/toasts.zig", app.files.wanted_path().?);
-    app.files.missing();
-    app.diff.surface = .diff;
-    _ = try t.settle(ctx, &app);
+    try testing.expectEqual(app_file.Intent.none, app.take_intent());
     // A click on the row closes its section; the toolbar then still collapses all.
     try t.click_tag(ctx, "file_1");
     _ = try t.settle(ctx, &app);

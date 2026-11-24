@@ -696,7 +696,7 @@ test "providers golden 6: router_headers, session_header and codex_headers" {
     var encoded: [std.base64.url_safe_no_pad.Encoder.calcSize(payload.len)]u8 = undefined;
     _ = std.base64.url_safe_no_pad.Encoder.encode(&encoded, payload);
     const token = try a.print("e30.{s}.sig", .{encoded});
-    var codex = descriptor.test_chatgpt_direct;
+    var codex = descriptor.find("openai-chatgpt").?.*;
     codex.quirks.codex_headers = true;
     const codex_text = try headers_text(a, &codex, token);
     try testing.expect(contains(codex_text, "OpenAI-Beta: responses=experimental\n"));
@@ -705,7 +705,7 @@ test "providers golden 6: router_headers, session_header and codex_headers" {
 
 test "providers golden 6: no_max_output and no_cache_key" {
     const gpa = testing.allocator;
-    var entry = descriptor.test_chatgpt_direct;
+    var entry = descriptor.find("openai-chatgpt").?.*;
     entry.quirks.no_max_output = false;
     entry.quirks.no_cache_key = false;
     var request = request_of(&entry, FIXTURES[0]);
@@ -760,7 +760,7 @@ test "providers golden 6: strict tools on Anthropic, at most four" {
         count_of(six, "\"strict\":true"),
     );
     // Responses sends tools non-strict.
-    const responses_body = try fixture_body(gpa, &descriptor.test_chatgpt_direct, 0, "gpt-5.1");
+    const responses_body = try fixture_body(gpa, descriptor.find("openai-chatgpt").?, 0, "gpt-5.1");
     defer gpa.free(responses_body);
     try testing.expect(!contains(responses_body, "\"strict\":true"));
 }
@@ -778,13 +778,8 @@ test "providers golden 6: adaptive thinking, budget models and side calls off" {
     defer gpa.free(budget);
     try testing.expect(contains(budget, "\"budget_tokens\":10000"));
 
-    const entries = [_]*const Descriptor{
-        descriptor.find("anthropic").?,
-        &descriptor.test_chatgpt_direct,
-        descriptor.find("openai").?,
-        descriptor.find("zai").?,
-    };
-    for (entries) |entry| {
+    for ([_][]const u8{ "anthropic", "openai-chatgpt", "openai", "zai" }) |id| {
+        const entry = descriptor.find(id).?;
         var request = request_of(entry, FIXTURES[0]);
         request.thinking = .off;
         request.effort = .high;
@@ -845,13 +840,8 @@ test "providers bench: the body of a long session builds in under 13 ms at p50" 
         messages[1 + 2 * turn] = .{ .role = .assistant, .blocks = &blocks[1 + 2 * turn] };
         messages[2 + 2 * turn] = .{ .role = .user, .blocks = &blocks[2 + 2 * turn] };
     }
-    const entries = [_]*const Descriptor{
-        descriptor.find("anthropic").?,
-        &descriptor.test_chatgpt_direct,
-        descriptor.find("openai").?,
-        descriptor.find("zai").?,
-    };
-    for (entries) |entry| {
+    for ([_][]const u8{ "anthropic", "openai-chatgpt", "openai", "zai" }) |id| {
+        const entry = descriptor.find(id).?;
         var request = request_of(
             entry,
             .{ .name = "long", .messages = &messages, .cache_marks = &.{ 200, 398 } },
@@ -869,7 +859,7 @@ test "providers bench: the body of a long session builds in under 13 ms at p50" 
         std.mem.sort(u64, &times, {}, std.sort.asc(u64));
         const p50 = times[BUILD_RUNS / 2];
         try metric.line("body build {s}: {d} bytes, p50 {d} us, max {d} us\n", .{
-            entry.id, bytes, p50 / std.time.ns_per_us, times[BUILD_RUNS - 1] / std.time.ns_per_us,
+            id, bytes, p50 / std.time.ns_per_us, times[BUILD_RUNS - 1] / std.time.ns_per_us,
         });
         try testing.expect(p50 <= BUILD_NS_P50_MAX);
     }
@@ -1016,7 +1006,7 @@ test "providers http: raw request heads and bodies match for each provider" {
         "fixture-only",
     );
     try expect_raw_provider_request(
-        &descriptor.test_claude_subscription,
+        descriptor.find("claude-subscription").?,
         "messages",
         "authorization: Bearer fixture-only\r\nanthropic-version: 2023-06-01\r\n" ++
             "anthropic-beta: claude-code-20250219,oauth-2025-04-20\r\nx-app: cli\r\n" ++
@@ -1030,14 +1020,14 @@ test "providers http: raw request heads and bodies match for each provider" {
         "fixture-only",
     );
     try expect_raw_provider_request(
-        &descriptor.test_chatgpt_direct,
+        descriptor.find("openai-chatgpt").?,
         "responses",
         "authorization: Bearer fixture-only\r\nsession_id: session-1\r\n",
         "fixture-only",
     );
 
     // The optional Codex headers also keep their order on the Responses wire.
-    var codex = descriptor.test_chatgpt_direct;
+    var codex = descriptor.find("openai-chatgpt").?.*;
     codex.quirks.codex_headers = true;
     const payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_9\"}}";
     const encoder = std.base64.url_safe_no_pad.Encoder;
@@ -1118,7 +1108,7 @@ test "providers fake: recorded streams over HTTP give the events of a direct rep
     for (STREAMS) |entry| {
         const target = switch (entry.wire) {
             .anthropic => descriptor.find("anthropic").?,
-            .responses => &descriptor.test_chatgpt_direct,
+            .responses => descriptor.find("openai-chatgpt").?,
             else => descriptor.find("openai").?,
         };
         var collector: Collector = .{ .out = .init(gpa) };
@@ -1402,7 +1392,7 @@ test "providers transport: a login provider with no credential strategy is not s
         defer collector.out.deinit();
         var pace: Pace = .{};
         const replies = [_]fake.Reply{case.reply};
-        const target = &descriptor.test_claude_subscription;
+        const target = descriptor.find("claude-subscription").?;
         const result = try call_fake(&replies, target, &collector, pace.options(.{}), 0);
         try testing.expectEqual(@as(u32, 1), result.requests);
         try testing.expectEqual(@as(usize, 0), pace.waited().len);
@@ -1420,7 +1410,7 @@ test "providers transport: a refused login ends at once so its caller renews it"
     const replies = [_]fake.Reply{ REFUSED, .{ .recorded = STREAMS[7].bytes } };
     const result = try call_fake(
         replies[0..1],
-        &descriptor.test_chatgpt_direct,
+        descriptor.find("openai-chatgpt").?,
         &collector,
         pace.options(.{ .renewal = .ready }),
         0,
@@ -1445,7 +1435,7 @@ test "providers transport: refusals after the renewal end at AUTH_RETRIES" {
     const replies = [_]fake.Reply{ REFUSED, REFUSED, REFUSED };
     const result = try call_fake(
         &replies,
-        &descriptor.test_chatgpt_direct,
+        descriptor.find("openai-chatgpt").?,
         &collector,
         pace.options(.{ .renewal = .spent }),
         0,

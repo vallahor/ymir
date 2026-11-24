@@ -800,9 +800,13 @@ pub fn codemode_stream(
     stack: *const Stack,
     env_value: ?[]const u8,
 ) std.mem.Allocator.Error!StreamMode {
-    if (env_value) |text| {
-        if (std.meta.stringToEnum(StreamMode, text)) |mode| return mode;
-    }
+    const modes = std.StaticStringMap(StreamMode).initComptime(.{
+        .{ "1", .on },
+        .{ "reads", .reads },
+        .{ "0", .off },
+        .{ "off", .off },
+    });
+    if (env_value) |text| if (modes.get(text)) |mode| return mode;
     const merged = try merge(gpa, stack, "codemode_stream");
     // merge gives only one of the table's choices, and they are the mode's tags.
     return std.meta.stringToEnum(StreamMode, plain_string(merged.value.?).?).?;
@@ -1060,22 +1064,6 @@ fn narrowable(key: table.Key) ?Narrowable {
     };
 }
 
-/// May a pre-session mode override apply without weakening the project policy?
-/// An untrusted local file can only narrow; even a trusted write cannot widen shared mode.
-pub fn project_mode_allowed(
-    arena: std.mem.Allocator,
-    stack: *const Stack,
-    tree: Tree,
-    value: []const u8,
-) std.mem.Allocator.Error!bool {
-    var below = stack.*;
-    below.set(.project, .{});
-    below.set(.session, .{});
-    const base = try merge(arena, &below, "mode");
-    if (tree == .trusted and base.from != .project_shared) return true;
-    return not_wider(.mode, value, base.value orelse "");
-}
-
 /// `value` is as strict as `base` or stricter. Each order goes from the strictest.
 fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
     const v = plain_string(value) orelse return false;
@@ -1307,6 +1295,10 @@ test "settings merge: codemode stream" {
     try testing.expectEqual(StreamMode.on, try codemode_stream(gpa, &stack, null));
     stack.set(.global, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"reads\"" }} });
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, null));
+    try testing.expectEqual(StreamMode.on, try codemode_stream(gpa, &stack, "1"));
+    try testing.expectEqual(StreamMode.off, try codemode_stream(gpa, &stack, "0"));
+    try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "reads"));
+    try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "on"));
     try testing.expectEqual(StreamMode.off, try codemode_stream(gpa, &stack, "off"));
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "fast"));
     stack.set(.session, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"fast\"" }} });
@@ -1373,7 +1365,7 @@ test "settings merge: codemode preferred" {
 test "settings merge: tools mode" {
     const gpa = testing.allocator;
     var stack = empty_stack();
-    try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "p/m", null));
+    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", null));
     stack.set(.global, .{ .members = &.{
         .{ .key = "tools_mode", .value = "\"codemode\"" },
         .{ .key = "tools_mode_models", .value = "{\"zai/glm-5.3\":\"all\"}" },

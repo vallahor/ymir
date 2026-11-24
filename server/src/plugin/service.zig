@@ -57,7 +57,6 @@ pub const Envelope = struct {
 pub const Response = struct {
     status: u16,
     body: []const u8,
-    retry_after_ms: ?u32 = null,
 };
 
 /// One request as the transport sends it.
@@ -69,11 +68,9 @@ pub const Send = struct {
     url: []const u8,
     headers: []const Header,
     body: ?[]const u8,
-    /// `Bearer <credential>` as the Authorization header, or empty to omit it.
+    /// `Bearer <credential>`; the transport adds it as the Authorization header.
     authorization: []const u8,
     timeout_ms: u32,
-    /// When set, require a deadline watch, and read bodies only for status 200.
-    usage_body_bytes_max: ?u32 = null,
 };
 
 /// Sends one request and reads its whole response. A 3xx is a response: it is not followed.
@@ -455,9 +452,7 @@ pub fn call(
         if (bytes > BODY_BYTES_MAX)
             return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
     }
-    const input = try std.json.Stringify.valueAlloc(arena, .{ .responses = responses }, .{
-        .emit_null_optional_fields = false,
-    });
+    const input = try std.json.Stringify.valueAlloc(arena, .{ .responses = responses }, .{});
     if (input.len > Plugin.PAYLOAD_BYTES_MAX)
         return failed(arena, "tool {s}: the responses are over 1 MiB", .{tool_id});
     const result = try plugin.invoke(
@@ -507,22 +502,15 @@ pub const HttpTransport = struct {
         assert(request.origin.len <= BASE_BYTES_MAX);
         var abort: provider_transport.Abort = .{};
         // The deadline of the whole exchange: the watch shuts the socket down.
+        // With no concurrency the exchange has no deadline watch; the connect still has its limit.
         var watch_future: ?Io.Future(void) = io.concurrent(
             watch,
             .{ io, &abort, request.timeout_ms },
         ) catch |err| switch (err) {
-            error.ConcurrencyUnavailable => if (request.usage_body_bytes_max == null)
-                null
-            else
-                return error.Transport,
+            error.ConcurrencyUnavailable => null,
         };
         defer if (watch_future) |*future| future.cancel(io);
-        const connect: *const @TypeOf(provider_transport.connect) =
-            if (request.usage_body_bytes_max != null)
-                provider_transport.connect_bounded
-            else
-                provider_transport.connect;
-        const connection = switch (connect(
+        const connection = switch (provider_transport.connect(
             client,
             &http.detached,
             &http.lookups,
@@ -543,22 +531,15 @@ pub const HttpTransport = struct {
         };
         var extra: [HEADERS_MAX]std.http.Header = undefined;
         assert(request.headers.len <= HEADERS_MAX);
-        var has_user_agent = false;
-        for (request.headers, extra[0..request.headers.len]) |header, *out| {
+        for (request.headers, extra[0..request.headers.len]) |header, *out|
             out.* = .{ .name = header.name, .value = header.value };
-            if (std.ascii.eqlIgnoreCase(header.name, "user-agent")) has_user_agent = true;
-        }
         var sent = client.request(std.meta.stringToEnum(
             std.http.Method,
             @tagName(request.method),
         ).?, uri, .{
             .redirect_behavior = .unhandled,
-            .keep_alive = request.usage_body_bytes_max == null,
             .headers = .{
-                .authorization = if (request.authorization.len == 0) .omit else .{
-                    .override = request.authorization,
-                },
-                .user_agent = if (has_user_agent) .omit else .default,
+                .authorization = .{ .override = request.authorization },
                 .content_type = .omit,
                 // Do not add a second Accept-Encoding header if the plugin supplies one.
                 .accept_encoding = .omit,
@@ -572,7 +553,7 @@ pub const HttpTransport = struct {
         abort.attach(io, connection.stream_reader.stream);
         defer {
             abort.detach(io);
-            if (abort.is_set() or request.usage_body_bytes_max != null) connection.closing = true;
+            if (abort.is_set()) connection.closing = true;
             sent.deinit();
         }
         sent.accept_encoding = @splat(false);
@@ -591,41 +572,18 @@ pub const HttpTransport = struct {
         else
             error.Transport;
         const status: u16 = @backingInt(response.head.status);
-        if (request.usage_body_bytes_max != null and response.head.status != .ok) {
-            const wait = switch (response.head.status) {
-                .too_many_requests => retry_after(&response),
-                else => null,
-            };
-            return .{ .status = status, .body = "", .retry_after_ms = wait };
-        }
         var transfer_buffer: [provider_transport.CHUNK_BYTES]u8 = undefined;
         // Method has no HEAD; only HEAD gets std's const Reader.ending, which a read would write.
         const reader = response.reader(&transfer_buffer);
         const body = reader.allocRemaining(
             arena,
-            .limited(request.usage_body_bytes_max orelse BODY_BYTES_MAX),
+            .limited(BODY_BYTES_MAX),
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => return error.Limit,
             error.ReadFailed => return if (abort.is_set()) error.Timeout else error.Transport,
         };
         return .{ .status = status, .body = body };
-    }
-
-    fn retry_after(response: *const std.http.Client.Response) ?u32 {
-        var headers = response.head.iterateHeaders();
-        for (0..256) |_| {
-            const header = headers.next() orelse return null;
-            if (!std.ascii.eqlIgnoreCase(header.name, "retry-after")) continue;
-            const digits = header.value;
-            if (digits.len == 0) return null;
-            for (digits) |byte| {
-                if (!std.ascii.isDigit(byte)) return null;
-            }
-            const seconds = std.fmt.parseInt(u32, digits, 10) catch std.math.maxInt(u32);
-            return seconds *| std.time.ms_per_s;
-        }
-        return null;
     }
 
     fn watch(io: Io, abort: *provider_transport.Abort, timeout_ms: u32) void {

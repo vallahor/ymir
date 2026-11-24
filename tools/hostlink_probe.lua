@@ -716,6 +716,12 @@ local function case_cleanup(home, project)
   local dumped = sqlite_run(project, session_db, ".dump", true).stdout or ""
   git(tree, "add", "made.txt")
   local committed = git(tree, "commit", "-qm", "work")
+  -- Check that the worker received the input, then remove its ignored copy before approval.
+  if copied then
+    local removed = proc.run(append(clean(home), "/bin/rm", "--", path.join(tree, "local.env")),
+      { cwd = tree, timeout = 10 })
+    assert(removed.ok, removed.stderr)
+  end
   local approved = insert(run, { kind = "cleanup", id = run, how = "approve" })
   local done
   deadline = time.now() + WAIT_MS / 1000

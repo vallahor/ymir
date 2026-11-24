@@ -9,6 +9,7 @@
 ## Rules
 
 - Zig: load the `zig-lang` skill (`.agents/skills/zig-lang/SKILL.md`; the global skill folder links to it) before you write Zig.
+- UI: load the `ymir-ui` skill (`.agents/skills/ymir-ui/SKILL.md`; the global skill folder links to it) before you write UI code or send a capture.
 - Names: `snake_case` for functions and variables, `PascalCase` for types, `SCREAMING_SNAKE_CASE` for constants;
   compound words take `_` (`host_conn`, `turn_loop`).
 - Write what the code does and why, in its own terms. Do not call code a port, a translation or a copy of another

@@ -317,16 +317,6 @@ pub const SourceTarget = struct {
     }
 };
 
-fn path_chip(text: []const u8) bool {
-    if (std.mem.findAny(u8, text, " \t") != null) return false;
-    const target = SourceTarget.parse(text) orelse return false;
-    const base = std.fs.path.basenamePosix(target.path);
-    if (base.len == 0) return false;
-    if (base.len < target.path.len) return true;
-    // A bare file name with a line, but not a time such as `14:03`.
-    return target.line != null and std.mem.findScalar(u8, base, '.') != null;
-}
-
 pub const SpanKind = enum(u8) { text, code, path, bold, italic, strike, link };
 
 /// A part of a line's text: its shown bytes and, for a link, its target.
@@ -423,7 +413,9 @@ pub const Inline = struct {
                 if (end > start + 1) {
                     parts.position = @intCast(end + 1);
                     const value = text[start + 1 .. end];
-                    const path = path_chip(value);
+                    const base = std.fs.path.basenamePosix(value);
+                    const path = base.len > 0 and base.len < value.len and
+                        std.mem.findAny(u8, value, " \t") == null;
                     return .{
                         .kind = if (path) .path else .code,
                         .start = start + 1,
@@ -628,14 +620,6 @@ test "markdown: lists, chips, tables, quotes" {
     try expect_spans("*one* `src/main.zig` _two_", &.{
         .{ .italic, "one", "" }, .{ .text, " ", "" },     .{ .path, "src/main.zig", "" },
         .{ .text, " ", "" },     .{ .italic, "two", "" },
-    });
-}
-
-test "markdown: a bare file and line is a chip, not a time" {
-    try expect_spans("`notes.txt:3` at `14:03`", &.{
-        .{ .path, "notes.txt:3", "" },
-        .{ .text, " at ", "" },
-        .{ .code, "14:03", "" },
     });
 }
 

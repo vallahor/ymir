@@ -56,7 +56,7 @@ const THEME_NAME_BYTES_MAX = 64;
 /// A longer project name in the breadcrumb shows its start.
 pub const PROJECT_NAME_BYTES_MAX: u32 = 128;
 
-pub const Error = @import("usage_view.zig").Error || Allocator.Error;
+pub const Error = ymui.context.Error || Allocator.Error;
 pub const FrameError = Error || error{LayoutFailed};
 pub const SessionsError = Allocator.Error || error{
     TooManySessions,
@@ -103,8 +103,7 @@ pub const Intent = union(enum) {
     load_diff,
     /// `/ymir-trust` as a `turn/start` text: the agent trusts the session's working tree.
     trust,
-    list_paths,
-    read_path,
+    list_paths: @import("session_views.zig").Id,
     /// The declarations for the selector of the `@` mention: `x-ymir/symbols/find`.
     find_symbols,
     /// The project's languages for the grammar card: `x-ymir/grammars/status`.
@@ -175,8 +174,6 @@ pub const App = struct {
     panels: frame_layout.Panels = .{},
     /// The project folder's name for the breadcrumb.
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
-    project_root_bytes: [std.fs.max_path_bytes]u8 = undefined,
-    project_root_len: u16 = 0,
     project_len: u8 = 0,
     focus: Pane = .sidebar,
     /// The open session's timeline.
@@ -210,8 +207,6 @@ pub const App = struct {
     /// The item of the last shell line this app sent, for Escape.
     shell_item_bytes: [ITEM_ID_BYTES_MAX]u8 = undefined,
     shell_item_len: u8 = 0,
-    /// Keep a failed draft setting write ahead of the first prompt on retry.
-    pin_draft_settings: bool = false,
     intent: Intent = .none,
     /// The box of each pane in the last frame (`.none`: not drawn): a left press on a pane
     /// gives it the keys.
@@ -471,16 +466,6 @@ pub const App = struct {
         app.project_len = @intCast(len);
     }
 
-    pub fn set_project_root(app: *App, path: []const u8) void {
-        if (path.len > app.project_root_bytes.len) return;
-        @memcpy(app.project_root_bytes[0..path.len], path);
-        app.project_root_len = @intCast(path.len);
-    }
-
-    pub fn project_root(app: *const App) []const u8 {
-        return app.project_root_bytes[0..app.project_root_len];
-    }
-
     pub fn project_name(app: *const App) []const u8 {
         return app.project_bytes[0..app.project_len];
     }
@@ -656,7 +641,6 @@ pub const App = struct {
         // The composer keeps a draft per session.
         const same = if (app.current()) |old| std.mem.eql(u8, old, id) else false;
         if (!same) {
-            app.pin_draft_settings = false;
             if (app.intent == .queue_action) app.intent = .none;
             try app.keep_queue_edit();
             if (app.current()) |old| {
@@ -697,8 +681,6 @@ pub const App = struct {
             }
             app.diff.clear();
             app.diff_pending = false;
-            app.files.result = .loading;
-            app.files.open_len = 0;
             app.crumb_title_len = 0;
             app.workers = .{};
             app.crumb_menu = .{};
@@ -708,7 +690,6 @@ pub const App = struct {
         if (app.find_session(id)) |index| app.selected = index;
         if (app.view.find.shown) app.focus = app.view.find.saved_pane;
         app.view.reset();
-        app.status.usage.select(.quota);
         app.status.clear();
         app.settings_window.reset();
         app.palette.forget();
@@ -874,7 +855,7 @@ pub const App = struct {
             return .load_diff;
         }
         if (app.active_worker_tab() != null) switch (intent) {
-            .none, .open, .create, .worker_read, .list_paths, .read_path => {},
+            .none, .open, .create, .worker_read, .list_paths => {},
             else => return .none,
         };
         return intent;
@@ -937,7 +918,7 @@ pub const App = struct {
         else
             null;
         if (app.settings_window.shown) {
-            if (card_row != null or worker_view) {
+            if (card_row != null or worker_view or app.current() == null) {
                 app.settings_window.reset();
                 app.palette.close();
                 ctx.focus = .none;
@@ -1038,7 +1019,6 @@ pub const App = struct {
         } else if (app.skills.shown) {
             app.skills_dismiss(ctx, false);
         }
-        app.status.usage_popover.keys(&app.status.usage, ctx);
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
         if (worker_view) {
             try app.take_keys(ctx);
@@ -1228,6 +1208,7 @@ pub const App = struct {
                 break :image .none;
             } else switch (app.diff.surface) {
                 .diff => diff: {
+                    app.files.owner = null;
                     break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
                         .width = cards.right,
                         .code_font = app.code_font,
@@ -1248,17 +1229,16 @@ pub const App = struct {
                         &app.files,
                     );
                     try app.files.draw(ctx, cards.right, .{
+                        .session = app.files_session(),
                         .font = app.code_font,
                         .focused = app.focus == .diff_view,
                         .composer = ctx.find_tag("prompt_card") orelse .none,
                     });
                     if (app.files.take_mention()) |path| try app.add_file_mention(ctx, path);
-                    if (app.diff.surface == .files) {
-                        if (app.files.wanted_path() != null) {
-                            app.ask(.read_path);
-                        } else if (app.files.result == .loading and app.files.open_len == 0) {
-                            app.ask(.list_paths);
-                        }
+                    if (app.files.backend == .host and app.files.result == .loading and
+                        app.diff.surface == .files)
+                    {
+                        if (app.files.owner) |owner| app.ask(.{ .list_paths = owner });
                     }
                     break :files strip;
                 },
@@ -1278,7 +1258,7 @@ pub const App = struct {
                 },
             }
             frame_layout.card_end(ctx);
-        }
+        } else app.files.owner = null;
         frame_layout.cards_end(ctx);
         try app.files.draw_finder(ctx);
         // The storage view comes with the settings.
@@ -1288,7 +1268,6 @@ pub const App = struct {
             app.pane_ids.set(pane, ctx.find_tag(@tagName(pane)) orelse .none);
         }
         if (cards.center <= 0 or status_lines == 0 or app.active_worker_tab() != null) {
-            app.status.usage_popover.dismiss(&app.status.usage);
             if (app.status.more.card != .none) app.skills.close();
             app.status.more = .{};
         }
@@ -1495,17 +1474,14 @@ pub const App = struct {
         const sizes: diff_view.Sizes = .of(&ctx.metrics);
         const before = app.active_worker_tab();
         if (pixels) {
-            const empty = app.timeline.row_count() == 0 and !app.timeline.busy();
-            const underlined = before == null and empty and
-                center.timeline_lines > center.flow_lines;
-            if (try diff_view.main_strip(&app.diff, ctx, sizes, app, underlined)) {
+            if (try diff_view.main_strip(&app.diff, ctx, sizes, app)) {
                 if (!app.panels.shown(.right)) app.toggle_side(.right);
             }
-            try frame_layout.pane_body_begin(ctx, @src(), !underlined);
+            try frame_layout.body_begin(ctx, @src());
             _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
         } else if (center.cell_tab) {
             if (app.worker_tab_count() > 0) {
-                if (try diff_view.main_strip(&app.diff, ctx, sizes, app, false)) {
+                if (try diff_view.main_strip(&app.diff, ctx, sizes, app)) {
                     if (!app.panels.shown(.right)) app.toggle_side(.right);
                 }
             } else try tabs.draw(ctx, sizes);
@@ -1552,7 +1528,12 @@ pub const App = struct {
                 .spacing = app.spacing,
                 .width = center.width,
             });
-            if (app.view.take_source()) |target| app.open_source(ctx, target);
+            if (app.view.take_source()) |target| {
+                if (app.files.open(target)) {
+                    app.show_files();
+                    ctx.refresh(@src());
+                }
+            }
         }
         const session = app.current() orelse "";
         const pending = &app.pending;
@@ -1650,9 +1631,7 @@ pub const App = struct {
             if (center.notice) try app.draw_notice(ctx, center);
             if (center.status_lines > 0) try app.draw_status(ctx, center);
         }
-        const model_popup = popup == .palette and app.palette.level == .models and
-            pixels and app.popup_style == .modal;
-        if (popup != .none and !above and !model_popup) try app.draw_popup(ctx, popup, card_row);
+        if (popup != .none and !above) try app.draw_popup(ctx, popup, card_row);
         // The menu, the file list and the grammar notice float above the composer: its box is
         // their parent.
         const width = composer_file.Composer.card_width(&ctx.metrics, center.width);
@@ -1667,11 +1646,10 @@ pub const App = struct {
         });
         const caret_menu = above and popup == .menu and app.popup_style == .modal and
             ctx.metrics.unit == .pixel;
-        if (above and !caret_menu and !model_popup) try app.draw_popup(ctx, popup, card_row);
+        if (above and !caret_menu) try app.draw_popup(ctx, popup, card_row);
         const typed = try app.composer.draw(app.gpa, ctx, .{
             .allow_drop = popup == .none,
             .can_find_files = app.current() != null,
-            .project_draft = pixels and app.current() == null,
             .focused = !app.files.finder_shown and !app.view.find.shown and
                 app.focus == .composer and
                 !app.diff.body.comment_open and !app.status.more.focused(ctx) and
@@ -1684,21 +1662,15 @@ pub const App = struct {
             .width = width,
             .running = app.turn_running(),
         });
-        // The model picker needs the chip ID declared by the composer footer.
-        if (model_popup or (caret_menu and typed.focused)) try app.draw_popup(ctx, popup, card_row);
+        if (caret_menu and typed.focused) try app.draw_popup(ctx, popup, card_row);
         ymui.column_end(ctx);
         ymui.row_end(ctx);
         switch (typed.action) {
             .none => {},
-            .model, .access => {
-                const has_session = app.current() != null;
-                if (has_session or pixels) {
-                    app.palette.open_footer(if (typed.action == .model) .model else .access);
-                    if (typed.action == .model or (has_session and !app.palette.loaded)) {
-                        app.ask(.palette_load);
-                    }
-                    ctx.refresh(@src());
-                }
+            .model, .access => if (app.current() != null) {
+                app.palette.open_footer(if (typed.action == .model) .model else .access);
+                if (!app.palette.loaded) app.ask(.palette_load);
+                ctx.refresh(@src());
             },
             .pick_files => app.composer.pick_files = true,
             .send => app.ask(.{ .submit = .queue }),
@@ -1899,14 +1871,6 @@ pub const App = struct {
 
     /// The popup in a layer (`modal`) or in a bordered box of the flow (`flow`).
     fn draw_popup(app: *App, ctx: *Context, popup: Popup, card_row: ?u32) Error!void {
-        if (popup == .palette and app.palette.level == .models and
-            ctx.metrics.unit == .pixel and app.popup_style == .modal)
-        {
-            if (try app.palette.draw_model_popup(ctx, &app.status)) |action| {
-                app.palette_action(action);
-            }
-            return;
-        }
         var options: ymui.layer.LayerOptions = switch (popup) {
             .none => return,
             .grammars => if (app.grammars.notice())
@@ -2146,29 +2110,6 @@ pub const App = struct {
         }
     }
 
-    fn open_source(app: *App, ctx: *Context, target: @import("markdown.zig").SourceTarget) void {
-        var source = target;
-        source.path = ymir_client.diff.relative_path(target.path, app.project_root());
-        if (app.diff.focus_recorded(source.path, source.line)) {
-            if (!app.panels.shown(.right)) app.toggle_side(.right);
-        } else if (app.files.open(source)) {
-            app.show_files();
-            if (app.current() != null and app.diff.source == .pending) {
-                app.diff.probe_source = true;
-                app.diff_pending = true;
-            }
-        } else return;
-        ctx.refresh(@src());
-    }
-
-    pub fn use_recorded_source(app: *App) void {
-        if (!app.diff.probe_source) return;
-        app.diff.probe_source = false;
-        if (app.diff.surface != .files) return;
-        const path = app.files.open_path() orelse return;
-        if (app.diff.focus_recorded(path, app.files.reveal_line)) app.files.open_len = 0;
-    }
-
     fn show_files(app: *App) void {
         app.diff.surface = .files;
         app.diff.launcher = .closed;
@@ -2267,7 +2208,7 @@ pub const App = struct {
                 app.open_settings_window(ctx);
                 return;
             }
-            if (key.action == .press and key.code == .codepoint) {
+            if (app.files.backend == .local and key.action == .press and key.code == .codepoint) {
                 var mods = key.mods;
                 mods.shift = false;
                 if (key.codepoint == 'e' and key.mods.shift and mods.is_command()) {
@@ -2282,7 +2223,7 @@ pub const App = struct {
             }
             if (palette_file.Palette.shortcut(key)) {
                 ctx.handle(event, @src());
-                if (app.diff.surface == .files and
+                if (app.files.backend == .local and app.diff.surface == .files and
                     app.panels.shown(.right) and app.active_worker_tab() == null)
                 {
                     app.files.open_finder(ctx);

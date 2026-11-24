@@ -539,7 +539,7 @@ fn draw_search(app: *App, ctx: *Context, sizes: Sizes, width: f32) Error!void {
             .align_y = .center,
         });
         const color: ColorToken = if (hit.hovered) .strong else .muted;
-        try icon_tile(ctx, @src(), sizes.icon_tile, .oct_search, color, null);
+        try icon_tile(ctx, @src(), sizes.icon_tile, .oct_search, color);
         var buffer: [TEXT_BYTES_MAX]u8 = undefined;
         const caption = if (pixels)
             fit_text(ctx, .ui, "Search", @max(0, width - row_min), &buffer)
@@ -743,7 +743,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         .align_y = .center,
     });
     const folder_color: ColorToken = if (hit.hovered) .text else .muted;
-    try icon_tile(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color, null);
+    try icon_tile(ctx, @src(), sizes.icon_tile, .oct_folder, folder_color);
     _ = try ymui.row_begin(ctx, @src(), .{
         .width = .grow,
         .gap = .label_gap,
@@ -786,7 +786,7 @@ fn draw_project(app: *App, ctx: *Context, sizes: Sizes, head: ProjectHead, card:
         }
     }
     const chevron: Icon = if (head.folded) .oct_chevron_right else .oct_chevron_down;
-    try icon_tile(ctx, @src(), sizes.icon_tile, chevron, .faint, null);
+    try icon_tile(ctx, @src(), sizes.icon_tile, chevron, .faint);
     ymui.element.box_end(ctx);
 }
 
@@ -828,8 +828,7 @@ fn draw_session(
     const tag = std.mem.print(&tag_buffer, "session_{d}", .{index}) catch unreachable;
     var fill: ColorToken = if (hit.hovered) .hover else .none;
     if (cursor and ctx.metrics.unit == .cell) fill = .raised;
-    const selected = current and app.active_worker_tab() == null;
-    if (selected) fill = .selection;
+    if (current and app.active_worker_tab() == null) fill = .selection;
     try ymui.element.box_open(ctx, id, .{
         .tag = tag,
         .width = .{ .percent = 1 },
@@ -845,17 +844,12 @@ fn draw_session(
     const status = row_status(app, index);
     var icon_color = status_color(status);
     if (status == .idle and hit.hovered) icon_color = .muted;
-    const tinted = current and status != .interrupted;
-    if (tinted) icon_color = .focus;
+    if (current and status != .interrupted) icon_color = .focus;
     const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
-    if (ctx.metrics.unit == .pixel) {
-        const icon: Icon = if (current) .diamond else .pyramid;
-        const ink = if (tinted) ctx.options.theme.session_current_ink else null;
-        try icon_tile(ctx, @src(), sizes.icon_tile, icon, icon_color, ink);
-    } else if (ungrouped and current) {
+    if (ungrouped and current) {
         _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
     } else {
-        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color, null);
+        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color);
     }
     const status_text = @tagName(app.session_status(index));
     const detail_width = if (ungrouped) ctx.text_size(.small, status_text).width else sizes.age;
@@ -890,7 +884,7 @@ fn draw_session(
     else if (title.len > 0) title else session_id;
     const shown = fit_text(ctx, .medium, title_or_id, room, &title_buffer);
     _ = try ymui.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
-    const strong = cursor or selected or status == .unread or hit.hovered;
+    const strong = cursor or current or status == .unread or hit.hovered;
     _ = try ymui.label(ctx, @src(), shown, .{
         .role = .medium,
         .color = if (strong) .strong else .text,
@@ -978,7 +972,7 @@ fn draw_child(app: *App, ctx: *Context, sizes: Sizes, child: Child) Error!void {
     });
     if (hit.hovered) try ymui.tooltip(ctx, id, "Click to open its transcript", .below);
     try space(ctx, @src(), sizes.row_left + 2 * sizes.card_indent);
-    try icon_tile(ctx, @src(), sizes.icon_tile, .square, state.color(), null);
+    try icon_tile(ctx, @src(), sizes.icon_tile, .square, state.color());
     _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding_x = .sm, .clip_x = true });
     _ = try ymui.label(ctx, @src(), if (title.len > 0) title else "Unnamed worker", .{
         .role = .small,
@@ -1128,7 +1122,6 @@ fn icon_tile(
     side: f32,
     icon: Icon,
     color: ColorToken,
-    ink_override: ?ymui.command.Rgba,
 ) Error!void {
     _ = try ymui.box_begin(ctx, src, .{
         .width = .{ .fixed = side },
@@ -1140,7 +1133,6 @@ fn icon_tile(
         .icon = icon,
         .icon_size = .medium,
         .color = color,
-        .ink_override = ink_override,
         .wrap = .none,
     });
     ymui.box_end(ctx);

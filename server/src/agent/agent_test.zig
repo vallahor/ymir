@@ -27,7 +27,6 @@ const fold = @import("fold.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const FakeClock = @import("../clock.zig").FakeClock;
 const transport = @import("../providers/transport.zig");
-const provider_hook = @import("../plugin/provider_hook.zig");
 const recover = @import("../providers/recover.zig");
 const Credential = @import("../providers/adapter.zig").Credential;
 const tools_module = @import("tools.zig");
@@ -41,7 +40,6 @@ const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
 const secret_mask = @import("secret_mask.zig");
-const rewind = @import("rewind.zig");
 const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
 const Runner = @import("../runner/runner.zig");
@@ -1894,108 +1892,6 @@ test "agent login: a refused request renews once and sends the same body with th
     try testing.expectEqual(1, login.renewals);
 }
 
-const LoginHook = struct {
-    requests: u32 = 0,
-    responses: u32 = 0,
-
-    fn link(hook: *LoginHook) provider_hook.Link {
-        return .{
-            .context = hook,
-            .owner = .{ .entry = @fromBackingInt(0), .generation = 1 },
-            .invoke_fn = invoke,
-        };
-    }
-
-    fn invoke(
-        context: *anyopaque,
-        arena: std.mem.Allocator,
-        _: provider_hook.Owner,
-        phase: provider_hook.Phase,
-        input: []const u8,
-    ) provider_hook.Error![]const u8 {
-        const hook: *LoginHook = @ptrCast(@alignCast(context));
-        switch (phase) {
-            .request => {
-                hook.requests += 1;
-                const Built = struct { url: []const u8, credential: []const u8 };
-                const built = std.json.parseFromSliceLeaky(Built, arena, input, .{
-                    .ignore_unknown_fields = true,
-                }) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.ProviderHookRefused,
-                };
-                if (!std.mem.eql(u8, built.credential, "test-key"))
-                    return error.ProviderHookRefused;
-                return std.json.Stringify.valueAlloc(arena, .{
-                    .url = built.url,
-                    .headers = .{
-                        .{ .name = "authorization", .value = "Bearer test-key" },
-                        .{ .name = "session_id", .value = "mapped-session" },
-                    },
-                    .body = "{\"mapped\":true}",
-                }, .{});
-            },
-            .response => {
-                hook.responses += 1;
-                return "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}]}";
-            },
-            .models_request, .models_response => return error.ProviderHookRefused,
-        }
-    }
-};
-
-test "agent login: a clean refusal reuses the mapped request and changes only authorization" {
-    const replies = [_]fake.Reply{ LOGIN_REFUSED, HANDOFF_FINAL, RECOVERY_SPARE };
-    var login: TestLogin = .{};
-    var hook: LoginHook = .{};
-    var tools: TestTools = .{};
-    defer tools.runs.deinit(testing.allocator);
-    var h: Harness = undefined;
-    try h.start_recovery(&replies, &tools);
-    defer h.close();
-    h.native.config.login = login.login();
-    h.native.config.transport.provider = hook.link();
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "Send the mapped request." });
-    try pull(&h.native, &out, null);
-    try expect_body(out.written(), "end finished the task\ndone\n");
-    const bodies = try h.finish_recovery();
-    try testing.expectEqual(2, bodies.len);
-    for (bodies) |body| try testing.expectEqualStrings("{\"mapped\":true}", body);
-    const routes = h.server.routes.items;
-    try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
-    try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
-    for (routes) |route| try testing.expectEqualStrings("mapped-session", route.session);
-    try testing.expectEqual(1, hook.requests);
-    try testing.expectEqual(1, hook.responses);
-    try testing.expectEqual(1, login.renewals);
-}
-
-test "agent login: a partial hooked result is not sent again" {
-    const replies = [_]fake.Reply{ .{ .disconnect = RECOVERY_TEXT }, RECOVERY_SPARE };
-    var login: TestLogin = .{};
-    var hook: LoginHook = .{};
-    var tools: TestTools = .{};
-    defer tools.runs.deinit(testing.allocator);
-    var h: Harness = undefined;
-    try h.start_recovery(&replies, &tools);
-    defer h.close();
-    h.native.config.login = login.login();
-    h.native.config.transport.provider = hook.link();
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "Send once." });
-    try pull(&h.native, &out, null);
-    try expect_body(out.written(), "delta partial answer\n");
-    try expect_body(out.written(), "failure ");
-    const bodies = try h.finish_recovery();
-    try testing.expectEqual(1, bodies.len);
-    try testing.expectEqual(1, hook.requests);
-    try testing.expectEqual(0, hook.responses);
-    try testing.expectEqual(0, login.renewals);
-}
-
 test "agent login: a login with no credential fails the request before a send" {
     const replies = [_]fake.Reply{RECOVERY_SPARE};
     var login: TestLogin = .{ .failure = "No Claude subscription login found" };
@@ -2525,6 +2421,264 @@ test "agent core: the first codemode call of an answer runs streamed; a later ca
     try testing.expect(std.mem.find(u8, bodies[1], "| error('two')") != null);
 }
 
+const StreamProof = struct {
+    const Catalog = @import("../codemode/catalog.zig");
+    first_ms: ?i64 = null,
+    count: u32 = 0,
+
+    fn catalog(proof: *StreamProof) Catalog.Catalog {
+        return .{ .context = proof, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+    }
+
+    fn list(_: *anyopaque) []const Catalog.Tool {
+        return &.{.{ .name = "proof", .description = "", .schema_json = "{}", .effect = .process }};
+    }
+
+    fn start(
+        context: *anyopaque,
+        _: []const u8,
+        _: []const u8,
+        _: bool,
+        _: *const std.atomic.Value(bool),
+    ) Catalog.StartError!Catalog.CallId {
+        const proof: *StreamProof = @ptrCast(@alignCast(context));
+        proof.count += 1;
+        if (proof.first_ms == null) proof.first_ms = std.Io.Timestamp.now(testing.io, .real).toMilliseconds();
+        return @fromBackingInt(proof.count);
+    }
+
+    fn wait(_: *anyopaque, _: Catalog.CallId, _: std.mem.Allocator) error{OutOfMemory}!Catalog.Result {
+        testing.io.sleep(.fromMilliseconds(60), .awake) catch |err| switch (err) {
+            error.Canceled => return .{ .text = "interrupted", .failed = true },
+        };
+        return .{ .text = "" };
+    }
+};
+
+const PROOF_PREFIX = "{\"code\":\"tools.proof{}\\nlocal value = 'stream proof'\\n";
+const PROOF_TAIL = "return value\"}";
+const PROOF_RESPONSE_START =
+    "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":" ++
+    "{\"type\":\"function_call\",\"call_id\":\"call_proof\",\"name\":\"codemode\"}}\n\n";
+const PROOF_RESPONSE_END = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+
+fn proof_frames(arena: std.mem.Allocator, wire: @import("../providers/descriptor.zig").Wire) ![2]fake.Reply {
+    const prefix = try std.json.Stringify.valueAlloc(arena, PROOF_PREFIX, .{});
+    const tail = try std.json.Stringify.valueAlloc(arena, PROOF_TAIL, .{});
+    const full = try std.json.Stringify.valueAlloc(arena, PROOF_PREFIX ++ PROOF_TAIL, .{});
+    switch (wire) {
+        .responses => return .{ .{ .recorded = try arena.print(
+            "{s}" ++
+                "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":{s}}}\n\n" ++
+                "data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":{s}}}\n\n{s}",
+            .{ PROOF_RESPONSE_START, prefix, full, PROOF_RESPONSE_END },
+        ) }, .{ .recorded = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n" ++
+            PROOF_RESPONSE_END } },
+        .anthropic => return .{ .{ .recorded = try arena.print(
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":" ++
+                "{{\"type\":\"tool_use\",\"id\":\"call_proof\",\"name\":\"codemode\",\"input\":{{}}}}}}\n\n" ++
+                "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+                "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
+                "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+                "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}}}}\n\n",
+            .{ prefix, tail },
+        ) }, .{ .recorded = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" } },
+        .chat, .custom => unreachable,
+    }
+}
+
+fn row_object(arena: std.mem.Allocator, row: []const u8) !std.json.ObjectMap {
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, row, .{})).object;
+}
+
+fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: []const u8, early: bool) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const replies = try proof_frames(arena, wire);
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = wire;
+    h.server.frame_delay_ms = 140;
+    var clock: @import("../clock.zig").SystemClock = .init(testing.io);
+    h.native.clock = clock.clock();
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    h.native.log = log.log();
+    var proof: StreamProof = .{};
+    const settings = @import("../settings/layers.zig");
+    const stack = settings.empty_stack();
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .mode = try settings.codemode_stream(arena, &stack, env),
+        .outcome = .{},
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(if (wire == .responses) .all else .codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run the proof" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    errdefer std.debug.print("stream proof ({t}, {s}):\n{s}\n", .{ wire, env, out.written() });
+    try testing.expectEqual(1, proof.count);
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    const body = try row_object(arena, h.server.bodies.items[1]);
+    const wire_result = switch (wire) {
+        .responses => body.get("input").?.array.items[2].object,
+        .anthropic => body.get("messages").?.array.items[2].object.get("content").?.array.items[0].object,
+        .chat, .custom => unreachable,
+    };
+    try testing.expect(wire_result.get("details") == null);
+    const expected = "stream proof";
+    switch (wire) {
+        .responses => try testing.expectEqualStrings(expected, wire_result.get("output").?.string),
+        .anthropic => try testing.expectEqualStrings(
+            expected,
+            wire_result.get("content").?.array.items[0].object.get("text").?.string,
+        ),
+        .chat, .custom => unreachable,
+    }
+
+    try testing.expectEqual(4, log.rows.items.len);
+    const assistant_row = try row_object(arena, log.rows.items[1]);
+    const result_row = try row_object(arena, log.rows.items[2]);
+    try testing.expectEqualStrings("toolResult", result_row.get("role").?.string);
+    const details = result_row.get("details").?.object;
+    try testing.expectEqualStrings("native", details.get("engine").?.string);
+    try testing.expectEqual(1, details.get("calls").?.integer);
+    try testing.expect(details.get("executed").?.string.len > 0);
+    try testing.expectEqual(@as(i64, expected.len), details.get("preview_bytes").?.integer);
+    try testing.expect(details.get("output_complete").?.bool);
+    const exec_ms = details.get("ms").?.integer;
+    try testing.expect(exec_ms >= 50);
+    // These are the inputs of the speed report and the overlap calculation.
+    const answer_at = assistant_row.get("timestamp").?.integer;
+    const code_ms = result_row.get("timestamp").?.integer - answer_at;
+    if (early) {
+        try testing.expect(answer_at - proof.first_ms.? >= 180);
+        try testing.expectEqual(0, code_ms);
+        try testing.expect(exec_ms - code_ms >= 100);
+    } else {
+        try testing.expect(proof.first_ms.? >= answer_at);
+        try testing.expect(code_ms >= 50);
+        try testing.expect(exec_ms <= code_ms);
+    }
+}
+
+test "agent core: codemode overlap on Responses starts during argument deltas" {
+    try expect_stream_proof(.responses, "1", true);
+}
+
+test "agent core: codemode overlap on Anthropic starts during argument deltas" {
+    try expect_stream_proof(.anthropic, "1", true);
+}
+
+test "agent core: codemode overlap off keeps execution after the answer" {
+    try expect_stream_proof(.responses, "0", false);
+}
+
+const CutProof = enum { nested_call, held, store };
+
+fn expect_cut_proof(kind: CutProof) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = switch (kind) {
+        .nested_call, .held => PROOF_PREFIX,
+        .store => "{\"code\":\"store('sample', 7)\\nlocal value = 'stream proof'\\n",
+    };
+    const sent = try std.json.Stringify.valueAlloc(arena, prefix, .{});
+    const args = try std.mem.concat(arena, u8, &.{ prefix, PROOF_TAIL });
+    const full = try std.json.Stringify.valueAlloc(arena, args, .{});
+    const cut = try arena.print(
+        "{s}" ++
+            "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":{s}}}\n\n" ++
+            "data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":{s}}}\n\n" ++
+            "data: {{\"type\":\"ignored\"}}\n\n",
+        .{ PROOF_RESPONSE_START, sent, full },
+    );
+    const replies = [_]fake.Reply{ .{ .disconnect = cut }, (try proof_frames(arena, .responses))[1] };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .responses;
+    h.server.frame_delay_ms = 140;
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    h.native.log = log.log();
+    var proof: StreamProof = .{};
+    const Policy = struct {
+        fn preview(_: ?*anyopaque, _: seam.ToolCall) bool {
+            return false;
+        }
+
+        fn check(context: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            const calls: *u32 = @ptrCast(@alignCast(context.?));
+            calls.* += 1;
+            return .{ .deny = "the policy would ask" };
+        }
+    };
+    var policy_checks: u32 = 0;
+    const gate: seam.Gate = if (kind == .held) .{
+        .context = &policy_checks,
+        .check_fn = Policy.check,
+        .preview_fn = Policy.preview,
+        .codemode_stream = true,
+    } else .none;
+    h.native.gate = gate;
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .outcome = .{},
+        .gate = gate,
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(.codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run the proof" });
+    try pull(&h.native, &out, null);
+    const bodies = try h.finish_recovery();
+    errdefer std.debug.print("cut proof ({t}):\n{s}\n", .{ kind, out.written() });
+    if (kind == .held) {
+        // JSON arguments ended, but the answer did not. No held work ran, so retry is safe.
+        try testing.expectEqual(2, bodies.len);
+        try testing.expectEqual(0, proof.count);
+        try testing.expectEqual(0, policy_checks);
+        try testing.expectEqual(2, log.rows.items.len);
+    } else {
+        try testing.expectEqual(1, bodies.len);
+        try testing.expectEqual(3, log.rows.items.len);
+        const result = try row_object(arena, log.rows.items[2]);
+        try testing.expectEqualStrings("toolResult", result.get("role").?.string);
+        const details = result.get("details").?.object;
+        try testing.expect(details.get("ms").?.integer > 0);
+        try testing.expectEqual(if (kind == .nested_call) @as(u32, 1) else 0, proof.count);
+    }
+}
+
+test "agent core: codemode overlap does not retry after a nested call ran" {
+    try expect_cut_proof(.nested_call);
+}
+
+test "agent core: codemode overlap does not release policy holds on a cut answer" {
+    try expect_cut_proof(.held);
+}
+
+test "agent core: codemode overlap does not retry after a shared store write" {
+    try expect_cut_proof(.store);
+}
+
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {
     var h: Harness = undefined;
     try h.start(&REWIND_REPLIES, false);
@@ -2549,8 +2703,9 @@ test "agent core: rewind: the messages since the checkpoint leave the context an
     try h.finish();
     const bodies = h.server.bodies.items;
     try testing.expectEqual(@as(usize, 4), bodies.len);
-    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") != null);
-    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") != null);
+    // Rewind still runs, but the direct calls are not in the model tool list.
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") == null);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") == null);
     try testing.expect(std.mem.find(u8, bodies[2], "explore-cmd") != null);
     try testing.expect(std.mem.find(u8, bodies[3], "explore-cmd") == null);
     try testing.expect(std.mem.find(u8, bodies[3], "Checkpoint set (find the bug).") != null);
@@ -4938,8 +5093,8 @@ test "fold parity: a separately stored skill event starts the kept span" {
 const ANTHROPIC_CACHE = ",\"cache_control\":{\"type\":\"ephemeral\"}";
 
 fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: []const u8) !void {
-    // These bytes use the reference's system, message and breakpoint layout. The native
-    // agent adds its checkpoint and rewind tools; the subscription gives them wire names.
+    // Check the reference system, message and breakpoint layout. This fixture has no
+    // tool schemas; checkpoint and rewind are not advertised as direct model tools.
     const gpa = testing.allocator;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -4949,14 +5104,7 @@ fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: 
         "{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},",
     );
     try writer.writeAll("{\"type\":\"text\",\"text\":\"System.\"" ++ ANTHROPIC_CACHE ++ "}," ++
-        "{\"type\":\"text\",\"text\":\"\\n\\nWorking directory: /p\\nDate: 2026-11-21\\n\"}],\"tools\":[");
-    for (rewind.SCHEMAS, 0..) |tool, index| {
-        if (index != 0) try writer.writeByte(',');
-        try writer.print("{{\"name\":\"{s}{s}\",\"description\":\"{s}\",\"input_schema\":{s}}}", .{
-            if (subscription) "mcp__ymir__" else "", tool.name, tool.description, tool.schema,
-        });
-    }
-    try writer.writeAll("],\"messages\":[");
+        "{\"type\":\"text\",\"text\":\"\\n\\nWorking directory: /p\\nDate: 2026-11-21\\n\"}],\"messages\":[");
     try writer.writeAll(messages);
     try writer.writeAll("]}");
     try testing.expectEqualStrings(out.written(), actual);
@@ -4981,12 +5129,7 @@ test "fold parity: native Anthropic keeps its cache breakpoint after a fold and 
         "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Later.\"";
     const after = try std.mem.concat(arena, u8, &.{ folded, next, ANTHROPIC_CACHE, "}]}" });
     const reopened = try std.mem.concat(arena, u8, &.{ folded, next, "}]}", later, ANTHROPIC_CACHE, "}]}" });
-    const descriptors = @import("../providers/descriptor.zig");
-    const routes = [_]*const descriptors.Descriptor{
-        &descriptors.test_claude_subscription,
-        descriptors.find("anthropic").?,
-    };
-    for (routes) |descriptor| {
+    for ([_][]const u8{ "claude-subscription", "anthropic" }) |provider| {
         var log: MemoryLog = .{};
         defer log.deinit();
         for ([_]bool{ false, true }) |reload| {
@@ -4996,7 +5139,7 @@ test "fold parity: native Anthropic keeps its cache breakpoint after a fold and 
             var h: Harness = undefined;
             try h.start(replies[0..if (reload) @as(usize, 1) else 3], false);
             defer h.close();
-            h.descriptor = descriptor.*;
+            h.descriptor = @import("../providers/descriptor.zig").find(provider).?.*;
             h.descriptor.base_url = h.server.url(&h.url_buffer);
             h.descriptor.flags.keepwarm = false;
             h.native.config.head = "System.";

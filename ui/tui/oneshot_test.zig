@@ -250,6 +250,13 @@ test "oneshot: an approval is answered no; the run goes on and exits 0" {
     var fixture: Fixture = .{};
     defer fixture.stop(testing.io);
     try fixture.start(testing.allocator, testing.io, &.{ "--tool", "touch denied.txt", "--text", "done" });
+    // The fake provider sends a direct call. Let it reach the approval request.
+    var settings_buffer: [PATH_BYTES_MAX]u8 = undefined;
+    const settings_path = try std.mem.print(&settings_buffer, "{s}/settings.json", .{fixture.state_dir()});
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = settings_path,
+        .data = "{\"tools_mode\":\"all\"}",
+    });
 
     var ran = try run_in(&fixture, .{ .prompt = "make a file", .format = .@"stream-json", .mode = .ask });
     defer ran.deinit();

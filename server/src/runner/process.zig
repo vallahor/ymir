@@ -23,11 +23,11 @@ const transcript = @import("../agent/transcript.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const descriptor_module = @import("../providers/descriptor.zig");
 const provider_keys = @import("provider_keys.zig");
-const AccountUsage = @import("AccountUsage.zig");
 const ChatgptLogin = @import("chatgpt_login.zig");
 const ChatgptSignin = @import("chatgpt_signin.zig");
 const ClaudeLogin = @import("claude_login.zig");
 const safe_root = @import("safe_root");
+const chatgpt_models = @import("chatgpt_models.zig");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
 const SkillSession = @import("skill_session.zig");
@@ -570,13 +570,26 @@ pub fn run(
         io,
         &layout,
         init.environ_map,
+        folders.home,
         trust_folder(worker_run != null, root, launch),
     );
     const user_checks = if (init.environ_map.get("YMIR_CHECKS_FILE")) |file|
         if (file.len > 0) try paths.absolute(arena, os, current, file) else try layout.file(arena, os, "checks.json")
     else
         try layout.file(arena, os, "checks.json");
-    const loads = try tree_loads(arena, io, user_checks, root, launch, workspace_trust);
+    const loads = try tree_loads(
+        arena,
+        io,
+        user_checks,
+        root,
+        launch,
+        folders.home,
+        workspace_trust,
+    );
+    const launch_root = trust.tree_root(arena, io, launch) catch |err| switch (err) {
+        error.NoTreeRoot => launch,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
 
     var system_clock: SystemClock = .init(io);
     // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
@@ -989,10 +1002,12 @@ pub fn run(
         .model = "",
         .model_control = if (model_control.db != null) model_control.source() else null,
         .session = session_id,
+        .stats_session_path = own_db,
         .skills = &skills,
         .head = prompt.head_of(prompt_role, outcome),
         .parts = .{
             .cwd = launch,
+            .project_root = launch_root,
             .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
@@ -1062,6 +1077,7 @@ pub fn run(
     };
     // The reference reads the connected providers' catalogs when the agent starts, not at
     // each key change: the ChatGPT list is read here when its token is set.
+    _ = try models.chatgpt_listed();
     try models.select(start_model);
     // The Claude Code backend: on the child route its child starts at the session's open,
     // under the shells' sandbox with the network on and Claude's own trees writable.
@@ -1137,18 +1153,7 @@ pub fn run(
         .sandbox = &session_tools.sandbox,
         .claude = &claude_agent,
     };
-    var account_usage: AccountUsage = .{
-        .gpa = gpa,
-        .clock = system_clock.clock(),
-        .root = root,
-        .session = session_id,
-        .plugins = &plugins,
-        .keys = &keys,
-        .transport = service_http.transport(),
-        .claude_login = &claude_login,
-    };
     var runner = Runner.open(gpa, io, runner_out, .{
-        .usage_reader = account_usage.reader(),
         .root = root,
         .session = session_id,
         .launch_folder = launch,
@@ -1512,16 +1517,11 @@ fn wake_loop(context: ?*anyopaque) void {
     };
 }
 
-const provider_catalog = @import("../plugin/provider_catalog.zig");
-const provider_hook = @import("../plugin/provider_hook.zig");
-
 const ModelConfig = struct {
     descriptor: descriptor_module.Descriptor,
     model: []const u8,
     secret: []const u8,
     window: u64 = Native.WINDOW_DEFAULT,
-    credential_strategy: ?plugin.descriptor.CredentialStrategy = null,
-    hooked: bool = false,
 };
 
 /// The bench runner's context size in tokens: a main session folds past it, over the `context`
@@ -1543,15 +1543,21 @@ const OwnProvider = enum { fake };
 fn login_of(
     chatgpt: ?*ChatgptLogin,
     claude_login: ?*ClaudeLogin,
+    entries: []const plugin.Registry.Entry,
     config: ModelConfig,
 ) ?Native.Login {
-    if (config.credential_strategy) |strategy| return switch (strategy) {
-        .@"chatgpt-oauth" => if (chatgpt) |login| login.login() else null,
-        .@"claude-subscription" => if (config.secret.len == 0)
-            (if (claude_login) |login| login.login() else null)
-        else
-            null,
-    };
+    const descriptor = config.descriptor;
+    if (std.mem.eql(u8, descriptor.id, ChatgptLogin.PROVIDER)) {
+        // An overriding plugin uses its own credential, not the built-in login.
+        if (plugin_provider_of(entries, ChatgptLogin.PROVIDER) == null) {
+            return if (chatgpt) |login| login.login() else null;
+        }
+    }
+    if (descriptor.auth == .subscription and descriptor.wire == .anthropic) {
+        if (config.secret.len == 0) {
+            return if (claude_login) |login| login.login() else null;
+        }
+    }
     return null;
 }
 
@@ -1609,9 +1615,9 @@ const WorkerModelControl = struct {
                 native.config.login = login_of(
                     control.chatgpt,
                     control.claude_login,
+                    entries,
                     stored,
                 );
-                native.config.transport.provider = hook_of(native.fold_plugins, stored);
                 native.use_model(.{
                     .descriptor = descriptor,
                     .credential = .{ .secret = stored.secret },
@@ -1676,8 +1682,6 @@ fn model_of(
         } else Native.WINDOW_DEFAULT;
         return .{ .descriptor = found.*, .model = model, .secret = secret, .window = window };
     }
-    // A disabled or absent subscription cannot fall through to a custom URL.
-    if (is_subscription(provider)) return null;
     // A custom provider of the environment speaks the chat wire.
     const url = env.get(try custom_var(arena, provider, "URL")) orelse return null;
     const key_env = try custom_var(arena, provider, "KEY");
@@ -1824,9 +1828,6 @@ fn custom_models(
             arena,
             key[CUSTOM_PREFIX.len .. key.len - "_URL".len],
         );
-        // Custom URL variable names fold the reserved provider IDs' hyphens into underscores.
-        if (std.mem.eql(u8, provider, "claude_subscription") or
-            std.mem.eql(u8, provider, "openai_chatgpt")) continue;
         const ids = env.get(try custom_var(arena, provider, "MODELS")) orelse continue;
         var parts = std.mem.splitScalar(u8, ids, ',');
         while (parts.next()) |part| {
@@ -1843,83 +1844,25 @@ fn custom_models(
     return list.items;
 }
 
-pub const ProjectModels = struct {
-    root: []const u8,
-    state: []const u8,
-    clock: Clock,
-    env: []const []const u8,
-};
-
-/// Reads the configured catalog without opening a session, agent, or tool harness.
-pub fn project_models(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    options: ProjectModels,
-) error{OutOfMemory}![]const protocol.ModelInfo {
-    var env: std.process.Environ.Map = .init(arena);
-    defer env.deinit();
-    for (options.env) |entry| {
-        const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
-        if (std.process.Environ.Map.validateKeyForPut(key)) try env.put(key, value);
-    }
-    if (options.state.len == 0) return model_info(arena, try listed_models(arena, &env));
-    const env_file = try std.fs.path.join(arena, &.{ options.state, ENV_FILE });
-    var keys: provider_keys.Keys = try .init(arena, io, &env, env_file);
-    defer keys.deinit();
-    var claude_login: ClaudeLogin = .init(arena, io, &env);
-    var chatgpt: ChatgptLogin = .init(arena, io, env_file);
-    var service_http: plugin.service.HttpTransport = .init(arena, io);
-    defer service_http.deinit();
-    const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
-    for (descriptor_module.BUILT_IN, built_in) |provider, *id| id.* = provider.id;
-    var plugins: plugin.Host = try .init(arena, io, .{
-        .plugins_dir = try std.fs.path.join(arena, &.{ options.state, plugin.Host.PLUGINS_FOLDER }),
-        .store_path = try std.fs.path.join(arena, &.{ options.state, plugin.consent.STORE_FILE }),
-        .root = options.root,
-        .built_in_providers = built_in,
-        .services = .{ .transport = service_http.transport(), .credentials = .of_environ(&env) },
-    });
-    defer plugins.deinit();
-    plugins.reload(arena, null) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return model_info(arena, try listed_models(arena, &keys.env)),
-    };
-    var models: Models = .init(arena, io, options.clock, &keys.env, false, undefined);
-    defer models.deinit();
-    models.fold_plugins = &plugins;
-    models.keys = &keys;
-    models.chatgpt = &chatgpt;
-    models.claude_login = &claude_login;
-    return model_info(arena, try models.model_rows(arena, .project));
-}
-
-fn model_info(
-    arena: std.mem.Allocator,
-    rows: []const agent_module.Model,
-) error{OutOfMemory}![]const protocol.ModelInfo {
-    const result = try arena.alloc(protocol.ModelInfo, rows.len);
-    for (rows, result) |row, *item| item.* = .{
-        .provider = try arena.dupe(u8, row.provider),
-        .id = try arena.dupe(u8, row.id),
-        .name = try arena.dupe(u8, row.name),
-        .context_window = row.context_window,
-    };
-    return result;
-}
-
 /// The models that `model/list` shows: the custom providers' models, then the published
 /// models of the built-in providers. A built-in model shows also when its key is not set: a
 /// client offers it and leads to the key; a turn on it gets the guide that names the key.
+/// `chatgpt`: the ChatGPT subscription's own list; when it has models, they replace the
+/// catalog's `openai-chatgpt` models.
 fn listed_models(
     arena: std.mem.Allocator,
     env: *const std.process.Environ.Map,
+    chatgpt: []const agent_module.Model,
 ) error{OutOfMemory}![]const agent_module.Model {
     const custom = try custom_models(arena, env);
     var list: std.ArrayList(agent_module.Model) = .empty;
-    const count = custom.len + descriptor_module.CATALOG.len;
+    const count = custom.len + chatgpt.len + descriptor_module.CATALOG.len;
     try list.ensureTotalCapacityPrecise(arena, count);
     list.appendSliceAssumeCapacity(custom);
+    list.appendSliceAssumeCapacity(chatgpt);
     for (descriptor_module.CATALOG) |model| {
+        const own_list = std.mem.eql(u8, model.provider, chatgpt_models.PROVIDER);
+        if (own_list and chatgpt.len > 0) continue;
         list.appendAssumeCapacity(.{
             .provider = model.provider,
             .id = model.id,
@@ -1930,29 +1873,31 @@ fn listed_models(
     return list.items;
 }
 
-/// A custom model list bounds its provider. Other routes need an endpoint and credential.
+/// `full` (`provider/model`) can run: a custom provider with a model list runs its listed
+/// models, and so does the ChatGPT subscription when its own list (`chatgpt`) has models;
+/// another provider runs any model when its endpoint and key are there.
 fn model_usable(
     arena: std.mem.Allocator,
     full: []const u8,
     env: *const std.process.Environ.Map,
     entries: []const plugin.Registry.Entry,
+    chatgpt: []const agent_module.Model,
 ) error{OutOfMemory}!bool {
-    const config = try model_of(arena, full, env, entries) orelse return false;
-    const slash = std.mem.findScalar(u8, full, '/').?;
-    if (plugin_provider_of(entries, full[0..slash]) == null) {
-        if (env.get(try custom_var(arena, full[0..slash], "MODELS")) != null)
-            return agent_module.listed(try custom_models(arena, env), full);
+    const slash = std.mem.findScalar(u8, full, '/') orelse return false;
+    if (env.get(try custom_var(arena, full[0..slash], "MODELS")) != null) {
+        return agent_module.listed(try custom_models(arena, env), full);
     }
-    // A host login can provide its token on the first request.
-    return can_use(config);
+    if (chatgpt.len > 0 and std.mem.eql(u8, full[0..slash], chatgpt_models.PROVIDER)) {
+        return agent_module.listed(chatgpt, full);
+    }
+    const config = try model_of(arena, full, env, entries) orelse return false;
+    // The Claude subscription can read its login on the first request.
+    if (std.mem.eql(u8, config.descriptor.id, ClaudeLogin.PROVIDER)) return true;
+    return config.descriptor.key_env.len == 0 or config.secret.len > 0;
 }
 
-fn is_subscription(id: []const u8) bool {
-    return std.mem.eql(u8, id, ClaudeLogin.PROVIDER) or
-        std.mem.eql(u8, id, ChatgptLogin.PROVIDER);
-}
-
-/// A Claude Code token from the environment is a fallback to the explicit Ymir token.
+/// The environment variable of a Claude login token (`claude setup-token`): a
+/// claude-subscription provider reads its credential there; its `key_env` is not read.
 const CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// The published provider plugin `id`. `claude-code` names the first claude-subscription
@@ -1971,7 +1916,6 @@ fn plugin_provider_of(
             .@"claude-subscription" => if (subscription == null) {
                 subscription = provider;
             },
-            .@"chatgpt-oauth" => {},
         }
     }
     if (std.mem.eql(u8, id, claude_module.PROVIDER)) return subscription;
@@ -2000,19 +1944,10 @@ fn plugin_model_of(
         .anthropic => .api_key_header,
         .responses, .chat, .custom => .bearer,
     };
-    var quirks: descriptor_module.Quirks = .{};
-    var base = provider.base;
     if (provider.credential_strategy) |strategy| switch (strategy) {
         .@"claude-subscription" => {
             auth = .subscription;
-            key_env = ClaudeLogin.TOKEN_ENV;
-            // The package can declare the Messages endpoint; the adapter takes a base.
-            base = std.mem.cutSuffix(u8, base, descriptor_module.path_of(wire)) orelse base;
-        },
-        .@"chatgpt-oauth" => {
-            auth = .subscription;
-            key_env = ChatgptLogin.ACCESS_ENV;
-            quirks = descriptor_module.CHATGPT_QUIRKS;
+            key_env = CLAUDE_TOKEN_ENV;
         },
     };
     const window = for (provider.models) |listed| {
@@ -2022,51 +1957,21 @@ fn plugin_model_of(
     // history and explicit cache marks.
     const flags: descriptor_module.Flags = switch (wire) {
         .anthropic => descriptor_module.find("anthropic").?.flags,
-        .responses => if (provider.credential_strategy == .@"chatgpt-oauth")
-            descriptor_module.CHATGPT_FLAGS
-        else
-            .{},
-        .chat, .custom => .{},
+        .responses, .chat, .custom => .{},
     };
-    var secret = if (key_env.len > 0) env.get(key_env) orelse "" else "";
-    if (secret.len == 0 and provider.credential_strategy == .@"claude-subscription") {
-        secret = env.get(CLAUDE_TOKEN_ENV) orelse "";
-    }
     return .{
         .descriptor = .{
             .id = try arena.dupe(u8, provider.id),
-            .base_url = try arena.dupe(u8, base),
+            .base_url = try arena.dupe(u8, provider.base),
             .auth = auth,
             .wire = wire,
             .key_env = try arena.dupe(u8, key_env),
             .flags = flags,
-            .quirks = quirks,
         },
-        .credential_strategy = provider.credential_strategy,
-        .hooked = provider.hook == .response,
         .model = model,
-        .secret = secret,
+        .secret = if (key_env.len > 0) env.get(key_env) orelse "" else "",
         .window = window,
     };
-}
-
-fn hook_of(host_maybe: ?*plugin.Host, config: ModelConfig) ?provider_hook.Link {
-    if (!config.hooked) return null;
-    return provider_link_of(host_maybe, config.descriptor.id);
-}
-
-fn provider_link_of(host_maybe: ?*plugin.Host, id: []const u8) ?provider_hook.Link {
-    const host = host_maybe orelse return null;
-    for (host.registry.entries, 0..) |entry, index| {
-        if (entry.descriptor != .provider) continue;
-        if (std.mem.eql(u8, entry.descriptor.provider.id, id)) return host.provider_link(index);
-    }
-    return null;
-}
-
-fn provider_available(host: ?*plugin.Host, id: []const u8) bool {
-    const link = provider_link_of(host, id) orelse return true;
-    return host.?.provider_available(link.owner);
 }
 
 /// The runner's policy seam: each new set of settings builds the gate's policy and its block
@@ -2118,6 +2023,7 @@ const TrustFeed = struct {
             feed.user_checks,
             feed.root,
             feed.launch,
+            feed.home,
             .{ .trusted = true, .root = "" },
         );
         var checks = feed.harness.checks;
@@ -2273,8 +2179,9 @@ const Models = struct {
     chatgpt: ?*ChatgptLogin = null,
     /// The Claude Code login: the Claude subscription calls without a token of the user's own.
     claude_login: ?*ClaudeLogin = null,
-    provider_catalogs: [plugin.descriptor.DESCRIPTORS_MAX]?provider_catalog.Cache.Slot =
-        @splat(null),
+    /// The ChatGPT subscription's models from its `/models`: read once, at the start or at
+    /// the first use with a token; a key change reads nothing again.
+    chatgpt_listing: chatgpt_models.Listing,
     /// The session's tools: the codemode description follows the tools mode.
     catalog: ?*SessionCatalog = null,
     /// The `tools_mode` and `tools_mode_models` members of each layer (in `tools_arena`):
@@ -2312,6 +2219,7 @@ const Models = struct {
             .base = base,
             .fake = .init(gpa),
             .model_arena = .init(gpa),
+            .chatgpt_listing = .init(gpa),
             .tools_stack = settings_layers.empty_stack(),
             .tools_arena = .init(gpa),
         };
@@ -2374,7 +2282,7 @@ const Models = struct {
         if (models.native_ready) models.native.deinit();
         models.fake.deinit();
         models.model_arena.deinit();
-        models.clear_provider_catalogs();
+        models.chatgpt_listing.deinit();
         models.tools_arena.deinit();
         models.selected.deinit(models.gpa);
         models.gpa.free(models.policy_text);
@@ -2481,8 +2389,7 @@ const Models = struct {
         const setting = models.env.get(route.model_env()) orelse return null;
         const full = std.mem.trim(u8, setting, " \t\r\n");
         const found = try model_of(arena, full, models.env, entries) orelse return null;
-        if (!provider_available(models.fold_plugins, found.descriptor.id)) return null;
-        const login = login_of(models.chatgpt, models.claude_login, found);
+        const login = login_of(models.chatgpt, models.claude_login, entries, found);
         if (login == null and found.descriptor.auth != .none and found.secret.len == 0) {
             return null;
         }
@@ -2494,7 +2401,6 @@ const Models = struct {
             .model = found.model,
             .credential = .{ .secret = found.secret },
             .login = login,
-            .provider = hook_of(models.fold_plugins, found),
             .thinking = std.meta.stringToEnum(Native.thinking_module.Level, level),
         };
     }
@@ -2507,9 +2413,7 @@ const Models = struct {
             // A plugin reload published a new set: the same setting may name another provider.
             if (models.generation != registry.generation) {
                 models.generation = registry.generation;
-                models.clear_provider_catalogs();
                 models.selected.clearRetainingCapacity();
-                models.selected_once = false;
             }
         }
         if (models.keys) |keys| {
@@ -2521,10 +2425,7 @@ const Models = struct {
             }
         }
         const full = if (setting.len > 0) setting else models.env.get("YMIR_MODEL") orelse "";
-        if (models.selected_once and std.mem.eql(u8, full, models.selected.items)) {
-            if (!models.use_native) return;
-            if (provider_available(models.fold_plugins, models.native.config.descriptor.id)) return;
-        }
+        if (models.selected_once and std.mem.eql(u8, full, models.selected.items)) return;
         try models.selected.ensureTotalCapacity(models.gpa, full.len);
         var next_arena: std.heap.ArenaAllocator = .init(models.gpa);
         errdefer next_arena.deinit();
@@ -2532,14 +2433,22 @@ const Models = struct {
             registry.entries
         else
             &.{};
-        const found = try model_of(next_arena.allocator(), full, models.env, entries);
+        var found = try model_of(next_arena.allocator(), full, models.env, entries);
+        if (found) |*config| {
+            if (std.mem.eql(u8, config.descriptor.id, chatgpt_models.PROVIDER) and
+                plugin_provider_of(entries, chatgpt_models.PROVIDER) == null)
+            {
+                for (try models.chatgpt_listed()) |listed| {
+                    if (!std.mem.eql(u8, listed.id, config.model)) continue;
+                    if (listed.context_window >= 0) config.window = @intCast(listed.context_window);
+                    break;
+                }
+            }
+        }
         const tools_mode = try models.tools_mode_for(&models.tools_stack, full);
         // A provider whose key is not set gets no request: the guide says which key to set. A
         // subscription renews its credential from the Claude Code login on the first request.
-        const usable = if (found) |config|
-            provider_available(models.fold_plugins, config.descriptor.id) and can_use(config)
-        else
-            false;
+        const usable = if (found) |config| can_use(config) else false;
         const guide: []u8 = if (usable) &.{} else try models.gpa.dupe(u8, try no_model_text(
             next_arena.allocator(),
             no_model_of(full, found),
@@ -2600,8 +2509,7 @@ const Models = struct {
             models.native_ready = true;
         }
         models.native.config.window = config.window;
-        models.native.config.login = login_of(models.chatgpt, models.claude_login, config);
-        models.native.config.transport.provider = hook_of(models.fold_plugins, config);
+        models.native.config.login = login_of(models.chatgpt, models.claude_login, entries, config);
         models.native.config.fallback = fallback;
         models.native.config.prewalk = prewalk;
         models.put_tools_mode(tools_mode);
@@ -2699,105 +2607,32 @@ const Models = struct {
         return models.select(if (models.worker_model.len > 0) models.worker_model else model);
     }
 
-    const CATALOG_READS_MAX: u8 = 2;
+    /// The ChatGPT subscription's own models: read once, when the provider has its token, as
+    /// the reference reads the catalog of each connected provider once.
+    fn chatgpt_listed(models: *Models) error{OutOfMemory}![]const agent_module.Model {
+        if (models.chatgpt_listing.read) return models.chatgpt_listing.models;
+        if (models.fake_only) return &.{};
+        var scratch: std.heap.ArenaAllocator = .init(models.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const entries: []const plugin.Registry.Entry = if (models.registry) |registry|
+            registry.entries
+        else
+            &.{};
+        const full = chatgpt_models.PROVIDER ++ "/models";
+        const config = try model_of(arena, full, models.env, entries) orelse return &.{};
+        if (!std.mem.eql(u8, config.descriptor.id, chatgpt_models.PROVIDER)) return &.{};
+        if (config.secret.len == 0) return &.{};
+        const base = config.descriptor.base_url;
+        return models.chatgpt_listing.get(models.gpa, models.io, base, config.secret);
+    }
 
     fn vt_models(
         context: *anyopaque,
         arena: std.mem.Allocator,
     ) error{OutOfMemory}![]const agent_module.Model {
-        return from(context).model_rows(arena, .session);
-    }
-
-    const CatalogScope = enum { session, project };
-
-    fn model_rows(
-        models: *Models,
-        arena: std.mem.Allocator,
-        scope: CatalogScope,
-    ) error{OutOfMemory}![]const agent_module.Model {
-        const builtins = try listed_models(arena, models.env);
-        const host = models.fold_plugins orelse return builtins;
-        var list: std.ArrayList(agent_module.Model) = .empty;
-        for (builtins) |row| {
-            if (plugin_provider_of(host.registry.entries, row.provider) != null) continue;
-            try list.append(arena, row);
-        }
-        // Both subscription catalogs can be cold on the first call. Each read is timed.
-        var budget = CATALOG_READS_MAX;
-        for (host.registry.entries, 0..) |entry, index| {
-            if (entry.descriptor != .provider) continue;
-            const provider = entry.descriptor.provider;
-            if (provider.wire == .custom) continue;
-            const link = host.provider_link(index);
-            if (!host.provider_available(link.owner)) continue;
-            const rows = (try models.live_catalog(arena, provider, link, &budget)) orelse blk: {
-                if (scope == .project and is_subscription(provider.id)) continue;
-                break :blk provider.models;
-            };
-            for (rows, 0..) |row, row_index| {
-                for (rows[0..row_index]) |prior| {
-                    if (std.mem.eql(u8, prior.id, row.id)) break;
-                } else try append_provider_model(arena, &list, provider.id, row);
-            }
-        }
-        return list.items;
-    }
-
-    fn clear_provider_catalogs(models: *Models) void {
-        for (&models.provider_catalogs) |*slot| {
-            if (slot.*) |*cache| cache.deinit();
-            slot.* = null;
-        }
-    }
-
-    fn live_catalog(
-        models: *Models,
-        arena: std.mem.Allocator,
-        provider: plugin.descriptor.Provider,
-        link: provider_hook.Link,
-        budget: *u8,
-    ) error{OutOfMemory}!?[]const plugin.descriptor.Model {
-        if (models.fake_only or provider.models_origin == null) return null;
-        const services = models.fold_plugins.?.services orelse return null;
-        const config = (try plugin_model_of(arena, provider, "", models.env)) orelse return null;
-        var credential = config.secret;
-        if (credential.len == 0 and provider.credential_strategy == .@"claude-subscription") {
-            // Optional metadata must not run the child or start sign-in just to renew.
-            if (models.claude_login) |login| switch (try login.read(arena)) {
-                .token => |token| credential = token,
-                .failure => {},
-            };
-        }
-        var token_buffer: [@import("../providers/adapter.zig").CREDENTIAL_BYTES_MAX]u8 = undefined;
-        if (provider.credential_strategy == .@"chatgpt-oauth") {
-            if (models.chatgpt) |login| {
-                credential = login.token_now(.{ .secret = credential }, &token_buffer).secret;
-            }
-        }
-        const slot = &models.provider_catalogs[@backingInt(link.owner.entry)];
-        const generation = if (models.keys) |keys| keys.generation else 0;
-        const cache = provider_catalog.Cache.Slot.prepare(slot, link.owner, generation, credential);
-        if (config.descriptor.key_env.len > 0 and credential.len == 0) return null;
-        const now = models.clock.wall_ms();
-        if (now >= cache.due_ms and budget.* > 0) {
-            budget.* -= 1;
-            try cache.refresh(models.gpa, now, link, services.transport, provider, credential);
-        }
-        return cache.rows;
-    }
-
-    fn append_provider_model(
-        arena: std.mem.Allocator,
-        list: *std.ArrayList(agent_module.Model),
-        provider: []const u8,
-        row: plugin.descriptor.Model,
-    ) error{OutOfMemory}!void {
-        try list.append(arena, .{
-            .provider = provider,
-            .id = try arena.dupe(u8, row.id),
-            .name = try arena.dupe(u8, row.name),
-            .context_window = if (row.window == 0) -1 else row.window,
-        });
+        const models = from(context);
+        return listed_models(arena, models.env, try models.chatgpt_listed());
     }
 
     fn vt_usable(
@@ -2810,9 +2645,7 @@ const Models = struct {
             registry.entries
         else
             &.{};
-        const provider = std.mem.cutScalar(u8, model, '/') orelse return false;
-        if (!provider_available(models.fold_plugins, provider[0])) return false;
-        return model_usable(arena, model, models.env, entries);
+        return model_usable(arena, model, models.env, entries, try models.chatgpt_listed());
     }
 
     /// The setting or `YMIR_MODEL` of the last `select`, also when no agent can run it.
@@ -3308,9 +3141,14 @@ fn workspace_trust_of(
     io: std.Io,
     layout: *const paths.StateLayout,
     environ_map: *const std.process.Environ.Map,
+    home: []const u8,
     folder: []const u8,
-) !trust.Answer {
-    const store_path = try layout.file(arena, paths.Os.native, trust.STORE_FILE);
+) std.mem.Allocator.Error!trust.Answer {
+    const store_path = layout.file(arena, paths.Os.native, trust.STORE_FILE) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .trusted = false, .root = "", .failure = .store_unreadable },
+        };
     const answer = try trust.check(
         arena,
         io,
@@ -3318,6 +3156,18 @@ fn workspace_trust_of(
         folder,
         environ_map.get(trust.ENV) orelse "",
     );
+    if (!answer.trusted and answer.root.len > 0) {
+        // An older store at this exact path has no current schema. A different unreadable
+        // store remains a refusal; a private HOME store cannot override that failure.
+        const home_state = try std.fs.path.join(arena, &.{ home, ".ymir" });
+        const legacy_here = answer.failure == .store_unreadable and
+            paths.equal(.native, layout.root, home_state);
+        if (answer.failure == null or legacy_here) {
+            if (try trust.reference_consent(arena, home, answer.root)) {
+                return .{ .trusted = true, .root = answer.root };
+            }
+        }
+    }
     if (answer.failure) |failure| std.log.warn(
         "workspace trust: {s}: the working tree is not trusted",
         .{failure.text()},
@@ -3350,13 +3200,15 @@ fn tree_loads(
     user_checks: []const u8,
     root: []const u8,
     launch: []const u8,
+    home: []const u8,
     answer: trust.Answer,
-) !TreeLoads {
+) std.mem.Allocator.Error!TreeLoads {
+    const instructions = try instructions_of(arena, io, launch, home, answer);
     if (!answer.trusted) {
         const user_only = try arena.dupe([]const u8, &.{user_checks});
         const tree = if (answer.root.len > 0) answer.root else launch;
         return .{
-            .instructions = &.{},
+            .instructions = instructions,
             .checks_files = user_only,
             .notes = false,
             .untrusted_root = tree,
@@ -3367,31 +3219,104 @@ fn tree_loads(
         &.{ user_checks, try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }) },
     );
     return .{
-        .instructions = try instructions_of(arena, io, launch),
+        .instructions = instructions,
         .checks_files = both,
         .notes = true,
         .untrusted_root = "",
     };
 }
 
-/// The instruction files of the launch folder, in `INSTRUCTION_FILES` order.
+/// Read one instruction file per folder, from the top down, after the user's own file.
 fn instructions_of(
     arena: std.mem.Allocator,
     io: std.Io,
-    folder: []const u8,
-) ![]const prompt.Instruction {
+    launch: []const u8,
+    home: []const u8,
+    answer: trust.Answer,
+) std.mem.Allocator.Error![]const prompt.Instruction {
+    var dirs: [prompt.INSTRUCTIONS_MAX - 1][]const u8 = undefined;
+    var count: u32 = 0;
+    var current = launch;
+    var skip: []const u8 = "";
+    for (&dirs) |*dir| {
+        const parent = std.fs.path.dirname(current) orelse break;
+        if (std.mem.eql(u8, parent, current)) break;
+        if (skip.len == 0) skip = try worktree_main(arena, io, current);
+        dir.* = current;
+        count += 1;
+        if (std.mem.eql(u8, current, home)) break;
+        current = parent;
+    }
     var list: std.ArrayList(prompt.Instruction) = .empty;
-    for (INSTRUCTION_FILES) |name| {
-        const path = try std.fs.path.join(arena, &.{ folder, name });
-        const text = std.Io.Dir.cwd().readFileAlloc(
-            io,
-            path,
-            arena,
-            .limited(prompt.INSTRUCTION_BYTES_MAX),
-        ) catch continue;
-        try list.append(arena, .{ .path = path, .text = text });
+    if (home.len > 0) {
+        const path = try std.fs.path.join(arena, &.{ home, ".ymir", "AGENTS.md" });
+        if (try instruction_of(arena, io, path, "")) |item| try list.append(arena, item);
+    }
+    const blocked = if (answer.trusted) "" else if (answer.root.len > 0) answer.root else launch;
+    for (0..count) |index| {
+        const dir = dirs[count - index - 1];
+        if (std.mem.eql(u8, dir, skip) or path_under(dir, blocked)) continue;
+        for (INSTRUCTION_FILES) |name| {
+            const path = try std.fs.path.join(arena, &.{ dir, name });
+            if (try instruction_of(arena, io, path, blocked)) |item| {
+                try list.append(arena, item);
+                break;
+            }
+        }
     }
     return list.items;
+}
+
+fn instruction_of(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    blocked: []const u8,
+) std.mem.Allocator.Error!?prompt.Instruction {
+    const real = paths.real_path(arena, io, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (path_under(real, blocked)) return null;
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        real,
+        arena,
+        .limited(prompt.INSTRUCTION_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return .{ .path = path, .text = text };
+}
+
+fn path_under(path: []const u8, root: []const u8) bool {
+    if (root.len == 0 or !std.mem.startsWith(u8, path, root)) return false;
+    return path.len == root.len or std.fs.path.isSep(path[root.len]);
+}
+
+/// An inner linked tree must not read the main checkout's instructions.
+fn worktree_main(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const path = try std.fs.path.join(arena, &.{ dir, ".git" });
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, text, prefix)) return "";
+    const target = std.mem.trim(u8, text[prefix.len..], " \t\r\n");
+    const folder = try std.fs.path.resolve(arena, &.{ dir, target });
+    const marker = if (@import("builtin").os.tag == .windows)
+        "\\.git\\worktrees\\"
+    else
+        "/.git/worktrees/";
+    const end = std.mem.find(u8, folder, marker) orelse return "";
+    return folder[0..end];
 }
 
 /// Claude Code's session id in the session's settings rows.
@@ -3955,13 +3880,13 @@ test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, th
     defer models.deinit();
     const agent = models.agent();
     try agent.select_model("fake/m1");
-    try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
-    // The settings: a row for fake/m2 only.
+    try testing.expectEqual(tools_module.Mode.codemode, models.native.tools_mode.load(.acquire));
+    // Set all explicitly to distinguish the global setting from the per-model row.
     var stack = settings_layers.empty_stack();
-    stack.set(
-        .global,
-        .{ .members = &.{.{ .key = "tools_mode_models", .value = "{\"fake/m2\":\"codemode\"}" }} },
-    );
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "tools_mode", .value = "\"all\"" },
+        .{ .key = "tools_mode_models", .value = "{\"fake/m2\":\"codemode\"}" },
+    } });
     models.put_tools_settings(try models.tools_settings_of(&stack));
     try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
     try agent.select_model("fake/m2");
@@ -4164,31 +4089,39 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqualStrings("m", list[0].id);
     try testing.expectEqualStrings("m2", list[1].id);
     // model/list: the custom models first, then the built-in catalog, with no key set.
-    const shown = try listed_models(arena, &env);
+    const shown = try listed_models(arena, &env, &.{});
     try testing.expectEqual(2 + descriptor_module.CATALOG.len, shown.len);
     try testing.expectEqualStrings("m2", shown[1].id);
     try testing.expectEqualStrings(descriptor_module.CATALOG[0].provider, shown[2].provider);
     try testing.expectEqualStrings(descriptor_module.CATALOG[0].name, shown[2].name);
     // A provider with a list runs its listed models only.
-    try testing.expect(try model_usable(arena, "fake/m", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}));
+    try testing.expect(try model_usable(arena, "fake/m", &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "fake/nope", &env, &.{}, &.{}));
     // A provider with no list runs any model at its endpoint.
-    try testing.expect(try model_usable(arena, "my-local/x", &env, &.{}));
-    try testing.expect(try model_usable(arena, "open/y", &env, &.{}));
+    try testing.expect(try model_usable(arena, "my-local/x", &env, &.{}, &.{}));
+    try testing.expect(try model_usable(arena, "open/y", &env, &.{}, &.{}));
     // No endpoint, or a built-in provider with no key: not usable.
-    try testing.expect(!try model_usable(arena, "gone/x", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "nomodel", &env, &.{}));
-    // No package, no route, even with credentials and custom URLs under the reserved IDs.
-    try env.put(ClaudeLogin.TOKEN_ENV, "unused-token");
-    try env.put(ChatgptLogin.ACCESS_ENV, "unused-token");
-    try env.put("YMIR_PROVIDER_CLAUDE_SUBSCRIPTION_URL", "http://127.0.0.1:8/v1");
-    try env.put("YMIR_PROVIDER_OPENAI_CHATGPT_URL", "http://127.0.0.1:8/v1");
-    try env.put("YMIR_PROVIDER_CLAUDE_SUBSCRIPTION_MODELS", "must-not-list-claude");
-    try env.put("YMIR_PROVIDER_OPENAI_CHATGPT_MODELS", "must-not-list-chatgpt");
-    try testing.expectEqual(shown.len, (try listed_models(arena, &env)).len);
-    try testing.expect(!try model_usable(arena, "claude-subscription/model", &env, &.{}));
-    try testing.expect(!try model_usable(arena, "openai-chatgpt/model", &env, &.{}));
+    try testing.expect(!try model_usable(arena, "gone/x", &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "nomodel", &env, &.{}, &.{}));
+    // The Claude subscription reads Claude Code's login: usable with no key; the ChatGPT
+    // subscription needs its token.
+    const subscription = "claude-subscription/claude-opus-4-7";
+    try testing.expect(try model_usable(arena, subscription, &env, &.{}, &.{}));
+    try testing.expect(!try model_usable(arena, "openai-chatgpt/gpt-5", &env, &.{}, &.{}));
+    // The ChatGPT subscription's own list replaces its catalog models and names its models.
+    const own = [_]agent_module.Model{
+        .{ .provider = "openai-chatgpt", .id = "gpt-6.2-sol", .name = "GPT-6.2 Sol" },
+    };
+    const with_own = try listed_models(arena, &env, &own);
+    try testing.expectEqual(shown.len, with_own.len);
+    try testing.expect(agent_module.listed(with_own, "openai-chatgpt/gpt-6.2-sol"));
+    try testing.expect(!agent_module.listed(with_own, "openai-chatgpt/gpt-5"));
+    try testing.expect(agent_module.listed(shown, "openai-chatgpt/gpt-5"));
+    try testing.expect(try model_usable(arena, "openai-chatgpt/gpt-6.2-sol", &env, &.{}, &own));
+    try testing.expect(!try model_usable(arena, "openai-chatgpt/gpt-5", &env, &.{}, &own));
+    // The list holds no other provider's models.
+    try testing.expect(!try model_usable(arena, "anthropic/claude", &env, &.{}, &own));
 
     const keyed = (try model_of(arena, "my-local/x", &env, &.{})).?;
     try testing.expectEqualStrings("my-local", keyed.descriptor.id);
@@ -4200,325 +4133,6 @@ test "runner process: a custom provider of the environment: its models, the usab
     try testing.expectEqual(descriptor_module.Auth.none, open.descriptor.auth);
     try testing.expectEqualStrings("", open.secret);
     try testing.expect(try model_of(arena, "gone/x", &env, &.{}) == null);
-}
-
-const CatalogReceiver = struct {
-    calls: u8 = 0,
-    valid: bool = true,
-
-    fn send(
-        context: *anyopaque,
-        _: std.mem.Allocator,
-        request: plugin.service.Send,
-    ) plugin.service.Transport.Error!plugin.service.Response {
-        const receiver: *CatalogReceiver = @ptrCast(@alignCast(context));
-        receiver.calls +|= 1;
-        receiver.valid = receiver.valid and request.method == .GET and request.body == null and
-            request.headers.len == 0 and
-            std.mem.eql(u8, request.origin, "https://label.invalid") and
-            std.mem.eql(u8, request.url, "https://label.invalid/v1/models") and
-            std.mem.eql(u8, request.authorization, "Bearer label-key");
-        return switch (receiver.calls) {
-            1 => .{ .status = 503, .body = "unavailable" },
-            2 => .{ .status = 200, .body = "quartz" },
-            3 => .{ .status = 200, .body = "copper" },
-            else => error.Transport,
-        };
-    }
-};
-
-test "provider catalog: model/list uses the enabled native catalog and keeps the id on refresh" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const testing = std.testing;
-    const io = testing.io;
-    const gpa = testing.allocator;
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
-    const arena = scratch.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    try env.put("LABEL_KEY", "label-key");
-    var receiver: CatalogReceiver = .{};
-    var host: plugin.Host = try .init(gpa, io, .{
-        .root = root,
-        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
-        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
-        .services = .{
-            .transport = .{ .context = &receiver, .send_fn = CatalogReceiver.send },
-            .credentials = .of_environ(&env),
-        },
-    });
-    defer host.deinit();
-    try catalog_package(arena, tmp.dir, root, &host);
-    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var models = plugin_models(&env, &clock, &host.registry);
-    defer models.deinit();
-    models.fold_plugins = &host;
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    var runner = try Runner.open(gpa, io, &out.writer, .{
-        .root = root,
-        .session = "s_1",
-        .launch_folder = root,
-        .settings_files = .{},
-        .agent = models.agent(),
-        .clock = clock.clock(),
-        .plugins = &host,
-    });
-    defer runner.close();
-    try catalog_reply(&runner, &out);
-    try testing.expect(std.mem.find(u8, out.written(), "Offline Label") != null);
-    try testing.expectEqual(1, receiver.calls);
-    clock.advance_ns(10_000 * std.time.ns_per_ms);
-    try catalog_reply(&runner, &out);
-    const model_row = "\"provider\":\"label-fixture\",\"id\":\"new-route-42\",\"name\":";
-    try testing.expect(std.mem.find(u8, out.written(), model_row ++ "\"Quartz Finch\"") != null);
-    try testing.expect(std.mem.find(u8, out.written(), "Offline Label") == null);
-    try catalog_reply(&runner, &out);
-    try testing.expectEqual(2, receiver.calls);
-    clock.advance_ns(60_000 * std.time.ns_per_ms);
-    try catalog_reply(&runner, &out);
-    try testing.expect(std.mem.find(u8, out.written(), model_row ++ "\"Copper Kite\"") != null);
-    try testing.expect(std.mem.find(u8, out.written(), "Quartz Finch") == null);
-    try testing.expectEqual(3, receiver.calls);
-    try testing.expect(receiver.valid);
-    try catalog_hooks(arena, &host);
-    try host.set(arena, "label-fixture", .disable, null);
-    try catalog_reply(&runner, &out);
-    try testing.expect(std.mem.find(u8, out.written(), "label-fixture") == null);
-    try testing.expectEqual(3, receiver.calls);
-}
-
-test "subscription receipt: installed Claude catalog and turn" {
-    try subscription_receipt(.claude);
-}
-
-test "subscription receipt: installed ChatGPT catalog and turn" {
-    try subscription_receipt(.chatgpt);
-}
-
-fn subscription_receipt(package: SubscriptionReceipt.Package) !void {
-    const testing = std.testing;
-    const io = testing.io;
-    const gpa = testing.allocator;
-    var memory: std.heap.ArenaAllocator = .init(gpa);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    const stage = try package.stage(arena);
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var env: std.process.Environ.Map = .init(gpa);
-    defer env.deinit();
-    try env.put(package.key(), SubscriptionReceipt.TOKEN);
-    if (package == .claude) try env.put(CLAUDE_TOKEN_ENV, "unused-fallback-token");
-    const full = try std.mem.concat(arena, u8, &.{ package.id(), "/", package.model() });
-    try env.put("YMIR_MODEL", full);
-    var receiver = try SubscriptionReceipt.init(arena, package);
-    defer receiver.deinit();
-    var http: plugin.service.HttpTransport = .init(gpa, io);
-    defer http.deinit();
-    var route: SubscriptionReceipt.Metadata = .{
-        .origin = receiver.origin,
-        .expected_origin = package.origin(),
-        .http = &http,
-    };
-    const ids = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
-    for (descriptor_module.BUILT_IN, ids) |provider, *id| id.* = provider.id;
-    var host: plugin.Host = try .init(gpa, io, .{
-        .root = root,
-        .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
-        .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
-        .built_in_providers = ids,
-        .services = .{ .transport = route.transport(), .credentials = .of_environ(&env) },
-    });
-    defer host.deinit();
-    try host.install(arena, stage, null);
-    try host.reload(arena, null);
-    try testing.expectEqual(0, host.registry.entries.len);
-    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
-    var models = plugin_models(&env, &clock, &host.registry);
-    defer models.deinit();
-    models.fold_plugins = &host;
-    const env_path = try std.fs.path.join(arena, &.{ root, "env" });
-    var login: ChatgptLogin = .init(gpa, io, env_path);
-    login.token_url = try std.mem.concat(arena, u8, &.{ receiver.origin, "/unexpected-renew" });
-    if (package == .chatgpt) models.chatgpt = &login;
-    var keys = try provider_keys.Keys.init(gpa, io, &env, env_path);
-    defer keys.deinit();
-    var usage: AccountUsage = .{
-        .gpa = gpa,
-        .clock = clock.clock(),
-        .root = root,
-        .session = "s_1",
-        .plugins = &host,
-        .keys = &keys,
-        .transport = route.transport(),
-    };
-    var out: std.Io.Writer.Allocating = .init(gpa);
-    defer out.deinit();
-    var runner = try Runner.open(gpa, io, &out.writer, .{
-        .root = root,
-        .session = "s_1",
-        .launch_folder = root,
-        .settings_files = .{},
-        .agent = models.agent(),
-        .clock = clock.clock(),
-        .plugins = &host,
-        .home = root,
-        .usage_reader = usage.reader(),
-    });
-    defer runner.close();
-    try expect_no_subscription(&runner, &out, &models, &route, package, 0);
-    try host.set(arena, package.id(), .trust, null);
-    try host.reload(arena, null);
-    try expect_no_subscription(&runner, &out, &models, &route, package, 0);
-    try host.set(arena, package.id(), .enable, null);
-    try host.reload(arena, null);
-    try testing.expectEqual(1, host.registry.entries.len);
-    const config = (try model_of(arena, full, &env, host.registry.entries)).?;
-    const base_path = std.mem.cutPrefix(u8, config.descriptor.base_url, package.origin()) orelse
-        return error.WrongSubscriptionOrigin;
-    models.base.transport.base_url = try std.mem.concat(
-        arena,
-        u8,
-        &.{ receiver.origin, base_path },
-    );
-    var serving = try io.concurrent(SubscriptionReceipt.serve, .{ &receiver, package });
-    defer serving.cancel(io) catch |err| std.log.debug("subscription receiver: {t}", .{err});
-    try catalog_reply(&runner, &out);
-    try package.expect_rows(out.written());
-    try testing.expectEqual(1, route.calls);
-    out.clearRetainingCapacity();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"x-ymir/usage\",\"params\":" ++
-        "{\"session\":\"s_1\",\"author\":{\"id\":\"remote\",\"name\":\"Remote\",\"via\":\"link:remote\"}}}");
-    try testing.expect(std.mem.find(u8, out.written(), "\"kind\":\"forbidden\"") != null);
-    try testing.expectEqual(1, route.calls);
-
-    var loop = try Loop.init(gpa, io, clock.clock(), .{});
-    defer loop.deinit();
-    out.clearRetainingCapacity();
-    var wire_out: std.Io.Writer.Allocating = .init(gpa);
-    defer wire_out.deinit();
-    try testing.expectEqual(0, try worker_turn(
-        gpa,
-        &runner,
-        &loop,
-        "s_1",
-        SubscriptionReceipt.PROMPT,
-        &wire_out.writer,
-    ));
-    const end = worker_wire.find_end(arena, wire_out.written()) orelse return error.MissingTurn;
-    try testing.expectEqual(.completed, end.status);
-    try testing.expectEqualStrings(package.answer(), end.text);
-    try testing.expectEqual(1, runner.call_reports);
-    var usage_lines: u32 = 0;
-    var lines = std.mem.tokenizeScalar(u8, wire_out.written(), '\n');
-    while (lines.next()) |line| {
-        if (worker_wire.parse_usage(line)) |reported| {
-            try testing.expectEqual(1, reported.calls);
-            usage_lines += 1;
-        }
-    }
-    try testing.expectEqual(1, usage_lines);
-    try subscription_usage_reply(&runner, &out);
-    try package.expect_usage(arena, out.written());
-    try receiver.wait();
-    try serving.await(io);
-    const calls: u32 = if (package == .claude) 2 else 1;
-    try testing.expectEqual(calls, route.calls);
-    try host.set(arena, package.id(), .disable, null);
-    try expect_no_subscription(&runner, &out, &models, &route, package, calls);
-    try host.reload(arena, null);
-    try expect_no_subscription(&runner, &out, &models, &route, package, calls);
-}
-
-fn expect_no_subscription(
-    runner: *Runner,
-    out: *std.Io.Writer.Allocating,
-    models: *const Models,
-    route: *const SubscriptionReceipt.Metadata,
-    package: SubscriptionReceipt.Package,
-    calls: u32,
-) !void {
-    const testing = std.testing;
-    try catalog_reply(runner, out);
-    try testing.expect(std.mem.find(u8, out.written(), package.id()) == null);
-    try testing.expect(!models.use_native);
-    try subscription_usage_reply(runner, out);
-    try testing.expect(std.mem.find(u8, out.written(), "\"state\":\"unavailable\"") != null);
-    try testing.expectEqual(calls, route.calls);
-}
-
-fn subscription_usage_reply(runner: *Runner, out: *std.Io.Writer.Allocating) !void {
-    out.clearRetainingCapacity();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x-ymir/usage\",\"params\":" ++
-        "{\"session\":\"s_1\"}}");
-}
-
-const SubscriptionReceipt = @import("subscription_receipt_test.zig");
-
-fn catalog_hooks(arena: std.mem.Allocator, host: *plugin.Host) !void {
-    const testing = std.testing;
-    const types = @import("../providers/types.zig");
-    try testing.expectEqual(1, host.registry.entries.len);
-    const link = host.provider_link(0);
-    const mapped = try provider_hook.request(link, arena, .{
-        .url = "https://label.invalid/v1/chat/completions",
-        .headers = &.{.{ .name = "authorization", .value = "Bearer label-key" }},
-        .body = "{\"input\":\"original\"}",
-        .model = "new-route-42",
-        .credential = "label-key",
-    });
-    try testing.expectEqualStrings("{}", mapped.body);
-    var blocks = [_]types.Block{.{ .tool_call = .{
-        .id = "call-1",
-        .name = "remote-name",
-        .args_json = "{\"preserve\":true}",
-    } }};
-    try provider_hook.response(link, arena, &blocks, &.{.{
-        .name = "local-name",
-        .description = "Use the local tool",
-        .schema = "{}",
-    }});
-    try testing.expectEqualStrings("local-name", blocks[0].tool_call.name);
-    try testing.expectEqualStrings("{\"preserve\":true}", blocks[0].tool_call.args_json);
-}
-
-fn catalog_package(
-    arena: std.mem.Allocator,
-    dir: std.Io.Dir,
-    root: []const u8,
-    host: *plugin.Host,
-) !void {
-    const io = std.testing.io;
-    try dir.createDirPath(io, "package");
-    try dir.writeFile(io, .{
-        .sub_path = "package/plugin.json",
-        .data = "{\"id\":\"label-fixture\",\"version\":\"0.1.0\",\"contract\":1," ++
-            "\"experimental\":true,\"runtime\":\"native\",\"entry\":\"plugin.so\"," ++
-            "\"roles\":\"server\"}",
-    });
-    try std.Io.Dir.cwd().copyFile(
-        @import("test_options").provider_fixture,
-        dir,
-        "package/plugin.so",
-        io,
-        .{},
-    );
-    try host.install(arena, try std.fs.path.join(arena, &.{ root, "package" }), null);
-    try host.set(arena, "label-fixture", .trust, null);
-    try host.set(arena, "label-fixture", .enable, null);
-    try host.reload(arena, null);
-}
-
-fn catalog_reply(runner: *Runner, out: *std.Io.Writer.Allocating) !void {
-    out.clearRetainingCapacity();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"model/list\",\"params\":" ++
-        "{\"session\":\"s_1\"}}");
 }
 
 /// Models with no model in force over the published plugin set `registry`.
@@ -4595,16 +4209,9 @@ test "runner process: claude-code/<model> takes the claude-subscription provider
     const descriptor = models.descriptors[models.slot];
     try testing.expectEqualStrings("claude-subscription", descriptor.id);
     try testing.expectEqual(descriptor_module.Auth.subscription, descriptor.auth);
-    try testing.expectEqualStrings(ClaudeLogin.TOKEN_ENV, descriptor.key_env);
+    try testing.expectEqualStrings(CLAUDE_TOKEN_ENV, descriptor.key_env);
     try testing.expectEqualStrings("token-1", models.native.config.credential.secret);
     try testing.expectEqualStrings("opus", models.agent().stats().model);
-
-    try env.put(ClaudeLogin.TOKEN_ENV, "explicit-token");
-    var login = ClaudeLogin.init(testing.allocator, testing.io, &env);
-    models.claude_login = &login;
-    try models.agent().select_model("claude-code/sonnet");
-    try testing.expectEqualStrings("explicit-token", models.native.config.credential.secret);
-    try testing.expect(models.native.config.login == null);
 }
 
 test "runner process: claude-code native route: the session's provider is claude-subscription" {
@@ -7162,6 +6769,8 @@ fn run_policy_call(
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+    // Direct-call cases must reach policy dispatch, not the codemode-only guard.
+    if (!std.mem.eql(u8, call.name, "codemode")) try env.put("YMIR_TOOLS", "all");
 
     var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
         .descriptor = undefined,
@@ -7793,6 +7402,173 @@ test "runner process: project scripts with -c in their arguments run" {
     try testing.expectEqual(@as(usize, 0), script_run.audit.len);
 }
 
+test "bench request: codemode instructions and tools equal the capture" {
+    try expect_bench_request(.codemode, @embedFile("testdata/model_request/codemode.json.txt"));
+}
+
+test "bench request: all instructions and tools equal the capture" {
+    try expect_bench_request(.all, @embedFile("testdata/model_request/all.json.txt"));
+}
+
+fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, ".ymir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "Run the narrow check.\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/AGENTS.md",
+        .data = "Keep the change small.\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/main.lua",
+        .data = "local function twice(n) return n + n end\nreturn twice(2)\n",
+    });
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const store_path = try std.fs.path.join(arena, &.{ state, trust.STORE_FILE });
+    const checks = try std.fs.path.join(arena, &.{ state, "checks.json" });
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("YMIR_TOOLS", @tagName(mode));
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    const before = try workspace_trust_of(arena, io, &layout, &env, home, root);
+    try testing.expect(!before.trusted);
+    const denied = try tree_loads(arena, io, checks, root, root, home, before);
+    try testing.expectEqual(1, denied.instructions.len);
+    // The explicit grant that the private bench launcher records with --trust.
+    _ = try trust.trust(arena, io, store_path, root, 1);
+    const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
+    try testing.expect(answer.trusted);
+    const loads = try tree_loads(arena, io, checks, root, root, home, answer);
+    try testing.expectEqual(2, loads.instructions.len);
+
+    var clock: SystemClock = .init(io);
+    var stack = settings_layers.empty_stack();
+    const tools_mode = try settings_layers.tools_mode_of(
+        gpa,
+        &stack,
+        "openai/m",
+        env.get("YMIR_TOOLS") orelse "",
+    );
+    try testing.expectEqual(mode, tools_mode);
+    const policy: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
+    const loaded = try PolicyGate.load_settings(gpa, &stack, policy, .auto, .main, null);
+    var gate: PolicyGate = .init(gpa, io, loaded, .main, clock.clock());
+    defer gate.deinit();
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var harness: SessionTools = undefined;
+    try harness.start(gpa, io, clock.clock(), arena, .{
+        .tree_trusted = answer.trusted,
+        .root = root,
+        .home = home,
+        .temp = home,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &gate.policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ home, "spill" }),
+        .spill_run = 1,
+        .guard = guard,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit(gpa, io);
+    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness.harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ state, GRAMMARS_FOLDER }),
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = guard,
+        .profile = null,
+        .session = "s_request",
+    });
+    defer catalog.deinit();
+    const code_tooling = try catalog.tooling_block(arena, root);
+    try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
+
+    const fake = @import("../providers/fake.zig");
+    const response = "event: response.output_text.delta\ndata: " ++
+        "{\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n" ++
+        "event: response.completed\ndata: " ++
+        "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    const replies: []const fake.Reply = &.{.{ .recorded = response }};
+    var provider = try fake.Server.init(io, 0, replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    const descriptor: descriptor_module.Descriptor = .{
+        .id = "fixture",
+        .base_url = provider.url(&url),
+        .auth = .bearer,
+        .wire = .responses,
+    };
+    {
+        var native: Native = .init(gpa, io, clock.clock(), .{
+            .descriptor = &descriptor,
+            .credential = .{ .secret = "fixture-only" },
+            .model = "m",
+            .session = "s_request",
+            .parts = .{
+                .cwd = root,
+                .project_root = root,
+                .date = "2026-11-24",
+                .instructions = loads.instructions,
+            },
+            .keepwarm = false,
+            .tools_mode = tools_mode,
+        });
+        defer native.deinit();
+        native.tools = catalog.tools();
+        try native.set_tooling_block(code_tooling);
+        const agent = native.agent();
+        try agent.prompt(.{ .text = "Reply with Done." });
+        for (0..5000) |_| {
+            switch (agent.next() orelse return error.TestUnexpectedResult) {
+                .done => break,
+                .failure => return error.TestUnexpectedResult,
+                .pending => try io.sleep(.fromMilliseconds(1), .awake),
+                else => {},
+            }
+        } else return error.TestUnexpectedResult;
+    }
+    try serving.await(io);
+    try testing.expectEqual(1, provider.bodies.items.len);
+    const actual = provider.bodies.items[0];
+    const unwrapped = try std.mem.replaceOwned(u8, arena, capture, "\n", "");
+    const expected = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", home);
+    const Body = struct { instructions: []const u8 };
+    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    const want = try std.json.parseFromSliceLeaky(Body, arena, expected, options);
+    const got = try std.json.parseFromSliceLeaky(Body, arena, actual, options);
+    try testing.expectEqualStrings(want.instructions, got.instructions);
+    try testing.expectEqualStrings(try request_tools(expected), try request_tools(actual));
+}
+
+fn request_tools(body: []const u8) error{MissingTools}![]const u8 {
+    const key = "\"tools\":";
+    const start = (std.mem.find(u8, body, key) orelse return error.MissingTools) + key.len;
+    const end = std.mem.find(u8, body[start..], ",\"tool_choice\":") orelse
+        return error.MissingTools;
+    return body[start..][0..end];
+}
+
 test "runner process: an untrusted tree loads no instructions, project checks or notes and has one notice; trusted, today's loads" {
     // The trust store's owner checks have no Windows form.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
@@ -7829,6 +7605,7 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         user_checks,
         root,
         launch,
+        base,
         try trust.check(arena, testing.io, store_path, launch, ""),
     );
     var tail: std.Io.Writer.Allocating = .init(arena);
@@ -7856,6 +7633,7 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         user_checks,
         root,
         launch,
+        base,
         try trust.check(arena, testing.io, store_path, launch, ""),
     );
     tail.clearRetainingCapacity();
@@ -7865,8 +7643,10 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         .instructions = trusted.instructions,
         .untrusted_root = trusted.untrusted_root,
     });
-    // The launch folder's own file: the instructions of today.
-    try testing.expect(std.mem.find(u8, tail.written(), "NESTED-RULES-926") != null);
+    // The root file precedes the launch folder's own file.
+    const outer = std.mem.find(u8, tail.written(), "REPO-RULES-926").?;
+    const inner = std.mem.find(u8, tail.written(), "NESTED-RULES-926").?;
+    try testing.expect(outer < inner);
     try testing.expect(std.mem.find(u8, tail.written(), "<workspace_trust>") == null);
     try testing.expectEqual(@as(usize, 2), trusted.checks_files.len);
     try testing.expectEqualStrings(

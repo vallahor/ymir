@@ -23,6 +23,7 @@ const catalog_module = @import("../codemode/catalog.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const description = @import("../codemode/description.zig");
+const model_tools = @import("model_tools.zig");
 const InstallTools = @import("../syntax/install_tools.zig");
 const net = @import("../sandbox/net.zig");
 const tooling = @import("../codemode/tooling.zig");
@@ -489,6 +490,7 @@ const AgentTools = struct {
         .lane = lane,
         .run = run,
         .stream = stream,
+        .settle_stream = settle_stream,
         .folded = folded,
         .request = request,
     };
@@ -601,18 +603,24 @@ const AgentTools = struct {
         assert(agent_tools.mcp_count <= inner.len);
         const mcp_at = inner.len - agent_tools.mcp_count;
         const last = agent_tools.codemode.tools().schemas();
-        const room = @as(usize, prompt.PIN_TOOLS_MAX) -| (inner.len + last.len);
+        const base_count = inner.len + last.len + std.enums.values(model_tools.Extra).len;
+        const room = @as(usize, prompt.PIN_TOOLS_MAX) -| base_count;
         var out: std.ArrayList(types.ToolSchema) = try .initCapacity(
             arena,
-            inner.len + @min(entries.len, room) + last.len,
+            base_count + @min(entries.len, room),
         );
-        out.appendSliceAssumeCapacity(inner[0..mcp_at]);
+        assert(mcp_at <= prompt.PIN_TOOLS_MAX);
+        for (inner[0..mcp_at]) |schema| {
+            const kind = harness_catalog.kind_of(schema.name);
+            out.appendAssumeCapacity(if (kind) |value| model_tools.harness(value) else schema);
+        }
         if (agent_tools.bash_preferred) for (out.items) |*schema| {
             if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try arena.print(
                 "{s} {s}",
                 .{ schema.description, description.BASH_PREFERENCE },
             );
         };
+        out.appendAssumeCapacity(model_tools.extra(.scout));
         var plugin_tools: usize = 0;
         for (entries) |entry| {
             if (entry.descriptor != .tool) continue;
@@ -630,6 +638,8 @@ const AgentTools = struct {
         assert(last.len == 1);
         if (agent_tools.codemode_text.len > 0)
             out.items[out.items.len - 1].description = agent_tools.codemode_text;
+        out.appendAssumeCapacity(model_tools.extra(.check));
+        out.appendAssumeCapacity(model_tools.extra(.lsp));
         errdefer comptime unreachable;
         agent_tools.memory.deinit();
         agent_tools.memory = next;
@@ -669,6 +679,18 @@ const AgentTools = struct {
         if (std.meta.stringToEnum(OwnTool, call.name)) |own| switch (own) {
             .codemode => return agent_tools.codemode.tools().run(arena, call, stop),
         };
+        if (std.meta.stringToEnum(model_tools.Extra, call.name)) |kind| {
+            const catalog = agent_tools.codemode.catalog;
+            const id = catalog.start(@tagName(kind), call.args_json, false, stop) catch |err|
+                return .{ .text = @errorName(err), .is_error = true };
+            const result = catalog.wait(id, arena) catch |err|
+                return .{ .text = @errorName(err), .is_error = true };
+            return .{
+                .text = result.text,
+                .details = result.details_json,
+                .is_error = result.failed,
+            };
+        }
         if (agent_tools.host) |host| {
             // The agent's gate has checked the call as the action `mcp <plugin>/<tool>`.
             if (Registry.split_tool_name(call.name) != null) {
@@ -691,9 +713,20 @@ const AgentTools = struct {
     }
 
     /// Only codemode reads its arguments while they stream; it ignores other names.
-    fn stream(context: *anyopaque, call: tools_module.Call) void {
+    fn stream(context: *anyopaque, call: tools_module.Call) bool {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
-        agent_tools.codemode.tools().stream(call);
+        return agent_tools.codemode.tools().stream(call);
+    }
+
+    fn settle_stream(
+        context: *anyopaque,
+        arena: Allocator,
+        call: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+        accepted: bool,
+    ) ?tools_module.Result {
+        const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        return agent_tools.codemode.tools().settle_stream(arena, call, stop, accepted);
     }
 
     fn folded(context: *anyopaque) void {
@@ -1437,7 +1470,7 @@ test "session catalog: skill runs in codemode but is not a provider tool" {
     };
     var agent_tools: AgentTools = try .init(gpa, &inner, &codemode, null);
     defer agent_tools.deinit(gpa);
-    try testing.expectEqualStrings("codemode ", try schema_names(
+    try testing.expectEqualStrings("scout codemode check lsp ", try schema_names(
         arena,
         agent_tools.tools().schemas(),
     ));
@@ -1528,7 +1561,7 @@ test "session catalog: tool order: the codemode catalog lists harness, then plug
         "plugin__demo__fetch mcp__files__write mcp__web__fetch ", names.items);
 }
 
-test "session catalog: tool order: the model's tools are harness, then plugin, then MCP, then codemode" {
+test "session catalog: model tool order keeps plugin and MCP tools before codemode" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1561,8 +1594,11 @@ test "session catalog: tool order: the model's tools are harness, then plugin, t
     };
     var agent_tools: AgentTools = try .init(testing.allocator, &set, &codemode, host);
     defer agent_tools.deinit(testing.allocator);
-    try testing.expectEqualStrings("read plugin__demo__greet plugin__demo__write plugin__demo__f" ++
-        "etch mcp__notes__list codemode ", try schema_names(arena, agent_tools.tools().schemas()));
+    try testing.expectEqualStrings(
+        "read scout plugin__demo__greet plugin__demo__write plugin__demo__fetch " ++
+            "mcp__notes__list codemode check lsp ",
+        try schema_names(arena, agent_tools.tools().schemas()),
+    );
 }
 
 /// A host with the demo plugin installed, trusted, enabled and published.
@@ -1645,7 +1681,8 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     var agent_tools: AgentTools = try .init(testing.allocator, &no_mcp, &codemode, &host);
     defer agent_tools.deinit(testing.allocator);
     const tools = agent_tools.tools();
-    try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
+    const before = try schema_names(arena, tools.schemas());
+    try testing.expectEqualStrings("scout codemode check lsp ", before);
 
     // The reload that publishes the plugin adds its tools before codemode.
     try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
@@ -1653,7 +1690,7 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try host.set(arena, "demo", .enable, null);
     try host.reload(arena, null);
     try testing.expectEqualStrings(
-        "plugin__demo__greet plugin__demo__write plugin__demo__fetch codemode ",
+        "scout plugin__demo__greet plugin__demo__write plugin__demo__fetch codemode check lsp ",
         try schema_names(arena, tools.schemas()),
     );
 
@@ -1712,7 +1749,8 @@ test "session catalog: a direct plugin call joins the model's tools and passes t
     try testing.expect(revoked.is_error);
     try testing.expectEqualStrings("plugin tool is not active", revoked.text);
     try host.reload(arena, null);
-    try testing.expectEqualStrings("codemode ", try schema_names(arena, tools.schemas()));
+    const after = try schema_names(arena, tools.schemas());
+    try testing.expectEqualStrings("scout codemode check lsp ", after);
     const gone = tools.run(arena, greet, &stop);
     try testing.expect(gone.is_error);
     try testing.expectEqualStrings("plugin tool is not active", gone.text);
@@ -1753,14 +1791,15 @@ fn expect_described(options: description.Options, expected: []const u8) !void {
     defer agent_tools.deinit(testing.allocator);
     try testing.expectEqualStrings(
         AgentTool.DESCRIPTION,
-        agent_tools.tools().schemas()[1].description,
+        agent_tools.tools().schemas()[2].description,
     );
     try agent_tools.describe(with_lines);
     const sent = agent_tools.tools().schemas();
-    try testing.expectEqualStrings("bash codemode ", try schema_names(arena, sent));
-    try testing.expectEqualStrings(if (options.preferred) "Runs a command. " ++
-        description.BASH_PREFERENCE else "Runs a command.", sent[0].description);
-    try testing.expectEqualStrings(expected, sent[1].description);
+    try testing.expectEqualStrings("bash scout codemode check lsp ", try schema_names(arena, sent));
+    const bash = comptime model_tools.harness(.bash).description;
+    const bash_text = if (options.preferred) bash ++ " " ++ description.BASH_PREFERENCE else bash;
+    try testing.expectEqualStrings(bash_text, sent[0].description);
+    try testing.expectEqualStrings(expected, sent[2].description);
 }
 
 test "session catalog: the codemode description of the main form equals the testdata" {
@@ -1835,7 +1874,7 @@ test "session catalog: a settings change of the preference and a tooling change 
     agent_tools.set_preferred(false);
     try testing.expectEqualStrings(
         AgentTool.DESCRIPTION,
-        agent_tools.tools().schemas()[1].description,
+        agent_tools.tools().schemas()[2].description,
     );
     agent_tools.preferred_next.store(0, .release);
     try agent_tools.describe(.{ .form = .main, .tree_sitter = true });
@@ -1843,35 +1882,35 @@ test "session catalog: a settings change of the preference and a tooling change 
         "codemode in this project:\n  zig build check -> check{}\n  rg PATTERN src -> " ++
         "tools.grep{pattern=\"PATTERN\",path=\"src\"}", "");
     defer testing.allocator.free(without_lines);
-    try testing.expectEqualStrings(without_lines, agent_tools.tools().schemas()[1].description);
+    try testing.expectEqualStrings(without_lines, agent_tools.tools().schemas()[2].description);
     // The preference off: the next schema read drops the head and bash's line.
     agent_tools.set_preferred(false);
     var sent = agent_tools.tools().schemas();
-    try testing.expectEqualStrings("Runs a command.", sent[0].description);
+    try testing.expectEqualStrings(model_tools.harness(.bash).description, sent[0].description);
     try testing.expectEqualStrings(
         without_lines[std.mem.findScalar(u8, without_lines, '\n').? + 1 ..],
-        sent[1].description,
+        sent[2].description,
     );
     // On again: both come back.
     agent_tools.set_preferred(true);
     sent = agent_tools.tools().schemas();
-    try testing.expectEqualStrings("Runs a command. " ++
-        description.BASH_PREFERENCE, sent[0].description);
-    try testing.expectEqualStrings(without_lines, sent[1].description);
+    const bash = comptime model_tools.harness(.bash).description;
+    try testing.expectEqualStrings(bash ++ " " ++ description.BASH_PREFERENCE, sent[0].description);
+    try testing.expectEqualStrings(without_lines, sent[2].description);
     // The tooling: no grammar covers a type now, an LSP server does.
     try agent_tools.retool(true, false);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.find(u8, sent[1].description, description.TS_LINE) == null);
-    try testing.expect(std.mem.find(u8, sent[1].description, description.LSP_LINE) != null);
+    try testing.expect(std.mem.find(u8, sent[2].description, description.TS_LINE) == null);
+    try testing.expect(std.mem.find(u8, sent[2].description, description.LSP_LINE) != null);
     // The tools mode codemode: the head leaves out the direct-call clause; all brings it back.
     agent_tools.set_tools_only(true);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
+    try testing.expect(std.mem.startsWith(u8, sent[2].description, description.PREFERENCE_HEAD ++
         description.PREFERENCE_TAIL ++ "\n"));
-    try testing.expect(std.mem.find(u8, sent[1].description, description.DIRECT_CLAUSE) == null);
+    try testing.expect(std.mem.find(u8, sent[2].description, description.DIRECT_CLAUSE) == null);
     agent_tools.set_tools_only(false);
     sent = agent_tools.tools().schemas();
-    try testing.expect(std.mem.startsWith(u8, sent[1].description, description.PREFERENCE_HEAD ++
+    try testing.expect(std.mem.startsWith(u8, sent[2].description, description.PREFERENCE_HEAD ++
         description.DIRECT_CLAUSE));
 }
 

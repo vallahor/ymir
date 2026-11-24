@@ -172,17 +172,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
     fixture_options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
-    const provider_fixture = b.addLibrary(.{
-        .name = "provider_fixture",
-        .linkage = .dynamic,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("server/tests/provider_fixture.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "ymir_plugin_h", .module = plugin_header }},
-        }),
-    });
-    fixture_options.addOptionPath("provider_fixture", provider_fixture.getEmittedBin());
     const hello_c = b.addLibrary(.{
         .name = "hello_c",
         .linkage = .dynamic,
@@ -939,7 +928,6 @@ const FIXTURE_NAMES = [_][]const u8{
     "fake_mcp",
     "fake_claude",
     "custom_wire_native",
-    "provider_fixture",
     "hello_c",
     "fake_fff",
     "fake_rg",
@@ -962,6 +950,7 @@ const BuiltinGrammar = struct {
     src: []const u8,
     scanner: bool,
     local_highlights: ?[]const u8 = null,
+    local_root: ?[]const u8 = null,
 };
 
 /// The default highlight query: `queries/highlights.scm` of its package,
@@ -985,6 +974,18 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
     .{ .dependency = "grammar_php", .src = "php/src", .scanner = true },
     .{ .dependency = "grammar_zig", .src = "src", .scanner = false },
     .{ .dependency = "grammar_yaml", .src = "src", .scanner = true },
+    .{
+        .dependency = "grammar_javascript",
+        .src = "src",
+        .scanner = true,
+        .local_root = "server/vendor/tree_sitter/javascript",
+    },
+    .{
+        .dependency = "grammar_typescript",
+        .src = "typescript/src",
+        .scanner = true,
+        .local_root = "server/vendor/tree_sitter/typescript",
+    },
 };
 
 /// The tree-sitter runtime (`src/lib.c` of the published 0.27.1 crate, without
@@ -1006,21 +1007,24 @@ fn link_tree_sitter(
     for (modules) |module| module.linkLibrary(library);
     // One library per grammar: each one includes its own `tree_sitter/*.h` from its source folder.
     for (BUILTIN_GRAMMARS) |grammar| {
-        const source = b.dependency(grammar.dependency, .{});
+        const source = if (grammar.local_root) |root|
+            b.path(root)
+        else
+            b.dependency(grammar.dependency, .{}).path("");
         const grammar_library = c_library(b, target, grammar.dependency);
-        grammar_library.root_module.addIncludePath(source.path(grammar.src));
+        grammar_library.root_module.addIncludePath(source.path(b, grammar.src));
         grammar_library.root_module.addCSourceFile(.{
-            .file = source.path(b.fmt("{s}/parser.c", .{grammar.src})),
+            .file = source.path(b, b.fmt("{s}/parser.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
         if (grammar.scanner) grammar_library.root_module.addCSourceFile(.{
-            .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
+            .file = source.path(b, b.fmt("{s}/scanner.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
         const highlights = if (grammar.local_highlights) |path|
             b.path(path)
         else
-            source.path(HIGHLIGHTS_PATH);
+            source.path(b, HIGHLIGHTS_PATH);
         for (modules) |module| {
             module.linkLibrary(grammar_library);
             module.addAnonymousImport(b.fmt("{s}_highlights", .{grammar.dependency}), .{

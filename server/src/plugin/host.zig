@@ -1,7 +1,7 @@
 //! The plugins of one working tree: install, trust, enable, discovery, reload and calls.
 //!
-//! New native packages live in `<state>/plugins/native/<id>/`. Flat packages still load.
-//! Install copies a package and runs none of its code. The user's `plugins.db` (consent.zig)
+//! Packages live in the user's plugin folder (`<state>/plugins/<id>/`); install copies a
+//! package there and runs none of its code. Consent is the user's: `plugins.db` (consent.zig)
 //! keys it by the working-tree root and the plugin id. Trust names the fingerprint of the
 //! installed content (the manifest, the entry and the modules); enable needs the trust of the
 //! current content. Only trusted and enabled server plugins load.
@@ -27,7 +27,6 @@ const Plugin = @import("invoke.zig");
 const LuaPlugin = @import("lua_plugin.zig");
 const service_module = @import("service.zig");
 const Outcome = Plugin.Outcome;
-const provider_hook = @import("provider_hook.zig");
 
 gpa: Allocator,
 io: Io,
@@ -47,10 +46,7 @@ revoked: std.StaticBitSet(PLUGINS_MAX) = .empty,
 mutex: Io.Mutex = .init,
 
 pub const PLUGINS_FOLDER = "plugins";
-const NATIVE_FOLDER = "native";
 const PLUGINS_MAX = Registry.PLUGINS_MAX;
-const DIR_ENTRIES_MAX = PLUGINS_MAX * 8;
-const Location = enum { flat, native };
 /// The most bytes of one file of a package (a native library is the largest).
 pub const FILE_BYTES_MAX: u32 = 256 << 20;
 /// A fingerprint: the SHA-256 of the package content, in lower-case hex.
@@ -79,7 +75,6 @@ pub const Found = struct {
     enabled: bool = false,
     active: bool = false,
     config: []const u8 = "{}",
-    location: Location = .flat,
     /// Why the package cannot load ("" for none).
     @"error": []const u8 = "",
 
@@ -261,12 +256,6 @@ pub fn install(
         ),
     };
     const id = read.manifest.id;
-    if (std.mem.eql(u8, id, NATIVE_FOLDER)) return refuse(
-        InstallError,
-        diagnostics,
-        .{ .cause = "native is reserved for the native plugin folder" },
-        error.SourceRefused,
-    );
     Io.Dir.cwd().createDirPath(io, host.plugins_dir) catch return error.FolderMake;
     const stat = Io.Dir.cwd().statFile(
         io,
@@ -279,19 +268,12 @@ pub fn install(
         .{ .subject = host.plugins_dir },
         error.FolderNotFolder,
     );
-    var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .follow_symlinks = false }) catch
-        return error.FolderOpen;
+    var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{}) catch return error.FolderOpen;
     defer plugins.close(io);
-    var native = try open_native(plugins, io, read.manifest.runtime == .native);
-    defer if (native) |*folder| folder.close(io);
-    if (try has_entry(plugins, io, id)) return already_installed(diagnostics, id);
-    if (native) |folder| {
-        if (try has_entry(folder, io, id)) return already_installed(diagnostics, id);
-    }
-    const destination = switch (read.manifest.runtime) {
-        .native => native orelse return error.FolderOpen,
-        .lua => plugins,
-    };
+    // A missing id is the normal answer: only an existing entry refuses the install.
+    if (plugins.statFile(io, id, .{ .follow_symlinks = false })) |_| {
+        return refuse(InstallError, diagnostics, .{ .subject = id }, error.AlreadyInstalled);
+    } else |_| {}
     var tag: [8]u8 = undefined;
     io.random(&tag);
     for (&tag) |*c| c.* = 'a' + c.* % 26;
@@ -313,44 +295,7 @@ pub fn install(
             try copy_file(scratch, io, source_dir, stage_dir, module, diagnostics);
         }
     }
-    plugins.renamePreserve(stage, destination, id, io) catch |err| switch (err) {
-        error.PathAlreadyExists => return already_installed(diagnostics, id),
-        else => return error.PackagePublish,
-    };
-}
-
-fn already_installed(diagnostics: ?*Diagnostics, id: []const u8) InstallError {
-    return refuse(InstallError, diagnostics, .{ .subject = id }, error.AlreadyInstalled);
-}
-
-fn has_entry(dir: Io.Dir, io: Io, name: []const u8) InstallError!bool {
-    _ = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return error.FolderRead,
-    };
-    return true;
-}
-
-/// An existing flat package named `native` is not the split package folder.
-fn open_native(plugins: Io.Dir, io: Io, create: bool) InstallError!?Io.Dir {
-    if (create) plugins.createDir(io, NATIVE_FOLDER, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => return error.FolderMake,
-    };
-    var folder = plugins.openDir(io, NATIVE_FOLDER, .{
-        .iterate = true,
-        .follow_symlinks = false,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return error.FolderOpen,
-    };
-    errdefer folder.close(io);
-    if (try has_entry(folder, io, Package.MANIFEST_NAME)) {
-        if (create) return error.FolderNotFolder;
-        folder.close(io);
-        return null;
-    }
-    return folder;
+    plugins.rename(stage, plugins, id, io) catch return error.PackagePublish;
 }
 
 /// Trusts the installed content of `id`, enables it, or disables it for this root. Enable
@@ -412,8 +357,10 @@ fn policy_change(
                     .{ .cause = found.@"error" },
                     error.PluginUnusable,
                 );
-                const print = try host.fingerprint_of(scratch, found) orelse
-                    return error.ContentUnreadable;
+                const print = try host.fingerprint_of(
+                    scratch,
+                    id,
+                ) orelse return error.ContentUnreadable;
                 if (change == .trust) {
                     policy.trusted = try scratch.dupe(u8, &print);
                 } else {
@@ -438,17 +385,20 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
     var plugins = Io.Dir.cwd().openDir(
         io,
         host.plugins_dir,
-        .{ .iterate = true, .follow_symlinks = false },
+        .{ .iterate = true },
     ) catch return &.{};
     defer plugins.close(io);
-    var native = open_native(plugins, io, false) catch |err| {
-        std.log.debug("plugins: the native plugin folder does not open: {t}", .{err});
-        return &.{};
-    };
-    defer if (native) |*folder| folder.close(io);
     var ids: std.ArrayList([]const u8) = .empty;
-    try gather_ids(arena, io, plugins, native != null, &ids);
-    if (native) |folder| try gather_ids(arena, io, folder, false, &ids);
+    var it = plugins.iterate();
+    while (ids.items.len < PLUGINS_MAX) {
+        const entry = it.next(io) catch |err| {
+            std.log.debug("plugins: the plugin folder list stops: {t}", .{err});
+            break;
+        } orelse break;
+        // A link, a file and a stage are not packages.
+        if (entry.kind != .directory or !manifest_module.valid_id(entry.name)) continue;
+        try ids.append(arena, try arena.dupe(u8, entry.name));
+    }
     std.mem.sortUnstable([]const u8, ids.items, {}, less);
     const found = try arena.alloc(Found, ids.items.len);
     var db: ?sqlite.Db = null;
@@ -465,7 +415,7 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
     } else |_| {}
     defer if (db) |*open| open.close();
     for (ids.items, found) |id, *slot| {
-        slot.* = try host.find_at(arena, plugins, native, id);
+        slot.* = try host.find(arena, id);
         slot.active = host.active_index(id) != null;
         if (slot.@"error".len > 0) continue;
         if (store_error.len > 0) {
@@ -477,7 +427,7 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
             slot.@"error" = "the plugin consent store cannot be read";
             continue;
         };
-        const print = try host.fingerprint_of(arena, slot.*) orelse {
+        const print = try host.fingerprint_of(arena, id) orelse {
             slot.@"error" = "the package content cannot be read";
             continue;
         };
@@ -488,62 +438,15 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
     return found;
 }
 
-fn gather_ids(
-    arena: Allocator,
-    io: Io,
-    folder: Io.Dir,
-    skip_container: bool,
-    ids: *std.ArrayList([]const u8),
-) Allocator.Error!void {
-    var it = folder.iterate();
-    entries: for (0..DIR_ENTRIES_MAX) |_| {
-        if (ids.items.len >= PLUGINS_MAX) break;
-        const entry = it.next(io) catch |err| {
-            std.log.debug("plugins: the plugin folder list stops: {t}", .{err});
-            break;
-        } orelse break;
-        if (entry.kind != .directory or !manifest_module.valid_id(entry.name)) continue;
-        if (skip_container and std.mem.eql(u8, entry.name, NATIVE_FOLDER)) continue;
-        for (ids.items) |id| {
-            if (std.mem.eql(u8, id, entry.name)) continue :entries;
-        }
-        try ids.append(arena, try arena.dupe(u8, entry.name));
-    }
-}
-
 /// The installed package `id`: its manifest, or why it cannot load.
 fn find(host: *Host, arena: Allocator, id: []const u8) Allocator.Error!Found {
     const io = host.io;
-    var plugins = Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .follow_symlinks = false }) catch
-        return .{ .id = id, .@"error" = "the plugin is not installed" };
-    defer plugins.close(io);
-    var native = open_native(plugins, io, false) catch
-        return .{ .id = id, .@"error" = "the native plugin folder does not open" };
-    defer if (native) |*folder| folder.close(io);
-    return host.find_at(arena, plugins, native, id);
-}
-
-fn find_at(
-    host: *Host,
-    arena: Allocator,
-    plugins: Io.Dir,
-    native: ?Io.Dir,
-    id: []const u8,
-) Allocator.Error!Found {
-    const io = host.io;
-    const split = if (native) |folder| has_entry(folder, io, id) catch
-        return .{ .id = id, .@"error" = "the native plugin folder cannot be read" } else false;
-    const flat = if (native != null and std.mem.eql(u8, id, NATIVE_FOLDER)) false else has_entry(plugins, io, id) catch
-        return .{ .id = id, .@"error" = "the plugin folder cannot be read" };
-    if (split and flat) return .{ .id = id, .@"error" = "the plugin id has two packages" };
-    const location: Location = if (split) .native else .flat;
-    const parent = if (split) native.? else plugins;
-    var dir = parent.openDir(io, id, .{ .follow_symlinks = false }) catch return .{
+    const path = try std.fs.path.join(arena, &.{ host.plugins_dir, id });
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return .{
         .id = id,
-        .@"error" = "the plugin is not installed or its folder does not open",
+        .@"error" = "the plugin is not installed",
     };
     defer dir.close(io);
-    const path = try host.package_path(arena, id, location);
     const read = switch (try Package.read_manifest(arena, arena, io, dir, path)) {
         .manifest => |read| read,
         .refused => |why| return .{ .id = id, .@"error" = why },
@@ -554,12 +457,7 @@ fn find_at(
         .version = manifest.version,
         .runtime = manifest.runtime,
         .roles = manifest.roles,
-        .location = location,
     };
-    if (location == .native and manifest.runtime != .native) {
-        found.@"error" = "the native plugin folder accepts only native packages";
-        return found;
-    }
     if (!std.mem.eql(
         u8,
         manifest.id,
@@ -568,37 +466,11 @@ fn find_at(
     return found;
 }
 
-fn package_path(
-    host: *const Host,
-    arena: Allocator,
-    id: []const u8,
-    location: Location,
-) Allocator.Error![]const u8 {
-    return switch (location) {
-        .flat => std.fs.path.join(arena, &.{ host.plugins_dir, id }),
-        .native => std.fs.path.join(arena, &.{ host.plugins_dir, NATIVE_FOLDER, id }),
-    };
-}
-
-fn open_package(host: *const Host, found: Found) Io.Dir.OpenError!Io.Dir {
+/// The fingerprint of the installed content of `id`, or null when a file does not read.
+fn fingerprint_of(host: *Host, scratch: Allocator, id: []const u8) Allocator.Error!?Fingerprint {
     const io = host.io;
-    var root = try Io.Dir.cwd().openDir(io, host.plugins_dir, .{ .follow_symlinks = false });
-    defer root.close(io);
-    switch (found.location) {
-        .flat => return root.openDir(io, found.id, .{ .follow_symlinks = false }),
-        .native => {
-            var folder = try root.openDir(io, NATIVE_FOLDER, .{ .follow_symlinks = false });
-            defer folder.close(io);
-            return folder.openDir(io, found.id, .{ .follow_symlinks = false });
-        },
-    }
-}
-
-/// The fingerprint of a package, or null when a file does not read.
-fn fingerprint_of(host: *Host, scratch: Allocator, found: Found) Allocator.Error!?Fingerprint {
-    const io = host.io;
-    const path = try host.package_path(scratch, found.id, found.location);
-    var dir = host.open_package(found) catch return null;
+    const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, id });
+    var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
     defer dir.close(io);
     const read = switch (try Package.read_manifest(scratch, scratch, io, dir, path)) {
         .manifest => |read| read,
@@ -637,8 +509,8 @@ pub fn reload(
     const batches = try scratch.alloc(Registry.Batch, count);
     for (found) |item| {
         if (!item.selected()) continue;
-        const path = try host.package_path(scratch, item.id, item.location);
-        var dir = host.open_package(item) catch return refuse(
+        const path = try std.fs.path.join(scratch, &.{ host.plugins_dir, item.id });
+        var dir = Io.Dir.cwd().openDir(host.io, path, .{}) catch return refuse(
             ReloadError,
             diagnostics,
             .{ .subject = item.id },
@@ -714,214 +586,6 @@ pub fn inspect(host: *Host, arena: Allocator) Allocator.Error![]const u8 {
         .generation = host.registry.generation,
         .plugins = items,
     }, .{});
-}
-
-/// Called on the runner thread with an index from the current publication.
-pub fn provider_link(host: *Host, index: usize) provider_hook.Link {
-    return .{
-        .context = host,
-        .owner = .{
-            .entry = @fromBackingInt(@as(u32, @intCast(index))),
-            .generation = host.registry.generation,
-        },
-        .invoke_fn = invoke_provider,
-    };
-}
-
-fn invoke_provider(
-    context: *anyopaque,
-    arena: Allocator,
-    owner: provider_hook.Owner,
-    phase: provider_hook.Phase,
-    input: []const u8,
-) provider_hook.Error![]const u8 {
-    const host: *Host = @ptrCast(@alignCast(context));
-    if (!host.mutex.tryLock()) return error.ProviderHookRefused;
-    defer host.mutex.unlock(host.io);
-    const entry = host.provider_entry(owner) orelse return error.ProviderHookRefused;
-    const provider = entry.descriptor.provider;
-    const active = host.active_index(entry.plugin) orelse return error.ProviderHookRefused;
-    if (host.revoked.isSet(active)) return error.ProviderHookRefused;
-    const operation = switch (phase) {
-        .request, .response => operation: {
-            if (provider.hook != .response or provider.wire == .custom)
-                return error.ProviderHookRefused;
-            break :operation @tagName(phase);
-        },
-        .models_request, .models_response => operation: {
-            if (provider.models_origin == null or host.active[active].runtime != .native)
-                return error.ProviderHookRefused;
-            break :operation if (phase == .models_request) "models.request" else "models.response";
-        },
-    };
-    const name = try arena.print("provider.{s}.{s}", .{ provider.id, operation });
-    const outcome = try host.active[active].as_plugin().invoke(arena, name, input);
-    if (outcome.is_error or outcome.text.len > Plugin.PAYLOAD_BYTES_MAX)
-        return error.ProviderHookRefused;
-    return outcome.text;
-}
-
-pub fn provider_available(host: *Host, owner: provider_hook.Owner) bool {
-    if (!host.mutex.tryLock()) return false;
-    defer host.mutex.unlock(host.io);
-    const entry = host.provider_entry(owner) orelse return false;
-    const active = host.active_index(entry.plugin) orelse return false;
-    return !host.revoked.isSet(active);
-}
-
-fn provider_entry(host: *const Host, owner: provider_hook.Owner) ?Registry.Entry {
-    if (owner.generation != host.registry.generation) return null;
-    const index = @backingInt(owner.entry);
-    if (index >= host.registry.entries.len) return null;
-    const entry = host.registry.entries[index];
-    return if (entry.descriptor == .provider) entry else null;
-}
-
-pub const UsageEntry = enum(u32) { _ };
-pub const UsageOwner = struct { entry: UsageEntry, generation: u32 };
-pub const UsageSource = union(enum) { builtin, blocked, plugin: UsageOwner };
-pub const UsageError = error{Unavailable};
-pub const UsageCredentials = struct {
-    environment: service_module.Credentials,
-    claude_login: service_module.Credentials,
-};
-pub const UsageRequest = struct {
-    origin: []const u8,
-    path: []const u8,
-    credential: []const u8,
-    headers: []const service_module.Header = &.{},
-};
-pub const USAGE_PATH_BYTES_MAX = 2048;
-const UsagePhase = enum { request, response };
-const UsageOperation = struct { provider: descriptor_module.Provider, native: Plugin };
-
-/// Do not wait behind a tool or a reload. A published override does not fall back to the
-/// built-in account even when it is revoked or does not support usage.
-pub fn usage_source(
-    host: *Host,
-    id: []const u8,
-    credentials: UsageCredentials,
-) UsageSource {
-    if (!host.mutex.tryLock()) return .blocked;
-    defer host.mutex.unlock(host.io);
-    for (host.registry.entries, 0..) |entry, index| {
-        if (entry.descriptor != .provider) continue;
-        if (!std.mem.eql(u8, entry.descriptor.provider.id, id)) continue;
-        const owner: UsageOwner = .{
-            .entry = @fromBackingInt(@as(u32, @intCast(index))),
-            .generation = host.registry.generation,
-        };
-        const operation = host.usage_operation(owner) orelse return .blocked;
-        _ = usage_credential(operation.provider, credentials) orelse return .blocked;
-        return .{ .plugin = owner };
-    }
-    return .builtin;
-}
-
-/// Only the published, enabled native owner can construct the request. No registry or
-/// package memory is borrowed across HTTP, and no credential is an operation argument.
-pub fn construct_usage(
-    host: *Host,
-    arena: Allocator,
-    owner: UsageOwner,
-    credentials: UsageCredentials,
-) UsageError!UsageRequest {
-    if (!host.mutex.tryLock()) return error.Unavailable;
-    defer host.mutex.unlock(host.io);
-    const operation = host.usage_operation(owner) orelse return error.Unavailable;
-    const credential = usage_credential(operation.provider, credentials) orelse
-        return error.Unavailable;
-    const result = try invoke_usage(arena, operation, .request, "{\"version\":1}");
-    if (result.len > 2 * USAGE_PATH_BYTES_MAX + 128) return error.Unavailable;
-    const Request = struct { method: []const u8, path: []const u8 };
-    const request = std.json.parseFromSliceLeaky(Request, arena, result, .{}) catch
-        return error.Unavailable;
-    const method = std.meta.stringToEnum(enum { GET }, request.method) orelse
-        return error.Unavailable;
-    switch (method) {
-        .GET => {},
-    }
-    if (request.path.len > USAGE_PATH_BYTES_MAX) return error.Unavailable;
-    if (operation.provider.credential_strategy == .@"claude-subscription") {
-        if (!std.mem.eql(u8, request.path, "/api/oauth/usage")) return error.Unavailable;
-    }
-    service_module.check_path(request.path) catch return error.Unavailable;
-    return .{
-        .origin = arena.dupe(u8, operation.provider.usage_origin.?) catch
-            return error.Unavailable,
-        .path = request.path,
-        .credential = credential,
-        .headers = if (operation.provider.credential_strategy == .@"claude-subscription")
-            &.{.{ .name = "anthropic-beta", .value = "oauth-2025-04-20" }}
-        else
-            &.{},
-    };
-}
-
-/// Recheck the publication and consent before letting the owner see the HTTP response.
-pub fn map_usage(
-    host: *Host,
-    arena: Allocator,
-    owner: UsageOwner,
-    input: []const u8,
-) UsageError![]const u8 {
-    if (!host.mutex.tryLock()) return error.Unavailable;
-    defer host.mutex.unlock(host.io);
-    const operation = host.usage_operation(owner) orelse return error.Unavailable;
-    return invoke_usage(arena, operation, .response, input);
-}
-
-fn usage_operation(host: *Host, owner: UsageOwner) ?UsageOperation {
-    if (owner.generation != host.registry.generation) return null;
-    const index = @backingInt(owner.entry);
-    if (index >= host.registry.entries.len) return null;
-    const entry = host.registry.entries[index];
-    if (entry.descriptor != .provider) return null;
-    const provider = entry.descriptor.provider;
-    const origin = provider.usage_origin orelse return null;
-    if (provider.credential_strategy) |strategy| switch (strategy) {
-        .@"claude-subscription" => {
-            if (!std.mem.eql(u8, origin, "https://api.anthropic.com")) return null;
-        },
-        .@"chatgpt-oauth" => return null,
-    };
-    const active = host.active_index(entry.plugin) orelse return null;
-    if (host.revoked.isSet(active)) return null;
-    const package = &host.active[active];
-    return switch (package.runtime) {
-        .lua => null,
-        .native => |*native| .{ .provider = provider, .native = native.as_plugin() },
-    };
-}
-
-fn usage_credential(
-    provider: descriptor_module.Provider,
-    credentials: UsageCredentials,
-) ?[]const u8 {
-    // Only the host can resolve account usage credentials. Direct grants have no quota.
-    const secret = if (provider.credential_strategy) |strategy| switch (strategy) {
-        .@"claude-subscription" => credentials.claude_login.get("YMIR_CLAUDE_ACCESS_TOKEN"),
-        .@"chatgpt-oauth" => return null,
-    } else ordinary: {
-        if (!service_module.valid_key_env(provider.key_env)) return null;
-        break :ordinary credentials.environment.get(provider.key_env);
-    };
-    const value = secret orelse return null;
-    service_module.check_credential(value) catch return null;
-    return value;
-}
-
-fn invoke_usage(
-    arena: Allocator,
-    operation: UsageOperation,
-    phase: UsagePhase,
-    input: []const u8,
-) UsageError![]const u8 {
-    const name = arena.print("provider.{s}.usage.{t}", .{ operation.provider.id, phase }) catch
-        return error.Unavailable;
-    const outcome = operation.native.invoke(arena, name, input) catch return error.Unavailable;
-    if (outcome.is_error) return error.Unavailable;
-    return outcome.text;
 }
 
 pub const ToolCallOptions = struct {
@@ -1324,113 +988,6 @@ test "plugin host: install copies the package and enables nothing" {
     try host.install(fixture.arena(), try fixture.path("source"), null);
     try host.reload(fixture.arena(), null);
     try testing.expectEqual(@as(usize, 0), host.tool_entries().len);
-}
-
-const NATIVE_MANIFEST = "{\"id\":\"hello-c\",\"version\":\"1\",\"contract\":1,\"experimental\":true," ++
-    "\"runtime\":\"native\",\"entry\":\"plugin.so\",\"roles\":\"server\"}";
-
-fn write_native_fixture(fixture: *Fixture, folder: []const u8) !void {
-    const io = testing.io;
-    const dir = fixture.tmp.dir;
-    const arena = fixture.arena();
-    try dir.createDirPath(io, folder);
-    try dir.writeFile(io, .{
-        .sub_path = try arena.print("{s}/plugin.json", .{folder}),
-        .data = NATIVE_MANIFEST,
-    });
-    try Io.Dir.cwd().copyFile(
-        @import("test_options").hello_c,
-        dir,
-        try arena.print("{s}/plugin.so", .{folder}),
-        io,
-        .{},
-    );
-}
-
-test "plugin host: a new native install uses the split location and needs consent" {
-    try skip_on_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    var host = try fixture.host("/p");
-    defer host.deinit();
-    const arena = fixture.arena();
-    try write_native_fixture(&fixture, "source");
-    try host.install(arena, try fixture.path("source"), null);
-    try fixture.tmp.dir.access(testing.io, "state/plugins/native/hello-c/plugin.so", .{});
-    try testing.expectError(
-        error.FileNotFound,
-        fixture.tmp.dir.access(testing.io, "state/plugins/hello-c", .{}),
-    );
-    const found = try host.discover(arena);
-    try testing.expectEqual(1, found.len);
-    try testing.expectEqual(Location.native, found[0].location);
-    try testing.expect(!found[0].trusted);
-    try testing.expect(!found[0].enabled);
-    try host.reload(arena, null);
-    try testing.expectEqual(0, host.tool_entries().len);
-    try host.set(arena, "hello-c", .trust, null);
-    try host.set(arena, "hello-c", .enable, null);
-    try host.reload(arena, null);
-    const outcome = try host.call_tool(arena, "plugin__hello-c__greet", "{}", .{});
-    try testing.expect(!outcome.is_error);
-}
-
-test "plugin host: legacy native loads in place and a duplicate id cannot load" {
-    try skip_on_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    var host = try fixture.host("/p");
-    defer host.deinit();
-    const arena = fixture.arena();
-    try write_native_fixture(&fixture, "state/plugins/hello-c");
-    try host.set(arena, "hello-c", .trust, null);
-    try host.set(arena, "hello-c", .enable, null);
-    try host.reload(arena, null);
-    try testing.expectEqual(1, host.tool_entries().len);
-    try testing.expectError(
-        error.FileNotFound,
-        fixture.tmp.dir.access(testing.io, "state/plugins/native", .{}),
-    );
-    try write_native_fixture(&fixture, "source");
-    try testing.expectError(error.AlreadyInstalled, host.install(
-        arena,
-        try fixture.path("source"),
-        null,
-    ));
-    try write_native_fixture(&fixture, "state/plugins/native/hello-c");
-    const found = try host.discover(arena);
-    try testing.expectEqual(1, found.len);
-    try testing.expectEqualStrings("the plugin id has two packages", found[0].@"error");
-    try testing.expectError(error.PluginUnusable, host.set(arena, "hello-c", .trust, null));
-    try testing.expectError(error.PluginUnusable, host.set(arena, "hello-c", .enable, null));
-    try host.reload(arena, null);
-    try testing.expectEqual(0, host.tool_entries().len);
-}
-
-test "plugin host: a linked split folder cannot install or load native packages" {
-    try skip_on_windows();
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    var host = try fixture.host("/p");
-    defer host.deinit();
-    const io = testing.io;
-    const dir = fixture.tmp.dir;
-    const arena = fixture.arena();
-    try dir.createDirPath(io, "state/plugins");
-    try write_native_fixture(&fixture, "outside/hello-c");
-    try write_native_fixture(&fixture, "source");
-    try dir.symLink(io, "../../outside", "state/plugins/native", .{ .is_directory = true });
-    try testing.expectError(error.FolderOpen, host.install(
-        arena,
-        try fixture.path("source"),
-        null,
-    ));
-    try testing.expectError(error.PluginUnusable, host.set(arena, "hello-c", .trust, null));
-    try host.reload(arena, null);
-    try testing.expectEqual(0, host.tool_entries().len);
 }
 
 test "plugin host: an installed package is a copy in the plugin folder" {

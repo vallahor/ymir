@@ -48,7 +48,6 @@ pub fn codepoint(icon: Icon) u21 {
         .oct_search => 0xf103,
         .paperclip => 0xe12d,
         .pyramid => 0xe52c,
-        .diamond => 0xe2d2,
         .square => 0xe167,
         .square_pen => 0xe172,
         .terminal => 0xe181,

@@ -1,15 +1,18 @@
-# The runner normalizes a limited refresh to a stale snapshot, without raw errors.
-usage-host 1795435201000 "[\"x-ymir/usage\"]"
-usage-reply usage_data/usage_429_1.json
-move "=90%"
-wait "=Weekly limit"
-advance 1000
-usage-reply usage_data/usage_429_2.json
-expect "=Stale usage"
-expect "=90% used"
-expect "=updated 2 s ago"
-expect-not "=Usage unavailable"
+# A Claude plan's usage endpoint limiting reads (a local server answering 429 with Retry-After: 240, usage_429.sh):
+# the meters an earlier line brought (an answer's headers: "headers":true, an hour+ old so a read is due) stay, and the popover says so
+# in a faint note with the server's wait (Retry-After), not a red "refresh failed".
+wait "Send a prompt to start"
+agent {"type":"extension_ui_request","id":"u1","method":"setStatus","statusKey":"ymir-usage","statusText":"YMIR_USAGE_JSON:{\"provider\":\"anthropic\",\"at\":1000000000000,\"windows\":[{\"label\":\"5h\",\"pct\":13,\"resets_at\":0,\"mins\":300},{\"label\":\"wk\",\"pct\":41,\"resets_at\":0,\"mins\":10080}],\"stale\":false,\"error\":null,\"headers\":true}"}
+fake-model claude-code claude-opus-4
+wait "41%"
+move "41%"
+wait "Weekly limit"
+wait "limiting usage reads" 5000
+# the server's 240 s, not the 1 min backoff ("<1m")
+expect "Claude is limiting usage reads · retrying in 3m"
+expect-not "refresh failed"
+expect "13% used"
+shot build/headless-shots/usage_429-usage_429.png 0 600 900 300 scale 1
 move 10 10
-wait-gone "=Stale usage"
-expect "=90%"
+wait-gone "Weekly limit"
 quit
