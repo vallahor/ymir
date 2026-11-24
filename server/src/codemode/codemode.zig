@@ -3898,9 +3898,9 @@ fn has_exit(ev: *Eval, v: Value) bool {
 }
 
 /// A structured result: the details as a table, with `text`; its outcome fields (ok and the
-/// others) are read through a metatable, so a read of one marks the outcome read. A find or ls
-/// result also has the paths its text shows (`items`), their count (`shown`), `total` and
-/// `truncated`.
+/// others) are read through a metatable, so a read of one marks the outcome read. A symbol,
+/// outline or region read is its items, with no top-level text. A find or ls result also has
+/// the paths its text shows (`items`), their count (`shown`), `total` and `truncated`.
 fn structured_value(ev: *Eval, kept: ?recent_text.Tool, result: Result) LuaFailure!Value {
     var t: TableId = undefined;
     const decoded = if (result.details_json.len > 0) try json.decode(
@@ -3920,8 +3920,10 @@ fn structured_value(ev: *Eval, kept: ?recent_text.Tool, result: Result) LuaFailu
         try value.raw_set_str(&ev.o, ev.arena, t, field, NIL);
     }
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
+    const items = value.raw_get_str(&ev.o, t, "items").kind != .nil;
+    const items_read = kept == .read and items;
     if (kept == .find or kept == .ls) try add_path_list(ev, t, result.text);
-    if (value.raw_get_str(&ev.o, t, "text").kind == .nil) {
+    if (!items_read and value.raw_get_str(&ev.o, t, "text").kind == .nil) {
         try value.raw_set_str(
             &ev.o,
             ev.arena,
