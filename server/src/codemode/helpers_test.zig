@@ -57,6 +57,7 @@ const Rule = struct {
 
 const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
+    .{ .name = "read", .has = "\"[exit 0]\"", .text = "no such file", .failed = true },
     .{
         .name = "read",
         .has = "\"bin.dat\"",
@@ -794,6 +795,17 @@ test "codemode helpers: lines, read_json and jsonl read exact bytes" {
         .{
             .source = "return select(2, pcall(lines, 'missing'))",
             .text = "lines(missing): missing: no such file",
+        },
+        .{
+            .source = "return select(2, pcall(lines, '[exit 0]'))",
+            .text = "read_all([exit 0]): this is the last line of a tools.bash result " ++
+                "(its exit and time), not a path: skip lines that start with \"[exit \"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(jsonl, '[exit 0]'))",
+            .text = "jsonl([exit 0]): no such file",
+            .calls = "read {\"path\":\"[exit 0]\",\"raw\":true,\"offset\":1}\n",
         },
         .{
             .source = "return select(2, pcall(lines, 5))",

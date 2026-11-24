@@ -1405,9 +1405,9 @@ const Call = struct {
             ),
         };
         const path = try ev.arena.dupe(u8, value.as_str(&ev.o, path_value));
-        if (std.mem.startsWith(u8, path, "[exit ")) return c.fail(
-            try exit_line_text(ev.arena, path),
-        );
+        if (c.helper != .jsonl and std.mem.startsWith(u8, path, "[exit ")) {
+            return c.fail(try exit_line_text(ev.arena, path));
+        }
         return path;
     }
 
