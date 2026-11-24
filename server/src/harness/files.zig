@@ -98,6 +98,8 @@ pub const Context = struct {
     library_handle: ?Io.Dir = null,
     library_name: []const u8 = "",
     library_scope: ?LibraryRoots.ReadScope = null,
+    /// The tool that reads under the root: a grant card names it.
+    library_reader: LibraryRoots.ReadScope.Reader = .read,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
     grep_column: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an
@@ -436,7 +438,8 @@ fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8)
     const scope = context.library_scope orelse return;
     var scratch: std.heap.ArenaAllocator = .init(arena);
     defer scratch.deinit();
-    if ((try scope.check(scope.context, scratch.allocator(), path)).len > 0)
+    const reader = context.library_reader;
+    if ((try scope.tool_refusal(scratch.allocator(), reader, path)).len > 0)
         return error.AccessDenied;
 }
 

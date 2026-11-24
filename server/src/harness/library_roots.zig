@@ -219,6 +219,23 @@ pub const Snapshot = struct {
         return .{ .unknown = parts.name };
     }
 
+    /// The real path that `raw` under `root` names, where it leaves the root; "": none.
+    fn escape_target(
+        state: Snapshot,
+        arena: Allocator,
+        raw: []const u8,
+        root: Root,
+    ) Allocator.Error![]const u8 {
+        const parts = split(raw) orelse return "";
+        if (parts.relative.len > PATH_BYTES_MAX) return "";
+        if (std.mem.findScalar(u8, parts.relative, 0) != null) return "";
+        const full = try std.fs.path.resolve(arena, &.{ root.path, parts.relative });
+        return paths.real_path(arena, state.options.io, full) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => full,
+        };
+    }
+
     pub fn bash_path(
         state: Snapshot,
         arena: Allocator,
@@ -1284,6 +1301,9 @@ pub const Dispatch = struct {
     scope: ?ReadScope = null,
     problems: []const u8 = "",
     result: ?catalog.Result = null,
+    /// The real target of a read path that leaves its root; "": none. Its hard lock decides
+    /// before the refusal of the path, so a link into a secret names the secret.
+    escaped: []const u8 = "",
 
     pub fn with_problems(
         dispatch: Dispatch,
@@ -1340,6 +1360,9 @@ pub fn prepare(
         );
         if (resolved == .unknown or (resolved == .path and use != .write)) {
             if (dispatch.problems.len == 0) dispatch.problems = roots.take_problems(state);
+        }
+        if (resolved == .escape and (use == .read or use == .list)) {
+            dispatch.escaped = try state.escape_target(arena, value.string, resolved.escape);
         }
         if (try translate(arena, state, &dispatch.used, value, use, resolved)) |reason| {
             dispatch.result = try dispatch.with_problems(arena, .{

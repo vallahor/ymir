@@ -152,6 +152,17 @@ fn run_with(
         .{ .text = OUT_OF_MEMORY, .failed = true };
 }
 
+/// The path tool that reads under a library root: write, edit and bash never do.
+fn reader_of(kind: catalog.Kind) LibraryRoots.ReadScope.Reader {
+    return switch (kind) {
+        .read => .read,
+        .grep => .grep,
+        .find => .find,
+        .ls => .ls,
+        .write, .edit, .bash => unreachable,
+    };
+}
+
 fn run_prepared(
     harness: *Harness,
     arena: std.mem.Allocator,
@@ -171,7 +182,16 @@ fn run_prepared(
             .read, .grep, .find => .read,
             .bash => unreachable,
         });
-        if (dispatch.result) |result| return result;
+        if (dispatch.result) |result| {
+            if (dispatch.escaped.len > 0) if (dispatch.scope) |scope| {
+                const reason = try scope.tool_refusal(arena, reader_of(kind), dispatch.escaped);
+                if (reason.len > 0) return .{
+                    .text = try arena.print("Blocked by a hard lock: {s}", .{reason}),
+                    .failed = true,
+                };
+            };
+            return result;
+        }
         args.object = dispatch.request.object;
     };
     var scoped = harness.context;
@@ -181,6 +201,7 @@ fn run_prepared(
         scoped.library_root = root.path;
         scoped.library_name = root.name;
         scoped.library_scope = dispatch.scope;
+        scoped.library_reader = reader_of(kind);
         scoped.library_handle = confine.open_absolute_dir(scoped.io, root.path) catch |err| {
             const path = try arena.print("{s}:", .{root.name});
             return dispatch.with_problems(arena, try files.file_error(arena, path, switch (err) {
@@ -191,7 +212,7 @@ fn run_prepared(
         };
         const full = args.string("path") orelse unreachable;
         if (dispatch.scope) |scope| {
-            const reason = try scope.check(scope.context, arena, full);
+            const reason = try scope.tool_refusal(arena, reader_of(kind), full);
             if (reason.len > 0) return dispatch.with_problems(arena, .{
                 .text = try arena.print("Blocked by a hard lock: {s}", .{reason}),
                 .failed = true,

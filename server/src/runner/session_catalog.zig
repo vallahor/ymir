@@ -203,6 +203,7 @@ pub const SessionCatalog = struct {
         inputs.harness.library_roots.scope = if (inputs.policy) |gate| .{
             .context = gate,
             .check = library_read_refusal,
+            .tool_check = library_tool_refusal,
         } else null;
         session.scout = .{
             .library_roots = &inputs.harness.library_roots,
@@ -1101,8 +1102,18 @@ fn library_read_refusal(
     arena: Allocator,
     path: []const u8,
 ) Allocator.Error![]const u8 {
+    return library_tool_refusal(context, arena, .read, path);
+}
+
+/// `library_read_refusal` for a path tool's read: a grant card names that tool.
+fn library_tool_refusal(
+    context: *anyopaque,
+    arena: Allocator,
+    reader: @import("../harness/library_roots.zig").ReadScope.Reader,
+    path: []const u8,
+) Allocator.Error![]const u8 {
     const gate: *PolicyGate = @ptrCast(@alignCast(context));
-    const lock = try gate.library_read_refusal(arena, "read", path);
+    const lock = try gate.library_read_refusal(arena, @tagName(reader), path);
     if (lock.len > 0) return lock;
     if (try gate.allows_read(arena, path)) return "";
     return "the policy does not allow reads here";
@@ -1261,6 +1272,8 @@ const GrantProbe = struct {
     gate: *PolicyGate,
     cards: u32 = 0,
     path: []const u8 = "",
+    /// The tool the last card names.
+    tool: []const u8 = "",
     session: std.ArrayList([]const u8) = .empty,
     project: std.ArrayList([]const u8) = .empty,
 
@@ -1294,12 +1307,12 @@ const GrantProbe = struct {
         tool: []const u8,
         what: []const u8,
     ) Allocator.Error!@import("../platform/secrets.zig").Offered {
-        _ = tool;
         _ = what;
         const probe: *GrantProbe = @ptrCast(@alignCast(context));
         probe.cards += 1;
         _ = arena;
         probe.path = try probe.arena.dupe(u8, path);
+        probe.tool = try probe.arena.dupe(u8, tool);
         switch (probe.answer) {
             .deny => return .{ .granted = false, .note = "the user denied access to it" },
             .session => try probe.session.append(probe.arena, probe.path),
@@ -1430,12 +1443,15 @@ test "session catalog: a library root passes the locks of its real path, owner-o
         // The tool result is the refusal; the file bytes are not returned.
         try testing.expect(std.mem.find(u8, result.text, "_value") == null);
     }
-    // A symlink under a root that leaves it is refused before the locks.
+    // A symlink under a root that leads into ~/.ssh: the lock of its real path names the
+    // secret, before the refusal of a path that leaves the root.
     const escape = try catalog.wait(
         try catalog.start("read", "{\"path\":\"pub:keys/id_rsa\"}", false, &stop),
         arena,
     );
+    errdefer std.debug.print("escape: {s}\n", .{escape.text});
     try testing.expect(escape.failed);
+    try testing.expectEqualStrings("Blocked by a hard lock: reads ~/.ssh", escape.text);
     try testing.expect(std.mem.find(u8, escape.text, "key_value") == null);
     // A root in the session's secret set is refused, by its path.
     gate.resolver.secrets = .{ .items = &.{.{ .path = dep, .tree = true }} };
@@ -1463,6 +1479,7 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expect(std.mem.endsWith(u8, denied.text, " (the user denied access to it)"));
     try testing.expectEqual(1, probe.cards);
     try testing.expectEqualStrings(priv, probe.path);
+    try testing.expectEqualStrings("read", probe.tool);
     // A path tool's own call asks through the gate the same way.
     const absolute = try std.json.Stringify.valueAlloc(arena, .{
         .path = try std.fs.path.join(arena, &.{ priv, "b.txt" }),
@@ -1535,6 +1552,16 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expectEqual(4, probe.cards);
     try testing.expect(try gate.decide(token_call, .model) != .deny);
     try testing.expectEqual(4, probe.cards);
+    // A grep under the root: its card names grep, the tool that asks, not read.
+    const grep = try catalog.wait(
+        try catalog.start("grep", "{\"pattern\":\"value\",\"path\":\"priv:\"}", false, &stop),
+        arena,
+    );
+    errdefer std.debug.print("grep: {s}\n", .{grep.text});
+    try testing.expect(grep.failed);
+    try testing.expectEqual(5, probe.cards);
+    try testing.expectEqualStrings(priv, probe.path);
+    try testing.expectEqualStrings("grep", probe.tool);
 }
 
 test "session catalog: rooted Scout handles use the receiver's current read policy" {
