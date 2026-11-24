@@ -144,6 +144,48 @@ pub const Call = struct {
     }
 };
 
+test "bash tool status: poll sends only a changed first line, at most 2048 bytes each 200 ms" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var call = try Call.open(arena, io, base);
+    defer call.close(io);
+    try testing.expect(call.path.len > 0);
+    const Seen = struct {
+        count: u32 = 0,
+        len: usize = 0,
+        bytes: [LINE_MAX]u8 = undefined,
+
+        fn receive(context: *anyopaque, line: []const u8) void {
+            const seen: *@This() = @ptrCast(@alignCast(context));
+            @memcpy(seen.bytes[0..line.len], line);
+            seen.len = line.len;
+            seen.count += 1;
+        }
+    };
+    var seen: Seen = .{};
+    const observer: Observer = .{ .context = &seen, .publish = Seen.receive };
+    try Dir.cwd().writeFile(io, .{ .sub_path = call.path, .data = "  first\nsecond\n" });
+    call.poll(io, 0, observer);
+    try testing.expectEqualStrings("first", seen.bytes[0..seen.len]);
+    call.poll(io, PERIOD_NS, observer);
+    try testing.expectEqual(1, seen.count);
+    try Dir.cwd().writeFile(io, .{ .sub_path = call.path, .data = " \t\r\n" });
+    call.poll(io, 2 * PERIOD_NS, observer);
+    const long: [LINE_MAX + 1]u8 = @splat('x');
+    try Dir.cwd().writeFile(io, .{ .sub_path = call.path, .data = &long });
+    call.poll(io, 3 * PERIOD_NS - 1, observer);
+    try testing.expectEqual(1, seen.count);
+    call.poll(io, 3 * PERIOD_NS, observer);
+    try testing.expectEqual(2, seen.count);
+    try testing.expectEqualStrings(long[0..LINE_MAX], seen.bytes[0..seen.len]);
+}
+
 test "bash tool status: sweep removes only private directories of dead owners" {
     if (WINDOWS) return error.SkipZigTest;
     const testing = std.testing;
