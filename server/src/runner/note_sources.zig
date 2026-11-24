@@ -15,6 +15,7 @@ const sqlite = @import("../store/sqlite.zig");
 const worker_db = @import("../workers/db.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
+const notice = @import("../agent/notice.zig");
 
 project_hints: project_notes.Source,
 lesson_hints: Hints,
@@ -37,6 +38,7 @@ pub const Focus = struct {
 /// The workers' rows of an agent with coordination: project.db, planner.db and its push state.
 pub const Workers = struct {
     gpa: Allocator,
+    io: std.Io,
     clock: Clock,
     db: sqlite.Db,
     planner_db: sqlite.Db,
@@ -44,6 +46,7 @@ pub const Workers = struct {
 
     pub fn init(
         gpa: Allocator,
+        io: std.Io,
         clock: Clock,
         db: sqlite.Db,
         planner_db: sqlite.Db,
@@ -51,6 +54,7 @@ pub const Workers = struct {
     ) Workers {
         return .{
             .gpa = gpa,
+            .io = io,
             .clock = clock,
             .db = db,
             .planner_db = planner_db,
@@ -67,6 +71,7 @@ const VTABLE: notes.Sources.VTable = .{
     .status = status,
     .focus = focus_note,
     .take_steers = take_steers,
+    .take_mail = take_mail,
     .fold_anchor = fold_anchor,
 };
 
@@ -135,6 +140,81 @@ fn take_steers(context: *anyopaque, arena: Allocator) Allocator.Error![]const []
     return texts;
 }
 
+/// The most mail one delivery takes.
+const MAIL_MAX = 64;
+/// The longest oracle handler id that `take_mail` reads.
+const HANDLER_BYTES_MAX = 128;
+
+/// A failed read leaves the mail unread for the next request.
+fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    const workers = if (from(context).workers) |*workers| workers else return "";
+    var handler_buffer: [HANDLER_BYTES_MAX]u8 = undefined;
+    const me = workers.push.me;
+    const handler = worker_db.oracle_handler(workers.db, &handler_buffer, me) catch |err| {
+        std.log.warn("the mail was not read: {t}", .{err});
+        return "";
+    };
+    // An open oracle answers the calls: the mail waits for the end of its cycle.
+    if (handler) |id| if (id.len > 0) return "";
+    const mails = worker_db.mail_take(workers.db, arena, me, MAIL_MAX) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |other| {
+                std.log.warn("the mail was not read: {t}", .{other});
+                return "";
+            },
+        };
+    return mail_delivery(arena, workers.io, mails);
+}
+
+/// One delivery of mail as the model reads it, "\n\n" between the mails: the host's own
+/// notices as they are, other mail under its `#ID from SENDER` head. When a mail holds
+/// notice-like text that the host did not write, the head line of each host notice gets a
+/// nonce and the intro line ends the text. "" when there is no mail.
+pub fn mail_delivery(
+    arena: Allocator,
+    io: std.Io,
+    mails: []const worker_db.Mail,
+) Allocator.Error![]const u8 {
+    if (mails.len == 0) return "";
+    var quoted = false;
+    for (mails) |*mail| {
+        const body = if (own_mail(mail)) after_head(mail.text) else mail.text;
+        if (notice.like(body)) quoted = true;
+    }
+    var nonce_buffer: [notice.NONCE_LEN]u8 = undefined;
+    const nonce = if (quoted) notice.make(io, &nonce_buffer) else "";
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    for (mails, 0..) |*mail, index| {
+        if (index > 0) w.writeAll("\n\n") catch return error.OutOfMemory;
+        if (!own_mail(mail)) {
+            mail.write_prompt(w) catch return error.OutOfMemory;
+        } else if (quoted) {
+            const head_end = mail.text.len - after_head(mail.text).len;
+            const head = std.mem.trimEnd(u8, mail.text[0..head_end], "\n");
+            w.writeAll(try notice.tag(arena, head, nonce)) catch return error.OutOfMemory;
+            w.writeAll(mail.text[head.len..]) catch return error.OutOfMemory;
+        } else {
+            w.writeAll(mail.text) catch return error.OutOfMemory;
+        }
+    }
+    if (quoted) {
+        w.print("\n\n{s}", .{try notice.intro(arena, nonce)}) catch return error.OutOfMemory;
+    }
+    return text.written();
+}
+
+fn own_mail(mail: *const worker_db.Mail) bool {
+    return std.mem.eql(u8, mail.sender, worker_db.SENDER_YMIR);
+}
+
+/// The text after the first line; "" when there is one line.
+fn after_head(text: []const u8) []const u8 {
+    const end = std.mem.findScalar(u8, text, '\n') orelse return "";
+    return text[end + 1 ..];
+}
+
 fn fold_anchor(context: *anyopaque) []const u8 {
     const focus = if (from(context).focus) |*focus| focus else return "";
     return focus.state.anchor;
@@ -185,7 +265,14 @@ test "note sources: with workers the sleep hint counts the live children and the
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "/nowhere" },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
-        .workers = .init(testing.allocator, clock.clock(), db, planner_db, "sup:s_1"),
+        .workers = .init(
+            testing.allocator,
+            testing.io,
+            clock.clock(),
+            db,
+            planner_db,
+            "sup:s_1",
+        ),
     };
     defer note_sources.deinit();
     const agent_sources = note_sources.sources();

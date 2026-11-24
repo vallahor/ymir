@@ -948,6 +948,7 @@ pub fn run(
     defer note_sources.deinit();
     if (coordinated) note_sources.workers = .init(
         gpa,
+        io,
         system_clock.clock(),
         coordination.db,
         coordination.planner_db,

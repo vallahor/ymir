@@ -49,6 +49,7 @@ const Host = @import("../plugin/host.zig");
 const limit_module = @import("../workers/limit.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
 const worker_db = @import("../workers/db.zig");
+const NoteSources = @import("note_sources.zig");
 const Continuation = @import("continuation.zig");
 const oracle_module = @import("../workers/oracle.zig");
 const oracle_seed = @import("oracle_seed.zig");
@@ -1312,15 +1313,12 @@ pub fn mail_watch(runner: *Runner) !void {
     };
     defer worker_db.Mail.free_all(runner.gpa, mails);
     if (mails.len == 0) return;
-    var text: std.Io.Writer.Allocating = .init(runner.gpa);
-    defer text.deinit();
-    for (mails, 0..) |*mail, index| {
-        if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
-        mail.write_prompt(&text.writer) catch return error.OutOfMemory;
-    }
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const text = try NoteSources.mail_delivery(arena_state.allocator(), runner.io, mails);
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
-    try runner.begin_turn(user_id, .{ .text = text.written() }, .steer, LOCAL_AUTHOR);
+    try runner.begin_turn(user_id, .{ .text = text }, .steer, LOCAL_AUTHOR);
 }
 
 /// The running turn has output to pull: call `step`. An open approval waits for its answer.

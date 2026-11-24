@@ -1414,6 +1414,7 @@ fn turn(native: *Native) TurnError!TurnResult {
         if (native.stopped()) return .ended;
         try native.take_steers();
         _ = try native.take_supervisor_steers();
+        try native.take_mail();
         if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
         // Steers admitted during the fold stay queued for the following step.
@@ -1467,6 +1468,16 @@ fn turn(native: *Native) TurnError!TurnResult {
     }
     try native.push_text(.failure, "the turn reached its step limit");
     return .ended;
+}
+
+/// The unread mail joins as one user message before each request, as a worker's end notice
+/// reaches its busy parent. After the last answer the runner's mail watch takes it.
+fn take_mail(native: *Native) TurnError!void {
+    var scratch: std.heap.ArenaAllocator = .init(native.gpa);
+    defer scratch.deinit();
+    const sources = native.notes;
+    const text = try sources.vtable.take_mail(sources.context, scratch.allocator());
+    if (text.len > 0) try native.append_user_text(text);
 }
 
 fn take_supervisor_steers(native: *Native) TurnError!bool {

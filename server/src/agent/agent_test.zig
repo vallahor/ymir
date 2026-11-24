@@ -426,7 +426,7 @@ test "running worker steer reaches the next provider request" {
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
+        .workers = .init(gpa, io, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
         .focus = .{
             .state = .init(gpa, .worker, clock.clock().wall_ms()),
             .clock = clock.clock(),
@@ -458,6 +458,95 @@ test "running worker steer reaches the next provider request" {
     try testing.expect(std.mem.find(u8, h.server.bodies.items[1], steer) != null);
     try testing.expectEqualStrings("Switch to src/next.zig", sources.focus.?.state.anchor);
     try testing.expectEqual(0, try worker_db.mail_unread(sender.db, "yw_steer"));
+}
+
+/// A tool whose run mails the parent `sup:s_1` the host's end notices of its worker.
+const EndNoticeTool = struct {
+    db: @import("../workers/db.zig").Db,
+
+    fn run(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        _: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const worker_db = @import("../workers/db.zig");
+        const self: *EndNoticeTool = @ptrCast(@alignCast(context));
+        for ([_][]const u8{ NO_REPORT_NOTICE, COMPLETED_NOTICE }) |text| {
+            _ = worker_db.mail_send(
+                self.db,
+                .{ .sender = "ymir", .recipient = "sup:s_1", .text = text },
+                10_000,
+            ) catch return .{ .text = "could not mail", .is_error = true };
+        }
+        return .{ .text = "waited" };
+    }
+};
+
+// The two end notices of a fake-provider capture of a worker that ended without report{}
+// (a0301b53d), its run id replaced.
+const NO_REPORT_NOTICE = "[ymir_worker no_report] **worker** (runId `yw_1`) report file\n\n" ++
+    "Status: queued: report_nudge\nIts turn ended without report{}; the host asked it once to " ++
+    "call report{}. Next: wait for its end (it comes next), or steer or cancel it.\n\n" ++
+    "Last text:\nDone.";
+const COMPLETED_NOTICE = "[ymir_worker completed] **worker** (runId `yw_1`, exit 0) report " ++
+    "file · attempt 2\nUsage: 2 turns, 22 tokens, 0 s active; answer cost own: cost unknown; " ++
+    "subtree: cost unknown (excludes summaries and keepwarm)\n\nStatus: idle: no_report " ++
+    "(nudged once)\nNext: read its answer; resume it with text that asks for report{}, or " ++
+    "accept the answer\n\nDone.\n\nDone.";
+
+test "agent mail: a worker's end notices reach the busy parent's next request as one message" {
+    const Coordination = @import("../runner/coordination.zig");
+    const NoteSources = @import("../runner/note_sources.zig");
+    const worker_db = @import("../workers/db.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var clock: FakeClock = .{ .wall = 10_000 };
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var parent: Coordination = undefined;
+    try parent.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer parent.deinit();
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
+        .workers = .init(gpa, io, clock.clock(), parent.db, parent.planner_db, "sup:s_1"),
+    };
+    defer sources.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: EndNoticeTool = .{ .db = parent.db };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = EndNoticeTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "PARITY-GO" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "PARITY-GO",
+        try last_user_text(arena, h.server.bodies.items[0]),
+    );
+    try testing.expectEqualStrings(
+        NO_REPORT_NOTICE ++ "\n\n" ++ COMPLETED_NOTICE,
+        try last_user_text(arena, h.server.bodies.items[1]),
+    );
+    try testing.expectEqual(0, try worker_db.mail_unread(parent.db, "sup:s_1"));
 }
 
 const TWO_CALLS =
