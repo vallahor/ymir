@@ -2061,14 +2061,14 @@ pub const App = struct {
         ctx: *Context,
         page: ?@import("settings_index.zig").Page,
     ) void {
-        if (app.active_worker_tab() != null) {
+        if (app.current() == null or app.active_worker_tab() != null) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
             if (page) |target| {
                 app.settings_window.open_page(target);
             } else app.settings_window.open();
-            if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
+            if (!app.palette.loaded) app.ask(.palette_load);
             ctx.focus = .none;
         }
         ctx.refresh(@src());
