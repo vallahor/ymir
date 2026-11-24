@@ -1599,7 +1599,11 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
 
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
     try fixture.expect_run("yw_missing", "deleted", "", "");
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · done\n" ++
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · worker · done · done: answered · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "worktree: none (worktree=false), works in \n" ++
+        "branch: (deleted) · base main · merged into base: unknown\n" ++
         "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
 }
