@@ -261,6 +261,7 @@ pub fn run(
         .ready_context = &ready,
         .worker_exe = exe,
         .worker_env = env.items,
+        .state_dir = starter.state,
     });
 }
 

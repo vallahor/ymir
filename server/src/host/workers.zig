@@ -946,7 +946,8 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
 }
 
 /// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
-/// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment.
+/// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment, and
+/// `YMIR_STATE_DIR` when the host's `--state` named the state root.
 fn start_options(
     arena: std.mem.Allocator,
     h: *Host,
@@ -973,10 +974,15 @@ fn start_options(
     });
     if (run.model.len > 0) try argv.appendSlice(arena, &.{ "--model", run.model });
     var env: std.ArrayList([]const u8) = .empty;
+    const state_dir = h.config.state_dir;
     for (h.config.worker_env) |entry| {
         if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or
             std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
+        if (state_dir.len > 0 and std.mem.startsWith(u8, entry, paths.STATE_ENV ++ "=")) continue;
         try env.append(arena, entry);
+    }
+    if (state_dir.len > 0) {
+        try env.append(arena, try arena.print("{s}={s}", .{ paths.STATE_ENV, state_dir }));
     }
     try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
     const state = try paths.project_file(arena, .native, root, .state);

@@ -965,7 +965,12 @@ test "host workers: tools.worker_start inherits the one-shot model override" {
     try expect_worker_model(.one_shot);
 }
 
-const WorkerModelInput = enum { session_file, one_shot };
+test "host workers: a host with --state and no YMIR_STATE_DIR gives its worker that state root" {
+    try expect_worker_model(.state_flag);
+}
+
+/// state_flag: as session_file, but the state root comes from the host's `--state` only.
+const WorkerModelInput = enum { session_file, one_shot, state_flag };
 
 const WorkerModelError = @import("safe_root").Error || project.Error || paths.Error ||
     session_module.OpenError || @import("../store/store.zig").OpenError ||
@@ -977,6 +982,8 @@ const WorkerModelError = @import("safe_root").Error || project.Error || paths.Er
     error{
         SkipZigTest,
         TestExpectedEqual,
+        TestExpectedError,
+        TestUnexpectedError,
         TestUnexpectedResult,
         Timeout,
         Closed,
@@ -1029,7 +1036,9 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{parent_folder}),
         .data = switch (input) {
-            .session_file => "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
+            .session_file,
+            .state_flag,
+            => "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
             .one_shot => "{\"thinking\":\"high\"}",
         },
     });
@@ -1052,7 +1061,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const replies = [_]fake.Reply{
         .{ .script = .{
             .tool = switch (input) {
-                .session_file => script,
+                .session_file, .state_flag => script,
                 .one_shot => direct_script,
             },
             .tool_name = "codemode",
@@ -1067,10 +1076,13 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url: [64]u8 = undefined;
     const endpoint = provider.url(&url);
+    const state_env: []const []const u8 = switch (input) {
+        .session_file, .one_shot => &.{try arena.print("YMIR_STATE_DIR={s}", .{state})},
+        .state_flag => &.{},
+    };
     const base_env: []const []const u8 = &.{
         try arena.print("HOME={s}", .{home}),
         try arena.print("TMPDIR={s}", .{temp}),
-        try arena.print("YMIR_STATE_DIR={s}", .{state}),
         try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
         try arena.print("YMIR_RUN_STATS={s}", .{stats_path}),
         try arena.print("YMIR_PROVIDER_LOOPBACK_URL={s}", .{endpoint}),
@@ -1083,10 +1095,10 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         "PATH=/usr/bin:/bin",
     };
     const extra_env: []const []const u8 = switch (input) {
-        .session_file => &.{ "YMIR_TOOLS=all", "YMIR_MODEL=fake/m-default" },
+        .session_file, .state_flag => &.{ "YMIR_TOOLS=all", "YMIR_MODEL=fake/m-default" },
         .one_shot => &.{"YMIR_TOOLS=codemode"},
     };
-    const env = try std.mem.concat(arena, []const u8, &.{ base_env, extra_env });
+    const env = try std.mem.concat(arena, []const u8, &.{ state_env, base_env, extra_env });
     var starter: @import("runners.zig").ProcessStarter = .{
         .exe = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
         .log_dir = root,
@@ -1102,6 +1114,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         .starter = starter.starter(),
         .worker_exe = starter.exe,
         .worker_env = env,
+        .state_dir = if (input == .state_flag) state else "",
         .clock = clock.clock(),
         .build = "test",
         .ready = Ready.on_ready,
@@ -1162,6 +1175,9 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
     const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     try expect_worker_model_stats(arena, stats_path, parent_db, worker_db);
+    // No runner fell back to the home's state root.
+    const home_state = try arena.print("{s}/.ymir", .{home});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, home_state, .{}));
 }
 
 fn expect_worker_model_stats(
