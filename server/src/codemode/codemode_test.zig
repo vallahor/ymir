@@ -506,12 +506,12 @@ test "codemode: the script library's fs.zip is not there" {
 test "codemode: discovery follows the helper binding in the tools table" {
     var r: Run = .init();
     defer r.deinit();
-    // No check tool: tools.check is the helper. A catalog wait does not hide tools.wait.
+    // No check tool: tools.check is the helper. A catalog wait does not hide the wait helper.
     const catalog = Fake.TOOLS ++ [_]Tool{
         .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
     };
     r.fake.tools = &catalog;
-    try r.go("return tostring(tools.check == check and tools.wait == wait)", r.opts());
+    try r.go("return tostring(tools.check == check and tools.read_mail == tools.wait)", r.opts());
     try testing.expectEqualStrings("true", r.result.text);
     try r.go("return signature('tools.check')", r.opts());
     try testing.expectEqualStrings(
