@@ -132,6 +132,14 @@ pub const Gate = struct {
         name: []const u8,
         args_json: []const u8,
     ) Allocator.Error![]const u8,
+    /// Sees each ended call's text: a bash result with the sandbox hint gets its audit row.
+    /// Null: none.
+    ended: ?*const fn (
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        text: []const u8,
+    ) void = null,
 };
 
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
@@ -2386,6 +2394,9 @@ fn record_nested(
         result.details_json,
         result.failed,
     );
+    if (runner.options.gate) |gate| {
+        if (gate.ended) |ended| ended(gate.context, name, args_json, result.text);
+    }
     const result_bytes = result.text.len + result.details_json.len;
     runner.largest_result_bytes = @max(runner.largest_result_bytes, result_bytes);
     if (runner.stop == null and result_bytes > runner.options.job_bytes) {

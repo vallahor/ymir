@@ -3474,6 +3474,10 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
+        native.gate.sandbox_refused(
+            .{ .id = call.id, .name = call.name, .args = call.args_json },
+            slot.result.text,
+        );
     }
 }
 

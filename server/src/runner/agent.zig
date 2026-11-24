@@ -16,6 +16,7 @@ const payload_module = @import("../agent/payload.zig");
 const provider_types = @import("../providers/types.zig");
 const rewind_module = @import("../agent/rewind.zig");
 const catalog_module = @import("../codemode/catalog.zig");
+const guard = @import("../sandbox/guard.zig");
 
 pub const Notice = struct {
     text: []const u8,
@@ -471,6 +472,8 @@ pub const Gate = struct {
     codemode_stream: bool = false,
     /// Checks without an approval request or an audit row.
     preview_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) bool = null,
+    /// Writes the audit row of a call that the OS sandbox refused. Null: no row.
+    sandbox_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) void = null,
 
     pub fn allows_codemode_stream(gate: Gate) bool {
         return gate.check_fn == null or gate.codemode_stream;
@@ -530,6 +533,14 @@ pub const Gate = struct {
 
     pub fn settle(gate: Gate, arena: std.mem.Allocator, pending: *anyopaque) GateResult {
         return gate.settle_fn.?(gate.context, arena, pending);
+    }
+
+    /// A result with the sandbox hint: the OS sandbox refused the call, so the audit log gets
+    /// its row. A direct call and a script's call both come here.
+    pub fn sandbox_refused(gate: Gate, call: ToolCall, text: []const u8) void {
+        const sandbox_fn = gate.sandbox_fn orelse return;
+        if (std.mem.find(u8, text, guard.HINT) == null) return;
+        sandbox_fn(gate.context, call);
     }
 };
 
