@@ -58,6 +58,7 @@ pub const Output = union(enum) {
     pending,
     /// A tool call starts; the texts are valid until the next call.
     tool_start: ToolStart,
+    tool_status: struct { call_id: []const u8, text: []const u8 },
     /// A tool call ends; the texts are valid until the next call.
     tool_end: ToolEnd,
     /// The model request failed after the retries: the turn ends failed with this text. The

@@ -374,6 +374,7 @@ const Kind = enum {
     delta,
     message_end,
     tool_start,
+    tool_status,
     tool_end,
     approval,
     failure,
@@ -453,6 +454,7 @@ const Item = struct {
                 .parent = item.d,
                 .pending = item.flag,
             } },
+            .tool_status => .{ .tool_status = .{ .call_id = item.a, .text = item.b } },
             .tool_end => .{ .tool_end = .{
                 .call_id = item.a,
                 .output = item.b,
@@ -3261,6 +3263,25 @@ const ScriptCalls = struct {
     }
 };
 
+const ToolStatus = struct {
+    native: *Native,
+    call_id: []const u8,
+
+    fn publish(context: *anyopaque, text: []const u8) void {
+        const status: *ToolStatus = @ptrCast(@alignCast(context));
+        status.enqueue(text) catch |err| std.log.warn("tool status not shown: {t}", .{err});
+    }
+
+    fn enqueue(status: *ToolStatus, text: []const u8) !void {
+        const native = status.native;
+        var scratch: std.heap.ArenaAllocator = .init(native.gpa);
+        defer scratch.deinit();
+        const masked = try secret_mask.replace(scratch.allocator(), text, native.config.secrets);
+        try native.push(try Item.copy(native.gpa, .tool_status, &.{ status.call_id, masked.text }));
+        native.wake.call();
+    }
+};
+
 /// Runs one call: checkpoint and rewind here, any other name with the tools.
 fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
     if (rewind_module.name_of(call.name)) |name| {
@@ -3268,6 +3289,8 @@ fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_mo
         return .{ .text = result.text, .is_error = result.is_error };
     }
     var nested = call;
+    var status: ToolStatus = .{ .native = native, .call_id = call.id };
+    nested.status = .{ .context = &status, .publish = ToolStatus.publish };
     if (std.mem.eql(u8, call.name, CODEMODE_NAME)) nested.rewind = native.rewind_tools();
     return native.tools.run(arena, nested, &native.stop);
 }

@@ -51,7 +51,10 @@ fn run(
     const result = if (call.mention_source_left) |source_left| result: {
         std.debug.assert(kind == .read);
         break :result harness.run_mention(arena, call.args_json, source_left, stop);
-    } else harness.run(arena, kind, call.args_json, structured, stop, .direct);
+    } else harness.run_with(arena, kind, call.args_json, .{
+        .structured = structured,
+        .status = call.status,
+    }, stop, .direct);
     const details = if (structured) result.details_json else "";
     if (result.nav.len == 0) {
         return .{ .text = result.text, .is_error = result.failed, .details = details };

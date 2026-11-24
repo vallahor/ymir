@@ -172,6 +172,7 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                     try w.print(" in {s} as {s}", .{ start.parent, start.call_id });
                 try w.writeAll("\n");
             },
+            .tool_status => |status| try w.print("status {s}: {s}\n", .{ status.call_id, status.text }),
             .tool_end => |end| try w.print("result {s}{s}{s}{s}\n", .{ end.output, if (end.is_error)
                 " (error)"
             else
@@ -5503,6 +5504,85 @@ test "agent core: metrics: fake prompt to first event and to completion" {
         RUNS,
     });
     try h.finish();
+}
+
+test "runner: foreground bash publishes live status" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const home = try gpa.print("HOME={s}", .{root});
+    defer gpa.free(home);
+    var system: @import("../clock.zig").SystemClock = .init(io);
+    var tools: @import("../harness/harness.zig") = undefined;
+    try tools.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{ "PATH=/usr/bin:/bin", home },
+        .spill_dir = root,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer tools.deinit();
+
+    // The shell cannot succeed until the receiver sees the update and releases it.
+    const command = "echo 'phase one' > \"$YMIR_TOOL_STATUS\" || exit 1; " ++
+        "for ((i=0;i<500;i++)); do test -f release && { echo released; exit 0; }; " ++
+        "sleep 0.02; done; exit 1";
+    var h: Harness = undefined;
+    try h.start(&.{ .{ .script = .{ .tool = command } }, .{ .script = .{ .text = "done" } } }, false);
+    defer h.close();
+    h.native.tools = @import("../harness/agent_tools.zig").of(&tools);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = h.native.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1,\"params\":{" ++
+        "\"session\":\"s_test\",\"input\":{\"text\":\"run it\"}}}");
+    var released = false;
+    for (0..15_000) |_| {
+        if (!runner.busy()) break;
+        if (runner.waits_for_agent()) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            runner.agent_woke();
+        }
+        const start = out.written().len;
+        try runner.step();
+        const event = out.written()[start..];
+        if (!released and std.mem.find(u8, event, "\"status_text\":\"phase one\"") != null) {
+            try testing.expectEqual(1, runner.open_tools.items.len);
+            const tool = runner.open_tools.items[0];
+            try testing.expectEqualStrings("bash", tool.name);
+            try testing.expect(!tool.pending);
+            const envelope = try gpa.print("\"item\":\"{s}\",\"type\":\"item.updated\"", .{tool.item});
+            defer gpa.free(envelope);
+            try testing.expect(std.mem.find(u8, event, envelope) != null);
+            const data = try gpa.print("\"data\":{{\"item\":\"{s}\",\"status_text\":", .{tool.item});
+            defer gpa.free(data);
+            try testing.expect(std.mem.find(u8, event, data) != null);
+            try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
+            released = true;
+        }
+    }
+    try testing.expect(released);
+    try testing.expect(!runner.busy());
+    try testing.expect(std.mem.find(u8, out.written(), "\"output\":\"released") != null);
 }
 
 test "image input: the runner sends prompt, steer and queue images and stores their items" {

@@ -2000,6 +2000,10 @@ pub fn step(runner: *Runner) !void {
         .approval => |approval| try runner.open_approval(approval),
         .pending => runner.agent_waiting = true,
         .tool_start => |start| try runner.tool_started(start),
+        .tool_status => |status| if (runner.open_tool_item(status.call_id)) |id| {
+            const update: protocol.ItemUpdatedData = .{ .item = id, .status_text = status.text };
+            _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);
+        },
         .tool_end => |end| try runner.tool_ended(end),
         .notice => |text| try runner.publish_notice_item(text),
         .warning => |text| try runner.publish_warning_item(text),
