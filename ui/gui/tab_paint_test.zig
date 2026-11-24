@@ -380,7 +380,10 @@ test "palette paint: search opens under the tabs and close and session rows rece
         try std.testing.expectEqual(72, palette.y);
         try std.testing.expectEqual(560, palette.width);
         try std.testing.expectEqual(28, close.height);
-        try std.testing.expectEqual(28, (try box(ctx, "palette_selected")).height);
+        const selected = try box(ctx, "palette_selected");
+        try std.testing.expectEqual(28, selected.height);
+        try std.testing.expectEqual(4, selected.x - palette.x);
+        try std.testing.expectEqual(4, palette.x + palette.width - selected.x - selected.width);
         try expect(search.x + search.width < close.x);
         _ = try caption(ctx, search, "Search sessions (title or project) and actions");
         _ = try caption(ctx, palette, "Recent");
@@ -440,12 +443,12 @@ test "palette paint: Skills action and submenu center their ink at both densitie
         _ = try caption(ctx, try box(ctx, "palette_selected"), "Skills");
         try driver.script.click_tag(ctx, "palette_selected");
         _ = try driver.settle(ctx, &app);
-        const chip = try box(ctx, "status_skills");
-        const status = try box(ctx, "status");
+        try expect(ctx.find_tag("status_skills") == null);
+        _ = try box(ctx, "status_more_skills");
+        const bar = try box(ctx, "status_more_menu");
         const skills = try box(ctx, "skills");
         try expect(ctx.find_tag("palette") == null);
-        try std.testing.expectEqual(chip.x + chip.width, skills.x + skills.width);
-        try std.testing.expectEqual(status.y - 4, skills.y + skills.height);
+        try std.testing.expectEqual(bar.y - 4, skills.y + skills.height);
         try driver.script.click_tag(ctx, "skill_remove");
         _ = try driver.settle(ctx, &app);
         try expect(app.take_intent() == .remove_skill);
@@ -464,12 +467,24 @@ test "palette paint: Skills action and submenu center their ink at both densitie
         _ = try driver.settle(ctx, &app);
         try expect(!app.skills.shown);
         try std.testing.expectEqualStrings("/skill:Pdf ", app.composer.text());
+        try driver.script.click_tag(ctx, "status_more");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("skills") == null);
+        try driver.script.click_tag(ctx, "status_more_skills");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("skills") != null);
+        try driver.script.click_tag(ctx, "status_more_skills");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("skills") == null);
+        try driver.script.press_key(.escape, .{});
+        _ = try driver.settle(ctx, &app);
+        app.status_format.restore("{skills} {fill} {more}");
+        _ = try driver.settle(ctx, &app);
+        _ = try box(ctx, "status_skills");
         try driver.script.click_tag(ctx, "status_skills");
         _ = try driver.settle(ctx, &app);
         try expect(ctx.find_tag("skills") != null);
-        try driver.script.click_tag(ctx, "status_skills");
-        _ = try driver.settle(ctx, &app);
-        try expect(ctx.find_tag("skills") == null);
+        try expect(ctx.find_tag("status_more_menu") == null);
     }
 }
 
