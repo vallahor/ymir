@@ -1931,3 +1931,64 @@ test "harness: a path inside the root shows relative, a path outside stays absol
     }
     try testing.expectEqual(0, failed);
 }
+
+test "harness: grep expand=definition names the definition of a match; body=true shows it once" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try put_file(fixture.root, "a.odin", "package p\n\n// Doc of helper.\n" ++
+        "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    try put_file(fixture.root, "lib/m.py", "import os\n\n# Doc of top.\ndef top(a):\n" ++
+        "    return a\n\n\nclass Box:\n    \"\"\"A box.\"\"\"\n\n    def get(self):\n" ++
+        "        return 1\n\n    def put(self, x):\n        pass\n");
+    try put_file(fixture.root, "lib/m.ts", "// Doc of add.\n" ++
+        "function add(a: number, b: number): number {\n  return a + b;\n}\n\n" ++
+        "class Shape {\n  area(): number {\n    return 0;\n  }\n}\n\n" ++
+        "interface Named {\n  name: string;\n}\n");
+    try put_file(fixture.root, "lib/m.c", "#include <stdio.h>\n\n// Doc of sum.\n" ++
+        "int sum(int a, int b) {\n\treturn a + b;\n}\n\nstruct point {\n\tint x;\n};\n\n" ++
+        "static void helper(void) {}\n");
+    const Case = struct { args: []const u8, failed: bool, want: []const u8 };
+    for ([_]Case{
+        .{
+            .args = "{\"pattern\":\"return n\",\"path\":\"a.odin\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "5:\treturn n * 2  [in helper 4-6: helper :: proc(n: int) -> int]\n",
+        },
+        .{
+            .args = "{\"pattern\":\"zzz_none\",\"path\":\"lib\",\"expand\":\"definition\"}",
+            .failed = false,
+            .want = "No matches",
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"expand\":\"symbol\"}",
+            .failed = true,
+            .want = "expand takes \"definition\"",
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"body\":true}",
+            .failed = false,
+            .want = "sum · lib/m.c:4-6",
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"lib\",\"body\":true,\"expand\":\"none\"}",
+            .failed = false,
+            .want = "lib/m.c:5:\treturn a + b;\n",
+        },
+    }) |case| {
+        const got = fixture.harness.run(arena, .grep, case.args, false, &fixture.no_stop, .direct);
+        errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
+        try testing.expectEqual(case.failed, got.failed);
+        try testing.expect(std.mem.find(u8, got.text, case.want) != null);
+    }
+    const once = fixture.harness.run(
+        arena,
+        .grep,
+        "{\"pattern\":\"a\",\"path\":\"lib/m.ts\",\"expand\":\"definition\",\"body\":true}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expectEqual(1, std.mem.count(u8, once.text, "add · lib/m.ts:2-4"));
+}
