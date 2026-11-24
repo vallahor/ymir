@@ -27,6 +27,8 @@ test {
     _ = spill;
     _ = Procs;
     _ = bash;
+    _ = @import("bash_facts.zig");
+    _ = @import("changed_files.zig");
     _ = project_notes;
     _ = shell_hints;
     _ = @import("missing.zig");

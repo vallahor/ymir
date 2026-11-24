@@ -261,6 +261,48 @@ test "sandbox macos: hidden paths, deny rules and git hooks" {
     try testing.expect(git_file.end.success());
 }
 
+test "sandbox macos: git commits and branches work; a new hook, a hooks move and config fail" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const home_entry = try arena.print("HOME={s}", .{fixture.home});
+    var setup = try process.Child.run(testing.allocator, testing.io, fixture.system.clock(), .{
+        .argv = &.{
+            "/bin/bash",
+            "-c",
+            "git init -q && git -c user.email=a@b -c user.name=a commit -q --allow-empty -m one",
+        },
+        .env = &.{ "PATH=/usr/bin:/bin", home_entry },
+        .cwd = fixture.root,
+    }, TIMEOUT_NS);
+    defer setup.deinit(testing.allocator);
+    // No git here (the Xcode tools may be missing): nothing to check.
+    if (!setup.end.success()) return error.SkipZigTest;
+    const p = try fixture.profile(.{ .mode = .off });
+
+    var commit = try fixture.bash(&p, "echo y > f && git add f && " ++
+        "git -c user.email=a@b -c user.name=a commit -qm two && git branch b2 && echo done");
+    defer commit.deinit(testing.allocator);
+    try testing.expect(commit.end.success());
+    try testing.expect(std.mem.find(u8, commit.stdout, "done") != null);
+
+    var hook = try fixture.bash(&p, "echo x > .git/hooks/pre-commit");
+    defer hook.deinit(testing.allocator);
+    try testing.expect(!hook.end.success());
+    try testing.expect(!fixture.exists("root/.git/hooks/pre-commit"));
+
+    var moved = try fixture.bash(&p, "mv .git/hooks .git/h2");
+    defer moved.deinit(testing.allocator);
+    try testing.expect(!moved.end.success());
+    try testing.expect(fixture.exists("root/.git/hooks"));
+    try testing.expect(!fixture.exists("root/.git/h2"));
+
+    var config = try fixture.bash(&p, "git config core.hooksPath /tmp/x");
+    defer config.deinit(testing.allocator);
+    try testing.expect(!config.end.success());
+}
+
 test "sandbox macos: library roots protection keeps files readable but unchanged" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;
