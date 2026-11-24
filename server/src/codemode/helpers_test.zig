@@ -1584,7 +1584,8 @@ test "codemode helpers: an unread failed steps stops the next call; a read one d
     const inside_head = "[script error]\nline 2: steps failed (expected ok); " ++
         "try(steps, {'make'}) not run";
     try testing.expect(std.mem.startsWith(u8, inside.text, inside_head));
-    const summary = "\nsummary: call 1 failed (line 2): bash";
+    const summary = "\nsummary: call 2 failed (line 2): bash; 1 ok; 1 not run\n" ++
+        "calls[1]{n,status,tool,arg:raw}:\n  1,ok,test_run,runners\n";
     try testing.expect(std.mem.find(u8, inside.text, summary) != null);
     // Read: r.ok handles the failure; the next steps runs and the run does not fail.
     const read, const read_calls = try run_once(arena,

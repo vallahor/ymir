@@ -681,6 +681,9 @@ pub const Amend = *const fn (
 pub const ToolErrorSource = enum { read, test_run };
 pub const ToolError = *const fn (ev: *Eval, source: ToolErrorSource, text: []const u8) LuaFailure;
 
+/// Reads the runner configuration and counts the lookup in the failure summary.
+const StepRunners = *const fn (ev: *Eval, config: *const checks_config.Config) LuaFailure!checks_config.Config;
+
 /// Runs a helper's shell command with its origin, not as a direct shell call.
 const HelperBash = *const fn (
     ev: *Eval,
@@ -698,6 +701,7 @@ const Context = struct {
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
+    step_runners: StepRunners,
     helper_bash: HelperBash,
     re_find: Value,
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
@@ -791,6 +795,7 @@ pub fn setup(
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
+    step_runners: StepRunners,
     helper_bash: HelperBash,
     amend: ?Amend,
     with_catalog: bool,
@@ -808,6 +813,7 @@ pub fn setup(
         .read_file = read_file,
         .read_page = read_page,
         .tool_error = tool_error,
+        .step_runners = step_runners,
         .helper_bash = helper_bash,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
@@ -4463,7 +4469,6 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const usage = comptime SPECS.get(.steps).usage ++ ": name and command per step";
     const list = lib.arg(args, 0);
     if (!is_table(ev, list) or at(ev, list.u.t, 1).kind == .nil) return c.fail(usage);
-    c.context.checks = try c.context.checks.reread(ev.arena);
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
     while (value.table_next(&ev.o, list.u.t, key)) |next| {
@@ -4492,6 +4497,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         step.seconds = either(step.seconds, default_seconds);
         try plan.append(ev.arena, step);
     }
+    c.context.checks = try c.context.step_runners(ev, &c.context.checks);
     const results = try new_list(ev);
     const not_run = try new_list(ev);
     var failed: ?[]const u8 = null;
