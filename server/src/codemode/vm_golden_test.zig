@@ -282,6 +282,8 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .{ .text = "no lesson about about" }
         else if (has(args, "\"about\":\"w\""))
             .{ .text = "no lesson about w" }
+        else if (std.mem.eql(u8, args, "{}"))
+            .{ .text = "no lesson about this project" }
         else
             .{
                 .text = "lesson 7 [t] x",
@@ -918,7 +920,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             for ([_][]const u8{
                 "o2 true string read result",
                 "g2 false string git status failed in ROOT/d (exit 128): not a git repository?",
-                "g4 true string (took bse as base)\nmain @ abc1234, base main (fork " ++
+                "g4 true string main @ abc1234, base main (fork " ++
                     "abc1234): 0 ahead, 0 behind",
                 "d1 false string unknown commit \"r\"",
                 "l5 true table table | [1,2]",

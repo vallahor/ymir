@@ -2305,7 +2305,7 @@ test "codemode helpers: git case 43 reads one private repository through public 
         .{ hash, hash },
     );
     const g4 = try arena.print(
-        "(took bse as base)\n{s}\nstatus: 0\ndiff (vs fork point): 0 files, +0 " ++
+        "{s}\nstatus: 0\ndiff (vs fork point): 0 files, +0 " ++
             "-0\ncheck: clean\nhunks: 0",
         .{base},
     );
@@ -2837,7 +2837,7 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
         },
         .{
             .source = "return select(2, pcall(search, {query='x', zz=1}))",
-            .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n",
+            .text = "search: not available in this server yet",
             .calls = "",
         },
         .{
@@ -2896,17 +2896,23 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
             .text = "sent",
             .seen = "lessons {\"full\":true,\"id\":2}",
         },
-        // A helper puts its correction before the result.
+        // A typo of an optional non-behavior field is dropped.
         .{
             .source = "return lessons{abuot='x'}",
-            .text = "(took abuot as about)\nsent",
-            .seen = "lessons {\"about\":\"x\"}",
+            .text = "(ignored unknown field abuot; fields: about, query, q, text, file, " ++
+                "path, symbol, since, topic, limit, id, full, items)\nsent",
+            .seen = "lessons {}",
         },
         .{
             .source = "return lessons{abuot='x', zz=1}",
-            .text = "(took abuot as about)\n(ignored unknown field zz; fields: about, query, " ++
-                "q, text, file, path, symbol, since, topic, limit, id, full, items)\nsent",
-            .seen = "lessons {\"about\":\"x\"}",
+            .text = "(ignored unknown fields abuot, zz; fields: about, query, q, text, " ++
+                "file, path, symbol, since, topic, limit, id, full, items)\nsent",
+            .seen = "lessons {}",
+        },
+        .{
+            .source = "return search{query='x', zz=1}.text",
+            .text = "(ignored unknown field zz; fields: query, q, text, in, limit, k, n)\nsent",
+            .seen = "search {\"query\":\"x\"}",
         },
         .{
             .source = "return lesson{topic='t', zz=1}",
@@ -2921,8 +2927,9 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
         },
         .{
             .source = "return lesson{topic='t', symtpom='s'}",
-            .text = "(took symtpom as symptom)\nsent",
-            .seen = "lesson {\"symptom\":\"s\",\"topic\":\"t\"}",
+            .text = "(ignored unknown field symtpom; fields: id, topic, title, symptom, " ++
+                "problem, cause, fix, rule, cites, files, paths, body, verified)\nsent",
+            .seen = "lesson {\"topic\":\"t\"}",
         },
         // lessons{items=true}: the items of the details
         .{
