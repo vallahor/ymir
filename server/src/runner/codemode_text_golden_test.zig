@@ -682,6 +682,42 @@ test "codemode summary counts the outline of structured grep hits" {
     try testing.expect(std.mem.find(u8, no_outline.text, "; 2 ok (2 read-only); 0 not run") != null);
 }
 
+test "codemode receiver: a script reads a job's id, state, exit and tail, a failure's ok and exit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"a.txt":"a\n"}
+    , .{});
+    const path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
+    const scripts = [_][]const u8{
+        \\local j = tools.bash({command="echo one", background=true}, {structured=true})
+        \\assert(j.job == "b1", tostring(j.job))
+        \\text("receiver ok")
+        ,
+        \\local j = tools.bash({command="echo one; echo two", background=true}, {structured=true})
+        \\local r = tools.bash({job=j.job, wait=10}, {structured=true})
+        \\assert(r.state == "ended", tostring(r.state))
+        \\assert(r.exit == 0, tostring(r.exit))
+        \\assert(r.tail == "one\ntwo", tostring(r.tail))
+        \\text("receiver ok")
+        ,
+        \\local r = tools.bash({command="echo bad; exit 3"}, {structured=true})
+        \\assert(r.ok == false, tostring(r.ok))
+        \\assert(r.exit == 3, tostring(r.exit))
+        \\text("receiver ok")
+        ,
+    };
+    for (scripts) |script| {
+        const got = try run_case(arena, fixture.object, script, path_env);
+        if (got.is_error or !std.mem.startsWith(u8, got.text, "receiver ok")) {
+            std.debug.print("got: {s}\n", .{got.text});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "codemode text golden: each case gives the recorded provider text and is_error" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');
