@@ -3575,7 +3575,7 @@ fn run_runner(
         },
     );
     const b = try c.call_tool_with("bash", value.table_value(bash_args), .test_runner);
-    const ran = try runner_report(c, kind, r, command, b, items);
+    const ran = try runner_report(c, kind, r, command, b, items, names);
     if (c.context.outcome_note) |note_of| {
         if (ran.parsed) {
             const text = try text_of(ev, try get_field(ev, value.table_value(ran.table), "text"));
@@ -3757,6 +3757,7 @@ fn runner_report(
     command: []const u8,
     b: Value,
     items: []const []const u8,
+    names: []const []const u8,
 ) LuaFailure!Ran {
     const ev = c.ev;
     const arena = ev.arena;
@@ -3832,6 +3833,9 @@ fn runner_report(
             output,
         );
     }
+    if (kind == .tests and std.meta.stringToEnum(test_report.Format, format_name) == .odin) {
+        try runs_check(c, r.dirs, items, names, exit_code, &report);
+    }
     const ok = exit_code == 0 and report.failed == 0 and report.failures.len == 0;
     try put(ev, out, "ok", bool_value(ok));
     try put(ev, out, "passed", value.int_value(report.passed));
@@ -3850,7 +3854,14 @@ fn runner_report(
     );
     try put(ev, out, "ms", try get_field(ev, b, "ms"));
     if (report.not_ran.len > 0) try put_text(ev, out, "not_ran", report.not_ran);
-    try put(ev, out, "ran", value.int_value(@as(i64, report.passed) + report.failed));
+    const ran = @as(i64, report.passed) - report.cached_tests + report.failed;
+    try put(ev, out, "ran", value.int_value(ran));
+    if (report.cached_tests > 0) try put(
+        ev,
+        out,
+        "cached_tests",
+        value.int_value(report.cached_tests),
+    );
     const failures = try new_list(ev);
     const all = try arena.dupe(test_report.Failure, report.failures);
     const listed = all[0..@min(all.len, test_report.FAILURES_SHOWN_MAX)];
@@ -3933,6 +3944,150 @@ fn runner_report(
         ),
     );
     return .{ .table = out, .ok = ok, .failures = report.failures, .scripts = report.scripts };
+}
+
+/// What a tests{} run of the odin format ran, from what it asked for. A package that passed
+/// without a test count or from the cache ran its named tests: those its dir defines count as
+/// passed (cached ones as cached_tests). A run where 0 tests ran (no name defined in the
+/// package, the runner's "no test matched", an ok with no pass at all) fails with that reason:
+/// "ok, passed 0" reads as a pass and costs a rerun.
+fn runs_check(
+    c: Call,
+    dirs: []const []const u8,
+    items: []const []const u8,
+    names: []const []const u8,
+    exit_code: i64,
+    report: *test_report.Report,
+) Allocator.Error!void {
+    const arena = c.ev.arena;
+    const root = std.mem.trimEnd(u8, c.context.root, "/");
+    var failures: std.ArrayList(test_report.Failure) = .empty;
+    try failures.appendSlice(arena, report.failures);
+    var uncounted: std.ArrayList([]const u8) = .empty;
+    try uncounted.appendSlice(arena, report.uncounted_items);
+    const asked = std.math.cast(u32, names.len) orelse std.math.maxInt(u32);
+    if (names.len > 0) for (items) |item| {
+        var dir: []const u8 = "";
+        if (c.context.checks.io) |io| {
+            if (root.len > 0) dir = try runner_dir(arena, io, root, dirs, item);
+        }
+        var no_match = false;
+        for (failures.items) |f| {
+            if (std.mem.eql(u8, f.name, test_report.NO_MATCH) and std.mem.eql(u8, f.pkg, item)) {
+                no_match = true;
+            }
+        }
+        var found: u32 = 0;
+        if (dir.len > 0) for (names) |name| {
+            const dot = if (std.mem.findScalarLast(u8, name, '.')) |d| d + 1 else 0;
+            if (try defines_proc(arena, c.context.checks.io.?, root, dir, name[dot..])) found += 1;
+        };
+        if (no_match or (dir.len > 0 and found == 0)) {
+            const message = try arena.print("0 tests ran: no test named {s} in {s}", .{
+                try std.mem.join(arena, ", ", names),
+                if (dir.len > 0) dir else item,
+            });
+            try none_ran(arena, &failures, report, item, message);
+            continue;
+        }
+        // No dir to look in: the names asked for are the tests the package ran.
+        if (found == 0) found = asked;
+        if (index_of_text(uncounted.items, item)) |i| {
+            report.passed +|= found;
+            report.ok_uncounted -|= 1;
+            _ = uncounted.orderedRemove(i);
+        } else if (index_of_text(report.cached_items, item) != null) {
+            report.passed +|= found;
+            report.cached_tests +|= found;
+        }
+    };
+    report.uncounted_items = uncounted.items;
+    const nothing = report.passed == 0 and report.ok_uncounted == 0 and report.cached == 0;
+    if (exit_code == 0 and nothing and failures.items.len == 0) {
+        var places: std.ArrayList([]const u8) = .empty;
+        for (items) |item| {
+            var dir: []const u8 = "";
+            if (c.context.checks.io) |io| {
+                if (root.len > 0) dir = try runner_dir(arena, io, root, dirs, item);
+            }
+            try places.append(arena, if (dir.len > 0) dir else item);
+        }
+        const message = try arena.print("0 tests ran{s}{s}", .{
+            if (places.items.len > 0) " in " else "",
+            try std.mem.join(arena, ", ", places.items),
+        });
+        const pkg = try std.mem.join(arena, ",", items);
+        try none_ran(arena, &failures, report, pkg, message);
+    }
+    report.failures = failures.items;
+}
+
+/// The "no test matched" failure of `pkg` gets `message`; with none, one is added.
+fn none_ran(
+    arena: Allocator,
+    failures: *std.ArrayList(test_report.Failure),
+    report: *test_report.Report,
+    pkg: []const u8,
+    message: []const u8,
+) Allocator.Error!void {
+    for (failures.items) |*f| {
+        if (std.mem.eql(u8, f.name, test_report.NO_MATCH) and std.mem.eql(u8, f.pkg, pkg)) {
+            f.message = message;
+            return;
+        }
+    }
+    try failures.append(arena, .{ .name = test_report.NO_MATCH, .pkg = pkg, .message = message });
+    report.failed +|= 1;
+}
+
+fn index_of_text(list: []const []const u8, x: []const u8) ?usize {
+    for (list, 0..) |item, i| {
+        if (std.mem.eql(u8, item, x)) return i;
+    }
+    return null;
+}
+
+/// A file of `dir` declares `name` as a proc ("name :: proc", "@(test) name :: proc").
+fn defines_proc(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    dir: []const u8,
+    name: []const u8,
+) Allocator.Error!bool {
+    if (name.len == 0) return false;
+    const full = try std.mem.concat(arena, u8, &.{ root, "/", dir });
+    var listing = std.Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch return false;
+    defer listing.close(io);
+    var entries = listing.iterate();
+    for (0..BODY_DIR_FILES_MAX) |_| {
+        const entry = (entries.next(io) catch return false) orelse return false;
+        if (entry.kind != .file) continue;
+        const data = listing.readFileAlloc(
+            io,
+            entry.name,
+            arena,
+            .limited(FRAME_FILE_BYTES_MAX),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        var from: usize = 0;
+        while (std.mem.findPos(u8, data, from, name)) |i| {
+            from = i + name.len;
+            if (i > 0 and is_word_byte(data[i - 1])) continue;
+            const rest = std.mem.trimStart(u8, data[from..], " \t\r\n");
+            if (!std.mem.startsWith(u8, rest, "::")) continue;
+            if (std.mem.startsWith(u8, std.mem.trimStart(u8, rest[2..], " \t"), "proc")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn is_word_byte(b: u8) bool {
+    return std.ascii.isAlphanumeric(b) or b == '_';
 }
 
 /// A cached pass is the runner's result for the files as they were when it passed. The
@@ -4833,6 +4988,7 @@ fn gate_row(
         r,
         try checks_config.words(ev.arena, r, &.{}, &.{}),
         value.table_value(b),
+        &.{},
         &.{},
     )).table;
     try put_text(ev, row, "runner", s.kind);

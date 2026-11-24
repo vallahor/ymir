@@ -1059,6 +1059,63 @@ test "tests helper: a cached pass of a package that no longer compiles is a fail
     try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
 }
 
+test "tests helper: named tests count when the runner printed no count; none ran is a failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try runner_tree(arena, &.{
+        .{ ".ymir/checks.json", RUNNER_CHECKS ++ "}" },
+        .{ "src/pk/p_test.odin", "package pk\n\nimport \"core:testing\"\n\n@(test)\n" ++
+            "test_one :: proc(t: ^testing.T) {}\n\n@(test) test_two :: proc(t: ^testing.T) {}\n" },
+        .{ "out.txt", "" },
+        .{ "rc.txt", "0\n" },
+    });
+    const got = try run_configured_case(arena, tree,
+        \\local function run(out, rc, packages, names)
+        \\  tools.write{path='out.txt',content=out}
+        \\  tools.write{path='rc.txt',content=rc..'\n'}
+        \\  local t=tests{packages=packages,names=names}
+        \\  local f=t.failures[1] or {}
+        \\  local rows={'ok='..tostring(t.ok),'passed='..t.passed,'failed='..t.failed,
+        \\    'ran='..t.ran,'cached='..t.cached,'cached_tests='..tostring(t.cached_tests),
+        \\    'uncounted='..tostring(t.uncounted),'message='..tostring(f.message),
+        \\    'text='..t.text:match('^[^\n]*')}
+        \\  return table.concat(rows,' ')
+        \\end
+        \\local fin='Fin'..'ished'
+        \\text(table.concat({
+        \\  run('ok   pk (1s) \n',0,{'pk'},{'test_one','pk.test_two'}),
+        \\  run('cached pk\n',0,{'pk'},{'pk.test_one'}),
+        \\  run('cached zz\n',0,{'zz'},{'test_one'}),
+        \\  run('ok   pk (1s) \n',0,{'pk'},{'test_nope'}),
+        \\  run('FAIL pk (1s)\nNo tests to run.\nno test matched NAMES=test_nope\nFAILED: pk\n',
+        \\    1,{'pk'},{'test_nope'}),
+        \\  run('ok   pk (1s) '..fin..' 0 tests in 1ms.\n',0,{'pk'},{}),
+        \\  run('ok   pk (1s) '..fin..' 1 test in 1ms.\n',0,{'pk'},{'test_one'}),
+        \\},'\n')..'\n--')
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    errdefer std.debug.print("got: {s}\n", .{got.text});
+    const cached = "(1 cached: passed before with these same files; not run again)";
+    const none = "0 tests ran: no test named test_nope in src/pk";
+    const want = "ok=true passed=2 failed=0 ran=2 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=nil text=ok 2 tests, 0 leaks\n" ++
+        "ok=true passed=1 failed=0 ran=0 cached=1 cached_tests=1 uncounted=nil " ++
+        "message=nil text=ok 1 test " ++ cached ++ ", 0 leaks\n" ++
+        "ok=true passed=1 failed=0 ran=0 cached=1 cached_tests=1 uncounted=nil " ++
+        "message=nil text=ok 1 test " ++ cached ++ ", 0 leaks\n" ++
+        "ok=false passed=0 failed=1 ran=1 cached=0 cached_tests=nil uncounted=1 " ++
+        "message=" ++ none ++ " text=FAIL 0 tests ran\n" ++
+        "ok=false passed=0 failed=1 ran=1 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=" ++ none ++ " text=FAIL 0 tests ran\n" ++
+        "ok=false passed=0 failed=1 ran=1 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=0 tests ran in src/pk text=FAIL 0 tests ran\n" ++
+        "ok=true passed=1 failed=0 ran=1 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=nil text=ok 1 test, 0 leaks\n--";
+    try testing.expect(!got.is_error);
+    try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
+}
+
 test "write_edit_string_validation: a wrong write or edit argument names its field" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

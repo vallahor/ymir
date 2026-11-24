@@ -97,6 +97,8 @@ pub const Report = struct {
     skipped: u32 = 0,
     /// The "cached <pkg>" lines: packages that passed before and did not run again.
     cached: u32 = 0,
+    /// Of passed: the named tests of cached packages (they passed before, not run again).
+    cached_tests: u32 = 0,
     /// The "ok <pkg>" lines with no test count: they passed, the count was not printed.
     ok_uncounted: u32 = 0,
     uncounted_items: []const []const u8 = &.{},
@@ -924,6 +926,10 @@ fn write_report(
             );
             separator = ", ";
         }
+        if (report.cached_tests > 0) try w.print(
+            " ({d} cached: passed before with these same files; not run again)",
+            .{report.cached_tests},
+        );
         if (report.ok_uncounted > 0) {
             // The runner printed no count: the text names the packages and says that they ran.
             if (report.uncounted_items.len == report.ok_uncounted) {
@@ -941,7 +947,7 @@ fn write_report(
             }
             separator = ", ";
         }
-        if (report.cached > 0) try w.print(
+        if (report.cached > 0 and report.cached_tests == 0) try w.print(
             "{s}{d} cached (passed before with these same files; not run again)",
             .{ separator, report.cached },
         );
