@@ -111,10 +111,14 @@ test "file preview: a path click requests the file and draws its received text" 
     try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
     defer screen.deinit();
     screen.app.diff.surface = .files;
+    try screen.settle();
+    try testing.expectEqual(.list_paths, screen.app.take_intent());
     screen.app.files.receive(&.{"src/example.zig"});
     try screen.settle();
+    try click_file_label(&screen, "src", .left);
     try screen.t.click_tag(screen.ctx, "files_path");
     try screen.settle();
+    try testing.expectEqual(.read_path, screen.app.take_intent());
     try testing.expectEqualStrings("src/example.zig", screen.app.files.wanted_path().?);
     try testing.expect(screen.ctx.find_tag("file_source") == null);
 
@@ -227,9 +231,12 @@ test "file preview: Add to prompt appends the exact path mention and keeps the d
     defer screen.deinit();
     const app = &screen.app;
     app.diff.surface = .files;
+    try screen.settle();
+    try testing.expectEqual(.list_paths, app.take_intent());
     app.files.receive(&.{"assets/logo mark.png"});
     app.composer.set_text("Check this");
     try screen.settle();
+    try click_file_label(&screen, "assets", .left);
     try screen.t.push(.{ .mouse = .{
         .button = .right,
         .action = .press,
@@ -447,6 +454,7 @@ test "file tree receiver: menu copies relative path and row drag adds it to the 
     const app = &screen.app;
     app.composer.set_text("Keep this");
     try file_key(&screen, 'e', true);
+    try testing.expectEqual(.list_paths, app.take_intent());
     app.files.receive(&.{"README.md"});
     try screen.settle();
     try click_file_label(&screen, "README.md", .right);
