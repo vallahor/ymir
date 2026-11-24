@@ -6862,19 +6862,21 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     const SCRIPT =
         \\local a = wait{ids={'yw_c1'}}
         \\local b = wait{ids={'fixer'}, seconds=5}
+        \\assert(b.fixer.text:find('came for you; It joins your conversation', 1, true))
         \\local m = wait{mail=true}
         \\local n, why = wait{mail=true, seconds=0}
-        \\return a.yw_c1.state .. ' ' .. a.yw_c1.text .. '|' .. b.fixer.id .. ' ' .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|' .. tostring(n) .. ' ' .. why
+        \\return a.yw_c1.state .. ' ' .. a.yw_c1.report .. '|' .. b.fixer.id .. ' ' .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|' .. tostring(n) .. ' ' .. why
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    // An ended child answers at once with the first line of its answer. A live child, named:
-    // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
+    // An ended child answers at once with its whole answer. A live child, named: the mail
+    // from main ends the wait at once and the wait names it. wait{mail=true} takes the mail; then no mail
     // comes: nil and the text. An empty wait leaves no effect row.
-    try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: " ++
-        "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(3, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-"), output.text);
+    try testing.expectEqualStrings("ended all good\nmore|yw_c2 running A message from " ++
+        "supervisor|" ++
+        "#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
+        comptime trace_tail(3, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {

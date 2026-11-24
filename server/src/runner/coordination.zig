@@ -3134,21 +3134,88 @@ fn wait_run(
         if (found.steered) return found;
         const state = found.state orelse return found;
         if (state.terminal() and !found.held) return found;
-        const unread = try db_module.mail_unread(
-            coordination.db,
-            coordination.coordinator.caller.id,
-        );
-        if (unread > 0) {
-            notice.* = try arena.print(
-                "{d} mail came while you waited: read it with wait{{mail=true}}",
-                .{unread},
-            );
+        const mail = try coordination.mail_event(arena, found.id);
+        if (mail.len > 0) {
+            notice.* = mail;
             return found;
         }
         const left = deadline - coordination.clock.wall_ms();
         if (left <= 0 or stop.load(.acquire)) return found;
         _ = coordination.bell.wait(coordination.io, @min(left, WAIT_SLICE_MS));
     }
+}
+
+/// What a wait that mail ended says after the mail's name: the script goes on, the mail
+/// comes after it.
+const MAIL_WAIT_NOTE = "It joins your conversation when this script ends; a later wait in " ++
+    "this script raises. The worker wait is still pending: after handling the message, wait " ++
+    "again for unfinished workers. Earlier calls ran; do not replay them.";
+
+/// The unread rows a wait reads at most for mail worth ending it.
+const MAIL_EVENT_ROWS_MAX = 64;
+
+/// The mail for the caller worth ending a wait on run `awaited`, as the wait names it;
+/// empty: none. Calls, replies, urgent mail, findings, mail from main and the host's notices
+/// count, but not the awaited run's own end; plain sends stay unread for the next request.
+/// Then a call to the caller that nobody answered and no handler took.
+fn mail_event(
+    coordination: *Coordination,
+    arena: Allocator,
+    awaited: []const u8,
+) (db_module.Error || Allocator.Error)![]const u8 {
+    const me = coordination.coordinator.caller.id;
+    var unread = try coordination.db.prepare("SELECT sender, text, urgent, call, reply_to, " ++
+        "EXISTS (SELECT 1 FROM mail r WHERE r.reply_to = mail.id) OR EXISTS (SELECT 1 FROM kv " ++
+        "WHERE kv.key = 'route:' || mail.id) FROM mail WHERE recipient = ?1 AND read = 0 " ++
+        "ORDER BY id LIMIT ?2");
+    defer unread.finalize();
+    try unread.bind_text(1, me);
+    try unread.bind_int(2, MAIL_EVENT_ROWS_MAX);
+    const end = try arena.print("(runId `{s}`", .{awaited});
+    const lost = try arena.print(" to {s} ", .{awaited});
+    while (try unread.step()) {
+        const sender = unread.column_text(0);
+        const text = unread.column_text(1);
+        const call = unread.column_int(3) != 0;
+        const who = mail_who(sender);
+        switch (db_module.mail_kind(sender, call, unread.column_int(4), text)) {
+            .approval, .copy => {},
+            .notice => {
+                if (std.mem.find(u8, text, end) != null) continue;
+                // The awaited run's end makes its unread mail undeliverable: its end tells it.
+                if (std.mem.startsWith(u8, text, "[ymir undeliverable]") and
+                    std.mem.find(u8, text, lost) != null) continue;
+                return "A notice";
+            },
+            .call => if (unread.column_int(5) == 0) {
+                return arena.print("A call from {s}", .{who});
+            },
+            .decision => return arena.print("A user decision from {s}", .{who}),
+            .reply, .finding => return arena.print("A message from {s}", .{who}),
+            .message => if (unread.column_int(2) != 0 or std.mem.startsWith(u8, sender, "sup:")) {
+                return arena.print("A message from {s}", .{who});
+            },
+        }
+    }
+    var calls = try coordination.db.prepare("SELECT id, sender FROM mail WHERE recipient = ?1 " ++
+        "AND call = 1 AND reply_to = 0 AND failed = '' AND NOT EXISTS (SELECT 1 FROM mail r " ++
+        "WHERE r.reply_to = mail.id) AND NOT EXISTS (SELECT 1 FROM kv WHERE kv.key = 'route:' " ++
+        "|| mail.id) ORDER BY id LIMIT 1");
+    defer calls.finalize();
+    try calls.bind_text(1, me);
+    if (!try calls.step()) return "";
+    const id = calls.column_int(0);
+    return arena.print("Unanswered call #{d} from {s} (msg reply id={d})", .{
+        id, mail_who(calls.column_text(1)), id,
+    });
+}
+
+/// A mail address as a wait names it: main is the supervisor.
+fn mail_who(address: []const u8) []const u8 {
+    if (std.mem.eql(u8, address, "*")) return "everyone";
+    if (std.mem.eql(u8, address, "supervisor") or std.mem.startsWith(u8, address, "sup:"))
+        return "supervisor";
+    return address;
 }
 
 /// Run `name` (an id, or the name of the caller's child): its id, state and the first
@@ -3250,7 +3317,8 @@ fn worker_text(
     if (end and found.answer.len > 0) {
         w.print("\n\n{s}", .{found.answer}) catch return error.OutOfMemory;
     } else if (!end and notice.len > 0) {
-        w.print("{s} {s}", .{ still, notice }) catch return error.OutOfMemory;
+        w.print("{s} {s} came for you; {s}", .{ still, notice, MAIL_WAIT_NOTE }) catch
+            return error.OutOfMemory;
     } else if (!end and found.held and view == .wait) {
         w.print("\n\n{s}", .{risk_review.HELD}) catch return error.OutOfMemory;
     } else if (!end and view == .wait) {
@@ -4890,6 +4958,60 @@ test "steer during wait leaves the message for the worker input" {
         try testing.expectEqual(1, input.len);
         try testing.expectEqualStrings("[ymir steer from sup:s_1]\nChange the task", input[0].text);
     }
+}
+
+test "runner coordination: mail that ends a wait names itself; plain sends do not end it" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var time: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, time.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_child",
+        .parent = "yw_wait",
+        .state = .running,
+    }, "s_1", null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"ids\":[\"yw_child\"],\"seconds\":0}";
+    // A plain send from a sibling and the awaited run's own end do not end the wait.
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = "yw_other",
+        .recipient = "yw_wait",
+        .text = "hello",
+    }, 1);
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = "yw_wait",
+        .text = "[ymir_worker completed] **worker** (runId `yw_child`, exit 0)",
+    }, 1);
+    const quiet = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(!quiet.failed);
+    try testing.expect(std.mem.find(u8, quiet.details_json, "\"notice\"") == null);
+    try testing.expect(std.mem.find(u8, quiet.details_json, "No end after 0 s") != null);
+    // A call ends it: the wait names the call and says what comes next.
+    _ = try db_module.mail_send(coordination.db, .{
+        .sender = "yw_other",
+        .recipient = "yw_wait",
+        .text = "which file?",
+        .call = true,
+    }, 1);
+    const called = try coordination.wait_helper(arena.allocator(), args, &stop);
+    try testing.expect(!called.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        called.details_json,
+        "\"notice\":\"A call from yw_other\"",
+    ) != null);
+    try testing.expect(std.mem.find(u8, called.details_json, "Still going: you get a " ++
+        "message when it ends. A call from yw_other came for you; It joins your " ++
+        "conversation when this script ends;") != null);
 }
 
 test "runner coordination: a stop ends wait{} at once" {
