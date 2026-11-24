@@ -70,26 +70,12 @@ pub const Store = struct {
 
     pub fn load(store: *Store, io: Io, arena: Allocator) Error!schema.State {
         if (store.db) |db| {
-            // Check length before SQLite materializes the blob in the result row.
-            var row = db.prepare(SELECT_STATE) catch return error.StateReadFailed;
-            defer row.finalize();
-            row.bind_int(1, FILE_BYTES_MAX) catch return error.StateReadFailed;
-            if (row.step() catch return error.StateReadFailed) {
-                if (row.column_int(0) > FILE_BYTES_MAX) return error.StateTooLarge;
-                const state = try parse(arena, row.column_blob(1));
+            if (try database_state(db, arena)) |state| {
                 store.retire_seed(io);
                 return state;
             }
         }
-        const read = store.dir.readFileAlloc(io, LOOSE, arena, .limited(FILE_BYTES_MAX + 1));
-        const bytes = read catch |err| switch (err) {
-            error.FileNotFound => return .{},
-            error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return error.StateTooLarge,
-            else => return error.StateReadFailed,
-        };
-        if (bytes.len > FILE_BYTES_MAX) return error.StateTooLarge;
-        const state = try parse(arena, bytes);
+        const state = (try seed_state(store.dir, io, arena)) orelse return .{};
         if (store.db != null) {
             // Store the validated schema, not ignored fields from the incoming file.
             // Do not retire the seed until the new authoritative copy commits.
@@ -123,6 +109,51 @@ pub const Store = struct {
         file.replace(io) catch return error.StateWriteFailed;
     }
 };
+
+/// One-shot clients read the preference, but never create GUI storage or migrate a seed.
+pub fn start_at(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !@import("state_settings.zig").StartAt {
+    const path = try @import("persistence.zig").state_root(arena, io, env);
+    const dir = Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .launch,
+        else => |other| return other,
+    };
+    defer dir.close(io);
+    if (dir.statFile(io, "ymir.db", .{ .follow_symlinks = false })) |_| {
+        const db_path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ path, "ymir.db" }), 0);
+        var refusal: state_db.Refusal = .{};
+        var db = try state_db.open(.ymir, db_path, .read_only, &refusal);
+        defer db.close();
+        if (try database_state(db, arena)) |state| return state.settings.start_at;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => |other| return other,
+    }
+    return if (try seed_state(dir, io, arena)) |state| state.settings.start_at else .launch;
+}
+
+fn database_state(db: state_db.Db, arena: Allocator) Error!?schema.State {
+    // Check length before SQLite materializes the blob in the result row.
+    var row = db.prepare(SELECT_STATE) catch return error.StateReadFailed;
+    defer row.finalize();
+    row.bind_int(1, FILE_BYTES_MAX) catch return error.StateReadFailed;
+    if (row.step() catch return error.StateReadFailed) {
+        if (row.column_int(0) > FILE_BYTES_MAX) return error.StateTooLarge;
+        return try parse(arena, row.column_blob(1));
+    }
+    return null;
+}
+
+fn seed_state(dir: Dir, io: Io, arena: Allocator) Error!?schema.State {
+    const read = dir.readFileAlloc(io, LOOSE, arena, .limited(FILE_BYTES_MAX + 1));
+    const bytes = read catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return error.StateTooLarge,
+        else => return error.StateReadFailed,
+    };
+    if (bytes.len > FILE_BYTES_MAX) return error.StateTooLarge;
+    return try parse(arena, bytes);
+}
 
 fn parse(arena: Allocator, bytes: []const u8) Error!schema.State {
     return schema.decode(arena, bytes) catch |err| switch (err) {

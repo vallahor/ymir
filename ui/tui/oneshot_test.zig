@@ -403,6 +403,8 @@ fn expect_start_folder(case: FolderCase) !void {
     });
     if (!result.term.success()) std.log.err("print: {s}", .{result.stderr});
     try testing.expect(result.term.success());
+    try cwd.access(io, state_file, .{});
+    try testing.expectError(error.FileNotFound, cwd.access(io, try arena.print("{s}.migrated", .{state_file}), .{}));
     const body_path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
     const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
     const folder = if (case == .git_root) project else sub;
@@ -436,6 +438,8 @@ test "oneshot: the command line" {
     try testing.expectEqual(null, defaults.max_cost);
     try testing.expectEqual(null, defaults.dir);
     try testing.expect((try oneshot.parse(&.{"--help"})).help);
+    try testing.expect((try oneshot.parse(&.{ "--bad", "-p", "hi", "--help" })).help);
+    try testing.expect(!(try oneshot.parse(&.{ "-p", "--help" })).help);
     // After `--` a word that starts with a dash is the dir.
     const escaped = try oneshot.parse(&.{ "-p", "hi", "--", "-dir" });
     try testing.expectEqualStrings("-dir", escaped.dir.?);

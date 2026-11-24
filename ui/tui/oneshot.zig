@@ -118,6 +118,16 @@ pub fn wanted(args: []const []const u8) bool {
 
 /// The options of a command line without the program name.
 pub fn parse(args: []const []const u8) ParseError!Options {
+    // Help wins over errors, unless it is a value or follows the end of options.
+    var at: usize = 0;
+    while (at < args.len) : (at += 1) {
+        const flag = std.meta.stringToEnum(Flag, args[at]) orelse continue;
+        switch (flag) {
+            .@"--" => break,
+            .@"-h", .@"--help" => return .{ .help = true },
+            else => at += 1,
+        }
+    }
     var options: Options = .{};
     var have_prompt = false;
     var flags = true;
@@ -261,14 +271,12 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
         return @backingInt(try call_failed(&client, err_out, "initialize", err));
     // The host resolves root to its project. An absent cwd starts the runner at that root.
     const cwd: ?[]const u8 = if (options.dir != null) dir else blk: {
-        var settings = try @import("state_store").Persistence.open(
-            init.gpa,
+        const preference = try @import("state_store").start_at(
+            arena_state.allocator(),
             io,
             init.environ_map,
-            false,
         );
-        defer settings.close(io);
-        break :blk switch (settings.state.settings.start_at) {
+        break :blk switch (preference) {
             .launch => dir,
             .git_root => null,
         };
