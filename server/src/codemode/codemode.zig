@@ -340,6 +340,7 @@ const Runner = struct {
     /// The tool whose error ended the run, and that error.
     failed_tool: []const u8 = "",
     failed_err: []const u8 = "",
+    failed_read_can_continue: bool = false,
     kept_read_error: ?KeptReadError = null,
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
@@ -1512,7 +1513,7 @@ fn recover_statement(ev: *Eval) LuaFailure!bool {
 }
 
 fn failed_read(ev: *const Eval, runner: *const Runner) ?KeptReadError {
-    if (runner.failed_tool.len == 0 or ev.err.kind != .string) return null;
+    if (!runner.failed_read_can_continue or ev.err.kind != .string) return null;
     if (!std.mem.eql(u8, value.as_str(&ev.o, ev.err), runner.failed_err)) return null;
     var index = runner.calls.items.len;
     while (index > 0) {
@@ -2544,6 +2545,9 @@ fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
     const runner = runner_of(ev);
     runner.failed_tool = try runner.arena.dupe(u8, name);
     runner.failed_err = try runner.arena.dupe(u8, text);
+    // A helper takes its tool result before returning. Its own error does not enter
+    // the direct read recovery path, but the summary still names the failed tool.
+    runner.failed_read_can_continue = runner.helper_depth == 0;
     return eval.throw(ev, text);
 }
 

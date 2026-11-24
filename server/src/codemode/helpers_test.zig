@@ -926,16 +926,17 @@ test "codemode helpers: read_lines gives the numbered lines and the lines past t
             .text = "[tool error: read]\nmissing: no such file\nsummary: call 1 failed (line " ++
                 "1): read missing; 0 ok; 0 not run",
         },
-        // Independent reads run after the error and are counted, not listed.
+        // The helper takes the failure before it returns. The later reads do not run.
         .{
             .source = "text(read_lines{path='missing', lines=1}) text(read_lines{path='a.txt', " ++
-                "lines=1})",
-            .text = "     1\tl1\n\n[tool error: read]\nmissing: no such file\n" ++
-                "summary: call 1 failed (line 1): read missing; 1 ok (1 read-only); 0 not run",
+                "lines=1}) text(read_lines{path='missing', lines=2})",
+            .text = "[tool error: read]\nmissing: no such file\n" ++
+                "summary: call 1 failed (line 1): read missing; 0 ok; 2 not run (2 read-only)",
+            .calls = "read {\"path\":\"missing\",\"raw\":true}\n",
         },
+        // A direct read failure still permits independent reads.
         .{
-            .source = "text(read_lines{path='missing', lines=1}) text(load('k')) " ++
-                "text(lines('a.txt'))",
+            .source = "tools.read{path='missing'} text(load('k')) text(lines('a.txt'))",
             .text = "nil\n\n[tool error: read]\nmissing: no such file\n" ++
                 "summary: call 1 failed (line 1): read missing; 1 ok (1 read-only); 0 not run",
         },
