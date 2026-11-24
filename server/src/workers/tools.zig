@@ -71,6 +71,7 @@ pub const Name = enum {
     claim,
     decisions,
     worker,
+    ask_user,
 };
 
 const START_FIELDS = [_][]const u8{
@@ -400,7 +401,32 @@ pub const TOOLS = [_]Tool{
         .fields = &.{ "id", "answer", "note" },
         .strict = true,
     },
+    .{
+        .name = "ask_user",
+        .description = "Ask a blocking user decision; give concise options and recommend one " ++
+            "with a reason. If the user leaves the choice to you, decide and explain.",
+        .schema_json = ASK_SCHEMA,
+        .effect = .agents,
+        .fields = &.{"questions"},
+        // Not a harness tool: the card reads each question as it can.
+        .strict = false,
+    },
 };
+
+/// The ask_user tool's schema, in the bytes the model reads.
+const ASK_SCHEMA = "{\"type\":\"object\",\"required\":[\"questions\"],\"properties\":{" ++
+    "\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":" ++
+    "\"object\",\"required\":[\"question\"],\"properties\":{\"question\":{\"type\":\"string\"}," ++
+    "\"header\":{\"type\":\"string\",\"description\":\"1-3 words\"},\"context\":{\"type\":" ++
+    "\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"choice\",\"confirm\",\"number\"," ++
+    "\"rank\",\"text\"]},\"multi\":{\"type\":\"boolean\"},\"allow_other\":{\"type\":" ++
+    "\"boolean\"},\"recommendation\":{\"type\":\"string\"},\"min\":{\"type\":\"number\"}," ++
+    "\"max\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"options\":{\"type\":" ++
+    "\"array\",\"maxItems\":500,\"items\":{\"type\":\"object\",\"required\":[\"label\"]," ++
+    "\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"}," ++
+    "\"recommended\":{\"type\":\"boolean\"},\"preview\":{\"type\":\"object\",\"properties\":" ++
+    "{\"kind\":{\"type\":\"string\",\"enum\":[\"code\",\"diff\",\"command\",\"text\"]}," ++
+    "\"text\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"}}}}}}}}}}}";
 
 /// The JSON schema of the arguments struct `T`: one property per field, and a field with no
 /// default is required.
@@ -499,6 +525,14 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    /// Asks the user on the question card and waits for the answer or `stop`.
+    ask_user_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+    ) Allocator.Error!Result = null,
+
     fn start_model(
         control: Control,
         arena: Allocator,
@@ -585,6 +619,7 @@ pub fn call(
         .claim,
         .decisions,
         .worker,
+        .ask_user,
         => null,
     };
     if (form) |start_form| {
@@ -663,8 +698,15 @@ fn dispatch(
             read(coordinator.control.context, arena, args_json)
         else
             .{ .text = "Decision records unavailable.", .failed = true },
+        .ask_user => if (coordinator.control.ask_user_fn) |ask|
+            ask(coordinator.control.context, arena, args_json, coordinator.stop orelse &NO_STOP)
+        else
+            .{ .text = "ask_user: not available in this server yet", .failed = true },
     };
 }
+
+/// The stop flag of a call that has none: it never stops.
+const NO_STOP: std.atomic.Value(bool) = .init(false);
 
 /// Refuses a start of workers by a caller that may not start them.
 fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {

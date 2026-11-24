@@ -262,7 +262,8 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     try rig.init();
     defer rig.deinit();
     for (Coordinator.TOOLS) |tool| {
-        const harness = !std.mem.eql(u8, tool.name, "consult");
+        const harness = !std.mem.eql(u8, tool.name, "consult") and
+            !std.mem.eql(u8, tool.name, "ask_user");
         try testing.expectEqual(harness, tool.strict);
     }
     // `txet` is one swap from the required `text`: the call takes it as text.

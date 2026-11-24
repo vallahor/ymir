@@ -141,6 +141,7 @@ pub fn open(
                 .worker_fn = native_worker,
                 .msg_fn = native_msg,
                 .decisions_fn = decisions,
+                .ask_user_fn = native_ask_user,
             },
             .clock = clock,
             .caller = options.caller,
@@ -3024,6 +3025,66 @@ fn ask_user(
         else
             null,
     }, args_json, stop);
+}
+
+/// tools.ask_user{questions}: the ask_user{} helper's card and answer.
+fn native_ask_user(
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    return coordination.ask_user(arena, args_json, stop);
+}
+
+test "runner coordination: tools.ask_user takes the reference questions" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_ask", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{ .stop = &stop };
+    const cases = [_]struct { source: []const u8, text: []const u8 }{
+        // The schema the model reads: the kinds of a question.
+        .{
+            .source = "for _, t in ipairs(TOOL_CATALOG) do if t.name == 'ask_user' then " ++
+                "return table.concat(t.schema.properties.questions.items.properties.kind.enum," ++
+                "' ') end end",
+            .text = "choice confirm number rank text",
+        },
+        // No options and no kind: the user's own text answers it. This run has no card.
+        .{
+            .source = "return select(2, pcall(tools.ask_user, {questions={{question='Name?'}}}))",
+            .text = ask_card_module.NO_CARD,
+        },
+        .{
+            .source = "return select(2, pcall(tools.ask_user, {questions={}}))",
+            .text = "ask_user: no questions",
+        },
+        // A plain string is a question too.
+        .{
+            .source = "return select(2, pcall(tools.ask_user, {questions={'Name?'}}))",
+            .text = ask_card_module.NO_CARD,
+        },
+    };
+    for (cases) |case| {
+        const result = try codemode.run(gpa, arena, tools_catalog, case.source, options);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
 }
 
 const BacklogArgs = struct {
