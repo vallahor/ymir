@@ -421,26 +421,26 @@ const HEADLESS_FAILED =
 
 /// The gate job's output: build passed, then tests failed and ended the job.
 const GATE_ENDED =
-    \\{"exit":1,"state":"ended","ms":7000,"job":"g1","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
+    \\{"exit":1,"state":"ended","ms":7000,"job":"g1","tail":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
 ;
 /// The gate job while it runs its third step.
 const GATE_RUNNING =
-    \\{"state":"running","ms":2500,"job":"g2","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
+    \\{"state":"running","ms":2500,"job":"g2","tail":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
 ;
 
 /// The gate job whose runner step wrote its own log: the start line names it.
 const GATE_LOG =
-    \\{"exit":1,"state":"ended","ms":5000,"job":"g4","output":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
+    \\{"exit":1,"state":"ended","ms":5000,"job":"g4","tail":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
 ;
 
 /// The gate job whose script made no log: no step ran.
 const GATE_NO_LOG =
-    \\{"exit":1,"state":"ended","ms":10,"job":"g5","output":"test_run: no private folder for the log\n"}
+    \\{"exit":1,"state":"ended","ms":10,"job":"g5","tail":"test_run: no private folder for the log\n"}
 ;
 
 /// The gate job that hit its time limit in its first step.
 const GATE_TIMED_OUT =
-    \\{"state":"timeout","ms":9000,"job":"g3","output":"@@ymir-gate 1 command - build\nbuilding\n"}
+    \\{"state":"timeout","ms":9000,"job":"g3","tail":"@@ymir-gate 1 command - build\nbuilding\n"}
 ;
 
 fn has(args: []const u8, s: []const u8) bool {

@@ -4267,7 +4267,7 @@ fn gate_job(
         "gate: {s}",
         .{try text_of(ev, try get_field(ev, b, "text"))},
     );
-    var output = try text_of(ev, try get_field(ev, b, "output"));
+    var output = try text_of(ev, try get_field(ev, b, "tail"));
     const spill = try get_field(ev, b, "spill");
     if (spill.kind == .string) {
         const whole = try c.context.read_file(ev, try text_of(ev, spill));
