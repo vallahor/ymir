@@ -59,13 +59,10 @@ guide_on: bool = true,
 asker: ?Asker = null,
 /// The secrets of the home and the grants of the settings in force; null: the resolver's.
 secret_set: ?*secrets_module.Set = null,
-/// The grant card of a hard lock on a hidden path; null: the lock refuses.
+/// The grant card of a hard lock on a hidden path; null: the lock refuses. A grant goes to
+/// the settings (`secret_grants`); it holds through `allow_secrets` only, so a revoke there
+/// ends it.
 secret_offer: ?secrets_module.Offer = null,
-/// The hidden paths the user allowed in this session's cards, in `grant_arena`, at most
-/// SECRET_GRANTED_MAX.
-secret_granted: std.ArrayList([]const u8) = .empty,
-
-const SECRET_GRANTED_MAX: u32 = 64;
 
 /// The refusal when the check itself fails: nothing runs without a decision.
 pub const OUT_OF_MEMORY_TEXT =
@@ -169,6 +166,16 @@ pub fn swap_settings(
     mode_written: bool,
 ) std.mem.Allocator.Error!void {
     gate.put(try gate.build(stack, mode_written), mode_written);
+    try gate.allow_secrets(stack);
+}
+
+/// The hidden paths that `stack` grants (`secret_grants` of the project local and session
+/// layers) are the only ones allowed from now on: a removed grant is refused again, by the
+/// in-process locks and by the shells that start next.
+pub fn allow_secrets(
+    gate: *PolicyGate,
+    stack: *const settings_layers.Stack,
+) std.mem.Allocator.Error!void {
     const set = gate.secret_set orelse return;
     var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch.deinit();
@@ -179,20 +186,14 @@ pub fn swap_settings(
     ));
 }
 
-/// The resolver of a check: the session's secrets with this session's grants. The gate's
-/// mutex is held.
+/// The resolver of a check: the session's secrets with the grants of the settings in force.
+/// The gate's mutex is held.
 fn resolver_now(
     gate: *PolicyGate,
     arena: std.mem.Allocator,
 ) std.mem.Allocator.Error!check_module.Resolver {
     var resolver = gate.resolver;
     if (gate.secret_set) |set| resolver.secrets = try set.policy(arena);
-    if (gate.secret_granted.items.len == 0) return resolver;
-    resolver.secrets.allow = try std.mem.concat(
-        arena,
-        []const u8,
-        &.{ resolver.secrets.allow, gate.secret_granted.items },
-    );
     return resolver;
 }
 
@@ -491,11 +492,7 @@ fn offer_secret(
     const seam = gate.secret_offer orelse return .none;
     const offered = try seam.offer(scratch, path, tool, what);
     if (!offered.granted) return .{ .denied = offered.note };
-    gate.mutex.lockUncancelable(gate.io);
-    defer gate.mutex.unlock(gate.io);
-    if (gate.secret_granted.items.len >= SECRET_GRANTED_MAX) return .none;
-    const arena = gate.grant_arena.allocator();
-    try gate.secret_granted.append(arena, try arena.dupe(u8, path));
+    // The runner wrote the grant to the settings and put it in force before the answer.
     return .granted;
 }
 
