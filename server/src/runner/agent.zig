@@ -395,6 +395,12 @@ pub const RewindCatalog = struct {
     }
 };
 
+/// Sends a nested ask to the owner of the turn, then waits for the answer as for a direct call.
+pub const ApprovalWait = struct {
+    context: *anyopaque,
+    wait: *const fn (context: *anyopaque, approval: Approval) std.mem.Allocator.Error![]const u8,
+};
+
 /// The policy's answer to a tool call. The texts are valid until the next check.
 pub const GateResult = union(enum) {
     allow,
@@ -421,13 +427,18 @@ pub const Gate = struct {
         return gate.check_fn == null;
     }
 
-    pub fn nested_refusal(gate: Gate, arena: std.mem.Allocator, call: ToolCall) std.mem.Allocator.Error![]const u8 {
+    pub fn nested_refusal(
+        gate: Gate,
+        arena: std.mem.Allocator,
+        call: ToolCall,
+        waiter: ?ApprovalWait,
+    ) std.mem.Allocator.Error![]const u8 {
         return switch (gate.check(call)) {
             .allow => "",
             .deny => |text| try arena.dupe(u8, text),
-            .ask => |approval| try arena.print(
-                "Blocked: the policy asks before {s} {s}, and a script cannot ask; make this call " ++
-                    "directly.",
+            .ask => |approval| if (waiter) |owner| owner.wait(owner.context, approval) else try arena.print(
+                "Blocked: the policy asks before {s} {s}, and a script cannot ask; " ++
+                    "make this call directly.",
                 .{ call.name, approval.what },
             ),
         };
