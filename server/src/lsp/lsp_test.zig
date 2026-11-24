@@ -168,6 +168,26 @@ const Fixture = struct {
     fn ask(fixture: *Fixture, request: Request) !client_module.Answer {
         return fixture.client.ask(fixture.arena_state.allocator(), &fixture.table, request);
     }
+
+    /// The lsp tool over `folder` of the temp folder as the workspace, with the fixture's
+    /// servers and table.
+    fn call_in(fixture: *Fixture, folder: []const u8, args: []const u8) !catalog_module.Result {
+        const arena = fixture.arena_state.allocator();
+        const base = std.fs.path.dirname(fixture.workspace).?;
+        var client: Client = .init(.{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .clock = fixture.system.clock(),
+            .servers = &fixture.servers,
+            .workspace = try std.fs.path.join(arena, &.{ base, folder }),
+            .path_env = "/usr/bin:/bin",
+            .fallback = fixture.line_finder.finder(),
+            .request_ns = 10 * std.time.ns_per_s,
+        });
+        defer client.deinit();
+        var tool: tool_module.LspTool = .{ .client = &client, .table = &fixture.table };
+        return tool.call(arena, args, false);
+    }
 };
 
 fn expect_contains(text: []const u8, part: []const u8) !void {
@@ -274,6 +294,52 @@ test "lsp tool D03: a definition reference does not repeat its enclosing symbol"
     try fixture.expect_tool_text(
         \\{"action":"references","path":"decl.zig","symbol":"alpha"}
     , "1 reference in 1 file (fake-zig)\ndecl.zig\n  1:4 [definition]: fn alpha() void {}");
+}
+
+test "lsp probe: a pathless query finds its server in any folder, past large folders" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const io = testing.io;
+    // Three folders with more entries than one shared probe budget read, then the one file
+    // of a server in a fourth folder.
+    for ([_][]const u8{ "probe/a", "probe/b", "probe/c" }) |folder| {
+        var dir = try fixture.tmp.dir.createDirPathOpen(io, folder, .{});
+        defer dir.close(io);
+        for (0..2049) |index| {
+            var name_buffer: [16]u8 = undefined;
+            const name = try std.mem.print(&name_buffer, "n{d}.txt", .{index});
+            try dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        }
+    }
+    try fixture.tmp.dir.createDirPath(io, "probe/src");
+    try fixture.write("probe/src/main.fk", SOURCE);
+    const result = try fixture.call_in("probe", "{\"action\":\"symbols\",\"query\":\"absent\"}");
+    try testing.expectEqualStrings("No symbols match \"absent\".", result.text);
+    try testing.expect(!result.failed);
+}
+
+test "lsp probe: a dot file names the server; a file in a dot folder does not" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const io = testing.io;
+    const args = "{\"action\":\"symbols\",\"query\":\"absent\"}";
+    try fixture.tmp.dir.createDirPath(io, "dot_file");
+    try fixture.write("dot_file/.only.fk", SOURCE);
+    const found = try fixture.call_in("dot_file", args);
+    try testing.expectEqualStrings("No symbols match \"absent\".", found.text);
+    try testing.expect(!found.failed);
+    try fixture.tmp.dir.createDirPath(io, "dot_folder/.hidden");
+    try fixture.write("dot_folder/.hidden/main.fk", SOURCE);
+    const missed = try fixture.call_in("dot_folder", args);
+    try testing.expectEqualStrings(
+        "lsp: give path (no server matches the project's files)",
+        missed.text,
+    );
+    try testing.expect(missed.failed);
 }
 
 test "lsp tool D04: a workspace query reports outside-only symbols" {

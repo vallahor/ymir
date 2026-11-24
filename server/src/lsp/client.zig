@@ -59,7 +59,10 @@ const DEFINITION_BODY_LINES_MAX: u32 = 40;
 const SHARED_BODY_LINES_MAX: u32 = 12;
 const DOC_COMMENT_LINES_MAX: u32 = 8;
 const WORKSPACE_SYMBOLS_MAX: u32 = 50;
-const PROBE_ENTRIES_MAX: u32 = 2048;
+/// The entries the workspace probe reads in one folder.
+const PROBE_ENTRIES_MAX: u32 = 1 << 16;
+/// The folders the workspace probe reads: the workspace and its folders down to the depth.
+const PROBE_FOLDERS_MAX: u32 = 4096;
 const PROBE_DEPTH_MAX: u32 = 2;
 const PREFERENCES_MAX: u32 = 1024;
 const WORKSPACE_SYMBOL_METHOD = "workspace/symbol";
@@ -945,9 +948,10 @@ pub const Client = struct {
     }
 
     fn infer_workspace_path(client: *Client, arena: Allocator, table: *const languages.Table) Allocator.Error!?[]const u8 {
-        var count: u32 = 0;
+        var folders: u32 = 0;
         const workspace = client.options.workspace;
-        const sample = try client.workspace_probe(arena, table, workspace, 0, &count) orelse return null;
+        const sample = try client.workspace_probe(arena, table, workspace, 0, &folders) orelse
+            return null;
         // A workspace search ranks root markers from the workspace, not the sampled subfolder.
         return try std.fs.path.join(arena, &.{ workspace, sample.name });
     }
@@ -962,32 +966,39 @@ pub const Client = struct {
 
     const WorkspaceProbe = struct { name: []const u8, priority: usize };
 
-    /// Find a file name read by the first installed server in table order.
+    /// Find a file name read by the first installed server in table order. Every folder down to
+    /// `PROBE_DEPTH_MAX` counts, each read whole: a large folder does not hide the others. A
+    /// dot folder is skipped; any other entry that is not a folder (a dot file, a link) is
+    /// matched by its name. `folders` counts the folders read.
     fn workspace_probe(
         client: *Client,
         arena: Allocator,
         table: *const languages.Table,
         folder: []const u8,
         depth: u32,
-        count: *u32,
+        folders: *u32,
     ) Allocator.Error!?WorkspaceProbe {
         assert(depth <= PROBE_DEPTH_MAX);
+        if (folders.* == PROBE_FOLDERS_MAX) return null;
+        folders.* += 1;
         const io = client.options.io;
-        var dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true, .follow_symlinks = false }) catch return null;
+        const open_options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+        var dir = Io.Dir.cwd().openDir(io, folder, open_options) catch return null;
         defer dir.close(io);
         var it = dir.iterate();
         var best: ?WorkspaceProbe = null;
-        while (count.* < PROBE_ENTRIES_MAX) {
+        for (0..PROBE_ENTRIES_MAX) |_| {
             const item = (it.next(io) catch break) orelse break;
-            count.* += 1;
-            if (std.mem.startsWith(u8, item.name, ".")) continue;
             const found: WorkspaceProbe = switch (item.kind) {
                 .directory => child: {
                     if (depth == PROBE_DEPTH_MAX) continue;
+                    if (std.mem.startsWith(u8, item.name, ".")) continue;
                     const path = try std.fs.path.join(arena, &.{ folder, item.name });
-                    break :child try client.workspace_probe(arena, table, path, depth + 1, count) orelse continue;
+                    const next = depth + 1;
+                    const child = try client.workspace_probe(arena, table, path, next, folders);
+                    break :child child orelse continue;
                 },
-                .file => file: {
+                else => file: {
                     for (try config_module.candidates(arena, table, item.name)) |candidate| {
                         if (best) |current| {
                             if (candidate.priority >= current.priority) break;
@@ -1001,7 +1012,6 @@ pub const Client = struct {
                     }
                     continue;
                 },
-                else => continue,
             };
             if (best == null or found.priority < best.?.priority) best = found;
             if (found.priority == 0) break;
