@@ -76,6 +76,8 @@ pub const Facts = struct {
     known: []const u8 = "",
     /// The error locations of a failed command's whole output (`bash_known.error_lines`).
     errors: []const bash_known.ErrLine = &.{},
+    /// A timeout: the stuck process's stack, read before the kill ("" = none or no tool).
+    stack: []const u8 = "",
 
     /// The call failed: an exit that is not 0 and not benign, a stop of ymir or a shell that
     /// ended.
@@ -220,6 +222,8 @@ pub fn write_trailer(writer: *std.Io.Writer, facts: Facts) std.Io.Writer.Error!v
                 "state and output later with job=ID.\n");
         }
     }
+    // Last: tests{} takes it from "stack of " on.
+    try writer.writeAll(facts.stack);
 }
 
 /// A command that sleeps or polls: its timeout is the wait, not a stuck process.

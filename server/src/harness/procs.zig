@@ -418,6 +418,8 @@ const Slot = struct {
     // The thread's side.
     child: Child = undefined,
     child_live: bool = false,
+    /// The pid of the live child for a caller (`shell_pid`); 0: none.
+    pid: std.atomic.Value(i32) = .init(0),
     streams: Streams = .merged,
     /// The harness's ends of the shell's channels (POSIX); -1: closed.
     fds: std.EnumArray(Channel, Fd) = .initFill(-1),
@@ -788,7 +790,12 @@ pub fn wait(
     }
 }
 
-/// Asks the thread to end the command (`.interrupt` or `.kill`).
+/// The pid of the shell that runs the command; 0 when it has none.
+pub fn shell_pid(procs: *Procs, id: SlotId) i32 {
+    return procs.slots[@backingInt(id)].pid.load(.acquire);
+}
+
+/// Asks the thread to end the command (`.interrupt`, `.kill` or `.timeout`).
 pub fn cancel(procs: *Procs, id: SlotId, why: outcome.Stop) void {
     assert(why != .none);
     const slot = &procs.slots[@backingInt(id)];
@@ -1264,6 +1271,7 @@ fn spawn(
     };
     slot.child.start(procs.gpa, &procs.loop, prepared, token(index, 0));
     slot.child_live = true;
+    slot.pid.store(@intCast(slot.child.os.pid), .release);
     slot.inherited_sandbox = inherit;
 }
 
@@ -1421,6 +1429,7 @@ fn release(procs: *Procs, index: usize) void {
     procs.cancel_timer(index);
     procs.close_channels(index);
     if (slot.child_live) {
+        slot.pid.store(0, .release);
         slot.child.deinit();
         slot.child_live = false;
     }

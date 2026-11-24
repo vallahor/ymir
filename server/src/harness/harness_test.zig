@@ -327,6 +327,39 @@ test "harness bash: a known check or test command gets its block in place of the
     }
 }
 
+test "harness bash: a timeout ends with the stack of the stuck process, read before the kill" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const result = fixture.bash_as(
+            \\{"command":"sleep 30","timeout":1}
+        , presentation);
+        try testing.expect(result.failed);
+        const at = std.mem.find(u8, result.text, "stack of ") orelse {
+            // Only macOS has a stack tool on every machine (sample).
+            if (builtin.os.tag != .macos) continue;
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(std.mem.find(u8, result.text, " · timed out after 1 s]\n") != null);
+        try testing.expect(std.mem.endsWith(u8, result.text[0..at], "state and output later " ++
+            "with job=ID.\n"));
+        try testing.expect(std.mem.startsWith(u8, result.text[at..], "stack of sleep (pid "));
+        try testing.expect(std.mem.find(u8, result.text[at..], "):\n") != null);
+        try testing.expect(std.mem.endsWith(u8, result.text, "\n"));
+        if (builtin.os.tag == .macos) {
+            try testing.expect(std.mem.find(u8, result.text[at..], ", via sample):\n") != null);
+            try testing.expect(std.mem.find(u8, result.text[at..], "nanosleep") != null);
+        }
+    }
+    // A command that ends in time has no stack.
+    const quick = fixture.bash(
+        \\{"command":"echo hi","timeout":5}
+    );
+    try testing.expect(std.mem.find(u8, quick.text, "stack of ") == null);
+}
+
 /// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.
 fn expect_facts(text: []const u8, before: []const u8, after: []const u8) !void {
     if (!std.mem.startsWith(u8, text, before) or !std.mem.endsWith(u8, text, after)) {
@@ -380,8 +413,11 @@ test "harness bash: the facts line in each presentation, the stop texts and an e
             \\{"command":"sleep 30","timeout":0.5}
         , presentation);
         try testing.expect(timed.failed);
-        // A command that waits: the hint to run it in the background.
-        try expect_facts(timed.text, "(no output)\n[exit 137 · ", " · timed out after 0.5 s]\n" ++
+        // A command that waits: the hint to run it in the background. The stack of the
+        // sleep comes last (its own test).
+        const stack_at = std.mem.find(u8, timed.text, "stack of ") orelse timed.text.len;
+        try expect_facts(timed.text[0..stack_at], "(no output)\n[exit 137 · ", " · timed out " ++
+            "after 0.5 s]\n" ++
             "hint: a command that waits (a sleep, a poll loop): rerun it with background=true " ++
             "to get a job id at once, do other work, and read its state and output later with " ++
             "job=ID.\n");

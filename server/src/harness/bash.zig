@@ -15,6 +15,7 @@ const Procs = @import("procs.zig");
 const bash_facts = @import("bash_facts.zig");
 const ChangedFiles = @import("changed_files.zig");
 const bash_known = @import("bash_known.zig");
+const proc_stacks = @import("../platform/proc_stacks.zig");
 
 const Result = catalog.Result;
 const Args = files.Args;
@@ -348,6 +349,7 @@ fn command_end(
     presentation: Presentation,
     changed: []const []const u8,
     known: ?bash_known.Context,
+    stack: []const u8,
 ) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
@@ -364,6 +366,8 @@ fn command_end(
     facts.command = command;
     facts.stderr = stderr;
     facts.files = changed;
+    // The stack of a stuck command: only a timeout keeps it.
+    if (finished.stop == .timeout) facts.stack = stack;
     facts.benign = bash_facts.exit1_benign(
         command,
         facts.code,
@@ -593,7 +597,8 @@ pub fn run(
     const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
         .command = command,
-        .timeout_ns = if (background) 0 else limit.ns(),
+        // A foreground command's limit is `wait_foreground`'s: it reads the stack first.
+        .timeout_ns = 0,
         .job = background,
         .streams = if (background) .merged else .split,
     }) catch |err| return switch (err) {
@@ -622,7 +627,8 @@ pub fn run(
             .{ number, number },
         ), .details_json = details };
     }
-    if (!shells.wait(id, stop, null, true)) return files.fail(arena, outcome.NOT_WATCHED, .{});
+    const stack = try wait_foreground(arena, shells, id, stop, limit, changed.io) orelse
+        return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
     const changed_files = if (repository) |root|
         try changed.since(arena, root, started)
@@ -640,7 +646,30 @@ pub fn run(
         presentation,
         changed_files,
         known,
+        stack,
     );
+}
+
+/// Waits for a foreground command until its limit. At the limit it reads the stack of the
+/// command's deepest process before the kill, then ends the command as a timeout. Gives the
+/// stack ("" when the command ended in time or no tool read it); null: the wait gave up.
+fn wait_foreground(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+    id: Procs.SlotId,
+    stop: *const std.atomic.Value(bool),
+    limit: Limit,
+    io: std.Io,
+) error{OutOfMemory}!?[]const u8 {
+    if (shells.wait(id, stop, limit.ns(), true)) return "";
+    var stack: []const u8 = "";
+    // A stop asked an interrupt already: the command ends by it, with no stack.
+    if (!stop.load(.acquire)) {
+        stack = try proc_stacks.hang_stack(arena, io, shells.shell_pid(id));
+        shells.cancel(id, .timeout);
+    }
+    if (!shells.wait(id, stop, null, true)) return null;
+    return stack;
 }
 
 /// A user's shell line (`command/exec`) that ended, as its item keeps it.
@@ -677,6 +706,7 @@ pub fn user_end(
             .direct,
             &.{},
             null,
+            "",
         );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
