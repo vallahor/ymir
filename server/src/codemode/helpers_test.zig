@@ -2129,6 +2129,36 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
     });
 }
 
+test "codemode helpers: stacks adds no shell rows to the model trace" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var workspace: @import("trace.zig").Workspace = .{ .io = testing.io, .root = root };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const source = try arena.print(
+        "text(select(2, pcall(stacks, 4194304)))\ntext(stacks({d}))",
+        .{std.c.getpid()},
+    );
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .files = workspace.files() },
+    );
+    try testing.expectEqualStrings(
+        "stacks: pid 4194304 is not a running process this agent started\n" ++
+            "Thread_0: main\n  frame 1",
+        result.text,
+    );
+    try testing.expectEqual(3, fake.results.items.len);
+}
+
 test "codemode helpers: stacks of this server's own process reads the stack through bash" {
     // stacks refuses on Windows before it reads a pid.
     if (comptime builtin.os.tag == .windows) return error.SkipZigTest;

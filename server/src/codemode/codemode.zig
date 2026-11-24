@@ -1844,7 +1844,10 @@ fn begin_nested(
         .number = number,
         .traced = traced,
         .hide_unchanged_trace = target == .builtin and target.builtin == .bash and
-            runner.bash_purpose == .git_query,
+            switch (runner.bash_purpose) {
+                .git_query, .stack_query => true,
+                .tool, .test_runner => false,
+            },
         .change = change,
         .untimed_from = untimed_from,
         .refused = runner.gate_refused,

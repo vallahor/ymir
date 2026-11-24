@@ -1321,7 +1321,7 @@ const Call = struct {
         return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
     }
 
-    const ToolMode = enum { plain, structured, test_runner, git_query };
+    const ToolMode = enum { plain, structured, test_runner, git_query, stack_query };
 
     fn call_tool_with(c: Call, tool_name: []const u8, args: Value, mode: ToolMode) LuaFailure!Value {
         const ev = c.ev;
@@ -1343,6 +1343,7 @@ const Call = struct {
             .plain, .structured => try eval.call_value(ev, f, argv[0..count]),
             .test_runner => try c.context.helper_bash(ev, f, &argv, .test_runner),
             .git_query => try c.context.helper_bash(ev, f, &argv, .git_query),
+            .stack_query => try c.context.helper_bash(ev, f, &argv, .stack_query),
         };
         return if (r.len > 0) r[0] else NIL;
     }
@@ -5349,7 +5350,7 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     const own: i64 = std.c.getpid();
     const ps_args = try new_table(ev);
     try put_text(ev, ps_args, "command", "ps -eo pid=,ppid=,etime=,rss=,args=");
-    const ps = try c.call_tool("bash", value.table_value(ps_args), true);
+    const ps = try c.call_tool_with("bash", value.table_value(ps_args), .stack_query);
     const ps_output_value = either(try get_field(ev, ps, "output"), try get_field(ev, ps, "text"));
     const ps_output = if (ps_output_value.kind == .nil) "" else try tostring(ev, ps_output_value);
     if (!value.truthy(try get_field(ev, ps, "ok"))) return c.failf("stacks: {s}", .{ps_output});
@@ -5377,7 +5378,7 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
     );
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", command);
-    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    const r = try c.call_tool_with("bash", value.table_value(bash_args), .stack_query);
     const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
     const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
     if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
