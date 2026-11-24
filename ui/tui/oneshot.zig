@@ -3,8 +3,10 @@
 //! one turn, answers every approval and dialog with no (nobody is there to answer), and waits
 //! until the session is idle with no live worker. The output is the answer (`text`), one result
 //! object (`json`), or each event of the session on its own line and then the result object
-//! (`stream-json`). With `--max-cost` it reads the `x-ymir/usage` events; when the cost reaches
-//! the value it interrupts the session's turn and cancels each live worker of the session.
+//! (`stream-json`). The cost is the session's own (the `turn.completed` usages, and
+//! `session/stats` read every `STATS_POLL_MS`) plus the usage of each worker of the session
+//! (`worker.updated`, `workers/list`). With `--max-cost`, when the cost reaches the value it
+//! interrupts the session's turn and cancels each live worker of the session.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -47,6 +49,8 @@ pub const RUN_MS_MAX: i64 = 24 * 60 * 60 * 1000;
 pub const WORKERS_MAX: u32 = 256;
 /// The wait between two reads of the socket when nothing came.
 const POLL_MS: u32 = 20;
+/// The wait between two `session/stats` reads: the session's cost while its turn runs.
+const STATS_POLL_MS: i64 = 500;
 /// The host's messages one pass reads; the rest wait for the next pass.
 const MESSAGES_PER_PASS_MAX: u32 = 256;
 /// The passes of one run. The clock (`RUN_MS_MAX`) ends a run first: a pass with no message
@@ -276,6 +280,8 @@ const Worker = struct {
     live: bool = false,
     /// `workers/cancel` went out for it.
     cancel_sent: bool = false,
+    /// The worker's own usage, from its last event or listing.
+    usage: wire.Usage = .{},
 
     fn id(worker: *const Worker) []const u8 {
         return worker.id_buffer[0..worker.id_len];
@@ -296,13 +302,10 @@ const Run = struct {
     turns_done: u32 = 0,
     /// A turn runs: `turn/start` was sent, or the host says so.
     busy: bool = true,
-    /// The sums of the `turn.completed` usages.
+    /// The sums of the `turn.completed` usages: a floor when `session/stats` lags.
     turn_cost: f64 = 0,
     turn_tokens: i64 = 0,
-    /// The highest tree total of the `x-ymir/usage` events.
-    usage_cost: f64 = 0,
-    usage_tokens: i64 = 0,
-    /// `session/stats` at the end.
+    /// `session/stats`: the session's own, read every `STATS_POLL_MS` and at the end.
     stats_cost: f64 = 0,
     stats_tokens: i64 = 0,
     workers: [WORKERS_MAX]Worker = undefined,
@@ -318,13 +321,19 @@ const Run = struct {
         state.failure.deinit(state.gpa);
     }
 
-    /// The cost so far in US$: the session's and its workers'.
+    /// The cost so far in US$: the session's own and its workers'.
     fn cost(state: *const Run) f64 {
-        return @max(state.usage_cost, state.turn_cost, state.stats_cost);
+        var workers: f64 = 0;
+        for (state.workers[0..state.worker_count]) |worker| workers += worker.usage.cost;
+        return @max(state.turn_cost, state.stats_cost) + workers;
     }
 
     fn tokens(state: *const Run) i64 {
-        return @max(state.usage_tokens, state.turn_tokens, state.stats_tokens);
+        var workers: i64 = 0;
+        for (state.workers[0..state.worker_count]) |worker| {
+            workers += worker.usage.input + worker.usage.output;
+        }
+        return @max(state.turn_tokens, state.stats_tokens) + workers;
     }
 
     fn over_cap(state: *const Run) bool {
@@ -411,30 +420,30 @@ const Run = struct {
                 const data = try decode(wire.WorkerUpdatedData, arena, event.data) orelse
                     return null;
                 const live = std.meta.stringToEnum(LiveState, data.state) != null;
-                try state.set_worker(data.session, live);
-            },
-            .@"x-ymir/usage" => {
-                const data = try decode(wire.UsageData, arena, event.data) orelse return null;
-                const total = data.tree_total;
-                state.usage_cost = @max(state.usage_cost, total.cost orelse 0);
-                const sum = total.input + total.output + total.cache_read + total.cache_write;
-                state.usage_tokens = @max(state.usage_tokens, sum);
+                try state.set_worker(data.session, live, data.usage);
             },
             else => {},
         }
         return null;
     }
 
-    fn set_worker(state: *Run, id: []const u8, live: bool) error{TooManyWorkers}!void {
+    /// A worker's state, and its usage when the host sent one.
+    fn set_worker(
+        state: *Run,
+        id: []const u8,
+        live: bool,
+        usage: ?wire.Usage,
+    ) error{TooManyWorkers}!void {
         for (state.workers[0..state.worker_count]) |*worker| {
             if (std.mem.eql(u8, worker.id(), id)) {
                 worker.live = live;
+                if (usage) |known| worker.usage = known;
                 return;
             }
         }
         if (state.worker_count == WORKERS_MAX) return error.TooManyWorkers;
         const worker = &state.workers[state.worker_count];
-        worker.* = .{ .live = live };
+        worker.* = .{ .live = live, .usage = usage orelse .{} };
         const length = @min(id.len, worker.id_buffer.len);
         @memcpy(worker.id_buffer[0..length], id[0..length]);
         worker.id_len = @intCast(length);
@@ -536,6 +545,7 @@ pub fn run(
     const started_ms = now_ms(io);
     var idle_since_ms: ?i64 = null;
     var capped_at_ms: i64 = 0;
+    var stats_at_ms = started_ms;
     var host_closed = false;
     for (0..PASSES_MAX) |_| {
         _ = pass_state.reset(.retain_capacity);
@@ -550,6 +560,13 @@ pub fn run(
         };
         try out.flush();
         const now = now_ms(io);
+        if (now - stats_at_ms >= STATS_POLL_MS) {
+            stats_at_ms = now;
+            if (try read_stats(&state, client, pass)) {
+                host_closed = true;
+                break;
+            }
+        }
         if (!state.capped and state.over_cap()) {
             state.capped = true;
             state.interrupt_wanted = true;
@@ -676,7 +693,7 @@ fn cancel_workers(state: *Run, client: *Client, arena: Allocator) !void {
         if (client.call(arena, .@"workers/list", .{ .session = state.session })) |listed| {
             for (listed.workers) |info| {
                 const live = std.meta.stringToEnum(LiveState, info.state) != null;
-                try state.set_worker(info.session, live);
+                try state.set_worker(info.session, live, info.usage);
             }
         } else |err| switch (err) {
             error.Remote => {},
@@ -694,9 +711,9 @@ fn cancel_workers(state: *Run, client: *Client, arena: Allocator) !void {
     }
 }
 
-/// `session/stats` into the run, then `session/unsubscribe`; the session stays on the host.
-/// True when the host closed the link.
-fn end_session(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}!bool {
+/// `session/stats` into the run: the session's own cost and tokens. True when the host closed
+/// the link.
+fn read_stats(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}!bool {
     if (client.call(arena, .@"session/stats", .{ .session = state.session })) |stats| {
         if (stats.cost) |cost| state.stats_cost = cost;
         state.stats_tokens = stats.tokens;
@@ -706,6 +723,13 @@ fn end_session(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory
         // The stats are a floor of the cost; the run's own sums stand without them.
         else => {},
     }
+    return false;
+}
+
+/// `session/stats` into the run, then `session/unsubscribe`; the session stays on the host.
+/// True when the host closed the link.
+fn end_session(state: *Run, client: *Client, arena: Allocator) error{OutOfMemory}!bool {
+    if (try read_stats(state, client, arena)) return true;
     client.unsubscribe(arena, state.session) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Closed, error.NotConnected => return true,
@@ -845,6 +869,28 @@ test "oneshot: a run that --max-cost stops has the cap note: with the costs on s
     );
     try expect_output(.@"stream-json", 1.0, events, events ++ "\n" ++
         \\{"type":"result","result":"half","session_id":"s1","status":"cost_cap","cost":1.5,"tokens":12,"turns":1,"is_error":true,"error":"the one-shot run reached its cost cap (--max-cost)"}
+        \\--
+        \\
+    );
+}
+
+test "oneshot: the cost is the session's own and the last usage of each worker" {
+    const events =
+        \\{"session":"s1","type":"turn.started","at":"t","data":{}}
+        \\{"session":"s1","type":"worker.updated","at":"t","data":{"session":"yw_1","state":"running","usage":{"input":5,"output":1,"cache_read":0,"cache_write":0,"cost":0.25}}}
+        \\{"session":"s1","type":"worker.updated","at":"t","data":{"session":"yw_1","state":"done","usage":{"input":10,"output":2,"cache_read":0,"cache_write":0,"cost":0.5}}}
+        \\{"session":"s1","type":"worker.updated","at":"t","data":{"session":"yw_2","state":"queued"}}
+        \\{"session":"s1","type":"turn.completed","at":"t","data":{"status":"completed","usage":{"input":10,"output":2,"cost":0.5}}}
+    ;
+    // A worker's newer usage replaces its older one; a worker with no usage adds nothing.
+    try expect_output(.json, null, events,
+        \\{"type":"result","result":"","session_id":"s1","status":"completed","cost":1,"tokens":24,"turns":1,"is_error":false}
+        \\--
+        \\
+    );
+    // Past the cap only with the workers: the session's own US$ 0.5 is under it.
+    try expect_output(.json, 0.75, events,
+        \\{"type":"result","result":"","session_id":"s1","status":"cost_cap","cost":1,"tokens":24,"turns":1,"is_error":true,"error":"the one-shot run reached its cost cap (--max-cost)"}
         \\--
         \\
     );

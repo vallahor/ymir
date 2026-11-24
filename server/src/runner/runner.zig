@@ -2016,8 +2016,8 @@ pub fn step(runner: *Runner) !void {
     }
 }
 
-/// Publishes one `usage` event for the model calls that the agent counted since the last
-/// report (none: nothing), then asks the limit. A `hold`, `stop` or `refuse` ends the
+/// Asks the limit about the model calls that the agent counted since the last report (none:
+/// nothing). A `hold`, `stop` or `refuse` ends the
 /// running turn as interrupted with the reasons in a notice; the session has no process
 /// to hold, so a hold ends its turn too.
 pub fn report_calls(runner: *Runner) !void {
@@ -2055,11 +2055,10 @@ pub fn report_calls(runner: *Runner) !void {
         .run_total = total,
         .tree_total = total,
     };
-    _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
     try runner.ask_limit(&data, now);
 }
 
-/// The re-check of a held session at the start of a turn: one `usage` event of point
+/// The re-check of a held session at the start of a turn: the limit gets a usage of point
 /// `hold` with a zero call. `continue` lets the turn go on; another decision ends it.
 fn recheck_limit(runner: *Runner) !void {
     assert(runner.limit_held);
@@ -2082,7 +2081,6 @@ fn recheck_limit(runner: *Runner) !void {
         .run_total = total,
         .tree_total = total,
     };
-    _ = try runner.publish(.@"x-ymir/usage", runner.turn_or_null(), null, null, data, null);
     try runner.ask_limit(&data, now);
 }
 

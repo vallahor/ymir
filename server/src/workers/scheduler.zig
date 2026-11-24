@@ -107,16 +107,6 @@ pub const Ring = struct {
     }
 };
 
-/// Sends a usage event to the subscribers (the wire). The data lives for the call only.
-pub const UsageSink = struct {
-    context: *anyopaque,
-    publish_fn: *const fn (context: *anyopaque, data: *const protocol.UsageData) void,
-
-    fn publish(sink: UsageSink, data: *const protocol.UsageData) void {
-        sink.publish_fn(sink.context, data);
-    }
-};
-
 /// Sends a run's change to the subscribers of its root session `session` (the wire). The run
 /// lives for the call only.
 pub const UpdateSink = struct {
@@ -134,7 +124,6 @@ pub const Options = struct {
     preparer: Preparer,
     notice: ?NoticeHook = null,
     ring: ?Ring = null,
-    usage: ?UsageSink = null,
     /// Told after each row write of a run, also a failed one: the run changed in memory.
     updated: ?UpdateSink = null,
     /// The limit plugins. Null: there is none, and nothing stops for usage.
@@ -638,7 +627,7 @@ fn start_gate(scheduler: *Scheduler, run: *Run) Error!void {
     }
 }
 
-/// Publishes the usage event of `index` and asks the limit plugins; after a model call a
+/// Asks the limit plugins about the usage of `index`; after a model call a
 /// `stop` or `hold` goes to the actor, and at the re-check of a held run a `stop` or a
 /// `continue` (its release).
 fn usage(scheduler: *Scheduler, index: u32, point: actor_module.UsagePoint) Error!void {
@@ -665,7 +654,6 @@ fn usage(scheduler: *Scheduler, index: u32, point: actor_module.UsagePoint) Erro
         .run_total = count_of(run.usage()),
         .tree_total = count_of(scheduler.actor.tree_usage(index)),
     };
-    if (scheduler.options.usage) |sink| sink.publish(&data);
     const hook = scheduler.options.limit orelse return;
     var nested_arena: std.heap.ArenaAllocator = .init(scheduler.gpa);
     defer nested_arena.deinit();

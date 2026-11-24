@@ -211,7 +211,6 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
         .runners = .{ .context = project, .vtable = &RUNNERS },
         .preparer = project.prep.preparer(),
         .ring = .{ .context = project, .ring_fn = ring },
-        .usage = .{ .context = project, .publish_fn = publish_usage },
         .updated = .{ .context = project, .publish_fn = publish_update },
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
         .notice = risk_review.hook(),
@@ -624,32 +623,6 @@ fn open_plugins(h: *Host, project: *Project, root: []const u8) void {
             std.log.warn("plugins: no limit plugin loads: {t}", .{describe_error});
         },
     };
-}
-
-/// Sends an `x-ymir/usage` event to the subscribers of the run's session (not durable).
-fn publish_usage(context: *anyopaque, data: *const protocol.UsageData) void {
-    const project: *Project = @ptrCast(@alignCast(context));
-    const h = project.h;
-    if (data.session.len == 0) return;
-    const w = h.begin();
-    (struct {
-        fn build(
-            host_ptr: *Host,
-            out: *std.Io.Writer,
-            usage: *const protocol.UsageData,
-        ) codec.EncodeError!void {
-            try out.writeAll(host.EVENT_PREFIX ++ "{\"session\":");
-            try host.quote(out, usage.session);
-            try out.writeAll(",\"type\":\"x-ymir/usage\",\"at\":");
-            try host.write_at(host_ptr, out);
-            try out.writeAll(",\"data\":");
-            try codec.encode(out, usage.*);
-            try out.writeAll("}}");
-        }
-    }).build(h, w, data) catch return;
-    const line = h.gpa.dupe(u8, h.written()) catch return;
-    defer h.gpa.free(line);
-    host.fan_out(h, data.session, line, null);
 }
 
 /// Sends a `worker.updated` event to the subscribers of the run's root session. The session's
