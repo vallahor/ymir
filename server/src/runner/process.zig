@@ -6769,6 +6769,129 @@ test "runner process: first request gets receiver git; resumed request gets the 
     );
 }
 
+test "runner process: a worker gets the grant note of a hidden path only when its run has msg" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const checkout = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(checkout).?;
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    // The hidden path: a dot entry of the home, outside the project, that only its owner
+    // can read.
+    try tmp.dir.createDir(io, "home", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.tok", .data = "tok_value" });
+    try tmp.dir.setFilePermissions(io, "home/.tok", .fromMode(0o600), .{});
+    const hidden = try tmp.dir.realPathFileAlloc(io, "home/.tok", arena);
+    // With msg: the state folder opens. Without: its planner.db is a folder, so the
+    // coordination tools (msg among them) do not open.
+    for ([_][]const u8{ "repo/state", "repo/plain" }) |state| {
+        try tmp.dir.createDir(io, state, .default_dir);
+        const settings = try arena.print("{s}/settings.json", .{state});
+        try tmp.dir.writeFile(io, .{ .sub_path = settings, .data = "{\"sandbox\":\"off\"}" });
+    }
+    try tmp.dir.createDir(io, "repo/plain/planner.db", .default_dir);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, try arena.printSentinel(
+        "{s}/.ymir/local/project.db",
+        .{root},
+        0,
+    ), .read_write, &refusal);
+    defer db.close();
+    const fake = @import("../providers/fake.zig");
+    const read: fake.Reply = .{ .script = .{
+        .tool = try arena.print("local ok, e = pcall(tools.read, {{path=[[{s}]]}}) text(e)", .{
+            hidden,
+        }),
+        .tool_name = "codemode",
+        .tool_arg = "code",
+    } };
+    const done: fake.Reply = .{ .script = .{ .text = "done" } };
+    const replies = [_]fake.Reply{ read, done, read, done };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    const lock = try arena.print("Blocked by a hard lock: reads {s}: it is treated as a " ++
+        "secret because only its owner can read it", .{hidden});
+    const note = " (a worker cannot allow it: ask your supervisor (msg); its own call on " ++
+        "the path asks the user, and an Allow for this project reaches you)";
+    const Case = struct { id: []const u8, state: []const u8, has_msg: bool };
+    const cases = [_]Case{
+        .{ .id = "yw_grant_msg", .state = "state", .has_msg = true },
+        .{ .id = "yw_grant_plain", .state = "plain", .has_msg = false },
+    };
+    for (cases) |case| {
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        try env.put("HOME", std.fs.path.dirname(hidden).?);
+        try env.put("PATH", "/usr/bin:/bin");
+        try env.put("YMIR_STATE_DIR", try arena.print("{s}/{s}", .{ root, case.state }));
+        try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+        try env.put("YMIR_MODEL", "fake/m");
+        try env.put("YMIR_TRUST_ROOTS", root);
+        try env.put(WORKERS_DIR_ENV, try arena.print("{s}/.ymir/local", .{root}));
+        const row: WorkerRun = .{
+            .id = case.id,
+            .parent = "sup:s_test",
+            .task = "Read the token.",
+            .worktree = false,
+        };
+        try worker_db.run_put(db, arena, &row, case.id, null);
+        const child = try std.process.run(arena, io, .{
+            .argv = &.{
+                try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+                "--run",
+                "--worker",
+                "--cwd",
+                checkout,
+                "--session",
+                case.id,
+                "--model",
+                "fake/m",
+                "--session-db",
+                try arena.print("{s}/{s}.db", .{ root, case.id }),
+            },
+            .environ_map = &env,
+            .cwd = .{ .path = checkout },
+            .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }) },
+        });
+        errdefer std.debug.print("worker {s}:\n{s}\n{s}\n", .{
+            case.id,
+            child.stdout,
+            child.stderr,
+        });
+        try testing.expect(child.term.success());
+    }
+    try serving.await(io);
+    // The text the worker's model gets: the read's result in its next request.
+    const Request = struct { messages: []const struct {
+        role: []const u8,
+        content: []const u8 = "",
+    } };
+    try testing.expectEqual(replies.len, provider.bodies.items.len);
+    const with_note = try arena.print("{s}{s}\n", .{ lock, note });
+    const without_note = try arena.print("{s}\n", .{lock});
+    for (cases, [_]usize{ 1, 3 }) |case, body| {
+        const request = try codec.decode(Request, arena, provider.bodies.items[body], null);
+        const result = request.messages[request.messages.len - 1];
+        errdefer std.debug.print("request {d}: {s}\n", .{ body, result.content });
+        try testing.expectEqualStrings("tool", result.role);
+        const line = if (case.has_msg) with_note else without_note;
+        try testing.expect(std.mem.find(u8, result.content, line) != null);
+        const noted = std.mem.find(u8, result.content, "a worker cannot allow it") != null;
+        try testing.expectEqual(case.has_msg, noted);
+    }
+}
+
 /// Reads up to a complete matching line from the worker's pipe. The test must not wait on a
 /// command that never produces its expected output.
 fn read_worker_output(file: std.Io.File, needle: []const u8) ![]const u8 {
