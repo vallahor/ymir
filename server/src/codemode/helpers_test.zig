@@ -2182,6 +2182,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .plan_create => "{title='parity',steps={'one'}}",
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
+            .done => "{status='pass'}",
             else => "{}",
         };
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
@@ -2327,13 +2328,10 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
     }
 }
 
-test "codemode helpers: an empty mail wait keeps its effect row" {
+test "codemode helpers: an empty mail wait keeps its effect row; tools.wait gives none" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // No catalog wait tool: tools.wait is the wait global (with one, see the next test).
-    var fake: Fake = .{ .arena = arena };
-    var desk: Desk = .{ .arena = arena, .wait_timeout = true };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var workspace: @import("trace.zig").Workspace = .{
@@ -2341,16 +2339,30 @@ test "codemode helpers: an empty mail wait keeps its effect row" {
         .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
     };
     var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        "text(pcall(tools.wait, {timeout = 1})) text(type(TOOL_CATALOG))",
-        .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
-    );
-    try testing.expectEqualStrings("true\ntable\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
-        "  1,wait,ok,-\nnet: no file changed\nverified: none in this run", result.text);
-    try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
+    const cases = [_]struct { source: []const u8, text: []const u8 }{
+        .{
+            .source = "text(pcall(wait, {timeout = 1})) text(type(TOOL_CATALOG))",
+            .text = "true\ntable\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+                "  1,wait,ok,-\nnet: no file changed\nverified: none in this run",
+        },
+        .{
+            .source = "text(pcall(tools.wait, {timeout = 1})) text(type(TOOL_CATALOG))",
+            .text = "true\ntable",
+        },
+    };
+    for (cases) |c| {
+        var fake: Fake = .{ .arena = arena };
+        var desk: Desk = .{ .arena = arena, .wait_timeout = true };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
+        );
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
+    }
 }
 
 test "codemode helpers: the wait global keeps its effect row; tools.wait adds none" {
@@ -2404,17 +2416,59 @@ test "codemode helpers: a native wait_workers{} without ids gives an empty table
     }
 }
 
-test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
+test "codemode helpers: done{} checks its fields and status before the coordination call" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const fields = "fields: status, summary, text, checks, issues, not_checked, red_green, " ++
+        "red_green_verify\nform: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+        "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
+        "not_checked={\"...\"}}";
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
+        .{
+            .source = "local ok = pcall(done, {status='pass', red_green_verify=true}) " ++
+                "return tostring(ok)",
+            .text = "true",
+            .seen = "done {\"red_green_verify\":true,\"status\":\"pass\"}",
+        },
+        .{
+            .source = "return select(2, pcall(done, {summary='s'}))",
+            .text = "done: status is required; " ++ fields,
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(done, {status='pass', zz=1}))",
+            .text = "done: unknown field zz; " ++ fields,
+            .seen = "",
+        },
+    };
+    for (cases) |c| {
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+    }
+}
+
+test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers, else to wait" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var stop: std.atomic.Value(bool) = .init(false);
     const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
-        // Only the unprefixed helper name resolves.
+        // Only the unprefixed names resolve.
         .{
-            .source = "return tostring(tools.wait == wait)..' '..type(tools.read_mail)..' " ++
-                "'..type(tools.mcp__ymir__wait)",
-            .text = "true nil nil",
+            .source = "return tostring(tools.wait == wait)..' '..tostring(tools.read_mail == " ++
+                "tools.wait)..' '..type(tools.mcp__ymir__wait)",
+            .text = "false true nil",
             .seen = "",
         },
         .{
@@ -2423,24 +2477,24 @@ test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent
             .seen = "wait {\"seconds\":1}",
         },
         .{
-            .source = "tools.wait{seconds=5}",
+            .source = "tools.read_mail(5)",
             .text = "(no output)",
             .seen = "wait {\"seconds\":5}",
         },
         .{
             .source = "tools.wait{mail=true, call=9}",
             .text = "(no output)",
-            .seen = "wait {\"call\":9,\"mail\":true}",
+            .seen = "wait {\"call\":9}",
         },
         .{
             .source = "tools.wait{ids={'w1'}, seconds=3}",
             .text = "(no output)",
-            .seen = "wait {\"ids\":[\"w1\"],\"seconds\":3}",
+            .seen = "wait_workers {\"ids\":[\"w1\"],\"seconds\":3}",
         },
         .{
-            .source = "tools.wait{ids={'w2'}}",
+            .source = "tools.wait{id='w2'}",
             .text = "(no output)",
-            .seen = "wait {\"ids\":[\"w2\"]}",
+            .seen = "wait_workers {\"ids\":[\"w2\"]}",
         },
         .{
             .source = "return select(2, pcall(tools.wait, true))",

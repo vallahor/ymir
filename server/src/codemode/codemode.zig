@@ -1414,6 +1414,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
+    const mail_wait = value.raw_get_str(&ev.o, ev.globals, "wait");
     const alias = try lib.builtin(ev, "__index", tools_alias);
     const mt = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, mt, "__index", alias);
@@ -1438,6 +1439,13 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     try entry_helpers(ev, table);
+    // tools.wait and tools.read_mail route a call by its fields (lua_wait_any).
+    const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
+    const wait_vals = try ev.arena.alloc(Value, 1);
+    wait_vals[0] = mail_wait;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_vals;
+    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait_any);
+    try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
 }
@@ -1509,6 +1517,63 @@ fn remember_text(
     });
 }
 
+/// tools.wait and tools.read_mail: ids (or id, run) wait for those workers through the
+/// global wait_workers{}; else the next mail through the wait helper without a trace row,
+/// because a mail wait changes no file. A number is the seconds; nil gives no fields.
+fn lua_wait_any(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
+    const mail_wait = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))][0];
+    var given = lib.arg(args, 0);
+    switch (given.kind) {
+        .int, .float => {
+            const t = try value.new_table(&ev.o, ev.arena, 0, .none);
+            try value.raw_set_str(&ev.o, ev.arena, t, "seconds", given);
+            given = value.table_value(t);
+        },
+        .nil, .table, .string => {},
+        else => return eval.throw_at_caller(ev, try ev.arena.print(
+            "attempt to index a {s} value (local 'a')",
+            .{value.type_name(given)},
+        )),
+    }
+    const fields = if (given.kind == .table) given.u.t else null;
+    const Field = struct {
+        fn get(e: *Eval, t: ?TableId, key: []const u8) Value {
+            return if (t) |id| value.raw_get_str(&e.o, id, key) else NIL;
+        }
+    };
+    var ids = Field.get(ev, fields, "ids");
+    if (!value.truthy(ids)) ids = Field.get(ev, fields, "id");
+    if (!value.truthy(ids)) ids = Field.get(ev, fields, "run");
+    var seconds = Field.get(ev, fields, "seconds");
+    if (!value.truthy(seconds)) seconds = Field.get(ev, fields, "timeout");
+    const q = try value.new_table(&ev.o, ev.arena, 0, .none);
+    var target = mail_wait;
+    if (ids.kind != .nil) {
+        target = value.raw_get_str(&ev.o, ev.globals, "wait_workers");
+        if (ids.kind != .table) {
+            const list = try value.new_table(&ev.o, ev.arena, 0, .none);
+            try value.raw_set(&ev.o, ev.arena, list, value.int_value(1), ids);
+            ids = value.table_value(list);
+        }
+        try value.raw_set_str(&ev.o, ev.arena, q, "ids", ids);
+        if (target.kind != .function) return eval.throw_at_caller(ev, try ev.arena.print(
+            "attempt to call a {s} value (global 'wait_workers')",
+            .{value.type_name(target)},
+        ));
+    } else {
+        try value.raw_set_str(&ev.o, ev.arena, q, "call", Field.get(ev, fields, "call"));
+    }
+    try value.raw_set_str(&ev.o, ev.arena, q, "seconds", seconds);
+    if (ids.kind != .nil) return eval.call_function(ev, target.u.func, &.{value.table_value(q)});
+    // The mail wait reads: neither it nor its msg call takes a trace row.
+    const runner = runner_of(ev);
+    if (runner.trace) |*t| t.inner += 1;
+    defer if (runner.trace) |*t| {
+        t.inner -= 1;
+    };
+    return eval.call_function(ev, target.u.func, &.{value.table_value(q)});
+}
+
 /// Client prefixes name catalog tools, not helpers. Other missing names give nil.
 fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
     const t = lib.arg(args, 0);
@@ -1552,21 +1617,8 @@ fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
     const listed = value.raw_get_str(&ev.o, table, name);
     if (listed.kind != .function or listed.u.func != global.u.func) return;
-    const catalog_wait = for (runner_of(ev).tools) |tool| {
-        if (std.mem.eql(u8, tool.name, "wait")) break true;
-    } else false;
-    if (helpers.helper_of(name) != .wait or !catalog_wait) {
-        try value.raw_set_str(&ev.o, ev.arena, table, name, f);
-        return;
-    }
-    // With a catalog wait tool, tools.wait is its own function: its call adds no effect row,
-    // as the reference's catalog route; the wait global keeps its row.
-    const routed = try lib.builtin(ev, name, lua_entry);
-    const routed_vals = try ev.arena.alloc(Value, 3);
-    @memcpy(routed_vals[0..2], vals);
-    routed_vals[2] = value.TRUE;
-    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(routed.u.func))] = routed_vals;
-    try value.raw_set_str(&ev.o, ev.arena, table, name, routed);
+    // tools.wait is set again after this (lua_wait_any).
+    try value.raw_set_str(&ev.o, ev.arena, table, name, f);
 }
 
 /// Report the helper's own outcome, not those of the calls it uses to make its result.
@@ -1605,7 +1657,6 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             if (index) |i| {
                 if (result) |out| {
                     t.entry_end(i, entry_failed(ev, helper, out));
-                    if (vals.len > 2) t.hide_unchanged(i);
                 } else |_| {
                     t.entry_end(i, true);
                 }
@@ -3094,6 +3145,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
+    else if (helper == .wait_workers and runner.catalog.find("wait") != null)
+        // The catalog's wait takes the ids too: it serves wait_workers{} (tools.wait{ids=...}).
+        try call_catalog(ev, runner, "wait", call_json, true)
     else
         return eval.throw(
             ev,

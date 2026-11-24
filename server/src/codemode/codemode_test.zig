@@ -576,13 +576,14 @@ test "codemode: discovery follows the helper binding in the tools table" {
     var r: Run = .init();
     defer r.deinit();
     // No check tool: tools.check is the helper. With a catalog wait, tools.wait is its own
-    // route to the wait helper (no effect row), so it is not the wait global.
+    // route (no effect row), so it is not the wait global; tools.read_mail is the same route.
     const catalog = Fake.TOOLS ++ [_]Tool{
         .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
     };
     r.fake.tools = &catalog;
-    try r.go("return tostring(tools.check == check)..' '..tostring(tools.wait == wait)", r.opts());
-    try testing.expectEqualStrings("true false", r.result.text);
+    try r.go("return tostring(tools.check == check)..' '..tostring(tools.wait == wait)..' '.." ++
+        "tostring(tools.read_mail == tools.wait)", r.opts());
+    try testing.expectEqualStrings("true false true", r.result.text);
     try r.go("return signature('tools.check')", r.opts());
     try testing.expectEqualStrings(
         "check{paths?:string[]} -> 3 values, not a table: local ok, report, items = check{...}. ok:boolean (true when clean), report:string (text), items:{path, line, col?, severity, message, symbol?, symbol_kind?, signature?, source?}[] (symbol: the enclosing definition of an error; source: the checker or language server); diagnostics do not raise.",
