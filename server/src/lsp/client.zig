@@ -339,15 +339,8 @@ pub const Client = struct {
             return client.ask_workspace(arena, table, request, deadline);
         if (is_positional(request.kind) and request.path.len == 0)
             return client.ask_file(arena, table, request, "", .document, deadline);
-        // The diagnostics of a file outside the workspace come from its server too, as check{}
-        // asks for them.
-        const absolute = if (request.kind == .diagnostics)
-            try client.absolute_of(arena, request.path)
-        else
-            try client.resolve(
-                arena,
-                request.path,
-            ) orelse return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
+        // A file outside the workspace is asked of its own server, with the root of its project.
+        const absolute = try client.absolute_of(arena, request.path);
         const io = client.options.io;
         const stat = Io.Dir.cwd().statFile(io, absolute, .{}) catch null;
         if (stat) |info| {
@@ -676,8 +669,7 @@ pub const Client = struct {
         request: Request,
         navigation_deadline: u64,
     ) Allocator.Error!Answer {
-        const absolute = try client.resolve(arena, request.path) orelse
-            return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
+        const absolute = try client.absolute_of(arena, request.path);
         const stat = Io.Dir.cwd().statFile(client.options.io, absolute, .{}) catch null;
         if (stat == null and request.path.len > 0) return client.no_file(arena, absolute);
         const use_workspace = request.path.len == 0 or (stat != null and stat.?.kind == .directory);
@@ -1024,13 +1016,6 @@ pub const Client = struct {
         else
             try std.fs.path.join(arena, &.{ client.options.workspace, path });
         return std.fs.path.resolve(arena, &.{joined});
-    }
-
-    /// The absolute path of a request path inside the workspace, or null.
-    fn resolve(client: *Client, arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
-        const absolute = try client.absolute_of(arena, path);
-        if (!inside(absolute, client.options.workspace)) return null;
-        return absolute;
     }
 
     const StartupNotes = struct {

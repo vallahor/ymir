@@ -1568,6 +1568,21 @@ test "lsp check: a file outside the workspace gets the diagnostics of its server
     try testing.expectEqual(@as(u32, 1), fixture.servers.count());
 }
 
+test "lsp tool: a file outside the workspace is navigated with its server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "out");
+    try fixture.write("out/a.fk", SOURCE);
+    const text = try check_text(&fixture,
+        \\text(tools.lsp{action="symbols", path="../out/a.fk"})
+    );
+    try expect_contains(text, "alpha (function) :1-3");
+    try testing.expect(std.mem.find(u8, text, "outside the workspace") == null);
+    try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
 test "lsp check: two marker roots start two servers, one per server id and root" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
