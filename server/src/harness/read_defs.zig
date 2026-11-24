@@ -517,6 +517,7 @@ fn read_form(
             names,
             shape,
             source_left,
+            bare,
         );
         if (body or region != null) return files.fail(arena, "{s} is a folder: body and region need a file; " ++
             "outline=true lists its files' definitions, symbol= searches it", .{shown});
@@ -931,9 +932,11 @@ fn name_search(
     names: []const []const u8,
     shape: Shape,
     source_left: ?*u32,
+    bare: bool,
 ) Allocator.Error!Result {
     var sources: std.ArrayList(Source) = .empty;
     var all: std.ArrayList(Entry) = .empty;
+    var guessed: ?[]const u8 = null;
     const failure = try collect(
         arena,
         context,
@@ -944,8 +947,18 @@ fn name_search(
         source_left,
         &sources,
         &all,
+        &guessed,
     );
     if (failure) |why| return incomplete_search(arena, why);
+    // Guesses do not establish absence: with no exact match the search is incomplete.
+    if (guessed) |guess| {
+        var found = false;
+        for (names) |name| {
+            const at = try find(arena, all.items, name);
+            if (at.at.len > 0 and !at.partial) found = true;
+        }
+        if (!found) return incomplete_search(arena, guess);
+    }
     const scope = try files.display_read(arena, context, full);
     var where: Io.Writer.Allocating = .init(arena);
     write_where(
@@ -954,7 +967,9 @@ fn name_search(
         sources.items.len,
         names,
     ) catch return error.OutOfMemory;
-    return answer(
+    var tree = shape;
+    tree.tree = true;
+    var result = try answer(
         arena,
         context,
         finder,
@@ -963,9 +978,17 @@ fn name_search(
         sources.items,
         all.items,
         where.written(),
-        shape,
+        tree,
         false,
     );
+    // The text notes the guesses; a JSON payload keeps its shape.
+    if (guessed) |guess| {
+        if (!bare and !result.failed and result.text.len > 0) result.text = try arena.print(
+            "{s}\n(note: incomplete symbol search: {s}; other definitions may be missed)",
+            .{ std.mem.trimEnd(u8, result.text, "\n"), guess },
+        );
+    }
+    return result;
 }
 
 /// Files one kind union lists in a folder; a longer listing fails as truncated.
@@ -1221,7 +1244,8 @@ fn kind_scope_hint(arena: Allocator, path: []const u8) Allocator.Error![]const u
 }
 
 /// The files under `full` that hold one of `names`, appended to `sources` and their definitions
-/// to `all`. A result: the search is incomplete.
+/// to `all`. A result: the search is incomplete. A candidate with only line-based guesses sets
+/// `guessed` once and the search goes on; with no `guessed` it ends the search.
 fn collect(
     arena: Allocator,
     context: *const files.Context,
@@ -1232,6 +1256,7 @@ fn collect(
     source_left: ?*u32,
     sources: *std.ArrayList(Source),
     all: *std.ArrayList(Entry),
+    guessed: ?*?[]const u8,
 ) Allocator.Error!?[]const u8 {
     const walked = try files.walk_for(arena, context, full);
     const prefix = try files.walk_prefix(arena, context, full);
@@ -1293,6 +1318,12 @@ fn collect(
             @intCast(sources.items.len),
             source_left != null or shape.structured,
         );
+        if (source.language == null) {
+            const guess = try arena.print("candidate {s} has only line-based guesses; symbol " ++
+                "absence is not established; {s}", .{ shown, try kind_scope_hint(arena, shown) });
+            const first = guessed orelse return guess;
+            if (first.* == null) first.* = guess;
+        }
         try sources.append(arena, source);
         try all.appendSlice(arena, source.entries);
     }
@@ -1357,6 +1388,7 @@ fn recover(
             null,
             &sources,
             &all,
+            null,
         );
         if (failure) |why| return try files.fail(
             arena,
@@ -1491,7 +1523,7 @@ fn recovered_answer(
 ) Allocator.Error!Result {
     if (structured) return answer_json(arena, sources, all, picks, many, missing, null);
     var out: Io.Writer.Allocating = .init(arena);
-    write_answer(&out.writer, sources, all, picks, many, missing, where) catch
+    write_answer(&out.writer, sources, all, picks, many, missing, where, false) catch
         return error.OutOfMemory;
     const failed = picks.len == 0 and many.len == 0;
     const text = out.written();
@@ -1621,6 +1653,8 @@ const Shape = struct {
     structured: bool,
     /// json=true with one symbol: its matches as a bare list, or the text failure.
     bare_symbol: bool = false,
+    /// The sources are a folder's candidates: a missing name never reads as a guess miss.
+    tree: bool = false,
 };
 
 fn answer(
@@ -1727,6 +1761,7 @@ fn answer(
             many.items,
             missing.items,
             where,
+            !shape.tree and guessed_only(sources),
         ) catch return error.OutOfMemory;
     }
     if (shape.callees and names.len == 1 and picks.items.len == 1) {
@@ -1939,6 +1974,8 @@ fn write_answer(
     many: []const Miss,
     missing: []const Miss,
     where: []const u8,
+    /// The one source was guessed by lines: a missing name is not resolved, not absent.
+    guessed: bool,
 ) Writer.Error!void {
     var used: usize = 0;
     var cut = picks.len;
@@ -1978,7 +2015,6 @@ fn write_answer(
     for (missing) |miss| {
         if (wrote) try w.writeByte('\n');
         wrote = true;
-        const guessed = guessed_only(sources);
         if (guessed) {
             try w.print(
                 "symbol \"{s}\" not resolved by line-based guesses in {s} ({d} guesses; absence " ++
@@ -3447,6 +3483,40 @@ test "read defs: a missing file's recovery search over the candidate limit is in
     const complete = try fixture.call(files.read, lines_args, false);
     try testing.expect(!complete.failed);
     try testing.expect(std.mem.find(u8, complete.text, "Target · lines/z.odin:2") != null);
+}
+
+test "read defs: a candidate with only line-based guesses leaves a symbol search incomplete" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("g/a.foo", "Target here\n");
+    try fixture.put("g/b.zig", "fn Target() void {}\n");
+    try fixture.put("h/a.foo", "Target here\n");
+    const guess = "only line-based guesses; symbol absence is not established; no usable " ++
+        "outline for this file; use LSP or text search; line-based guesses do not establish " ++
+        "symbol absence";
+    // Found in a parsed file: the answer, with a note in the text.
+    const found = try fixture.call(files.read, "{\"path\":\"g\",\"symbol\":\"Target\"}", false);
+    try testing.expect(!found.failed);
+    try testing.expectEqualStrings("Target · g/b.zig:1-1 · 1 line\n" ++
+        "     1\tfn Target() void {}\n(note: incomplete symbol search: candidate g/a.foo " ++
+        "has " ++ guess ++ "; other definitions may be missed)", found.text);
+    // json=true keeps the payload's shape.
+    const json_args = "{\"path\":\"g\",\"symbols\":[\"Target\"],\"json\":true}";
+    const json = try fixture.call(files.read, json_args, false);
+    try testing.expect(!json.failed);
+    try testing.expect(std.mem.find(u8, json.text, "(note:") == null);
+    // Not found: the search is incomplete, not a miss.
+    const absent = try fixture.call(files.read, "{\"path\":\"h\",\"symbol\":\"Target\"}", false);
+    try testing.expect(absent.failed);
+    try testing.expectEqualStrings("incomplete symbol search: candidate h/a.foo has " ++ guess ++
+        "; absence is not established; narrow the path or use LSP/text search", absent.text);
+    // A missing file's recovery search ends at the first guessed candidate.
+    const missing_args = "{\"path\":\"h/gone.zig\",\"symbol\":\"Target\"}";
+    const missing = try fixture.call(files.read, missing_args, false);
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("h/gone.zig does not exist; recovery search failed: " ++
+        "candidate h/a.foo has " ++ guess, missing.text);
 }
 
 test "read defs: refs_skip of a file with no grammar" {
