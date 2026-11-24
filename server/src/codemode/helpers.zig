@@ -2688,7 +2688,13 @@ pub fn signature(
     else
         lookup(tools, name);
     if (named == .none) return .{ .missing = try unknown_tool_text(arena, tool_part(name)) };
-    return .{ .text = try signature_text(arena, named) };
+    const text = try signature_text(arena, named);
+    const hint = switch (named) {
+        .tool => |tool| @import("root_signature.zig").of(tool.name),
+        .helper, .none => "",
+    };
+    if (hint.len == 0) return .{ .text = text };
+    return .{ .text = try std.mem.concat(arena, u8, &.{ text, hint }) };
 }
 
 /// The names signature() takes for the re library: its call forms and the regex syntax, with

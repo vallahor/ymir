@@ -1177,11 +1177,13 @@ test "codemode helpers: fmt, signature and contract" {
         },
         .{
             .source = "return signature('read')",
-            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+            .text = "tools.read{offset?:integer, path:string}: Read a file." ++
+                @import("root_signature.zig").HINT,
         },
         .{
             .source = "return signature('tools.read')",
-            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+            .text = "tools.read{offset?:integer, path:string}: Read a file." ++
+                @import("root_signature.zig").HINT,
         },
         .{
             .source = "return select(2, pcall(signature, 5))",
@@ -1221,7 +1223,8 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
         // tools.NAME and async.NAME name the catalog tool; the error shows NAME without the prefix.
         .{
             .source = "return signature('async.read')",
-            .text = "tools.read{offset?:integer, path:string}: Read a file.",
+            .text = "tools.read{offset?:integer, path:string}: Read a file." ++
+                @import("root_signature.zig").HINT,
         },
         .{
             .source = "return select(2, pcall(signature, 'tools.nope'))",
@@ -1278,13 +1281,41 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
             .source = "return select(2, pcall(contract, 'async.nope'))",
             .text = "contract: unknown tool tools.nope; ALL_TOOLS lists the tools",
         },
-        // A contract's text is the signature.
+        // The root hint is only in signature; other contract texts agree with signature.
         .{
-            .source = "return tostring(contract('read')) == signature('read') and " ++
+            .source = "return tostring(contract('read')) ~= signature('read') and " ++
                 "tostring(contract('tail')) == signature('tail')",
             .text = "true",
         },
     });
+}
+
+test "library roots: signature shows the exact hint after each read form" {
+    const expected = "\npath also takes a library root NAME:REL " ++
+        "(read-only, e.g. \"lib:pkg/file\"); results show that form; " ++
+        "ls{path=\":\"} lists the roots.";
+    const source =
+        \\local names = {'read', 'tools.read', 'async.read'}
+        \\local lines = {}
+        \\for _, name in ipairs(names) do
+        \\  local body = signature(name)
+        \\  local first = string.find(body, '\npath also takes', 1, true)
+        \\  lines[#lines+1] = string.sub(body, first)
+        \\end
+        \\return table.concat(lines)
+    ;
+    try expect_cases(&.{
+        .{ .source = source, .text = expected ++ expected ++ expected },
+    });
+    const root_hint = @import("root_signature.zig");
+    try testing.expectEqualStrings(expected, root_hint.of("read"));
+    try testing.expectEqualStrings(expected, root_hint.of("grep"));
+    try testing.expectEqualStrings(expected, root_hint.of("find"));
+    try testing.expectEqualStrings(expected, root_hint.of("ls"));
+    try testing.expectEqualStrings(expected, root_hint.of("scout"));
+    try testing.expectEqualStrings("", root_hint.of("write"));
+    try testing.expectEqualStrings("", root_hint.of("edit"));
+    try testing.expectEqualStrings("", root_hint.of("bash"));
 }
 
 /// check's false that no outcome field read: the note at the end of the run.
