@@ -6,7 +6,8 @@
 //! "Failures"): every failure text is fixed and holds no secret; a failed callback is a Lua
 //! error, a native error emit or a native non-zero return; an `is_error` member of a result is
 //! data; every batch entry is checked before any I/O; a transport, cancel or limit failure
-//! stops the operation with no partial result, and nothing is sent again.
+//! stops the operation with no partial result, and nothing is sent again. A WebSocket envelope
+//! runs one exchange; each exchange failure has its fixed text.
 const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -16,6 +17,7 @@ const Package = @import("package.zig");
 const NativePlugin = @import("native_plugin.zig");
 const Plugin = @import("invoke.zig");
 const service = @import("service.zig");
+const websocket_test = @import("websocket_test.zig");
 
 const testing = std.testing;
 const Failure = service.Failure;
@@ -174,6 +176,32 @@ const Route = enum {
 /// A body of 600 KiB: two of them pass 1 MiB.
 const BIG_BYTES = 600 * 1024;
 
+/// The fake origin's WebSocket paths. `echo` gives the sent messages back, `escaped` gives
+/// messages whose JSON is over 1 MiB, `live` runs the production client against the local
+/// server of `Fixture.live_origin`; each other path fails with the error of its name.
+const SocketRoute = enum {
+    echo,
+    escaped,
+    live,
+    setup,
+    transport,
+    timeout,
+    cancelled,
+    limit,
+    upgrade,
+    send,
+    receive,
+    expected_text,
+    message_limit,
+    frame_limit,
+    invalid_close,
+    invalid_text,
+};
+
+/// Messages of 40 KiB of 0x01: 200 KiB, and six JSON bytes for each byte.
+const ESCAPED_COUNT = 5;
+const ESCAPED_BYTES = 40 * 1024;
+
 /// A host with the `svc` service tool of one runtime, its fake origin and its credential.
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -182,8 +210,12 @@ const Fixture = struct {
     stop: std.atomic.Value(bool) = .init(false),
     credential: Credential = .set,
     sends: u32 = 0,
-    /// Every send carried the bearer credential.
+    /// Every send and exchange carried the bearer credential, and each exchange the origin
+    /// and the stop of the call.
     authorized: bool = true,
+    /// The production transport and the local origin of the `live` WebSocket path.
+    live: ?*service.HttpTransport = null,
+    live_origin: []const u8 = "",
 
     /// The fixture must not move after `init`: the host keeps pointers into it.
     fn init(fixture: *Fixture, runtime: Runtime) !void {
@@ -266,11 +298,48 @@ const Fixture = struct {
     }
 
     fn exchange(
-        _: *anyopaque,
-        _: Allocator,
-        _: service.WebSocket,
+        context: *anyopaque,
+        arena: Allocator,
+        socket: service.WebSocket,
     ) service.Transport.WebSocketError![]const []const u8 {
-        return error.Transport;
+        const fixture: *Fixture = @ptrCast(@alignCast(context));
+        fixture.sends += 1;
+        const own_stop = if (socket.stop) |stop| stop == &fixture.stop else false;
+        fixture.authorized = fixture.authorized and own_stop and
+            std.mem.eql(u8, socket.origin, BASE) and
+            std.mem.eql(u8, socket.authorization, "Bearer " ++ SECRET);
+        const route = std.meta.stringToEnum(SocketRoute, socket.path[1..]) orelse
+            return error.Transport;
+        return switch (route) {
+            .echo => socket.messages,
+            .escaped => escaped: {
+                const messages = try arena.alloc([]const u8, ESCAPED_COUNT);
+                for (messages) |*message| {
+                    const bytes = try arena.alloc(u8, ESCAPED_BYTES);
+                    @memset(bytes, 0x01);
+                    message.* = bytes;
+                }
+                break :escaped messages;
+            },
+            .live => live: {
+                var routed = socket;
+                routed.origin = fixture.live_origin;
+                break :live fixture.live.?.transport().exchange(arena, routed);
+            },
+            .setup => error.Setup,
+            .transport => error.Transport,
+            .timeout => error.Timeout,
+            .cancelled => error.Cancelled,
+            .limit => error.Limit,
+            .upgrade => error.Upgrade,
+            .send => error.Send,
+            .receive => error.Receive,
+            .expected_text => error.ExpectedText,
+            .message_limit => error.MessageLimit,
+            .frame_limit => error.FrameLimit,
+            .invalid_close => error.InvalidClose,
+            .invalid_text => error.InvalidText,
+        };
     }
 
     fn send(
@@ -346,6 +415,21 @@ fn many_headers(comptime count: u32) []const u8 {
 
 fn fmt_name(comptime index: usize) []const u8 {
     return std.fmt.comptimePrint("X-{d}", .{index});
+}
+
+/// A WebSocket envelope of `path` with more members after it.
+fn exchange_args(comptime path: []const u8, comptime rest: []const u8) []const u8 {
+    return "{\"kind\":\"websocket\",\"path\":\"/" ++ path ++ "\"" ++ rest ++ "}";
+}
+
+/// A WebSocket envelope whose exchange fails with the error of `path`.
+fn socket_failure(comptime path: []const u8, comptime failure: Failure) Case {
+    return .{
+        .name = "a WebSocket exchange failure: " ++ path,
+        .args = exchange_args(path, ""),
+        .text = failure.text(),
+        .sends = 1,
+    };
 }
 
 const LONG_VALUE: []const u8 = &@as([service.HEADER_BYTES_MAX]u8, @splat('v'));
@@ -647,13 +731,67 @@ const CASES = [_]Case{
         .args = "{\"kind\":\"websocket\",\"path\":\"/events\",\"receive\":33}",
         .text = INVALID_REQUEST,
     },
-    // Kept difference: this server has no WebSocket client, so a valid WebSocket envelope
-    // fails before any I/O.
+    // The WebSocket exchange.
     .{
-        .name = "a WebSocket envelope",
-        .args = "{\"kind\":\"websocket\",\"path\":\"/events\",\"messages\":[\"m\"],\"receive\":1}",
-        .text = Failure.websocket_unavailable.text(),
+        .name = "a WebSocket exchange gives its messages to the response callback",
+        .args = exchange_args("echo", ",\"messages\":[\"a\",\"\"],\"receive\":2,\"timeout_ms\":0"),
+        .text = "{\"messages\":[\"a\",\"\"],\"closed\":true}",
+        .is_error = false,
+        .sends = 1,
     },
+    .{
+        .name = "a WebSocket exchange with no messages",
+        .args = exchange_args("echo", ""),
+        .text = "{\"messages\":[],\"closed\":true}",
+        .is_error = false,
+        .sends = 1,
+    },
+    .{
+        .name = "the WebSocket result escapes quotes, backslashes and control bytes",
+        .args = exchange_args(
+            "echo",
+            ",\"messages\":[\"<\u{e9}\\\"\\\\\\u0001/\\u007f>\"],\"receive\":1",
+        ),
+        .text = "{\"messages\":[\"<\u{e9}\\\"\\\\\\u0001/\\u007f>\"],\"closed\":true}",
+        .is_error = false,
+        .sends = 1,
+    },
+    .{
+        .name = "WebSocket messages of 200 KiB whose JSON is over 1 MiB",
+        .args = exchange_args("escaped", ""),
+        .text = RESPONSE_LIMIT,
+        .sends = 1,
+    },
+    .{
+        .name = "a WebSocket envelope with no credential",
+        .args = exchange_args("echo", ""),
+        .credential = .unset,
+        .text = NO_CREDENTIAL,
+    },
+    .{
+        .name = "a cancel before the dispatch of a WebSocket envelope",
+        .args = exchange_args("echo", ""),
+        .stopped = true,
+        .text = "plugin tool cancelled before dispatch",
+    },
+    .{
+        .name = "a WebSocket timeout_ms over 60000",
+        .args = exchange_args("echo", ",\"timeout_ms\":60001"),
+        .text = INVALID_REQUEST,
+    },
+    socket_failure("setup", .websocket_setup),
+    socket_failure("transport", .transport),
+    socket_failure("timeout", .timeout),
+    socket_failure("cancelled", .cancelled),
+    socket_failure("limit", .response_limit),
+    socket_failure("upgrade", .websocket_upgrade),
+    socket_failure("send", .websocket_send),
+    socket_failure("receive", .websocket_receive),
+    socket_failure("expected_text", .websocket_expected_text),
+    socket_failure("message_limit", .websocket_message_limit),
+    socket_failure("frame_limit", .websocket_frame_limit),
+    socket_failure("invalid_close", .websocket_invalid_close),
+    socket_failure("invalid_text", .websocket_invalid_text),
 };
 
 fn run_table(runtime: Runtime) !void {
@@ -698,4 +836,75 @@ test "plugin service table: a Lua plugin gives the fixed text of each case" {
 
 test "plugin service table: a native plugin gives the fixed text of each case" {
     try run_table(.native);
+}
+
+const Live = enum { exchange, cancel };
+
+/// One WebSocket tool call through the plugin and the production client to a local server.
+fn run_live(runtime: Runtime, live: Live) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var fixture: Fixture = undefined;
+    try fixture.init(runtime);
+    defer fixture.deinit();
+    var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer call_arena.deinit();
+    const arena = call_arena.allocator();
+    var server: websocket_test.Server = try .init(io);
+    defer server.deinit(io);
+    var transport: service.HttpTransport = .init(testing.allocator, io);
+    defer transport.deinit();
+    fixture.live = &transport;
+    fixture.live_origin = try server.origin(arena);
+    switch (live) {
+        .exchange => {
+            server.script = &.{ 0x81, 5, 'w', 'o', 'r', 'l', 'd' };
+            server.reply_close = true;
+        },
+        .cancel => server.stop = &fixture.stop,
+    }
+    var serving = try io.concurrent(websocket_test.Server.serve, .{ &server, io });
+    defer serving.cancel(io);
+    const outcome = try fixture.host.call_tool(arena, TOOL, exchange_args(
+        "live",
+        ",\"messages\":[\"hello\"],\"receive\":1,\"timeout_ms\":1000",
+    ), .{ .stop = &fixture.stop });
+    serving.await(io);
+    try testing.expect(fixture.authorized);
+    const head = server.head[0..server.head_len];
+    try testing.expect(std.mem.startsWith(u8, head, "GET /live HTTP/1.1\r\n"));
+    try testing.expect(std.mem.find(u8, head, "\r\nAuthorization: Bearer " ++ SECRET ++ "\r\n") !=
+        null);
+    try server.expect_frame(0, 0x81, "hello");
+    switch (live) {
+        .exchange => {
+            try testing.expectEqualStrings(
+                "{\"messages\":[\"world\"],\"closed\":true}",
+                outcome.text,
+            );
+            try testing.expect(!outcome.is_error);
+            try server.expect_frame(1, 0x88, &.{ 0x03, 0xe8 });
+        },
+        .cancel => {
+            try testing.expectEqualStrings(Failure.cancelled.text(), outcome.text);
+            try testing.expect(outcome.is_error);
+            try testing.expectEqual(1, server.frame_count);
+        },
+    }
+}
+
+test "plugin service: a Lua plugin runs a WebSocket exchange with a local server" {
+    try run_live(.lua, .exchange);
+}
+
+test "plugin service: a native plugin runs a WebSocket exchange with a local server" {
+    try run_live(.native, .exchange);
+}
+
+test "plugin service: a stop cancels the WebSocket exchange of a Lua plugin" {
+    try run_live(.lua, .cancel);
+}
+
+test "plugin service: a stop cancels the WebSocket exchange of a native plugin" {
+    try run_live(.native, .cancel);
 }

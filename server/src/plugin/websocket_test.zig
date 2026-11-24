@@ -153,7 +153,12 @@ pub const Server = struct {
     }
 
     /// Checks client frame `index`: its first byte, its mask bit and its payload.
-    fn expect_frame(server: *const Server, index: u32, first: u8, payload: []const u8) !void {
+    pub fn expect_frame(
+        server: *const Server,
+        index: u32,
+        first: u8,
+        payload: []const u8,
+    ) !void {
         try testing.expect(index < server.frame_count);
         const frame = &server.frames[index];
         try testing.expectEqual(first, frame.first);
