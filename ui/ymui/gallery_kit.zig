@@ -1574,6 +1574,7 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     kit.content_query_len = query.len;
     try kit.content_form(ctx);
     try kit.content_addons(ctx);
+    try content_labels(ctx);
 
     _ = try element.box_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
     _ = try toggle.toggle_button(ctx, @src(), .{ .text = "Pinned" }, &kit.content_toggle, .{
@@ -1628,6 +1629,39 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
 
 const input_groups = @import("input_group.zig");
 const ContentAddon = enum { count, choices, submit };
+
+fn content_labels(ctx: *Context) Error!void {
+    const labels = @import("styled_label.zig");
+    const pixel = ctx.metrics.unit == .pixel;
+    const width = if (pixel) 12 * ctx.metrics.line else 48;
+    _ = try element.label(ctx, @src(), "Styled labels", .{ .role = .bold });
+    const samples = [_]struct { name: []const u8, options: labels.Options }{
+        .{ .name = "Café group", .options = .{
+            .secondary = "public workspace",
+            .matches = &.{.{ .start = 0, .end = "Café".len }},
+        } },
+        .{ .name = "Token", .options = .{ .secondary = "sample", .masked = true } },
+        .{ .name = "A long name can wrap onto a second line.", .options = .{
+            .secondary = "End note",
+            .layout = .{ .wrap = width },
+        } },
+        .{ .name = "This name is too long for one row", .options = .{
+            .layout = .{ .truncate = width / 2 },
+        } },
+    };
+    for (samples, 0..) |sample, index| {
+        var options = sample.options;
+        options.key = .{ .number = index };
+        // The smaller role separates secondary text without using low-contrast ink.
+        options.secondary_color = .text;
+        _ = labels.label(ctx, @src(), sample.name, options) catch |err| switch (err) {
+            // The gallery uses fixed examples within the label limits.
+            error.InvalidText, error.InvalidRange, error.InvalidWidth => unreachable,
+            error.LabelLimit => unreachable,
+            else => |remaining| return remaining,
+        };
+    }
+}
 
 fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
     _ = try element.label(ctx, @src(), "Input add-ons", .{});
