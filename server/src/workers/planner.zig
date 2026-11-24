@@ -532,6 +532,9 @@ pub fn drop(db: Db, id: i64) Error!Result(void) {
     defer statement.finalize();
     try statement.bind_int(1, id);
     if (!try statement.step()) return .{ .refused = .no_plan };
+    if (statement.column_int(0) != @backingInt(PlanState.open)) {
+        return .{ .refused = .not_open };
+    }
     try delete_rows(db, id);
     try db.commit();
     committed = true;

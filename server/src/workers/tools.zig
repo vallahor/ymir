@@ -1066,6 +1066,11 @@ const PlanArgs = struct {
     accept: ?[]const []const u8 = null,
     notes: ?[]const u8 = null,
     skills: ?[]const []const u8 = null,
+    decision: ?i64 = null,
+    what: []const u8 = "",
+    why: []const u8 = "",
+    evidence: []const u8 = "",
+    result: []const u8 = "",
 };
 
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
@@ -1139,7 +1144,10 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             };
         },
         .create, .step, .show => {},
-        .decide, .list, .drop, .continuation => return coordinator.refuse(
+        .decide => return coordinator.plan_decide(arena, id, args, now),
+        .list => return coordinator.plan_list(arena),
+        .drop => return coordinator.plan_drop(arena, id),
+        .continuation => return coordinator.refuse(
             arena,
             "plan: {t} is not available through this tool",
             .{args.action.?},
@@ -1242,6 +1250,121 @@ fn write_plan_outline(out: *std.Io.Writer, plan_row: planner.Plan, summary: []co
             for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
             try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
         }
+    }
+}
+
+fn plan_list(coordinator: *Coordinator, arena: Allocator) CallError!Result {
+    const plans_max = 10;
+    var rows = try coordinator.planner_db.prepare(
+        "SELECT id, title, state FROM plan WHERE ?1 = '' OR cwd = ?1 " ++
+            "ORDER BY updated DESC, id DESC LIMIT ?2",
+    );
+    defer rows.finalize();
+    try rows.bind_text(1, coordinator.caller.cwd);
+    try rows.bind_int(2, plans_max);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (0..plans_max) |index| {
+        if (!try rows.step()) break;
+        const state = std.enums.fromInt(planner.PlanState, rows.column_int(2)) orelse
+            return error.Mismatch;
+        if (index > 0) try out.writer.writeByte('\n');
+        try out.writer.print("P{d} {q} ({t})", .{
+            rows.column_int(0), rows.column_text(1), state,
+        });
+    }
+    return .{ .text = if (out.written().len == 0) "This project has no plans." else out.written() };
+}
+
+fn plan_drop(coordinator: *Coordinator, arena: Allocator, id: i64) CallError!Result {
+    const loaded = (try planner.load(coordinator.planner_db, arena, id)) orelse
+        return coordinator.refuse(arena, "plan: no open plan to drop.", .{});
+    switch (try planner.drop(coordinator.planner_db, id)) {
+        .ok => {},
+        .refused => return coordinator.refuse(arena, "plan: no open plan to drop.", .{}),
+    }
+    if (coordinator.caller.plan == id) coordinator.caller.plan = 0;
+    var done: u32 = 0;
+    for (loaded.steps) |step| done += @intFromBool(step.state == .done);
+    return .{ .text = try arena.print(
+        "P{d} {q} dropped ({d}/{d} steps done) and removed from the planner.",
+        .{ id, loaded.title, done, loaded.steps.len },
+    ) };
+}
+
+fn plan_decide(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: i64,
+    args: PlanArgs,
+    now: i64,
+) CallError!Result {
+    if (id == 0) return coordinator.refuse(
+        arena,
+        "plan: this project has no open plan (create one).",
+        .{},
+    );
+    const result = std.mem.trim(u8, args.result, " \t\r\n");
+    const decision = if (args.decision) |decision| found: {
+        if (decision < 1) return coordinator.refuse(
+            arena,
+            "plan: decision must be a positive integer",
+            .{},
+        );
+        if (args.what.len != 0) return coordinator.refuse(
+            arena,
+            "plan: decision=N sets only result; a new decision has no decision field.",
+            .{},
+        );
+        try coordinator.plan_decision_field(arena, .result, result);
+        switch (try planner.decision_result(coordinator.planner_db, id, decision, result, now)) {
+            .ok => break :found decision,
+            .refused => return coordinator.refuse(
+                arena,
+                "plan: P{d} has no decision D{d}",
+                .{ id, decision },
+            ),
+        }
+    } else made: {
+        const payload: planner.DecisionIn = .{
+            .n = args.step,
+            .what = std.mem.trim(u8, args.what, " \t\r\n"),
+            .why = std.mem.trim(u8, args.why, " \t\r\n"),
+            .evidence = std.mem.trim(u8, args.evidence, " \t\r\n"),
+            .result = result,
+            .author = if (coordinator.caller.role == .main) "main" else coordinator.caller.id,
+        };
+        inline for (std.enums.values(DecisionField)) |field| {
+            try coordinator.plan_decision_field(arena, field, @field(payload, @tagName(field)));
+        }
+        switch (try planner.decide(coordinator.planner_db, id, payload, now)) {
+            .ok => |decision| break :made decision,
+            .refused => |why| return coordinator.refuse(arena, "plan: {s}", .{switch (why) {
+                .no_plan => "decide requires an open plan",
+                .no_step => "entry step does not exist",
+                else => @tagName(why),
+            }}),
+        }
+    };
+    return .{ .text = try arena.print("P{d} decision D{d} saved", .{ id, decision }) };
+}
+
+const DecisionField = enum { what, why, evidence, result };
+
+fn plan_decision_field(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    field: DecisionField,
+    line: []const u8,
+) error{ OutOfMemory, Refused }!void {
+    if (line.len == 0 and field != .result) {
+        return coordinator.refuse(arena, "plan: decide needs {t}", .{field});
+    }
+    const bytes_max = if (field == .what) planner.DECISION_WHAT_MAX else planner.DECISION_TEXT_MAX;
+    if (line.len > bytes_max) {
+        return coordinator.refuse(arena, "plan: {t} has at most {d} bytes", .{ field, bytes_max });
+    }
+    if (std.mem.findAny(u8, line, "\r\n") != null) {
+        return coordinator.refuse(arena, "plan: {t} is one line", .{field});
     }
 }
 

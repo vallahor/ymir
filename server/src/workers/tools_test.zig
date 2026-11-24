@@ -589,6 +589,31 @@ test "workers tools: plan with a create action shows the outline" {
     try testing.expect(!created.failed);
 }
 
+test "workers tools: plan lists, records a decision and drops the plan" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const output = try rig.go(
+        \\text(tools.plan{action='list'})
+        \\tools.plan{action='create', title='release', steps={'check', 'finish'}}
+        \\text(tools.plan{action='list'})
+        \\text(tools.plan{action='decide', what='Use p', why='Less work', evidence='test'})
+        \\text(tools.plan{action='decide', decision=1, result='kept'})
+        \\text(tools.plan{action='drop'})
+        \\text(tools.plan{action='list'})
+        \\local ok, err = pcall(tools.plan, {action='drop'})
+        \\text(tostring(ok)); text(err)
+    );
+    try testing.expect(!output.failed);
+    try testing.expectEqualStrings(
+        "This project has no plans.\nP1 \"release\" (open)\n" ++
+            "P1 decision D1 saved\nP1 decision D1 saved\n" ++
+            "P1 \"release\" dropped (0/2 steps done) and removed from the planner.\n" ++
+            "This project has no plans.\nfalse\nplan: no open plan to drop.",
+        output.text,
+    );
+}
+
 test "workers tools: plan create keeps its guide data after streaming" {
     var rig: Rig = undefined;
     try rig.init();
