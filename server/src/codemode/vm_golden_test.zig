@@ -211,7 +211,8 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             },
         .plan => if (has(args, "\"title\"")) plan: {
             if (!has(args, "\"steps\"")) break :plan .{
-                .text = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).",
+                .text = "plan create needs at least one step " ++
+                    "(steps={\"...\"} or {{title=\"...\"}}).",
                 .failed = true,
             };
             break :plan .{ .text = "plan P7", .details_json = "{\"plan\":7}" };
@@ -967,7 +968,10 @@ test "codemode vm_golden: an uncaught replace_all read error names the script li
         \\text(replace_all{find='x', with='y', paths={'gone.txt'}, dry=true})
     , golden_options(&stop, &desk));
     try testing.expect(result.failed);
-    try testing.expect(has(result.text, "[string \"codemode\"]:2: replace_all: gone.txt: no such file"));
+    try testing.expect(has(
+        result.text,
+        "[string \"codemode\"]:2: replace_all: gone.txt: no such file",
+    ));
     try testing.expectEqualStrings("read {\"path\":\"gone.txt\",\"raw\":true}\n", fake.calls.items);
 }
 
