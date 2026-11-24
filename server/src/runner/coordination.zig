@@ -25,6 +25,7 @@ const ymir_db_module = @import("../store/ymir_db.zig");
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const paths = @import("../platform/paths.zig");
+const profile = @import("../sandbox/profile.zig");
 const oracle_seed = @import("oracle_seed.zig");
 const lesson_calls = @import("../lessons/calls.zig");
 const ask_card_module = @import("ask_card.zig");
@@ -3515,14 +3516,18 @@ fn status_head_write(
         },
     }
     if (run.wt_path.len > 0) {
-        try w.print("\nworktree: {s}", .{path_display(cwd, run.wt_path)});
+        try w.print("\nworktree: {s}", .{
+            try path_display(arena, coordination.io, cwd, run.wt_path),
+        });
     } else if (run.wt_saved_path.len > 0) {
-        try w.print("\nworktree: removed (was {s})", .{path_display(cwd, run.wt_saved_path)});
+        try w.print("\nworktree: removed (was {s})", .{
+            try path_display(arena, coordination.io, cwd, run.wt_saved_path),
+        });
     } else if (run.worktree) {
         try w.writeAll("\nworktree: requested, made when it starts");
     } else {
         try w.print("\nworktree: none (worktree=false), works in {s}", .{
-            path_display(cwd, run.cwd),
+            try path_display(arena, coordination.io, cwd, run.cwd),
         });
     }
     if (run.wt_branch.len == 0 and run.wt_base.len == 0) return;
@@ -3555,14 +3560,60 @@ fn status_head_write(
 
 /// `path` as a tool shows it: relative to `cwd` inside it ("." for `cwd` itself), else as
 /// it is.
-fn path_display(cwd: []const u8, path: []const u8) []const u8 {
+fn path_display(
+    arena: Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    path: []const u8,
+) Allocator.Error![]const u8 {
     const given = std.mem.trim(u8, path, &std.ascii.whitespace);
     if (given.len == 0 or cwd.len == 0) return path;
-    const root = std.mem.trimEnd(u8, cwd, "/");
-    if (std.mem.eql(u8, given, root)) return ".";
-    if (root.len > 0 and std.mem.startsWith(u8, given, root) and given.len > root.len and
-        given[root.len] == '/') return given[root.len + 1 ..];
-    return given;
+    const full = try paths.tool_path(arena, cwd, "", given);
+    const root = try std.fs.path.resolveAlloc(arena, &.{cwd});
+    if (path_under(root, full)) |relative| return relative;
+    // A symlinked spelling of cwd or of the path (/tmp and /private/tmp on macOS) is inside
+    // when their real paths are.
+    const real_root = profile.real_path_lenient(arena, io, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotAbsolute => return full,
+    };
+    const real_full = profile.real_path_lenient(arena, io, full) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotAbsolute => return full,
+    };
+    return path_under(real_root, real_full) orelse full;
+}
+
+/// `full` relative to `root` ("." when they are the same); null: `full` is not `root` or
+/// under it.
+fn path_under(root: []const u8, full: []const u8) ?[]const u8 {
+    if (root.len == 0 or full.len == 0) return null;
+    if (std.mem.eql(u8, full, root)) return ".";
+    if (!std.mem.startsWith(u8, full, root)) return null;
+    if (std.fs.path.isSep(root[root.len - 1])) return full[root.len..];
+    if (full.len > root.len and std.fs.path.isSep(full[root.len])) return full[root.len + 1 ..];
+    return null;
+}
+
+test "runner coordination: a status path is relative to cwd also through a symlink" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "real/wt");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const real = try std.fs.path.join(arena, &.{ base, "real" });
+    const link = try std.fs.path.join(arena, &.{ base, "link" });
+    const inside = try std.fs.path.join(arena, &.{ real, "wt" });
+    try testing.expectEqualStrings("wt", try path_display(arena, io, link, inside));
+    try testing.expectEqualStrings("wt", try path_display(arena, io, real, inside));
+    try testing.expectEqualStrings(".", try path_display(arena, io, link, real));
+    try testing.expectEqualStrings("wt", try path_display(arena, io, real, "wt"));
+    try testing.expectEqualStrings(base, try path_display(arena, io, link, base));
 }
 
 fn write_status_line(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
