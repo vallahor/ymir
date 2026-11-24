@@ -72,8 +72,6 @@ pub const EventType = enum {
     resync,
     @"x-ymir/pty.output",
     @"x-ymir/oracle",
-    /// Not in the schema file: the wire id stays the app's until the extensions join the schema.
-    @"x-ymir/usage",
     @"x-ymir/grammar.notice",
     @"x-ymir/backlog.changed",
     /// One grammar of an `x-ymir/grammars/install`: it runs, it is installed or it failed.
@@ -104,7 +102,6 @@ pub const EventType = enum {
             .resync,
             .@"x-ymir/pty.output",
             .@"x-ymir/oracle",
-            .@"x-ymir/usage",
             .@"x-ymir/grammar.notice",
             .@"x-ymir/backlog.changed",
             .@"x-ymir/grammar.progress",
@@ -610,7 +607,7 @@ pub const StatsUpdatedData = struct {
     cost: f64,
 };
 
-/// Where a usage event comes from: one model call, the end of the run, or the periodic
+/// Where a usage comes from: one model call, the end of the run, or the periodic
 /// re-check of a run that a limit holds (its call is all zero).
 pub const UsagePoint = enum { call, end, hold };
 
@@ -626,7 +623,8 @@ pub const UsageCount = struct {
 };
 
 /// One model call or one run end of a worker run, with the running totals of the run and of
-/// its worker tree (every run under the same session). Each limit plugin gets the same object.
+/// its worker tree (every run under the same session). Each limit plugin gets the same object;
+/// no event sends it.
 pub const UsageData = struct {
     run: []const u8,
     session: []const u8,
@@ -717,7 +715,6 @@ pub fn EventData(comptime event_type: EventType) type {
         .resync => ResyncData,
         .@"x-ymir/pty.output" => PtyOutputData,
         .@"x-ymir/oracle" => XOracleData,
-        .@"x-ymir/usage" => UsageData,
         .@"x-ymir/grammar.notice" => XGrammarNoticeData,
         .@"x-ymir/backlog.changed" => XBacklogChangedData,
         .@"x-ymir/grammar.progress" => XGrammarProgressData,

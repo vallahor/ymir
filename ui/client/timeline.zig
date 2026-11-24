@@ -490,7 +490,6 @@ pub const Timeline = struct {
             .@"stats.updated",
             .@"x-ymir/pty.output",
             .@"x-ymir/oracle",
-            .@"x-ymir/usage",
             .@"x-ymir/grammar.notice",
             .@"x-ymir/backlog.changed",
             .@"x-ymir/grammar.progress",

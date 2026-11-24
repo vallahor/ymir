@@ -122,7 +122,7 @@ test "oneshot: json writes one result object; stream-json writes each event of t
     try testing.expectEqual(Exit.done, stream.exit);
     try testing.expectEqualStrings("", stream.err);
     // The durable events of the turn, in seq order; the ephemeral ones (status, deltas,
-    // usage, presence) come between them as the host sends them.
+    // presence) come between them as the host sends them. No usage event comes.
     const durable_golden =
         \\1 turn.started
         \\2 queue.updated
@@ -155,7 +155,7 @@ test "oneshot: json writes one result object; stream-json writes each event of t
     } else return error.TooManyLines;
     defer if (session.len > 0) testing.allocator.free(session);
     try testing.expectEqualStrings(durable_golden, durable.written());
-    try testing.expectEqual(1, usage_lines);
+    try testing.expectEqual(0, usage_lines);
     try expect_result(result_golden, last);
 }
 

@@ -73,7 +73,6 @@ pub const EventType = enum {
     resync,
     @"x-ymir/pty.output",
     @"x-ymir/oracle",
-    @"x-ymir/usage",
     @"x-ymir/grammar.notice",
     @"x-ymir/backlog.changed",
     @"x-ymir/grammar.progress",
@@ -924,25 +923,6 @@ pub const SettingsUpdatedData = struct {
     stored: bool = false,
 };
 
-/// Tokens, calls and the provider-reported US$ of one call or a sum of calls.
-pub const UsageCount = struct {
-    input: i64 = 0,
-    output: i64 = 0,
-    cache_read: i64 = 0,
-    cache_write: i64 = 0,
-    /// Null: no price is known for any of its calls.
-    cost: ?f64 = null,
-    calls: i64 = 0,
-};
-
-/// `x-ymir/usage`: one model call or one run end, with the running total of the session's
-/// worker tree (every run under the session).
-pub const UsageData = struct {
-    run: []const u8 = "",
-    session: []const u8 = "",
-    tree_total: UsageCount = .{},
-};
-
 /// `worker.updated`: a worker session of this session and its run state.
 pub const WorkerUpdatedData = WorkerInfo;
 
@@ -952,6 +932,8 @@ pub const WorkerInfo = struct {
     state: []const u8,
     plan: ?i64 = null,
     step: ?i64 = null,
+    /// The run's own usage; null: the host sent none.
+    usage: ?Usage = null,
 };
 
 /// `workers/list`: the workers whose tree has the session at its root. An empty list is left out.

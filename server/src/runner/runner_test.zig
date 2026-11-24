@@ -316,6 +316,14 @@ const FakeLimit = struct {
     asked: u32 = 0,
     /// Every input was a usage request.
     usage_only: bool = true,
+    /// The inputs, one per line; `full`: one did not fit.
+    inputs_buffer: [16 * 1024]u8 = undefined,
+    inputs_len: usize = 0,
+    full: bool = false,
+
+    fn inputs(limit: *const FakeLimit) []const u8 {
+        return limit.inputs_buffer[0..limit.inputs_len];
+    }
 
     fn hook(limit: *FakeLimit) limit_module.Hook {
         return .{ .context = limit, .ask_fn = ask };
@@ -329,6 +337,11 @@ const FakeLimit = struct {
         const limit: *FakeLimit = @ptrCast(@alignCast(context));
         limit.asked += 1;
         if (std.mem.find(u8, input, "\"request\":\"usage\"") == null) limit.usage_only = false;
+        if (input.len < limit.inputs_buffer.len - limit.inputs_len) {
+            @memcpy(limit.inputs_buffer[limit.inputs_len..][0..input.len], input);
+            limit.inputs_buffer[limit.inputs_len + input.len] = '\n';
+            limit.inputs_len += input.len + 1;
+        } else limit.full = true;
         const answers = try arena.alloc(limit_module.Answer, 1);
         answers[0] = .{
             .plugin = "cap",
@@ -340,7 +353,7 @@ const FakeLimit = struct {
     }
 };
 
-test "runner: each model call publishes one usage event; a limit stop ends the turn after that call" {
+test "runner: each model call asks the limit, with no usage event; a stop ends the turn" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
     var limit: FakeLimit = .{};
@@ -357,31 +370,23 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 2), count(lines, "\"type\":\"x-ymir/usage\""));
-        try testing.expectEqual(@as(usize, 2), count(
-            lines,
-            "\"run\":\"sup:s_1\",\"session\":\"s_1\"",
-        ));
-        try testing.expectEqual(@as(usize, 2), count(lines, "\"point\":\"call\",\"call\":" ++
-            "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls" ++
-            "\":1}"));
-        try testing.expectEqual(@as(usize, 1), count(
-            lines,
-            "\"run_total\":{\"input\":20,\"output\":4,",
-        ));
+        // The clients get no usage event: the limit gets the usage.
+        try testing.expectEqual(@as(usize, 0), count(lines, "\"type\":\"x-ymir/usage\""));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
         // turn.completed carries the usage of the turn's two calls.
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\":" ++
             "{\"input\":20,\"output\":4,\"cache_read\":0,\"cache_write\":0,"));
-        // The last call is reported before its turn ends.
-        try testing.expect(std.mem.findLast(
-            u8,
-            lines,
-            "\"type\":\"x-ymir/usage\"",
-        ).? < std.mem.find(u8, lines, "\"type\":\"turn.completed\"").?);
     }
     try testing.expectEqual(@as(u32, 2), limit.asked);
     try testing.expect(limit.usage_only);
+    try testing.expect(!limit.full);
+    const inputs = limit.inputs();
+    const run_session = "\"run\":\"sup:s_1\",\"session\":\"s_1\"";
+    try testing.expectEqual(@as(usize, 2), count(inputs, run_session));
+    try testing.expectEqual(@as(usize, 2), count(inputs, "\"point\":\"call\",\"call\":" ++
+        "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}"));
+    const run_total = "\"run_total\":{\"input\":20,\"output\":4,";
+    try testing.expectEqual(@as(usize, 1), count(inputs, run_total));
 
     limit.decision = .stop;
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
@@ -391,7 +396,7 @@ test "runner: each model call publishes one usage event; a limit stop ends the t
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
         // The stop comes after the first call: the answer's call never runs.
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"type\":\"x-ymir/usage\""));
+        try testing.expectEqual(@as(usize, 0), count(lines, "\"type\":\"x-ymir/usage\""));
         try testing.expectEqual(@as(usize, 1), count(
             lines,
             "\"status\":\"interrupted\",\"usage\"",
@@ -436,22 +441,23 @@ test "runner: a limit hold ends a session's turn; the next turn asks again befor
     try testing.expectEqual(@as(u32, 1), limit.asked);
     const calls = fixture.fake.totals.input;
 
-    // The next prompt asks again before its first model call: a usage event of point hold
-    // with a zero call; `hold` ends this turn too, with no model call.
+    // The next prompt asks again before its first model call: a usage of point hold with a
+    // zero call; `hold` ends this turn too, with no model call.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"turn/start\",\"params\":{" ++
         "\"session\":\"s_1\",\"input\":{\"text\":\"again\"}}}");
     try run_turn(&runner);
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"point\":\"hold\",\"call\":" ++
-            "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"calls\":0}"));
         try testing.expectEqual(@as(usize, 1), count(
             lines,
             "\"status\":\"interrupted\",\"usage\"",
         ));
     }
     try testing.expectEqual(@as(u32, 2), limit.asked);
+    try testing.expect(!limit.full);
+    try testing.expectEqual(@as(usize, 1), count(limit.inputs(), "\"point\":\"hold\",\"call\":" ++
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"calls\":0}"));
     try testing.expectEqual(calls, fixture.fake.totals.input);
 
     // A `continue` at the re-check lets the turn run.
@@ -462,9 +468,10 @@ test "runner: a limit hold ends a session's turn; the next turn asks again befor
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 1), count(lines, "\"point\":\"hold\""));
         try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
     }
+    // The second hold ask of the session: the re-check before this turn's first call.
+    try testing.expectEqual(@as(usize, 2), count(limit.inputs(), "\"point\":\"hold\""));
     try testing.expect(fixture.fake.totals.input > calls);
     // The turn after a `continue` is not asked again before its first call.
     try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{" ++
@@ -473,8 +480,10 @@ test "runner: a limit hold ends a session's turn; the next turn asks again befor
     {
         const lines = try fixture.take();
         defer testing.allocator.free(lines);
-        try testing.expectEqual(@as(usize, 0), count(lines, "\"point\":\"hold\""));
+        try testing.expectEqual(@as(usize, 1), count(lines, "\"status\":\"completed\",\"usage\""));
     }
+    try testing.expect(!limit.full);
+    try testing.expectEqual(@as(usize, 2), count(limit.inputs(), "\"point\":\"hold\""));
 }
 
 test "runner: a second runner is busy while the first holds the writer lock" {

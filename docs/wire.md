@@ -350,7 +350,6 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `presence.updated` | no | the list of the session's subscribers: `client`, `author`, `level`, `device`, `since` |
 | `status.updated` | no | `busy`, `status_line`, and `x-ymir/exit` when a runner ended |
 | `stats.updated` | no | StatsUpdatedData |
-| `x-ymir/usage` | no | UsageData: `run`, `session`, `parent`, `worker`, `model`, `point` (`call`, `end`, `hold`: the periodic re-check of a run that a limit holds), `call`, `turns`, `wall_ms`, `run_total`, `tree_total`; each count has `input`, `output`, `cache_read`, `cache_write`, `cost` (absent when no price is known), `calls`. One per model call of a worker run or of a session; a session's has `run` `sup:<session>`, an empty `parent` and its own totals as `tree_total` |
 | `resync` | no | `reason` ("slow"), `last_seq` |
 | `x-ymir/pty.output` | no | PtyOutputData |
 | `x-ymir/oracle` | no | XOracleData |
@@ -359,7 +358,7 @@ and is not stored: a client that misses it gets the state from the next snapshot
 | `x-ymir/grammar.progress` | no | XGrammarProgressData: `id`, `state` (`running`, `installed`, `failed`), `note` (why it failed) of one grammar of an `x-ymir/grammars/install` |
 | `x-ymir/grammars.installed` | no | XGrammarsInstalledData: `installed` (ids), `failed` (`id`, `note` each) at the end of an `x-ymir/grammars/install` |
 
-`x-ymir/usage`, `files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`,
+`files/history`, `files/undo`, the `x-ymir/backlog/*` methods, `x-ymir/files/find`,
 `x-ymir/backlog.changed`, the `x-ymir/grammars/*` methods, `x-ymir/grammar.progress` and
 `x-ymir/grammars.installed` are not in the schema file: until the extensions join the schema, the schema file
 and its wire id stay the ones of the app (`server/src/host/host_test.zig` "host: the wire id is the app's wire id").
@@ -466,7 +465,7 @@ Names that start with `x-ymir/` are extensions of this server. A client that doe
 | `x-ymir/nested` | script tool call item data | the writes and edits of the script: `{calls: [{id, name, status: "ok"\|"error", arguments: {path}, details?: {patch}}], complete, omitted}`. `patch` is a unified line diff; a long one ends with a `\ patch cut` line. The field holds whole records up to 64 KiB; `omitted` counts the others. The details of a write or edit tool call carry `patch_coarse: true` only when the patch is coarse (the diff search stopped at its budget and the patch removes and adds the changed middle whole); `x-ymir/nested` does not copy it |
 | `x-ymir/custom` | item kind | an item of an extension |
 | `x-ymir/highlight` | item data (`item.started`, `item.completed`, snapshot items), `item.updated` data | the code spans of the item's texts, from the server's tree-sitter grammars (see "Code spans") |
-| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/usage`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed` | event types | terminal output, oracle progress, the usage of model calls, the grammar Install notice and the steps and end of a grammar install |
+| `x-ymir/pty.output`, `x-ymir/oracle`, `x-ymir/grammar.notice`, `x-ymir/grammar.progress`, `x-ymir/grammars.installed` | event types | terminal output, oracle progress, the grammar Install notice and the steps and end of a grammar install |
 | `x-ymir/...` methods | method table | experimental methods; their shapes are not fixed in version 1. The table marks them for `capabilities.experimental`; the host does not check that flag yet |
 
 ### Code spans

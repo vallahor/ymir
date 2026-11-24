@@ -1,5 +1,5 @@
 //! The limit route end to end: Lua limit plugins, loaded like any plugin package, decide on
-//! the starts and usage events of a scheduler over a private project.db.
+//! the starts and the usage of a scheduler over a private project.db.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -68,7 +68,8 @@ const ONCE_SOURCE =
 
 const PLUGINS_MAX = 2;
 
-/// What the usage sink saw: the counts, not the strings (they live for the call only).
+/// What the limit plugins were asked about usage: the counts, not the strings (they live for
+/// the call only).
 const Seen = struct { point: protocol
     .UsagePoint, call_input: i64, run_input: i64, tree_input: i64, run_calls: i64 };
 
@@ -163,9 +164,40 @@ const Rig = struct {
         return .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
             .runners = .{ .context = rig, .vtable = &.{ .spawn = spawn, .kill = kill } },
             .preparer = .{ .context = rig, .begin_fn = begin },
-            .usage = .{ .context = rig, .publish_fn = publish },
-            .limit = if (rig.count > 0) rig.route.hook() else null,
+            .limit = .{ .context = rig, .ask_fn = ask },
         });
+    }
+
+    /// Keeps the usage that the limit plugins get, then asks them (none: no answer).
+    fn ask(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        input: []const u8,
+    ) std.mem.Allocator.Error![]const limit_module.Answer {
+        const rig: *Rig = @ptrCast(@alignCast(context));
+        const Input = struct {
+            request: limit_module.RequestKind,
+            usage: ?struct {
+                point: protocol.UsagePoint,
+                call: struct { input: i64 },
+                run_total: struct { input: i64, calls: i64 },
+                tree_total: struct { input: i64 },
+            } = null,
+        };
+        const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+        const asked = std.json.parseFromSliceLeaky(Input, arena, input, options) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => @panic("a limit input that is not its JSON"),
+            };
+        if (asked.usage) |usage| try rig.seen.append(testing.allocator, .{
+            .point = usage.point,
+            .call_input = usage.call.input,
+            .run_input = usage.run_total.input,
+            .tree_input = usage.tree_total.input,
+            .run_calls = usage.run_total.calls,
+        });
+        return rig.route.hook().ask(arena, input);
     }
 
     fn spawn(context: *anyopaque, _: *const Run) void {
@@ -179,17 +211,6 @@ const Rig = struct {
     }
 
     fn begin(_: *anyopaque, _: u32, _: *const Run) void {}
-
-    fn publish(context: *anyopaque, data: *const protocol.UsageData) void {
-        const rig: *Rig = @ptrCast(@alignCast(context));
-        rig.seen.append(testing.allocator, .{
-            .point = data.point,
-            .call_input = data.call.input,
-            .run_input = data.run_total.input,
-            .tree_input = data.tree_total.input,
-            .run_calls = data.run_total.calls,
-        }) catch unreachable;
-    }
 
     fn audit_count(rig: *Rig, run: []const u8) !usize {
         return (try limit_module.audit_read(rig.t.db, rig.arena.allocator(), run)).len;
@@ -217,7 +238,7 @@ fn call(input: i64) run_module.Usage {
     return .{ .input = input, .output = 1, .calls = 1 };
 }
 
-test "workers limit route: one usage event per call and per end, with run and tree totals" {
+test "workers limit route: one usage ask per call and per end, with run and tree totals" {
     var rig = try Rig.init();
     defer rig.deinit();
     var s = rig.scheduler();
@@ -226,7 +247,7 @@ test "workers limit route: one usage event per call and per end, with run and tr
     const c = try s.start(try new_run("yw_c", "yw_p", "work"));
     try s.send(.{ .usage = .{ .run = c, .call = call(10) } });
     try s.send(.{ .usage = .{ .run = p, .call = call(5) } });
-    // The end line's calls count before the end, so the end event has them.
+    // The end line's calls count before the end, so the end ask has them.
     try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "ok" }, .usage = call(3) } });
     try testing.expectEqual(@as(usize, 4), rig.seen.items.len);
     try testing.expectEqual(
@@ -349,7 +370,7 @@ test "workers limit route: a hold at a start keeps the run queued; only a stop a
     try s.send(.tick);
     try testing.expectEqual(@as(usize, 0), rig.seen.items.len);
     try testing.expectEqual(run_module.State.queued, s.actor.get(h).state);
-    // The re-check is a usage event of point `hold`; its `continue` starts the run.
+    // The re-check is a usage ask of point `hold`; its `continue` starts the run.
     rig.fake_clock.wall += s.actor.config.limit_recheck_ms;
     try s.send(.tick);
     try testing.expectEqual(protocol.UsagePoint.hold, rig.seen.items[0].point);
