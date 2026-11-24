@@ -1210,3 +1210,132 @@ test "harness: a script's grep, find or ls past the cap ends with the cut marker
     const small = fixture.harness.run(arena, .ls, small_args, false, stop, .script);
     try testing.expect(std.mem.find(u8, small.text, mark) == null);
 }
+
+const NAV_ODIN = "package a\n\nFoo :: struct {\n\tx: int,\n}\n\n" ++
+    "helper :: proc(n: int) -> int {\n\treturn n * 2\n}\n";
+const NAV_PY = "class Box:\n    def get(self):\n        return 1\n\ndef top(a):\n    return a\n";
+
+const GrepCase = struct { args: []const u8, want: []const []const u8, not: []const []const u8 };
+
+test "harness: grep with no expand names each hit's definition; expand turns it on or off" {
+    const TreeFinder = @import("../syntax/tree_finder.zig");
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var trees: TreeFinder = .{ .io = testing.io };
+    defer trees.deinit();
+    fixture.harness.context.finder = trees.finder();
+    const arena = fixture.arena_state.allocator();
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(arena, "package many\n\n");
+    for (0..8) |index| try many.print(arena, "p{d} :: proc() {{}}\n\n", .{index});
+    var d_py: std.ArrayList(u8) = .empty;
+    for ("abcdefgh") |name| try d_py.print(arena, "def {c}():\n    pass\n", .{name});
+    const files = [_][2][]const u8{
+        .{ "src/a.odin", NAV_ODIN },
+        .{ "py/b.py", NAV_PY },
+        .{ "many/c.odin", many.items },
+        .{ "many/d.py", d_py.items },
+        .{ "txt/notes.txt", "type foo\nstruct bar\n" },
+    };
+    for (files) |file| try put_file(fixture.root, file[0], file[1]);
+    for (0..25) |index| try put_file(
+        fixture.root,
+        try arena.print("cap/m{d:0>2}.py", .{index}),
+        "def f():\n    hit = 1\n    hit = 2\n    hit = 3\n",
+    );
+    const where = "hint: codemode where{text=";
+    const cases = [_]GrepCase{
+        .{ .args = "{\"pattern\":\"helper ::\",\"path\":\"src\"}", .want = &.{
+            "summary: 1 occurrence of helper :: in 1 file\nshown: all\n\"src/a.odin\"[1]" ++
+                "{line,role,enclosing,text:raw}:\n  7,def,helper,helper :: proc(n: int) -> int {\n",
+        }, .not = &.{} },
+        .{ .args = "{\"pattern\":\"helper ::\",\"path\":\"src/a.odin\"}", .want = &.{
+            "\"src/a.odin\"[1]{line,role,enclosing,text:raw}:\n" ++
+                "  7,def,helper,helper :: proc(n: int) -> int {\n",
+        }, .not = &.{} },
+        // The reference keeps the pattern's end space in the summary ("of def  in"): not yet.
+        .{ .args = "{\"pattern\":\"def \",\"path\":\"py\"}", .want = &.{
+            "\"py/b.py\"[2]{",
+            "\n  2,ref,get,def get(self):\n",
+            "\n  5,ref,top,def top(a):\n",
+        }, .not = &.{} },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"py\"}",
+            .want = &.{ "\n  3,ref,get,return 1\n", "\n  6,ref,top,return a\n" },
+            .not = &.{"hint:"},
+        },
+        .{
+            .args = "{\"pattern\":\"return\",\"path\":\"src\"}",
+            .want = &.{"\n  8,ref,helper,return n * 2\n"},
+            .not = &.{"hint:"},
+        },
+        .{ .args = "{\"pattern\":\"return n\",\"path\":\"src\",\"expand\":true}", .want = &.{
+            "src/a.odin:8:\treturn n * 2  [in helper 7-9: helper :: proc(n: int) -> int]\n",
+        }, .not = &.{} },
+        .{
+            .args = "{\"pattern\":\"helper ::\",\"path\":\"src\",\"expand\":\"none\"}",
+            .want = &.{"src/a.odin:7:helper :: proc(n: int) -> int {\n"},
+            .not = &.{"[in "},
+        },
+        .{
+            .args = "{\"pattern\":\"def \",\"path\":\"py\",\"expand\":false}",
+            .want = &.{"py/b.py:5:def top(a):\n"},
+            .not = &.{"[in "},
+        },
+        .{
+            .args = "{\"pattern\":\"proc\",\"path\":\"many\"}",
+            .want = &.{ "\"many/c.odin\"[", ",p0,p0 :: proc() {}\n" },
+            .not = &.{"hint:"},
+        },
+        .{
+            .args = "{\"pattern\":\"type|struct\",\"path\":\"txt\"}",
+            .want = &.{ "\"txt/notes.txt\"[2]{", ",type foo\n" },
+            .not = &.{ "[in ", "hint:" },
+        },
+        .{
+            .args = "{\"pattern\":\"n * 2\",\"path\":\"src\",\"literal\":true}",
+            .want = &.{ "\n  8,ref,helper,return n * 2\n", where ++ "\"n * 2\"}" },
+            .not = &.{},
+        },
+        .{
+            .args = "{\"pattern\":\"return a\",\"path\":\"py\"}",
+            // Python is a downloaded grammar: with none, no where hint.
+            .want = &.{"\n  6,ref,top,return a\n"},
+            .not = &.{},
+        },
+        .{
+            .args = "{\"pattern\":\"type foo\",\"path\":\"txt\"}",
+            .want = &.{"type foo"},
+            .not = &.{where},
+        },
+        .{ .args = "{\"pattern\":\"hit\",\"path\":\"cap\"}", .want = &.{
+            "summary: 75 occurrences of hit in 25 files\nshown: all\n\"cap/m00.py\"[3]" ++
+                "{line,role,enclosing,text:raw}:\n  2,ref,f,hit = 1\n",
+            "\n\"cap/m24.py\"[3]:\n  2,ref,f,hit = 1\n  3,ref,f,hit = 2\n",
+        }, .not = &.{"hint:"} },
+    };
+    var failed: u32 = 0;
+    for (cases) |case| {
+        const got = fixture.harness.run(arena, .grep, case.args, false, &fixture.no_stop, .direct);
+        var bad = got.failed;
+        for (case.want) |want| if (std.mem.find(u8, got.text, want) == null) {
+            bad = true;
+        };
+        for (case.not) |not| if (std.mem.find(u8, got.text, not) != null) {
+            bad = true;
+        };
+        if (bad) {
+            failed += 1;
+            std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
+
+fn put_file(root: []const u8, path: []const u8, data: []const u8) !void {
+    var buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const full = try std.mem.print(&buffer, "{s}/{s}", .{ root, path });
+    try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(full).?);
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = full, .data = data });
+}
