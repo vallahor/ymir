@@ -3,7 +3,8 @@
 //! attempt count) and the renewal of a host-managed login.
 //!
 //! Threads: each call is one blocking `std.http.Client` request, run by the request task on
-//! its own thread. There is no poll loop and no timer: the task blocks in the socket read.
+//! its own thread. There is no poll loop: the task blocks in the socket read. A watch task per
+//! attempt (`Watch`) shuts the socket down when the first-byte or the total limit passes.
 //!
 //! DNS: a host name is looked up once per host at a time (`Lookups`). The first call for a host
 //! starts one lookup task in the caller's `detached` group; a call for a host whose lookup is
@@ -63,6 +64,13 @@ pub const CHUNK_BYTES: u32 = 16 * 1024;
 /// The longest connect (with the DNS lookup and the TLS handshake). It also bounds the life of
 /// a connect task that a cancel left.
 pub const CONNECT_TIMEOUT_MS: u32 = 10_000;
+/// No response head this long after the body went out: the request went into a dead
+/// connection. Providers send the head before the model starts, so this does not cut slow
+/// thinking. The reference's FIRST_BYTE_MS.
+pub const FIRST_BYTE_MS: u32 = 90_000;
+/// The longest attempt, from its start to the end of the answer: the reference's libcurl
+/// TIMEOUT.
+pub const TOTAL_MS: u32 = 900_000;
 /// The most hosts with a DNS lookup in flight at once.
 pub const FLIGHTS_MAX: u32 = 16;
 /// The most calls that wait for a DNS lookup at once.
@@ -334,6 +342,13 @@ pub const Abort = struct {
         if (abort.is_set()) wake.set(io);
     }
 
+    /// Shuts the call's socket down without the cancel flag: a timeout ends a blocked read.
+    fn cut(abort: *Abort, io: std.Io) void {
+        abort.mutex.lockUncancelable(io);
+        defer abort.mutex.unlock(io);
+        if (abort.stream) |*stream| shutdown(io, stream);
+    }
+
     /// After this, `set` no longer touches the event: the caller may give the job away.
     fn detach_wake(abort: *Abort, io: std.Io) void {
         abort.mutex.lockUncancelable(io);
@@ -430,6 +445,8 @@ pub const Options = struct {
     hook_request: ?*HookRequest = null,
     mode: Mode = .normal,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
+    /// The first-byte and total limits of each attempt.
+    timeouts: Timeouts = .{},
     /// The clocks of the retry series and of a usage limit's reset; null: the system's.
     clock: ?Clock = null,
     /// Null: a timed wait that a cancel ends.
@@ -623,6 +640,7 @@ pub fn call(
             url,
             uri,
             options.connect_timeout_ms,
+            options.timeouts,
             options.http_log,
             mapped_body,
             mapped_headers,
@@ -784,6 +802,7 @@ fn attempt(
     url: []const u8,
     uri: std.Uri,
     connect_timeout_ms: u32,
+    timeouts: Timeouts,
     http_log: []const u8,
     body: []u8,
     mapped_headers: ?[]const adapter.Header,
@@ -868,24 +887,34 @@ fn attempt(
     };
     // Redirects are not allowed: the request keeps this connection to the end.
     abort.attach(io, connection.stream_reader.stream);
+    var watch: Watch = .{ .abort = abort, .timeouts = timeouts, .start = attempt_start };
     defer {
         abort.detach(io);
         // A connection that was shut down never goes back to the pool.
-        if (abort.is_set()) connection.closing = true;
+        if (abort.is_set() or watch.fired() != .none) connection.closing = true;
         http_request.deinit();
     }
+    // Before the defer above: the watch no longer cuts once the attempt detaches the socket.
+    var watching: ?std.Io.Future(void) = io.concurrent(Watch.run, .{ &watch, io }) catch |err| no: {
+        std.log.warn("transport: no watch for the time limits: {t}", .{err});
+        break :no null;
+    };
+    defer if (watching) |*future| watch.stop(io, future);
     // Streams are read as they come: no compression.
     http_request.accept_encoding = @splat(false);
     http_request.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
     http_request.sendBodyComplete(body) catch |err| {
         if (abort.is_set()) return cancel_early(sink, outcome);
         http.rc = .send;
+        if (watch.fired() != .none) return watch.failure(arena, &http, 0);
         return transport_failure(arena, .send, err, .{});
     };
+    watch.sent.set(io);
     var redirect_buffer: [0]u8 = undefined;
     var response = http_request.receiveHead(&redirect_buffer) catch |err| {
         if (abort.is_set()) return cancel_early(sink, outcome);
         http.rc = .receive;
+        if (watch.fired() != .none) return watch.failure(arena, &http, 0);
         return switch (err) {
             error.ReadFailed => transport_failure(
                 arena,
@@ -896,6 +925,7 @@ fn attempt(
             else => transport_failure(arena, .receive, err, .{}),
         };
     };
+    watch.answered.set(io);
     if (outcome.head_ns == 0) outcome.head_ns = elapsed(io, start);
     const status: u16 = @backingInt(response.head.status);
     http.ttfb_ns = elapsed(io, attempt_start);
@@ -916,6 +946,7 @@ fn attempt(
             error.ReadFailed, error.StreamTooLong => "",
         };
         if (abort.is_set()) return cancel_early(sink, outcome);
+        if (watch.fired() != .none) return watch.failure(arena, &http, text.len);
         var failure = try adapter.failure_of(arena, status, text, limits, now_ms);
         const refusal = failure.class != .quota and descriptor.quirks.login_refusal_text;
         if (refusal and try adapter.refuses_login(arena, text)) {
@@ -925,6 +956,8 @@ fn attempt(
     }
     var parser: adapter.Parser = .init(gpa, descriptor.wire);
     defer parser.deinit();
+    // The answer's bytes so far, for the text of a total timeout.
+    var received: u64 = 0;
     // Each pass reads at least one byte or ends; the stream limit of the framer bounds it.
     while (true) {
         if (abort.is_set()) return cancel(&parser, sink, outcome);
@@ -932,10 +965,12 @@ fn attempt(
             error.EndOfStream => {
                 // A socket that was shut down reads as the end of the stream.
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
+                if (watch.fired() != .none) return watch.failure(arena, &http, received);
                 break;
             },
             error.ReadFailed => {
                 if (abort.is_set()) return cancel(&parser, sink, outcome);
+                if (watch.fired() != .none) return watch.failure(arena, &http, received);
                 http.rc = .receive;
                 // Without a body error, the connection's read failed and keeps its error.
                 const cause: TransportError = if (response.bodyErr()) |body_error|
@@ -946,6 +981,7 @@ fn attempt(
             },
         };
         if (outcome.first_frame_ns == 0) outcome.first_frame_ns = @max(1, elapsed(io, start));
+        received += chunk.len;
         try parser.push(chunk);
         reader.toss(chunk.len);
         while (try parser.next()) |events| {
@@ -973,6 +1009,101 @@ fn attempt(
     }
     return .done;
 }
+
+/// The time limits of one attempt after its connect.
+pub const Timeouts = struct {
+    /// From the end of the body to the response head.
+    first_byte_ms: u32 = FIRST_BYTE_MS,
+    /// From the attempt's start to the end of the answer.
+    total_ms: u32 = TOTAL_MS,
+};
+
+/// The time limits of one attempt, kept by a watch task. The attempt sets `sent` when the
+/// body went out and `answered` when the head came; `stop` sets all three events, so each
+/// wait of the task ends. When a limit passes first, the task notes which one and cuts the
+/// socket (`Abort.cut`); the attempt reads the cut as that timeout. The attempt owns the
+/// watch on its stack and awaits the task before it returns.
+const Watch = struct {
+    abort: *Abort,
+    timeouts: Timeouts,
+    start: std.Io.Timestamp,
+    sent: std.Io.Event = .unset,
+    answered: std.Io.Event = .unset,
+    ended: std.Io.Event = .unset,
+    limit: std.atomic.Value(Limit) = .init(.none),
+    /// Milliseconds from the attempt's start to the cut.
+    fired_ms: u64 = 0,
+
+    const Limit = enum(u8) { none, first_byte, total };
+
+    fn fired(watch: *const Watch) Limit {
+        return watch.limit.load(.acquire);
+    }
+
+    fn run(watch: *Watch, io: std.Io) void {
+        const total_at = watch.start.addDuration(.fromMilliseconds(watch.timeouts.total_ms));
+        if (!watch.wait_until(io, &watch.sent, total_at)) return watch.fire(io, .total);
+        if (watch.ended.isSet()) return;
+        const first_at = std.Io.Timestamp.now(io, .awake)
+            .addDuration(.fromMilliseconds(watch.timeouts.first_byte_ms));
+        const first_first = first_at.nanoseconds < total_at.nanoseconds;
+        const head_at = if (first_first) first_at else total_at;
+        if (!watch.wait_until(io, &watch.answered, head_at))
+            return watch.fire(io, if (first_first) .first_byte else .total);
+        if (watch.ended.isSet()) return;
+        if (!watch.wait_until(io, &watch.ended, total_at)) return watch.fire(io, .total);
+    }
+
+    /// False: `at` passed before the event. A canceled task counts as set: it cuts nothing.
+    fn wait_until(_: *Watch, io: std.Io, event: *std.Io.Event, at: std.Io.Timestamp) bool {
+        event.waitTimeout(io, .{ .deadline = .{ .raw = at, .clock = .awake } }) catch |err|
+            return switch (err) {
+                error.Timeout => false,
+                error.Canceled => true,
+            };
+        return true;
+    }
+
+    fn fire(watch: *Watch, io: std.Io, limit: Limit) void {
+        assert(limit != .none);
+        watch.fired_ms = elapsed(io, watch.start) / std.time.ns_per_ms;
+        watch.limit.store(limit, .release);
+        watch.abort.cut(io);
+    }
+
+    fn stop(watch: *Watch, io: std.Io, future: *std.Io.Future(void)) void {
+        watch.ended.set(io);
+        watch.answered.set(io);
+        watch.sent.set(io);
+        future.await(io);
+    }
+
+    /// libcurl's words for the limit that passed: the reference's own text for the first
+    /// byte, CURLE_OPERATION_TIMEDOUT's for the total.
+    fn failure(
+        watch: *const Watch,
+        arena: std.mem.Allocator,
+        http: *telemetry.Http,
+        received: u64,
+    ) std.mem.Allocator.Error!Attempt {
+        http.rc = .timeout;
+        const message = switch (watch.fired()) {
+            .none => unreachable,
+            .first_byte => try arena.print(
+                "curl: (28) no answer in {d} ms",
+                .{watch.timeouts.first_byte_ms},
+            ),
+            .total => try arena.print(
+                "curl: (28) Operation timed out after {d} milliseconds with {d} bytes received",
+                .{ watch.fired_ms, received },
+            ),
+        };
+        return .{ .failure = .{
+            .class = try recover.classify(arena, 0, message, .{}),
+            .message = message,
+        } };
+    }
+};
 
 /// The event with the tool's own name where the wire renamed the request's tools.
 fn named(event: Event, request: *const Request, descriptor: *const Descriptor) Event {
@@ -1463,10 +1594,20 @@ fn transfer_text(
             => "curl: (18) transfer closed with outstanding read data remaining",
             error.HttpHeadersInvalid => "curl: (1) Received HTTP/0.9 when not allowed",
             error.ConnectionResetByPeer => "curl: (56) Recv failure: Connection reset by peer",
+            // A TLS record that the peer cut, without its close_notify.
+            error.TlsConnectionTruncated => SSL_READ ++
+                "error:0A000126:SSL routines::unexpected eof while reading, errno 0",
+            error.TlsBadRecordMac => SSL_READ ++
+                "error:0A000119:SSL routines::decryption failed or bad record mac, errno 0",
             else => arena.print("curl: (56) Recv failure: {t}", .{err}),
         },
     }
 }
+
+/// libcurl's start of a TLS read failure, with the reference's OpenSSL. Measured with the
+/// libcurl that the reference links (8.23.0, OpenSSL 4.1.0) and a TLS server killed in a
+/// record. The bad record mac reason is OpenSSL's text for its code (`openssl errstr`).
+const SSL_READ = "curl: (56) OpenSSL SSL_read: OpenSSL/4.1.0: ";
 
 const testing = std.testing;
 
@@ -1523,6 +1664,18 @@ test "providers transport: a transfer failure reads as libcurl's; the code gives
             .step = .receive,
             .err = error.ConnectionResetByPeer,
             .text = "curl: (56) Recv failure: Connection reset by peer",
+        },
+        .{
+            .step = .read,
+            .err = error.TlsConnectionTruncated,
+            .text = "curl: (56) OpenSSL SSL_read: OpenSSL/4.1.0: " ++
+                "error:0A000126:SSL routines::unexpected eof while reading, errno 0",
+        },
+        .{
+            .step = .receive,
+            .err = error.TlsBadRecordMac,
+            .text = "curl: (56) OpenSSL SSL_read: OpenSSL/4.1.0: " ++
+                "error:0A000119:SSL routines::decryption failed or bad record mac, errno 0",
         },
         .{
             .step = .read,

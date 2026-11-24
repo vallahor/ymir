@@ -1271,6 +1271,50 @@ test "providers transport: a cut after a text delta sends the same request again
     );
 }
 
+test "providers transport: a provider that accepts and never answers ends at the first byte" {
+    var collector: Collector = .{ .out = .init(testing.allocator) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies: []const fake.Reply = &.{ .hang, .{ .recorded = STREAMS[3].bytes } };
+    const options = pace.options(.{ .timeouts = .{ .first_byte_ms = 200 } });
+    const result = try call_fake(replies, descriptor.find("openai").?, &collector, options, 0);
+    // The silent connection is closed; the retry sends the same request on a new one.
+    try testing.expectEqual(2, result.requests);
+    try testing.expect(result.bodies_equal);
+    try testing.expectEqualSlices(u32, &.{2000}, pace.waited());
+    try testing.expect(!result.outcome.failed);
+    try testing.expectEqualStrings(
+        "retry_start 1/4 2000ms transient \"curl: (28) no answer in 200 ms\"\n" ++
+            STREAMS[3].events ++ "retry_end ok 1 transient\n",
+        collector.out.written(),
+    );
+}
+
+test "providers transport: an attempt past the total time ends as libcurl's timeout" {
+    var collector: Collector = .{ .out = .init(testing.allocator) };
+    defer collector.out.deinit();
+    var pace: Pace = .{};
+    const replies: []const fake.Reply = &.{ .hang, .{ .recorded = STREAMS[3].bytes } };
+    // The total passes first: the first-byte limit is longer.
+    const timeouts: transport.Timeouts = .{ .first_byte_ms = 60_000, .total_ms = 300 };
+    const options = pace.options(.{ .timeouts = timeouts });
+    const result = try call_fake(replies, descriptor.find("openai").?, &collector, options, 0);
+    try testing.expectEqual(2, result.requests);
+    try testing.expect(!result.outcome.failed);
+    const written = collector.out.written();
+    const head = "retry_start 1/4 2000ms transient \"curl: (28) Operation timed out after ";
+    try testing.expect(std.mem.startsWith(u8, written, head));
+    const rest = written[head.len..];
+    const words = " milliseconds with 0 bytes received\"\n";
+    const digits = std.mem.find(u8, rest, words) orelse return error.TestUnexpectedResult;
+    const ms = try std.fmt.parseInt(u32, rest[0..digits], 10);
+    try testing.expect(ms >= 300);
+    try testing.expectEqualStrings(
+        STREAMS[3].events ++ "retry_end ok 1 transient\n",
+        rest[digits + words.len ..],
+    );
+}
+
 test "providers transport: a short 429 waits its retry-after; retry-after-ms wins" {
     const gpa = testing.allocator;
     const slow = "{\"error\":{\"message\":\"slow down\"}}";

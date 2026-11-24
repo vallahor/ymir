@@ -229,6 +229,17 @@ test "workers run: a transfer failure's cause comes from its words, else provide
         },
         .{ .message = "curl: (56) Recv failure: Connection reset by peer", .cause = .connection },
         .{ .message = "curl: (52) Empty reply from server", .cause = .provider },
+        .{ .message = "curl: (28) no answer in 90000 ms", .cause = .provider },
+        .{
+            .message = "curl: (56) OpenSSL SSL_read: OpenSSL/4.1.0: error:0A000126:SSL " ++
+                "routines::unexpected eof while reading, errno 0",
+            .cause = .connection,
+        },
+        .{
+            .message = "curl: (28) Operation timed out after 900001 milliseconds with 0 bytes " ++
+                "received",
+            .cause = .connection,
+        },
     };
     for (cases) |case| try std.testing.expectEqual(case.cause, cause_of_failure(.{
         .class = .transient,
