@@ -22,5 +22,10 @@ comes after the whole system prompt, including the tooling block.
 comes after the built-in tools. `chat_mcp` lists one tool from a fixture server over
 stdio and pins the tool-data warning in the description.
 
-`chat_guide` holds the scripts, check settings and exact guide suffixes from ten
+`chat_guide` holds the scripts, check settings and exact guide suffixes from
 paired loopback captures. It does not pin the preceding codemode result.
+
+`chat_worker` pins the first request of a worker started with `scout_skip`.
+The checkout root and worker ID are the only replacements. The test checks
+out the fixture commit, discovers its instructions and skill, and sends the
+worker brief and the checkout notice to the loopback receiver.
