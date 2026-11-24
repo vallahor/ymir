@@ -29,13 +29,23 @@ const Screen = struct {
     items: []const []const u8,
     filter: ?*text_input.TextBuffer,
     options: select_file.SelectOptions,
+    group_options: ?select_file.ChoiceOptions,
     /// A button after the select: a second tab stop.
     next: bool,
 
     pub fn run(screen: Screen, ctx: *Context) Error!void {
         _ = try component.column_begin(ctx, @src(), .{});
         const selected = screen.selected;
-        const changed = if (screen.filter) |filter|
+        const changed = if (screen.group_options) |options|
+            (try select_file.select_choices(
+                ctx,
+                @src(),
+                selected,
+                screen.items,
+                screen.filter,
+                options,
+            )).changed
+        else if (screen.filter) |filter|
             try select_file.combobox(ctx, @src(), selected, screen.items, filter, screen.options)
         else
             try select_file.select(ctx, @src(), selected, screen.items, screen.options);
@@ -56,6 +66,7 @@ const Probe = struct {
     combo: bool = false,
     next: bool = false,
     options: select_file.SelectOptions = .{ .tag = "sel" },
+    group_options: ?select_file.ChoiceOptions = null,
 
     fn init(frame_metrics: Metrics) !Probe {
         return .{ .ctx = try Context.create(gpa, .{}), .t = .init(gpa, frame_metrics) };
@@ -74,6 +85,7 @@ const Probe = struct {
             .items = probe.items,
             .filter = if (probe.combo) &probe.filter else null,
             .options = probe.options,
+            .group_options = probe.group_options,
             .next = probe.next,
         };
         _ = try probe.t.settle(probe.ctx, screen);
@@ -284,6 +296,43 @@ test "ymui select: the combobox filter keeps the matches in order; Enter picks a
     try expect(probe.has("sel.0"));
     try probe.key(.escape);
     try expect(!probe.has("sel.list"));
+}
+
+test "ymui select: a grouped select can skip disabled matches without a search input" {
+    var probe: Probe = try .init(pixels);
+    defer probe.deinit();
+    var disabled: select_file.ChoiceSet = .empty;
+    disabled.set(1);
+    probe.group_options = .{
+        .field = probe.options,
+        .disabled_items = disabled,
+        .groups = &.{.{ .first = 1, .title = "Other fruits" }},
+        .empty_label = "No fruit",
+    };
+    try probe.settle();
+    try probe.click("sel");
+    try expect(!probe.has("sel.filter"));
+    try expect(probe.recorded_has("\"Other fruits\""));
+    try probe.t.type_char('b');
+    try probe.t.press_key(.enter, .{});
+    try probe.settle();
+    try expectEqual(2, probe.selected);
+    try expectEqual(1, probe.changes);
+    try expect(!probe.has("sel.list"));
+    try expectEqual(try probe.id_of("sel"), probe.ctx.focus);
+
+    probe.items = &.{};
+    probe.group_options.?.groups = &.{};
+    try probe.settle();
+    try probe.click("sel");
+    try expect(probe.has("sel.empty"));
+    try expect(probe.recorded_has("\"No fruit\""));
+    try probe.key(.enter);
+    try expectEqual(2, probe.selected);
+    try expect(probe.has("sel.list"));
+    try probe.key(.escape);
+    try expect(!probe.has("sel.list"));
+    try expectEqual(try probe.id_of("sel"), probe.ctx.focus);
 }
 
 test "ymui select: a match is every query letter in order, ignoring case" {

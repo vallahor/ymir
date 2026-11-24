@@ -32,7 +32,7 @@ test "ymui gallery: the golden frame in cells" {
 }
 
 test "ymui gallery: the golden frame in pixels" {
-    // The field inset is 6 physical pixels, so density 2 has its own record.
+    // Vertical field insets use physical pixels; side insets use logical points.
     try expect_golden(pixel_metrics, @embedFile("testdata/gallery_pixels.txt"));
     const golden_2x = @embedFile("testdata/gallery_pixels_2x.txt");
     try expect_golden(pixel_metrics.with_density(2), golden_2x);
@@ -313,6 +313,131 @@ test "ymui gallery chat: upload glyphs and track share the card insets" {
         try std.testing.expect(bar.y >= size.y + size.height);
         try std.testing.expectEqual(inset, bar.x - card.x);
         try std.testing.expectEqual(inset, right - bar.x - bar.width);
+    }
+}
+
+test "ymui gallery content: the input add-ons keep independent actions" {
+    const logical: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var content: ChatGallery = .{ .page = .content };
+        _ = try setup.settle(ctx, &content);
+        _ = try label_box(ctx, "oxo");
+        _ = try label_box(ctx, "3 chars");
+        try setup.click_tag(ctx, "input_clear");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expectEqual(0, content.content_addon_length);
+        try std.testing.expect(!content.content_addon_submitted);
+        _ = try label_box(ctx, "0 chars");
+        try setup.click_tag(ctx, "content_addon_menu");
+        _ = try setup.settle(ctx, &content);
+        try setup.click_tag(ctx, "content_addon_sample");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expectEqual(3, content.content_addon_length);
+        try std.testing.expect(!content.content_addon_submitted);
+        _ = try label_box(ctx, "oxo");
+        try setup.click_tag(ctx, "content_addon_submit");
+        _ = try setup.settle(ctx, &content);
+        try std.testing.expect(content.content_addon_submitted);
+        try std.testing.expectEqual(3, content.content_addon_length);
+    }
+}
+
+test "ymui gallery choices: multi-pick, filter and footer are independent" {
+    const m: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m.with_density(density));
+        defer t.deinit();
+        var choices: ChatGallery = .{ .page = .choices };
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Items: 2");
+        try t.click_tag(ctx, "combo_plants");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Trees");
+        _ = try label_box(ctx, "Flowers");
+        try t.click_tag(ctx, "combo_plants.1");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(!choices.choice_selection.isSet(1));
+        try t.press_key(.down, .{});
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(choices.choice_selection.isSet(2));
+        try std.testing.expectEqual(3, choices.choice_selection.count());
+        try std.testing.expect(ctx.find_tag("combo_plants.list") != null);
+        try t.click_tag(ctx, "combo_plants.2");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(!choices.choice_selection.isSet(2));
+        try t.write_text("rose");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Flowers");
+        try std.testing.expect(ctx.find_tag("combo_plants.0") == null);
+        try std.testing.expect(ctx.find_tag("combo_plants.3") != null);
+        const before = choices.choice_selection;
+        try t.click_tag(ctx, "combo_plants.footer");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(choices.choice_done);
+        try std.testing.expectEqual(before, choices.choice_selection);
+        try std.testing.expect(ctx.find_tag("combo_plants.list") == null);
+        try std.testing.expectEqual(ctx.find_tag("combo_plants").?, ctx.focus);
+        try t.click_tag(ctx, "combo_plants");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_query_len);
+        try t.click_tag(ctx, "combo_plants.clear");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_selection.count());
+        try std.testing.expect(ctx.find_tag("combo_plants.clear") == null);
+        try std.testing.expect(ctx.find_tag("combo_plants.list") == null);
+        _ = try label_box(ctx, "Items: 0");
+    }
+}
+
+test "ymui gallery choices: the select empty state keeps the value and returns focus" {
+    const m: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m.with_density(density));
+        defer t.deinit();
+        var choices: ChatGallery = .{ .page = .choices };
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Current: Dark");
+        try t.click_tag(ctx, "select_search_theme");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Standard");
+        _ = try label_box(ctx, "Variants");
+        try t.click_tag(ctx, "select_search_theme.1");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme);
+        try t.write_text("qz");
+        _ = try t.settle(ctx, &choices);
+        _ = try tagged_box(ctx, "select_search_theme.empty");
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme);
+        try std.testing.expect(ctx.find_tag("select_search_theme.list") != null);
+        try t.press_key(.escape, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(ctx.find_tag("select_search_theme.list") == null);
+        try std.testing.expectEqual(ctx.find_tag("select_search_theme").?, ctx.focus);
+        _ = try label_box(ctx, "Current: Dark");
+        try t.press_key(.down, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme_query_len);
+        try t.press_key(.down, .{});
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(2, choices.choice_theme);
+        _ = try label_box(ctx, "Current: Dim");
+        try t.click_tag(ctx, "select_search_theme.clear");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(std.math.maxInt(u32), choices.choice_theme);
+        try std.testing.expect(ctx.find_tag("select_search_theme.clear") == null);
+        _ = try label_box(ctx, "No theme selected");
     }
 }
 

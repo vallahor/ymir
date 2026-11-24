@@ -27,7 +27,7 @@ text 140,208 32x16 role=ui color=muted "Tree"
 border 24,202 160x28 color=border kind=thin radius=group width=1,1,1,1 tag=mode
 scissor_start 24,236 672x22
 rectangle 24,236 672x22 color=input radius=field tag=name
-text 27,239 32x16 role=ui color=faint_text "Name"
+text 30,239 32x16 role=ui color=faint_text "Name"
 border 24,236 672x22 color=border kind=hairline radius=field width=1,1,1,1 tag=name
 scissor_end 0,0 0x0
 scissor_start 24,264 672x54

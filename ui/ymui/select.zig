@@ -12,6 +12,7 @@ const id_file = @import("id.zig");
 const context = @import("context.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const buttons = @import("buttons.zig");
 const layer = @import("layer.zig");
 const scroll = @import("scroll.zig");
 const text_input = @import("text_input.zig");
@@ -52,6 +53,71 @@ pub const SelectOptions = struct {
 
 pub const ComboboxOptions = SelectOptions;
 
+pub const ChoiceSet = std.bit_set.Static(items_max);
+
+/// A header starts a group that ends at the next header or at the end of the choices.
+pub const ChoiceGroup = struct { first: u32, title: []const u8 };
+
+pub const Trigger = struct {
+    first: ?u32,
+    count: u32,
+    color: command.ColorToken,
+    field: Id = .none,
+};
+
+pub const ChoiceOptions = struct {
+    field: SelectOptions = .{},
+    /// Groups are in ascending order of `first`. A group with no match has no header.
+    groups: []const ChoiceGroup = &.{},
+    disabled_items: ChoiceSet = .empty,
+    clearable: bool = false,
+    /// Show this message instead of rows when no choice matches.
+    empty_label: []const u8 = "",
+    search_placeholder: []const u8 = "",
+    /// Draw the trigger face in the field. The field still owns input and focus.
+    trigger: ?*const fn (*Context, Trigger) Error!void = null,
+    /// A button below the rows and their scroll area. It closes the popup on activation.
+    footer_label: []const u8 = "",
+};
+
+pub const ChoiceResult = struct {
+    changed: bool = false,
+    cleared: bool = false,
+    footer_fired: bool = false,
+};
+
+const Selection = union(enum) {
+    single: *u32,
+    multiple: *ChoiceSet,
+
+    fn summary(selection: Selection, count: usize, color: command.ColorToken) Trigger {
+        switch (selection) {
+            .single => |index| return .{
+                .first = if (index.* < count) index.* else null,
+                .count = if (index.* < count) 1 else 0,
+                .color = color,
+            },
+            .multiple => |set| {
+                var result: Trigger = .{ .first = null, .count = 0, .color = color };
+                var indices = set.iterator(.{});
+                while (indices.next()) |index| {
+                    if (index >= count) break;
+                    if (result.first == null) result.first = @intCast(index);
+                    result.count += 1;
+                }
+                return result;
+            },
+        }
+    }
+
+    fn has(selection: Selection, index: u32) bool {
+        return switch (selection) {
+            .single => |value| value.* == index,
+            .multiple => |set| set.isSet(index),
+        };
+    }
+};
+
 /// The state of one select between frames.
 const ListState = struct {
     open: bool = false,
@@ -63,6 +129,12 @@ const ListState = struct {
     filter: Id = .none,
     /// The list card of the last frame: a press outside it and the field closes the list.
     card: Id = .none,
+    clear_button: Id = .none,
+    footer: Id = .none,
+
+    fn accessory_focused(state: *const ListState, focus: Id) bool {
+        return focus != .none and (focus == state.footer or focus == state.clear_button);
+    }
 };
 
 /// The rows that show: at most `items_max` item indices, in item order.
@@ -74,6 +146,17 @@ const Rows = struct {
         return rows.indices[0..rows.count];
     }
 
+    fn seek(rows: *const Rows, options: ChoiceOptions, from: u32, way: Seek) ?u32 {
+        if (from >= rows.count) return null;
+        const count = if (way == .up) from + 1 else rows.count - from;
+        for (0..count) |step| {
+            const offset: u32 = @intCast(step);
+            const row = if (way == .up) from - offset else from + offset;
+            if (!disabled_item(options, rows.indices[row])) return row;
+        }
+        return null;
+    }
+
     /// The row of item `index`, or null when it does not show.
     fn row_of(rows: *const Rows, index: u32) ?u32 {
         for (rows.slice(), 0..) |item, row| {
@@ -82,6 +165,12 @@ const Rows = struct {
         return null;
     }
 };
+
+const Seek = enum { up, down };
+
+fn disabled_item(options: ChoiceOptions, index: u32) bool {
+    return index < items_max and options.disabled_items.isSet(index);
+}
 
 fn rows_of(items: []const []const u8, query: []const u8) Rows {
     var rows: Rows = .{};
@@ -110,6 +199,16 @@ pub fn matches(item: []const u8, query: []const u8) bool {
 
 /// The next row after `from` whose item starts with `letter` (ASCII case ignored), wrapping.
 pub fn type_ahead(items: []const []const u8, rows: []const u32, from: u32, letter: u8) ?u32 {
+    return type_ahead_enabled(items, rows, from, letter, .{});
+}
+
+fn type_ahead_enabled(
+    items: []const []const u8,
+    rows: []const u32,
+    from: u32,
+    letter: u8,
+    options: ChoiceOptions,
+) ?u32 {
     assert(rows.len <= items_max);
     const count: u32 = @intCast(rows.len);
     if (count == 0) return null;
@@ -117,6 +216,7 @@ pub fn type_ahead(items: []const []const u8, rows: []const u32, from: u32, lette
     for (1..count + 1) |offset_usize| {
         const offset: u32 = @intCast(offset_usize);
         const row = (from + offset) % count;
+        if (disabled_item(options, rows[row])) continue;
         const item = items[rows[row]];
         if (item.len > 0 and std.ascii.toLower(item[0]) == lower) return row;
     }
@@ -132,7 +232,10 @@ pub fn select(
     items: []const []const u8,
     options: SelectOptions,
 ) Error!bool {
-    return pick_list(ctx, src, selected, items, null, options);
+    const result = try pick_list(ctx, src, .{ .single = selected }, items, null, .{
+        .field = options,
+    });
+    return result.changed;
 }
 
 /// A select with a filter input at the top of its open list. The filter keeps the items that
@@ -145,7 +248,47 @@ pub fn combobox(
     filter: *text_input.TextBuffer,
     options: ComboboxOptions,
 ) Error!bool {
-    return pick_list(ctx, src, selected, items, filter, options);
+    const result = try pick_list(ctx, src, .{ .single = selected }, items, filter, .{
+        .field = options,
+    });
+    return result.changed;
+}
+
+/// Pick one value. Pass a buffer to show a search field, or null for an unfiltered list.
+/// An index beyond `items` is empty. Clear sets it to `maxInt(u32)`.
+pub fn select_choices(
+    ctx: *Context,
+    src: SourceLocation,
+    selected: *u32,
+    items: []const []const u8,
+    filter: ?*text_input.TextBuffer,
+    options: ChoiceOptions,
+) Error!ChoiceResult {
+    assert_choices(items, options.groups);
+    return pick_list(ctx, src, .{ .single = selected }, items, filter, options);
+}
+
+/// Pick several values. Clicking a row or pressing Enter toggles it without closing the list.
+/// Bits refer to positions in `items`, which has at most `items_max` entries.
+pub fn combobox_multi(
+    ctx: *Context,
+    src: SourceLocation,
+    selected: *ChoiceSet,
+    items: []const []const u8,
+    filter: *text_input.TextBuffer,
+    options: ChoiceOptions,
+) Error!ChoiceResult {
+    assert_choices(items, options.groups);
+    return pick_list(ctx, src, .{ .multiple = selected }, items, filter, options);
+}
+
+fn assert_choices(items: []const []const u8, groups: []const ChoiceGroup) void {
+    assert(items.len <= items_max);
+    assert(groups.len <= items.len);
+    for (groups, 0..) |group, index| {
+        assert(group.first < items.len);
+        if (index > 0) assert(groups[index - 1].first < group.first);
+    }
 }
 
 fn tag_with(
@@ -163,50 +306,96 @@ fn tag_with(
 fn pick_list(
     ctx: *Context,
     src: SourceLocation,
-    selected: *u32,
+    selection: Selection,
     items: []const []const u8,
     filter: ?*text_input.TextBuffer,
-    options: SelectOptions,
-) Error!bool {
+    options: ChoiceOptions,
+) Error!ChoiceResult {
     assert(items.len <= std.math.maxInt(u32));
-    const before = selected.*;
-    const id = try ctx.make_id(src, options.key);
+    const field = options.field;
+    if (options.clearable) {
+        _ = try component.row_begin(ctx, src, .{
+            .key = field.key,
+            .gap = .xs,
+            .align_y = .center,
+        });
+    }
+    defer if (options.clearable) component.row_end(ctx);
+    const id = try ctx.make_id(src, field.key);
     const state = try ctx.state(ListState, id, 0, .{});
-    if (options.disabled) state.open = false;
+    if (field.disabled) state.open = false;
     const owner = if (filter != null) state.filter else id;
-    // The focus went elsewhere (Tab, another element): the list closes.
-    if (state.open and !state.focus_filter and ctx.focus != id and ctx.focus != owner) {
+    if (state.open and !state.focus_filter and ctx.focus != id and
+        (ctx.focus == .none or ctx.focus != owner) and !state.accessory_focused(ctx.focus))
+    {
         state.open = false;
     }
+    var frame: PickFrame = .{ .selection = selection, .options = options };
     var rows = rows_of(items, if (filter) |buffer| buffer.text() else "");
     if (state.open) {
-        state.highlight = @min(state.highlight, rows.count -| 1);
-        list_events(ctx, src, id, state, owner, items, &rows, filter != null, selected);
+        state.highlight = rows.seek(options, @min(state.highlight, rows.count -| 1), .down) orelse
+            rows.seek(options, rows.count -| 1, .up) orelse 0;
+        list_events(ctx, src, id, state, owner, items, &rows, filter != null, &frame);
     }
     const hit = try element.interact(ctx, src, id, .{
-        .disabled = options.disabled,
-        .tab_index = options.tab_index,
+        .disabled = field.disabled,
+        .tab_index = field.tab_index,
     });
-    var opens = false;
     if (state.open) {
         if (hit.clicked) close(ctx, state, id);
-    } else if (!options.disabled) {
-        opens = hit.fired() or (hit.focused and take_down(ctx, src));
-    }
-    if (opens) {
+    } else if (!field.disabled and (hit.fired() or (hit.focused and take_down(ctx, src)))) {
         if (filter) |buffer| buffer.set("") catch unreachable; // An empty text always fits.
         rows = rows_of(items, "");
         state.open = true;
-        state.highlight = rows.row_of(selected.*) orelse 0;
+        const first = selection.summary(items.len, .text).first;
+        const selected_row = if (first) |index| rows.row_of(index) orelse 0 else 0;
+        state.highlight = rows.seek(options, selected_row, .down) orelse
+            rows.seek(options, rows.count -| 1, .up) orelse 0;
         state.focus_filter = filter != null;
         ctx.refresh(@src());
     }
-    try draw_field(ctx, id, hit, selected.*, items, options, state.open);
-    if (state.open) {
-        try draw_list(ctx, src, id, state, items, &rows, filter, selected, options);
-    }
+    try draw_field(ctx, id, hit, selection, items, options, state.open);
+    if (state.open) try draw_list(ctx, src, id, state, items, &rows, filter, &frame);
     ctx.close();
-    return selected.* != before;
+    state.clear_button = .none;
+    if (options.clearable and selection.summary(items.len, .text).count != 0) {
+        try draw_clear(ctx, id, state, &frame);
+    }
+    return frame.result;
+}
+
+const PickFrame = struct {
+    selection: Selection,
+    options: ChoiceOptions,
+    result: ChoiceResult = .{},
+};
+
+fn draw_clear(ctx: *Context, id: Id, state: *ListState, frame: *PickFrame) Error!void {
+    const clear_src = @src();
+    const options = frame.options.field;
+    const clear_id = try ctx.make_id(clear_src, .none);
+    state.clear_button = clear_id;
+    const hit = try element.interact(ctx, clear_src, clear_id, .{
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
+    var tag_bytes: [tag_bytes_max]u8 = undefined;
+    if (try buttons.icon_only(ctx, clear_src, .close, .{
+        .tag = tag_with(&tag_bytes, options.tag, "clear", null),
+        .accessible_label = "Clear selection",
+        .interaction = hit,
+        .disabled = options.disabled,
+        .variant = .secondary,
+        .size = .medium,
+    })) {
+        switch (frame.selection) {
+            .single => |value| value.* = std.math.maxInt(u32),
+            .multiple => |set| set.* = .empty,
+        }
+        frame.result.changed = true;
+        frame.result.cleared = true;
+        close(ctx, state, id);
+    }
 }
 
 /// Down on a focused, closed field: it opens the list.
@@ -232,9 +421,27 @@ fn close(ctx: *Context, state: *ListState, id: Id) void {
     ctx.refresh(@src());
 }
 
-fn pick(ctx: *Context, state: *ListState, id: Id, rows: *const Rows, selected: *u32) void {
-    if (rows.count > 0) selected.* = rows.indices[state.highlight];
-    close(ctx, state, id);
+fn pick(ctx: *Context, state: *ListState, id: Id, rows: *const Rows, frame: *PickFrame) void {
+    if (rows.count == 0) {
+        if (frame.selection == .single and frame.options.empty_label.len == 0) {
+            close(ctx, state, id);
+        }
+        return;
+    }
+    const index = rows.indices[state.highlight];
+    if (disabled_item(frame.options, index)) return;
+    switch (frame.selection) {
+        .single => |value| {
+            frame.result.changed = frame.result.changed or value.* != index;
+            value.* = index;
+            close(ctx, state, id);
+        },
+        .multiple => |set| {
+            set.toggle(index);
+            frame.result.changed = true;
+            ctx.refresh(@src());
+        },
+    }
 }
 
 /// The keys of the open list and the presses outside it.
@@ -247,31 +454,45 @@ fn list_events(
     items: []const []const u8,
     rows: *const Rows,
     filtered: bool,
-    selected: *u32,
+    frame: *PickFrame,
 ) void {
     for (ctx.frame_events()) |*event| {
         if (!state.open) break;
         switch (event.data) {
             .key => |key| {
                 if (event.handled) continue;
-                if (ctx.focus != owner and !state.focus_filter) continue;
                 if (key.mods.ctrl or key.mods.alt or key.mods.super) continue;
+                if (key.code == .escape and state.accessory_focused(ctx.focus)) {
+                    ctx.handle(event, src);
+                    close(ctx, state, id);
+                    continue;
+                }
+                if (ctx.focus != owner and !state.focus_filter) continue;
                 const last = rows.count -| 1;
+                const options = frame.options;
                 switch (key.code) {
-                    .up => state.highlight -|= 1,
-                    .down => state.highlight = @min(state.highlight + 1, last),
-                    .home => state.highlight = 0,
-                    .end => state.highlight = last,
-                    .enter => pick(ctx, state, id, rows, selected),
+                    .up => state.highlight = rows.seek(options, state.highlight -| 1, .up) orelse
+                        state.highlight,
+                    .down => state.highlight = rows.seek(options, state.highlight + 1, .down) orelse
+                        state.highlight,
+                    .home => state.highlight = rows.seek(options, 0, .down) orelse state.highlight,
+                    .end => state.highlight = rows.seek(options, last, .up) orelse state.highlight,
+                    .enter => pick(ctx, state, id, rows, frame),
                     .escape => close(ctx, state, id),
                     .codepoint => {
                         // In a combobox the letters go to the filter.
                         if (filtered) continue;
                         if (key.codepoint == ' ') {
-                            pick(ctx, state, id, rows, selected);
+                            pick(ctx, state, id, rows, frame);
                         } else if (key.codepoint < 0x80) {
                             const letter: u8 = @intCast(key.codepoint);
-                            const row = type_ahead(items, rows.slice(), state.highlight, letter);
+                            const row = type_ahead_enabled(
+                                items,
+                                rows.slice(),
+                                state.highlight,
+                                letter,
+                                options,
+                            );
                             if (row) |at| state.highlight = at;
                         }
                     },
@@ -283,6 +504,7 @@ fn list_events(
                 if (mouse.action != .press) continue;
                 if (inside(ctx, id, mouse.position)) continue;
                 if (inside(ctx, state.card, mouse.position)) continue;
+                if (inside(ctx, state.clear_button, mouse.position)) continue;
                 // Nothing under a dismissing press takes it or the focus.
                 ctx.drop_presses(src);
                 close(ctx, state, id);
@@ -314,22 +536,23 @@ fn draw_field(
     ctx: *Context,
     id: Id,
     hit: element.Interaction,
-    selected: u32,
+    selection: Selection,
     items: []const []const u8,
-    options: SelectOptions,
+    options: ChoiceOptions,
     open: bool,
 ) Error!void {
+    const field = options.field;
     const pixel = ctx.metrics.unit == .pixel;
-    var states = hit.states(open, options.disabled);
-    states.invalid = options.invalid;
+    var states = hit.states(open, field.disabled);
+    states.invalid = field.invalid;
     var look = element.resolve(ctx, .input, .sm, states);
     // A one-line terminal field has no rows for a frame; the focus fill marks it.
     if (!pixel) look.border = .none;
     try element.styled_open(ctx, id, look, .{
-        .tag = options.tag,
+        .tag = field.tag,
         .semantic = .choice,
-        .accessible_label = options.accessible_label,
-        .width = .{ .fixed = field_width(ctx, options) },
+        .accessible_label = field.accessible_label,
+        .width = .{ .fixed = field_width(ctx, field) },
         .height = if (pixel) .{ .fixed = FIELD_HEIGHT_PIXELS * ctx.metrics.line / 20 } else .fit,
         .padding_x = .sm,
         .gap = .sm,
@@ -337,18 +560,33 @@ fn draw_field(
         .overlay_border = pixel,
         .clip_x = true,
     });
-    const chosen = selected < items.len;
-    _ = try element.label(ctx, @src(), if (chosen) items[selected] else options.placeholder, .{
-        .color = if (options.disabled) .faint else if (chosen) look.text() else .muted,
-        .mods = look.focus_mark(&ctx.metrics),
-        .wrap = .none,
-    });
-    try component.spacer(ctx, @src(), .none);
+    var value = selection.summary(items.len, look.text());
+    if (field.disabled) value.color = .faint else if (value.first == null) value.color = .muted;
+    if (options.trigger) |draw| {
+        value.field = id;
+        _ = try component.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .clip_x = true,
+            .align_x = .center,
+            .align_y = .center,
+        });
+        defer component.row_end(ctx);
+        return draw(ctx, value);
+    }
+    {
+        const label = if (value.first) |index| items[index] else field.placeholder;
+        _ = try element.label(ctx, @src(), label, .{
+            .color = value.color,
+            .mods = look.focus_mark(&ctx.metrics),
+            .wrap = .none,
+        });
+        try component.spacer(ctx, @src(), .none);
+    }
     const icon: command.Icon = .chevron_down;
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .icon_size = .small,
-        .color = if (options.disabled) .faint else .muted,
+        .color = if (field.disabled) .faint else .muted,
         .wrap = .none,
     });
 }
@@ -361,9 +599,14 @@ fn draw_list(
     items: []const []const u8,
     rows: *Rows,
     filter: ?*text_input.TextBuffer,
-    selected: *u32,
-    options: SelectOptions,
+    frame: *PickFrame,
 ) Error!void {
+    const options = frame.options.field;
+    // A compact custom trigger still needs space for the filter and the choices.
+    const min_width = if (frame.options.trigger == null)
+        field_width(ctx, options)
+    else
+        @max(field_width(ctx, options), field_width(ctx, .{}));
     var tag_bytes: [tag_bytes_max]u8 = undefined;
     const card = try layer.layer_begin(ctx, @src(), .{
         .layer = .menu,
@@ -372,7 +615,7 @@ fn draw_list(
             .tag = tag_with(&tag_bytes, options.tag, "list", null),
             .semantic = .menu,
             .direction = .column,
-            .width_min = field_width(ctx, options),
+            .width_min = min_width,
             .padding = .xs,
             .gap = .xs,
             .fill = .raised,
@@ -390,98 +633,207 @@ fn draw_list(
     }
     if (filter) |buffer| {
         var filter_tag: [tag_bytes_max]u8 = undefined;
+        var placeholder = frame.options.search_placeholder;
+        if (placeholder.len == 0 and frame.selection == .multiple) placeholder = "Filter choices";
         const result = try text_input.text_input(ctx, @src(), buffer, .{
             .tag = tag_with(&filter_tag, options.tag, "filter", null),
             .focus = if (state.focus_filter) true else null,
             .width = .grow,
+            .placeholder = placeholder,
         });
         state.filter = result.id;
         state.focus_filter = false;
         if (result.changed) {
             rows.* = rows_of(items, buffer.text());
-            state.highlight = 0;
+            state.highlight = rows.seek(frame.options, 0, .down) orelse 0;
         }
     }
-    state.highlight = @min(state.highlight, rows.count -| 1);
-    const row_height = ctx.metrics.line + 2 * @as(f32, @floatFromInt(ctx.metrics.space(.xs)));
-    if (rows.count > rows_visible_max) {
-        const window = try scroll.scroll_list_begin(ctx, @src(), rows.count, .{
-            .rows = rows_visible_max,
-            .row_height = row_height,
-            .reveal = state.highlight,
-        });
-        assert(window.end <= rows.count);
-        for (window.first..window.end) |row| {
-            try draw_row(ctx, src, id, state, items, rows, .{
-                .row = @intCast(row),
-                .height = row_height,
-                .selected = selected,
-                .options = options,
-            });
-            if (!state.open) break;
-        }
-        scroll.scroll_list_end(ctx);
+    if (rows.count == 0 and frame.options.empty_label.len > 0) {
+        try draw_empty(ctx, frame.options);
     } else {
-        for (0..rows.count) |row| {
-            try draw_row(ctx, src, id, state, items, rows, .{
-                .row = @intCast(row),
-                .height = row_height,
-                .selected = selected,
-                .options = options,
-            });
-            if (!state.open) break;
-        }
+        try draw_rows(ctx, src, id, state, items, rows, frame);
+    }
+    if (state.open and frame.options.footer_label.len > 0) {
+        try draw_footer(ctx, id, state, frame);
     }
 }
 
-/// One row to draw, and the values the row passes on.
-const RowPlace = struct {
-    row: u32,
-    height: f32,
-    selected: *u32,
-    options: SelectOptions,
+fn draw_empty(ctx: *Context, options: ChoiceOptions) Error!void {
+    var tag: [tag_bytes_max]u8 = undefined;
+    _ = try component.row_begin(ctx, @src(), .{
+        .tag = tag_with(&tag, options.field.tag, "empty", null),
+        .width = .grow,
+        .semantic = .status,
+        .padding = .sm,
+        .align_y = .center,
+    });
+    defer component.row_end(ctx);
+    _ = try element.label(ctx, @src(), options.empty_label, .{ .color = .muted });
+}
+
+fn draw_footer(ctx: *Context, id: Id, state: *ListState, frame: *PickFrame) Error!void {
+    const src = @src();
+    const field = frame.options.field;
+    try component.divider(ctx, @src(), .{});
+    _ = try component.row_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+    defer component.row_end(ctx);
+    const footer = try ctx.make_id(src, .none);
+    state.footer = footer;
+    const hit = try element.interact(ctx, src, footer, .{ .tab_index = field.tab_index });
+    var tag: [tag_bytes_max]u8 = undefined;
+    if (try buttons.button(ctx, src, frame.options.footer_label, .{
+        .tag = tag_with(&tag, field.tag, "footer", null),
+        .size = .medium,
+        .interaction = hit,
+    })) {
+        frame.result.footer_fired = true;
+        close(ctx, state, id);
+    }
+}
+
+const DisplayRow = union(enum) { item: u32, group: u32 };
+
+const Display = struct {
+    rows: [2 * items_max]DisplayRow = undefined,
+    count: u32 = 0,
+    highlight: u32 = 0,
+
+    fn push(display: *Display, row: DisplayRow) void {
+        assert(display.count < display.rows.len);
+        display.rows[display.count] = row;
+        display.count += 1;
+    }
 };
 
-fn draw_row(
+fn display_rows(rows: *const Rows, groups: []const ChoiceGroup, highlight: u32) Display {
+    var display: Display = .{};
+    var next_group: u32 = 0;
+    for (rows.slice(), 0..) |index, row| {
+        const previous = next_group;
+        for (groups[next_group..]) |group| {
+            if (group.first > index) break;
+            next_group += 1;
+        }
+        if (next_group != previous) display.push(.{ .group = next_group - 1 });
+        if (row == highlight) display.highlight = display.count;
+        display.push(.{ .item = @intCast(row) });
+    }
+    return display;
+}
+
+fn draw_rows(
     ctx: *Context,
     src: SourceLocation,
     id: Id,
     state: *ListState,
     items: []const []const u8,
     rows: *const Rows,
+    frame: *PickFrame,
+) Error!void {
+    const height = ctx.metrics.line + 2 * @as(f32, @floatFromInt(ctx.metrics.space(.xs)));
+    const display = display_rows(rows, frame.options.groups, state.highlight);
+    var first: u32 = 0;
+    var end = display.count;
+    const scrolling = display.count > rows_visible_max;
+    if (scrolling) {
+        const window = try scroll.scroll_list_begin(ctx, @src(), display.count, .{
+            .rows = rows_visible_max,
+            .row_height = height,
+            .reveal = display.highlight,
+        });
+        first = window.first;
+        end = window.end;
+    }
+    defer if (scrolling) scroll.scroll_list_end(ctx);
+    assert(end <= display.count);
+    for (display.rows[first..end]) |row| {
+        switch (row) {
+            .item => |index| try draw_row(ctx, src, state, items, rows, .{
+                .field = id,
+                .row = index,
+                .height = height,
+                .frame = frame,
+            }),
+            .group => |index| try draw_group(ctx, frame.options.groups[index], index, height),
+        }
+        if (!state.open) break;
+    }
+}
+
+fn draw_group(ctx: *Context, group: ChoiceGroup, index: u32, height: f32) Error!void {
+    _ = try component.row_begin(ctx, @src(), .{
+        .key = .{ .number = index },
+        .width = .grow,
+        .height = .{ .fixed = height },
+        .padding_x = .sm,
+        .align_y = .center,
+    });
+    defer component.row_end(ctx);
+    _ = try element.label(ctx, @src(), group.title, .{
+        .role = .bold,
+        .color = .muted,
+        .wrap = .none,
+    });
+}
+
+const RowPlace = struct {
+    field: Id,
+    row: u32,
+    height: f32,
+    frame: *PickFrame,
+};
+
+fn draw_row(
+    ctx: *Context,
+    src: SourceLocation,
+    state: *ListState,
+    items: []const []const u8,
+    rows: *const Rows,
     place: RowPlace,
 ) Error!void {
     const row = place.row;
-    const row_height = place.height;
-    const selected = place.selected;
-    const options = place.options;
+    const frame = place.frame;
     assert(row < rows.count);
     const index = rows.indices[row];
     const row_id = try ctx.make_id(src, .{ .number = index });
+    const disabled = disabled_item(frame.options, index);
     var hovered = false;
-    if (ctx.target_of(row_id)) |target| {
-        // Rows take clicks, not the focus: it stays on the field or the filter.
-        if (element.clicked(ctx, src, target)) {
-            state.highlight = row;
-            pick(ctx, state, id, rows, selected);
+    if (!disabled) {
+        if (ctx.target_of(row_id)) |target| {
+            // Rows take clicks, not focus. The filter stays ready for typing.
+            if (element.clicked(ctx, src, target)) {
+                state.highlight = row;
+                pick(ctx, state, place.field, rows, frame);
+            }
+            hovered = ctx.hovered(target);
         }
-        hovered = ctx.hovered(target);
     }
     const look = element.resolve(ctx, .menu_item, .xs, .{
+        .disabled = disabled,
         .hover = hovered,
-        .on = row == state.highlight,
+        .on = !disabled and row == state.highlight,
     });
     var tag_bytes: [tag_bytes_max]u8 = undefined;
     try element.styled_open(ctx, row_id, look, .{
-        .tag = tag_with(&tag_bytes, options.tag, "", index),
+        .tag = tag_with(&tag_bytes, frame.options.field.tag, "", index),
         .semantic = .menu_item,
         .accessible_label = items[index],
         .width = .grow,
-        .height = .{ .fixed = row_height },
+        .height = .{ .fixed = place.height },
         .padding_x = .sm,
+        .gap = .xs,
         .align_y = .center,
         .clip_x = true,
     });
-    _ = try element.label(ctx, @src(), items[index], .{ .color = look.text(), .wrap = .none });
-    ctx.close();
+    defer ctx.close();
+    const color = if (disabled) .faint else look.text();
+    _ = try element.label(ctx, @src(), items[index], .{ .color = color, .wrap = .none });
+    if (frame.selection == .multiple and frame.selection.has(index)) {
+        try component.spacer(ctx, @src(), .none);
+        _ = try element.label(ctx, @src(), command.Icon.check.glyph(), .{
+            .icon = .check,
+            .icon_size = .small,
+            .color = color,
+        });
+    }
 }
