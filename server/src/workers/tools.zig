@@ -49,6 +49,8 @@ ring: ?*const fn (who: []const u8) void = null,
 last_refusal: []const u8 = "",
 skills: ?*@import("../runner/skill_session.zig") = null,
 workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
+/// The model of the Workers' reviewer route (`YMIR_WORKERS`); empty: none.
+reviewer_route: []const u8 = "",
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
 /// The caller's policy in force, which a worker's chain takes its denies and asks from.
@@ -863,7 +865,8 @@ pub const EFFORT_ERROR = "worker: effort must be adaptive, off, low, medium, hig
 const Thinking = @import("../agent/thinking.zig").Level;
 const RouteThinking = enum(u8) { unset = 255, _ };
 
-/// The client sends a JSON object of routes. All routes have the same thinking setting.
+/// The client sends a JSON object of routes. All routes have the same thinking setting; the
+/// reviewer route's model picks the risk reviewer's model.
 pub fn workers_routes(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -874,6 +877,11 @@ pub fn workers_routes(
         return;
     };
     if (parsed != .object) return;
+    if (parsed.object.get("reviewer")) |route| if (route == .object) {
+        if (route.object.get("model")) |model| if (model == .string) {
+            coordinator.reviewer_route = try arena.dupe(u8, model.string);
+        };
+    };
     const selected: RouteThinking = for (parsed.object.values()) |route| {
         if (route != .object) continue;
         const value = route.object.get("thinking") orelse continue;

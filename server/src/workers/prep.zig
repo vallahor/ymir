@@ -1612,9 +1612,9 @@ fn expect_restore_refusal(receiver: *@import("../runner/coordination.zig"), aren
         "[ymir_worker FAILED] **worker** (runId `yw_restore`, exit 1) (failed: {s}) · cause start",
         .{why},
     );
+    // A host notice has no mail head: its first line is the notice.
     var lines = std.mem.splitScalar(u8, notice.text, '\n');
-    _ = lines.next(); // The transport adds the mail id and sender.
-    try testing.expectEqualStrings(line, lines.next() orelse notice.text);
+    try testing.expectEqualStrings(line, lines.next().?);
 }
 
 fn restore_row(db: db_module.Db, arena: std.mem.Allocator, id: []const u8) !Run {

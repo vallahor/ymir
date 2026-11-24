@@ -2156,6 +2156,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "step_done",
         "wait_workers",
         "done",
+        "report",
         "decide",
         "ask_user",
         "consult",

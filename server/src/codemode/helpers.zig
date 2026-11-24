@@ -92,6 +92,7 @@ pub const Helper = enum {
     step_done,
     wait_workers,
     done,
+    report,
     decide,
     decisions,
     ask_user,
@@ -125,6 +126,7 @@ pub const COORDINATION = [_]Helper{
     .step_done,
     .wait_workers,
     .done,
+    .report,
     .decide,
     .ask_user,
     .consult,
@@ -519,7 +521,16 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
-        .returns = "{status, summary, checks, issues, not_checked, git, line, text}",
+        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
+            "dirty, no_changes, at, line, red_green}",
+    },
+    // A worker's result: the same call as done{}, under the name the report nudge gives.
+    .report = .{
+        .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
+        .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
+            "not_checked?}",
+        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
+            "dirty, no_changes, at, line, red_green}",
     },
     .decide = .{
         .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
@@ -797,6 +808,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .step_done = null,
     .wait_workers = null,
     .done = null,
+    .report = null,
     .decide = null,
     .decisions = null,
     .ask_user = null,

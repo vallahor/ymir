@@ -22,9 +22,11 @@ const cleanup_module = @import("cleanup.zig");
 const protocol = @import("../wire/protocol.zig");
 const sources = @import("../search/sources.zig");
 const risk_review = @import("risk_review.zig");
-const git_facts = @import("git_facts.zig");
+const progress = @import("progress.zig");
+const store = @import("../store/store.zig");
 const red_green = @import("red_green.zig");
 const Status = @import("status.zig");
+const planner = @import("planner.zig");
 
 const Actor = actor_module;
 const Msg = actor_module.Msg;
@@ -124,12 +126,16 @@ pub const Options = struct {
     preparer: Preparer,
     notice: ?NoticeHook = null,
     ring: ?Ring = null,
-    /// Told after each row write of a run, also a failed one: the run changed in memory.
+    /// Told after a row write of a run, also a failed one, that changes what the update shows
+    /// (`actor.Shown`): the run changed in memory. A write that changes nothing it shows (the
+    /// parent heard of the end) sends no second update.
     updated: ?UpdateSink = null,
     /// The limit plugins. Null: there is none, and nothing stops for usage.
     limit: ?limit_module.Hook = null,
     /// The host holds this reservation until the last cleanup job returns.
     cleaner: ?*const cleanup_module.Cleaner = null,
+    /// The folder of planner.db, for the plan progress of an end notice; empty: none.
+    state_root: []const u8 = "",
 };
 
 /// The most bytes the usage arena keeps between two usage events.
@@ -141,38 +147,39 @@ const ANSWER_KEPT_BYTES_MAX = sources.REPORT_BYTES_MAX;
 /// The head of the mail that tells a parent a limit decision or a failed limit call.
 pub const LIMIT_PREFIX = "[ymir limit] ";
 
+/// What a parent reads when review run `{s}` ended without its verdict: its report is not
+/// an approval.
+pub const NO_VERDICT_TEXT = "No verdict recorded: this review run ended without a " ++
+    "kind=review entry, so its report is not an approval. Resume the reviewer to record its " ++
+    "verdict: tools.worker{{action=\"resume\", id=\"{s}\", text=\"record your verdict\"}}. " ++
+    "A verdict you record yourself must come from your own review of the diff; it shows as " ++
+    "recorded by you.";
+
 /// The end notice the parent reads (04 §2.4). Readers match the prefix `[ymir_worker ` and
 /// "(runId `": keep the text byte for byte. `answer` is the run's full last answer.
 /// `subtree`: the totals of the run and every run under it; the token count and the
-/// subtree cost come from them, the own cost from the run.
+/// subtree cost come from them, the own cost from the run. `unjudged`: a review run ended
+/// without its verdict.
 pub fn end_text(
     gpa: std.mem.Allocator,
     run: *const Run,
     subtree: run_module.Usage,
     answer: []const u8,
+    unjudged: bool,
     config: actor_module.Config,
 ) error{OutOfMemory}![]u8 {
     var review_arena: std.heap.ArenaAllocator = .init(gpa);
     defer review_arena.deinit();
     const review = try risk_review.notice_of(review_arena.allocator(), run);
-    const git = git_of(review_arena.allocator(), run);
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const evidence = if (run.report_red_green.len > 0)
         std.json.parseFromSliceLeaky(red_green.Report, review_arena.allocator(), run.report_red_green, .{ .ignore_unknown_fields = true }) catch null
     else
         null;
-    end_text_write(&out.writer, run, subtree, answer, review, git, evidence, config) catch
+    end_text_write(&out.writer, run, subtree, answer, review, evidence, unjudged, config) catch
         return error.OutOfMemory;
     return out.toOwnedSlice();
-}
-
-/// The git facts of a done run's report; null: none, or the row's JSON does not read.
-fn git_of(arena: std.mem.Allocator, run: *const Run) ?git_facts.GitFacts {
-    if (run.state != .done or run.report_git.len == 0) return null;
-    const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const GitFacts = git_facts.GitFacts;
-    return std.json.parseFromSliceLeaky(GitFacts, arena, run.report_git, options) catch null;
 }
 
 fn end_text_write(
@@ -181,8 +188,8 @@ fn end_text_write(
     subtree: run_module.Usage,
     answer: []const u8,
     review: []const u8,
-    git: ?git_facts.GitFacts,
     evidence: ?red_green.Report,
+    unjudged: bool,
     config: actor_module.Config,
 ) std.Io.Writer.Error!void {
     const head = switch (run.state) {
@@ -204,6 +211,7 @@ fn end_text_write(
         const n = run.retries.counts[@backingInt(run.cause)];
         if (n > 0) try w.print(", {d} automatic retr{s} spent", .{ n, if (n == 1) "y" else "ies" });
     }
+    if (unjudged) try w.print("\n" ++ NO_VERDICT_TEXT, .{run.id});
     if (run.state == .died) switch (run.restart) {
         .temporary => try w.writeAll("\n\nIt was temporary: not restarted."),
         .transient => try w.print(
@@ -214,23 +222,15 @@ fn end_text_write(
         ),
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
-    const active_s = if (run.started_ms == 0)
-        0
-    else
-        @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
     // A turn here is one model call: a turn with a tool call and its answer counts 2.
     try w.print(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
-        .{ run.calls, subtree.input + subtree.output, active_s },
+        .{ run.calls, subtree.input + subtree.output, @divTrunc(run.active_ms, 1000) },
     );
     try cost_text(w, run.cost);
     try w.writeAll("; subtree: ");
     try cost_text(w, subtree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
-    if (git) |facts| {
-        try w.writeByte('\n');
-        try git_facts.write_line(w, &facts);
-    }
     // The lines before the answer: unless the run simply ended well, its status and what the
     // parent can do; then report{}'s result and its risk review.
     const status = Status.status_of(run, .{});
@@ -326,9 +326,6 @@ pub const fail_points = struct {
         }
     }
 };
-
-/// The head of the mail that asks a parent to approve a cleanup.
-pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
 
 /// The wire form of a run's usage; a cost of 0 is unknown.
 /// The length of the first `ANSWER_KEPT_BYTES_MAX` bytes of `answer`, cut back to the start
@@ -426,7 +423,10 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
         nudged_turn(scheduler.actor.get(msg.turn_ended.run)),
     );
     var effects: Effects = .{};
-    try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
+    const now_ms = scheduler.clock.wall_ms();
+    try scheduler.actor.receive(msg, now_ms, &effects);
+    // A tick counted the active time itself.
+    if (msg != .tick) scheduler.actor.count_active(now_ms);
     try scheduler.run_effects(&effects);
 }
 
@@ -468,9 +468,11 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
     };
     const nudged = nudged_turn(scheduler.actor.get(index));
     var effects: Effects = .{};
-    scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
+    const now_ms = scheduler.clock.wall_ms();
+    scheduler.actor.receive(msg, now_ms, &effects) catch |err| {
         std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
     };
+    scheduler.actor.count_active(now_ms);
     if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.turn_answer_put(
         index,
         msg.turn_ended.end.done,
@@ -597,12 +599,19 @@ fn admit(scheduler: *Scheduler, run: Run) Error!void {
     for (effects.slice()) |effect| try scheduler.run_effect(effect);
 }
 
+/// Sends the run's update when what it shows changed since the last one.
+fn publish_change(scheduler: *Scheduler, sink: UpdateSink, index: u32) void {
+    const entry = &scheduler.actor.entries.items[index];
+    const shown: actor_module.Shown = .of(&entry.run);
+    if (entry.shown) |last| if (std.meta.eql(last, shown)) return;
+    entry.shown = shown;
+    sink.publish(&entry.run, scheduler.actor.session_of(index));
+}
+
 fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
     switch (effect) {
         .persist => |index| {
-            defer if (scheduler.options.updated) |sink| {
-                sink.publish(scheduler.actor.get(index), scheduler.actor.session_of(index));
-            };
+            defer if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
             try scheduler.persist(index);
         },
         .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
@@ -620,8 +629,8 @@ fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
             }
         },
         .nudge_notice => |index| try scheduler.tell_nudge(index),
-        .cleanup_ask => |index| try scheduler.ask_cleanup(index),
         .usage => |u| try scheduler.usage(u.run, u.point),
+        .drift_notice => |d| try scheduler.tell_drift(d.run, d.text),
     }
 }
 
@@ -749,30 +758,6 @@ fn limit_record(
     return reasons;
 }
 
-/// Mails the parent that the run's cleanup waits for its approval, and rings it.
-fn ask_cleanup(scheduler: *Scheduler, index: u32) Error!void {
-    const run = scheduler.actor.get(index);
-    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const text = try arena.print(CLEANUP_ASK_PREFIX ++
-        "{s} ({d} of {d}): {s}. Merge {s}, or approve the removal of {s}: " ++
-        "a request of kind cleanup, how approve. Then a person decides.", .{
-        run.id,      run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why,
-        try risk_review.merge_text(
-            arena,
-            run,
-        ),
-        run.wt_path,
-    });
-    _ = try db_module.mail_send(scheduler.db, .{
-        .sender = db_module.SENDER_YMIR,
-        .recipient = run.parent,
-        .text = text,
-    }, scheduler.clock.wall_ms());
-    if (scheduler.options.ring) |r| r.ring(run.parent);
-}
-
 /// Lets every claim of the ended run `index` go (kv `bus`) and rings the runs that its
 /// release told: the next holders.
 fn release_claims(scheduler: *Scheduler, index: u32) Error!void {
@@ -795,6 +780,7 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
     assert(index < scheduler.actor.entries.items.len);
     const entry = &scheduler.actor.entries.items[index];
     if (entry.answer_unsaved) |answer| assert(answer.len <= ANSWER_KEPT_BYTES_MAX);
+    scheduler.status_refresh(index);
     db_module.run_put(
         scheduler.db,
         scheduler.gpa,
@@ -815,6 +801,78 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
     entry.answer_unsaved = null;
 }
 
+/// Sets the status of `index` from its row and the facts only the host has: its start's git
+/// work, a planned retry, a call to its parent. A change is saved with its time and recorded
+/// as a `status` event.
+fn status_refresh(scheduler: *Scheduler, index: u32) void {
+    const entry = &scheduler.actor.entries.items[index];
+    const run = &entry.run;
+    var facts: Status.Facts = .{ .preparing = entry.preparing, .retrying = run.retry_at != 0 };
+    if (run.state == .sleeping and run.wait_kind == .reply) {
+        const call = std.fmt.parseInt(i64, run.wait_arg, 10) catch 0;
+        if (call > 0) facts.asks_parent = db_module.mail_went_to(
+            scheduler.db,
+            call,
+            run.parent,
+        ) catch |err| asks: {
+            std.log.warn("workers: the call {d} of {s} was not read: {t}", .{ call, run.id, err });
+            break :asks false;
+        };
+    }
+    const status = Status.status_of(run, facts);
+    if (run.phase == status.phase and run.reason == status.reason) return;
+    const now = scheduler.clock.wall_ms();
+    run.phase = status.phase;
+    run.reason = status.reason;
+    run.phase_ms = now;
+    var buffer: [STATUS_EVENT_BYTES_MAX]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    // A text past the buffer is cut: the event is a note, the row keeps the status.
+    Status.write_text(&w, run, status) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    db_module.event_add(scheduler.db, now, run.id, .status, w.buffered()) catch |err| {
+        std.log.warn("workers: the status event of {s} was not written: {t}", .{ run.id, err });
+    };
+}
+
+const STATUS_EVENT_BYTES_MAX = 256;
+
+/// What planner.db adds to an end notice: the plan progress (empty: none) and whether a
+/// review run ended without its verdict.
+const PlanFacts = struct { progress: []const u8 = "", unjudged: bool = false };
+
+/// The plan facts of `run`'s end notice, in `arena`; none when planner.db does not read
+/// (the notice goes without them, and makes no claim about a verdict).
+fn plan_facts(scheduler: *Scheduler, arena: std.mem.Allocator, run: *const Run) PlanFacts {
+    const root = scheduler.options.state_root;
+    if (root.len == 0) return .{};
+    const file = std.fs.path.join(arena, &.{ root, "planner.db" }) catch return .{};
+    const path = arena.dupeSentinel(u8, file, 0) catch return .{};
+    var refusal: store.Refusal = .{};
+    var db = store.open(.planner, path, .read_only, &refusal) catch |err| switch (err) {
+        error.CantOpen => return .{},
+        else => {
+            std.log.warn("workers: planner.db did not open for {s}: {t}", .{ run.id, err });
+            return .{};
+        },
+    };
+    defer db.close();
+    var facts: PlanFacts = .{};
+    facts.progress = progress.terminal_text(arena, db, run) catch |err| text: {
+        std.log.warn("workers: the plan progress of {s} was not read: {t}", .{ run.id, err });
+        break :text "";
+    };
+    if (run.of.len > 0) {
+        const verdict = planner.review_verdict(db, run.id) catch |err| verdict: {
+            std.log.warn("workers: the verdict of {s} was not read: {t}", .{ run.id, err });
+            break :verdict null;
+        };
+        if (verdict) |given| facts.unjudged = given == .none;
+    }
+    return facts;
+}
+
 /// Sends the end notice of `index` to its parent as mail from `ymir`, a down notice to
 /// each run that monitors it, rings them, and feeds `told` back to the actor.
 fn tell(scheduler: *Scheduler, index: u32) Error!void {
@@ -829,11 +887,21 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     };
     const answer = stored orelse try gpa.dupe(u8, "");
     defer gpa.free(answer);
+    var progress_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer progress_arena.deinit();
+    const facts = scheduler.plan_facts(progress_arena.allocator(), run);
+    const snapshot = facts.progress;
+    const prose = if (answer.len != 0) answer else run.result;
     const text = try end_text(
         gpa,
         run,
         scheduler.actor.subtree_usage(index),
-        if (answer.len != 0) answer else run.result,
+        if (snapshot.len == 0) prose else try std.mem.concat(
+            progress_arena.allocator(),
+            u8,
+            &.{ snapshot, "\n\n", prose },
+        ),
+        facts.unjudged,
         scheduler.actor.config,
     );
     defer gpa.free(text);
@@ -896,6 +964,25 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
 fn told_mark(db: db_module.Db, id: []const u8) (db_module.Error || error{Injected})!void {
     try fail_points.check(.told_write);
     try db_module.run_told_mark(db, id);
+}
+
+/// Tells the parent of `index` that it drifts past twice a focus limit, as urgent mail from
+/// `ymir`, and rings it. `text` names the signal and the task.
+fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
+    const gpa = scheduler.gpa;
+    const run = scheduler.actor.get(index);
+    const notice = try gpa.print("[ymir focus] worker {s} drifts ({t}, past its threshold " ++
+        "twice): {s} Read its activity (worker activity id={s}), then steer it back to one " ++
+        "concrete deliverable and check, or one bounded finding for read-only work. Do not " ++
+        "force edits or cancel solely on this heuristic.", .{ run.id, run.drift, text, run.id });
+    defer gpa.free(notice);
+    _ = try db_module.mail_send(scheduler.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = notice,
+        .urgent = true,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(run.parent);
 }
 
 /// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
@@ -1331,6 +1418,65 @@ test "workers scheduler: the end notice counts a turn per assistant message, not
     try testing.expect(std.mem.find(u8, mails[0].text, "Usage: 2 turns, 10 tokens,") != null);
 }
 
+test "workers scheduler: each message counts the active time of the running runs" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    // No tick in between: the usage message of a model call counts the time since the start.
+    rig.fake_clock.wall += 1_500;
+    try s.send(.{ .usage = .{ .run = c, .call = .{ .calls = 1 } } });
+    try testing.expectEqual(1_500, s.actor.get(c).active_ms);
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
+        "Usage: 1 turns, 0 tokens, 1 s active; answer cost own: cost unknown; subtree: cost " ++
+        "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+/// The states of the updates that went out, in order.
+const UpdateLog = struct {
+    states: [16]run_module.State = undefined,
+    len: u32 = 0,
+
+    fn sink(log: *UpdateLog) UpdateSink {
+        return .{ .context = log, .publish_fn = publish };
+    }
+
+    fn publish(context: *anyopaque, run: *const Run, _: []const u8) void {
+        const log: *UpdateLog = @ptrCast(@alignCast(context));
+        log.states[log.len] = run.state;
+        log.len += 1;
+    }
+};
+
+test "workers scheduler: a failed run's update goes out once; its told write sends none" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var log: UpdateLog = .{};
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .updated = log.sink(),
+    });
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try s.send(.{ .usage = .{ .run = w, .call = .{ .calls = 5 } } });
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (7) Failed to connect to 127.0.0.1:9 after 0 ms",
+    } } } });
+    try testing.expect(s.actor.get(w).told);
+    try testing.expectEqualSlices(
+        run_module.State,
+        &.{ .running, .failed },
+        log.states[0..log.len],
+    );
+}
+
 test "workers scheduler: the end notice's subtree cost and tokens add the child runs; own is the run's" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -1419,16 +1565,25 @@ test "workers scheduler: the end notice: status, result and review come before t
     };
     const usage_line = "\nUsage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
         "subtree: cost unknown (excludes summaries and keepwarm)";
-    const done = try end_text(testing.allocator, &run, .{}, "the answer", .{});
+    const done = try end_text(testing.allocator, &run, .{}, "the answer", false, .{});
     defer testing.allocator.free(done);
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
         usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\nRisk review (security: " ++
         "src/auth.zig) by p/m:\nno findings\nVerdict: approve\n\nthe answer", done);
+    // A review run without its verdict: the line comes under the head line.
+    const unjudged = try end_text(testing.allocator, &run, .{}, "the answer", true, .{});
+    defer testing.allocator.free(unjudged);
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
+        "\nNo verdict recorded: this review run ended without a kind=review entry, so its " ++
+        "report is not an approval. Resume the reviewer to record its verdict: tools.worker{" ++
+        "action=\"resume\", id=\"yw_t\", text=\"record your verdict\"}. A verdict you record " ++
+        "yourself must come from your own review of the diff; it shows as recorded by you." ++
+        usage_line, unjudged[0..std.mem.find(u8, unjudged, "\n\nResult").?]);
     // A blocked report: the status and the next step come first.
     run.report = .blocked;
     run.report_red_green = "{\"line\":\"blocked · 01234567 · no key\",\"evidence\":[]}";
     run.risk_review_state = .none;
-    const blocked = try end_text(testing.allocator, &run, .{}, "", .{});
+    const blocked = try end_text(testing.allocator, &run, .{}, "", false, .{});
     defer testing.allocator.free(blocked);
     const blocked_head = "\n\nStatus: blocked: reported_blocked\nNext: read its summary; " ++
         "remove what blocks it and resume it, or reassign the work\n";
@@ -1439,7 +1594,7 @@ test "workers scheduler: the end notice: status, result and review come before t
     run.risk_review_state = .done;
     run.risk_review = "{\"reasons\":[\"gate: build.zig\"],\"head\":\"0123456789abcdef\"," ++
         "\"moved\":\"fedcba9876543210\",\"verdict\":\"Verdict: approve\"}";
-    const moved = try end_text(testing.allocator, &run, .{}, "ok", .{});
+    const moved = try end_text(testing.allocator, &run, .{}, "ok", false, .{});
     defer testing.allocator.free(moved);
     try testing.expect(std.mem.endsWith(u8, moved, "\nRisk review (gate: build.zig):\n" ++
         "Verdict: approve\nRisk review covers 01234567; the branch moved to fedcba98 after it: " ++
@@ -1447,6 +1602,89 @@ test "workers scheduler: the end notice: status, result and review come before t
     try testing.expect(try end_urgent(testing.allocator, &run));
     run.risk_review_state = .none;
     try testing.expect(!try end_urgent(testing.allocator, &run));
+}
+
+test "workers scheduler: the end notice shows the open steps of the run's plan before the answer" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [256]u8 = undefined;
+    const root = try std.mem.print(&root_buffer, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    const plan = plan: {
+        var path_buffer: [256]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buffer, "{s}/planner.db", .{root}, 0);
+        var refusal: store.Refusal = .{};
+        var db = try store.open(.planner, path, .read_write, &refusal);
+        defer db.close();
+        const steps: []const planner.StepIn = &.{.{ .title = "Build", .who = "yw_w" }};
+        break :plan (try planner.create(db, "/p", "s1", "Parser", "", steps, 10)).ok;
+    };
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .state_root = root,
+    });
+    defer s.deinit();
+    var run = try new_run("yw_w", "sup:s1", false);
+    run.plan = plan;
+    run.step = 1;
+    const w = try s.start(run);
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .done = "ok" } } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    var want_buffer: [512]u8 = undefined;
+    const want = try std.mem.print(&want_buffer, "(excludes summaries and keepwarm)\n\n" ++
+        "P{d}.1 Build: incomplete\nThis snapshot is status: it authorizes no restart or " ++
+        "resend by itself; your task decides whether to resume this worker.\n\nok", .{plan});
+    try testing.expect(std.mem.endsWith(u8, mails[0].text, want));
+    // A review run that wrote no review entry: its notice says its report is no approval.
+    var review = try new_run("yw_r", "sup:s1", false);
+    review.of = try testing.allocator.dupe(u8, "yw_w");
+    const r = try s.start(review);
+    try s.send(.{ .turn_ended = .{ .run = r, .end = .{ .done = "fine" } } });
+    const told = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, told);
+    try testing.expectEqual(@as(usize, 1), told.len);
+    try testing.expect(std.mem.startsWith(u8, told[0].text, "[ymir_worker completed] " ++
+        "**worker** (runId `yw_r`, exit 0)\nNo verdict recorded: this review run ended"));
+}
+
+test "workers scheduler: a drift sets the status; its second level tells the parent once" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_d", "sup:s1", false));
+    try s.send(.{ .drift = .{ .run = w, .signal = .idle, .level = 1, .text = "t1." } });
+    try testing.expectEqual(run_module.Drift.idle, s.actor.get(w).drift);
+    const first = Status.status_of(s.actor.get(w), .{});
+    try testing.expectEqual(Status.Reason.drifting, first.reason);
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 0), mails.len);
+    }
+    const second: Msg = .{ .drift = .{ .run = w, .signal = .idle, .level = 2, .text = "t2." } };
+    try s.send(second);
+    // The same signal and level again tells nothing.
+    try s.send(second);
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expectEqualStrings("[ymir focus] worker yw_d drifts (idle, past its " ++
+            "threshold twice): t2. Read its activity (worker activity id=yw_d), then steer it " ++
+            "back to one concrete deliverable and check, or one bounded finding for read-only " ++
+            "work. Do not force edits or cancel solely on this heuristic.", mails[0].text);
+        try testing.expect(mails[0].urgent);
+    }
+    // Back on task: the run works again.
+    try s.send(.{ .drift = .{ .run = w, .signal = .none, .level = 0 } });
+    try testing.expectEqual(run_module.Drift.none, s.actor.get(w).drift);
+    try testing.expectEqual(@as(u8, 0), s.actor.get(w).drift_level);
+    try testing.expectEqual(Status.Reason.working, Status.status_of(s.actor.get(w), .{}).reason);
 }
 
 test "workers scheduler: a turn without report tells the parent its last text, then its end" {
@@ -1569,6 +1807,55 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
         testing.allocator.free(rows);
     }
     try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
+}
+
+test "workers scheduler: the row keeps the host's status: a planned retry, a call to the parent" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .connection,
+        .@"error" = "connection reset",
+    } } } });
+    try testing.expect(s.actor.get(w).retry_at != 0);
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const c = try s.start(try new_run("yw_c", "yw_p", false));
+    const call = try db_module.mail_send(rig.t.db, .{
+        .sender = "yw_c",
+        .recipient = "yw_p",
+        .text = "which file?",
+        .call = true,
+    }, 1_000);
+    var buffer: [20]u8 = undefined;
+    const arg = try std.mem.print(&buffer, "{d}", .{call});
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .wait = .{ .kind = .reply, .arg = arg } } } });
+    const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    var seen: u32 = 0;
+    for (rows) |row| {
+        const read = Status.read(&row, .{}).status;
+        if (std.mem.eql(u8, row.id, "yw_w")) {
+            try testing.expectEqual(Status.Reason.retry_wait, read.reason);
+            try testing.expectEqual(Status.Phase.queued, read.phase);
+            seen += 1;
+        }
+        if (std.mem.eql(u8, row.id, "yw_c")) {
+            try testing.expectEqual(Status.Reason.needs_answer, read.reason);
+            try testing.expectEqual(Status.Phase.blocked, read.phase);
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 2), seen);
+    var events = try rig.t.db.prepare("SELECT text FROM event WHERE run = 'yw_w' AND " ++
+        "kind = 'status' ORDER BY seq DESC LIMIT 1");
+    defer events.finalize();
+    try testing.expect(try events.step());
+    try testing.expectEqualStrings("queued: retry_wait (connection)", events.column_text(0));
 }
 
 test "workers scheduler: a turn end whose row writes fail still ends the run and tells the parent" {

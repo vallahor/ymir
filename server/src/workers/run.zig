@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const provider_types = @import("../providers/types.zig");
 const Mode = @import("../policy/layers.zig").Mode;
+const Status = @import("status.zig");
 
 pub const State = enum {
     /// Waits for a slot.
@@ -122,10 +123,7 @@ pub fn cause_of_failure(failure: provider_types.Failure) EndCause {
             const fallback: EndCause = switch (failure.status) {
                 429, 529 => .overload,
                 502, 503, 504 => .connection,
-                else => if (std.mem.startsWith(u8, failure.message, "transport failure ("))
-                    .connection
-                else
-                    .provider,
+                else => .provider,
             };
             // Neither class tells us which transient cause or which permanent cause it is.
             return cause_of_text(failure.message, fallback);
@@ -217,6 +215,25 @@ pub fn cause_of_death(why: []const u8) EndCause {
         .other, .tool, .context_limit => .crash,
         else => |cause| cause,
     };
+}
+
+test "workers run: a transfer failure's cause comes from its words, else provider" {
+    const Case = struct { message: []const u8, cause: EndCause };
+    const cases = [_]Case{
+        .{ .message = "curl: (7) Failed to connect to 127.0.0.1:9 after 0 ms: Could not " ++
+            "connect to server [transient: gave up after 4 retries]", .cause = .provider },
+        .{ .message = "curl: (6) Could not resolve host: api.example", .cause = .provider },
+        .{
+            .message = "curl: (28) Connection timed out after 20001 milliseconds",
+            .cause = .connection,
+        },
+        .{ .message = "curl: (56) Recv failure: Connection reset by peer", .cause = .connection },
+        .{ .message = "curl: (52) Empty reply from server", .cause = .provider },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.cause, cause_of_failure(.{
+        .class = .transient,
+        .message = case.message,
+    }));
 }
 
 test "workers run: end causes from a text follow the match order; a death keeps crash" {
@@ -482,6 +499,17 @@ pub const Activity = enum {
     pub const jsonParse = RowTagParser(Activity, .unknown).parse;
 };
 
+/// The focus signal a running worker's agent reported (`agent/focus.zig`); none: on its task.
+pub const Drift = enum {
+    none,
+    idle,
+    off_brief,
+    reread,
+    external,
+
+    pub const jsonParse = RowTagParser(Drift, .none).parse;
+};
+
 /// The agent kind of a run.
 pub const Agent = enum { worker, reviewer, consultant };
 
@@ -672,12 +700,22 @@ pub const Run = struct {
     wt_admin_identity: []const u8 = "",
     wt_restoring: bool = false,
     state: State = .queued,
+    /// The status the host saved at its last row write, from the row and the facts only the
+    /// host has (`Status.read`); null: none saved yet.
+    phase: ?Status.Phase = null,
+    reason: Status.Reason = .new,
+    /// When `phase` and `reason` became what they are (ms); 0: unknown.
+    phase_ms: i64 = 0,
     activity: Activity = .unknown,
     /// Running, it waits for a claim another run holds.
     lock_wait: bool = false,
     /// Its turn ended without a report and the host asked once for it.
     nudged: bool = false,
     stalled: bool = false,
+    /// Running: the focus signal its agent reported. A new process starts with none.
+    drift: Drift = .none,
+    /// 1: the signal was noted to the agent; 2: its parent was told.
+    drift_level: u8 = 0,
     retry_n: u32 = 0,
     retry_of: u32 = 0,
     created_ms: i64 = 0,
@@ -685,6 +723,8 @@ pub const Run = struct {
     ended_ms: i64 = 0,
     previous_ended_ms: i64 = 0,
     heard_ms: i64 = 0,
+    /// The time it ran, over all its attempts (ms), counted at each scheduler tick.
+    active_ms: i64 = 0,
     input: i64 = 0,
     output: i64 = 0,
     cache_read: i64 = 0,
