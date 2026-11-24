@@ -731,6 +731,13 @@ test "runner: approval: a worker's ask opens the card at the top; the user's ans
         .actions = &.{"exec make all"},
         .chain = &.{"yw_a"},
     };
+    try @import("../workers/db.zig").run_put(
+        runner.project_db,
+        testing.allocator,
+        &.{ .id = "yw_a", .parent = "sup:s_1", .state = .running },
+        "s_1",
+        null,
+    );
     const id = try approval_module.post(
         runner.project_db,
         T0,
@@ -745,18 +752,367 @@ test "runner: approval: a worker's ask opens the card at the top; the user's ans
     defer testing.allocator.free(opened);
     try testing.expectEqual(@as(usize, 1), count(
         opened,
-        "\"id\":1,\"method\":\"request/approval\"",
+        "\"id\":1,\"method\":\"request/dialog\"",
     ));
     try testing.expect(count(opened, "Allow for worker yw_a (bash): exec make all?") >= 1);
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"decision\":\"once\",\"au" ++
-        "thor\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
-    try testing.expectEqualStrings("", runner.open_request());
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":\"Allow on" ++
+        "ce\",\"author\":{\"id\":\"u_b\",\"name\":\"B\",\"via\":\"local\"}}}");
+    try testing.expectEqualStrings("", runner.queue_card.request.items);
     const row = (try approval_module.get(runner.project_db, arena, id)).?;
     try testing.expectEqual(approval_module.Answer.allow_once, row.answer);
     try testing.expectEqualStrings("user", row.answered_by);
     // The row's asker accepts it with its nonce.
     const got = (try approval_module.reply(runner.project_db, arena, id, "yw_a", "n1", .deny)).?;
     try testing.expect(got.allowed());
+}
+
+/// The top session's approval queue: its runner, whose gate's policy is `policy`, and its
+/// workers mid, builder and sib. `cards` reads the cards from the wire.
+const QueueTop = struct {
+    const approval_module = @import("../policy/approval.zig");
+    const workers_db = @import("../workers/db.zig");
+
+    fixture: *Fixture,
+    gate: PolicyGate,
+    runner: Runner,
+    arena_state: std.heap.ArenaAllocator,
+    cards: Cards = .{},
+
+    const Cards = struct {
+        rpc: u64 = 0,
+        kind: []const u8 = "",
+        title: []const u8 = "",
+        options: []const []const u8 = &.{},
+        requests: u32 = 0,
+        closures: u32 = 0,
+
+        fn has(cards: *const Cards, label: []const u8) bool {
+            for (cards.options) |option| if (std.mem.eql(u8, option, label)) return true;
+            return false;
+        }
+    };
+
+    const Dialog = struct {
+        id: u64,
+        params: struct {
+            kind: []const u8,
+            title: []const u8 = "",
+            options: []const []const u8 = &.{},
+        },
+    };
+
+    fn init(top: *QueueTop, policy_json: []const u8) !void {
+        const fixture = try Fixture.init();
+        errdefer fixture.deinit();
+        const policy = try Policy.load(
+            testing.allocator,
+            &.{policy_json},
+            .{ .project = fixture.root, .workspace = fixture.root },
+        );
+        top.* = .{
+            .fixture = fixture,
+            .gate = .init(testing.allocator, testing.io, policy, .main, fixture.clock.clock()),
+            .runner = undefined,
+            .arena_state = .init(testing.allocator),
+        };
+        errdefer top.gate.deinit();
+        top.runner = try fixture.open();
+        errdefer top.runner.close();
+        top.gate.db = top.runner.writer.db;
+        top.runner.approvals = top.gate.approval_server();
+        for ([_][]const u8{ "mid", "builder", "sib" }) |id| try workers_db.run_put(
+            top.runner.project_db,
+            testing.allocator,
+            &.{ .id = id, .parent = "sup:s_1", .state = .running },
+            "s_1",
+            null,
+        );
+        try workers_db.bell_put(top.runner.project_db, 40001, "sup:s_1", 1);
+    }
+
+    fn deinit(top: *QueueTop) void {
+        top.runner.close();
+        top.gate.deinit();
+        top.arena_state.deinit();
+        top.fixture.deinit();
+    }
+
+    fn arena(top: *QueueTop) std.mem.Allocator {
+        return top.arena_state.allocator();
+    }
+
+    /// A worker's request held by the top; `deadline` 0: in a minute.
+    fn put(top: *QueueTop, origin: []const u8, action: []const u8, deadline: i64) !i64 {
+        const body: approval_module.Body = .{
+            .call = "c",
+            .tool = "bash",
+            .what = try top.arena().print("run {s}", .{action}),
+            .actions = try top.arena().dupe([]const u8, &.{action}),
+            .chain = try top.arena().dupe([]const u8, &.{origin}),
+            .deadline = if (deadline != 0) deadline else top.fixture.clock.wall + 60_000,
+        };
+        return approval_module.post(
+            top.runner.project_db,
+            top.fixture.clock.wall,
+            origin,
+            "sup:s_1",
+            "nonce",
+            try body.encode(top.arena()),
+        );
+    }
+
+    fn row(top: *QueueTop, id: i64) !approval_module.Row {
+        return (try approval_module.get(top.runner.project_db, top.arena(), id)).?;
+    }
+
+    /// One pass of the queue, then the cards it sent.
+    fn pass(top: *QueueTop) !void {
+        top.runner.approval_checked_ms = 0;
+        try top.runner.approval_watch();
+        try top.read();
+    }
+
+    /// The wire since the last read: the last card's request and the cards that closed.
+    fn read(top: *QueueTop) !void {
+        const lines = try top.fixture.take();
+        defer testing.allocator.free(lines);
+        var it = std.mem.splitScalar(u8, lines, '\n');
+        while (it.next()) |line| {
+            if (std.mem.find(u8, line, "\"method\":\"request/dialog\"") != null) {
+                const dialog = try std.json.parseFromSliceLeaky(
+                    Dialog,
+                    top.arena(),
+                    line,
+                    .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+                );
+                top.cards.requests += 1;
+                top.cards.rpc = dialog.id;
+                top.cards.kind = dialog.params.kind;
+                top.cards.title = dialog.params.title;
+                top.cards.options = dialog.params.options;
+            } else if (std.mem.find(u8, line, "\"type\":\"request.resolved\"") != null and
+                std.mem.find(u8, line, "\"decision\":{\"cancelled\":true}") != null)
+            {
+                top.cards.closures += 1;
+            }
+        }
+    }
+
+    /// The host's answer to the open card, then a pass.
+    fn answer(top: *QueueTop, result: []const u8) !void {
+        try top.runner.handle_line(try top.arena().print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}",
+            .{ top.cards.rpc, result },
+        ));
+        try top.pass();
+    }
+
+    fn choose(top: *QueueTop, value: []const u8) !void {
+        try top.answer(try top.arena().print("{{\"value\":\"{s}\"}}", .{value}));
+    }
+
+    fn card_open(top: *const QueueTop) bool {
+        return top.runner.queue_card.request.items.len > 0;
+    }
+};
+
+test "runner: approval queue: code and deadlines while a card is open; FIFO; who else waits" {
+    var top: QueueTop = undefined;
+    try top.init("{\"rules\":[{\"allow\":\"exec make *\"},{\"ask\":\"exec npm *\"}]}");
+    defer top.deinit();
+    const r1 = try top.put("builder", "exec npm publish", 0);
+    try top.pass();
+    try testing.expectEqual(@as(u32, 1), top.cards.requests);
+    try testing.expectEqualStrings("select", top.cards.kind);
+    try testing.expect(std.mem.find(u8, top.cards.title, "worker builder") != null);
+    const r2 = try top.put("sib", "exec make all", 0);
+    const r3 = try top.put("sib", "exec npm test", top.fixture.clock.wall - 1);
+    try QueueTop.workers_db.run_put(
+        top.runner.project_db,
+        testing.allocator,
+        &.{ .id = "gone", .parent = "sup:s_1", .state = .done },
+        "s_1",
+        null,
+    );
+    const r4 = try top.put("gone", "exec npm ls", 0);
+    try top.pass();
+    // Code answers while the card is open.
+    var x = try top.row(r2);
+    try testing.expectEqual(QueueTop.approval_module.Answer.allow_once, x.answer);
+    try testing.expectEqualStrings("sup:s_1", x.answered_by);
+    // A passed deadline is a timeout while the card is open.
+    x = try top.row(r3);
+    try testing.expectEqual(QueueTop.approval_module.Answer.timeout, x.answer);
+    try testing.expectEqualStrings("policy", x.answered_by);
+    // An ended worker's ask.
+    x = try top.row(r4);
+    try testing.expectEqual(QueueTop.approval_module.Answer.unattended, x.answer);
+    try testing.expectEqualStrings("policy", x.answered_by);
+    try testing.expectEqualStrings("gone ended", x.note);
+    // The card stays open.
+    try testing.expectEqual(@as(u32, 1), top.cards.requests);
+    try testing.expectEqual(@as(u32, 0), top.cards.closures);
+    try testing.expectEqual(QueueTop.approval_module.Answer.none, (try top.row(r1)).answer);
+    // FIFO: two asks queue behind the card.
+    const r5 = try top.put("sib", "exec npm whoami", 0);
+    const r6 = try top.put("mid", "exec npm view", 0);
+    try top.pass();
+    try testing.expectEqual(@as(u32, 1), top.cards.requests);
+    try top.choose("Allow once");
+    x = try top.row(r1);
+    try testing.expectEqual(QueueTop.approval_module.Answer.allow_once, x.answer);
+    try testing.expectEqualStrings("user", x.answered_by);
+    // The next card is the oldest ask, and it names who else waits.
+    try testing.expectEqual(@as(u32, 2), top.cards.requests);
+    try testing.expect(std.mem.find(u8, top.cards.title, "worker sib") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "exec npm whoami") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "1 more waiting (mid)") != null);
+    // One ask, one worker.
+    try testing.expect(!top.cards.has("One by one"));
+    try testing.expect(!top.cards.has("Deny all from worker sib"));
+    try top.choose("Allow once");
+    try testing.expectEqual(QueueTop.approval_module.Answer.allow_once, (try top.row(r5)).answer);
+    try testing.expectEqual(@as(u32, 3), top.cards.requests);
+    try testing.expect(std.mem.find(u8, top.cards.title, "worker mid") != null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "more waiting") == null);
+    try top.choose("Deny");
+    try testing.expectEqualStrings("input", top.cards.kind);
+    try testing.expectEqualStrings(
+        "Why not? (optional: the model sees this note)",
+        top.cards.title,
+    );
+    try top.choose("not now");
+    x = try top.row(r6);
+    try testing.expectEqual(QueueTop.approval_module.Answer.deny, x.answer);
+    try testing.expectEqualStrings("user", x.answered_by);
+    try testing.expectEqualStrings("not now", x.note);
+    try testing.expectEqual(@as(usize, 0), top.runner.approval_queue.items.len);
+    try testing.expect(!top.card_open());
+}
+
+test "runner: approval queue: one answer settles a group; deny all from a worker; one by one" {
+    var top: QueueTop = undefined;
+    try top.init("{\"rules\":[{\"ask\":\"exec npm *\"}]}");
+    defer top.deinit();
+    const r1 = try top.put("builder", "exec npm publish", 0);
+    const r2 = try top.put("sib", "exec npm whoami", 0);
+    const r3 = try top.put("sib", "exec npm publish", 0);
+    const r4 = try top.put("sib", "exec npm token", 0);
+    try top.pass();
+    // The grouped card shows every chain.
+    const title = top.cards.title;
+    try testing.expect(std.mem.find(u8, title, "2 asks of the same actions") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        title,
+        "\n- worker builder: run exec npm publish (Chain: builder)",
+    ) != null);
+    try testing.expect(std.mem.find(
+        u8,
+        title,
+        "\n- worker sib: run exec npm publish (Chain: sib)",
+    ) != null);
+    try testing.expect(std.mem.find(u8, title, "2 more waiting (sib)") != null);
+    try testing.expect(top.cards.has("Allow once (all 2)"));
+    try testing.expect(top.cards.has("One by one"));
+    try testing.expect(!top.cards.has("Deny all from worker builder"));
+    try top.choose("Allow once (all 2)");
+    for ([_]i64{ r1, r3 }) |id| {
+        const x = try top.row(id);
+        try testing.expectEqual(QueueTop.approval_module.Answer.allow_once, x.answer);
+        try testing.expectEqualStrings("user", x.answered_by);
+    }
+    // sib has two asks.
+    try testing.expect(std.mem.find(u8, top.cards.title, "exec npm whoami") != null);
+    try testing.expect(top.cards.has("Deny all from worker sib"));
+    try top.choose("Deny all from worker sib");
+    try testing.expectEqualStrings("input", top.cards.kind);
+    try top.choose("no tokens");
+    for ([_]i64{ r2, r4 }) |id| {
+        const x = try top.row(id);
+        try testing.expectEqual(QueueTop.approval_module.Answer.deny, x.answer);
+        try testing.expectEqualStrings("user", x.answered_by);
+        try testing.expectEqualStrings("no tokens", x.note);
+    }
+    try testing.expect(!top.card_open());
+    // One by one.
+    const r5 = try top.put("builder", "exec npm publish --tag a", 0);
+    const r6 = try top.put("sib", "exec npm publish --tag a", 0);
+    try top.pass();
+    try testing.expect(top.cards.has("One by one"));
+    try top.choose("One by one");
+    // The head alone.
+    try testing.expect(top.cards.has("Allow once"));
+    try testing.expect(std.mem.find(u8, top.cards.title, "asks of the same actions") == null);
+    try testing.expect(std.mem.find(u8, top.cards.title, "worker builder") != null);
+    try top.choose("Allow once");
+    try testing.expectEqual(QueueTop.approval_module.Answer.allow_once, (try top.row(r5)).answer);
+    try testing.expectEqual(QueueTop.approval_module.Answer.none, (try top.row(r6)).answer);
+    try testing.expect(std.mem.find(u8, top.cards.title, "worker sib") != null);
+    // A card the app closes is a deny.
+    try top.answer("{\"cancelled\":true}");
+    const x = try top.row(r6);
+    try testing.expectEqual(QueueTop.approval_module.Answer.deny, x.answer);
+    try testing.expectEqualStrings("user", x.answered_by);
+    try testing.expect(!top.card_open());
+}
+
+test "runner: approval queue: a worker's ask carries its deadline; the card ends there" {
+    var top: QueueTop = undefined;
+    const policy_json = "{\"ask_timeout_s\":1,\"rules\":[{\"ask\":\"exec npm *\"}]}";
+    try top.init(policy_json);
+    defer top.deinit();
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{policy_json},
+        .{ .project = top.fixture.root, .workspace = top.fixture.root },
+    );
+    var mid: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .worker,
+        top.fixture.clock.clock(),
+    );
+    defer mid.deinit();
+    mid.run = "mid";
+    mid.asker = .{ .db = top.runner.project_db };
+    const seam = mid.agent_gate();
+    const asked_at = top.fixture.clock.wall;
+    const posted = seam.post(top.arena(), .{
+        .id = "c9",
+        .name = "bash",
+        .args = "{\"command\":\"npm ci\"}",
+    });
+    try testing.expect(posted == .pending);
+    // The request is put, and its body carries the deadline.
+    var rows = try top.runner.project_db.prepare("SELECT id, body FROM approval");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    const id = rows.column_int(0);
+    const body = (try QueueTop.approval_module.Body.decode(
+        top.arena(),
+        try top.arena().dupe(u8, rows.column_text(1)),
+    )).?;
+    try testing.expectEqual(asked_at + 1000, body.deadline);
+    try top.pass();
+    try testing.expectEqual(@as(u32, 1), top.cards.requests);
+    try testing.expect(top.card_open());
+    top.fixture.clock.advance_ns(1100 * std.time.ns_per_ms);
+    try top.pass();
+    // Past the deadline: a timeout, and the card is closed.
+    const x = try top.row(id);
+    try testing.expectEqual(QueueTop.approval_module.Answer.timeout, x.answer);
+    try testing.expectEqualStrings("policy", x.answered_by);
+    try testing.expectEqual(@as(u32, 1), top.cards.closures);
+    try testing.expect(!top.card_open());
+    // The asking worker's model gets the timeout as a deny.
+    const settled = seam.settle(top.arena(), posted.pending);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        settled.deny,
+        "Blocked: nobody answered the approval in time, so the ask is a deny",
+    ));
 }
 
 test "runner: an ask opens request/approval; the first answer resolves it, a late one gets conflict" {
@@ -6088,4 +6444,126 @@ test "runner: x-ymir/files/find runs off the loop: a slow backend delays no othe
     }
     try testing.expectEqual(@as(usize, 4), count(late, "\"retry_after_ms\":500"));
     try testing.expectEqual(@as(u32, 4), wakes.count.load(.acquire));
+}
+
+test "runner: a grant card is a select; an Allow writes secret_grants to its layer" {
+    const ask_card = @import("ask_card.zig");
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const local = try std.fs.path.join(testing.allocator, &.{ fixture.root, "local.json" });
+    defer testing.allocator.free(local);
+    const session_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "s.json" });
+    defer testing.allocator.free(session_file);
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = local, .session = session_file };
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    var card: ask_card.Card = .init(testing.allocator, testing.io);
+    defer card.deinit();
+    runner.ask_card = &card;
+    const GrantCall = struct {
+        card: *ask_card.Card,
+        path: []const u8,
+        stop: std.atomic.Value(bool) = .init(false),
+        arena: std.heap.ArenaAllocator,
+        answer: []const u8 = "",
+        fn run(call: *@This()) void {
+            const outcome = call.card.ask_grant(
+                call.arena.allocator(),
+                call.path,
+                "Allow access to a hidden path?",
+                &call.stop,
+                ask_card.WAIT_MS_MAX,
+            ) catch return;
+            call.answer = switch (outcome) {
+                .answered => |value| value,
+                .dismissed, .stopped, .busy, .timed_out => "",
+            };
+        }
+        fn answer_with(r: *Runner, call: *@This(), option: []const u8, id: u32) !void {
+            const thread = try std.Thread.spawn(.{}, run, .{call});
+            defer thread.join();
+            errdefer call.stop.store(true, .release);
+            var opened = false;
+            for (0..2000) |_| {
+                try r.ask_poll();
+                if (r.ask_request.items.len > 0) {
+                    opened = true;
+                    break;
+                }
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            if (!opened) return error.TestUnexpectedResult;
+            var line_buffer: [512]u8 = undefined;
+            try r.handle_line(try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\",\"id\":{d}," ++
+                "\"method\":\"request/respond\",\"params\":{{\"session\":\"s_1\",\"request\":" ++
+                "\"{s}\",\"decision\":{{\"value\":\"{s}\"}}}}}}", .{
+                id,
+                r.ask_request.items,
+                option,
+            }));
+        }
+    };
+    const secret = try std.fs.path.join(testing.allocator, &.{ fixture.root, "secret.txt" });
+    defer testing.allocator.free(secret);
+
+    // Allow for this session: the session file's secret_grants gets the path.
+    var session_call: GrantCall = .{
+        .card = &card,
+        .path = secret,
+        .arena = .init(testing.allocator),
+    };
+    defer session_call.arena.deinit();
+    try GrantCall.answer_with(&runner, &session_call, ask_card.GRANT_SESSION, 7);
+    try testing.expectEqualStrings("session", session_call.answer);
+    const opened = try fixture.take();
+    defer testing.allocator.free(opened);
+    try testing.expectEqual(@as(usize, 1), count(opened, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 2), count(opened, "\"kind\":\"select\",\"title\":\"Allow " ++
+        "access to a hidden path?\",\"options\":[\"Allow for this session\",\"Allow for this " ++
+        "project\",\"Deny\"]"));
+    try testing.expectEqual(@as(usize, 1), count(opened, "\"type\":\"settings.updated\""));
+    const stored = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        session_file,
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(stored);
+    try testing.expect(std.mem.find(u8, stored, "\"secret_grants\"") != null);
+    try testing.expect(std.mem.find(u8, stored, secret) != null);
+
+    // Allow for this project: the project's local file.
+    var project_call: GrantCall = .{
+        .card = &card,
+        .path = secret,
+        .arena = .init(testing.allocator),
+    };
+    defer project_call.arena.deinit();
+    try GrantCall.answer_with(&runner, &project_call, ask_card.GRANT_PROJECT, 8);
+    try testing.expectEqualStrings("project", project_call.answer);
+    const local_text = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        local,
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(local_text);
+    try testing.expect(std.mem.find(u8, local_text, "\"secret_grants\"") != null);
+    try testing.expect(std.mem.find(u8, local_text, secret) != null);
+
+    // Deny: no write.
+    var deny_call: GrantCall = .{
+        .card = &card,
+        .path = secret,
+        .arena = .init(testing.allocator),
+    };
+    defer deny_call.arena.deinit();
+    const before = try fixture.take();
+    defer testing.allocator.free(before);
+    try GrantCall.answer_with(&runner, &deny_call, ask_card.GRANT_DENY, 9);
+    try testing.expectEqualStrings("deny", deny_call.answer);
+    const denied = try fixture.take();
+    defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 0), count(denied, "\"type\":\"settings.updated\""));
 }

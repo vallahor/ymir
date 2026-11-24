@@ -37,6 +37,7 @@ const fd_module = @import("../loop/fd.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const home_secrets = @import("../platform/secrets.zig");
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -53,6 +54,12 @@ env: []const []const u8,
 env_next: ?[]const []const u8 = null,
 /// The environments `set_env` made; they live until `deinit` (changes are rare).
 env_memory: std.heap.ArenaAllocator,
+/// The secrets of the home that every sandboxed shell hides too, and the grants in force
+/// (`secret_grants`): a hidden item at or under a grant is not hidden; null: none. Must
+/// outlive the thread.
+secret_set: ?*home_secrets.Set = null,
+/// The set's generation that the warm shells hide; under `mutex`.
+secret_generation: u32 = 0,
 spill_dir: []const u8,
 spill_run: u64,
 spill_number: u64 = 0,
@@ -674,6 +681,8 @@ pub const Options = struct {
     sandbox: ?SandboxSwitch = null,
     /// Allow the default shell profile to run under a detected outer Seatbelt profile.
     allow_inherited_sandbox: bool = false,
+    /// The secrets of the home that every sandboxed shell hides; null: none.
+    secret_set: ?*home_secrets.Set = null,
 };
 
 /// The user's sandbox switch. Off: a command starts as a plain child, with no profile.
@@ -709,6 +718,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .warm = options.warm and !IS_WINDOWS,
         .sandbox = options.sandbox,
         .allow_inherited_sandbox = options.allow_inherited_sandbox,
+        .secret_set = options.secret_set,
     };
     procs.thread = std.Thread.spawn(.{}, thread_main, .{procs}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -771,6 +781,36 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
     procs.wake();
 }
 
+/// The paths a shell hides: `hide`, then the set's secrets (up to the profile's list limit,
+/// the shallowest first); those at or under a grant in force go. In `arena`.
+pub fn hide_of(
+    procs: *Procs,
+    arena: std.mem.Allocator,
+    hide: []const Profile.Hide,
+) error{OutOfMemory}![]const Profile.Hide {
+    const set = procs.secret_set orelse return hide;
+    const policy = try set.policy(arena);
+    const items = try home_secrets.items_allowed(arena, policy, Profile.LIST_MAX -| hide.len);
+    const joined = try arena.alloc(Profile.Hide, hide.len + items.len);
+    @memcpy(joined[0..hide.len], hide);
+    for (joined[hide.len..], items) |*out, item| out.* = .{ .path = item.path, .tree = item.tree };
+    if (policy.allow.len == 0) return joined;
+    var kept: std.ArrayList(Profile.Hide) = try .initCapacity(arena, joined.len);
+    next: for (joined) |item| {
+        for (policy.allow) |allowed| {
+            if (Profile.in_tree(item.path, allowed)) continue :next;
+        }
+        kept.appendAssumeCapacity(item);
+    }
+    return kept.items;
+}
+
+/// The warm shells hide the set's secrets and grants in force. Under `mutex`.
+fn secrets_seen(procs: *const Procs) bool {
+    const set = procs.secret_set orelse return true;
+    return set.generation.load(.acquire) == procs.secret_generation;
+}
+
 /// Hands a command to the thread. A warm shell of the request's profile takes it when one
 /// waits.
 pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemory})!SlotId {
@@ -792,7 +832,9 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     // A warm shell has the old environment while a new one waits.
     for (procs.slots, 0..) |slot, index| {
         if (plain) break;
-        if (procs.env_next == null and slot.phase == .warm and slot.profile == request.profile) {
+        if (procs.env_next == null and procs.secrets_seen() and
+            slot.phase == .warm and slot.profile == request.profile)
+        {
             chosen = index;
             break;
         }
@@ -1216,6 +1258,13 @@ fn service(procs: *Procs) void {
             if (slot.phase == .warm) slot.phase = .releasing;
         }
     }
+    if (!procs.secrets_seen()) {
+        if (procs.secret_set) |set| procs.secret_generation = set.generation.load(.acquire);
+        // The warm shells hide a path granted now, or not one revoked or found now: they go.
+        for (&procs.slots) |*slot| {
+            if (slot.phase == .warm) slot.phase = .releasing;
+        }
+    }
     for (&procs.slots, 0..) |*slot, index| {
         switch (slot.phase) {
             .start_pending => {
@@ -1328,6 +1377,8 @@ fn start_shell(procs: *Procs, index: usize) void {
     const base_profile = if (slot.plain) null else procs.profiles[slot.profile];
     if (base_profile) |base| {
         profile_copy = base;
+        // Out of memory keeps every hidden path hidden.
+        profile_copy.hide = procs.hide_of(arena, base.hide) catch base.hide;
         if (procs.proxy) |proxy| {
             if (base.net.mode == .allowlist and base.net.http_port != 0) {
                 if (proxy.add_token(procs.io)) |added| {

@@ -31,6 +31,22 @@ pub const Read = struct {
 pub const ReadScope = struct {
     context: *anyopaque,
     check: *const fn (*anyopaque, Allocator, []const u8) Allocator.Error![]const u8,
+    /// The check of a path tool's read: a grant card names that tool. Null: `check`.
+    tool_check: ?*const fn (*anyopaque, Allocator, Reader, []const u8) Allocator.Error![]const u8 =
+        null,
+
+    /// The path tools that read through a scope.
+    pub const Reader = enum { read, grep, find, ls };
+
+    pub fn tool_refusal(
+        scope: ReadScope,
+        arena: Allocator,
+        reader: Reader,
+        path: []const u8,
+    ) Allocator.Error![]const u8 {
+        const check = scope.tool_check orelse return scope.check(scope.context, arena, path);
+        return check(scope.context, arena, reader, path);
+    }
 };
 
 pub const Tree = struct {

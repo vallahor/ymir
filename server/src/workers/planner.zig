@@ -60,8 +60,11 @@ pub const Step = struct {
     state: StepState,
     who: []const u8,
     brief: []const u8,
+    notes: []const u8,
     criteria: []Criterion,
     needs: []u32,
+    /// Steps (1-based) whose work this one builds on.
+    uses: []u32,
 };
 
 /// A plan read with every step. Its memory is the arena given to `load`.
@@ -233,7 +236,8 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
     var steps: std.ArrayList(Step) = .empty;
     {
         var statement = try db.prepare(
-            "SELECT n, title, state, who, brief FROM step WHERE plan = ?1 ORDER BY n LIMIT ?2",
+            "SELECT n, title, state, who, brief, notes FROM step WHERE plan = ?1 " ++
+                "ORDER BY n LIMIT ?2",
         );
         defer statement.finalize();
         try statement.bind_int(1, id);
@@ -248,8 +252,10 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
                 ) orelse return error.Mismatch,
                 .who = try arena.dupe(u8, statement.column_text(3)),
                 .brief = try arena.dupe(u8, statement.column_text(4)),
+                .notes = try arena.dupe(u8, statement.column_text(5)),
                 .criteria = &.{},
                 .needs = &.{},
+                .uses = &.{},
             });
         }
     }
@@ -276,19 +282,28 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
         assert(criteria.items.len <= CRITERIA_MAX);
         step.criteria = criteria.items;
         var needs: std.ArrayList(u32) = .empty;
+        var uses: std.ArrayList(u32) = .empty;
         var links = try db.prepare(
-            "SELECT b FROM link WHERE plan = ?1 AND a = ?2 AND kind = 0 ORDER BY b LIMIT ?3",
+            "SELECT b, kind FROM link WHERE plan = ?1 AND a = ?2 ORDER BY kind, b LIMIT ?3",
         );
         defer links.finalize();
         try links.bind_int(1, id);
         try links.bind_int(2, step.n);
-        try links.bind_int(3, PLAN_STEPS_MAX);
+        try links.bind_int(3, 2 * PLAN_STEPS_MAX);
         while (try links.step()) {
             const b: u32 = @intCast(links.column_int(0));
-            if (b >= 1 and b <= steps.items.len) try needs.append(arena, b);
+            if (b < 1 or b > steps.items.len) continue;
+            const kind = std.enums.fromInt(LinkKind, links.column_int(1)) orelse
+                return error.Mismatch;
+            switch (kind) {
+                .needs => try needs.append(arena, b),
+                .uses => try uses.append(arena, b),
+            }
         }
         assert(needs.items.len <= PLAN_STEPS_MAX);
+        assert(uses.items.len <= PLAN_STEPS_MAX);
         step.needs = needs.items;
+        step.uses = uses.items;
     }
     plan.steps = steps.items;
     return plan;
@@ -590,6 +605,17 @@ fn step_count(db: Db, id: i64) Error!?u32 {
     try statement.bind_int(1, id);
     if (!try statement.step()) return null;
     return @intCast(statement.column_int(0));
+}
+
+/// The verdict of `author`'s latest review entry on any plan; none when it wrote none.
+pub fn review_verdict(db: Db, author: []const u8) Error!Verdict {
+    if (author.len == 0) return .none;
+    var statement = try db.prepare("SELECT verdict FROM entry WHERE kind = 2 AND author = ?1 " ++
+        "ORDER BY id DESC LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, author);
+    if (!try statement.step()) return .none;
+    return std.enums.fromInt(Verdict, statement.column_int(0)) orelse error.Mismatch;
 }
 
 /// The latest review verdict of step `n`; none when no review was written.

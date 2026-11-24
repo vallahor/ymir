@@ -477,13 +477,18 @@ pub const SandboxLines = struct {
 /// the sandbox since the last command.
 fn sandbox_notice(
     arena: std.mem.Allocator,
-    shells: *const Procs,
+    shells: *Procs,
     finished: Procs.Finished,
     command: []const u8,
     lines: SandboxLines,
+    stop: *const std.atomic.Value(bool),
 ) error{OutOfMemory}![]const u8 {
     var text: []const u8 = "";
-    if (finished.sandbox) |index| if (shells.profiles[index]) |*profile| {
+    if (finished.sandbox) |index| if (shells.profiles[index]) |base| {
+        // The paths the user allowed since the start are not hidden now.
+        var shown = base;
+        shown.hide = try shells.hide_of(arena, base.hide);
+        const profile = &shown;
         const out = finished.output;
         const err = finished.err.output;
         if (guard.hint(true, finished.end.success(), out, err)) |hint| {
@@ -497,6 +502,7 @@ fn sandbox_notice(
                 command,
                 out,
                 err,
+                stop,
             );
             text = try std.mem.concat(arena, u8, &.{ hint, line });
         }
@@ -898,7 +904,7 @@ pub fn run(
         return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
     const notice = if (lines) |model|
-        try sandbox_notice(arena, shells, finished, command, model)
+        try sandbox_notice(arena, shells, finished, command, model, stop)
     else
         "";
     const changed_files = if (repository) |root|

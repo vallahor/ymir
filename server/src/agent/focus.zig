@@ -2,7 +2,9 @@
 //! counts rounds without progress (an edit, a check, a test, a commit), reads outside the files
 //! its task names, rereads of the same range and uses outside the project. A signal that
 //! passes its limit gives one "[ymir focus]" line on the batch's last result, at most one line
-//! per NOTE_GAP rounds; the first line also names the task's anchor.
+//! per NOTE_GAP rounds; the first line also names the task's anchor. Each level a signal
+//! crosses also gives a `Drift` for the host, and a `Drift` with no signal when the agent is
+//! back on its task: its parent sees "running: drifting (signal)".
 //!
 //! The focus state of one agent. Its strings are owned by `gpa`.
 
@@ -39,6 +41,8 @@ idle_ms: i64 = 0,
 progress_seen: bool = false,
 /// A note named the task: the next notes do not repeat it.
 task_noted: bool = false,
+/// The host was told a signal: it shows the run drifting until a `Drift` with no signal.
+drifting: bool = false,
 
 /// Bytes of the anchor at most.
 pub const ANCHOR_MAX: usize = 300;
@@ -134,6 +138,10 @@ fn idle_ms_min(level: u2) i64 {
 
 /// A signal that crossed a level in a round.
 pub const Cross = struct { signal: Signal, level: u2, count: u32, active_ms: i64 };
+
+/// What the host is told: a signal that crossed `level` (1: noted to the agent; 2: its parent
+/// is told), with the signal's text and the task; null signal: back on the task.
+pub const Drift = struct { signal: ?Signal, level: u2 = 0, text: []const u8 = "" };
 
 /// A plan step's anchor: its title and its criteria.
 pub const StepAnchor =
@@ -364,13 +372,16 @@ pub fn rebrief(focus: *Focus, task: []const u8, now_ms: i64) Allocator.Error!voi
     try next.brief(task);
     next.own_tmp = focus.own_tmp;
     focus.own_tmp = .empty;
+    // The host still shows the old signal: the next round without one clears it.
+    next.drifting = focus.drifting;
     focus.deinit();
     focus.* = next;
 }
 
 /// The note of a batch: "" when no signal crossed a level, the last note is less than
 /// NOTE_GAP rounds ago or the role is off. `always`: path prefixes the project keeps on
-/// every task; `cwd` the run's folder.
+/// every task; `cwd` the run's folder. Each crossed level, and the end of a drift, goes to
+/// `drifts` (in `arena`) for the host.
 pub fn note(
     focus: *Focus,
     arena: Allocator,
@@ -378,22 +389,44 @@ pub fn note(
     calls: []const notes.Call,
     always: []const []const u8,
     now_ms: i64,
+    drifts: *std.ArrayList(Drift),
 ) Allocator.Error![]const u8 {
     if (focus.role == .off) return "";
     const crossed = try focus.step(arena, cwd, calls, always, now_ms);
+    // The host's text always names the task; the agent's note names it once.
+    const task = if (focus.anchor.len > 0)
+        try arena.print("; task: {s}", .{focus.anchor})
+    else
+        "";
+    for (crossed) |cross| try drifts.append(arena, .{
+        .signal = cross.signal,
+        .level = cross.level,
+        .text = try arena.print("{s}{s}.", .{ try signal_text(arena, cross), task }),
+    });
+    if (crossed.len > 0) {
+        focus.drifting = true;
+    } else if (focus.drifting and !focus.any_level()) {
+        try drifts.append(arena, .{ .signal = null });
+        focus.drifting = false;
+    }
     if (crossed.len == 0) return "";
     const due = focus.noted_round == 0 or focus.round - focus.noted_round >= NOTE_GAP;
     if (!due) return "";
     const cross = crossed[0];
     focus.noted_round = focus.round;
-    const task = if (focus.anchor.len > 0 and !focus.task_noted) try arena.print(
-        "; task: {s}",
-        .{focus.anchor},
-    ) else "";
-    if (task.len > 0) focus.task_noted = true;
+    const echo = if (focus.task_noted) "" else task;
+    if (echo.len > 0) focus.task_noted = true;
     const next = next_action(focus.role, cross.signal);
     const advice = if (next.len > 0) try arena.print(". {s}", .{next}) else "";
-    return arena.print("[ymir focus] {s}{s}{s}", .{ try signal_text(arena, cross), task, advice });
+    return arena.print("[ymir focus] {s}{s}{s}", .{ try signal_text(arena, cross), echo, advice });
+}
+
+/// A signal is past its first level.
+fn any_level(focus: *const Focus) bool {
+    for (std.enums.values(Signal)) |signal| {
+        if (focus.level.get(signal) > 0) return true;
+    }
+    return false;
 }
 
 /// One round of calls: the signals that crossed a level, in `arena`.
@@ -673,6 +706,8 @@ const Fixture = struct {
     arena_state: std.heap.ArenaAllocator,
     focus: Focus,
     now_ms: i64 = 1_000_000,
+    /// The host's signals of all rounds, in order.
+    drifts: std.ArrayList(Drift) = .empty,
 
     fn init(role: Role, task: []const u8) !Fixture {
         var fixture: Fixture = .{ .arena_state = .init(testing.allocator), .focus = .init(
@@ -700,9 +735,45 @@ const Fixture = struct {
             calls,
             &.{},
             fixture.now_ms,
+            &fixture.drifts,
         );
     }
 };
+
+test "focus: each crossed level gives the host a signal with the task; back on task clears it" {
+    var t = try Fixture.init(.worker, "Fix src/a.zig.");
+    defer t.deinit();
+    const read_b: notes.Call = test_call(
+        "read",
+        "{\"path\":\"lib/b.zig\",\"offset\":1,\"limit\":9}",
+    );
+    for (0..4) |_| _ = try t.round(&.{read_b}, 0);
+    try testing.expectEqual(0, t.drifts.items.len);
+    _ = try t.round(&.{read_b}, 0);
+    try testing.expectEqual(1, t.drifts.items.len);
+    const first = t.drifts.items[0];
+    try testing.expectEqual(Signal.reread, first.signal.?);
+    try testing.expectEqual(1, first.level);
+    // The host's text names the task each time, also after the note named it.
+    try testing.expectEqualStrings(
+        "4 rereads of ranges you already read; task: Fix src/a.zig..",
+        first.text,
+    );
+    for (0..4) |_| _ = try t.round(&.{read_b}, 0);
+    try testing.expectEqual(2, t.drifts.items.len);
+    try testing.expectEqual(2, t.drifts.items[1].level);
+    try testing.expectEqualStrings(
+        "8 rereads of ranges you already read; task: Fix src/a.zig..",
+        t.drifts.items[1].text,
+    );
+    // A new task resets the levels: the next round tells the host the drift ended, once.
+    try t.focus.rebrief("Fix src/c.zig.", t.now_ms);
+    _ = try t.round(&.{test_call("read", "{\"path\":\"src/c.zig\"}")}, 0);
+    try testing.expectEqual(3, t.drifts.items.len);
+    try testing.expectEqual(null, t.drifts.items[2].signal);
+    _ = try t.round(&.{test_call("read", "{\"path\":\"src/c.zig\"}")}, 0);
+    try testing.expectEqual(3, t.drifts.items.len);
+}
 
 test "focus: reads outside the task's files give one note with the task at the limit; its files do not count" {
     var t = try Fixture.init(.worker, "Fix the parser in src/parse/lexer.zig.\nMore text.");

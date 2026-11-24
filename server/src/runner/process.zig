@@ -35,6 +35,7 @@ const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
+const home_secrets = @import("../platform/secrets.zig");
 const LibraryRoots = @import("../harness/library_roots.zig");
 const files = @import("../settings/files.zig");
 const trust = @import("../settings/trust.zig");
@@ -90,6 +91,7 @@ const Status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
 const AskCard = @import("ask_card.zig").Card;
+const GrantCard = @import("ask_card.zig").GrantCard;
 const oracle_seed = @import("oracle_seed.zig");
 const Coordinator = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
@@ -727,12 +729,17 @@ pub fn run(
         .settings_files = settings_files,
         .stamps = loaded.stamps,
         .tree_trusted = workspace_trust.trusted,
+        .walk_home = true,
     }) catch return fail.send(
         out,
         session_id,
         "the session runner did not open: the tools did not start",
     );
     defer session_tools.deinit(gpa, io);
+    gate.secret_set = &session_tools.secret_set;
+    gate.sandbox_switch = session_tools.sandbox.procs_switch();
+    gate.sandbox_active = sandbox_guard.available and sandbox_guard.kind != .passthrough and
+        !sandbox_guard.nested;
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
     // their tools (the defer of `models` runs first).
     var mcp_stop: std.atomic.Value(bool) = .init(false);
@@ -798,10 +805,26 @@ pub fn run(
     defer if (coordinated) coordination.deinit();
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
+    // The coordination actions read the caller's model and the run rows; the gate drops them
+    // before the coordination closes.
+    if (coordinated) gate.runs = coordination.policy_runs();
+    defer gate.runs = .{};
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     // A refused bash command names ask_user{} only when the run has it.
     session_tools.harness.sandbox_lines.ask_user = coordinated and worker_run == null;
+    // A hidden path that a refused bash command names gets the user's grant card; a worker
+    // gets none and is told to ask its supervisor, when it has msg{}.
+    var grant_card: GrantCard = .{
+        .gpa = gpa,
+        .io = io,
+        .card = if (worker_run == null) &question_card else null,
+    };
+    defer grant_card.deinit();
+    // A tool call on a hidden path asks the same way; a worker gets the note.
+    if (worker_run == null or coordinated) gate.secret_offer = grant_card.seam();
+    if (worker_run == null or coordinated)
+        session_tools.harness.sandbox_lines.grant = grant_card.hook();
     if (coordinated and worker_run != null) {
         const risk = try settings_layers.risk_review(arena, &loaded.stack);
         coordination.risk = .{
@@ -1353,7 +1376,8 @@ pub fn run(
             );
             if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
         }
-        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, out);
+        const drift = if (note_sources.focus) |*focus| &focus.drift else null;
+        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, drift, out);
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
     defer reader.deinit(gpa);
@@ -1429,13 +1453,15 @@ pub fn run(
 }
 
 /// A worker's one turn: `prompt` goes in as a turn of the session, the turn runs to its end,
-/// then the end line goes to `out`. Returns the exit code.
+/// then the end line goes to `out`. Returns the exit code. `drift`: the agent's focus
+/// signals, sent to the host as they come; null: none.
 fn worker_turn(
     gpa: std.mem.Allocator,
     runner: *Runner,
     loop: *Loop,
     session_id: []const u8,
     prompt_text: []const u8,
+    drift: ?*NoteSources.DriftLines,
     out: *std.Io.Writer,
 ) !u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
@@ -1464,6 +1490,7 @@ fn worker_turn(
             else => {},
         };
         try send_calls(runner, &sent, out);
+        if (drift) |lines| try lines.send(runner.io, out);
         if (runner.busy()) try tool_snapshot.send(runner, out);
         runner.approval_watch() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
@@ -1476,6 +1503,7 @@ fn worker_turn(
         else => {},
     };
     try send_calls(runner, &sent, out);
+    if (drift) |lines| try lines.send(runner.io, out);
     // A call that ended in an error is a turn of the run too: the end notice counts it.
     const failed = runner.failed_calls - failed_before;
     if (failed > 0) try worker_wire.write_usage(out, .{ .calls = failed });
@@ -2338,6 +2366,8 @@ const PolicyFeed = struct {
             try claude_settings.build(feed.models.gpa, &next, attribution)
         else
             null;
+        // The hidden paths granted now: a revoked one is refused again.
+        try feed.gate.allow_secrets(stack);
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);
@@ -3100,6 +3130,8 @@ const SessionTools = struct {
     sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
+    /// The home's secrets that the shells hide and the hard locks refuse, with the grants.
+    secret_set: home_secrets.Set,
     harness: Harness,
 
     const Inputs = struct {
@@ -3123,6 +3155,8 @@ const SessionTools = struct {
         stamps: files.Stamps = .initFill(.{}),
         /// The working tree was trusted when `stack` was read.
         tree_trusted: bool,
+        /// Walk the home for its secrets in the background (a session's tools).
+        walk_home: bool = false,
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
@@ -3208,6 +3242,18 @@ const SessionTools = struct {
         session_tools.guard = inputs.guard;
         const roots_file = inputs.policy.library_roots_file;
         const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
+        // The project is never a secret to its own session, as named and as it resolves.
+        const real_root = paths.real_path(arena, io, inputs.root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => inputs.root,
+        };
+        const keep = try arena.dupe([]const u8, &.{ inputs.root, real_root });
+        session_tools.secret_set = .init(gpa, io, inputs.home, keep);
+        errdefer session_tools.secret_set.deinit();
+        try session_tools.secret_set.set_allow(
+            try settings_layers.secret_grants_of(arena, inputs.stack, inputs.home),
+        );
+        if (inputs.walk_home) session_tools.secret_set.start();
         try session_tools.harness.init(.{
             .gpa = gpa,
             .io = io,
@@ -3223,6 +3269,7 @@ const SessionTools = struct {
             .secrets = inputs.secrets,
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,
+            .secret_set = &session_tools.secret_set,
             .sandbox = session_tools.sandbox.procs_switch(),
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
@@ -3313,6 +3360,7 @@ const SessionTools = struct {
 
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
         session_tools.harness.deinit();
+        session_tools.secret_set.deinit();
         if (session_tools.proxy_on) session_tools.proxy.deinit(io);
         session_tools.allowlist.deinit(gpa);
         session_tools.* = undefined;
@@ -4029,7 +4077,7 @@ test "runner process: a worker turn writes one usage line per model call before 
     defer out.deinit();
     try std.testing.expectEqual(
         @as(u8, 0),
-        try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", &out.writer),
+        try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", null, &out.writer),
     );
     const usage = "{\"type\":\"usage\",\"usage\":" ++
         "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}" ++
@@ -4040,17 +4088,43 @@ test "runner process: a worker turn writes one usage line per model call before 
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
 }
 
-test "runner process: the receiver resumes a 503 storm after 10 s and 60 s" {
+test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then tells the parent" {
     const busy: @import("../providers/fake.zig").Reply = .{ .status = .{
         .code = 503,
         .body = "{\"error\":{\"message\":\"busy\"}}",
     } };
     try test_worker_provider_end(.{ .reply = busy, .cause = .connection, .delays = &.{
         10_000, 60_000,
-    } });
+    }, .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+        "HTTP 503: busy [transient: gave up after 4 retries]) · attempt 3 · cause " ++
+        "connection, 2 automatic retries spent\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
+        PROVIDER_END_COST ++ "\n\nStatus: failed: provider (connection)\n" ++
+        PROVIDER_END_NEXT });
 }
 
-test "runner process: the receiver does not resume a quota end before or after its reset" {
+test "runner process: a dead provider fails the worker at once with libcurl's text; no retry" {
+    try test_worker_provider_end(.{
+        .reply = null,
+        .cause = .provider,
+        .status = 0,
+        .text = "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+            "server [transient: gave up after 4 retries]",
+        .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+            "curl: (7) Failed to connect to 127.0.0.1:@ after 0 ms: Could not connect to " ++
+            "server [transient: gave up after 4 retries]) · cause provider\n" ++
+            PROVIDER_END_USAGE ++ "0 s active" ++ PROVIDER_END_COST ++
+            "\n\nStatus: failed: provider (provider)\n" ++ PROVIDER_END_NEXT,
+    });
+}
+
+// The test sends no tick while a turn runs, and the end of a run counts no active time
+// after its last tick, as the reference: each end notice has 0 s active.
+const PROVIDER_END_USAGE = "Usage: 0 turns, 0 tokens, ";
+const PROVIDER_END_COST = "; answer cost own: cost unknown; subtree: cost unknown " ++
+    "(excludes summaries and keepwarm)";
+const PROVIDER_END_NEXT = "Next: fix the provider (login, quota, network), then worker resume\n\n";
+
+test "runner process: the receiver tells the parent of a quota end and does not resume it" {
     try test_worker_provider_end(.{
         .reply = .{ .status = .{
             .code = 429,
@@ -4059,14 +4133,25 @@ test "runner process: the receiver does not resume a quota end before or after i
         } },
         .cause = .quota,
         .reset_ms = 1_800_000_000_000,
+        .notice = "[ymir_worker FAILED] **worker** (runId `yw_provider`, exit 1) (failed: " ++
+            "HTTP 429: busy [quota: usage limit reached, resets 2027-01-15 08:00 UTC " ++
+            "(in 16 min)]) " ++
+            "· cause quota\n" ++ PROVIDER_END_USAGE ++ "0 s active" ++
+            PROVIDER_END_COST ++ "\n\nStatus: failed: provider (quota)\n" ++ PROVIDER_END_NEXT,
     });
 }
 
 const WorkerProviderCase = struct {
-    reply: @import("../providers/fake.zig").Reply,
+    /// Null: no server listens on the provider's port.
+    reply: ?@import("../providers/fake.zig").Reply,
     cause: worker_run_module.EndCause,
+    /// The status and text of a transient end, with the port as `@`.
+    status: u16 = 503,
+    text: []const u8 = "HTTP 503: busy [transient: gave up after 4 retries]",
     delays: []const i64 = &.{},
     reset_ms: i64 = 0,
+    /// The end notice the parent gets after the last attempt.
+    notice: []const u8,
 };
 
 fn worker_test_wait(context: ?*anyopaque, ms: u32) void {
@@ -4078,11 +4163,14 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const Actor = @import("../workers/actor.zig");
+    const Scheduler = @import("../workers/scheduler.zig");
     const Server = @import("../providers/fake.zig").Server;
-    const requests_per_turn: u32 = if (case.cause == .quota) 1 else 5;
+    const requests_per_turn: u32 = if (case.reply == null)
+        0
+    else if (case.cause == .quota) 1 else 5;
     const all_requests = requests_per_turn * (case.delays.len + 1);
-    var replies: [15]@import("../providers/fake.zig").Reply = @splat(case.reply);
+    var replies: [15]@import("../providers/fake.zig").Reply = undefined;
+    for (&replies) |*reply| reply.* = case.reply orelse break;
     var server = try Server.init(io, 0, replies[0..all_requests]);
     defer server.deinit(io, gpa);
     var serving = try io.concurrent(Server.serve, .{ &server, io, gpa });
@@ -4091,9 +4179,10 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
         else => |other| @panic(@errorName(other)),
     };
     var url: [64]u8 = undefined;
+    const port = if (case.reply == null) try test_closed_port(io) else server.port;
     const descriptor: descriptor_module.Descriptor = .{
         .id = "fake",
-        .base_url = server.url(&url),
+        .base_url = try std.mem.print(&url, "http://127.0.0.1:{d}/v1", .{port}),
         .auth = .bearer,
         .wire = .chat,
     };
@@ -4102,55 +4191,125 @@ fn test_worker_provider_end(case: WorkerProviderCase) !void {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    var actor: Actor = .init(gpa, .{});
-    defer actor.deinit();
-    var row: WorkerRun = .{};
-    const id = "yw_provider";
-    try row.set(gpa, "id", id);
-    var effects: Actor.Effects = .{};
-    try actor.receive(.{ .admit = row }, clock.wall, &effects);
-    const index = actor.find(id).?;
+    var db = try worker_db.TestDb.init();
+    defer db.deinit();
+    var runners: WorkerProviderRunners = .{};
+    var scheduler: Scheduler = .init(gpa, db.db, clock.clock(), .{
+        .runners = .{ .context = &runners, .vtable = &.{
+            .spawn = WorkerProviderRunners.spawn,
+            .kill = WorkerProviderRunners.kill,
+        } },
+        .preparer = .{ .context = &runners, .begin_fn = WorkerProviderRunners.begin },
+    });
+    defer scheduler.deinit();
+    var row: WorkerRun = .{ .worktree = false, .report = .pass };
+    try row.set(gpa, "id", "yw_provider");
+    try row.set(gpa, "parent", "sup:s1");
+    try row.set(gpa, "task", "work");
+    const index = try scheduler.start(row);
     for (0..case.delays.len + 1) |attempt| {
-        const worker = actor.get(index);
+        const worker = scheduler.actor.get(index);
         try testing.expectEqual(.running, worker.state);
         try testing.expectEqual(attempt + 1, worker.attempts);
-        try test_worker_provider_turn(&actor, index, &descriptor, &clock, root, case);
+        // Each attempt is a new runner whose turn calls the provider again.
+        try testing.expectEqual(attempt + 1, runners.spawned);
+        try test_worker_provider_turn(&scheduler, index, &descriptor, &clock, root, case, port);
+        try testing.expectEqual(requests_per_turn * (attempt + 1), fake_served(&server, io));
         try testing.expectEqual(.failed, worker.state);
         try testing.expectEqual(case.cause, worker.cause);
         if (attempt == case.delays.len) break;
+        // The parent hears nothing while a retry is left.
+        try testing.expectEqual(0, try worker_db.mail_unread(db.db, "sup:s1"));
         const due = clock.wall + case.delays[attempt];
-        effects = .{};
         clock.set_wall_ms(due - 1);
-        try actor.receive(.tick, clock.wall, &effects);
+        try scheduler.send(.tick);
         try testing.expectEqual(.failed, worker.state);
+        try testing.expectEqual(attempt + 1, runners.spawned);
         clock.set_wall_ms(due);
-        effects = .{};
-        try actor.receive(.tick, clock.wall, &effects);
+        try scheduler.send(.tick);
         try testing.expectEqual(.running, worker.state);
         try testing.expectEqual(due, worker.started_ms);
     }
     for ([_]i64{ @max(clock.wall, case.reset_ms) - 1, clock.wall + 3_600_000 }) |later| {
-        effects = .{};
-        try actor.receive(.tick, later, &effects);
-        try testing.expectEqual(.failed, actor.get(index).state);
+        clock.set_wall_ms(later);
+        try scheduler.send(.tick);
+        try testing.expectEqual(.failed, scheduler.actor.get(index).state);
     }
-    try testing.expectEqual(case.delays.len + 1, actor.get(index).attempts);
+    try testing.expectEqual(case.delays.len + 1, scheduler.actor.get(index).attempts);
+    try testing.expectEqual(case.delays.len + 1, runners.spawned);
+    const mails = try worker_db.mail_take(db.db, gpa, "sup:s1", 10);
+    defer worker_db.Mail.free_all(gpa, mails);
+    try testing.expectEqual(1, mails.len);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const text = try test_transfer_text(arena_state.allocator(), mails[0].text, port);
+    try testing.expectEqualStrings(case.notice, text);
+    if (all_requests == 0) return;
     try serving.await(io);
     try testing.expectEqual(all_requests, server.served);
 }
 
+/// A port that was free a moment ago: nothing listens there. Its digits hold no status that
+/// gives an end cause (a port 50312 reads as a 503).
+fn test_closed_port(io: std.Io) !u16 {
+    const Server = @import("../providers/fake.zig").Server;
+    for (0..32) |_| {
+        var gone = try Server.init(io, 0, &.{});
+        const port = gone.port;
+        gone.deinit(io, std.testing.allocator);
+        var digits: [8]u8 = undefined;
+        const text = std.mem.print(&digits, "{d}", .{port}) catch unreachable;
+        if (worker_run_module.cause_of_text(text, .provider) == .provider) return port;
+    }
+    return error.NoClosedPort;
+}
+
+/// `text` with the port as `@` and the milliseconds of a connect failure as 0: both differ
+/// from run to run.
+fn test_transfer_text(arena: std.mem.Allocator, text: []const u8, port: u16) ![]const u8 {
+    const port_text = try arena.print("127.0.0.1:{d} ", .{port});
+    const ported = try std.mem.replaceOwned(u8, arena, text, port_text, "127.0.0.1:@ ");
+    const after = std.mem.find(u8, ported, " after ") orelse return ported;
+    const digits_end = std.mem.findNonePos(u8, ported, after + " after ".len, "0123456789") orelse
+        return ported;
+    if (!std.mem.startsWith(u8, ported[digits_end..], " ms:")) return ported;
+    return arena.print("{s}0{s}", .{ ported[0 .. after + " after ".len], ported[digits_end..] });
+}
+
+/// The requests the fake provider took so far.
+fn fake_served(server: *@import("../providers/fake.zig").Server, io: std.Io) u32 {
+    server.mutex.lockUncancelable(io);
+    defer server.mutex.unlock(io);
+    return server.served;
+}
+
+/// Counts the runner starts of the scheduler; the test runs each turn itself.
+const WorkerProviderRunners = struct {
+    spawned: u32 = 0,
+
+    fn spawn(context: *anyopaque, _: *const WorkerRun) void {
+        const runners: *WorkerProviderRunners = @ptrCast(@alignCast(context));
+        runners.spawned += 1;
+    }
+
+    fn kill(_: *anyopaque, _: *const WorkerRun) void {}
+
+    fn begin(_: *anyopaque, _: u32, _: *const WorkerRun) void {}
+};
+
 fn test_worker_provider_turn(
-    actor: *@import("../workers/actor.zig"),
+    scheduler: *@import("../workers/scheduler.zig"),
     index: u32,
     descriptor: *const descriptor_module.Descriptor,
     clock: *@import("../clock.zig").FakeClock,
     root: []const u8,
     case: WorkerProviderCase,
+    port: u16,
 ) !void {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const id = actor.get(index).id;
+    const id = scheduler.actor.get(index).id;
     var native: Native = .init(gpa, io, clock.clock(), .{
         .descriptor = descriptor,
         .credential = .{ .secret = "test-key" },
@@ -4180,7 +4339,7 @@ fn test_worker_provider_turn(
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const start = clock.wall;
-    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", &out.writer));
+    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", null, &out.writer));
     try testing.expectEqual(if (case.cause == .quota) start else start + 30_000, clock.wall);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -4198,22 +4357,22 @@ fn test_worker_provider_turn(
         try testing.expectEqual(case.reset_ms, ended.reset_ms);
         try testing.expectEqual(0, ended.tried);
         try testing.expect(!ended.exhausted);
-        try testing.expect(std.mem.startsWith(u8, line.text, "HTTP 429: busy [quota:"));
+        try testing.expectEqualStrings("HTTP 429: busy [quota: usage limit reached, " ++
+            "resets 2027-01-15 08:00 UTC (in 16 min)]", line.text);
     } else {
         try testing.expectEqual(.transient, ended.class);
-        try testing.expectEqual(503, ended.status);
+        try testing.expectEqual(case.status, ended.status);
         try testing.expectEqual(4, ended.tried);
         try testing.expect(ended.exhausted);
         try testing.expectEqualStrings(
-            "HTTP 503: busy [transient: gave up after 4 retries]",
-            line.text,
+            case.text,
+            try test_transfer_text(arena_state.allocator(), line.text, port),
         );
     }
-    var effects: @import("../workers/actor.zig").Effects = .{};
-    try actor.receive(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
+    scheduler.send_end(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
         .cause = line.cause(),
         .@"error" = line.text,
-    } } } }, clock.wall, &effects);
+    } } } });
 }
 
 test "runner process: arguments" {
@@ -5075,6 +5234,7 @@ fn subscription_receipt(package: SubscriptionReceipt.Package) !void {
         &loop,
         "s_1",
         SubscriptionReceipt.PROMPT,
+        null,
         &wire_out.writer,
     ));
     const end = worker_wire.find_end(arena, wire_out.written()) orelse return error.MissingTurn;
@@ -6064,7 +6224,15 @@ test "runner process: consult first input carries handoff and only full restores
         defer native.halt();
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        const exit_code = try worker_turn(gpa, &runner, &loop, consultant.id, input, &out.writer);
+        const exit_code = try worker_turn(
+            gpa,
+            &runner,
+            &loop,
+            consultant.id,
+            input,
+            null,
+            &out.writer,
+        );
         try testing.expectEqual(@as(u8, 0), exit_code);
         const end = worker_wire.find_end(arena, out.written()) orelse return error.NoWorkerEnd;
         try testing.expectEqual(worker_wire.Status.completed, end.status);
@@ -6599,6 +6767,129 @@ test "runner process: first request gets receiver git; resumed request gets the 
             "Check these claims on the worktree before you go on; do not redo finished work.",
         message.content,
     );
+}
+
+test "runner process: a worker gets the grant note of a hidden path only when its run has msg" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const checkout = try @import("../workers/git_facts.zig").test_repo(arena, io, &tmp);
+    const root = std.fs.path.dirname(checkout).?;
+    try tmp.dir.createDirPath(io, "repo/.ymir/local");
+    // The hidden path: a dot entry of the home, outside the project, that only its owner
+    // can read.
+    try tmp.dir.createDir(io, "home", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.tok", .data = "tok_value" });
+    try tmp.dir.setFilePermissions(io, "home/.tok", .fromMode(0o600), .{});
+    const hidden = try tmp.dir.realPathFileAlloc(io, "home/.tok", arena);
+    // With msg: the state folder opens. Without: its planner.db is a folder, so the
+    // coordination tools (msg among them) do not open.
+    for ([_][]const u8{ "repo/state", "repo/plain" }) |state| {
+        try tmp.dir.createDir(io, state, .default_dir);
+        const settings = try arena.print("{s}/settings.json", .{state});
+        try tmp.dir.writeFile(io, .{ .sub_path = settings, .data = "{\"sandbox\":\"off\"}" });
+    }
+    try tmp.dir.createDir(io, "repo/plain/planner.db", .default_dir);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, try arena.printSentinel(
+        "{s}/.ymir/local/project.db",
+        .{root},
+        0,
+    ), .read_write, &refusal);
+    defer db.close();
+    const fake = @import("../providers/fake.zig");
+    const read: fake.Reply = .{ .script = .{
+        .tool = try arena.print("local ok, e = pcall(tools.read, {{path=[[{s}]]}}) text(e)", .{
+            hidden,
+        }),
+        .tool_name = "codemode",
+        .tool_arg = "code",
+    } };
+    const done: fake.Reply = .{ .script = .{ .text = "done" } };
+    const replies = [_]fake.Reply{ read, done, read, done };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    const lock = try arena.print("Blocked by a hard lock: reads {s}: it is treated as a " ++
+        "secret because only its owner can read it", .{hidden});
+    const note = " (a worker cannot allow it: ask your supervisor (msg); its own call on " ++
+        "the path asks the user, and an Allow for this project reaches you)";
+    const Case = struct { id: []const u8, state: []const u8, has_msg: bool };
+    const cases = [_]Case{
+        .{ .id = "yw_grant_msg", .state = "state", .has_msg = true },
+        .{ .id = "yw_grant_plain", .state = "plain", .has_msg = false },
+    };
+    for (cases) |case| {
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        try env.put("HOME", std.fs.path.dirname(hidden).?);
+        try env.put("PATH", "/usr/bin:/bin");
+        try env.put("YMIR_STATE_DIR", try arena.print("{s}/{s}", .{ root, case.state }));
+        try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url));
+        try env.put("YMIR_MODEL", "fake/m");
+        try env.put("YMIR_TRUST_ROOTS", root);
+        try env.put(WORKERS_DIR_ENV, try arena.print("{s}/.ymir/local", .{root}));
+        const row: WorkerRun = .{
+            .id = case.id,
+            .parent = "sup:s_test",
+            .task = "Read the token.",
+            .worktree = false,
+        };
+        try worker_db.run_put(db, arena, &row, case.id, null);
+        const child = try std.process.run(arena, io, .{
+            .argv = &.{
+                try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+                "--run",
+                "--worker",
+                "--cwd",
+                checkout,
+                "--session",
+                case.id,
+                "--model",
+                "fake/m",
+                "--session-db",
+                try arena.print("{s}/{s}.db", .{ root, case.id }),
+            },
+            .environ_map = &env,
+            .cwd = .{ .path = checkout },
+            .timeout = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(15), .clock = .awake }) },
+        });
+        errdefer std.debug.print("worker {s}:\n{s}\n{s}\n", .{
+            case.id,
+            child.stdout,
+            child.stderr,
+        });
+        try testing.expect(child.term.success());
+    }
+    try serving.await(io);
+    // The text the worker's model gets: the read's result in its next request.
+    const Request = struct { messages: []const struct {
+        role: []const u8,
+        content: []const u8 = "",
+    } };
+    try testing.expectEqual(replies.len, provider.bodies.items.len);
+    const with_note = try arena.print("{s}{s}\n", .{ lock, note });
+    const without_note = try arena.print("{s}\n", .{lock});
+    for (cases, [_]usize{ 1, 3 }) |case, body| {
+        const request = try codec.decode(Request, arena, provider.bodies.items[body], null);
+        const result = request.messages[request.messages.len - 1];
+        errdefer std.debug.print("request {d}: {s}\n", .{ body, result.content });
+        try testing.expectEqualStrings("tool", result.role);
+        const line = if (case.has_msg) with_note else without_note;
+        try testing.expect(std.mem.find(u8, result.content, line) != null);
+        const noted = std.mem.find(u8, result.content, "a worker cannot allow it") != null;
+        try testing.expectEqual(case.has_msg, noted);
+    }
 }
 
 /// Reads up to a complete matching line from the worker's pipe. The test must not wait on a
@@ -7467,22 +7758,21 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     const SCRIPT =
         \\local a = wait{ids={'yw_c1'}}
         \\local b = wait{ids={'fixer'}, seconds=5}
+        \\assert(b.fixer.text:find('came for you; It joins your conversation', 1, true))
         \\local m = wait{mail=true}
         \\local n, why = wait{mail=true, seconds=0}
-        \\return a.yw_c1.state .. ' ' .. a.yw_c1.text .. '|' .. b.fixer.id .. ' ' .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|' .. tostring(n) .. ' ' .. why
+        \\return a.yw_c1.state .. ' ' .. a.yw_c1.report .. '|' .. b.fixer.id .. ' ' .. b.fixer.state .. ' ' .. b.notice .. '|' .. m .. '|' .. tostring(n) .. ' ' .. why
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    // An ended child answers at once with the first line of its answer. A live child, named:
-    // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
-    // comes: nil and the text. Each wait{} keeps its effect row.
-    try testing.expectEqualStrings(
-        "done all good|yw_c2 running 1 mail came while you waited: " ++
-            "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-            comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-"),
-        output.text,
-    );
+    // An ended child answers at once with its whole answer. A live child, named: the mail
+    // from main ends the wait at once and the wait names it. wait{mail=true} takes the mail;
+    // then no mail comes: nil and the text. Each wait{} keeps its effect row.
+    try testing.expectEqualStrings("ended all good\nmore|yw_c2 running A message from " ++
+        "supervisor|" ++
+        "#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
+        comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,ok,-\n  5,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
@@ -7633,7 +7923,11 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try testing.expect(!output.failed);
     // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
     // to the host as a request row.
-    try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|worker cancel: " ++
+    try testing.expectEqualStrings("done yw_c1 (fixer) · worker · done · done: answered · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · " ++
+        "fix the login\ncleanup: none\nworktree: none (worktree=false), works in \n\n" ++
+        "fixed\nmore|fix the login|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
         "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
         "id, cancel, model, effort, brief" ++ comptime trace_tail(
@@ -7710,6 +8004,31 @@ test "runner process: done{} in a worker's codemode call checks the result as re
     );
     try testing.expectEqualStrings("report{}: only a worker run reports a result; this session " ++
         "is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
+}
+
+test "runner process: report{} in a worker's codemode call files the result as done{} does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    // No host serves the requests here: the report request row is written, then the wait ends.
+    rig.coordination.reply_timeout_ms = 100;
+    const output = try rig.run(
+        "return select(2, pcall(report, {status='issues', summary='half', issues={'slow'}}))",
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expectEqualStrings("report{}: the host did not take the result (NoReply); " ++
+        "call done{} again." ++ comptime trace_tail(1, "  1,report,failed,-"), output.text);
+    var statement = try rig.coordination.db.prepare(
+        "SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
+    try testing.expect(try statement.step());
+    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
+    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"issues\"") != null);
+    try testing.expect(!try statement.step());
 }
 
 test "runner process: the runner reads and writes the client ymir.db at version 4" {

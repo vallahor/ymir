@@ -1069,6 +1069,7 @@ const Granted = struct {
         arena: std.mem.Allocator,
         path: []const u8,
         _: []const u8,
+        _: *const std.atomic.Value(bool),
     ) error{OutOfMemory}![]const u8 {
         const granted: *Granted = @ptrCast(@alignCast(context));
         granted.asked = try arena.dupe(u8, path);

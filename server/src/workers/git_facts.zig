@@ -1,6 +1,6 @@
 //! The git facts of a worker's checkout at done{}: its HEAD, its branch, the base (the branch
 //! of the repository's main checkout), the commits ahead of and behind the base, and the count
-//! of uncommitted files. They go with the result line, the run row and the end notice. Each
+//! of uncommitted files. They go with the result line and the run row. Each
 //! read is one git command with the timeout and the output limit of `risk_review.git`; a fact
 //! that git does not give stays unknown (null), and the done{} goes on without it.
 
@@ -97,26 +97,6 @@ pub fn short(head: []const u8) []const u8 {
     return head[0..@min(head.len, SHORT_LEN)];
 }
 
-/// The facts as one line of the end notice: "Git: branch ymir/w · head 1a2b3c4d · 2 ahead, 0
-/// behind main · 1 uncommitted file".
-pub fn write_line(w: *std.Io.Writer, facts: *const GitFacts) std.Io.Writer.Error!void {
-    try w.writeAll("Git: ");
-    if (facts.branch.len != 0) {
-        try w.print("branch {s}", .{facts.branch});
-    } else try w.writeAll("detached");
-    try w.print(" · head {s}", .{short(facts.head)});
-    if (facts.ahead) |ahead| {
-        const base = if (facts.base.len != 0) facts.base else "the base";
-        try w.print(" · {d} ahead, {d} behind {s}", .{ ahead, facts.behind.?, base });
-    }
-    if (facts.dirty) |dirty| {
-        const plural = if (dirty == 1) "" else "s";
-        if (dirty == 0) {
-            try w.writeAll(" · clean");
-        } else try w.print(" · {d} uncommitted file{s}", .{ dirty, plural });
-    }
-}
-
 const testing = std.testing;
 
 fn git_test(io: Io, cwd: []const u8, args: []const []const u8) !void {
@@ -167,11 +147,6 @@ test "git facts: a worktree with 2 commits and one uncommitted file; the main ch
     try testing.expectEqual(0, facts.behind.?);
     try testing.expectEqual(1, facts.dirty.?);
     try testing.expect(!facts.no_changes());
-    var out: std.Io.Writer.Allocating = .init(arena);
-    try write_line(&out.writer, &facts);
-    const line = "Git: branch ymir/w · head {s} · 2 ahead, 0 behind main · 1 uncommitted file";
-    const want = try arena.print(line, .{facts.head[0..SHORT_LEN]});
-    try testing.expectEqualStrings(want, out.written());
 
     // The main checkout is on the base: ahead and behind are unknown, so it is never "no changes".
     const main = (try read(arena, io, std.fs.path.dirname(tree).?)) orelse return error.NoFacts;
