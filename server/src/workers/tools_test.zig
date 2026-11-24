@@ -324,6 +324,50 @@ test "workers tools: consult takes the reference arguments and refuses with the 
     try testing.expectEqualStrings("a/b", rig.scheduler.actor.get(0).model);
 }
 
+test "workers tools: worker and consult refuse the removed controls with the reference texts" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const cases = [_]struct { source: []const u8, text: []const u8 }{
+        .{
+            .source = "tools.worker{action='start', task='t', explore=true}",
+            .text = "worker: explore has been removed; use scout",
+        },
+        .{
+            .source = "tools.worker{action='budget', id='yw_x'}",
+            .text = "worker: budget action has been removed",
+        },
+        .{
+            .source = "tools.worker{action='start', task='t', max_cost=1}",
+            .text = "worker: max_cost has been removed; worker budget controls are no longer " ++
+                "supported",
+        },
+        .{
+            .source = "tools.worker{action='start', task='t', task_context='c'}",
+            .text = "worker: task_context publisher delegation has been removed",
+        },
+        .{
+            .source = "tools.worker_start{task='t', release=true}",
+            .text = "worker_start: release has been removed; worker budget controls are no " ++
+                "longer supported",
+        },
+        .{
+            .source = "tools.consult{question='q', max_minutes=5}",
+            .text = "consult: max_minutes has been removed; consult budget controls are no " ++
+                "longer supported",
+        },
+    };
+    for (cases) |case| {
+        const source = try rig.arena.allocator().print(
+            "return select(2, pcall(function() return {s} end))",
+            .{case.source},
+        );
+        const result = try rig.go(source);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+}
+
 test "workers tools: consult starts a read-only consultant and returns its answer" {
     var rig: Rig = undefined;
     try rig.init();
