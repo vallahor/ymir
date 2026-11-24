@@ -119,6 +119,7 @@ fn above(level: Effort) Effort {
 }
 
 const testing = std.testing;
+const RESPONSES = &descriptor_module.test_chatgpt_direct;
 const Guide = @import("guide.zig");
 
 const Call = Guide.Call;
@@ -183,11 +184,14 @@ const Fixture = struct {
     model: []const u8,
 
     fn init(id: []const u8, model: []const u8, mode: Mode) Fixture {
-        const found = descriptor_module.find(id) orelse unreachable;
+        return with_descriptor(descriptor_module.find(id).?, model, mode);
+    }
+
+    fn with_descriptor(descriptor: *const Descriptor, model: []const u8, mode: Mode) Fixture {
         return .{
             .guide = .init(testing.allocator),
             .state = .init(mode),
-            .descriptor = found.*,
+            .descriptor = descriptor.*,
             .model = model,
         };
     }
@@ -217,7 +221,7 @@ const Fixture = struct {
 };
 
 test "effort escalation: each structured failure sends one level up, its pass goes back" {
-    var f: Fixture = .init("openai-chatgpt", "gpt-6", .on);
+    var f: Fixture = .with_descriptor(RESPONSES, "gpt-6", .on);
     defer f.deinit();
     try testing.expectEqual(null, f.next());
     // check{} not ok: up; an edit is no pass: still up; the check's pass: back.
@@ -272,7 +276,7 @@ test "effort escalation: one level above the default, capped at the model's high
     defer haiku.deinit();
     try testing.expectEqual(.high, try haiku.script(&.{CHECK_FAIL}));
     // Responses: medium to high; chat: medium to high, its highest.
-    var responses: Fixture = .init("openai-chatgpt", "gpt-6", .force);
+    var responses: Fixture = .with_descriptor(RESPONSES, "gpt-6", .force);
     defer responses.deinit();
     try testing.expectEqual(.high, try responses.script(&.{CHECK_FAIL}));
     var chat: Fixture = .init("openai", "gpt-4.1", .force);
@@ -289,7 +293,7 @@ test "effort escalation: one level above the default, capped at the model's high
 }
 
 test "effort escalation: a thinking level is the base: the request sends it, a failure one above it" {
-    var f: Fixture = .init("openai-chatgpt", "gpt-6", .on);
+    var f: Fixture = .with_descriptor(RESPONSES, "gpt-6", .on);
     defer f.deinit();
     try testing.expectEqual(.low, f.state.request_effort(&f.descriptor, f.model, .low));
     _ = try f.script(&.{CHECK_FAIL});
@@ -301,7 +305,7 @@ test "effort escalation: a thinking level is the base: the request sends it, a f
 }
 
 test "effort escalation: off keeps nothing and clears a pending escalation" {
-    var f: Fixture = .init("openai-chatgpt", "gpt-6", .off);
+    var f: Fixture = .with_descriptor(RESPONSES, "gpt-6", .off);
     defer f.deinit();
     try testing.expectEqual(null, try f.script(&.{CHECK_FAIL}));
     try testing.expect(!f.state.up);
@@ -328,7 +332,7 @@ test "effort escalation: on skips a provider whose prompt cache an effort change
     defer opus.deinit();
     try testing.expectEqual(null, try opus.script(&.{CHECK_FAIL}));
     // Responses: the effort is outside the cached prefix.
-    var responses: Fixture = .init("openai-chatgpt", "gpt-6", .on);
+    var responses: Fixture = .with_descriptor(RESPONSES, "gpt-6", .on);
     defer responses.deinit();
     try testing.expectEqual(.high, try responses.script(&.{CHECK_FAIL}));
     // A router may map the effort to a thinking budget: not known, so only force.

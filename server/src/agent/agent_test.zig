@@ -5232,7 +5232,12 @@ test "fold parity: native Anthropic keeps its cache breakpoint after a fold and 
         "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Later.\"";
     const after = try std.mem.concat(arena, u8, &.{ folded, next, ANTHROPIC_CACHE, "}]}" });
     const reopened = try std.mem.concat(arena, u8, &.{ folded, next, "}]}", later, ANTHROPIC_CACHE, "}]}" });
-    for ([_][]const u8{ "claude-subscription", "anthropic" }) |provider| {
+    const descriptors = @import("../providers/descriptor.zig");
+    const routes = [_]*const descriptors.Descriptor{
+        &descriptors.test_claude_subscription,
+        descriptors.find("anthropic").?,
+    };
+    for (routes) |descriptor| {
         var log: MemoryLog = .{};
         defer log.deinit();
         for ([_]bool{ false, true }) |reload| {
@@ -5242,7 +5247,7 @@ test "fold parity: native Anthropic keeps its cache breakpoint after a fold and 
             var h: Harness = undefined;
             try h.start(replies[0..if (reload) @as(usize, 1) else 3], false);
             defer h.close();
-            h.descriptor = @import("../providers/descriptor.zig").find(provider).?.*;
+            h.descriptor = descriptor.*;
             h.descriptor.base_url = h.server.url(&h.url_buffer);
             h.descriptor.flags.keepwarm = false;
             h.native.config.head = "System.";
