@@ -3195,6 +3195,21 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     if (waits) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
+    // db{} and transcript{} read through the db_query tool: the summary counts that call, and
+    // its failure is the tool's error.
+    const db_query = helper == .db or helper == .transcript;
+    if (db_query and runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
+        runner.arena,
+        .{
+            .name = "db_query",
+            .what = "",
+            .failed = result.failed,
+            .read = true,
+            .stmt = ev.stmt_index,
+            .run = runner.top_started -| 1,
+        },
+    );
+    if (result.failed and db_query) return tool_error(ev, "db_query", result.text);
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
     if (result.failed) {

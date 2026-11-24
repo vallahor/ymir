@@ -49,15 +49,21 @@ const DbArgs = struct {
     schema: bool = false,
 };
 
+/// role, tool and grep bind as given: a string, a number or a boolean (as 0 or 1).
 const TranscriptArgs = struct {
     id: []const u8 = "",
-    role: []const u8 = "",
-    tool: []const u8 = "",
-    grep: []const u8 = "",
+    role: std.json.Value = .{ .string = "" },
+    tool: std.json.Value = .{ .string = "" },
+    grep: std.json.Value = .{ .string = "" },
     from: std.json.Value = .{ .integer = 0 },
-    last: ?i64 = null,
-    limit: i64 = 50,
+    last: ?std.json.Value = null,
+    limit: std.json.Value = .{ .integer = 50 },
 };
+
+/// The refusal of a query argument that is no string, number or boolean.
+const ARGS_TYPES = "db: args are strings, numbers or booleans";
+/// The rows of one query when its limit gives none.
+const QUERY_ROWS_DEFAULT = 200;
 
 pub fn db(
     place: Query.Place,
@@ -467,7 +473,10 @@ fn read_db(
 }
 
 fn sql_failure(connection: sqlite.Db, arena: Allocator, err: Error) Error!Result {
-    if (err != error.Sqlite) return err;
+    switch (err) {
+        error.Sqlite, error.Mismatch => {},
+        else => return err,
+    }
     const message = connection.error_message();
     if (!std.unicode.utf8ValidateSlice(message)) return err;
     return .{ .text = try arena.print("db: {s}", .{message}), .failed = true };
@@ -615,8 +624,23 @@ fn select_messages(
     args: TranscriptArgs,
     through: i64,
 ) Error!Result {
+    for ([_]std.json.Value{ args.from, args.role, args.tool, args.grep }) |arg| switch (arg) {
+        .null, .bool, .integer, .float, .string => {},
+        .number_string, .array, .object => return .{ .text = ARGS_TYPES, .failed = true },
+    };
     const last = args.last != null;
-    const limit = row_limit(args.last orelse args.limit, 50);
+    const count = args.last orelse args.limit;
+    // `count` rows of at most `count + 1`: a fraction stays in the SQL LIMIT, which refuses it.
+    const limit: f64 = switch (count) {
+        .integer => |n| @floatFromInt(n),
+        .float => |x| x,
+        else => return error.BadArguments,
+    };
+    // A negative count takes every row up to the default; the result then says there are more.
+    const rows: usize = if (limit >= 0)
+        @intFromFloat(@min(@ceil(limit), ROWS_MAX))
+    else
+        QUERY_ROWS_DEFAULT;
     var statement = try connection.prepare(if (last)
         TRANSCRIPT_SQL ++ " ORDER BY n DESC LIMIT ?5"
     else
@@ -630,16 +654,26 @@ fn select_messages(
         .null => try statement.bind_int(1, 0),
         else => return error.BadArguments,
     }
-    try statement.bind_text(2, args.role);
-    try statement.bind_text(3, args.tool);
-    try statement.bind_text(4, args.grep);
-    try statement.bind_int(5, limit + 1);
+    const filters = [_]std.json.Value{ args.role, args.tool, args.grep };
+    for (filters, [_]u32{ 2, 3, 4 }) |arg, index| switch (arg) {
+        .null => try statement.bind_text(index, ""),
+        .bool => |yes| try statement.bind_int(index, @intFromBool(yes)),
+        .integer => |n| try statement.bind_int(index, n),
+        .float => |x| try statement.bind_float(index, x),
+        .string => |s| try statement.bind_text(index, s),
+        .number_string, .array, .object => unreachable,
+    };
+    switch (count) {
+        .integer => |n| try statement.bind_int(5, n +| 1),
+        .float => |x| try statement.bind_float(5, x + 1),
+        else => unreachable,
+    }
     try statement.bind_int(6, through);
     var items: std.ArrayList(Message) = .empty;
     var bytes: usize = 0;
-    var more = false;
-    while (try statement.step()) {
-        if (items.items.len == limit or bytes >= VALUE_BYTES_MAX) {
+    var more = limit < 0;
+    while (statement.step() catch |err| return sql_failure(connection, arena, err)) {
+        if (items.items.len == rows or bytes >= VALUE_BYTES_MAX) {
             more = true;
             break;
         }

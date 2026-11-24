@@ -1360,15 +1360,16 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
     }
     const named = try check_named(ev, helper, input, ev.builtin_lua);
-    if (helper == .transcript) try transcript_limit(ev, named);
+    if (helper == .transcript) try transcript_args(ev, named);
     return value.table_value(named);
 }
 
 /// transcript's row count is `last or limit`: a number or a numeric string, else the arithmetic
-/// error that `limit + 1` gives. A false last or limit is no value.
-fn transcript_limit(ev: *Eval, t: TableId) LuaFailure!void {
-    if (!value.truthy(get(ev, t, "last"))) try put(ev, t, "last", NIL);
-    if (!value.truthy(get(ev, t, "limit"))) try put(ev, t, "limit", NIL);
+/// error that `limit + 1` gives. A false field is no value.
+fn transcript_args(ev: *Eval, t: TableId) LuaFailure!void {
+    for ([_][]const u8{ "last", "limit", "from", "role", "tool", "grep" }) |key| {
+        if (!value.truthy(get(ev, t, key))) try put(ev, t, key, NIL);
+    }
     const key = if (get(ev, t, "last").kind == .nil) "limit" else "last";
     const given = get(ev, t, key);
     if (given.kind == .nil) return;

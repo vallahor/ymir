@@ -7436,6 +7436,51 @@ test "runner process: native worker wait failures name the worker tool" {
     try testing.expect(output.failed);
 }
 
+test "runner process: transcript refuses fractional limits and table filters with the db texts" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const path = try std.fs.path.join(rig.arena_state.allocator(), &.{ rig.base, "session.db" });
+    var conversation = try sqlite.Db.open(
+        try rig.arena_state.allocator().dupeSentinel(u8, path, 0),
+        .read_write_create,
+    );
+    try conversation.exec(
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        \\INSERT INTO agent_message VALUES (1, 11, '{"role":"user","content":"hello"}');
+    );
+    conversation.close();
+    rig.coordination.coordinator.session_db = path;
+    var output: [2]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&.{
+        \\for _, a in ipairs({{limit=10.5}, {last=2.5}, {limit=2.0}, {role=5}, {role=true},
+        \\  {tool={}},
+        \\  {grep=1}, {grep={"a"}}, {role="user", limit=1.5}, {grep=true}, {limit=-1.5},
+        \\  {last=0.5}, {limit=0}, {last=0}, {limit=-1}, {from={}}}) do
+        \\  local ok, e = pcall(function() return transcript(a) end)
+        \\  text(tostring(ok) .. " | " .. (type(e) == "table" and tostring(e.text) or tostring(e)))
+        \\end
+        ,
+        "text(transcript{role={}})",
+    }, &output);
+    const mismatch = "false | db: datatype mismatch\n";
+    const types = "false | db: args are strings, numbers or booleans\n";
+    const none = "true | (no messages match)\n";
+    const one = "true | #1 user: hello\n";
+    const expected = mismatch ++ mismatch ++ one ++ none ++ none ++ types ++ none ++ types ++
+        mismatch ++ none ++ mismatch ++ mismatch ++ none ++ none ++ none ++ types;
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output[0].text});
+    try testing.expectEqualStrings(expected[0 .. expected.len - 1], output[0].text);
+    try testing.expectStringStartsWith(
+        output[1].text,
+        "[tool error: db_query]\ndb: args are strings, numbers or booleans\n" ++
+            "summary: call 1 failed (line 1): db_query; 0 ok; 0 not run",
+    );
+    try testing.expect(output[1].failed);
+}
+
 test "runner process: native msg reads only the caller's unread mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

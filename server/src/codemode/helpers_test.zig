@@ -2617,6 +2617,12 @@ test "codemode helpers: gate, tests, headless and transcript take the reference 
             .text = "(no output)",
             .seen = "transcript {\"last\":5}",
         },
+        // A fraction and a table filter reach the db read, which refuses them.
+        .{
+            .source = "pcall(transcript, {limit=10.5, role={}, tool=false})",
+            .text = "(no output)",
+            .seen = "transcript {\"limit\":10.5,\"role\":[]}",
+        },
     };
     for (transcript_cases) |c| {
         var desk: Desk = .{ .arena = arena };
