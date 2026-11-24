@@ -1,130 +1,102 @@
 ---
 name: ymir-ui
-description: Rules and self-review for any change that draws pixels or cells in ymir (ui/ymui, ui/gui, ui/app, ui/tui, gallery, headless captures). Load it before you write UI code or send a capture. It lists the mistakes the user rejected again and again.
+description: >-
+  Load only for changes to GUI pixels or TUI cells: drawing in ui/ymui, ui/gui, ui/app or
+  ui/tui, or changes to what the gallery or captures draw. Do not load for server work
+  or for wire or client logic that does not change drawing.
 ---
 
-# ymir UI
+# Verify a drawing change
 
-Read this whole file before a UI change. Every rule here comes from a capture the user
-rejected. A capture that breaks one of these rules is wrong, even when the tests pass.
+Run these steps in order for each drawing change. A passing test does not replace a capture.
 
-## 1. Which reference decides
+## 1. Find the reference before you draw
 
-- **App screens** (`ui/app`, `ui/gui` app scenes): the reference app at
-  `a0301b53dc70712b2606e2fe7b269b9bcc62a378`. Read it only with
-  `git -C /Users/vallahor/projects/odin/ymir show a0301b53d:<path>`. Its geometry, spacing,
-  colours and behaviour win.
-- **Kit parts** (`ui/ymui`, gallery): `longbridge/gpui-kit` at `59d2accb` for behaviour
-  and states. Coverage map: `yw_88e22042139d1b59/kit-spec.md` §3b.
-- **User decisions win over both.** Current ones:
-  - Targino is the default theme.
-  - App Chat: Copy at the top right, shown only on hover or focus-within; code fence with no
-    border and no status row; the live label sweeps, appended text does not fade.
-  - Upload chip: three rows (icon + name + Remove; size and unit centred; full-width track),
-    the same inset on all four sides.
-  - Image attachment card: [thumbnail] + a column (name, then "W × H px" in the muted UI
-    font) with Remove [x] in the top-right corner; "Preview" centred below; nothing else.
-  - File attachment card: row 1 = [icon] gap [name] gap [x], sized from the content (no
-    fill, no empty space between them); row 2 = the status badge (e.g. Failed) centred. Same
-    inset on all four sides. A card never stretches to fill its cell.
-  - Success notice in Targino: mauve `#887589`. The global success token stays `#82af5f`.
-  - Notices: 24 logical px from the window edges, 16 px horizontal padding, at every anchor.
-  - Chat footer: 8 px between the time and the Copy icon; icon 14 pt. User message: time then
-    Copy. Reply: Copy then time.
-  - Command palette (Cmd+K): the reference geometry from `src/gui/app_palette.odin`. It opens
-    lower, below the tab bar, not on top of it. A search field with the reference placeholder
-    and a close x; section headers (Recent, Actions); 28-pt rows; shortcuts right-aligned.
-    Rejected: a palette pinned to the top edge with a "⌘K" prompt row and tight rows.
-  - Skills is its own popover, anchored on the footer "Skills (N)" chip: loaded skills with
-    Remove, "Available skills (N) >" submenu with Inject, "Manage skills...". Skills is not a
-    level or a list inside the palette; a palette action only opens that popover.
-- Cite the reference file and lines for each value you copy. If the reference has no value,
-  say so and use the nearest kit token; do not invent a pixel number.
+- Find the same widget and state. Follow the caller to the widget, then to the spacing,
+  size and theme tokens it uses. Note the source file, lines and token values.
+- For GUI app screens, set `ref` to the repository path in
+  `docs/parity/codemode-harness-policy.md:162`. Read the reference only with
+  `git -C "$ref" show a0301b53d:<path>`. Do not check it out.
+- For kit behavior and states, use `longbridge/gpui-kit` at `59d2accb`. For TUI drawing,
+  use the matching TUI reference scene. Record a missing match. Use the nearest existing
+  token if the reference has none. Do not guess a size.
+- Apply the latest user decisions first. Keep scene-specific values in the lane brief.
 
-## 2. Spacing: the mistakes that come back
+## 2. Use the same geometry for layout and drawing
 
-1. **Left margin.** Every text in a pane starts at least one character cell (GUI: one
-   `.md` token or more) from the pane edge: titles, content, line-number gutters, empty
-   hints, list rows, tab labels, toasts. Check the right edge too.
-2. **Equal padding.** A button, chip, pill or tab has the same left and right padding, from
-   one token. Its width is the measured label (or icon + gap + label) plus both paddings.
-   Never centre a label inside a box that was sized from a different string or font.
-   Do not stretch a button's hit target to the row width. Check a long and a short label,
-   both insets, at rest and on hover (case: Workers profile pills, Storage "Refresh sizes").
-3. **Vertical centre of the ink.** Centre the printed ink, not the font box. Use the ink
-   anchor (`command.InkAnchor`, `ctx.options.form_ink_alignment`) for text and
-   `ink_center` (`ui/gui/font.zig`) for icons. An icon next to text centres on the same
-   line. Accept within half a physical pixel at 1x and 2x.
-4. **Gap is not padding.** Use one gap token between siblings (`ui/ymui/metrics.zig`
-   `Space`), never a spacer child and never outer padding as a gap. Siblings in a row use the
-   same gap (tab content uses `.md`).
-5. **Vertical rhythm.** App gaps come from `ui/app/spacing.zig` (message 8, footer 14,
-   reply 4, run 8, tool row 2, notice 3, queue 12, worker row 24). Control heights come from
-   `ControlSize` (18, 22, 28, 32). No ad hoc numbers.
-6. **Hints under bars.** An empty-state hint or list below a tab bar or toolbar keeps a gap
-   from the bar and the pane inset on both sides.
-7. **Hit box = visible box.** A control's hit box matches its drawn box (or is larger,
-   centred). Remove/Close glyphs align with the trailing inset.
+- Use reference tokens for padding, sibling gaps and theme colors. Measure the content
+  that you draw to size its box. Do not use sibling gaps as box padding.
+- For an editable field, derive the content box from the frame and the padding. Use the
+  same text origin, line metrics and scroll offset for text, placeholder, caret and
+  selection. Clip those marks to the content box. Draw the focus ring at the frame edge
+  the reference uses, independently of the content clip.
+- Keep the reference status or selection glyph when the state changes. Change its color,
+  not its shape, unless the reference changes the glyph.
 
-## 3. Colour
+## 3. Capture the states that can fail
 
-- Take colours from the theme tokens of the reference theme; never hard-code a hex in a view.
-  A user-decided exception gets its own token (example: the notice success token).
-- **Contrast:** text at least 4.5:1 against what is under it, large text and icons at least
-  3:1. Compute it and report it when you change a colour.
-- **Filled semantic variants** (danger, success, warning): the reference uses the semantic
-  colour as ink on a 20% / 30% / 40% tint for rest / hover / press. Never light ink on a
-  light or saturated fill (the old danger button was 1.28:1).
-- Disabled is faint but readable; loading keeps the rest colour.
-- When the user dislikes a colour, do not guess: show two or three options from the theme
-  palette in one capture, with hex values, and commit nothing until the user chooses.
+- Use Targino by default. Capture GUI at s1 (1x) and s2 (2x). For TUI, capture the cell
+  grid at normal and narrow widths. Also check narrow GUI widths if layout can change.
+- Capture the whole view and a crop of each changed region. Use short and long content
+  and each applicable state, including hover, press, keyboard focus, disabled, loading
+  and selected. Use the same content, state, viewport and scale in the reference capture.
+- For fields, capture two stacked controls. Show the empty placeholder, then typed text
+  with the caret visible at the start and end. Select text at the clip edges. Include
+  horizontal overflow for a single line and vertical overflow for multiple lines.
+  Move focus to the other field. Test every field height that the change affects.
 
-## 4. Self-review before you send a capture
+## 4. Measure the capture
 
-**ALWAYS, before any capture is sent (user rule):** measure, on the PNG, the four insets of
-every card, chip, button and pane you changed: left, right, top and bottom, from the box edge
-to the first and last ink (thumbnail, icon, glyph, text), not to the layout box. Left must
-equal right and top must equal bottom within 1 physical px, at s1 and s2. Put the numbers in
-the report. For a text label, the vertical ink is the cap top to the baseline: descenders
-(g, p, y) do not count, so rows with and without descenders keep one baseline. Never
-centre each string on its own painted ink. Case: image attachment card, thumbnail inset smaller than the space right of
-the Remove x.
+- Zoom in without smoothing. For each changed box, measure L/R/T/B from the drawn edges
+  to the first and last ink. Use physical pixels from the PNG at s1 and s2, or TUI cells.
+  Report all four numbers. Do not substitute layout values. For vertical label insets,
+  measure cap top to baseline. Do not recenter each string by its descenders.
+- Measure the same edges in the reference. For symmetric content, L and R must match,
+  and T and B must match, within 1 physical px (exact in cells). For aligned content,
+  compare with the reference. Do not count unused text width as trailing padding: use
+  an overflow case to find the clip edge and verify the trailing inset.
+- For fields, record the frame and content box edges (x0, y0, x1, y1). Measure the
+  placeholder and typed text insets separately. Measure the caret x, top and bottom,
+  the selection bounds and the focus ring offsets at each scale. Use a draw dump to locate
+  an invisible clip edge, then confirm it with overflow in the capture.
+- Check the failure list below. Add a test for each affected geometry rule. Assert on the
+  rendered cells or draw geometry, not the layout input. Include a case that rejects the
+  bad result, such as a zero inset or a caret that crosses the clip edge.
 
-Do this on your own capture, zoomed, before you report it:
+## 5. Compare and report before sending a capture
 
-- [ ] Each text: left margin, equal side padding, ink centred vertically, no clipping.
-- [ ] Each icon: centred on its text line, same size as its siblings, not tofu.
-- [ ] Gaps between siblings are equal and come from one token.
-- [ ] States: rest, hover, pressed, focus ring, disabled, loading, selected.
-- [ ] Both densities (s1 1400 x 900, s2 2800 x 1800) and narrow 820 x 700.
-- [ ] Long and short labels: ellipsis keeps the trailing accessory and its hit box.
-- [ ] Contrast of every new or changed colour.
-- [ ] The whole page and a crop of the region; the crop alone hides double insets.
-- [ ] Compared with the reference scene (crop of the same state), not only with your last
-      capture.
+- Put candidate and reference captures side by side at each scale. Compare the whole
+  view and the same state crops. Fix a mismatch and repeat the checks.
+- In the report, give the reference file and line citations with the tokens, and the
+  absolute paths to both captures at each scale. For each widget and state, give the
+  measured and expected L/R/T/B and the result. For fields, include the frame and content
+  edges, caret and selection bounds, and focus ring offsets. Include the side-by-side
+  comparison. If a previous capture pair exists, report changed pixels and the largest
+  channel difference with zero tolerance.
+- Do not send a capture for review if a check fails or proof is missing. Report what
+  blocks the check, including a missing reference capture, instead of claiming parity.
+- Keep new captures pending. Never re-record a golden or baseline without user approval
+  of that exact PNG. After approval, commit only the approved PNG bytes and verify with
+  `cmp`. Do not edit `docs/parity/visual`.
 
-If one item fails, fix it before you report. Say which items you checked.
+## Look for these failures in the capture
 
-## 5. Tests
+- **Field text or caret on the frame (Name and Notes):** compare the border-to-text and
+  border-to-placeholder distances with the reference. At line start, the caret must sit
+  at the padded insertion point, not on the first glyph. Reject a caret or selection that
+  leaves the content box or reaches the next field. Check that only the focused field
+  has a caret and that its ring follows the reference frame without moving the text.
+- **Missing or doubled insets:** measure pane text, row fills and card actions from the
+  enclosing edge. Check both sides in the full view. Measure the top and trailing inset
+  of a card action. Reject text that touches a border or a hint that touches its bar.
+- **Uneven gaps or stretched controls:** measure between every pair of siblings, including
+  a field and its counter, and a tag label and its Remove icon. Check the button or chip
+  with both label lengths. Hover at its visible edge and beyond it to check the hit area.
+- **Misaligned ink or lost icons:** compare text and icon center lines in the crop.
+  Check that a long label clips or uses an ellipsis without hiding its trailing action.
+- **Wrong state glyph or unreadable ink:** compare state crops for glyph changes. For a
+  color change, report the actual ink-to-fill contrast: at least 4.5:1 for text or 3:1
+  for large text and icons. Do not judge contrast from the theme token alone.
 
-- A receiver test measures the rendered result (glyph quads, draw rectangles) at 1x and 2x:
-  four insets, gaps, ink centre, hit box. Not the layout input, not a global percentage of
-  changed pixels.
-- One assertion per rule the change touches, including the negative case (a missing inset
-  must fail).
-- A failing test is a code bug until shown otherwise; fix the code, not the test.
-
-## 6. Captures and goldens
-
-- Targino, s1 and s2, absolute paths in the report, tolerance-0 diff against the previous
-  pair (changed pixels and largest channel difference).
-- New or changed captures stay pending until the user approves them in a batch. Do not wait
-  for the approval to go on with other work.
-- Never replace a golden or a baseline without the user's approval of that exact PNG. After
-  approval, commit the approved bytes only (PNG-only commit, `cmp` equal).
-- Never edit `docs/parity/visual`.
-
-## 7. Add to this file
-
-When the user rejects a capture, add the rule (with the case) to section 2, 3 or 1 in the
-same lane, so the next lane does not repeat it.
+When the user rejects a capture, add or improve the check that would have found the error.
+Keep the scene details in the lane brief.
