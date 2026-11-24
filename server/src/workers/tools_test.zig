@@ -587,8 +587,25 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try testing.expectEqualStrings("because", reply.text);
     const waited = try rig.go("return tools.wait({ids={\"yw_a\"}}, {structured=true}).wait.kind");
     try testing.expectEqualStrings("worker", waited.text);
+    const request = try requests.send(rig.db, testing.allocator, "yw_x", .{ .kind = .cancel }, 1);
+    _ = try db_module.mail_send(rig.db, .{
+        .sender = requests.HOST,
+        .recipient = "yw_x",
+        .text = "scheduler reply",
+        .reply_to = request,
+    }, 2);
+    _ = try db_module.mail_send(rig.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = "yw_x",
+        .text = "worker completed",
+    }, 3);
     const rows = try rig.go("return tools.query{from=\"mail\"}");
-    try testing.expect(std.mem.find(u8, rows.text, "2 rows") != null);
+    try testing.expect(std.mem.find(u8, rows.text, "3 rows") != null);
+    try testing.expect(std.mem.find(u8, rows.text, "because") != null);
+    try testing.expect(std.mem.find(u8, rows.text, "why?") != null);
+    try testing.expect(std.mem.find(u8, rows.text, "worker completed") != null);
+    const internal = try rig.go("return tools.query{from='mail', where={sender='host'}}");
+    try testing.expect(std.mem.find(u8, internal.text, "0 rows") != null);
     const bad = try rig.go("return tools.query({from=\"unknown\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
 }
