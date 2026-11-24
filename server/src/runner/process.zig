@@ -5570,7 +5570,6 @@ test "runner process: the next provider request gets the crash resume text" {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
-    const fake = @import("../providers/fake.zig");
     const Actor = @import("../workers/actor.zig");
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -5588,7 +5587,51 @@ test "runner process: the next provider request gets the crash resume text" {
     try actor.receive(.{ .admit = run_row }, 1_000, &effects);
     effects = .{};
     try actor.receive(.{ .exited = .{ .run = 0, .code = 7 } }, 1_001, &effects);
-    const resume_prompt = try worker_prompt(arena, root, actor.get(0).*);
+    try expect_resume_request(arena, root, actor.get(0).*, "You were interrupted (your " ++
+        "process stopped). Go on with the task from where you were; do not redo finished steps.");
+}
+
+// A turn that ends without report{} while one is expected: the next provider call is the nudge.
+test "runner process: the next provider request gets the report nudge" {
+    const testing = std.testing;
+    const io = testing.io;
+    const Actor = @import("../workers/actor.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var actor: Actor = .init(arena, .{});
+    defer actor.deinit();
+    var effects: Actor.Effects = .{};
+    var run_row: WorkerRun = .{};
+    try run_row.set(arena, "id", "yw_1");
+    try run_row.set(arena, "task", "fix it, then report{}");
+    try actor.receive(.{ .admit = run_row }, 1_000, &effects);
+    effects = .{};
+    const ended: Actor.Msg = .{ .turn_ended = .{ .run = 0, .end = .{ .done = "fixed" } } };
+    try actor.receive(ended, 1_001, &effects);
+    try expect_resume_request(arena, root, actor.get(0).*, "[ymir report] Your turn ended " ++
+        "without report{}. Call report{status, summary, checks} in codemode now (status " ++
+        "\"pass\", \"issues\" or \"blocked\"; a pass needs its checks with their exits, unless " ++
+        "the run changed no files). Do not redo the work. Then end your turn with a short " ++
+        "final answer.");
+}
+
+/// The prompt of `run`'s next start goes to a fake provider: its last user message is
+/// `expected`.
+fn expect_resume_request(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    worker_run: WorkerRun,
+    expected: []const u8,
+) !void {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    const fake = @import("../providers/fake.zig");
+    const resume_prompt = try worker_prompt(arena, root, worker_run);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
     var provider = try fake.Server.init(io, 0, &replies);
@@ -5630,11 +5673,7 @@ test "runner process: the next provider request gets the crash resume text" {
     const request = try codec.decode(Request, arena, provider.bodies.items[0], null);
     const message = request.messages[request.messages.len - 1];
     try testing.expectEqualStrings("user", message.role);
-    try testing.expectEqualStrings(
-        "You were interrupted (your process stopped). " ++
-            "Go on with the task from where you were; do not redo finished steps.",
-        message.content,
-    );
+    try testing.expectEqualStrings(expected, message.content);
 }
 
 test "runner process: first request gets receiver git; resumed request gets the interrupted command and its output" {
