@@ -49,6 +49,7 @@ const RAW_PAGE_BUFFER_BYTES: usize = 64 << 10;
 pub const BINARY_PROBE: usize = 8192;
 /// The most files one grep or find walks.
 pub const WALK_FILES_MAX: u32 = 50_000;
+const LIBRARY_LS_ENTRIES_MAX: u32 = 4000;
 /// The longest one grep or find runs; at the limit it fails and says so.
 pub const SEARCH_MS_MAX: u64 = 120_000;
 /// The most folders one walk opens.
@@ -2087,7 +2088,7 @@ pub fn ls(
     var total: u64 = 0;
     var iterator = dir.iterate();
     const scan_limit: u64 = if (context.library_root != null)
-        WALK_FILES_MAX
+        LIBRARY_LS_ENTRIES_MAX
     else
         std.math.maxInt(u64);
     while (total < scan_limit) {
@@ -2113,8 +2114,15 @@ pub fn ls(
     }
     std.mem.sort(model_text.Entry, entries.items, {}, entry_less_than);
     const shown = entries.items[0..@min(entries.items.len, limit)];
+    const capped = total == scan_limit and context.library_root != null and
+        (iterator.next(context.io) catch |err| walk_end(err)) != null;
     var out: Io.Writer.Allocating = .init(arena);
-    model_text.ls(&out.writer, arena, shown, total) catch return error.OutOfMemory;
+    if (capped) out.writer.print(
+        "shown: {d} of at least {d} entries (scan limit reached)\n",
+        .{ shown.len, total + 1 },
+    ) catch return error.OutOfMemory;
+    model_text.ls(&out.writer, arena, shown, if (capped) shown.len else total) catch
+        return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
         const Item = struct { name: []const u8, folder: bool };
@@ -2122,7 +2130,7 @@ pub fn ls(
         for (shown, items) |entry, *item| item.* = .{ .name = entry.name, .folder = entry.folder };
         details = try json(
             arena,
-            .{ .entries = items, .total = total, .truncated = shown.len < total },
+            .{ .entries = items, .total = total, .truncated = capped or shown.len < total },
         );
     }
     return .{ .text = out.written(), .details_json = details };

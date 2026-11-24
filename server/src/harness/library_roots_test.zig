@@ -273,6 +273,31 @@ test "library roots: site packages, dependencies, settings and bash supply roots
     );
 }
 
+test "library roots: glob and listing stop at an aggregate entry limit" {
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"globbed\":{\"glob\":[\"../lib/*/*/root\"]},\"known\":\"../lib\"}}");
+    try fixture.put("lib/branch/leaf/root/answer.txt", "answer\n");
+    const before = fixture.call(.read, "{\"path\":\"globbed:answer.txt\",\"raw\":true}");
+    try testing.expect(!before.failed);
+    try testing.expectEqualStrings("answer\n", before.text);
+    for (0..4000) |index| {
+        var buffer: [32]u8 = undefined;
+        const path = try std.mem.print(&buffer, "lib/empty-{d}", .{index});
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "" });
+    }
+    // Change the source stamp to make the same receiver discover the roots again.
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"globbed\":{\"glob\":[\"../lib/*/*/root\"]},\"known\":\"../lib\"}}\n");
+    const after = fixture.call(.read, "{\"path\":\"globbed:answer.txt\",\"raw\":true}");
+    try testing.expect(after.failed);
+    try has(after.text, "no library root \"globbed\" here");
+    const list = fixture.call(.ls, "{\"path\":\"known:\",\"limit\":1}");
+    try testing.expect(!list.failed);
+    try has(list.text, "shown: 1 of at least 4001 entries (scan limit reached)\n");
+    try has(list.details_json, "\"total\":4000,\"truncated\":true");
+}
+
 test "library roots: a built-in root and the current folder have exact list bytes" {
     var fixture: Fixture = undefined;
     try fixture.init(false);
