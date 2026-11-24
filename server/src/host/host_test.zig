@@ -568,6 +568,34 @@ test "host context/compact saves a completed fold before the reply" {
 }
 
 test "host workers: an omitted model uses the parent's model at the provider and in stats" {
+    try expect_worker_model(.session_file);
+}
+
+test "host workers: tools.worker_start inherits the one-shot model override" {
+    try expect_worker_model(.one_shot);
+}
+
+const WorkerModelInput = enum { session_file, one_shot };
+
+const WorkerModelError = @import("safe_root").Error || project.Error || paths.Error ||
+    session_module.OpenError || @import("../store/store.zig").OpenError ||
+    @import("../workers/db.zig").Error || @import("../providers/fake.zig").Server.ServeError ||
+    std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError || std.Io.Dir.ReadFileAllocError ||
+    std.Io.Dir.RealPathFileAllocError || std.Io.net.Ip4Address.ParseError ||
+    std.Io.net.IpAddress.ListenError || std.Thread.SpawnError || std.Io.ConcurrentError ||
+    unix_socket.ConnectError || std.json.ParseError(std.json.Scanner) ||
+    error{
+        SkipZigTest,
+        TestExpectedEqual,
+        TestUnexpectedResult,
+        Timeout,
+        Closed,
+        NotFound,
+        NoResult,
+        NoSpaceLeft,
+    };
+
+fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
     if (exe.len == 0) return error.SkipZigTest;
@@ -590,6 +618,16 @@ test "host workers: an omitted model uses the parent's model at the provider and
         listen_dir, home, state, temp, stats_path,
     } });
     for ([_][]const u8{ home, state, temp }) |path| try std.Io.Dir.cwd().createDirPath(io, path);
+    if (input == .one_shot) {
+        const git = @import("../workers/risk_review.zig").git;
+        const config = try git(arena, io, root, &.{ "config", "core.hooksPath", "/dev/null" });
+        try testing.expect(config != null);
+        const commit = try git(arena, io, root, &.{
+            "-c",     "user.name=test", "-c",            "user.email=t@t",
+            "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
+        });
+        try testing.expect(commit != null);
+    }
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
     const parent_db = try session_module.db_path(arena, root, SESSION);
@@ -600,7 +638,10 @@ test "host workers: an omitted model uses the parent's model at the provider and
     const parent_folder = std.fs.path.dirname(parent_db).?;
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{parent_folder}),
-        .data = "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
+        .data = switch (input) {
+            .session_file => "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
+            .one_shot => "{\"thinking\":\"high\"}",
+        },
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{state}),
@@ -613,8 +654,20 @@ test "host workers: an omitted model uses the parent's model at the provider and
         \\    scout_skip='No files are needed', worktree=false}
         \\return wait{ids={worker.run}, seconds=15}
     ;
+    const direct_script =
+        \\local started = tools.worker_start{task='Check the receiver', name='Receiver check',
+        \\    scout_skip='No files are needed', worktree=true}
+        \\return wait{ids={assert(started:match('yw_%x+'))}, seconds=15}
+    ;
     const replies = [_]fake.Reply{
-        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{
+            .tool = switch (input) {
+                .session_file => script,
+                .one_shot => direct_script,
+            },
+            .tool_name = "codemode",
+            .tool_arg = "code",
+        } },
         .{ .script = .{ .text = "Worker finished" } },
         .{ .script = .{ .text = "Parent finished" } },
     };
@@ -624,7 +677,7 @@ test "host workers: an omitted model uses the parent's model at the provider and
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url: [64]u8 = undefined;
     const endpoint = provider.url(&url);
-    const env: []const []const u8 = &.{
+    const base_env: []const []const u8 = &.{
         try arena.print("HOME={s}", .{home}),
         try arena.print("TMPDIR={s}", .{temp}),
         try arena.print("YMIR_STATE_DIR={s}", .{state}),
@@ -635,12 +688,15 @@ test "host workers: an omitted model uses the parent's model at the provider and
         try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
         "YMIR_PROVIDER_LOOPBACK_KEY=receiver-key",
         "YMIR_PROVIDER_LOOPBACK_MODELS=m-variant",
-        "YMIR_MODEL=fake/m-default",
         "YMIR_WORKERS={\"worker\":{\"thinking\":\"high\"}}",
         "YMIR_KEEPWARM=0",
-        "YMIR_TOOLS=all",
         "PATH=/usr/bin:/bin",
     };
+    const extra_env: []const []const u8 = switch (input) {
+        .session_file => &.{ "YMIR_TOOLS=all", "YMIR_MODEL=fake/m-default" },
+        .one_shot => &.{"YMIR_TOOLS=codemode"},
+    };
+    const env = try std.mem.concat(arena, []const u8, &.{ base_env, extra_env });
     var starter: @import("runners.zig").ProcessStarter = .{
         .exe = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
         .log_dir = root,
@@ -678,8 +734,16 @@ test "host workers: an omitted model uses the parent's model at the provider and
     var buffer: [1024]u8 = undefined;
     _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}"));
-    _ = try result_of(try send_request(&client, &buffer, 3, "turn/start", "{\"session\":\"s_1\",\"input\":{\"text\":\"Start the receiver check\"}}"));
+    const subscribe_params = "{\"session\":\"s_1\",\"snapshot\":\"none\"}";
+    _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", subscribe_params));
+    if (input == .one_shot) {
+        // The one-shot client writes --model to the new session over this route.
+        const model_params = "{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\"," ++
+            "\"value\":\"loopback/m-variant\"}";
+        _ = try result_of(try send_request(&client, &buffer, 3, "settings/write", model_params));
+    }
+    const start_params = "{\"session\":\"s_1\",\"input\":{\"text\":\"Start the receiver check\"}}";
+    _ = try result_of(try send_request(&client, &buffer, 4, "turn/start", start_params));
     _ = try client.expect("\"type\":\"turn.completed\"");
     try serving.await(io);
     host.request_stop();
@@ -703,6 +767,8 @@ test "host workers: an omitted model uses the parent's model at the provider and
     defer db.close();
     const runs = try @import("../workers/db.zig").run_load(db, arena, false);
     try testing.expectEqual(1, runs.len);
+    try testing.expectEqualStrings("loopback/m-variant", runs[0].model);
+    if (input == .one_shot) try testing.expect(runs[0].worktree);
     const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
     const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     try expect_worker_model_stats(arena, stats_path, parent_db, worker_db);

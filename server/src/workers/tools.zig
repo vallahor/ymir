@@ -208,6 +208,9 @@ pub const Control = struct {
     request_fn: *const fn (context: *anyopaque, arena: Allocator, request: requests
         .Request) RequestError!requests.Reply,
 
+    /// The active parent model, used only when a worker start does not name one.
+    start_model_fn: ?*const fn (*anyopaque, Allocator) Allocator.Error![]const u8 = null,
+
     /// Sleeps until a ring or `timeout_ms`; a blocking tool (consult) reads its rows again
     /// after it. Null: no blocking tools here.
     wait_fn: ?*const fn (context: *anyopaque, timeout_ms: i64) void = null,
@@ -216,6 +219,16 @@ pub const Control = struct {
     /// `context=full`). Null: the caller's context is not here.
     seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) SeedError!void =
         null,
+
+    fn start_model(
+        control: Control,
+        arena: Allocator,
+        explicit: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (explicit.len > 0) return explicit;
+        const get = control.start_model_fn orelse return "";
+        return get(control.context, arena);
+    }
 
     fn request(
         control: Control,
@@ -593,7 +606,7 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         .task = args.task,
         .lessons = args.lessons,
         .scout_seed = scout.text,
-        .model = args.model,
+        .model = try coordinator.control.start_model(arena, args.model),
         .thinking = @import("run.zig").Thinking.from(thinking),
         .thinking_from = if (explicit != null) .worker_start else if (thinking != null)
             .workers
