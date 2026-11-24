@@ -37,9 +37,10 @@ pub const Preview = struct {
     alt: []const u8 = "",
 };
 
-/// Optional non-interactive content, in a clipped slot two text lines high.
+/// Optional non-interactive content. The slot fits its contents up to two text lines.
 pub const Content = struct {
     draw: *const fn (*context.Context, ContentState) context.Error!void,
+    align_x: element.Align = .start,
 };
 
 pub const ContentState = struct {
@@ -94,6 +95,7 @@ pub fn attachment(
     defer element.box_end(ctx);
     var result = try header(ctx, name, options, id);
     if (upload_rows(options)) try upload_metadata(ctx, options);
+    if (failed_card(options)) try failed_status(ctx, options);
     if (options.content) |content| try draw_content(ctx, content, options);
     if (options.state == .uploading) {
         try progress.progress_bar(ctx, @src(), options.state.uploading, .{
@@ -116,6 +118,15 @@ fn upload_rows(options: AttachmentOptions) bool {
     return options.axis == .row and options.state == .uploading;
 }
 
+fn failed_card(options: AttachmentOptions) bool {
+    return options.variant == .card and options.axis == .row and options.state == .failed;
+}
+
+fn media_card(options: AttachmentOptions) bool {
+    if (options.variant != .card or options.axis != .row) return false;
+    return options.preview != null or options.kind == .image;
+}
+
 fn header(
     ctx: *context.Context,
     name: []const u8,
@@ -125,7 +136,7 @@ fn header(
     _ = try element.box_begin(ctx, @src(), .{
         .width = .grow,
         .gap = .sm,
-        .align_y = if (upload_rows(options)) .center else .start,
+        .align_y = if (upload_rows(options) or failed_card(options)) .center else .start,
     });
     defer element.box_end(ctx);
     try media_and_details(ctx, name, options, id);
@@ -142,7 +153,10 @@ fn header(
         result.removed = try component.icon_button(ctx, @src(), .close, .{
             .tag = "attachment_remove",
             .accessible_label = "Remove attachment",
-            .align_x = if (upload_rows(options)) .end else .center,
+            .align_x = if (upload_rows(options) or media_card(options) or failed_card(options))
+                .end
+            else
+                .center,
             .disabled = options.disabled,
             .tab_index = options.tab_index,
         });
@@ -211,8 +225,9 @@ fn draw_content(
     _ = try element.box_begin(ctx, @src(), .{
         .tag = "attachment_content",
         .width = .grow,
-        .height = .{ .fixed = ctx.metrics.line * 2 },
+        .height_max = ctx.metrics.line * 2,
         .direction = .column,
+        .align_x = content.align_x,
         .clip_x = true,
         .clip_y = true,
     });
@@ -264,7 +279,13 @@ fn details(
     color: command.ColorToken,
     id: @import("id.zig").Id,
 ) context.Error!void {
-    _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .xs });
+    const centered = failed_card(options) and !media_card(options);
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = if (centered) .grow else .fit,
+        .align_x = if (centered) .center else .start,
+        .direction = .column,
+        .gap = if (media_card(options)) .none else .xs,
+    });
     defer element.box_end(ctx);
     try file_name(ctx, name, options, id);
     if (options.size) |size| {
@@ -277,16 +298,28 @@ fn details(
         });
     }
     if (options.description.len != 0) _ = try element.label(ctx, @src(), options.description, .{
-        .color = color,
-        .role = .small,
+        // Body ink stays quieter than the strong file name and reads on the card surface.
+        .color = if (media_card(options) and !options.disabled) .text else color,
+        .role = if (media_card(options)) .ui else .small,
         .wrap = .none,
     });
     switch (options.state) {
         .done, .uploading => {},
         .pending => try badge.badge(ctx, @src(), "Pending", .{ .disabled = options.disabled }),
-        .failed => try badge.badge(ctx, @src(), "Failed", .{
-            .tone = .danger,
-            .disabled = options.disabled,
-        }),
+        .failed => if (!failed_card(options)) try failed_badge(ctx, options),
     }
+}
+
+fn failed_status(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
+    _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .align_x = .center });
+    defer element.box_end(ctx);
+    try failed_badge(ctx, options);
+}
+
+fn failed_badge(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
+    try badge.badge(ctx, @src(), "Failed", .{
+        .tag = "attachment_failed",
+        .tone = .danger,
+        .disabled = options.disabled,
+    });
 }

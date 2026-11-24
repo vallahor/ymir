@@ -1738,7 +1738,9 @@ fn image_attachments(kit: *const GalleryKit, ctx: *Context) Error!void {
     _ = try component.row_begin(ctx, @src(), .{ .gap = .md });
     defer component.row_end(ctx);
     _ = try attachments.attachment(ctx, @src(), "color-bands.png", .{
+        .tag = "image_attachment",
         .kind = .image,
+        .description = "120 × 60 px",
         .variant = .card,
         .width = .{ .fixed = 12 * ctx.metrics.line },
         .openable = true,
@@ -1748,11 +1750,14 @@ fn image_attachments(kit: *const GalleryKit, ctx: *Context) Error!void {
             .source_size = kit.image_size,
             .alt = "Color bands",
         } else null,
-        .content = .{ .draw = attachment_caption },
+        .content = .{ .draw = attachment_caption, .align_x = .center },
     });
     _ = try attachments.attachment(ctx, @src(), "notes.txt", .{
+        .tag = "failed_attachment",
         .state = .failed,
-        .retryable = true,
+        .variant = .card,
+        .width = .{ .fixed = 9 * ctx.metrics.line },
+        .removable = true,
     });
     _ = try attachments.attachment(ctx, @src(), "recording.wav", .{
         .kind = .audio,
@@ -1767,7 +1772,6 @@ fn attachment_caption(ctx: *Context, state: attachments.ContentState) Error!void
         .color = state.color,
         .mods = .{ .bold = true },
     });
-    _ = try element.label(ctx, @src(), "120 × 60 px", .{ .role = .mono, .color = state.color });
 }
 
 fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {

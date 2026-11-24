@@ -16,18 +16,24 @@ const Screen = struct {
     variant: attachment.Variant = .chip,
     preview: ?attachment.Preview = null,
     content: ?attachment.Content = null,
+    description: []const u8 = "",
+    size: ?u64 = 1024,
+    width: element.Sizing = .fit,
+    retryable: bool = true,
 
     pub fn run(screen: Screen, ctx: *context.Context) context.Error!void {
         screen.result.* = try attachment.attachment(ctx, @src(), "a.txt", .{
             .tag = "file",
-            .size = 1024,
+            .size = screen.size,
+            .description = screen.description,
+            .width = screen.width,
             .state = screen.state,
             .variant = screen.variant,
             .preview = screen.preview,
             .content = screen.content,
             .openable = screen.interactive,
             .removable = screen.interactive,
-            .retryable = screen.interactive,
+            .retryable = screen.interactive and screen.retryable,
             .disabled = screen.disabled,
         });
     }
@@ -148,6 +154,12 @@ fn content(ctx: *context.Context, state: attachment.ContentState) context.Error!
     _ = try element.label(ctx, @src(), "Annotated", .{ .color = color, .wrap = .none });
 }
 
+fn overfull_content(ctx: *context.Context, state: attachment.ContentState) context.Error!void {
+    try content(ctx, state);
+    _ = try element.box_begin(ctx, @src(), .{ .height = .{ .fixed = 3 * ctx.metrics.line } });
+    element.box_end(ctx);
+}
+
 test "ymui attachment: a preview crops in pixels and falls back to the file icon in cells" {
     const modes = [_]metrics.Metrics{
         .cells(48, 16),
@@ -163,7 +175,7 @@ test "ymui attachment: a preview crops in pixels and falls back to the file icon
         const screen: Screen = .{
             .result = &result,
             .preview = PREVIEW,
-            .content = .{ .draw = content },
+            .content = .{ .draw = overfull_content },
             .state = .failed,
         };
         _ = try setup.settle(ctx, screen);
@@ -212,6 +224,7 @@ test "ymui attachment: rich cards keep independent pointer actions" {
         .result = &result,
         .interactive = true,
         .state = .failed,
+        .variant = .card,
         .preview = PREVIEW,
         .content = .{ .draw = content },
     };
@@ -230,4 +243,122 @@ test "ymui attachment: rich cards keep independent pointer actions" {
     try setup.click_tag(ctx, "attachment_preview");
     _ = try setup.settle(ctx, screen);
     try std.testing.expectEqual(attachment.Result{}, result);
+}
+
+test "ymui attachment: media card centers the header and ends after one caption line" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const logical: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var result: attachment.Result = .{};
+        const screen: Screen = .{
+            .result = &result,
+            .variant = .card,
+            .width = .{ .fixed = 12 * logical.line },
+            .size = null,
+            .description = "120 × 60 px",
+            .preview = PREVIEW,
+            .content = .{ .draw = content, .align_x = .center },
+            .interactive = true,
+        };
+        const frame = try renderer.run_frame(ctx, &setup, screen);
+        const card = ctx.box_of(ctx.find_tag("file").?).?;
+        const preview = ctx.box_of(ctx.find_tag("attachment_preview").?).?;
+        const remove = ctx.box_of(ctx.find_tag("attachment_remove").?).?;
+        const slot = ctx.box_of(ctx.find_tag("attachment_content").?).?;
+        const title = try text_box(frame, "a.txt", .strong, .ui);
+        const dimensions = try text_box(frame, "120 × 60 px", .text, .ui);
+        const caption = try text_box(frame, "Annotated", .text, .ui);
+        const inset = ctx.metrics.gap(.md);
+        try std.testing.expectEqual(inset, preview.x - card.x);
+        try std.testing.expectEqual(inset, preview.y - card.y);
+        try std.testing.expectEqual(inset, remove.y - card.y);
+        try std.testing.expectEqual(inset, right(card) - right(remove));
+        try std.testing.expectEqual(inset, bottom(card) - bottom(slot));
+        try std.testing.expectEqual(right(preview) + ctx.metrics.gap(.sm), title.x);
+        try std.testing.expectEqual(title.x, dimensions.x);
+        try std.testing.expectEqual(bottom(title), dimensions.y);
+        const details_center = (title.y + bottom(dimensions)) / 2;
+        try std.testing.expectApproxEqAbs(preview.center().y, details_center, 0.5);
+        try std.testing.expectApproxEqAbs(card.center().x, caption.center().x, 0.5);
+        try std.testing.expectEqual(caption.height, slot.height);
+        try std.testing.expectEqual(ctx.metrics.gap(.sm), slot.y - bottom(preview));
+    }
+}
+
+test "ymui attachment: failed card centers the name and badge and shows only Remove" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const logical: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var setup: Testing = .init(gpa, logical.with_density(density));
+        defer setup.deinit();
+        var result: attachment.Result = .{};
+        const screen: Screen = .{
+            .result = &result,
+            .variant = .card,
+            .state = .failed,
+            .width = .{ .fixed = 9 * logical.line },
+            .size = null,
+            .interactive = true,
+            .retryable = false,
+        };
+        const frame = try renderer.run_frame(ctx, &setup, screen);
+        const card = ctx.box_of(ctx.find_tag("file").?).?;
+        const remove = ctx.box_of(ctx.find_tag("attachment_remove").?).?;
+        const badge = ctx.box_of(ctx.find_tag("attachment_failed").?).?;
+        const icon = try text_box(frame, command.Icon.file.glyph(), .muted, .ui);
+        const title = try text_box(frame, "a.txt", .strong, .ui);
+        const close = try icon_box(frame, .close);
+        const inset = ctx.metrics.gap(.md);
+        try std.testing.expectEqual(null, ctx.find_tag("attachment_retry"));
+        try std.testing.expectEqual(inset, icon.x - card.x);
+        try std.testing.expectEqual(inset, remove.y - card.y);
+        try std.testing.expectEqual(inset, right(card) - right(remove));
+        try std.testing.expectEqual(inset, bottom(card) - bottom(badge));
+        try std.testing.expectEqual(ctx.metrics.gap(.sm), badge.y - bottom(remove));
+        try std.testing.expectApproxEqAbs((right(icon) + remove.x) / 2, title.center().x, 0.5);
+        try std.testing.expectApproxEqAbs(remove.center().y, title.center().y, 0.5);
+        try std.testing.expectApproxEqAbs(remove.center().y, icon.center().y, 0.5);
+        try std.testing.expectApproxEqAbs(card.center().x, badge.center().x, 0.5);
+        try std.testing.expect(remove.contains(close.center()));
+        try setup.click_tag(ctx, "attachment_remove");
+        _ = try setup.settle(ctx, screen);
+        try std.testing.expectEqual(attachment.Result{ .removed = true }, result);
+    }
+}
+
+fn icon_box(frame: command.Frame, icon: command.Icon) !metrics.Rect {
+    for (frame.commands) |item| {
+        const data = frame.user_data(&item) orelse continue;
+        if (item.kind == .text and data.icon == icon) return item.box;
+    }
+    return error.IconNotFound;
+}
+
+fn right(box: metrics.Rect) f32 {
+    return box.x + box.width;
+}
+
+fn bottom(box: metrics.Rect) f32 {
+    return box.y + box.height;
+}
+
+fn text_box(
+    frame: command.Frame,
+    label: []const u8,
+    color: command.ColorToken,
+    role: metrics.TextRole,
+) !metrics.Rect {
+    for (frame.commands) |item| {
+        if (item.kind != .text) continue;
+        if (!std.mem.eql(u8, label, frame.bytes(item.kind.text.text))) continue;
+        const data = frame.user_data(&item) orelse continue;
+        try std.testing.expectEqual(color, data.color);
+        try std.testing.expectEqual(role, data.role);
+        return item.box;
+    }
+    return error.LabelNotFound;
 }
