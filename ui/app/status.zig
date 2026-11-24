@@ -17,9 +17,7 @@ const markdown = @import("markdown.zig");
 const wire = ymir_client.wire;
 const themes = ymui.themes;
 const Context = ymui.Context;
-const Usage = @import("ProviderUsage.zig");
-const usage_view = @import("usage_view.zig");
-const Error = usage_view.Error;
+const Error = ymui.context.Error;
 const assert = std.debug.assert;
 
 /// A longer model name shows its start.
@@ -263,9 +261,6 @@ pub const Status = struct {
     row_id: ymui.Id = .none,
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
-    model_label: [MODEL_BYTES_MAX]u8 = undefined,
-    model_label_len: u8 = 0,
-    model_catalog_due: bool = false,
     /// The agent cannot run the model: `x-ymir/state` gives its model `"x-ymir/usable": false`.
     no_key: bool = false,
     /// The session's working tree is not trusted: `x-ymir/state` gives `workspaceTrust` with
@@ -280,8 +275,8 @@ pub const Status = struct {
     context_window: i64 = 0,
     input: i64 = 0,
     output: i64 = 0,
-    usage: Usage = .{},
-    usage_popover: usage_view.Popover = .{},
+    /// No live quota window is sent by the host yet.
+    weekly_percent: ?u8 = null,
     cost: ?f64 = null,
     /// The terminal has the focus: the spinner turns only then.
     terminal_focused: bool = true,
@@ -290,14 +285,7 @@ pub const Status = struct {
 
     /// Forgets the session's values; the terminal's focus and the host stay.
     pub fn clear(status: *Status) void {
-        var usage = status.usage;
-        usage.source_changed();
-        usage.shown = false;
-        status.* = .{
-            .terminal_focused = status.terminal_focused,
-            .host = status.host,
-            .usage = usage,
-        };
+        status.* = .{ .terminal_focused = status.terminal_focused, .host = status.host };
     }
 
     /// The theme that shows: the setting's preset when this front end lists it, else the
@@ -369,26 +357,8 @@ pub const Status = struct {
         return status.model_bytes[0..status.model_len];
     }
 
-    /// Only the active provider and id select a name. The setting still holds the id.
-    pub fn set_model_catalog(status: *Status, models: []const wire.ModelInfo) void {
-        status.model_label_len = 0;
-        const provider, const id = std.mem.cutScalar(u8, status.model(), '/') orelse return;
-        for (models[0..@min(models.len, 65_536)]) |row| {
-            if (!std.mem.eql(u8, row.provider, provider)) continue;
-            if (!std.mem.eql(u8, row.id, id)) continue;
-            return status.set_model_name(row.name);
-        }
-    }
-
-    /// The live catalog's display name for the model in force.
-    pub fn set_model_name(status: *Status, name: []const u8) void {
-        const label = markdown.clip_utf8(name, MODEL_BYTES_MAX);
-        @memcpy(status.model_label[0..label.len], label);
-        status.model_label_len = @intCast(label.len);
-    }
-
+    /// The chip shows the model ID; writes and effort lookup use the qualified name.
     pub fn model_chip_name(status: *const Status) []const u8 {
-        if (status.model_label_len != 0) return status.model_label[0..status.model_label_len];
         _, const id = std.mem.cutScalar(u8, status.model(), '/') orelse
             return status.model();
         return id;
@@ -432,27 +402,17 @@ pub const Status = struct {
     pub fn set_setting(status: *Status, setting: wire.SettingValue) void {
         const key = setting.key;
         const value = setting.value;
-        const SourceKey = enum { model, @"x-ymir/state" };
-        const source_key = std.meta.stringToEnum(SourceKey, key);
-        if (source_key == .model) {
+        if (std.mem.eql(u8, key, "model")) {
             const name = switch (value) {
                 .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
                 else => "",
             };
-            if (!std.mem.eql(u8, status.model(), name)) {
-                status.model_label_len = 0;
-                status.usage.select(.from_model(name, !status.no_key));
-            }
             @memcpy(status.model_bytes[0..name.len], name);
             status.model_len = @intCast(name.len);
             return;
         }
-        if (source_key == .@"x-ymir/state") {
-            const no_key = !model_usable(value);
-            if (status.no_key != no_key) {
-                status.usage.select(.from_model(status.model(), !no_key));
-            }
-            status.no_key = no_key;
+        if (std.mem.eql(u8, key, "x-ymir/state")) {
+            status.no_key = !model_usable(value);
             status.take_trust(value);
             return;
         }
@@ -561,12 +521,20 @@ pub const Status = struct {
             totals[count] = std.mem.print(&buffers[count], "${d:.2}", .{amount}) catch "$?";
             count += 1;
         }
+        var percent_buffer: [4]u8 = undefined;
+        const percent_text = if (status.weekly_percent) |percent|
+            std.mem.print(&percent_buffer, "{d}%", .{percent}) catch unreachable
+        else
+            "";
         var insert_at = count;
         var widths: [3]f32 = @splat(0);
         if (more_skills != null) {
             const room = StatusMore.flank(width, line / 20);
             var right: f32 = 2 * gap; // the grow spacer and the next field
-            right += usage_view.width_of(&status.usage, ctx);
+            if (status.weekly_percent != null) {
+                right += ctx.text_size(.small, "wk").width + 24 * line / 20 +
+                    ctx.text_size(.small, percent_text).width + 3 * gap;
+            }
             var left = leading;
             for (totals[0..count], widths[0..count]) |label, *w| {
                 w.* = ctx.text_size(.small, label).width + gap;
@@ -608,13 +576,9 @@ pub const Status = struct {
                 .on = button.open,
             })) action = .skills;
         };
-        try usage_view.draw(
-            &status.usage_popover,
-            &status.usage,
-            ctx,
-            more_skills != null and action == .none and status.more.card == .none,
-            @max(0, StatusMore.flank(width, line / 20) - 2 * gap),
-        );
+        if (status.weekly_percent) |percent| {
+            try draw_usage(ctx, percent, percent_text, small);
+        }
         ymui.row_end(ctx);
         return action;
     }
@@ -671,10 +635,13 @@ pub const Status = struct {
                     has_more = true;
                     break :more StatusMore.slot_width(scale);
                 },
-                .usage => if (text.len == 0 or std.mem.eql(u8, text, "wk")) usage: {
-                    const span = usage_view.width_of(&status.usage, ctx);
-                    break :usage if (span > 0) span else -1;
-                } else -1,
+                .usage => usage: {
+                    const percent = status.weekly_percent orelse break :usage -1;
+                    if (text.len > 0 and !std.mem.eql(u8, text, "wk")) break :usage -1;
+                    const shown = usage_percent(&buffer, percent);
+                    break :usage ctx.text_size(.small, "wk").width + 24 * scale +
+                        ctx.text_size(.small, shown).width + 2 * ctx.metrics.gap(.row_gap);
+                },
                 .fill => 0,
                 else => if (status.format_text(&buffer, kind, text)) |label|
                     ctx.text_size(.small, label).width
@@ -731,7 +698,15 @@ pub const Status = struct {
                 gap = 0;
             }
             if (kind == .usage) {
-                try usage_view.draw(&status.usage_popover, &status.usage, ctx, true, width);
+                _ = try ymui.row_begin(ctx, @src(), .{
+                    .key = .{ .number = index },
+                    .width = .{ .fixed = width },
+                    .align_y = .center,
+                    .gap = .row_gap,
+                });
+                const percent = status.weekly_percent.?;
+                try draw_usage(ctx, percent, usage_percent(&buffer, percent), small);
+                ymui.row_end(ctx);
             } else {
                 var label = small;
                 label.key = .{ .number = index };
@@ -765,6 +740,10 @@ pub const Status = struct {
     }
 };
 
+fn usage_percent(buffer: []u8, percent: u8) []const u8 {
+    return std.mem.print(buffer, "{d}%", .{percent}) catch unreachable;
+}
+
 fn format_totals(buffer: *[PART_BYTES_MAX]u8, input: i64, output: i64) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buffer);
     if (input > 0) {
@@ -778,6 +757,45 @@ fn format_totals(buffer: *[PART_BYTES_MAX]u8, input: i64, output: i64) ?[]const 
     }
     const text = w.buffered();
     return if (text.len > 0) text else null;
+}
+
+fn draw_usage(
+    ctx: *Context,
+    percent: u8,
+    percent_text: []const u8,
+    small: ymui.element.LabelOptions,
+) Error!void {
+    const pixels = ctx.metrics.unit == .pixel;
+    const line = ctx.metrics.line;
+    const meter_width = if (pixels) 24 * line / 20 else line * 3;
+    const height: f32 = @floatFromInt(@max(1, ctx.metrics.space(.sm)));
+    _ = try ymui.label(ctx, @src(), "wk", small);
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .{ .fixed = meter_width },
+        .height = .{ .fixed = height },
+        .fill = .border,
+        .radius = .round,
+    });
+    const fraction = @as(f32, @floatFromInt(percent)) / 100;
+    _ = try ymui.box_begin(ctx, @src(), .{
+        .width = if (pixels) .{ .fixed = if (percent > 0)
+            @min(meter_width, @max(height, meter_width * fraction))
+        else
+            0 } else .{ .percent = fraction },
+        .height = .grow,
+        .fill = if (!pixels)
+            .accent
+        else if (percent < 70)
+            .muted
+        else if (percent < 90)
+            .warning
+        else
+            .danger,
+        .radius = .round,
+    });
+    ymui.box_end(ctx);
+    ymui.row_end(ctx);
+    _ = try ymui.label(ctx, @src(), percent_text, small);
 }
 
 /// False when the model of an `x-ymir/state` value says `"x-ymir/usable": false`.

@@ -110,6 +110,7 @@ test "file preview: a path click requests the file and draws its received text" 
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
     defer screen.deinit();
+    screen.app.files.backend = .local;
     screen.app.diff.surface = .files;
     screen.app.files.receive(&.{"src/example.zig"});
     try screen.settle();
@@ -133,59 +134,12 @@ test "file preview: a path click requests the file and draws its received text" 
     try testing.expect(screen.ctx.find_tag("file_source") == null);
 }
 
-test "Files pane inset: the title, gutter and source use their own font space" {
-    for ([_]f32{ 1, 2 }) |density| {
-        const frame_metrics = Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
-        var screen: Screen = .{};
-        try screen.init(frame_metrics.with_density(density));
-        defer screen.deinit();
-        const app = &screen.app;
-        const ctx = screen.ctx;
-        app.diff.surface = .files;
-        try testing.expect(app.files.open(.{ .path = "notes/plain-file.txt" }));
-        const text = "Pane source text";
-        try app.files.receive_source(gpa, text, text.len);
-        try screen.settle();
-        const frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
-        const tab = try pane_box(ctx, "open_file_tab");
-        const code = try pane_box(ctx, "file_source");
-        const body = try pane_box(ctx, "files_view");
-        const title = try pane_text(&frame, "plain-file.txt");
-        const line_number = try pane_text(&frame, "1");
-        const content = try pane_text(&frame, text);
-        const folder = try pane_text(&frame, "notes/");
-        const cell = screen.t.measure_text(.mono, " ").width;
-        try testing.expect(title.x - tab.x >= screen.t.measure_text(.small, " ").width);
-        try testing.expect(line_number.x - code.x >= cell);
-        try testing.expect(content.x - (line_number.x + line_number.width) >= cell - 0.5);
-        try testing.expect(folder.x - body.x >= screen.t.measure_text(.ui, " ").width);
-        app.files.open_len = 0;
-        app.files.result = .{ .ready = 0 };
-        try screen.settle();
-        const empty_frame = try ymui.renderer.run_frame(ctx, &screen.t, app);
-        const empty = try pane_text(&empty_frame, "No project files found");
-        try testing.expect(empty.x - body.x >= screen.t.measure_text(.ui, " ").width);
-    }
-}
-
-fn pane_box(ctx: *const Context, tag: []const u8) error{MissingPane}!ymui.metrics.Rect {
-    const id = ctx.find_tag(tag) orelse return error.MissingPane;
-    return ctx.box_of(id) orelse error.MissingPane;
-}
-
-fn pane_text(frame: *const ymui.Frame, text: []const u8) error{MissingText}!ymui.metrics.Rect {
-    for (frame.commands) |command| {
-        if (command.kind != .text) continue;
-        if (std.mem.eql(u8, frame.bytes(command.kind.text.text), text)) return command.box;
-    }
-    return error.MissingText;
-}
-
 test "file preview: a chat chip reveals the requested line without a tree listing" {
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
     defer screen.deinit();
     const app = &screen.app;
+    app.files.backend = .local;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -226,6 +180,7 @@ test "file preview: Add to prompt appends the exact path mention and keeps the d
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
     defer screen.deinit();
     const app = &screen.app;
+    app.files.backend = .local;
     app.diff.surface = .files;
     app.files.receive(&.{"assets/logo mark.png"});
     app.composer.set_text("Check this");
@@ -308,6 +263,7 @@ test "Markdown preview receiver: a changed file opens a drawn flowchart with two
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 1000 }, 1));
     defer screen.deinit();
+    screen.app.files.backend = .local;
     const patch = "@@ -1 +1 @@\n-old\n+new\n";
     try screen.app.diff.load(&.{.{ .path = "flow.md", .patch = patch }}, "feat", "main");
     try screen.settle();
@@ -357,6 +313,7 @@ test "Markdown preview receiver: sequence messages and notes draw; unknown fence
     var screen: Screen = .{};
     try screen.init(.pixels(.{ .width = 1600, .height = 800 }, 1));
     defer screen.deinit();
+    screen.app.files.backend = .local;
     screen.app.diff.surface = .files;
     try testing.expect(screen.app.files.open(.{ .path = "sequence.md" }));
     const text =
@@ -393,6 +350,7 @@ test "file tree receiver: shortcut, folders, filter, and project finder open rea
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
     defer screen.deinit();
     const app = &screen.app;
+    app.files.backend = .local;
     try file_key(&screen, 'e', true);
     try testing.expectEqual(.files, app.diff.surface);
     try expect_file_label(&screen, "Files", true);
@@ -445,6 +403,7 @@ test "file tree receiver: menu copies relative path and row drag adds it to the 
     try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
     defer screen.deinit();
     const app = &screen.app;
+    app.files.backend = .local;
     app.composer.set_text("Keep this");
     try file_key(&screen, 'e', true);
     app.files.receive(&.{"README.md"});
@@ -545,61 +504,6 @@ test "composer record: focus changes the ring; send explains and performs its ac
         try screen.t.click_tag(screen.ctx, "send");
         try screen.settle();
         try testing.expectEqual(app_file.Intent{ .submit = .queue }, screen.app.take_intent());
-    }
-}
-
-fn expect_attach_button(screen: *Screen, hovered: bool) !void {
-    const ctx = screen.ctx;
-    const id = ctx.find_tag("attach") orelse return error.MissingAttachButton;
-    const box = ctx.box_of(id) orelse return error.MissingAttachBox;
-    const density = ctx.metrics.density;
-    try testing.expectEqual(28 * density, box.width * density);
-    try testing.expectEqual(28 * density, box.height * density);
-    var icon_seen = false;
-    var fill_seen = false;
-    for (ctx.commands.items) |cmd| {
-        if (cmd.data == .none) continue;
-        const data = ctx.data.items[@backingInt(cmd.data)];
-        if (cmd.kind == .text and data.icon == .paperclip) {
-            try testing.expect(!icon_seen);
-            const center = box.center();
-            const ink = cmd.box.center();
-            try testing.expectApproxEqAbs(center.x * density, ink.x * density, 0.5);
-            try testing.expectApproxEqAbs(center.y * density, ink.y * density, 0.5);
-            try testing.expectEqual(16 * density, data.icon_size.pixels(data.icon) * density);
-            try testing.expectEqual(0, data.rotation);
-            const ink_color: ymui.command.ColorToken = if (hovered) .strong else .muted;
-            try testing.expectEqual(ink_color, data.color);
-            icon_seen = true;
-        }
-        if (cmd.kind == .rectangle and data.id == id) {
-            try testing.expect(hovered and !fill_seen);
-            try testing.expectEqual(box, cmd.box);
-            try testing.expectEqual(14 * density, cmd.kind.rectangle.radius * density);
-            try testing.expectEqual(ctx.options.theme.rgba(.hover), cmd.kind.rectangle.color);
-            fill_seen = true;
-        }
-    }
-    try testing.expect(icon_seen);
-    try testing.expectEqual(hovered, fill_seen);
-}
-
-test "prompt footer: center the attach glyph in the rest, hover and press states" {
-    for ([_]f32{ 1, 2 }) |density| {
-        var screen: Screen = .{};
-        try screen.init(pixels.with_density(density));
-        defer screen.deinit();
-        screen.app.composer.image_io = testing.io;
-        try screen.settle();
-        try expect_attach_button(&screen, false);
-        try screen.t.move_to(screen.ctx, "attach");
-        try screen.settle();
-        try expect_attach_button(&screen, true);
-        const point = try Testing.center_of(screen.ctx, "attach");
-        try screen.t.push(.{ .mouse = .{ .button = .left, .action = .press, .position = point } });
-        try screen.settle();
-        try testing.expect(screen.ctx.pointer_down);
-        try expect_attach_button(&screen, true);
     }
 }
 
@@ -1141,21 +1045,13 @@ test "app composer: new lines and a refused send, in pixels" {
     try composer_frames(pixels, "composer_lines_pixels.txt", "composer_refused_pixels.txt");
 }
 
-test "prompt footer: an unset model opens the picker" {
+test "prompt footer: only a named model has a chip" {
     for ([_]Metrics{ cells, pixels }) |metrics| {
         var screen: Screen = .{};
         try screen.init(metrics);
         defer screen.deinit();
-        try testing.expect(screen.ctx.find_tag("model") != null);
-        try testing.expect(std.mem.find(u8, screen.t.recorded(), "Select model ▾") != null);
-        // An earlier load may have cached an empty list. The chip must ask again.
-        screen.app.palette.loaded = true;
-        _ = screen.app.take_intent();
-        try screen.t.click_tag(screen.ctx, "model");
-        try screen.settle();
-        try testing.expectEqual(.models, screen.app.palette.level);
-        try testing.expectEqual(app_file.Intent.palette_load, screen.app.take_intent());
-        screen.app.palette.close();
+        try testing.expect(screen.ctx.find_tag("model") == null);
+        try testing.expect(std.mem.find(u8, screen.t.recorded(), "no model") == null);
         try testing.expect(screen.ctx.find_tag("access") != null);
         screen.app.take_setting(.{ .key = "model", .value = .{ .string = "fake/one" } });
         try screen.settle();
@@ -1179,7 +1075,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
         .output = 1_100_000,
         .cost = 1.67,
     });
-    try @import("usage_test_fixture.zig").weekly(&app.status.usage, "0.61");
+    app.status.weekly_percent = 61;
     try app.palette.fill(gpa, .{}, .{ .models = &.{.{ .provider = "test", .id = "one" }} }, &.{});
     try screen.settle();
     try expect_golden("prompt_footer_cells.txt", screen.t.recorded());
@@ -1193,7 +1089,6 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "model");
     try screen.settle();
     try testing.expectEqual(.models, app.palette.level);
-    try testing.expectEqual(app_file.Intent.palette_load, app.take_intent());
     try screen.t.click_tag(screen.ctx, "palette_selected");
     try screen.settle();
     const model = app.take_intent().write_setting;

@@ -237,22 +237,11 @@ pub const TrustSink = struct {
 pub const BackendSink = struct {
     context: ?*anyopaque = null,
     to_ymir_fn: ?*const fn (context: ?*anyopaque) void = null,
-    native_models_fn: ?*const fn (?*anyopaque, std.mem.Allocator) error{OutOfMemory}![]const Model =
-        null,
 
     pub const none: BackendSink = .{};
 
     pub fn can_move(sink: BackendSink) bool {
         return sink.to_ymir_fn != null;
-    }
-
-    /// The models the runner can offer before leaving the child backend.
-    pub fn native_models(
-        sink: BackendSink,
-        arena: std.mem.Allocator,
-    ) error{OutOfMemory}![]const Model {
-        const models = sink.native_models_fn orelse return &.{};
-        return models(sink.context, arena);
     }
 
     /// The session's turns run on ymir's agent from now on; the idle claude child ends.

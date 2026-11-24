@@ -1064,22 +1064,6 @@ fn narrowable(key: table.Key) ?Narrowable {
     };
 }
 
-/// May a pre-session mode override apply without weakening the project policy?
-/// An untrusted local file can only narrow; even a trusted write cannot widen shared mode.
-pub fn project_mode_allowed(
-    arena: std.mem.Allocator,
-    stack: *const Stack,
-    tree: Tree,
-    value: []const u8,
-) std.mem.Allocator.Error!bool {
-    var below = stack.*;
-    below.set(.project, .{});
-    below.set(.session, .{});
-    const base = try merge(arena, &below, "mode");
-    if (tree == .trusted and base.from != .project_shared) return true;
-    return not_wider(.mode, value, base.value orelse "");
-}
-
 /// `value` is as strict as `base` or stricter. Each order goes from the strictest.
 fn not_wider(key: Narrowable, value: []const u8, base: []const u8) bool {
     const v = plain_string(value) orelse return false;

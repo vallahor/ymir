@@ -111,7 +111,7 @@ const FormatScreen = struct {
     status: Status = .{},
     format: []const u8,
 
-    pub fn run(screen: *FormatScreen, ctx: *ymui.Context) @import("usage_view.zig").Error!void {
+    pub fn run(screen: *FormatScreen, ctx: *ymui.Context) ymui.context.Error!void {
         _ = try screen.status.draw_format(ctx, false, null, 600, .empty, screen.format);
     }
 };
@@ -161,13 +161,7 @@ test "status format: the live fields use the configured order" {
         .context_window = 100,
         .context_tokens = 42,
     });
-    screen.status.usage.enabled = true;
-    screen.status.usage.snapshot = .{ .state = .fresh, .count = 1 };
-    screen.status.usage.snapshot.?.storage[0] = .{
-        .label = .{},
-        .name = .wk,
-        .data = .{ .quota = .{ .fraction = 0.09 } },
-    };
+    screen.status.weekly_percent = 9;
     const frame = try ymui.renderer.run_frame(ctx, &renderer, &screen);
     const usage = try label_box(&frame, "9%");
     const cost = try label_box(&frame, "$1.25");

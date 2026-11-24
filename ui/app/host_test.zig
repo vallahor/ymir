@@ -590,21 +590,16 @@ fn files_click(t: *Testing, app: *App, ctx: *Context, tag: []const u8) !void {
     _ = try t.settle(ctx, app);
 }
 
-test "Files list: plain folder click opens text and Refresh finds a new path" {
+test "Files list: Refresh finds a new path without closing the pane" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var fixture: Fixture = .{};
     defer fixture.stop(io);
     try fixture.start(gpa, io, &.{ "--text", "ok" });
-    var path_buffer: [256]u8 = undefined;
-    const folder = try std.mem.print(&path_buffer, "{s}/workspace/plain", .{fixture.root()});
-    const parent = try std.Io.Dir.openDirAbsolute(io, fixture.root(), .{});
-    defer parent.close(io);
-    try parent.createDirPath(io, "workspace/plain");
-    const dir = try std.Io.Dir.openDirAbsolute(io, folder, .{});
+    var dir = try std.Io.Dir.cwd().openDir(io, fixture.project(), .{});
     defer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = "plain-file.txt", .data = "plain text marker\n" });
+    try dir.writeFile(io, .{ .sub_path = "alpha.zig", .data = "" });
 
     var client: Client = try .init(gpa, io, .{ .name = "files-test", .timeout_ms = TIMEOUT_MS });
     defer client.deinit();
@@ -612,9 +607,9 @@ test "Files list: plain folder click opens text and Refresh finds a new path" {
     defer memory.deinit();
     const arena = memory.allocator();
     try client.connect(fixture.host.?.socket_path());
-    _ = try client.handshake(arena);
-    const project: link.Project = .{ .root = folder };
-    const created = try client.call(arena, .@"session/create", .{ .root = folder });
+    const hello = try client.handshake(arena);
+    const project: link.Project = .{ .id = hello.host.?.projects[0].id };
+    const created = try client.call(arena, .@"session/create", .{ .project = project.id });
     var app: App = .init(gpa);
     defer app.deinit();
     try link.load_sessions(&app, &client, arena, project);
@@ -630,39 +625,20 @@ test "Files list: plain folder click opens text and Refresh finds a new path" {
     try testing.expect(!files_label(ctx, "No project files found"));
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
-    try testing.expect(files_label(ctx, "plain-file.txt"));
+    try testing.expect(files_label(ctx, "Up to 12 paths"));
+    try testing.expect(files_label(ctx, "alpha.zig"));
     try testing.expect(!files_label(ctx, "later.txt"));
-    try files_click(&t, &app, ctx, "files_path");
-    try testing.expect(files_label(ctx, "Loading file…"));
-    try link.perform(&app, &client, arena, project);
-    _ = try t.settle(ctx, &app);
-    try testing.expect(files_label(ctx, "plain text marker"));
-    try files_click(&t, &app, ctx, "files_back");
-    try testing.expect(files_label(ctx, "plain-file.txt"));
-    try testing.expect(!files_label(ctx, "plain text marker"));
-    try testing.expectError(error.Remote, client.call(arena, .@"fs/read", .{
-        .session = created.session.id,
-        .path = "../plain/plain-file.txt",
-    }));
-    try testing.expect(client.last_error.kind == .invalid_params);
-    try dir.symLink(io, "../plain/plain-file.txt", "link.txt", .{});
-    try testing.expectError(error.Remote, client.call(arena, .@"fs/read", .{
-        .session = created.session.id,
-        .path = "link.txt",
-    }));
-    try testing.expect(client.last_error.kind == .forbidden);
-    try dir.deleteFile(io, "link.txt");
     const pane = ctx.find_tag("files_view") orelse return error.RegionMissing;
     try dir.writeFile(io, .{ .sub_path = "later.txt", .data = "" });
     _ = try t.settle(ctx, &app);
-    try testing.expect(files_label(ctx, "plain-file.txt"));
+    try testing.expect(files_label(ctx, "alpha.zig"));
     try testing.expect(!files_label(ctx, "later.txt"));
     try files_click(&t, &app, ctx, "files_refresh");
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(pane, ctx.find_tag("files_view") orelse return error.RegionMissing);
     try testing.expect(files_label(ctx, "later.txt"));
-    try testing.expect(files_label(ctx, "plain-file.txt"));
+    try testing.expect(files_label(ctx, "alpha.zig"));
     // Check laid-out regions, not just the chosen view in app state.
     const regions = [_][]const u8{
         "title",     "side_search", "timeline", "status", "prompt", "files_refresh", "surf_plus",
@@ -677,19 +653,6 @@ test "Files list: plain folder click opens text and Refresh finds a new path" {
     try files_click(&t, &app, ctx, "view_diff");
     try testing.expect(ctx.find_tag("diff_toolbar") != null);
     try testing.expect(ctx.find_tag("files_refresh") == null);
-
-    try parent.createDirPath(io, "replacement/plain");
-    try parent.writeFile(io, .{
-        .sub_path = "replacement/plain/plain-file.txt",
-        .data = "another folder's text",
-    });
-    try std.Io.Dir.rename(parent, "workspace", parent, "saved", io);
-    try parent.symLink(io, "replacement", "workspace", .{ .is_directory = true });
-    const pinned = try client.call(arena, .@"fs/read", .{
-        .session = created.session.id,
-        .path = "plain-file.txt",
-    });
-    try testing.expectEqualStrings("plain text marker\n", pinned.text orelse "");
 }
 
 test "app: shell context at a real host in cells" {

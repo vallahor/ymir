@@ -141,7 +141,7 @@ test "thinking: each provider gets the level in the form it takes" {
     );
     try testing.expectEqual(Sent{ .escalates = false }, sent_by("zai", "glm-5", .high));
     // A plugin's custom wire: adaptive only.
-    var custom = descriptor_module.test_chatgpt_direct;
+    var custom = descriptor_module.find("openai-chatgpt").?.*;
     custom.wire = .custom;
     try testing.expectEqual(Sent{ .escalates = false }, sent(&custom, "m", .low));
     try testing.expectEqual(Sent{ .escalates = false }, sent(&custom, "m", .off));

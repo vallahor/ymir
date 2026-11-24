@@ -12,7 +12,6 @@ const composer_file = @import("composer.zig");
 const card_file = @import("card.zig");
 const palette_file = @import("palette.zig");
 const status_file = @import("status.zig");
-const ProviderUsage = @import("ProviderUsage.zig");
 const mention_file = @import("mention.zig");
 const grammar_card_file = @import("grammar_card.zig");
 const schema_file = @import("schema.zig");
@@ -39,8 +38,7 @@ const FIND_LIMIT: i64 = mention_file.PATHS_MAX;
 pub const GRAMMAR_OFFER_KEY = "grammar_offer";
 
 pub const Error = queue_link.Error || ymir_client.timeline.Error ||
-    app_file.SessionsError || ymir_client.diff.Error || @import("diff_view.zig").LoadError ||
-    error{ NoSnapshot, WrongSession };
+    app_file.SessionsError || ymir_client.diff.Error || error{ NoSnapshot, WrongSession };
 /// The errors of a user action that end the loop's pass: the link is gone, and `relink` follows.
 /// Every other failure of an action is a notice, and the app goes on.
 pub const LinkError = error{ Closed, NotConnected };
@@ -109,42 +107,6 @@ pub fn start_sessions(
         return report(app, client, "project/sessions", err);
 }
 
-/// Read project launch settings and resolve a saved model's live display name.
-pub fn load_project_draft(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-) LinkError!void {
-    try read_project_draft(app, client, arena, project);
-    if (app.status.model().len == 0) return;
-    load_project_catalog(app, client, arena, project) catch |err|
-        return report(app, client, "model/list", err);
-}
-
-fn read_project_draft(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-) LinkError!void {
-    if (!client.serves(.@"settings/read")) return;
-    const params: wire.SettingsReadParams = switch (project) {
-        .id => |id| .{ .session = "", .project = id },
-        .root => |root| .{ .session = "", .root = root },
-    };
-    const read = client.call(arena, .@"settings/read", params) catch |err| switch (err) {
-        error.Remote => {
-            // Older hosts route an empty session to the session lookup.
-            const kind = client.last_error.kind;
-            if (kind == .method_not_found or kind == .not_found) return;
-            return report(app, client, "settings/read", err);
-        },
-        else => |other| return report(app, client, "settings/read", other),
-    };
-    for (read.settings) |setting| app.take_setting(setting);
-}
-
 /// One line on the host when it is not of the client's build `own_build` (the app passes
 /// `ymir_client.client.BUILD_ID`): its name, version and build.
 pub fn host_notice(app: *App, server_info: wire.ServerInfo, own_build: []const u8) void {
@@ -203,9 +165,7 @@ fn open_session(
             return error.NoSnapshot;
         }
     }
-    if (!std.mem.eql(u8, snapshot.session.id, id)) return error.BadMessage;
     try app.load_current(arena, id, &snapshot, kind);
-    app.status.usage.enabled = client.serves(ymir_client.provider_usage.METHOD);
     app.set_status(id, snapshot.session.status);
     try install_queue_snapshot(app, arena, snapshot);
     if (client.serves(.@"queue/list")) {
@@ -216,7 +176,6 @@ fn open_session(
     }
     if (app.local_queue()) |q| q.due = !app.turn_running() and !app.command_running();
     try read_session(app, client, arena, id);
-    _ = try load_model_catalog(app, client, arena, id);
     app.diff_pending = true;
     app.offer_grammars();
     const before = before_bytes[0..before_len];
@@ -330,18 +289,10 @@ fn perform_intent(
         .remove_skill => |index| try remove_skill(app, client, arena, index),
         .load_diff => try load_diff(app, client, arena),
         .trust => try trust(app, client, arena),
-        .palette_load => if (app.current() == null)
-            try load_project_catalog(app, client, arena, project)
-        else
-            try load_palette(app, client, arena),
-        .write_setting => |chosen| {
-            if (app.current() == null) {
-                try write_project_draft(app, client, arena, project, chosen);
-            } else try write_setting(app, client, arena, chosen);
-        },
+        .palette_load => try load_palette(app, client, arena),
+        .write_setting => |chosen| try write_setting(app, client, arena, chosen),
         .find_files => try find_files(app, client, arena),
-        .list_paths => try list_paths(app, client, arena, app.files_session()),
-        .read_path => try read_path(app, client, arena, app.files_session()),
+        .list_paths => |owner| try list_paths(app, client, arena, owner.text()),
         .find_symbols => try find_symbols(app, client, arena),
         .grammars_status => |reason| try grammars_status(app, client, arena, reason),
         .grammars_install => try grammars_install(app, client, arena),
@@ -363,34 +314,13 @@ fn perform_intent(
 /// no other session can become current until this reply has been copied into the view.
 fn load_diff(app: *App, client: *Client, arena: Allocator) Error!void {
     const session = app.current() orelse return;
-    const result = client.call(arena, .@"vcs/diff", .{
-        .session = session,
-        .against = "HEAD",
-    }) catch |err| switch (err) {
-        error.Remote => {
-            if (client.last_error.kind == .unsupported and client.last_error.missing_git_worktree) {
-                const recorded = try ymir_client.diff.recorded_files(
-                    arena,
-                    &app.timeline,
-                    app.project_root(),
-                    @import("diff_view.zig").FILES_MAX,
-                );
-                try app.diff.load_ordered(recorded, "", "");
-                app.diff.source = .recorded;
-                app.use_recorded_source();
-                return;
-            }
-            return error.Remote;
-        },
-        else => |other| return other,
-    };
+    const result = try client.call(arena, .@"vcs/diff", .{ .session = session, .against = "HEAD" });
     const files = try ymir_client.diff.files(
         arena,
         result.diff,
         @import("diff_view.zig").FILES_MAX,
     );
     app.take_diff(files);
-    app.diff.probe_source = false;
 }
 
 /// `/ymir-trust` as a whole `turn/start` text: the agent trusts the session's working tree.
@@ -435,12 +365,7 @@ fn submit(
     if (app.composer.editing != .none) return queue_link.save(app, client, arena);
     // Opening the first session clears draft options. Capture this submission first.
     const exclude = app.composer.exclude;
-    if (app.current() == null) {
-        const pin = app.status.model().len != 0;
-        try create(app, client, arena, project);
-        app.pin_draft_settings = pin;
-    }
-    if (app.pin_draft_settings) try pin_draft_settings(app, client, arena);
+    if (app.current() == null) try create(app, client, arena, project);
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
     if (is_compact(app.composer.text())) {
@@ -537,66 +462,6 @@ fn remove_skill(app: *App, client: *Client, arena: Allocator, index: u32) Error!
     try load_palette(app, client, arena);
 }
 
-/// Catalog names are optional; a refused list leaves an id in the footer.
-fn load_model_catalog(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    session: []const u8,
-) Error!wire.ModelListResult {
-    var models: wire.ModelListResult = .{};
-    if (client.serves(.@"model/list")) {
-        models = client.call(arena, .@"model/list", .{ .session = session }) catch |err|
-            switch (err) {
-                error.Remote => .{},
-                else => |other| return other,
-            };
-    }
-    app.status.set_model_catalog(models.models);
-    app.status.model_catalog_due = false;
-    return models;
-}
-
-/// Copy a saved draft model and effort to the session before it receives its first prompt.
-fn pin_draft_settings(app: *App, client: *Client, arena: Allocator) Error!void {
-    const id = app.current().?;
-    const model = app.status.model();
-    var values: std.json.ObjectMap = .{};
-    if (model.len != 0) try values.put(arena, "model", .{ .string = model });
-    const level = @tagName(app.status.thinking_level());
-    if (!app.status.thinking_read_only()) {
-        try values.put(arena, "thinking", .{ .string = level });
-    }
-    if (values.count() > 0) {
-        _ = try client.call(arena, .@"settings/write", .{
-            .session = id,
-            .scope = .session,
-            .values = .{ .object = values },
-        });
-    }
-    app.pin_draft_settings = false;
-    try read_session(app, client, arena, id);
-}
-
-/// The real catalog is available on the project before there is a runner.
-fn load_project_catalog(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-) Error!void {
-    const params: wire.ModelListParams = switch (project) {
-        .id => |id| .{ .session = "", .project = id },
-        .root => |root| .{ .session = "", .root = root },
-    };
-    const models = client.call(arena, .@"model/list", params) catch |err| switch (err) {
-        error.Remote => return app.composer.refused(&client.last_error),
-        else => |other| return other,
-    };
-    app.status.set_model_catalog(models.models);
-    try app.palette.fill(app.gpa, .{}, models, &.{});
-}
-
 /// The palette's lists of the open session: its commands and skills, the models, the settings
 /// and their values in force. A refusal of one shows its reason; the palette keeps what came.
 fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
@@ -609,7 +474,13 @@ fn load_palette(app: *App, client: *Client, arena: Allocator) Error!void {
         error.Remote => app.composer.refused(&client.last_error),
         else => |other| return other,
     }
-    const models = try load_model_catalog(app, client, arena, session);
+    var models: wire.ModelListResult = .{};
+    if (client.call(arena, .@"model/list", params)) |listed| {
+        models = listed;
+    } else |err| switch (err) {
+        error.Remote => app.composer.refused(&client.last_error),
+        else => |other| return other,
+    }
     var settings: []const wire.SettingSchema = &.{};
     if (client.call(arena, .@"settings/schema", params)) |schema| {
         settings = schema.settings;
@@ -701,40 +572,6 @@ fn write_context(
         else => |other| return other,
     };
     app.take_setting(.{ .key = "context", .value = value, .scope = .global });
-}
-
-/// Save a launch choice without creating a session, then read the effective settings.
-fn write_project_draft(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-    chosen: palette_file.Chosen,
-) Error!void {
-    switch (chosen) {
-        .setting => |setting| if (setting.setting != status_file.MODE_SETTING) return,
-        .model, .typed, .thinking => {},
-        .toggle, .number, .text, .reset, .model_of, .context, .model_tools => return,
-    }
-    const write = app.palette.write_of(chosen) orelse return;
-    var params: wire.SettingsWriteParams = .{
-        .session = "",
-        .key = write.key,
-        .scope = .project,
-        .value = write.value,
-    };
-    switch (project) {
-        .id => |id| params.project = id,
-        .root => |root| params.root = root,
-    }
-    _ = try client.call(arena, .@"settings/write", params);
-    try read_project_draft(app, client, arena, project);
-    if (chosen == .model and write.value == .string) {
-        if (std.mem.eql(u8, app.status.model(), write.value.string)) {
-            const entry = app.palette.entries.items[chosen.model];
-            app.status.set_model_name(app.palette.text(entry.detail));
-        }
-    }
 }
 
 fn load_model_tools(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
@@ -837,11 +674,6 @@ fn write_setting(
     };
     // The value counts at once: a chosen theme stays, with no frame of the one before it.
     app.take_setting(.{ .key = key, .value = value, .scope = write.scope.layer() });
-    const key_kind = std.meta.stringToEnum(enum { model }, key);
-    if (key_kind == .model) {
-        try read_session(app, client, arena, session);
-        _ = try load_model_catalog(app, client, arena, session);
-    }
     var number_buffer: [24]u8 = undefined;
     const shown = switch (value) {
         .string => |name| name,
@@ -859,15 +691,15 @@ fn write_setting(
     app.composer.set_notice(.info, "{s}: {s} {s}", .{ key, shown, place });
 }
 
-/// The session selects the host's project for both Files operations.
-pub fn list_paths(app: *App, client: *Client, arena: Allocator, session: ?[]const u8) Error!void {
-    if (app.files.result != .loading) return;
-    const id = session orelse {
-        app.files.result = .{ .failed = .session_required };
-        return;
-    };
+/// Do not send a queued refresh after its pane or session changes. The synchronous call
+/// completes before another frame can change the owner of the reply.
+fn list_paths(app: *App, client: *Client, arena: Allocator, session: []const u8) Error!void {
+    if (app.diff.surface != .files or !app.panels.shown(.right)) return;
+    if (!app.files.owns(session) or app.files.result != .loading) return;
+    const current = app.files_session() orelse return;
+    if (!std.mem.eql(u8, current, session)) return;
     const result = client.call(arena, .@"x-ymir/files/find", .{
-        .session = id,
+        .session = session,
         .query = "",
         .limit = @import("files_view.zig").PATHS_MAX,
     }) catch |err| {
@@ -875,31 +707,6 @@ pub fn list_paths(app: *App, client: *Client, arena: Allocator, session: ?[]cons
         return err;
     };
     app.files.receive(result.paths);
-}
-
-pub fn read_path(app: *App, client: *Client, arena: Allocator, session: ?[]const u8) Error!void {
-    const path = app.files.wanted_path() orelse return;
-    const id = session orelse return app.files.missing();
-    if (!client.serves(.@"fs/read")) return app.files.missing();
-    const result = client.call(arena, .@"fs/read", .{
-        .session = id,
-        .path = path,
-        .range = .{ .offset = 0, .length = @import("files_view.zig").SOURCE_BYTES_MAX },
-    }) catch |err| {
-        app.files.missing();
-        return err;
-    };
-    if (result.size < 0) return app.files.missing();
-    const size: u64 = @intCast(result.size);
-    const bytes = result.text orelse {
-        app.files.preview = .{ .binary = size };
-        return;
-    };
-    if (bytes.len > size) return app.files.missing();
-    app.files.receive_source(app.gpa, bytes, size) catch |err| {
-        app.files.missing();
-        return err;
-    };
 }
 
 /// `x-ymir/files/find` for the path of the composer's `@` mention. A refusal (a busy search)
@@ -1000,10 +807,6 @@ fn provider_call(
         error.Remote => return page.refused(client.last_error.message()),
         else => |other| return other,
     };
-    switch (call) {
-        .list, .cancel => {},
-        .set, .remove, .sign_in, .sign_out => app.status.usage.source_changed(),
-    }
     page.fill(result, call);
 }
 
@@ -1174,12 +977,6 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
         }
         if (draft_item) |item| take_draft(app, item);
         if (event.item) |item| {
-            if (app.diff.source == .recorded) {
-                if (app.timeline.find(item)) |index| {
-                    const row = app.timeline.row(index);
-                    if (row.patch.len != 0 or row.detail == .file_change) app.diff_pending = true;
-                }
-            }
             if (std.mem.eql(u8, app.shell_item(), item)) {
                 if (app.local_queue()) |q| q.due = true;
             }
@@ -1209,10 +1006,6 @@ pub fn apply(app: *App, scratch: Allocator, message: ymir_client.Message) Error!
                 .value = data.value,
                 .scope = data.scope.layer(),
             });
-            const Key = enum { model, @"x-ymir/state" };
-            if (std.meta.stringToEnum(Key, data.key) != null) {
-                app.status.model_catalog_due = true;
-            }
             return .applied;
         },
         .@"stats.updated" => {
@@ -1306,25 +1099,6 @@ fn apply_parked(app: *App, scratch: Allocator, event: wire.Event) Error!Change {
     return .applied;
 }
 
-pub const RelinkError = Error || ymir_client.client.ConnectError || error{HostGone};
-
-/// Process replies and start a due read only after the settings events for this pass.
-pub fn update_usage(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-    clock: ProviderUsage.Clock,
-) RelinkError!bool {
-    return app.status.usage.update(client, app.current(), clock) catch |err| switch (err) {
-        error.Closed, error.NotConnected => {
-            try relink(app, client, arena, project);
-            return true;
-        },
-        else => |other| return other,
-    };
-}
-
 /// Reads what the host sent, with no wait, into the app: at most MESSAGES_PER_PASS_MAX
 /// messages. True when the app changed or more may wait.
 pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project) !bool {
@@ -1337,20 +1111,7 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
             },
             else => |other| return other,
         };
-        const message = polled orelse {
-            if (!app.status.model_catalog_due or app.turn_running()) return changed;
-            const id = try arena.dupe(u8, app.current() orelse return changed);
-            app.status.model_catalog_due = false;
-            read_session(app, client, arena, id) catch |err| {
-                try report(app, client, "session/read", err);
-                return changed;
-            };
-            _ = load_model_catalog(app, client, arena, id) catch |err| {
-                try report(app, client, "model/list", err);
-                return changed;
-            };
-            return true;
-        };
+        const message = polled orelse return changed;
         switch (try apply(app, arena, message)) {
             .ignored => {},
             .applied => changed = true,
@@ -1368,13 +1129,7 @@ pub fn read_host(app: *App, client: *Client, arena: Allocator, project: Project)
 /// After a link loss: connect to the same socket again and subscribe after the last seq the
 /// app got (the client's reconnect), then load the list again. The screen does not draw while
 /// it tries.
-pub fn relink(
-    app: *App,
-    client: *Client,
-    arena: Allocator,
-    project: Project,
-) RelinkError!void {
-    app.status.usage.connected(false);
+pub fn relink(app: *App, client: *Client, arena: Allocator, project: Project) !void {
     // A runner can exit during the gap. Durable replay alone cannot account for a pending
     // steer. The active projection lives on App; parked projections live in their slots.
     for (app.queues.slots.items) |*slot| {
@@ -1390,18 +1145,11 @@ pub fn relink(
     }
     for (0..RECONNECT_TRIES_MAX) |_| {
         if (client.reconnect(arena)) |_| {
-            app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
             try start_sessions(app, client, arena, project);
-            if (app.current()) |current| {
-                const id = try arena.dupe(u8, current);
-                const pending = if (app.local_queue()) |q| q.needs_snapshot else false;
-                if (pending) {
-                    open(app, client, arena, id) catch |err| try report(app, client, "open", err);
-                } else {
-                    try read_session(app, client, arena, id);
-                    _ = try load_model_catalog(app, client, arena, id);
-                }
-            } else try load_project_draft(app, client, arena, project);
+            if (app.local_queue()) |q| if (q.needs_snapshot) {
+                const id = try arena.dupe(u8, app.current().?);
+                open(app, client, arena, id) catch |err| try report(app, client, "open", err);
+            };
             return;
         } else |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused, error.Closed, error.NotConnected => {},

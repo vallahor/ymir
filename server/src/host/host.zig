@@ -41,8 +41,6 @@ pub const records = @import("records.zig");
 pub const workers = @import("workers.zig");
 pub const session_index = @import("session_index.zig");
 const plans = @import("plans.zig");
-const project_settings = @import("project_settings.zig");
-pub const model_catalog = @import("model_catalog.zig");
 const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
@@ -113,7 +111,6 @@ pub const Kind = enum(u5) {
     worker_head,
     /// A worker delete selection; the slot is the project.
     worker_delete,
-    model_catalog,
 };
 
 const GEN_MASK: u32 = (1 << 28) - 1;
@@ -193,15 +190,11 @@ pub const Config = struct {
     starter: Starter,
     clock: Clock,
     build: []const u8,
-    /// Set only when the starter supplies an account usage reader.
-    provider_usage: bool = false,
     version: []const u8 = VERSION,
     /// Real paths; a project there is refused (`project.check_root`).
     home: []const u8 = "",
     state_root: []const u8 = "",
     settings_file: []const u8 = "",
-    /// The same process-only trust roots that the host passes on to its runners.
-    trust_roots: []const u8 = "",
     /// The client author's name (USER).
     user: []const u8 = "local",
     /// Event bytes queued for one client before it resyncs.
@@ -305,7 +298,6 @@ pub const Host = struct {
     retries: std.StringHashMapUnmanaged([]u8) = .empty,
     jobs: [work.SNAPSHOT_JOBS]work.SnapshotJob = @splat(.{}),
     forks: [work.FORK_JOBS]work.ForkJob = @splat(.{}),
-    catalog_job: ?model_catalog.Job = null,
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
     worker_procs: []workers.Proc = &.{},
@@ -1013,24 +1005,6 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
             return;
         }
     }
-    if (index == .@"fs/read") {
-        // File contents must not go into the mutation retry cache.
-        if (members_module.find(params, "client_request_id") != null) {
-            reply_error(h, ref, id, .invalid_params, "fs/read does not accept client_request_id");
-            return;
-        }
-    }
-    if (index == .@"x-ymir/usage") {
-        if (!h.config.provider_usage) {
-            reply_unsupported(h, ref, id, method);
-            return;
-        }
-        // Do not let a caller reuse a mutation reply or put account data in the retry cache.
-        if (members_module.find(params, "client_request_id") != null) {
-            reply_error(h, ref, id, .invalid_params, "usage does not accept client_request_id");
-            return;
-        }
-    }
     var known: ?u32 = null;
     if (string_member(h, params, "root")) |root| {
         known = register_root(h, root) orelse {
@@ -1046,15 +1020,6 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         return;
     };
     if (index) |known_index| switch (known_index) {
-        .@"model/list" => if (session.len == 0) {
-            const project_index = project_settings.project_index(h, params, known) orelse
-                return reply_error(h, ref, id, .not_found, "no such project");
-            return model_catalog.submit(h, ref, id, project_index);
-        },
-        .@"settings/read", .@"settings/write" => if (session.len == 0) {
-            const raw = members_module.find(list, "params").?.value;
-            return project_settings.serve(h, ref, id, known_index, params, raw, known);
-        },
         .@"session/fork" => return work.fork(h, ref, id, session, params, known),
         .@"workers/start" => return start_worker(h, ref, id, session, params),
         .@"workers/list" => return workers.serve_list(h, ref, id, session),
@@ -1077,10 +1042,6 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         return;
     };
     const runner = &h.runners[slot];
-    if (index == .@"x-ymir/usage" and !usage_project_matches(h, runner.project, params, known)) {
-        reply_error(h, ref, id, .not_found, "no such session in this project");
-        return;
-    }
     if (!runner.ready) {
         runners.backlog_add(h, slot, ref, line);
         return;
@@ -1291,7 +1252,7 @@ fn write_initialize(
     );
     try write_author(h, w);
     try w.print(",\"level\":\"{s}\"}},\"capabilities\":{{\"methods\":[", .{@tagName(entry.level)});
-    for (methods.advertised_for(h.config.provider_usage), 0..) |name, index| {
+    for (methods.advertised, 0..) |name, index| {
         if (index > 0) try w.writeByte(',');
         try quote(w, name);
     }
@@ -1308,31 +1269,6 @@ fn write_initialize(
         try w.writeByte('}');
     }
     try w.writeAll("]}}}");
-}
-
-test "runner: provider usage capability is opt-in in the initialize reply" {
-    const gpa = std.testing.allocator;
-    var h: Host = .{
-        .gpa = gpa,
-        .io = std.testing.io,
-        .loop = undefined,
-        .pool = undefined,
-        .config = .{ .listen_dir = "", .starter = undefined, .clock = undefined, .build = "test" },
-        .id = @splat('a'),
-        .wire = @splat('b'),
-        .out = .init(gpa),
-        .arena = .init(gpa),
-    };
-    defer h.out.deinit();
-    defer h.arena.deinit();
-    const entry: Client = .{};
-    for ([_]bool{ false, true }) |enabled| {
-        h.config.provider_usage = enabled;
-        const writer = h.begin();
-        try write_initialize(&h, writer, &entry, "1", PROTOCOL_VERSION);
-        const found = std.mem.find(u8, h.written(), "\"x-ymir/usage\"") != null;
-        try std.testing.expectEqual(enabled, found);
-    }
 }
 
 fn process_id() i64 {
@@ -1354,9 +1290,7 @@ fn allowed(
     // settings/write of the project or the global layer reaches other sessions: admin.
     if (index == .@"settings/write") {
         const scope = string_member(h, params, "scope") orelse "";
-        const session = string_member(h, params, "session") orelse "";
-        if (session.len == 0 or std.meta.stringToEnum(protocol.WriteScope, scope) != .session)
-            level = .admin;
+        if (std.meta.stringToEnum(protocol.WriteScope, scope) != .session) level = .admin;
     }
     // A local drive client is the session's user: it may call the admin methods.
     const need: Level = if (level == .admin) .drive else level;
@@ -1431,19 +1365,6 @@ pub fn session_project(h: *Host, session: []const u8, params: []const Member, kn
         return @intCast(index);
     }
     return null;
-}
-
-/// The ordinary route can reuse a live runner by session ID before consulting project hints.
-/// Do not serve account data from that runner if either hint names a different project.
-fn usage_project_matches(h: *Host, project_index: u32, params: []const Member, known: ?u32) bool {
-    if (known) |index| {
-        if (index != project_index) return false;
-    } else if (members_module.find(params, "root") != null) return false;
-    if (members_module.find(params, "project") != null) {
-        const hint = string_member(h, params, "project") orelse return false;
-        return std.mem.eql(u8, hint, h.projects.items[project_index].id);
-    }
-    return true;
 }
 
 /// The runner of a session that one of the host's projects holds: the live one, else a new one.

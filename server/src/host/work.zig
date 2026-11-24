@@ -377,7 +377,6 @@ pub fn on_pool(h: *Host) void {
                 .worker_clean => host.workers.cleaned(h, d.slot, token),
                 .worker_delete => host.workers.delete_ready(h, d.slot),
                 .worker_head => host.workers.head_read(h, d.slot, token),
-                .model_catalog => host.model_catalog.complete(h),
                 else => {},
             }
         }
@@ -821,7 +820,6 @@ pub fn wait_all(h: *Host) host.Pool.StopError!void {
         .raw = .fromMilliseconds(POOL_STOP_TIMEOUT_MS),
     } });
     on_pool(h);
-    host.model_catalog.release(h);
     for (&h.jobs) |*job| {
         if (job.state != .free) job_free(h, job);
     }
