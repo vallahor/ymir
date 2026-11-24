@@ -680,7 +680,7 @@ test "workers tools: claim discovery uses the native schema and return modes" {
     try testing.expectEqualStrings(expected, result.text);
 }
 
-test "workers tools: claim and decisions carry the reference schema bytes" {
+test "workers tools: claim, decisions and plan carry the reference schema bytes" {
     const cases = [_]struct { name: []const u8, schema: []const u8 }{
         .{
             .name = "claim",
@@ -694,14 +694,28 @@ test "workers tools: claim and decisions carry the reference schema bytes" {
                 "\"limit\":{\"type\":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"}," ++
                 "\"offset\":{\"type\":\"integer\",\"minimum\":0}}}",
         },
+        // The plan schema is long: its start, its end and its length.
+        .{
+            .name = "plan",
+            .schema = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+                "{\"type\":\"string\",\"enum\":[\"create\",\"step\",\"entry\",\"decide\",\"show\"," ++
+                "\"list\",\"drop\",\"continuation\"]},\"what\":{\"type\":\"string\"},",
+        },
     };
     for (cases) |case| {
         const tool = for (Coordinator.TOOLS) |tool| {
             if (std.mem.eql(u8, tool.name, case.name)) break tool;
         } else return error.TestToolMissing;
-        try testing.expectEqualStrings(case.schema, tool.schema_json);
+        if (std.mem.eql(u8, case.name, "plan")) {
+            try testing.expectEqualStrings(case.schema, tool.schema_json[0..case.schema.len]);
+            try testing.expect(std.mem.endsWith(u8, tool.schema_json, REFERENCE_PLAN_END));
+            try testing.expectEqual(REFERENCE_PLAN_LEN, tool.schema_json.len);
+        } else try testing.expectEqualStrings(case.schema, tool.schema_json);
     }
 }
+
+const REFERENCE_PLAN_LEN: usize = 2062;
+const REFERENCE_PLAN_END = "scription\":\"show step=N: entries after this id (next: N)\"}}}";
 
 test "workers tools: plan with a create action shows the outline" {
     var rig: Rig = undefined;

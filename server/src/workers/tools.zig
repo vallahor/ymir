@@ -196,83 +196,38 @@ const PLAN_DESCRIPTION =
     "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
     "generation, plan, first, last, budget 1-32}.";
 
+/// The plan tool's schema, in the bytes the model reads.
 const PLAN_SCHEMA =
-    \\{
-    \\  "properties": {
-    \\    "accept": {"items":{"type":"string"},"type":"array"},
-    \\    "action": {
-    \\      "enum": ["create","step","entry","decide","show","list","drop","continuation"],
-    \\      "type": "string"
-    \\    },
-    \\    "after": {"description":"show step=N: entries after this id (next: N)","type":"integer"},
-    \\    "all": {"description":"show step=N: every entry","type":"boolean"},
-    \\    "brief": {"description":"at most 3 lines / 500 chars","type":"string"},
-    \\    "checks": {
-    \\      "items": {
-    \\        "properties": {
-    \\          "n": {"description":"criterion number, not text","type":"integer"},
-    \\          "note": {"type":"string"},
-    \\          "pass": {"type":"boolean"}
-    \\        },
-    \\        "required": ["n","pass"],
-    \\        "type": "object"
-    \\      },
-    \\      "type": "array"
-    \\    },
-    \\    "decision": {"type":"integer"},
-    \\    "evidence": {"type":"string"},
-    \\    "kind": {"enum":["task","report","review","fix"],"type":"string"},
-    \\    "needs": {"items":{"type":"integer"},"type":"array"},
-    \\    "notes": {"description":"step: the step's notes","type":"string"},
-    \\    "plan": {"description":"its number (default: the current plan)","type":"integer"},
-    \\    "result": {"type":"string"},
-    \\    "skills": {
-    \\      "description":
-    \\        "installed skill names (at most 4): loaded for the step's owner while it is active",
-    \\      "items": {"type":"string"},
-    \\      "type": "array"
-    \\    },
-    \\    "state": {"enum":["todo","active","done","skipped","blocked"],"type":"string"},
-    \\    "step": {"description":"1-based; append: default the next","type":"integer"},
-    \\    "steps": {
-    \\      "items": {
-    \\        "anyOf": [
-    \\          {"type":"string"},
-    \\          {
-    \\            "properties": {
-    \\              "accept": {"items":{"type":"string"},"type":"array"},
-    \\              "design": {"type":"boolean"},
-    \\              "needs": {"items":{"type":"integer"},"type":"array"},
-    \\              "skills": {"items":{"type":"string"},"type":"array"},
-    \\              "summary": {"type":"string"},
-    \\              "title": {"type":"string"},
-    \\              "uses": {"items":{"type":"integer"},"type":"array"},
-    \\              "who": {"type":"string"}
-    \\            },
-    \\            "required": ["title"],
-    \\            "type": "object"
-    \\          }
-    \\        ]
-    \\      },
-    \\      "type": "array"
-    \\    },
-    \\    "summary": {"type":"string"},
-    \\    "text": {"description":"entry body","type":"string"},
-    \\    "title": {"type":"string"},
-    \\    "uses": {"items":{"type":"integer"},"type":"array"},
-    \\    "verdict": {
-    \\      "description": "required for review entries only",
-    \\      "enum": ["approve","changes"],
-    \\      "type": "string"
-    \\    },
-    \\    "what": {"type":"string"},
-    \\    "who": {"type":"string"},
-    \\    "why": {"type":"string"}
-    \\  },
-    \\  "required": ["action"],
-    \\  "type": "object"
-    \\}
-;
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":" ++
+    "\"string\",\"enum\":[\"create\",\"step\",\"entry\",\"decide\",\"show\",\"list\",\"dr" ++
+    "op\",\"continuation\"]},\"what\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}" ++
+    ",\"evidence\":{\"type\":\"string\"},\"result\":{\"type\":\"string\"},\"decision\":{" ++
+    "\"type\":\"integer\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string" ++
+    "\"},\"kind\":{\"type\":\"string\",\"enum\":[\"task\",\"report\",\"review\",\"fix\"]}" ++
+    ",\"text\":{\"type\":\"string\",\"description\":\"entry body\"},\"verdict\":{\"type\"" ++
+    ":\"string\",\"enum\":[\"approve\",\"changes\"],\"description\":\"required for review" ++
+    " entries only\"},\"steps\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"str" ++
+    "ing\"},{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"who\":" ++
+    "{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"design\":{\"type\":\"boole" ++
+    "an\"},\"needs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"ty" ++
+    "pe\":\"array\",\"items\":{\"type\":\"integer\"}},\"accept\":{\"type\":\"array\",\"it" ++
+    "ems\":{\"type\":\"string\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"st" ++
+    "ring\"}}},\"required\":[\"title\"]}]}},\"plan\":{\"type\":\"integer\",\"description" ++
+    "\":\"its number (default: the current plan)\"},\"step\":{\"type\":\"integer\",\"desc" ++
+    "ription\":\"1-based; append: default the next\"},\"accept\":{\"type\":\"array\",\"it" ++
+    "ems\":{\"type\":\"string\"}},\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"ob" ++
+    "ject\",\"required\":[\"n\",\"pass\"],\"properties\":{\"n\":{\"type\":\"integer\",\"d" ++
+    "escription\":\"criterion number, not text\"},\"pass\":{\"type\":\"boolean\"},\"note" ++
+    "\":{\"type\":\"string\"}}}},\"state\":{\"type\":\"string\",\"enum\":[\"todo\",\"acti" ++
+    "ve\",\"done\",\"skipped\",\"blocked\"]},\"brief\":{\"type\":\"string\",\"description" ++
+    "\":\"at most 3 lines / 500 chars\"},\"who\":{\"type\":\"string\"},\"needs\":{\"type" ++
+    "\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"type\":\"array\",\"items" ++
+    "\":{\"type\":\"integer\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"stri" ++
+    "ng\"},\"description\":\"installed skill names (at most 4): loaded for the step's own" ++
+    "er while it is active\"},\"notes\":{\"type\":\"string\",\"description\":\"step: the " ++
+    "step's notes\"},\"all\":{\"type\":\"boolean\",\"description\":\"show step=N: every e" ++
+    "ntry\"},\"after\":{\"type\":\"integer\",\"description\":\"show step=N: entries after" ++
+    " this id (next: N)\"}}}";
 
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
