@@ -5964,6 +5964,29 @@ test "runner process: native worker and msg report intent and field errors" {
     try testing.expect(!output.failed);
 }
 
+test "runner process: native worker wait failures name the worker tool" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local first = tools.wait{mail=true, seconds=0}
+        \\local second = tools.wait{ids={'w1'}}
+        \\tools.wait{ids={'w2'}}
+    );
+    const expected =
+        "[tool error: worker]\nworker: no worker w1\n" ++
+        "summary: call 2 failed (line 2): worker wait; 1 ok; 1 not run\n" ++
+        "calls[1]{n,status,tool,arg:raw}:\n  1,ok,msg,read\n" ++
+        "not_run[1]{line,code:raw}:\n  3,tools.wait{ids={'w2'}}\n\n" ++
+        "trace: 1 statement without changes (in the summary above)\n" ++
+        "not run: 1 statement with effects (in the summary above)\n" ++
+        "net: no file changed\nverified: none in this run";
+    try testing.expectEqualStrings(expected, output.text);
+    try testing.expect(output.failed);
+}
+
 test "runner process: native msg reads only the caller's unread mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -6162,10 +6185,7 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     // comes: nil and the text.
     try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: " ++
         "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(
-            4,
-            "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-",
-        ), output.text);
+        comptime trace_tail(3, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
