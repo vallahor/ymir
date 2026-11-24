@@ -306,6 +306,7 @@ pub const Pin = struct {
             .description = try arena.dupe(u8, tool.description),
             .schema = try arena.dupe(u8, tool.schema),
             .strict = tool.strict,
+            .route_name = try arena.dupe(u8, tool.route_name),
         };
         return pin;
     }
@@ -399,7 +400,10 @@ pub fn decide(pin: ?*const Pin, fresh: Prefix, facts: Facts) ?Why {
 fn same_tools(a: []const types.ToolSchema, b: []const types.ToolSchema) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
-        if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.schema, y.schema)) return false;
+        if (!std.mem.eql(u8, x.name, y.name)) return false;
+        if (!std.mem.eql(u8, x.schema, y.schema)) return false;
+        // Restored pins lack local routes. Adopt only after reading the live catalog.
+        if (!std.mem.eql(u8, x.route_name, y.route_name)) return false;
     }
     return true;
 }

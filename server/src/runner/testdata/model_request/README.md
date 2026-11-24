@@ -18,3 +18,5 @@ a duplicate rule, one Lua file, and one installed skill. The test asserts all re
 bytes, including JSON field order and placement of the skill catalog and tooling block.
 `chat_context` adds one trusted plugin with a `before_request` context hook. Its text
 comes after the whole system prompt, including the tooling block.
+`chat_plugin` instead adds one trusted plugin tool. The tool uses its short name and
+comes after the built-in tools.

@@ -2520,8 +2520,16 @@ fn write_request_context(
 
 // Tool batches
 
+fn call_route(native: *const Native, name: []const u8) []const u8 {
+    if (native.pin) |*pin| for (pin.tools) |tool| {
+        if (tool.route_name.len > 0 and std.mem.eql(u8, tool.name, name)) return tool.route_name;
+    };
+    return name;
+}
+
 const Slot = struct {
     call: tools_module.Call,
+    route_name: ?[]const u8 = null,
     lane: tools_module.Lane = .read,
     result: tools_module.Result = .{ .text = History.NOT_STARTED, .is_error = true },
     allowed: bool = false,
@@ -2581,6 +2589,7 @@ fn run_batch(native: *Native) TurnError!bool {
             .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(
                 call.name,
             )) |kind| native.tools.lane(kind) else .bash,
+            .route_name = native.call_route(call.name),
             .first = count_calls == 0,
             .arena = .init(native.gpa),
         };
@@ -3059,7 +3068,7 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
     }
     switch (native.gate.check(.{
         .id = slot.call.id,
-        .name = slot.call.name,
+        .name = slot.route_name orelse slot.call.name,
         .args = slot.call.args_json,
         .stop = &native.stop,
     })) {
@@ -3114,6 +3123,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
     if (!streamed) try shown;
     if (streamed or try native.admit(slot)) {
         var call = slot.call;
+        call.name = slot.route_name orelse call.name;
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
@@ -3169,6 +3179,7 @@ fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void 
 
 fn run_read(native: *Native, slot: *Slot) void {
     var call = slot.call;
+    call.name = slot.route_name orelse call.name;
     var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
     call.observer = script_calls.observer();
     slot.result = native.run_tool(slot.arena.allocator(), call);
