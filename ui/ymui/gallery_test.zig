@@ -396,6 +396,51 @@ test "ymui gallery choices: multi-pick, filter and footer are independent" {
     }
 }
 
+test "ymui gallery choices: the select empty state keeps the value and returns focus" {
+    const m: Metrics = .pixels(.{ .width = 820, .height = 700 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        const ctx = try Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var t: Testing = .init(gpa, m.with_density(density));
+        defer t.deinit();
+        var choices: ChatGallery = .{ .page = .choices };
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Current: Dark");
+        try t.click_tag(ctx, "select_search_theme");
+        _ = try t.settle(ctx, &choices);
+        _ = try label_box(ctx, "Standard");
+        _ = try label_box(ctx, "Variants");
+        try t.click_tag(ctx, "select_search_theme.1");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme);
+        try t.write_text("qz");
+        _ = try t.settle(ctx, &choices);
+        _ = try tagged_box(ctx, "select_search_theme.empty");
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme);
+        try std.testing.expect(ctx.find_tag("select_search_theme.list") != null);
+        try t.press_key(.escape, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expect(ctx.find_tag("select_search_theme.list") == null);
+        try std.testing.expectEqual(ctx.find_tag("select_search_theme").?, ctx.focus);
+        _ = try label_box(ctx, "Current: Dark");
+        try t.press_key(.down, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(0, choices.choice_theme_query_len);
+        try t.press_key(.down, .{});
+        try t.press_key(.enter, .{});
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(2, choices.choice_theme);
+        _ = try label_box(ctx, "Current: Dim");
+        try t.click_tag(ctx, "select_search_theme.clear");
+        _ = try t.settle(ctx, &choices);
+        try std.testing.expectEqual(std.math.maxInt(u32), choices.choice_theme);
+        try std.testing.expect(ctx.find_tag("select_search_theme.clear") == null);
+        _ = try label_box(ctx, "No theme selected");
+    }
+}
+
 test "ymui gallery forms: the email text and caret share the field center" {
     const logical: Metrics = .pixels(.{ .width = 1280, .height = 800 }, 1);
     for ([_]f32{ 1, 2 }) |density| {
