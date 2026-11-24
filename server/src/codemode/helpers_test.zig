@@ -1318,7 +1318,8 @@ test "codemode helpers: fmt, signature and contract" {
 test "codemode helpers: LSP discovery gives the model the complete signature" {
     try expect_cases(&.{.{
         .source = "return signature('lsp')",
-        .text = "tools.lsp(args:{action:\"definition\" | \"references\" | \"hover\" | \"symbols\" | " ++
+        .text = "tools.lsp(args:{action:\"definition\" |" ++
+            " \"references\" | \"hover\" | \"symbols\" | " ++
             "\"diagnostics\", column?:integer (1-based, without symbol), line?:integer " ++
             "(1-based (default: symbol's line)), path?:string, query?:string (symbols: " ++
             "project search), server?:string (when a result asks), symbol?:string}, " ++
@@ -1339,8 +1340,10 @@ test "codemode helpers: scout discovery gives the model the complete contract" {
             "investigation_id?:string, json?:boolean, limit?:integer, mode?:\"tree\" | " ++
             "\"definitions\", offset?:integer, path?:string, paths?:(string)[], " ++
             "pattern?:string, queries?:({from?:string, id:string, limit?:integer, " ++
-            "offset?:integer, op:\"orient\" | \"files\" | \"symbols\" | \"body\" | \"occurrences\" " ++
-            "| \"search\" | \"grep\" | \"text\" | \"references\" | \"definition\", path?:string, " ++
+            "offset?:integer, op:\"orient\" | \"files\"" ++
+            " | \"symbols\" | \"body\" | \"occurrences\" " ++
+            "| \"search\" | \"grep\" | \"text\" | \"refer" ++
+            "ences\" | \"definition\", path?:string, " ++
             "pattern?:string, query?:string, symbol?:string, target?:{first?:integer, " ++
             "name?:string, path?:string}, text?:string})[], recall?:string, " ++
             "run?:(string)[], symbol?:string, view?:\"compact\" | \"full\", " ++

@@ -18,10 +18,12 @@ pub const SCOUT_QUERY_SCHEMA =
     "inventory mode; do not combine with queries/run/expand.\",\"enum\":[\"tree\"," ++
     "\"definitions\"]},\"offset\":{\"description\":\"Legacy inventory cursor; query " ++
     "cursors belong inside queries.\",\"minimum\":0,\"type\":\"integer\"}," ++
-    "\"path\":{\"type\":\"string\"},\"paths\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"}," ++
+    "\"path\":{\"type\":\"string\"},\"paths\":{\"ite" ++
+    "ms\":{\"type\":\"string\"},\"type\":\"array\"}," ++
     "\"pattern\":{\"type\":\"string\"}," ++
     "\"queries\":{\"items\":{\"properties\":{\"from\":{\"type\":\"string\"}," ++
-    "\"id\":{\"type\":\"string\"},\"limit\":{\"maximum\":128,\"minimum\":1,\"type\":\"integer\"}," ++
+    "\"id\":{\"type\":\"string\"},\"limit\":{\"maxim" ++
+    "um\":128,\"minimum\":1,\"type\":\"integer\"}," ++
     "\"offset\":{\"minimum\":0,\"type\":\"integer\"},\"op\":{\"enum\":[\"orient\",\"files\"," ++
     "\"symbols\",\"body\",\"occurrences\",\"search\",\"grep\",\"text\",\"references\"," ++
     "\"definition\"]},\"path\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}," ++
@@ -33,7 +35,8 @@ pub const SCOUT_QUERY_SCHEMA =
     "\"required\":[\"id\",\"op\"],\"type\":\"object\"},\"maxItems\":8,\"minItems\":1," ++
     "\"type\":\"array\"},\"recall\":{\"description\":\"A scout id such as s3-ab: reprint " ++
     "its stored result without rerun.\",\"type\":\"string\"}," ++
-    "\"run\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"symbol\":{\"type\":\"string\"}," ++
+    "\"run\":{\"items\":{\"type\":\"string\"},\"type" ++
+    "\":\"array\"},\"symbol\":{\"type\":\"string\"}," ++
     "\"view\":{\"enum\":[\"compact\",\"full\"]},\"watch\":{\"type\":\"boolean\"}}," ++
     "\"type\":\"object\"}";
 

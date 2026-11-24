@@ -30,7 +30,8 @@ pub const SCHEMA =
     "\"hover\",\"symbols\",\"diagnostics\"]},\"path\":{\"type\":\"string\"}," ++
     "\"query\":{\"type\":\"string\",\"description\":\"symbols: project search\"}," ++
     "\"line\":{\"type\":\"integer\",\"description\":\"1-based (default: symbol's line)\"}," ++
-    "\"symbol\":{\"type\":\"string\"},\"column\":{\"type\":\"integer\",\"description\":\"1-based," ++
+    "\"symbol\":{\"type\":\"string\"},\"column\":{\"" ++
+    "type\":\"integer\",\"description\":\"1-based," ++
     " without symbol\"},\"server\":{\"type\":\"string\",\"description\":\"when a result " ++
     "asks\"}}}";
 

@@ -1020,7 +1020,11 @@ fn check_named_form(
     }
     const ignored_note = if (ignored.items.len == 0) "" else try ev.arena.print(
         "(ignored unknown field{s} {s}; fields: {s})",
-        .{ if (ignored.items.len > 1) "s" else "", try std.mem.join(ev.arena, ", ", ignored.items), form.field_text },
+        .{
+            if (ignored.items.len > 1) "s" else "",
+            try std.mem.join(ev.arena, ", ", ignored.items),
+            form.field_text,
+        },
     );
     if (taken_count == 0) return .{ .table = t.u.t, .note = ignored_note };
     const copy = try new_table(ev);
