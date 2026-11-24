@@ -3136,7 +3136,7 @@ fn helper_arguments(ev: *Eval, data: TableId, name: []const u8, arguments: help.
 
 fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_module.Tool, args_of: bool, report: *Report) LuaFailure!bool {
     const target = catalog_module.CallName.decode(tool.name);
-    const scout = target == .builtin and target.builtin == .scout;
+    const scout = target == .scout;
     const schema = try parse_schema(
         ev.arena,
         if (scout) help.SCOUT_QUERY_SCHEMA else tool.schema_json,
