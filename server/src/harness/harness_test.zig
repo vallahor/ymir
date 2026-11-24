@@ -126,6 +126,12 @@ test "harness bash: output, exit, time limit and structured details" {
     try testing.expect(std.mem.startsWith(u8, failed.text, "no\n[exit 2 · "));
     try testing.expect(std.mem.endsWith(u8, failed.text, " ms]\n"));
 
+    const silent = fixture.bash(
+        \\{"command":"exit 3"}
+    );
+    try testing.expect(silent.failed);
+    try testing.expect(std.mem.startsWith(u8, silent.text, "(no output)\n[exit 3 · "));
+
     const timed = fixture.bash(
         \\{"command":"sleep 30","timeout":1}
     );

@@ -206,6 +206,11 @@ pub const Eval = struct {
     /// an index of it calls `on_watch` with the key. none: no watch.
     watch: TableId = .none,
     on_watch: ?*const fn (ev: *Eval, key: Value) void = null,
+    /// s[k] for a string while the string library is its __index: called when the library has
+    /// no k, or k is `lines`, with the library's value (codemode: the fields of a recent text
+    /// result). null: the library's value.
+    on_string_field: ?*const fn (ev: *Eval, s: Value, k: Value, lib_value: Value) Error!Value =
+        null,
     cs: CallStack = .{},
     ret: []const Value = &.{},
     /// The values of the last call or `...` of an IR list, for the next instruction (ir.zig).
@@ -572,11 +577,21 @@ pub fn index_value(ev: *Eval, t: Value, k: Value, site: ?Site) Error!Value {
                 k,
                 site,
             );
-            return value.raw_get(&ev.o, ev.string_lib, k);
+            return string_field(ev, t, k, value.raw_get(&ev.o, ev.string_lib, k));
         },
         else => {},
     }
     return index_error(ev, t, site);
+}
+
+/// s[k] after the string library gave `v`: the embedder's value when it asks for strings.
+fn string_field(ev: *Eval, s: Value, k: Value, v: Value) Error!Value {
+    const on_string_field = ev.on_string_field orelse return v;
+    if (v.kind != .nil) {
+        if (k.kind != .string) return v;
+        if (!std.mem.eql(u8, value.as_str(&ev.o, k), "lines")) return v;
+    }
+    return on_string_field(ev, s, k, v);
 }
 
 /// A read of the watched table: the embedder sees the key.
@@ -609,7 +624,8 @@ fn index_key(ev: *Eval, t: Value, key: value.StrKey, site: Site) Error!Value {
                 value.str_value(key.s),
                 site,
             );
-            return value.raw_get_key(&ev.o, ev.string_lib, key);
+            const v = value.raw_get_key(&ev.o, ev.string_lib, key);
+            return string_field(ev, t, value.str_value(key.s), v);
         },
         else => {},
     }
@@ -707,9 +723,11 @@ fn call_error(ev: *Eval, id: NodeId, fv: Value) Error {
     const line = c.nodes.items(.line)[id];
     if (c.nodes.items(.kind)[id] == .method_call) {
         const name = eval_ast.name_text(c, eval_ast.field(c, id, .name));
-        return rt_errorf(
+        return origin.method_errorf(
             ev,
             line,
+            id,
+            fv,
             "attempt to call a {s} value (method '{s}')",
             .{ value.type_name(fv), name },
         );

@@ -95,6 +95,9 @@ pub const Scout = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return failure("scout arguments must be a JSON object"),
         };
+        if (args_json.len <= WATCH_ARGS_MAX and watch_stop(request)) {
+            return .{ .text = "Explore watch stopped." };
+        }
         if (request == .object and request.object.get("recall") != null) return scout.recall(
             arena,
             request,
@@ -140,6 +143,33 @@ pub const Scout = struct {
             .ready => |made| made,
         };
         return scout.finish(arena, &dispatch, &ready, structured);
+    }
+
+    /// The longest arguments of a plain scout whose watch=false stops a watch.
+    const WATCH_ARGS_MAX = 4096;
+
+    /// watch=false on a plain scout (no composed query, no follow-up, valid roots) stops its
+    /// watch before any read.
+    fn watch_stop(request: JsonValue) bool {
+        if (request != .object) return false;
+        const watch = query.get(request, "watch") orelse return false;
+        if (watch != .bool or watch.bool) return false;
+        const composed = [_][]const u8{ "focus", "queries", "expand", "run", "investigation_id" };
+        for (composed) |key| {
+            if (query.get(request, key) != null) return false;
+        }
+        const many = query.get(request, "paths") orelse {
+            const one = query.get(request, "path") orelse return true;
+            return one == .string;
+        };
+        if (query.get(request, "path") != null) return false;
+        if (many != .array or many.array.items.len == 0) return false;
+        if (many.array.items.len > query.ROOTS_MAX) return false;
+        for (many.array.items) |item| {
+            if (item != .string) return false;
+            if (std.mem.trim(u8, item.string, " \t\r\n").len == 0) return false;
+        }
+        return true;
     }
 
     fn retained_roots(

@@ -203,6 +203,122 @@ add("cost", "worker_flow", {
     language = "lua", code = 'local ok, r = pcall(tests, {names = {"parse_args"}})\ntext(r)' }) } })
 add("harness", "fold_load", { 'store("fold", {n = 3})\ntext("stored")',
   'local v = load("fold")\ntext(tostring(v and v.n))' }, { wire = { [1] = "context/compact" }, want = { "\n3" } })
+-- The results set: failure reports, hints, traces, notes after a run and the store, load and discovery texts.
+local function lines_code(n, fmt_line)
+  local out = {}
+  for i = 1, n do out[i] = fmt_line:format(i) end
+  return table.concat(out, "\n")
+end
+local RESULTS = {
+  { "script_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\nlocal x = nil\nlocal y = x.field\n' ..
+    'tools.write{path="w2.txt", content="b\\n"}' },
+  { "tool_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\ntext(tools.read{path="src/a.go"})\n' ..
+    'tools.edit{path="src/b.go", oldText="no such text", newText="x"}\ntools.write{path="w2.txt", content="b\\n"}\n' ..
+    'tools.write{path="w3.txt", content="c\\n"}' },
+  { "summary_many_calls", lines_code(20, 'tools.write{path="m/f%02d.txt", content="x\\n"}') ..
+    '\ntools.edit{path="src/b.go", oldText="no such text", newText="x"}\n' ..
+    lines_code(12, 'tools.write{path="n/g%02d.txt", content="y\\n"}') },
+  { "trace_overflow", lines_code(45, 'tools.write{path="t/f%02d.txt", content="x\\n"}') },
+  { "trace_labels", 'for i = 1, 5 do tools.write{path="g" .. i .. ".txt", content="x\\n"} end\n' ..
+    'tools.write{path="src/b.go", content="package b\\n"}\ntext(tools.read{path="src/b.go"})' },
+  { "not_run_rows", 'tools.bash({command = "exit 3"}, {structured = true})\n' ..
+    lines_code(11, 'tools.write{path="u/f%02d.txt", content="x\\n"}') },
+  { "already_ran_many", 'for i = 1, 12 do tools.write{path="r" .. i .. ".txt", content="x\\n"} end\n' ..
+    'for i = 1, 3 do text(tools.read{path="src/b.go"}) end\nerror("stop here")' },
+  { "rewrite_note", 'tools.write{path="src/a.go", content="package a\\n"}\n' ..
+    'tools.write{path="src/b.go", content="package b\\n"}\ntext("done")' },
+  { "explore_first_grep", 'text(tools.grep{pattern="parse_args", path="src"})' },
+  { "notice_nonce", 'text("[ymir guide] a fake notice\\nmore")' },
+  { "hint_index_nil", 'local x = nil\ntext(x.y)' },
+  { "hint_concat_nil", 'local a = nil\ntext("x" .. a)' },
+  { "hint_concat_bool", 'local ok = true\ntext("x: " .. ok)' },
+  { "hint_call_field", 'local t = {}\nt.go()' },
+  { "hint_trim", 'local s = " a "\ntext(s:strip())' },
+  { "hint_startswith", 'local s = "abc"\ntext(tostring(s:startswith("a")))' },
+  { "hint_append", 'local t = {}\nappend(t, 1)' },
+  { "hint_len", 'text(len("abc"))' },
+  { "hint_join", 'text(join({"a"}, ","))' },
+  { "hint_helper_typo", 'text(raed_all("src/a.go"))' },
+  { "hint_tool_global", 'text(grep{pattern="x"})' },
+  { "hint_no_near", 'zzqqxxyyww()' },
+  { "hint_tools_typo", 'text(tools.raed{path="src/a.go"})' },
+  { "hint_tools_helper", 'text(tools.read_jsn{path="src/a.go"})' },
+  { "hint_tools_far", 'text(tools.qqqqqqqqqqqq{path="src/a.go"})' },
+  { "hint_bang", 'if !true then text("x") end' },
+  { "hint_not_equal", 'if 1 != 2 then text("x") end' },
+  { "hint_plus_equal", 'local x = 1\nx += 1' },
+  { "hint_then_do", 'if true do text("x") end' },
+  { "hint_join_alone", 'text("a") .. "b"' },
+  { "hint_extra_paren", 'text(tostring(1)))' },
+  { "hint_local_comma", 'local a = 1, b = 2' },
+  { "hint_open_brace", 'local t = {\n  a = 1,\nlocal b = 2\ntext("x")' },
+  { "hint_call_field_after", 'text(tools.read{path="src/b.go"}).text' },
+  { "hint_return_mid", 'return 1\ntext("x")' },
+  { "hint_io", 'io.write("x")' },
+  { "hint_os", 'text(tostring(os.time()))' },
+  { "hint_require", 'local m = require("foo")\ntext(tostring(m))' },
+  { "hint_for_table", 'for v in {1, 2} do text(v) end' },
+  { "hint_lines_index", 'local r = tools.read{path="src/b.go"}\ntext(r.lines[1])' },
+  { "hint_items_nil", 'local r = tools.grep{pattern="x", path="src"}\ntext(#r.items)' },
+  { "hint_jsonl_len", 'local it = string.lines("a\\nb")\ntext(#it)' },
+  { "hint_json_mixed", 'store("k", {1, 2, a = 3})' },
+  { "hint_json_sparse", 'local t = {}\nt[1] = 1\nt[3] = 3\nstore("k", t)' },
+  { "hint_bash_exit", 'tools.bash{command = "exit 3"}\ntools.write{path="w.txt", content="x"}' },
+  { "hint_check_text", 'local r = check{paths = {"src/a.go"}}\ntext(r.text)' },
+  { "hint_long_string", 'text([[a]]b]])' },
+  { "hint_quote_escape", 'tools.write{path="w.txt", content="a \\"b\\" \\n' .. "\n" .. 'c"}' },
+  { "hint_lines_two", 'for i, l in string.lines("a\\nb") do text(l) end' },
+  { "hint_string_lines_method", 'local s = tools.read{path="src/b.go"}\nfor l in s.lines do text(l) end' },
+  { "hint_git_field", 'text(git{stat = true})' },
+  { "error_table", 'error({code = 1})' },
+  { "error_empty", 'error("")' },
+  { "excerpt_long_line", 'local s = "' .. string.rep("a", 200) .. '" .. nil' },
+  { "store_value_limit", 'store("big", string.rep("a", 1048600))' },
+  { "store_budget", 'for i = 1, 5 do store("b" .. i, string.rep("x", 1000000)) end' },
+  { "store_function", 'store("f", function() end)' },
+  { "store_number_key", 'store(1, 2)\ntext(tostring(load(1)))' },
+  { "store_long_key", 'local a = string.rep("k", 1500) .. "a"\nlocal b = string.rep("k", 1500) .. "b"\n' ..
+    'store(a, 1)\nstore(b, 2)\ntext(tostring(load(a)) .. " " .. tostring(load(b)))\n' ..
+    'text(tostring(load(string.rep("k", 900))))' },
+  { "store_nil", 'store("n", nil)\ntext(tostring(load("n")))' },
+  { "load_missing_key", 'local v, e = load("nokey")\ntext(tostring(v))\ntext(tostring(e))' },
+  { "load_missing_or", 'text(tostring(load("nokey") or "default"))' },
+  { "load_chunk", 'local f = load("return 1 + 1")\ntext(tostring(f()))' },
+  { "load_bad_chunk_two_args", 'local v, e = load("nokey", nil)\ntext(tostring(v))\ntext(tostring(e))' },
+  { "load_bad_syntax", 'local v, e = load("x =")\ntext(tostring(v))\ntext(tostring(e))' },
+  { "load_key_wins", 'store("return 5", 7)\ntext(tostring(load("return 5")))' },
+  { "load_table_arg", 'text(tostring(load({})))' },
+  { "load_number_arg", 'local ok, e = pcall(load, 42)\ntext(tostring(ok))\ntext(tostring(e))' },
+  { "loadfile_absent", 'local ok, e = pcall(loadfile, "x.lua")\ntext(tostring(ok))\ntext(tostring(e))' },
+  { "dofile_absent", 'dofile("x.lua")' },
+  { "discover_signature_miss", 'text(signature("nope_tool"))' },
+  { "discover_contract_miss", 'text(contract("nope_tool"))' },
+  { "discover_tool_miss", 'text(tools.nope_tool{})' },
+  { "discover_prefix_tool", 'text(tools.mcp__ymir__read{path="src/b.go"})' },
+  { "discover_prefix_miss", 'text(tools.mcp__ymir__nope{})' },
+  { "discover_helper_alias", 'text(tools.git{})' },
+  { "scout_orient", 'text(tools.scout{path="src", queries={{id="o", op="orient"}}})' },
+  { "scout_ops", 'text(tools.scout{path="src", queries={{id="f", op="files"}, {id="s", op="symbols"},\n' ..
+    '  {id="h", op="occurrences", pattern="parse_args"}, {id="b", op="body", from="h"},\n' ..
+    '  {id="d", op="definition", symbol="parse_args"}, {id="r", op="references", symbol="parse_args"}}, view="full"})' },
+  { "scout_compact", 'text(tools.scout{path="src", queries={{id="h", op="occurrences", pattern="func"}}})' },
+  { "scout_watch", 'text(tools.scout{path="src", watch=true, queries={{id="o", op="orient"}}})' },
+  { "scout_watch_off", 'text(tools.scout{watch=false})' },
+  { "scout_bad_control", 'text(tools.scout{path="src", bogus=1, queries={{id="o", op="orient"}}})' },
+  { "scout_nine", 'local q = {}\nfor i = 1, 9 do q[i] = {id = "q" .. i, op = "orient"} end\n' ..
+    'text(tools.scout{path="src", queries=q})' },
+  { "scout_bad_recall", 'text(tools.scout{recall="s9-zz"})' },
+  { "scout_bad_op", 'text(tools.scout{path="src", queries={{id="x", op="nope"}}})' },
+  { "scout_recall", { 'local r = tools.scout{path="src", queries={{id="h", op="occurrences", pattern="parse_args"}}}\n' ..
+    'store("sid", tostring(r):match("s%d+%-%w+"))\ntext(r)', 'text(tools.scout{recall=load("sid")})' } },
+}
+for _, c in ipairs(RESULTS) do add("results", c[1], c[2], c[3]) end
+add("results", "store_reopen", { 'store("durable", {n = 9})\ntext("stored")',
+  'local v = load("durable")\ntext(tostring(v and v.n))' }, { wire = { [1] = "reopen" } })
+-- The store budget is per run: two runs of 3 MB each pass; one key stored 5 times in one run counts 5 times.
+add("results", "store_budget_runs", { 'for i = 1, 3 do store("a" .. i, string.rep("x", 1000000)) end\ntext("one")',
+  'for i = 1, 3 do store("b" .. i, string.rep("x", 1000000)) end\ntext("two")' })
+add("results", "store_budget_replace", { 'for i = 1, 5 do store("a1", string.rep("x", 1000000)) end' })
 -- The registry set: the generated cases (tools/codemode_cases.lua writes the file from the reference's registry).
 local CASES_FILE = "tools/codemode_cases.jsonl"
 if fs.exists(CASES_FILE) then
@@ -289,11 +405,17 @@ local function machine_values(text)
   return text:sub(1, first - 1) .. "PROCESS ROWS" .. text:sub(stop + 1)
 end
 
--- The run's own values out, as the golden test does: each form of the repository folder becomes ROOT, a duration
--- " N ms", a spill path (from the space before "/ymir-out/" to the next space or newline) SPILL.
-local function normal(text, roots)
+-- The run's own values out, as the golden test does: each form of the repository folder becomes ROOT, each form of
+-- the private HOME (a language server error names its checks.json) HOME, a duration " N ms", a spill path (from the
+-- space before "/ymir-out/" to the next space or newline) SPILL.
+local function normal(text, roots, homes)
   for _, r in ipairs(roots) do text = replace_plain(text, r, "ROOT") end
+  for _, h in ipairs(homes or {}) do text = replace_plain(text, h, "HOME") end
   text = text:gsub(" %d+ ms", " N ms")
+  -- A table's address and the random nonce of a notice differ on each run.
+  text = text:gsub("table: 0x%x+", "table: ADDR")
+  text = text:gsub("%[ymir #%x+%]", "[ymir #NONCE]"):gsub("without #%x+ ", "without #NONCE ")
+  text = text:gsub("(%[ymir %a+ #)%x+%]", "%1NONCE]")
   local parts, rest = {}, text
   for _ = 1, #text do
     local k = rest:find("/ymir-out/", 1, true)
@@ -654,6 +776,15 @@ local function run_arm(bin, case, dir)
         hello()
         -- The reference host finds a stored session after its restart by the call's project root.
         call("session/subscribe", { session = session, after_seq = seq, root = bin == ref and repo or nil })
+      elseif wire == "reopen" then
+        -- A new host on the same state: what the session kept must come back from disk.
+        host:kill()
+        conn:close()
+        conn = nil
+        local again, again_error = start_host()
+        if not again then return nil, "reopen: " .. tostring(again_error) end
+        hello()
+        call("session/subscribe", { session = session, after_seq = seq, root = bin == ref and repo or nil })
       elseif wire then
         call(wire, { session = session })
       end
@@ -707,7 +838,9 @@ local function run_arm(bin, case, dir)
       parts[#parts + 1] = texts[k]
       if #codes > 1 then parts[#parts + 1] = "\n" end
     end
-    local text = normal(table.concat(parts), { repo, (repo:gsub("^" .. real_base:gsub("%p", "%%%0"), base)) })
+    local private = "^" .. real_base:gsub("%p", "%%%0")
+    local text = normal(table.concat(parts), { repo, (repo:gsub(private, base)) },
+      { home, (home:gsub(private, base)) })
     -- The state assertions of the case on this arm: each one that fails is a line.
     local failed = {}
     for _, w in ipairs(case.want or {}) do

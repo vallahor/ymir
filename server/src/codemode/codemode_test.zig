@@ -101,6 +101,10 @@ const Fake = struct {
             "\"content\":\"patched\"",
         ) != null)
             "{\"path\":\"a.txt\",\"patch\":\"@@ -0,0 +1,1 @@\\n+patched\\n\"}"
+        else if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args_json, "lines.txt") != null)
+            "{\"lines\":[\"one\",\"two\"],\"total\":2}"
+        else if (std.mem.eql(u8, name, "grep"))
+            "{\"items\":[1,2,3],\"truncated\":false}"
         else
             "{\"n\":1}";
         const text = try fake.gpa.dupe(u8, call);
@@ -169,6 +173,47 @@ test "codemode: a call returns its text, the args drop expect, prints come first
     try testing.expect(!r.result.failed);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expect(std.mem.find(u8, r.result.details_json, "\"calls\":1") != null);
+}
+
+test "codemode recent text: data fields of a plain result call its tool again as data" {
+    var r: Run = .init();
+    defer r.deinit();
+    r.fake.tools = &Fake.WIDE;
+    try r.go(
+        \\local r = tools.read{path="lines.txt"}
+        \\text(r.lines[2] .. " " .. #r.lines)
+        \\for l in r:lines() do text(l) end
+        \\local g = tools.grep{pattern="x"}
+        \\text(#g.items)
+        \\local b = tools.bash{command="x"}
+        \\text(tostring(b.exit) .. " " .. tostring(b.ok) .. " " .. b.tail)
+        \\text(b.text == b and "same" or "other")
+    , r.opts());
+    try testing.expectEqual(7, r.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[1]);
+    try testing.expectEqualStrings("grep {\"pattern\":\"x\"}", r.fake.calls.items[4]);
+    try testing.expectEqualStrings("read {\"path\":\"lines.txt\"}", r.fake.calls.items[3]);
+    try testing.expectEqualStrings("bash {\"command\":\"x\"}", r.fake.calls.items[6]);
+    const want = "two 2\nread {\"path\":\"lines.txt\"}\n3\n0 true bash {\"command\":\"x\"}\nsame";
+    try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
+}
+
+test "codemode recent text: a one-line text is its path; another text has no data field" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\text(("a.txt").path .. " " .. ("b"):upper())
+        \\local ok, err = pcall(function() return ("plain").items end)
+        \\text(err)
+        \\text(tostring(("plain").nope))
+    , r.opts());
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    const want = "a.txt B\n[string \"codemode\"]:2: text has no field 'items': tools.NAME{...} " ++
+        "returns text; tools.NAME(args, {structured=true}) returns tool-specific data (plain " ++
+        "read: .lines strings, .total; symbol/outline/region read: .items, no top-level " ++
+        ".lines/.text; symbols or kinds+body: item.text; grep: .items; bash: .exit, " ++
+        ".text, .tail, .spill)\nnil";
+    try testing.expectEqualStrings(want, r.result.text[0..@min(want.len, r.result.text.len)]);
 }
 
 /// The details' `executed` text of the last run.
@@ -376,6 +421,30 @@ test "codemode: a type error that ends the run gets its note; a caught one gets 
                 "a nil value (global 'x')\nx is nil: never set in this script\n>    1 | return " ++
                 "x + 1\n       |        ^",
         },
+        // A string method that does not exist: the string library has no such function.
+        .{
+            .source = "local s = \" a \"\ntext(s:strip())",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
+                "(method 'strip')\ns is a string: string.strip does not exist\ns is a " ++
+                "string: set at line 1 to \" a \"\n>    2 | text(s:strip())\n       |      " ++
+                "^^^^^^^\nhint: Lua strings have string.trim(s) (both ends); one end: " ++
+                "s:match('^%s*(.-)$') or s:match('^(.-)%s*$').",
+        },
+        // A table method that does not exist: the near field and the table's fields.
+        .{
+            .source = "local m = {run = 1}\nm:runn()",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
+                "(method 'runn')\nm has no method 'runn' (did you mean 'run'?); m has fields " ++
+                "run\nm is a table: set at line 1\n>    2 | m:runn()\n       | ^^^^^^",
+        },
+        // A store argument JSON cannot hold: the note names the argument of the store call.
+        .{
+            .source = "local t = {}\nt[1] = 1\nt[3] = 3\nstore(\"k\", t)",
+            .text = "[script error]\nsparse JSON array\nt is a table: set at line 1\n>    4 | " ++
+                "store(\"k\", t)\n       |            ^\nhint: a list for JSON has no holes " ++
+                "(no nil between t[1] and t[#t]): fill it in order, or use text keys " ++
+                "(t[tostring(i)]) for keys such as t[i + 10].",
+        },
         // Inside pcall: no note; the error that ends the run is error()'s own, with the excerpt.
         .{
             .source = "local ok, e = pcall(function() local t = nil return t.x end)\nerror(e, 0)",
@@ -558,12 +627,11 @@ test "codemode: await is not callable but discovery explains its removal" {
     try r.go("await(1)", r.opts());
     try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
-        \\[script error]
-        \\[string "codemode"]:1: attempt to call a nil value (global 'await')
-        \\no code ran: the check before the run found it
-        \\hint: there is no await; the closest: wait, claim, git. signature(name) shows a call's fields.
-        \\>    1 | await(1)
-    , r.result.text);
+        "[script error]\n[string \"codemode\"]:1: attempt to call a nil value (global 'await')\n" ++
+            "no code ran: the check before the run found it\nhint: there is no await; the " ++
+            "closest: await, claim, git. signature(name) shows a call's fields.\n>    1 | await(1)",
+        r.result.text,
+    );
     try r.go("return signature('await')", r.opts());
     try testing.expect(!r.result.failed);
     try testing.expectEqualStrings(
@@ -799,6 +867,39 @@ test "codemode: the pre-run check refuses before any call; the gate refuses one 
     try r.go("print(tools.bash{command='ls', expect='any'}) tools.read{path='a'}", options);
     try testing.expectEqualStrings("refused by rule \"deny exec *\"", r.result.text);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+fn refuse_tools(
+    _: *anyopaque,
+    arena: std.mem.Allocator,
+    calls: []const prerun_module.LiteralCall,
+) std.mem.Allocator.Error![]const u8 {
+    for (calls) |call| {
+        if (call.native) return arena.print("{s} its tools.{s}{{...}} call.", .{
+            prerun_module.REFUSED,
+            call.name,
+        });
+    }
+    return "";
+}
+
+test "codemode: a call of a tool that does not exist gets the name check, not the pre-run check" {
+    var r: Run = .init();
+    defer r.deinit();
+    var context: u8 = 0;
+    var options = r.opts();
+    options.prerun = .{ .context = &context, .check = refuse_tools };
+    try r.go("text(tools.raed{path='a'})", options);
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "[script error]\n"));
+    try testing.expect(std.mem.find(u8, r.result.text, "there is no tool \"raed\"") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, "no code ran: the check before the run found it") != null);
+    try testing.expect(std.mem.find(u8, r.result.text, prerun_module.REFUSED) == null);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    // A tool of the catalog still meets the pre-run check.
+    try r.go("text(tools.read{path='a'})", options);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, prerun_module.REFUSED));
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
 }
 
 test "codemode: a refused nested test runner never reaches its handler" {
@@ -1271,6 +1372,59 @@ test "codemode agent tool: a fold keeps stored values but drops the kept run" {
         .args_json = "{\"code\":\"return load('sample')\"}",
     }, &r.stop);
     try testing.expectEqualStrings("7", kept.text);
+}
+
+test "codemode store: the budget refusal is the message alone; a key that is no string names the helper" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const arena = r.arena.allocator();
+    const cases = [_]struct { code: []const u8, head: []const u8 }{
+        .{
+            .code = "for i = 1, 5 do store('b' .. i, string.rep('x', 1000000)) end",
+            .head = "[script error]\nstore budget exceeded",
+        },
+        .{
+            .code = "store(1, 2)",
+            .head = "[script error]\n[string \"ymir-prelude\"]:878: bad argument #1 to 'st' " ++
+                "(string expected, got number)",
+        },
+        .{
+            .code = "return load({})",
+            .head = "[script error]\n[string \"ymir-prelude\"]:879: bad argument #1 to 'ld' " ++
+                "(string expected, got table)",
+        },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const call: agent_tools.Call = .{ .id = "store", .name = "codemode", .args_json = args };
+        const result = tools.run(arena, call, &r.stop);
+        try testing.expect(result.is_error);
+        const head = result.text[0..@min(case.head.len, result.text.len)];
+        try testing.expectEqualStrings(case.head, head);
+        try testing.expect(std.mem.find(u8, result.text, "[string \"codemode\"]") == null);
+    }
+    // The budget is per run: each run may store 4 MiB; a replaced value counts again.
+    const per_run = [_]struct { code: []const u8, refused: bool }{
+        .{ .code = "for i = 1, 3 do store('a' .. i, string.rep('x', 1000000)) end", .refused = false },
+        .{ .code = "for i = 1, 3 do store('b' .. i, string.rep('x', 1000000)) end", .refused = false },
+        .{ .code = "for i = 1, 5 do store('a1', string.rep('x', 1000000)) end", .refused = true },
+    };
+    for (per_run) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const call: agent_tools.Call = .{ .id = "budget", .name = "codemode", .args_json = args };
+        const result = tools.run(arena, call, &r.stop);
+        try testing.expectEqual(case.refused, result.is_error);
+        if (case.refused) {
+            try testing.expect(std.mem.startsWith(u8, result.text, "[script error]\nstore budget"));
+        }
+    }
 }
 
 test "codemode: each run of bytes that are not UTF-8 becomes one U+FFFD in the text, the print lines and the return" {
@@ -1825,11 +1979,76 @@ test "codemode stream on: a syntax error after a statement ran names what ran an
         &r.stop,
     );
     try testing.expect(result.is_error);
-    try testing.expect(
-        std.mem.startsWith(u8, result.text, "[syntax error: the statements before it ran]\n"),
-    );
+    try testing.expect(std.mem.startsWith(u8, result.text, "[script error]\n"));
+    // The write ran: the run names the lines that ran, and quotes no line.
+    try testing.expect(std.mem.find(
+        u8,
+        result.text,
+        "\nthe streamed run stopped at this syntax error; lines 1-1 ran\n",
+    ) != null);
+    try testing.expect(std.mem.find(u8, result.text, "\n>    2 | ") == null);
     try testing.expect(std.mem.endsWith(u8, result.text, "\nalready ran: write b.txt ok"));
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode stream on: a main-block return ends the run; the rest is not run or checked" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"return 1\\ntext(\\\"x\\\")\"}";
+    stream_in_pieces(tools, "z1", args);
+    const result = tools.run(
+        r.arena.allocator(),
+        .{ .id = "z1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("1", result.text);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
+test "codemode stream on: a stop with no effect yet runs the call whole" {
+    const cases = [_]struct { code: []const u8, head: []const u8 }{
+        // A statement ran with no effect, then a syntax error: the whole run refuses it.
+        .{ .code = "local x = 1\\nx += 1\\n", .head = "[syntax error: no code ran]\n" },
+        // The check before the run refuses the end: no code ran.
+        .{ .code = "local y = 1\\nmissingz()\\n", .head = "[script error]\n" },
+        // The whole source came before the write ran: the check sees the last line first.
+        .{ .code = WRITE_LINE ++ "missingz()", .head = "[script error]\n" },
+    };
+    for (cases) |case| {
+        var r: Run = .init();
+        defer r.deinit();
+        var tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = r.fake.catalog(),
+        };
+        defer tool.deinit();
+        const tools = tool.tools();
+        const args = try std.mem.concat(
+            r.arena.allocator(),
+            u8,
+            &.{ "{\"code\":\"", case.code, "\"}" },
+        );
+        stream_in_pieces(tools, "w1", args);
+        const result = tools.run(
+            r.arena.allocator(),
+            .{ .id = "w1", .name = "codemode", .args_json = args },
+            &r.stop,
+        );
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.startsWith(u8, result.text, case.head));
+        try testing.expect(std.mem.find(u8, result.text, "no code ran") != null);
+        try testing.expect(std.mem.find(u8, result.text, "the streamed run stopped") == null);
+        try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    }
 }
 
 test "codemode stream on: an interrupt keeps the effects that ran and runs nothing more" {
@@ -1963,14 +2182,13 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expect(result.failed);
     try testing.expectEqualStrings(
-        \\one
-        \\
-        \\[script error: these statements did not run]
-        \\[string "codemode"]:3: attempt to call a nil value (field 'nope')
-        \\summary: the script failed at line 3 after 1 call; 1 ok; 0 not run
-        \\calls[1]{n,status,tool,arg:raw}:
-        \\  1,ok,write,b.txt
-    , result.text);
+        "one\n\n[script error]\n[string \"codemode\"]:4: the streamed run stopped: " ++
+            "[string \"codemode\"]:3: attempt to call a nil value (field 'nope')\nhint: there is " ++
+            "no tool \"nope\": ALL_TOOLS lists the tools, signature(name) shows a call's fields.; " ++
+            "lines 1-2 ran\nsummary: the script failed at line 3 after 1 call; 1 ok; 0 not run\n" ++
+            "calls[1]{n,status,tool,arg:raw}:\n  1,ok,write,b.txt",
+        result.text,
+    );
 }
 
 test "codemode streamed run: an unread failure stops before a later statement with effects" {
@@ -2146,22 +2364,23 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
                 "(global 'lenn')\nno code ran: the check before the run found it\nhint: there " ++
                 "is no lenn",
         },
-        // A statement that ran made no call: its output goes and no code ran.
+        // A statement that ran sent a text: an effect, so the run stops and names what ran.
         .{
             .text = "text(type(missingx))\ntext(missingx{})\n",
             .end = "text(type(missingx))\n".len,
             .calls = 0,
-            .want = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
-                "(global 'missingx')\nno code ran: the check before the run found it\nhint: " ++
-                "there is no missingx",
+            .want = "nil\n\n[script error]\n[string \"codemode\"]:3: the streamed run stopped: " ++
+                "[string \"codemode\"]:2: attempt to call a nil value (global 'missingx')\n" ++
+                "hint: there is no missingx",
         },
         // A write ran: the statements after it did not run.
         .{
             .text = "tools.write{path='b.txt', content='x'}\nlenn()\n",
             .end = 39,
             .calls = 1,
-            .want = "[script error: these statements did not run]\n[string \"codemode\"]:2: " ++
-                "attempt to call a nil value (global 'lenn')\nhint: there is no lenn",
+            .want = "[script error]\n[string \"codemode\"]:3: the streamed run stopped: " ++
+                "[string \"codemode\"]:2: attempt to call a nil value (global 'lenn')\nhint: " ++
+                "there is no lenn",
         },
     };
     for (cases) |c| {
@@ -2270,40 +2489,18 @@ test "codemode: a stop during the gate's approval wait leaves the call unfinishe
     try testing.expectEqual(0, r.fake.calls.items.len);
 }
 
-test "codemode notes: a script that rewrote 2 existing files whole gets the replace_all note once per session" {
+test "codemode notes: a script that rewrote 2 existing files whole gets no note" {
     var r: Run = .init();
     defer r.deinit();
     var all: AllThere = .{};
-    var noted: std.atomic.Value(bool) = .init(false);
     var o = r.opts();
     o.files = all.files();
-    o.rewrite_noted = &noted;
-    // One existing file, written twice: no note.
-    try r.go(
-        \\tools.write{path='a.txt', content='1'}
-        \\tools.write{path='a.txt', content='2'}
-    , o);
-    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
-    // A file outside the workspace does not count.
-    try r.go(
-        \\tools.write{path='a.txt', content='3'}
-        \\tools.write{path='/elsewhere/b.txt', content='3'}
-    , o);
-    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
     try r.go(
         \\tools.write{path='a.txt', content='4'}
         \\tools.write{path='b.txt', content='4'}
     , o);
-    try testing.expect(std.mem.endsWith(u8, r.result.text,
-        \\
-        \\
-        \\note: this script rewrote 2 existing files whole. For one change in many files, replace_all{find=..., with=..., glob={"src/**/*.c","docs/**/*.md"}, regex=true, expect=N} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.
-    ));
-    // Once per session.
-    try r.go(
-        \\tools.write{path='a.txt', content='5'}
-        \\tools.write{path='b.txt', content='5'}
-    , o);
+    // The result ends with the trace: no replace_all note follows it.
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "verified: none in this run"));
     try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
 }
 

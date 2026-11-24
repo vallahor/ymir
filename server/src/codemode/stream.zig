@@ -149,8 +149,6 @@ pub const Config = struct {
     root: []const u8 = "",
     /// codemode Options.notes.
     notes: bool = true,
-    /// The session's rewrite note was given (codemode Options.rewrite_noted).
-    rewrite_noted: ?*std.atomic.Value(bool) = null,
     /// codemode Options.outcome_changed.
     outcome_changed: ?*std.atomic.Value(bool) = null,
     session_store: ?*codemode.SessionStore = null,
@@ -406,6 +404,7 @@ pub fn finish(
     stream.join(same, stop);
     if (stream.run_failed) return error.OutOfMemory;
     if (!same and !codemode.stream_has_effects(&stream.run)) return null;
+    if (same and codemode.stream_runs_whole(&stream.run)) return null;
     if (same and try codemode.repairs_streamed(&stream.run, stream.gpa, arena, code.?)) return null;
     const result = try codemode.stream_report(&stream.run, arena, stream.code.items);
     // Some texts of the report are the run's own: they go with the stream.
@@ -525,7 +524,7 @@ fn approval_wait(
 }
 
 fn run_main(stream: *Stream) void {
-    const source: Lexer.Source = .{ .context = stream, .more = more };
+    const source: Lexer.Source = .{ .context = stream, .more = more, .ended = source_ended };
     const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
     const observer: catalog_module.Observer = .{
         .context = stream,
@@ -545,7 +544,6 @@ fn run_main(stream: *Stream) void {
         .files = stream.config.files,
         .root = stream.config.root,
         .notes = stream.config.notes,
-        .rewrite_noted = stream.config.rewrite_noted,
         .outcome_changed = stream.config.outcome_changed,
         .session_store = stream.config.session_store,
         .store_allocator = stream.gpa,
@@ -652,6 +650,14 @@ fn more(context: *anyopaque, known: usize) []const u8 {
         stream.changed.waitUncancelable(io, &stream.mutex);
     }
     return stream.run_text[0..stream.published];
+}
+
+/// The `len` bytes of the source are all of it: the arguments ended and all were given.
+fn source_ended(context: *anyopaque, len: usize) bool {
+    const stream: *Stream = @ptrCast(@alignCast(context));
+    stream.mutex.lockUncancelable(stream.io);
+    defer stream.mutex.unlock(stream.io);
+    return stream.ended and len == stream.published;
 }
 
 fn held(context: *anyopaque) bool {

@@ -3445,7 +3445,7 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
         // The pre-run check refuses an unknown literal field of a helper, not a typo.
         .{
             .source = "return tail{path='a.txt', zz=1}",
-            .text = "[script error: no code ran]\n[string \"codemode\"]:1: tail: unknown field " ++
+            .text = "[script error: no code ran]\n[string \"codemode\"]:1:8: tail: unknown field " ++
                 "zz; fields: path, n, match, regex",
         },
     });

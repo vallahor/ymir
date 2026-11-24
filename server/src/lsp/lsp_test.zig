@@ -1737,11 +1737,10 @@ test "lsp scout: several installed servers give no server until lsp keeps one" {
     const request =
         \\{"path":"z.zig","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     ;
-    const refused = try scout.call(arena, request, false);
-    try expect_contains(refused.text, "  [LSP z.zig: unavailable; " ++
-        client_module.SCOUT_AMBIGUOUS ++ BOUNDS ++
-        "; read{path=\"z.zig\",outline=true}; retry lsp{action=\"symbols\"," ++
-        "path=\"z.zig\"} after checking Settings → Code checks]\n");
+    // As the reference: the status unavailable, the ambiguity and the bounds as the coverage.
+    const refused = try scout.call(arena, request, true);
+    try expect_contains(refused.details_json, "\"status\":\"unavailable\",\"coverage\":\"" ++
+        client_module.SCOUT_AMBIGUOUS ++ BOUNDS ++ "\"");
     const kept = try fixture.ask(.{
         .kind = .hover,
         .path = "z.zig",
@@ -1750,15 +1749,17 @@ test "lsp scout: several installed servers give no server until lsp keeps one" {
         .server = "second",
     });
     try testing.expect(!kept.failed);
-    const confirmed = try scout.call(arena, request, false);
-    try testing.expect(std.mem.find(u8, confirmed.text, "[LSP ") == null);
+    const confirmed = try scout.call(arena, request, true);
+    try testing.expect(std.mem.find(u8, confirmed.details_json, client_module.SCOUT_AMBIGUOUS) == null);
 }
 
-/// The bounds after each LSP row detail of a scout references query.
+/// The bounds after each semantic detail of a scout references query.
 const BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, 4 requests, " ++
     "8 targets/request, 4 edges; unqueried relations unknown";
 
-test "lsp scout E01: the semantic deadline gives its own timeout row" {
+// The reference (a0301b53d, scout_query_semantic) gives the server's status as the query's status
+// and its detail with the relation bounds as the coverage; it has no LSP row and no text rows.
+test "lsp scout E01: the semantic deadline gives the timeout status" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(.{});
@@ -1793,45 +1794,41 @@ test "lsp scout E01: the semantic deadline gives its own timeout row" {
             "semantic; references the language server resolved",
         ) == null,
     );
-    // No server: the row `[LSP <path>: <status>; <detail>; <recovery>]`, and syntax answers.
+    try testing.expect(std.mem.find(u8, semantic.text, "Uses of") == null);
+    const bounds = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, " ++
+        "4 requests, 8 targets/request, 4 edges; unqueried relations unknown";
+    // No server: the status unavailable, and the no-server line as the coverage.
     const syntax = try scout.call(arena,
         \\{"path":"m.lua","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
-    , false);
-    const missing = try arena.print(
-        "lsp: no language server for m.lua: lua-missing (ymir-no-such-language-server not " ++
-            "found on PATH). Install one, or add another in {s}/.ymir/checks.json: " ++
-            "{{\"servers\": [{{\"id\": \"<name>\", \"include\": [\"*.lua\"], \"command\": " ++
-            "[\"<program>\"]}}]}}.{s}",
-        .{ std.fs.path.dirname(fixture.workspace).?, BOUNDS },
-    );
-    // The row cuts its detail after 384 bytes.
-    try expect_contains(syntax.text, try std.mem.concat(arena, u8, &.{
-        "  [LSP m.lua: unavailable; ",
-        missing[0..@min(missing.len, 384)],
-        "; read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} " ++
-            "after checking Settings → Code checks]\n",
-    }));
-    try expect_contains(syntax.text, "  Uses of function alpha");
+    , true);
+    try expect_contains(syntax.text, "r (references): unavailable; partial\n");
+    try testing.expect(std.mem.find(u8, syntax.text, "[LSP ") == null);
+    try testing.expect(std.mem.find(u8, syntax.text, "Uses of") == null);
+    try expect_contains(syntax.details_json, "\"status\":\"unavailable\",\"coverage\":\"lsp: " ++
+        "no language server for m.lua: lua-missing (ymir-no-such-language-server not found " ++
+        "on PATH). Install one, or add another in ");
+    try expect_contains(syntax.details_json, bounds ++ "\"");
     // A server that does not answer: 1 s, then `timeout`.
     const clock = fixture.system.clock();
     const started = clock.monotonic_ns();
     const late = try scout.call(arena,
         \\{"path":"h.py","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
-    , false);
-    const prefix = "  [LSP h.py:";
-    const at = std.mem.find(u8, late.text, prefix) orelse return error.TestExpectedEqual;
-    const length = std.mem.findScalar(u8, late.text[at..], '\n') orelse late.text.len - at;
-    try testing.expectEqualStrings(
-        "  [LSP h.py: timeout; navigation deadline reached" ++ BOUNDS ++
-            "; read{path=\"h.py\",outline=true}; retry lsp{action=\"symbols\",path=\"h.py\"} " ++
-            "after checking Settings → Code checks]",
-        late.text[at..][0..length],
+    , true);
+    try expect_contains(late.text, "r (references): timeout; partial\n");
+    try expect_contains(
+        late.details_json,
+        "\"status\":\"timeout\",\"coverage\":\"navigation deadline reached" ++ bounds ++ "\"",
     );
     try testing.expect(clock.monotonic_ns() - started < 3 * std.time.ns_per_s);
-    // At most 2 files per scout call: the third query gets no server.
+    // At most 2 questions per scout call: the third query's semantic budget is spent.
     const spent = try scout.call(arena,
         \\{"path":".","queries":[{"id":"a","op":"references","path":"z.zig","symbol":"alpha"},{"id":"b","op":"references","path":"m.lua","symbol":"alpha"},{"id":"c","op":"references","path":"h.py","symbol":"alpha"}]}
-    , false);
-    try expect_contains(spent.text, "  semantic fanout or deadline exhausted; narrow queries\n");
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, spent.text, "[LSP "));
+    , true);
+    try expect_contains(spent.text, "c (references): budget_exhausted; partial\n");
+    try expect_contains(
+        spent.details_json,
+        "\"status\":\"budget_exhausted\",\"coverage\":\"semantic fanout or deadline " ++
+            "exhausted; narrow queries\"",
+    );
+    try testing.expect(std.mem.find(u8, spent.text, "[LSP ") == null);
 }

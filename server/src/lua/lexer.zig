@@ -38,6 +38,9 @@ pub const Fail = error{ParseFailed} || Allocator.Error;
 pub const Source = struct {
     context: *anyopaque,
     more: *const fn (context: *anyopaque, known: usize) []const u8,
+    /// True when the `len` bytes `more` gave are the whole source. Null: only a `more` that
+    /// gives no new byte ends the source.
+    ended: ?*const fn (context: *anyopaque, len: usize) bool = null,
 };
 
 /// A token: a single byte (its value, below 256) or a reserved word or symbol (from 257, in
@@ -243,6 +246,9 @@ fn refill(lx: *Lexer) i32 {
     assert(lx.src.len == 0 or src.ptr == lx.src.ptr);
     lx.src = src;
     lx.ast.source = src;
+    if (source.ended) |ended| {
+        if (ended(source.context, src.len)) lx.source = null;
+    }
     return src[lx.pos];
 }
 

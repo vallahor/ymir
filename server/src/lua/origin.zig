@@ -54,8 +54,42 @@ pub fn type_errorf(
 ) Error {
     @branchHint(.cold);
     const e = eval.rt_errorf(ev, line, format, args);
-    if (e == error.LuaError and ev.notes and ev.protected == 0) try make(ev, line, id, v);
+    if (e == error.LuaError and ev.notes and ev.protected == 0) try make(ev, line, id, v, false);
     return e;
+}
+
+/// A runtime error for a method call x:m() whose method is not a function: `id` is the call;
+/// the note names x and what it has.
+pub fn method_errorf(
+    ev: *Eval,
+    line: i32,
+    id: NodeId,
+    v: Value,
+    comptime format: []const u8,
+    args: anytype,
+) Error {
+    @branchHint(.cold);
+    const e = eval.rt_errorf(ev, line, format, args);
+    if (e == error.LuaError and ev.notes and ev.protected == 0) try make(ev, line, id, v, true);
+    return e;
+}
+
+/// A builtin's argument `argi` failed (store(k, f)): the note names it, found as the argument
+/// of the only call of `callee` on the current line. Call it after the error is set.
+pub fn call_arg(ev: *Eval, callee: []const u8, argi: usize, v: Value) Allocator.Error!void {
+    if (!ev.notes or ev.protected > 0 or ev.cs.top == .none or ev.code == .none) return;
+    const c = ev.cur();
+    const line = eval.current_line(ev);
+    var arg: NodeId = 0;
+    for (1..c.nodes.len) |idx| {
+        const n = eval_ast.full(c, @intCast(idx));
+        if (n.kind != .call or n.line != line or n.list.len <= argi) continue;
+        if (!std.mem.eql(u8, try expr_text(ev.arena, c, n.a), callee)) continue;
+        // Two such calls on the line: which one failed is not known.
+        if (arg != 0) return;
+        arg = eval_ast.kids(c, n.list)[argi];
+    }
+    if (arg != 0) try make(ev, line, arg, v, false);
 }
 
 /// The run's error text: the message, and its note when the note is the message's.
@@ -64,14 +98,18 @@ pub fn with_note(ev: *Eval, msg: []const u8) Allocator.Error![]const u8 {
     return std.mem.concat(ev.arena, u8, &.{ msg, "\n", ev.note.text });
 }
 
-fn make(ev: *Eval, line: i32, id: NodeId, v: Value) Allocator.Error!void {
+fn make(ev: *Eval, line: i32, id: NodeId, v: Value, method: bool) Allocator.Error!void {
     ev.note = .{};
     if (id == 0 or ev.cs.top == .none or ev.code == .none or ev.err.kind != .string) return;
     const c = ev.cur();
     const arena = ev.arena;
     var w: Out = .empty;
-    try describe_value(ev, &w, id, v);
-    const root = root_var(c, id);
+    if (method) {
+        try describe_method(ev, &w, id);
+    } else {
+        try describe_value(ev, &w, id, v);
+    }
+    const root = root_var(c, if (method) eval_ast.full(c, id).a else id);
     if (root != 0) try describe_origin(ev, &w, root, line, 0, if (root == id) v else null);
     if (w.items.len == 0) return; // nothing known beyond the message
     const msg = try arena.dupe(u8, value.as_str(&ev.o, ev.err));
@@ -121,6 +159,30 @@ fn describe_value(ev: *Eval, w: *Out, id: NodeId, v: Value) Allocator.Error!void
         } else if (t != null and obj.len > 0 and t.?.kind != .table) {
             try w.print(arena, "; {s} is {s}", .{ obj, try value_desc(arena, ev, t.?) });
         }
+    }
+    try w.append(arena, '\n');
+}
+
+/// x:m() where x.m is not a function: "s is a string: string.strip does not exist", or the
+/// table's fields (one line).
+fn describe_method(ev: *Eval, w: *Out, id: NodeId) Allocator.Error!void {
+    const c = ev.cur();
+    const arena = ev.arena;
+    const n = eval_ast.full(c, id);
+    assert(n.kind == .method_call);
+    const obj = try expr_text(arena, c, n.a);
+    if (obj.len == 0) return;
+    const x = peek(ev, n.a, 0) orelse return;
+    const m = eval_ast.name_text(c, n.name);
+    switch (x.kind) {
+        .string => try w.print(arena, "{s} is a string: string.{s} does not exist", .{ obj, m }),
+        .table => {
+            try w.print(arena, "{s} has no method '{s}'", .{ obj, m });
+            const near = nearest_key(ev, x.u.t, m);
+            if (near.len > 0) try w.print(arena, " (did you mean '{s}'?)", .{near});
+            try w.print(arena, "; {s} {s}", .{ obj, try table_desc(arena, ev, x.u.t) });
+        },
+        else => return,
     }
     try w.append(arena, '\n');
 }

@@ -37,6 +37,7 @@ const failure_module = @import("failure.zig");
 const executed = @import("executed.zig");
 const Revert = @import("revert.zig");
 const hint_module = @import("hint.zig");
+const recent_text = @import("recent_text.zig");
 const name_check = @import("name_check.zig");
 const slip = @import("slip.zig");
 const repair = @import("repair.zig");
@@ -186,9 +187,6 @@ pub const Options = struct {
     root: []const u8 = "",
     /// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.
     notes: bool = true,
-    /// Set once a result said that its script rewrote existing files whole: the note comes
-    /// once per session. Null: no note.
-    rewrite_noted: ?*std.atomic.Value(bool) = null,
     /// Set once an edit or write of the session's scripts passed: a tests{} or headless{} run
     /// that passes then gets the pass line. Null: no pass line.
     outcome_changed: ?*std.atomic.Value(bool) = null,
@@ -387,7 +385,8 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
-    /// A catalog call started or a shared store changed. A cancelled attempt does not count.
+    /// A catalog call started, a text went out or a shared store changed. A cancelled attempt
+    /// does not count.
     stream_effects: bool = false,
     /// The run streamed: its report sees the code only for a syntax error or the check before
     /// the run.
@@ -397,6 +396,10 @@ const Runner = struct {
     /// The head of an error that ended the run and is no tool's.
     failure_head: []const u8 = "script error",
     local_store: SessionStore = .{},
+    /// The key and value bytes this run stored, replaced values included (STORE_BYTES_MAX).
+    stored_bytes: usize = 0,
+    /// The calls of the recent plain results whose data fields the script may read.
+    recent: recent_text.Recent = .{},
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
@@ -472,14 +475,14 @@ const MAIL_KEPT_MAX: usize = 16;
 /// The head of the line that confirms a filed report.
 pub const REPORT_FILED = "report filed: ";
 
-/// The bytes store keeps in one session, keys and values.
+/// The bytes one run may store, keys and values: each store counts, also one that replaces a
+/// value.
 const STORE_BYTES_MAX: usize = 4 << 20;
 
 /// Stores JSON outside the Lua heap. Concurrent streamed calls share the session's store.
 pub const SessionStore = struct {
     mutex: std.Io.Mutex = .init,
     values: std.StringHashMapUnmanaged([]const u8) = .empty,
-    bytes: usize = 0,
 
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
         var entries = store.values.iterator();
@@ -496,26 +499,18 @@ pub const SessionStore = struct {
         gpa: Allocator,
         key: []const u8,
         json_text: []const u8,
-    ) Allocator.Error![]const u8 {
+    ) Allocator.Error!void {
         if (store.values.getPtr(key)) |previous| {
-            const base = store.bytes - previous.len;
-            if (json_text.len > STORE_BYTES_MAX - base) return "store budget exceeded";
             const kept = try gpa.dupe(u8, json_text);
             gpa.free(previous.*);
             previous.* = kept;
-            store.bytes = base + kept.len;
-            return "";
-        }
-        if (key.len + json_text.len > STORE_BYTES_MAX - store.bytes) {
-            return "store budget exceeded";
+            return;
         }
         const kept_key = try gpa.dupe(u8, key);
         errdefer gpa.free(kept_key);
         const kept = try gpa.dupe(u8, json_text);
         errdefer gpa.free(kept);
         try store.values.put(gpa, kept_key, kept);
-        store.bytes += kept_key.len + kept.len;
-        return "";
     }
 };
 /// A longer key is kept as its first STORE_KEY_PREFIX bytes and a hash of the whole key.
@@ -598,6 +593,29 @@ pub fn run(
     return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), options.prefetched);
 }
 
+/// The pre-run check of the literal calls that can run: a call of a tool the catalog does not
+/// have fails at its call, and the name check before the run names it.
+fn prerun_refusal(
+    arena: Allocator,
+    check: Prerun,
+    calls: []const prerun_module.LiteralCall,
+    tools: []const Tool,
+) Allocator.Error![]const u8 {
+    var known: std.ArrayList(prerun_module.LiteralCall) = try .initCapacity(arena, calls.len);
+    for (calls) |call| {
+        if (call.native and !has_tool(tools, call.name)) continue;
+        known.appendAssumeCapacity(call);
+    }
+    return check.check(check.context, arena, known.items);
+}
+
+fn has_tool(tools: []const Tool, name: []const u8) bool {
+    for (tools) |tool| {
+        if (std.mem.eql(u8, tool.name, name)) return true;
+    }
+    return false;
+}
+
 /// `text` in the kept run's memory when the run may be kept, else `text` itself.
 fn keep_text(kept: ?*resume_module.Kept, text: []const u8) Allocator.Error![]const u8 {
     const k = kept orelse return text;
@@ -625,7 +643,7 @@ fn run_parsed(
     }
     if (options.prerun) |check| {
         const calls = try prerun_module.literal_calls(arena, &parser.ast);
-        const refused = try check.check(check.context, arena, calls);
+        const refused = try prerun_refusal(arena, check, calls, tools);
         if (refused.len > 0) return read_ahead(
             arena,
             try refusal(arena, "", refused, source.len),
@@ -725,7 +743,7 @@ fn resume_run(
     }
     if (options.prerun) |check| {
         const calls = try prerun_module.literal_calls(arena, &parser.ast);
-        const refused = try check.check(check.context, arena, calls);
+        const refused = try prerun_refusal(arena, check, calls, tools);
         if (refused.len > 0) return keep_refused(arena, slot, k, "", refused, ready.source.len);
     }
     const names = try arena.alloc([]const u8, tools.len);
@@ -926,10 +944,24 @@ pub const Streamed = struct {
     held: bool = false,
     /// A batch of statements was let run: the run may have effects.
     ran: bool = false,
+    /// The check before the run refused the script at its end.
+    refused: bool = false,
+    /// The whole source came and the check before the run saw all of it.
+    whole_checked: bool = false,
+    /// The run stopped at a check: the lines of the source then, the line its error names.
+    /// 0: no such stop.
+    stop_line: u32 = 0,
 };
 
 pub fn stream_has_effects(s: *const Streamed) bool {
     return s.runner.stream_effects;
+}
+
+/// The stream ended at a syntax error or at the check before the run, with no effect yet:
+/// the call runs whole, and the whole run reports it as a script that did not run.
+pub fn stream_runs_whole(s: *const Streamed) bool {
+    if (s.runner.stream_effects) return false;
+    return s.end.syntax_error or s.refused;
 }
 
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
@@ -1004,29 +1036,31 @@ fn stream_verdict(
     batch: engine.StreamGate.Batch,
 ) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
+    // The whole source came: the check before the run sees all its statements before the
+    // next one runs.
+    if (batch.ended and !s.whole_checked) {
+        s.whole_checked = true;
+        if (try whole_problem(s, batch)) |problem| {
+            return stream_refused(s, batch.tree.source, problem);
+        }
+    }
     if (try static_check.check_from(
         arena,
         batch.tree,
         batch.first_node,
         s.runner.tools,
-    )) |problems| {
-        s.runner.failure_head = "script error: these statements did not run";
-        return .{ .stop = problems };
+    )) |found| {
+        s.stop_line = source_lines(batch.tree.source);
+        return .{ .stop = try arena.print(
+            "the argument check found {d} problem{s} in the next statement, which did not " ++
+                "run:\n{s}\n",
+            .{ found.count, if (found.count == 1) "" else "s", found.text },
+        ) };
     }
     // A later statement may define a name the check misses: the batch waits for the end.
     if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals, s.names)) |problem| {
         if (!batch.last) return .hold;
-        // Statements that made no call left only their output: the run is as if no code ran.
-        if (s.ran and s.runner.calls.items.len == 0 and !s.runner.effect_ran) {
-            s.runner.texts.clearRetainingCapacity();
-            s.runner.console.clearRetainingCapacity();
-            s.ran = false;
-        }
-        if (!s.ran) return .{
-            .stop = try arena.print("{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }),
-        };
-        s.runner.failure_head = "script error: these statements did not run";
-        return .{ .stop = problem };
+        return stream_refused(s, batch.tree.source, problem);
     }
     if (!s.held) {
         const hold = s.hold orelse return stream_go(s, batch);
@@ -1037,7 +1071,7 @@ fn stream_verdict(
     if (s.runner.options.stop.load(.acquire)) return .{ .stop = "cancelled" };
     if (s.runner.options.prerun) |check| {
         const calls = try prerun_module.literal_calls_from(arena, batch.tree, batch.first_node);
-        const refused = try check.check(check.context, arena, calls);
+        const refused = try prerun_refusal(arena, check, calls, s.runner.tools);
         if (refused.len > 0) {
             s.runner.failure_head = "refused: the held statements did not run";
             return .{ .stop = refused };
@@ -1046,6 +1080,60 @@ fn stream_verdict(
     const hold = s.hold.?;
     s.runner.options.prefetched = hold.reads(hold.context);
     return stream_go(s, batch);
+}
+
+/// The problem the check before the run finds in the whole source; null: none, or the source
+/// does not parse (the stream reports its syntax error).
+fn whole_problem(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!?[]const u8 {
+    const arena = s.runner.arena;
+    var parser: Parser = undefined;
+    parser.init(arena);
+    defer parser.deinit();
+    if (!try parser.parse(batch.tree.source, .{})) return null;
+    return name_check.check(arena, &parser.ast, &batch.ev.o, batch.ev.globals, s.names);
+}
+
+/// The check before the run refused the script at its end. With no effect yet the whole run
+/// reports it (`stream_runs_whole`); else the run stops, its hint with the problem.
+fn stream_refused(
+    s: *Streamed,
+    source: []const u8,
+    problem: []const u8,
+) value.Error!engine.StreamGate.Verdict {
+    const arena = s.runner.arena;
+    s.refused = true;
+    if (!s.runner.stream_effects) return .{
+        .stop = try arena.print("{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }),
+    };
+    s.stop_line = source_lines(source);
+    if (std.mem.find(u8, problem, "\nhint: ") != null) return .{ .stop = problem };
+    const names = try tool_names(arena, s.runner.catalog);
+    const hint = try hint_module.hint_for(arena, source, problem, names);
+    if (hint.len == 0) return .{ .stop = problem };
+    return .{ .stop = try arena.print("{s}\nhint: {s}", .{ problem, hint }) };
+}
+
+/// 1 + the line breaks of `source`.
+fn source_lines(source: []const u8) u32 {
+    return @intCast(std.mem.count(u8, source, "\n") + 1);
+}
+
+/// What ran before a streamed run stopped early: the lines of the first and the last
+/// statement that started.
+fn stream_ran(
+    arena: Allocator,
+    source: []const u8,
+    spans: []const @import("../lua/ast.zig").TopSpan,
+    statements: u32,
+    calls: usize,
+) Allocator.Error![]const u8 {
+    const count = @min(statements, spans.len);
+    if (count == 0) return "no statement ran";
+    return arena.print("lines {d}-{d} ran{s}", .{
+        hint_module.line_at(source, @min(spans[0].start, source.len)),
+        hint_module.line_at(source, @min(spans[count - 1].start, source.len)),
+        if (calls > 0) "" else " (no tool call)",
+    });
 }
 
 /// A batch runs: the statements so far, for the outcome gate.
@@ -1079,11 +1167,36 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         if (s.end.statements == 0 or declarations_only) {
             return syntax_refusal(arena, source, body, runner.catalog, runner);
         }
-        runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
-        if (hint.len > 0) runner.err = try arena.print("{s}\nhint: {s}", .{ body, hint });
-    } else if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
-        runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
+        const message = if (hint.len > 0)
+            try arena.print("{s}\nhint: {s}", .{ body, hint })
+        else
+            body;
+        runner.err = try arena.print(
+            "{s}\nthe streamed run stopped at this syntax error; {s}",
+            .{ message, try stream_ran(
+                arena,
+                source,
+                runner.top_spans,
+                s.end.statements,
+                runner.calls.items.len,
+            ) },
+        );
+    } else {
+        if (s.stop_line > 0) runner.err = try arena.print(
+            "[string \"codemode\"]:{d}: the streamed run stopped: {s}; {s}",
+            .{ s.stop_line, runner.err, try stream_ran(
+                arena,
+                source,
+                runner.top_spans,
+                s.end.statements,
+                runner.calls.items.len,
+            ) },
+        );
+        if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
+            runner.statements =
+                try failure_module.statements(arena, &parser.ast, runner.catalog);
+        }
     }
     return report(runner, try gate_end(runner, s.end.end), source);
 }
@@ -1172,6 +1285,10 @@ fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.W
     const runner: *Runner = @ptrCast(@alignCast(context));
     // The engine sends errors directly; only normal outputs count against its output budget.
     if (kind != .err) runner.lua_output_bytes += @intCast(text.len + 1);
+    switch (kind) {
+        .text, .console => runner.stream_effects = true,
+        .result, .err => {},
+    }
     keep_out(runner, kind, text) catch {
         runner.write_failed = true;
         return error.WriteFailed;
@@ -1233,18 +1350,20 @@ fn host_store(
 ) Allocator.Error![]const u8 {
     const runner: *Runner = @ptrCast(@alignCast(context));
     const kept_key = try store_key(runner.arena, key);
+    const bytes = kept_key.len + json_text.len;
+    if (bytes > STORE_BYTES_MAX - runner.stored_bytes) return "store budget exceeded";
+    runner.stored_bytes += bytes;
     const shared = runner.options.session_store orelse {
-        return runner.local_store.put(runner.arena, kept_key, json_text);
+        try runner.local_store.put(runner.arena, kept_key, json_text);
+        return "";
     };
     const io = runner.options.io.?;
     shared.mutex.lockUncancelable(io);
     defer shared.mutex.unlock(io);
-    const refused = try shared.put(runner.options.store_allocator.?, kept_key, json_text);
-    if (refused.len == 0) {
-        runner.effect_ran = true;
-        runner.stream_effects = true;
-    }
-    return refused;
+    try shared.put(runner.options.store_allocator.?, kept_key, json_text);
+    runner.effect_ran = true;
+    runner.stream_effects = true;
+    return "";
 }
 
 fn runner_of(ev: *Eval) *Runner {
@@ -1320,6 +1439,74 @@ fn setup(ev: *Eval) LuaFailure!void {
     );
     try entry_helpers(ev, table);
     ev.on_watch = watch_read;
+    ev.on_string_field = string_field;
+}
+
+/// s.KEY of a string the string library does not give, or s.lines (Eval.on_string_field):
+/// `text` is the string, `path` a one-line string that is no recent result. A data field of a
+/// recent plain result comes from its text (bash, find, ls) or from its call made again as data
+/// (read, grep); a data field of another text is an error that says how to get data.
+fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Value {
+    if (k.kind != .string) return lib_value;
+    const runner = runner_of(ev);
+    const key = try ev.arena.dupe(u8, value.as_str(&ev.o, k));
+    if (std.mem.eql(u8, key, "text")) return s;
+    const text = value.as_str(&ev.o, s);
+    const recent = runner.recent.get(text);
+    if (std.mem.eql(u8, key, "path") and recent == null and
+        std.mem.findScalar(u8, text, '\n') == null) return s;
+    if (std.mem.eql(u8, key, "lines")) {
+        if (recent) |call| if (call.tool == .read) {
+            const data = try structured_again(ev, runner, call);
+            const lines = if (data.kind == .table) value.raw_get_str(
+                &ev.o,
+                data.u.t,
+                "lines",
+            ) else NIL;
+            if (lines.kind == .table) return recent_text.lines_list(ev, lines.u.t);
+        };
+    }
+    if (lib_value.kind != .nil) return lib_value;
+    const field = std.meta.stringToEnum(recent_text.Field, key) orelse return NIL;
+    const call = recent orelse return recent_text.no_field(ev, key);
+    const got = switch (call.tool) {
+        .bash => try recent_text.bash_field(ev, s, field),
+        .find, .ls => try recent_text.list_field(ev, s, field),
+        .read, .grep => got: {
+            const data = try structured_again(ev, runner, call);
+            if (data.kind != .table) break :got null;
+            break :got try eval.index_value(ev, data, k, null);
+        },
+    };
+    return got orelse recent_text.no_field(ev, key);
+}
+
+/// A recent plain result's call made again, as data: a second call of the tool.
+fn structured_again(ev: *Eval, runner: *Runner, call: recent_text.Call) LuaFailure!Value {
+    const tool = runner.tools[call.index];
+    const result = try nested_call(ev, runner, tool.name, call.args_json, true, tool.effect, .ok);
+    const out = try give_result(ev, runner, tool.name, result, .{ .structured = true });
+    return lib.arg(out, 0);
+}
+
+/// Keeps the call of a plain text result of read, grep, bash, find or ls (string_field).
+fn remember_text(
+    ev: *Eval,
+    runner: *Runner,
+    index: usize,
+    fields: Value,
+    args_json: []const u8,
+    out: []const Value,
+) LuaFailure!void {
+    const tool = std.meta.stringToEnum(recent_text.Tool, runner.tools[index].name) orelse return;
+    if (fields.kind != .table) return;
+    if (value.raw_get_str(&ev.o, fields.u.t, "structured").kind != .nil) return;
+    if (out.len == 0 or out[0].kind != .string) return;
+    try runner.recent.remember(runner.arena, value.as_str(&ev.o, out[0]), .{
+        .tool = tool,
+        .index = @intCast(index),
+        .args_json = try runner.arena.dupe(u8, args_json),
+    });
 }
 
 /// Client prefixes name catalog tools, not helpers. Other missing names give nil.
@@ -1753,6 +1940,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
         if (change) |change_index| try attach_revert(ev, out[0], change_index);
     }
+    if (!form.structured) try remember_text(ev, runner, index, fields, args_json, out);
     return out;
 }
 
@@ -1787,22 +1975,6 @@ fn with_lines(
     if (lines.len == 0) return text;
     const joined = try std.mem.join(arena, "\n", lines);
     return std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", joined });
-}
-
-/// `text` with the rewrite note when the script's writes replaced 2 or more existing files
-/// whole: once per session (Options.rewrite_noted).
-fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
-    const noted = runner.options.rewrite_noted orelse return text;
-    const t = if (runner.trace) |*t| t else return text;
-    const n = try t.overwritten(runner.arena);
-    if (n < 2 or noted.swap(true, .acq_rel)) return text;
-    return runner.arena.print(
-        "{s}\n\nnote: this script rewrote {d} existing files whole. For one change in many " ++
-            "files, replace_all{{find=..., with=..., glob={{\"src/**/*.c\",\"docs/**/*.md\"}}, " ++
-            "regex=true, expect=N}} finds them, checks the count and writes only the changed " ++
-            "ones; a moved folder: git mv first.",
-        .{ text, n },
-    );
 }
 
 /// Keeps the explore block of the request's first grep or scout for the end of the run, once
@@ -4138,7 +4310,6 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
     text = try mail_note(runner, text);
-    text = try rewrite_note(runner, text);
     text = try report_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);

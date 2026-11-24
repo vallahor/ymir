@@ -40,8 +40,12 @@ const HELPER_MEANT = [_]Meant{
 /// run's catalog. A call of `tools.NAME` that names no tool is the name check's (name_check.zig):
 /// it knows the run's tools table and the script's own entries.
 pub fn check(arena: Allocator, tree: *const Ast, tools: []const Tool) Allocator.Error!?[]const u8 {
-    return check_from(arena, tree, 0, tools);
+    const found = try check_from(arena, tree, 0, tools) orelse return null;
+    return found.text;
 }
+
+/// The problems a check found: the shown ones as one text, and the count of all of them.
+pub const Found = struct { text: []const u8, count: u32 };
 
 /// `check` of the nodes from `first` (the statements of a streamed run not run yet).
 pub fn check_from(
@@ -49,14 +53,15 @@ pub fn check_from(
     tree: *const Ast,
     first: u32,
     tools: []const Tool,
-) Allocator.Error!?[]const u8 {
+) Allocator.Error!?Found {
     const defined = try name_check.defined_of(arena, tree);
     const protected = try name_check.protected_of(arena, tree);
     var problems: std.ArrayList([]const u8) = .empty;
+    var positions: Positions = .{ .source = tree.source };
     const kinds = tree.nodes.items(.kind);
     for (kinds[first..], first..) |kind, index| {
         if (kind != .call or protected[index]) continue;
-        try call_problems(arena, tree, @intCast(index), &defined, tools, &problems);
+        try call_problems(arena, tree, @intCast(index), &defined, tools, &positions, &problems);
     }
     if (problems.items.len == 0) return null;
     var text: std.ArrayList(u8) = .empty;
@@ -69,8 +74,45 @@ pub fn check_from(
         "\n{d} more problems",
         .{problems.items.len - PROBLEMS_SHOWN},
     );
-    return text.items;
+    return .{ .text = text.items, .count = @intCast(problems.items.len) };
 }
+
+/// The position of each checked call: the line and the column of its callee. The calls of one
+/// callee on one line take its next places in turn.
+const Positions = struct {
+    source: []const u8,
+    /// "LINE NEEDLE": the byte of the line where the next search of the needle starts.
+    from: std.StringHashMapUnmanaged(usize) = .empty,
+
+    /// `[string "codemode"]:LINE:COLUMN: ` of the next call of `needle` at `line`.
+    fn prefix(
+        positions: *Positions,
+        arena: Allocator,
+        line: u32,
+        needle: []const u8,
+    ) Allocator.Error![]const u8 {
+        const source = positions.source;
+        var start: usize = 0;
+        var at_line: u32 = 1;
+        // Each turn passes one line break: bounded by the source.
+        while (at_line < line and start < source.len) : (at_line += 1) {
+            const end = std.mem.findScalarPos(u8, source, start, '\n') orelse source.len;
+            start = @min(end + 1, source.len);
+        }
+        const rest = source[start..];
+        const text = rest[0 .. std.mem.findScalar(u8, rest, '\n') orelse rest.len];
+        const key = try arena.print("{d} {s}", .{ line, needle });
+        const from = positions.from.get(key) orelse 0;
+        var column: usize = 1;
+        if (from <= text.len) {
+            if (std.mem.find(u8, text[from..], needle)) |at| {
+                column = from + at + 1;
+                try positions.from.put(arena, key, from + at + needle.len);
+            }
+        }
+        return arena.print("[string \"codemode\"]:{d}:{d}: ", .{ line, column });
+    }
+};
 
 /// One named field of a literal table: its key and its value node.
 const Field = struct { key: []const u8, value: NodeId };
@@ -107,11 +149,18 @@ fn call_problems(
     id: NodeId,
     defined: *const name_check.Defined,
     tools: []const Tool,
+    positions: *Positions,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     const node = tree.full(id);
     assert(node.kind == .call);
-    const prefix = try arena.print("[string \"codemode\"]:{d}: ", .{node.line});
+    // The line of the callee: of the table that `tools.NAME` indexes.
+    const callee_node = tree.full(node.a);
+    const line_raw = if (callee_node.kind == .index)
+        tree.full(callee_node.a).line
+    else
+        callee_node.line;
+    const line: u32 = @intCast(@max(line_raw, 0));
     if (name_check.tools_field(tree, node.a)) |name| {
         if (defined.has("tools")) return;
         if (defined.has(try std.mem.concat(arena, u8, &.{ "tools.", name }))) return;
@@ -119,6 +168,8 @@ fn call_problems(
         if (!tool.strict) return;
         if (std.meta.stringToEnum(tool_fields.Intent, tool.name) != null) return;
         const fields = try literal_fields(arena, tree, node) orelse return;
+        const needle = try std.mem.concat(arena, u8, &.{ "tools.", name });
+        const prefix = try positions.prefix(arena, line, needle);
         return tool_problems(arena, tree, tool, fields, prefix, problems);
     }
     const callee = tree.full(node.a);
@@ -128,6 +179,7 @@ fn call_problems(
     const helper = helpers.helper_of(name) orelse return;
     if (tree.span_ids(node.list).len != 1) return;
     const fields = try literal_fields(arena, tree, node) orelse return;
+    const prefix = try positions.prefix(arena, line, name);
     if (try helper_problem(arena, helper, fields)) |problem| {
         try problems.append(arena, try std.mem.concat(arena, u8, &.{ prefix, problem }));
     }
@@ -342,8 +394,18 @@ test "codemode static check: an unknown field of a helper refuses the script" {
     const arena = arena_state.allocator();
     const u = (try check_source(arena, &parser, "local x = 1\ntail{path='a', nn=3}")).?;
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:2: tail: unknown field nn; fields: path, n, match, regex",
+        "[string \"codemode\"]:2:1: tail: unknown field nn; fields: path, n, match, regex",
         u,
+    );
+    // Two calls of one helper on one line: each names its own column.
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1:13: tail: unknown field nn; fields: path, n, match, regex\n" ++
+            "[string \"codemode\"]:1:34: tail: unknown field nn; fields: path, n, match, regex",
+        (try check_source(
+            arena,
+            &parser,
+            "local a = 1 tail{path='a', nn=3} tail{path='b', nn=4}",
+        )).?,
     );
     // known fields, expect, a computed argument and a positional helper pass
     try testing.expectEqual(
@@ -389,13 +451,13 @@ test "codemode static check: the literal fields of a strict tool" {
     const arena = arena_state.allocator();
     // A missing required field names its choices.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
+        "[string \"codemode\"]:1:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
             "on, path, paths",
         (try check_source(arena, &parser, "tools.probe{path='x'}")).?,
     );
     // A typo of a field given too.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1: tools.probe: unknown field pth (did you mean path? it is " ++
+        "[string \"codemode\"]:1:1: tools.probe: unknown field pth (did you mean path? it is " ++
             "given too); fields: limit, mode, on, path, paths",
         (try check_source(arena, &parser, "tools.probe{mode='a', path='x', pth='y'}")).?,
     );
@@ -406,9 +468,9 @@ test "codemode static check: the literal fields of a strict tool" {
     );
     // A literal of a type the schema does not take; a number for a string field is its text.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1: tools.probe: limit must be an integer, not a boolean\n[string " ++
-            "\"codemode\"]:1: tools.probe: on must be a boolean, not a string\n[string " ++
-            "\"codemode\"]:1: tools.probe: paths must be an array, not a string",
+        "[string \"codemode\"]:1:1: tools.probe: limit must be an integer, not a boolean\n" ++
+            "[string \"codemode\"]:1:1: tools.probe: on must be a boolean, not a string\n[string " ++
+            "\"codemode\"]:1:1: tools.probe: paths must be an array, not a string",
         (try check_source(
             arena,
             &parser,
@@ -418,8 +480,8 @@ test "codemode static check: the literal fields of a strict tool" {
     // Every problem of the script goes into one error, a line each; the client prefix names the
     // tool.
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
-            "on, path, paths\n[string \"codemode\"]:2: tools.probe: limit must be an integer, " ++
+        "[string \"codemode\"]:1:1: tools.probe: mode is required (a, b); fields: limit, mode, " ++
+            "on, path, paths\n[string \"codemode\"]:2:1: tools.probe: limit must be an integer, " ++
             "not a table",
         (try check_source(
             arena,
@@ -483,7 +545,7 @@ test "codemode static check: an unknown helper field meant for another field nam
         std.mem.startsWith(
             u8,
             git,
-            "[string \"codemode\"]:1: git: unknown field diff (did you mean hunks=true?); " ++
+            "[string \"codemode\"]:1:1: git: unknown field diff (did you mean hunks=true?); " ++
                 "unknown field zz; fields: base, rev,",
         ),
     );
@@ -496,7 +558,7 @@ test "codemode static check: an unknown helper field meant for another field nam
         ) != null,
     );
     try testing.expectEqualStrings(
-        "[string \"codemode\"]:1: tests: unknown field test (did you mean names?); fields: " ++
+        "[string \"codemode\"]:1:1: tests: unknown field test (did you mean names?); fields: " ++
             "packages, names, seconds",
         (try check_source(arena, &parser, "tests{test='a'}")).?,
     );

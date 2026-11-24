@@ -371,6 +371,8 @@ pub const StreamGate = struct {
         statements: []const ast.NodeId,
         /// No statement comes after these.
         last: bool,
+        /// The source has ended: `tree.source` is all of it.
+        ended: bool,
     };
 
     pub const Verdict = union(enum) {
@@ -386,8 +388,9 @@ pub const StreamGate = struct {
 /// runs as soon as the parser has it and `gate` lets it, in one Eval: the main chunk's locals
 /// and the globals stay from one statement to the next. A statement is complete when the token
 /// after it is read. A main-block goto without its label holds its statement and the next ones;
-/// a `return` waits for the end of the source. A syntax error ends the run; the statements that
-/// ran keep their effects. Statements after a `return` that ran are parsed, not run.
+/// a `return` runs once the token after it is read. A syntax error ends the run; the statements
+/// that ran keep their effects. After a `return` ran, the run ends with its values: the rest
+/// is parsed, not run, and its syntax error does not count.
 pub fn run_streamed(
     gpa: Allocator,
     h: host.Host,
@@ -456,7 +459,10 @@ fn stream_main(
     // Each step parses at least one statement or ends: bounded by the source.
     while (true) {
         const step = try p.stream_next();
-        if (step == .failed) return stream_syntax(ev, p, s, true);
+        if (step == .failed) {
+            if (returned != null) break;
+            return stream_syntax(ev, p, s, true);
+        }
         if (p.ast.source.len > ast.SOURCE_MAX) return stream_error(
             ev,
             "source exceeds 1 MiB",
@@ -477,6 +483,7 @@ fn stream_main(
                 .first_node = first_node,
                 .statements = p.stream_statements(),
                 .last = last,
+                .ended = p.lx.source == null,
             };
             const verdict: StreamGate.Verdict = if (gate) |g| try g.check(
                 g.context,
@@ -859,6 +866,15 @@ test "a streamed run that does not parse at its end keeps what ran" {
     defer r[1].deinit();
     try testing.expect(r[0].end == .failed);
     try testing.expect(r[0].syntax_error);
+    try testing.expectEqual(@as(u32, 2), r[0].statements);
+}
+
+test "a streamed main-block return runs once the next token is read and ends the run" {
+    const text = "print('one')\nreturn 7\nprint('x')\nx = = 2\n";
+    var r = try expect_streamed(text, &.{ 22, text.len }, "one\n7\n");
+    defer r[1].deinit();
+    try testing.expect(r[0].end == .done);
+    try testing.expect(!r[0].syntax_error);
     try testing.expectEqual(@as(u32, 2), r[0].statements);
 }
 

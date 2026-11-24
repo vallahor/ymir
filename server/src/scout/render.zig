@@ -728,24 +728,16 @@ fn render_query(
         try w.writeAll(q.note.message());
         try w.writeAll(".\n");
     }
-    if (q.lsp) |row| {
-        try w.writeAll("  [LSP ");
-        try label(w, row.path);
-        try w.print(": {t}; {s}; {s}]\n", .{ row.status, row.detail, row.recovery });
-    }
+    // A semantic query with rows shown needs no account of the bounded language server lookup.
+    const semantic_rows = (q.op == .definition or q.op == .references) and groups.items.len > 0;
     const ok = q.status == .ok or q.status == .no_match;
-    if (!noted and (q.partial or !ok)) {
-        try w.writeAll("  ");
-        try w.writeAll(q.coverage.message());
-        try w.writeByte('\n');
-    }
-    if (q.seed) |s| {
-        try w.print("  Uses of {s} ", .{@tagName(s.kind)});
-        try label(w, s.name);
-        try w.writeAll(" (");
-        try label(w, s.path);
-        try lines_label(w, s.first, s.last);
-        try w.writeAll(").\n");
+    if (!noted and !semantic_rows and (q.partial or !ok)) {
+        const coverage = try q.coverage_text(arena);
+        if (coverage.len > 0) {
+            try w.writeAll("  ");
+            try label(w, coverage);
+            try w.writeByte('\n');
+        }
     }
     if (!noted and !q.stop.any() and q.status == .no_match and (q.partial or packet.partial)) {
         try w.writeAll(
@@ -1018,8 +1010,6 @@ test "scout display: alias escaped paths without changing evidence payloads" {
     try packet.queries.append(arena, .{
         .id = "test",
         .op = .body,
-        .seed = symbol,
-        .lsp = .{ .path = native, .status = .empty, .detail = native, .recovery = "retry" },
     });
     const query = &packet.queries.items[0];
     const group = try query.group(arena, native);
@@ -1058,13 +1048,12 @@ test "scout display: alias escaped paths without changing evidence payloads" {
     const definition = get(file, "symbols").?.array.items[0];
     const range = get(file, "ranges").?.array.items[0];
     const target = get(get(json, "retention").?, "targets").?.array.items[0];
-    for ([_]JsonValue{ file, definition, range, target, get(row, "lsp").? }) |entry| {
+    for ([_]JsonValue{ file, definition, range, target }) |entry| {
         try testing.expectEqualStrings(aliased, string_of(get(entry, "path")));
     }
     try testing.expectEqualStrings(native, string_of(get(definition, "name")));
     try testing.expectEqualStrings(native, string_of(get(range, "text")));
     try testing.expectEqualStrings(native, string_of(get(range, "def")));
-    try testing.expectEqualStrings(native, string_of(get(get(row, "lsp").?, "detail")));
 }
 
 test "scout display: use aliases in Lua call roots before escaping" {

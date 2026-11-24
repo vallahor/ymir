@@ -330,6 +330,8 @@ fn write_text(
     switch (result.state) {
         .passed => {},
         .failed => {
+            // A silent failure says so: the facts line alone reads as the output.
+            if (preview.text.len == 0) try writer.writeAll("(no output)\n");
             try writer.print("[exit {d} · ", .{exit.?});
             try write_time(writer, ms);
             if (cwd) |dir| try writer.print(" · ended in {s}", .{dir});

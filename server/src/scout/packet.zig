@@ -12,7 +12,24 @@ const Language = line_finder.Language;
 
 pub const Op = enum { orient, files, symbols, body, occurrences, references, definition };
 
-pub const Status = enum { ok, no_match, ambiguous, unresolved, unavailable, budget_exhausted };
+/// The last nine: the language server's answer to a definition or references query.
+pub const Status = enum {
+    ok,
+    no_match,
+    ambiguous,
+    unresolved,
+    unavailable,
+    budget_exhausted,
+    confirmed,
+    recovery,
+    empty,
+    startup,
+    @"error",
+    timeout,
+    cancelled,
+    blocked,
+    busy,
+};
 
 /// What a query's rows cover.
 pub const Coverage = enum {
@@ -21,8 +38,9 @@ pub const Coverage = enum {
     metadata,
     files,
     text,
-    references,
-    semantic,
+    /// The language server's detail (`QueryResult.detail`).
+    lsp,
+    semantic_unavailable,
     semantic_spent,
     unresolved,
     unavailable,
@@ -35,8 +53,9 @@ pub const Coverage = enum {
                 "not executed; ancestor instructions outside roots are not read",
             .files => "bounded file metadata; pattern is a literal path substring, not a glob",
             .text => "text; literal line occurrences, not semantic references",
-            .references => "syntax; uses of the defined name by line, not semantic references",
-            .semantic => "LSP confirmed",
+            .lsp => "",
+            .semantic_unavailable => "semantic references unavailable; use explicit occurrences " ++
+                "for literal text coverage",
             .semantic_spent => "semantic fanout or deadline exhausted; narrow queries",
             .unresolved => "dependency has no resolved targets; inspect its status and partial " ++
                 "coverage",
@@ -44,31 +63,6 @@ pub const Coverage = enum {
                 "use explicit text occurrences or narrow paths",
         };
     }
-};
-
-/// The status of a scout LSP row.
-pub const LspStatus =
-    enum {
-        confirmed,
-        recovery,
-        empty,
-        unavailable,
-        startup,
-        @"error",
-        timeout,
-        cancelled,
-        blocked,
-        busy,
-        skipped,
-    };
-
-/// Why the language server did not confirm a query's rows: `[LSP <path>: <status>; <detail>;
-/// <recovery>]`.
-pub const LspRow = struct {
-    path: []const u8,
-    status: LspStatus,
-    detail: []const u8,
-    recovery: []const u8,
 };
 
 /// The coverage suffix of a scan a bound stopped early.
@@ -169,11 +163,8 @@ pub const QueryResult = struct {
     /// Files searched (shown for a stop and a complete no_match).
     searched: u32 = 0,
     note: Note = .none,
-    /// References: the definition whose uses the rows are.
-    seed: ?Symbol = null,
-    /// References: why the language server did not confirm the rows; null: it did, or it was not
-    /// asked.
-    lsp: ?LspRow = null,
+    /// Coverage lsp: the language server's detail.
+    detail: []const u8 = "",
     /// Occurrences: hits counted and files with hits.
     hits: u32 = 0,
     hit_files: u32 = 0,
@@ -195,6 +186,15 @@ pub const QueryResult = struct {
         }
         try result.groups.append(arena, .{ .path = path });
         return &result.groups.items[result.groups.items.len - 1];
+    }
+
+    /// The coverage text: the language server's detail, or the coverage message with the
+    /// incomplete scan suffix.
+    pub fn coverage_text(result: *const QueryResult, arena: Allocator) Allocator.Error![]const u8 {
+        if (result.coverage == .lsp) return result.detail;
+        const message = result.coverage.message();
+        if (!result.incomplete) return message;
+        return arena.print("{s}{s}", .{ message, INCOMPLETE_SCAN });
     }
 };
 
@@ -336,8 +336,6 @@ pub fn display_packet(
             group.ranges = try group.ranges.clone(arena);
             for (group.ranges.items) |*range| range.path = try aliases.path(arena, range.path);
         }
-        if (query.seed) |*seed| seed.path = try aliases.path(arena, seed.path);
-        if (query.lsp) |*row| row.path = try aliases.path(arena, row.path);
         query.focus = try aliases.path(arena, query.focus);
         query.rest = try query.rest.clone(arena);
         query.tests = try query.tests.clone(arena);
@@ -381,12 +379,6 @@ const GroupOut = struct {
     symbols: []const SymbolOut,
     ranges: []const RangeOut,
 };
-const LspOut = struct {
-    path: []const u8,
-    status: []const u8,
-    detail: []const u8,
-    recovery: []const u8,
-};
 const QueryOut = struct {
     id: []const u8,
     op: []const u8,
@@ -399,7 +391,6 @@ const QueryOut = struct {
     hit_files: u32,
     stop: []const u8,
     note: []const u8,
-    lsp: ?LspOut,
     groups: []const GroupOut,
 };
 
@@ -439,13 +430,11 @@ pub fn details(
                 .ranges = ranges,
             };
         }
-        var coverage: []const u8 = q.coverage.message();
-        if (q.incomplete) coverage = try arena.print("{s}{s}", .{ coverage, INCOMPLETE_SCAN });
         out.* = .{
             .id = q.id,
             .op = @tagName(q.op),
             .status = @tagName(q.status),
-            .coverage = coverage,
+            .coverage = try q.coverage_text(arena),
             .partial = q.partial,
             .more = q.more,
             .next = q.next,
@@ -453,12 +442,6 @@ pub fn details(
             .hit_files = q.hit_files,
             .stop = try q.stop.text(arena),
             .note = q.note.message(),
-            .lsp = if (q.lsp) |row| .{
-                .path = row.path,
-                .status = @tagName(row.status),
-                .detail = row.detail,
-                .recovery = row.recovery,
-            } else null,
             .groups = groups,
         };
     }
