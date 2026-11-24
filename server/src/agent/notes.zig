@@ -70,9 +70,8 @@ pub const Sources = struct {
         ) Allocator.Error![]const u8,
         /// The supervisor steers that arrived before this request boundary.
         take_steers: TakeSteers = none_steers,
-        /// A session's mail that arrived before this request boundary, as one text ("": none).
-        take_mail: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 =
-            none_status,
+        /// The agent's mail that arrived before this request boundary, as notice texts.
+        take_mail: TakeSteers = none_steers,
         /// The live task anchor, borrowed until the next focus update.
         fold_anchor: *const fn (context: *anyopaque) []const u8 = none_anchor,
 

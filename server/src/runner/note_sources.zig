@@ -137,28 +137,47 @@ fn take_steers(context: *anyopaque, arena: Allocator) Allocator.Error![]const []
     return texts;
 }
 
-const SESSION_MAIL_MAX = 64;
+const MAIL_MAX = 64;
 
-/// A session's unread mail, not its calls, as one notice: a mail that comes while the turn
-/// is busy joins its next request, not a new turn. A worker's mail waits for its next turn.
-fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8 {
-    const workers = if (from(context).workers) |*workers| workers else return "";
+/// The agent's unread mail, not its calls, as notices: a mail that comes while the turn is
+/// busy joins its next request, not a new turn. A worker gets its parent's mail first, then
+/// the rest, as in the reference (two notices); a session gets one.
+fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
+    const workers = if (from(context).workers) |*workers| workers else return &.{};
     const me = workers.push.me;
-    if (!std.mem.startsWith(u8, me, SESSION_PREFIX)) return "";
-    const mail = worker_db.notice_take(workers.db, arena, me, SESSION_MAIL_MAX) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => |other| {
-                std.log.warn("the session mail was not read: {t}", .{other});
-                return "";
-            },
-        };
-    var text: std.Io.Writer.Allocating = .init(arena);
-    for (mail, 0..) |*message, index| {
-        if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
-        message.write_notice(&text.writer) catch return error.OutOfMemory;
+    return mail_notices(arena, workers.db, me) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => |other| {
+            std.log.warn("the agent's mail was not read: {t}", .{other});
+            return &.{};
+        },
+    };
+}
+
+/// An allocating writer fails only when its allocation fails.
+fn mail_notices(
+    arena: Allocator,
+    db: sqlite.Db,
+    me: []const u8,
+) (worker_db.Error || std.Io.Writer.Error)![]const []const u8 {
+    const parent = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
+        ""
+    else
+        try worker_db.run_parent(db, arena, me) orelse "";
+    const mail = try worker_db.notice_take(db, arena, me, MAIL_MAX);
+    if (mail.len == 0) return &.{};
+    var from_parent: std.Io.Writer.Allocating = .init(arena);
+    var rest: std.Io.Writer.Allocating = .init(arena);
+    for (mail) |*message| {
+        const parent_mail = parent.len > 0 and std.mem.eql(u8, message.sender, parent);
+        const text = if (parent_mail) &from_parent else &rest;
+        if (text.written().len > 0) try text.writer.writeAll("\n\n");
+        try message.write_notice(&text.writer);
     }
-    return text.written();
+    var texts: std.ArrayList([]const u8) = try .initCapacity(arena, 2);
+    if (from_parent.written().len > 0) texts.appendAssumeCapacity(from_parent.written());
+    if (rest.written().len > 0) texts.appendAssumeCapacity(rest.written());
+    return texts.items;
 }
 
 fn fold_anchor(context: *anyopaque) []const u8 {

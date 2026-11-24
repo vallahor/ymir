@@ -1470,14 +1470,14 @@ fn take_supervisor_steers(native: *Native) TurnError!bool {
     return texts.len > 0;
 }
 
-/// A session's mail joins the next request: a notice that came while the turn was busy
+/// The agent's mail joins the next request: a notice that came while the turn was busy
 /// costs no request of its own. At the turn's end it waits for the idle mail watch.
 fn take_mail(native: *Native) TurnError!void {
     var scratch: std.heap.ArenaAllocator = .init(native.gpa);
     defer scratch.deinit();
     const sources = native.notes;
-    const text = try sources.vtable.take_mail(sources.context, scratch.allocator());
-    if (text.len > 0) try native.append_user_text(text);
+    const texts = try sources.vtable.take_mail(sources.context, scratch.allocator());
+    for (texts) |text| try native.append_user_text(text);
 }
 
 /// Put each queued user steer in its own step before selecting a fold boundary.
