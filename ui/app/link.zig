@@ -1393,14 +1393,11 @@ pub fn relink(
             app.status.usage.connected(client.serves(ymir_client.provider_usage.METHOD));
             try start_sessions(app, client, arena, project);
             if (app.current()) |current| {
-                const id = try arena.dupe(u8, current);
-                const pending = if (app.local_queue()) |q| q.needs_snapshot else false;
-                if (pending) {
+                // The replay updates the active settings. Only a gap needs a new snapshot.
+                if (app.local_queue()) |q| if (q.needs_snapshot) {
+                    const id = try arena.dupe(u8, current);
                     open(app, client, arena, id) catch |err| try report(app, client, "open", err);
-                } else {
-                    try read_session(app, client, arena, id);
-                    _ = try load_model_catalog(app, client, arena, id);
-                }
+                };
             } else try load_project_draft(app, client, arena, project);
             return;
         } else |err| switch (err) {
