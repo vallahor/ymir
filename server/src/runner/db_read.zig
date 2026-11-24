@@ -5,6 +5,8 @@ const Query = @import("../workers/query.zig");
 const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const Result = @import("../codemode/catalog.zig").Result;
+const hint_module = @import("../codemode/hint.zig");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Stop = *const std.atomic.Value(bool);
 const Error = Query.ReadError || error{
@@ -461,7 +463,7 @@ fn read_db(
     try connection.set_authorizer(authorize, @constCast(&policy));
     const sql = try arena.dupeSentinel(u8, args.sql, 0);
     var statement = connection.prepare_read(sql) catch |err|
-        return sql_failure(connection, arena, err);
+        return query_failure(connection, io, arena, target, args.sql, err);
     defer statement.finalize();
     if (statement.column_count() == 0) return error.BadArguments;
     if (args.args.len > statement.parameter_count()) return error.BadArguments;
@@ -471,7 +473,175 @@ fn read_db(
     };
     try Query.bind(statement, args.args);
     return Query.render(arena, statement, row_limit(args.limit, 200), "") catch |err|
-        sql_failure(connection, arena, err);
+        query_failure(connection, io, arena, target, args.sql, err);
+}
+
+/// A failed db{} query: the SQLite message, then the names it needs (miss_hint).
+fn query_failure(
+    connection: sqlite.Db,
+    io: std.Io,
+    arena: Allocator,
+    target: Target,
+    sql: []const u8,
+    err: Error,
+) Error!Result {
+    const failure = try sql_failure(connection, arena, err);
+    const hint = hint: {
+        var names = try names_connection(io, arena, target);
+        defer names.close();
+        break :hint try miss_hint(names, arena, sql, failure.text);
+    };
+    if (hint.len > 0) return .{
+        .text = try arena.print("{s}; {s}", .{ failure.text, hint }),
+        .failed = true,
+    };
+    if (std.mem.find(u8, failure.text, "no such table") == null) return failure;
+    return .{ .text = try arena.print(
+        "{s}; the tables: SELECT name FROM sqlite_master WHERE type='table'",
+        .{failure.text},
+    ), .failed = true };
+}
+
+/// The database whose names a miss hint gives: the declared layout of project.db or
+/// planner.db (the snapshot holds only the caller's rows), else the file itself.
+fn names_connection(io: std.Io, arena: Allocator, target: Target) Error!sqlite.Db {
+    switch (target) {
+        .session, .external => |path| return open_file(io, arena, path),
+        .project, .planner => {},
+    }
+    var connection = try sqlite.Db.open_workspace();
+    errdefer connection.close();
+    const kind: schema.Kind = if (target == .project) .project else .planner;
+    for (schema.of(kind).objects) |object| try connection.exec(object.sql);
+    if (target == .project) try connection.exec(schema.in_place.approval.sql);
+    return connection;
+}
+
+const NEAR_PART = 3;
+const ALL_TABLES_MAX = 8;
+const HINT_NAMES_MAX = 500;
+const MISS_MARKS = [_][]const u8{ "no such table: ", "no such column: " };
+
+/// The names a failed query needs, after its message: for an unknown table the tables, for
+/// an unknown column the columns of the tables the query names (of every table when there
+/// are at most ALL_TABLES_MAX), then the nearest real name. "" when none apply.
+fn miss_hint(
+    names: sqlite.Db,
+    arena: Allocator,
+    sql: []const u8,
+    message: []const u8,
+) Error![]const u8 {
+    const tables = try names_of(names, arena, null);
+    if (tables.len == 0) return "";
+    const is_table = std.mem.find(u8, message, "no such table") != null;
+    if (!is_table and std.mem.find(u8, message, "no such column") == null) return "";
+    var missing: []const u8 = "";
+    for (MISS_MARKS) |mark| {
+        const at = std.mem.find(u8, message, mark) orelse continue;
+        missing = std.mem.trim(u8, message[at + mark.len ..], " \t\r\n");
+        if (std.mem.findAny(u8, missing, " ;\n")) |end| missing = missing[0..end];
+        if (std.mem.findScalarLast(u8, missing, '.')) |dot| missing = missing[dot + 1 ..];
+    }
+    const sql_lower = try std.ascii.allocLowerString(arena, sql);
+    var named: std.ArrayList([]const u8) = .empty;
+    for (tables) |table| {
+        if (has_word(sql_lower, try std.ascii.allocLowerString(arena, table))) {
+            try named.append(arena, table);
+        }
+    }
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var near: []const u8 = "";
+    if (is_table) {
+        try text.writer.writeAll("tables: ");
+        try write_joined(&text.writer, tables, ", ");
+        near = try closest(arena, missing, tables);
+    } else {
+        const few = named.items.len == 0 and tables.len <= ALL_TABLES_MAX;
+        const shown = if (few) tables else named.items;
+        var all: std.ArrayList([]const u8) = .empty;
+        for (shown) |table| {
+            const columns = try names_of(names, arena, table);
+            if (columns.len == 0) continue;
+            try all.appendSlice(arena, columns);
+            if (text.written().len > 0) try text.writer.writeAll("; ");
+            try text.writer.print("columns of {s}: ", .{table});
+            try write_joined(&text.writer, columns, ", ");
+        }
+        near = try closest(arena, missing, all.items);
+    }
+    if (near.len > 0) try text.writer.print("; closest: {s}", .{near});
+    return text.written();
+}
+
+/// The tables and views of the database, or the columns of `table`; at most HINT_NAMES_MAX.
+fn names_of(names: sqlite.Db, arena: Allocator, table: ?[]const u8) Error![]const []const u8 {
+    var statement = try names.prepare(if (table == null)
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND " ++
+            "name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 500"
+    else
+        "SELECT name FROM pragma_table_info(?) LIMIT 500");
+    defer statement.finalize();
+    if (table) |name| try statement.bind_text(1, name);
+    var out: std.ArrayList([]const u8) = .empty;
+    while (try statement.step()) {
+        assert(out.items.len < HINT_NAMES_MAX);
+        const name = statement.column_text(0);
+        if (name.len > 0) try out.append(arena, try arena.dupe(u8, name));
+    }
+    return out.items;
+}
+
+/// Whether `word` is one of the words of `text`: runs of a-z, 0-9 and `_`.
+fn has_word(text: []const u8, word: []const u8) bool {
+    var start: usize = 0;
+    for (0..text.len + 1) |index| {
+        const inside = index < text.len and switch (text[index]) {
+            'a'...'z', '0'...'9', '_' => true,
+            else => false,
+        };
+        if (inside) continue;
+        if (index > start and std.mem.eql(u8, text[start..index], word)) return true;
+        start = index + 1;
+    }
+    return false;
+}
+
+fn write_joined(
+    writer: *std.Io.Writer,
+    items: []const []const u8,
+    separator: []const u8,
+) std.Io.Writer.Error!void {
+    for (items, 0..) |item, index| {
+        if (index > 0) try writer.writeAll(separator);
+        try writer.writeAll(item);
+    }
+}
+
+/// The real name nearest to a guessed one, in any case: by edit distance, and a name that
+/// starts the other is near. "" when none is near or the guess exists.
+fn closest(
+    arena: Allocator,
+    guess: []const u8,
+    names: []const []const u8,
+) Allocator.Error![]const u8 {
+    const wanted = try std.ascii.allocLowerString(arena, guess);
+    const limit = @max(2, wanted.len / NEAR_PART);
+    var best: []const u8 = "";
+    var best_distance = limit + 1;
+    for (names) |name| {
+        const lower = try std.ascii.allocLowerString(arena, name);
+        if (std.mem.eql(u8, lower, wanted)) return "";
+        var distance = hint_module.edit_distance(wanted, lower);
+        const long = lower.len >= NEAR_PART and wanted.len >= NEAR_PART;
+        const prefix = std.mem.startsWith(u8, wanted, lower) or
+            std.mem.startsWith(u8, lower, wanted);
+        if (long and prefix) distance = @min(distance, limit);
+        if (distance < best_distance) {
+            best = name;
+            best_distance = distance;
+        }
+    }
+    return best;
 }
 
 fn sql_failure(connection: sqlite.Db, arena: Allocator, err: Error) Error!Result {

@@ -3481,6 +3481,108 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
     }
 }
 
+test "runner coordination: a db miss names the tables or columns, in db{} and tools.db_query" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    {
+        const path = try std.fs.path.join(arena, &.{ root, "x.db" });
+        var external = try sqlite.Db.open(try arena.dupeSentinel(u8, path, 0), .read_write_create);
+        defer external.close();
+        try external.exec("CREATE TABLE a(id, name); CREATE TABLE b(x); " ++
+            "CREATE VIEW v AS SELECT 1 AS one");
+    }
+    const project_db = try arena.dupeSentinel(
+        u8,
+        try std.fs.path.join(arena, &.{ root, "project.db" }),
+        0,
+    );
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = root, .role = .worker },
+    });
+    defer coordination.deinit();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    };
+    const tables = "tables: approval, bell, claim, criterion, decision, entry, event, kv, " ++
+        "link, mail, plan, plan_link, reply, request, run, run_summary, search_doc, " ++
+        "search_unit, session, setting, share, step, summary, task_context_bundle, " ++
+        "task_context_record, task_context_task";
+    const run_columns = "columns of run: id, parent, name, state, created, ended, data, " ++
+        "answer, metadata, session, supervisor, plan, step";
+    const mail_columns = "columns of mail: id, at, sender, recipient, text, urgent, call, " ++
+        "reply_to, read, hops, chain, delivered, failed";
+    const cases = [_]struct { args: []const u8, text: []const u8 }{
+        // An unknown table: the tables, and the nearest one.
+        .{
+            .args = "name='project', sql='SELECT * FROM rnu'",
+            .text = "db: no such table: rnu; " ++ tables ++ "; closest: run",
+        },
+        .{
+            .args = "name='project', sql='SELECT * FROM nope_table'",
+            .text = "db: no such table: nope_table; " ++ tables,
+        },
+        // An unknown column: the columns of the tables the query names.
+        .{
+            .args = "name='project', sql='SELECT nmae FROM run'",
+            .text = "db: no such column: nmae; " ++ run_columns ++ "; closest: name",
+        },
+        .{
+            .args = "name='project', sql='SELECT zzz FROM run'",
+            .text = "db: no such column: zzz; " ++ run_columns,
+        },
+        // No table named and more than 8 tables: no names.
+        .{
+            .args = "name='project', sql='SELECT 1 WHERE zzz'",
+            .text = "db: no such column: zzz",
+        },
+        // A qualified column: the name after the dot; each named table in name order.
+        .{
+            .args = "name='project', sql='SELECT r.nmae FROM run r JOIN mail m ON 1'",
+            .text = "db: no such column: r.nmae; " ++ mail_columns ++ "; " ++ run_columns ++
+                "; closest: name",
+        },
+        // At most 8 tables and none named: the columns of every table and view.
+        .{
+            .args = "name='x.db', sql='SELECT nam'",
+            .text = "db: no such column: nam; columns of a: id, name; columns of b: x; " ++
+                "columns of v: one; closest: name",
+        },
+        .{
+            .args = "name='x.db', sql='SELECT * FROM c'",
+            .text = "db: no such table: c; tables: a, b, v; closest: a",
+        },
+        .{
+            .args = "name='x.db', sql='SELECT idd FROM b'",
+            .text = "db: no such column: idd; columns of b: x",
+        },
+    };
+    for (cases) |case| {
+        for ([_][]const u8{ "db", "tools.db_query" }) |form| {
+            const source = try std.mem.concat(arena, u8, &.{
+                "return select(2, pcall(", form, ", {", case.args, "}))",
+            });
+            const result = try codemode.run(gpa, arena, tools_catalog, source, options);
+            try testing.expectEqualStrings(case.text, result.text);
+        }
+    }
+}
+
 const BacklogArgs = struct {
     add: ?[]const u8 = null,
     kind: ?backlog.Kind = null,
