@@ -51,7 +51,19 @@ pub const Options = struct {
     roots_folder_target: []const u8 = "",
 };
 
-const Stamp = struct { path: []const u8 = "", size: u64 = 0, mtime: i96 = 0 };
+/// What a roots file was when it was last read. Size and mtime alone miss a file replaced in the
+/// same clock tick (a test or a shell can also set mtime), so the stamp also has the file id,
+/// the change time and a hash of the content: a replaced file always gives a new stamp.
+const Stamp = struct {
+    path: []const u8 = "",
+    size: u64 = 0,
+    mtime: i96 = 0,
+    ctime: i96 = 0,
+    inode: Io.File.INode = 0,
+    hash: [Sha256.digest_length]u8 = @splat(0),
+};
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const HASH_CHUNK_BYTES = 4096;
 const Data = struct {
     roots: std.ArrayList(Root) = .empty,
     problems: std.ArrayList([]const u8) = .empty,
@@ -332,7 +344,7 @@ pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot
         try std.fs.path.join(arena, &.{ options.cwd, CONFIG_FILE })
     else
         "";
-    const stamps = [2]Stamp{ stamp(io, user), stamp(io, project) };
+    const stamps = [2]Stamp{ try stamp(arena, io, user), try stamp(arena, io, project) };
     if (roots.stamps == null or !same_stamps(roots.stamps.?, stamps)) try roots.refresh(stamps);
     var data: Data = .{};
     for (roots.data.roots.items) |root| try data.roots.append(arena, .{
@@ -403,17 +415,49 @@ fn take_problems(roots: *LibraryRoots, state: Snapshot) []const u8 {
     return state.problems;
 }
 
-fn stamp(io: Io, path: []const u8) Stamp {
+/// The stamp of `path` from one handle of its real path, opened with no link followed: the
+/// metadata and the hashed bytes are of the same file. A missing or odd file has only a path.
+fn stamp(arena: Allocator, io: Io, path: []const u8) Allocator.Error!Stamp {
     if (path.len == 0 or path.len > PATH_BYTES_MAX) return .{};
-    const info = Io.Dir.cwd().statFile(io, path, .{}) catch return .{ .path = path };
-    if (info.kind != .file) return .{ .path = path };
-    return .{ .path = path, .size = info.size, .mtime = @intCast(info.mtime.nanoseconds) };
+    const none: Stamp = .{ .path = path };
+    const target = paths.real_path(arena, io, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return none,
+    };
+    const parent = std.fs.path.dirname(target) orelse return none;
+    const dir = confine.open_absolute_dir(io, parent) catch return none;
+    defer dir.close(io);
+    const file = confine.open_regular(io, dir, std.fs.path.basename(target)) catch return none;
+    defer file.close(io);
+    const info = file.stat(io) catch return none;
+    var hasher: Sha256 = .init(.{});
+    var reader_buffer: [HASH_CHUNK_BYTES]u8 = undefined;
+    var reader = file.readerStreaming(io, &reader_buffer);
+    var chunk: [HASH_CHUNK_BYTES]u8 = undefined;
+    var total: u64 = 0;
+    // A file past FILE_BYTES_MAX is not read as a roots file: its first bytes are enough.
+    for (0..FILE_BYTES_MAX / HASH_CHUNK_BYTES + 1) |_| {
+        const count = reader.interface.readSliceShort(&chunk) catch return none;
+        if (count == 0) break;
+        hasher.update(chunk[0..count]);
+        total += count;
+    }
+    return .{
+        .path = path,
+        .size = @max(info.size, total),
+        .mtime = @intCast(info.mtime.nanoseconds),
+        .ctime = @intCast(info.ctime.nanoseconds),
+        .inode = info.inode,
+        .hash = hasher.finalResult(),
+    };
 }
 
 fn same_stamps(a: [2]Stamp, b: [2]Stamp) bool {
     for (a, b) |left, right| {
-        if (!eql(left.path, right.path) or left.size != right.size or left.mtime != right.mtime)
-            return false;
+        if (!eql(left.path, right.path) or left.size != right.size) return false;
+        if (left.mtime != right.mtime or left.ctime != right.ctime) return false;
+        if (left.inode != right.inode) return false;
+        if (!std.mem.eql(u8, &left.hash, &right.hash)) return false;
     }
     return true;
 }

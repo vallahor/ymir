@@ -524,3 +524,55 @@ test "library roots: a changed roots.d file must pass the handle check again" {
     try has(second.text, kept);
     try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
 }
+
+test "library roots: a roots file swapped with the same size and mtime is checked again" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    const io = testing.io;
+    const dir = fixture.tmp.dir;
+    try fixture.put("lib/a.txt", "alpha\n");
+    const file = "project/.ymir/roots.d/mine.json";
+    const good = "{\"roots\":{\"mine\":\"../lib\"}}";
+    try fixture.put(file, good);
+    const roots = &fixture.harness.library_roots;
+    roots.options.roots_folder = try fixture.path("project/.ymir/roots.d");
+    roots.options.roots_folder_target = roots.options.roots_folder;
+    roots.configure(try fixture.path(file), true);
+    try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
+    const before = try dir.statFile(io, file, .{});
+    const same_time: Io.Dir.SetTimestampsOptions = .{
+        .modify_timestamp = .{ .new = before.mtime },
+    };
+
+    // A link to an outside file of the same size and mtime: the handle check runs again.
+    const evil = "{\"roots\":{\"evil\":\"../lib\"}}";
+    try testing.expectEqual(good.len, evil.len);
+    try fixture.put("outside/evil.json", evil);
+    try dir.setTimestamps(io, "outside/evil.json", same_time);
+    try dir.deleteFile(io, file);
+    try dir.symLink(io, "../../../outside/evil.json", file, .{});
+    const swapped = try dir.statFile(io, file, .{});
+    try testing.expectEqual(before.size, swapped.size);
+    try testing.expectEqual(before.mtime.nanoseconds, swapped.mtime.nanoseconds);
+    const linked = fixture.call(.read, "{\"path\":\"mine:a.txt\"}");
+    try testing.expect(!linked.failed);
+    try has(linked.text, "not a regular file with one link inside .ymir/roots.d");
+    try testing.expect(fixture.call(.read, "{\"path\":\"evil:a.txt\"}").failed);
+
+    // The same file rewritten in place (same inode, size and mtime): the new roots load.
+    try dir.deleteFile(io, file);
+    try fixture.put(file, good);
+    try dir.setTimestamps(io, file, same_time);
+    try testing.expect(!fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
+    const other = "{\"roots\":{\"next\":\"../lib\"}}";
+    try testing.expectEqual(good.len, other.len);
+    try dir.writeFile(io, .{ .sub_path = file, .data = other });
+    try dir.setTimestamps(io, file, same_time);
+    const rewritten = try dir.statFile(io, file, .{});
+    try testing.expectEqual(before.size, rewritten.size);
+    try testing.expectEqual(before.mtime.nanoseconds, rewritten.mtime.nanoseconds);
+    try testing.expect(!fixture.call(.read, "{\"path\":\"next:a.txt\"}").failed);
+    try testing.expect(fixture.call(.read, "{\"path\":\"mine:a.txt\"}").failed);
+}
