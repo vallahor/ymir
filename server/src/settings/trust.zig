@@ -288,8 +288,10 @@ fn run_in(
         .process => "--trust",
         .save => "--trust-save",
     };
-    if (args.len == 0 or args[0].len == 0 or args[0][0] == '-') {
-        try err.print("usage: ymir-server {s} DIR [command...]\n", .{flag});
+    if (args.len == 0 or args[0].len == 0 or args[0][0] == '-' or
+        !is_folder(io, args[0]))
+    {
+        try err.writeAll(@embedFile("trust_usage.txt"));
         return 2;
     }
     const result = switch (scope) {
@@ -339,6 +341,11 @@ fn run_in(
     if (scope == .process) try environ_map.put(ROOT_ENV, root);
     try err.print("ymir-server: trusted {s}\n", .{root});
     return 0;
+}
+
+fn is_folder(io: std.Io, path: []const u8) bool {
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind == .directory;
 }
 
 fn save(
@@ -653,9 +660,8 @@ test "workspace trust flags: process consent leaves existing store files and row
         try testing.expectEqual(@as(u8, 2), code);
     }
     const missing = try fixture.path(arena, "missing");
-    try testing.expectEqual(1, try run_in(arena, io, &env, .process, &.{missing}, 1, &err.writer));
-    const refusal = "ymir-server --trust: the working-tree root is unavailable\n";
-    try testing.expect(std.mem.endsWith(u8, err.written(), refusal));
+    try testing.expectEqual(2, try run_in(arena, io, &env, .process, &.{missing}, 1, &err.writer));
+    try testing.expect(std.mem.endsWith(u8, err.written(), @embedFile("trust_usage.txt")));
     try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, 1, &err.writer));
     try testing.expect((try check(arena, io, store_path, repo, .from_env(&env))).trusted);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store_path, .{}));
@@ -682,6 +688,62 @@ test "workspace trust flags: process consent leaves existing store files and row
     try testing.expectEqual(0, snapshot.count());
     try testing.expect(!(try check(arena, io, store_path, repo, .{})).trusted);
     try testing.expect((try check(arena, io, store_path, other, .{})).trusted);
+}
+
+test "workspace trust flags: invalid server arguments print full usage on stderr" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const state = try fixture.path(arena, "state");
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", fixture.base);
+    try env.put(paths.STATE_ENV, state);
+    try env.put("TMPDIR", fixture.base);
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "not a folder" });
+    const usage = @embedFile("trust_usage.txt");
+    // Pin the expected block independently of the copy that the command prints.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(usage, &digest, .{});
+    try testing.expectEqualStrings(
+        "9c8f0b243ccc0d5da2dbbc1ef18d009c7ee43fc1a54a98dbed6429b6e5e3a258",
+        &std.fmt.bytesToHex(digest, .lower),
+    );
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const flags: [2][]const u8 = .{ "--trust", "--trust-save" };
+    for (flags, 0..) |flag, i| {
+        const peer = flags[1 - i];
+        const cases: []const []const []const u8 = &.{
+            &.{ binary, flag },
+            &.{ binary, flag, "" },
+            &.{ binary, flag, peer },
+            &.{ binary, flag, "missing", "--state", state },
+            &.{ binary, flag, "file", "--state", state },
+        };
+        for (cases) |argv| {
+            const result = try std.process.run(arena, io, .{
+                .argv = argv,
+                .environ_map = &env,
+                .cwd = .{ .path = fixture.base },
+                .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+                .stdout_limit = .limited(4096),
+                .stderr_limit = .limited(4096),
+            });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+            try testing.expectEqualStrings("", result.stdout);
+            try testing.expectEqualStrings(usage, result.stderr);
+        }
+    }
+    try testing.expectError(
+        error.FileNotFound,
+        fixture.tmp.dir.access(io, "state/" ++ STORE_FILE, .{}),
+    );
 }
 
 test "workspace trust flags: saved consent uses the command state folder" {
@@ -745,10 +807,10 @@ test "workspace trust flags: saved consent uses the command state folder" {
     try testing.expect((try check(arena, testing.io, flag_store, other, .{})).trusted);
     try testing.expect(!(try check(arena, testing.io, env_store, other, .{})).trusted);
 
-    // A folder that does not resolve: exit 1, nothing recorded.
+    // A missing folder is not a valid DIR: nothing recorded.
     const missing = try fixture.path(arena, "missing");
     try testing.expectEqual(
-        @as(u8, 1),
+        @as(u8, 2),
         try run_in(arena, testing.io, &env, .save, &.{missing}, 1, &err.writer),
     );
 }
