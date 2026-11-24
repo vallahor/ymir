@@ -225,8 +225,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "lessons",
         .free,
     },
-    .{ "claim", .free },         .{ "store", .free },       .{ "load", .free },
-    .{ "pick", .free },
+    .{ "search_index", .free },  .{ "claim", .free },       .{ "store", .free },
+    .{ "load", .free },          .{ "pick", .free },
     .{
         "json",
         .free,

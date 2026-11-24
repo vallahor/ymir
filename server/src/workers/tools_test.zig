@@ -261,9 +261,14 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
+    // The reference marks consult, ask_user and the data tools not strict.
     for (Coordinator.TOOLS) |tool| {
-        const harness = !std.mem.eql(u8, tool.name, "consult") and
-            !std.mem.eql(u8, tool.name, "ask_user");
+        const name = std.meta.stringToEnum(Coordinator.Name, tool.name) orelse
+            return error.UnknownTool;
+        const harness = switch (name) {
+            .consult, .ask_user, .db_query, .search_index, .lesson_store => false,
+            else => true,
+        };
         try testing.expectEqual(harness, tool.strict);
     }
     // `txet` is one swap from the required `text`: the call takes it as text.

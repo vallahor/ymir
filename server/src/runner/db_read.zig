@@ -425,9 +425,11 @@ fn read_db(
     stop: Stop,
 ) Error!Result {
     const args = try parse_args(DbArgs, arena, json);
-    if (!args.schema and std.mem.trim(u8, args.sql, " \t\r\n").len == 0) {
-        return error.BadArguments;
-    }
+    if (!args.schema and std.mem.trim(u8, args.sql, " \t\r\n").len == 0) return .{
+        .text = "db: give sql, as in db{name=\"project\", sql=\"SELECT id, state FROM run " ++
+            "LIMIT 5\"}, or schema=true",
+        .failed = true,
+    };
     const target = try target_of(place, arena, args.name);
     if (args.schema and target == .project) return project_schema(arena, stop);
     var connection = switch (target) {

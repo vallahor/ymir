@@ -75,7 +75,14 @@ pub const Name = enum {
     decisions,
     worker,
     ask_user,
+    db_query,
+    search_index,
+    lesson_store,
 };
+
+/// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
+/// and lesson{}). The runner serves each with the code of its helper.
+pub const DataTool = enum { db_query, search_index, lesson_store };
 
 const START_FIELDS = [_][]const u8{
     "task",
@@ -396,7 +403,57 @@ pub const TOOLS = [_]Tool{
         // Not a harness tool: the card reads each question as it can.
         .strict = false,
     },
+    // The data tools: a script calls them; their helpers are the usual form.
+    .{
+        .name = "search_index",
+        .description = SEARCH_INDEX_DESCRIPTION,
+        .schema_json = SEARCH_INDEX_SCHEMA,
+        .effect = .read,
+    },
+    .{
+        .name = "lesson_store",
+        .description = LESSON_STORE_DESCRIPTION,
+        .schema_json = LESSON_STORE_SCHEMA,
+        .effect = .read,
+    },
+    .{
+        .name = "db_query",
+        .description = DB_QUERY_DESCRIPTION,
+        .schema_json = DB_QUERY_SCHEMA,
+        .effect = .read,
+    },
 };
+
+const DB_QUERY_DESCRIPTION =
+    "Data side of the db{} and transcript{} helpers: one read-only SELECT on a ymir datab" ++
+    "ase as JSON rows. Use db{}.";
+const DB_QUERY_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"sql\"],\"properties\":{\"name\":{\"type\":\"str" ++
+    "ing\",\"description\":\"project | session | planner | a session or run id | a .db pa" ++
+    "th\"},\"sql\":{\"type\":\"string\"},\"schema\":{\"type\":\"boolean\",\"description\"" ++
+    ":\"the tables and columns, with the project's db notes\"},\"args\":{\"type\":\"array" ++
+    "\"},\"limit\":{\"type\":\"integer\"}}}";
+
+const SEARCH_INDEX_DESCRIPTION =
+    "Data side of the search{} helper: ranked hits over lessons, plan entries and worker " ++
+    "reports. Use search{}.";
+const SEARCH_INDEX_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"" ++
+    "string\"},\"in\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"less" ++
+    "ons\",\"plans\",\"reports\"]}},\"limit\":{\"type\":\"integer\"}}}";
+
+const LESSON_STORE_DESCRIPTION =
+    "Data side of the lessons{} and lesson{} helpers: find, read and write the project's " ++
+    "lessons. Use lessons{} and lesson{}.";
+const LESSON_STORE_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":" ++
+    "\"string\",\"enum\":[\"find\",\"get\",\"write\"]},\"about\":{\"type\":\"string\"},\"" ++
+    "file\":{\"type\":\"string\"},\"symbol\":{\"type\":\"string\"},\"since\":{\"type\":\"" ++
+    "string\"},\"topic\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"id\":{" ++
+    "\"type\":\"integer\"},\"full\":{\"type\":\"boolean\"},\"title\":{\"type\":\"string\"" ++
+    "},\"symptom\":{\"type\":\"string\"},\"cause\":{\"type\":\"string\"},\"fix\":{\"type" ++
+    "\":\"string\"},\"body\":{\"type\":\"string\"},\"cites\":{\"type\":\"array\",\"items" ++
+    "\":{\"type\":\"string\"}},\"verified\":{\"type\":\"boolean\"}}}";
 
 /// The ask_user tool's schema, in the bytes the model reads.
 const ASK_SCHEMA = "{\"type\":\"object\",\"required\":[\"questions\"],\"properties\":{" ++
@@ -514,6 +571,15 @@ pub const Control = struct {
         stop: *const std.atomic.Value(bool),
     ) Allocator.Error!Result = null,
 
+    /// Runs a data tool with the code of its helper and waits for it or `stop`.
+    data_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        tool: DataTool,
+        args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+    ) Allocator.Error!Result = null,
+
     fn start_model(
         control: Control,
         arena: Allocator,
@@ -601,6 +667,9 @@ pub fn call(
         .decisions,
         .worker,
         .ask_user,
+        .db_query,
+        .search_index,
+        .lesson_store,
         => null,
     };
     if (form) |start_form| {
@@ -690,6 +759,19 @@ fn dispatch(
             ask(coordinator.control.context, arena, args_json, coordinator.stop orelse &NO_STOP)
         else
             .{ .text = "ask_user: not available in this server yet", .failed = true },
+        inline .db_query, .search_index, .lesson_store => |tool| data: {
+            const data = coordinator.control.data_fn orelse break :data .{
+                .text = @tagName(tool) ++ ": not available in this server yet",
+                .failed = true,
+            };
+            break :data data(
+                coordinator.control.context,
+                arena,
+                @field(DataTool, @tagName(tool)),
+                args_json,
+                coordinator.stop orelse &NO_STOP,
+            );
+        },
     };
 }
 

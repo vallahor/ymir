@@ -143,6 +143,7 @@ pub fn open(
                 .msg_fn = native_msg,
                 .decisions_fn = decisions,
                 .ask_user_fn = native_ask_user,
+                .data_fn = native_data,
             },
             .clock = clock,
             .caller = options.caller,
@@ -286,6 +287,72 @@ fn lessons_call(
     };
     return .{ .text = answer.text, .details_json = answer.details_json, .failed = answer.failed };
 }
+
+/// db_query, search_index and lesson_store: the call of the helper that serves the tool
+/// (db{} or query{}, search{}, lessons{} or lesson{}); its data as the result's JSON text.
+fn native_data(
+    context: *anyopaque,
+    arena: Allocator,
+    tool: Coordinator.DataTool,
+    args_json: []const u8,
+    stop: *const std.atomic.Value(bool),
+) Allocator.Error!catalog_module.Result {
+    const label = switch (tool) {
+        .db_query => "db",
+        .search_index => "search",
+        .lesson_store => "lessons",
+    };
+    const not_json: catalog_module.Result = .{
+        .text = try arena.print("{s}: the arguments are not JSON", .{label}),
+        .failed = true,
+    };
+    var input = parse_args(std.json.Value, arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return not_json,
+    };
+    if (input != .object) return not_json;
+    const result = switch (tool) {
+        .db_query => try helper_call(
+            context,
+            arena,
+            if (input.object.get("from") == null) .db else .query,
+            args_json,
+            stop,
+        ),
+        .search_index => try helper_call(context, arena, .search, args_json, stop),
+        .lesson_store => result: {
+            const action = input.object.get("action") orelse std.json.Value.null;
+            const lessons_action: LessonAction = switch (action) {
+                .string => |name| std.meta.stringToEnum(LessonAction, name),
+                else => null,
+            } orelse return .{ .text = "lessons: action is find, get or write", .failed = true };
+            const helper: helpers_module.Helper = switch (lessons_action) {
+                .find => helper: {
+                    // lessons{} reads one lesson when it has an id; find does not.
+                    _ = input.object.orderedRemove("id");
+                    _ = input.object.orderedRemove("full");
+                    break :helper .lessons;
+                },
+                .get => helper: {
+                    var one: std.json.ObjectMap = .empty;
+                    try one.put(arena, "id", input.object.get("id") orelse .{ .integer = 0 });
+                    if (input.object.get("full")) |full| try one.put(arena, "full", full);
+                    input = .{ .object = one };
+                    break :helper .lessons;
+                },
+                .write => .lesson,
+            };
+            const shaped = try std.json.Stringify.valueAlloc(arena, input, .{});
+            break :result try helper_call(context, arena, helper, shaped, stop);
+        },
+    };
+    if (result.failed or result.details_json.len == 0) {
+        return .{ .text = result.text, .failed = result.failed };
+    }
+    return .{ .text = result.details_json };
+}
+
+const LessonAction = enum { find, get, write };
 
 const ClaimArgs = struct { paths: []const []const u8, priority: i64 = 0 };
 
@@ -3342,6 +3409,70 @@ test "runner coordination: tools.ask_user takes the reference questions" {
         .{
             .source = "return select(2, pcall(tools.ask_user, {questions={'Name?'}}))",
             .text = ask_card_module.NO_CARD,
+        },
+    };
+    for (cases) |case| {
+        const result = try codemode.run(gpa, arena, tools_catalog, case.source, options);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+}
+
+test "runner coordination: tools.db_query, search_index and lesson_store give the reference text" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    // db_query reads a file of the project, so project.db is a file here.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &path_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_data", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{ .stop = &stop };
+    const cases = [_]struct { source: []const u8, text: []const u8 }{
+        .{
+            .source = "return tools.db_query{name='project', sql='SELECT 1 AS n'}",
+            .text = "{\"columns\":[\"n\"],\"rows\":[{\"n\":1}],\"count\":1,\"more\":false," ++
+                "\"text\":\"n\\n1\\n(1 row)\"}",
+        },
+        .{
+            .source = "return select(2, pcall(tools.db_query, {}))",
+            .text = "db: give sql, as in db{name=\"project\", sql=\"SELECT id, state FROM run " ++
+                "LIMIT 5\"}, or schema=true",
+        },
+        .{
+            .source = "return tools.search_index{query='parse'}",
+            .text = "{\"items\":[],\"fts\":true,\"text\":\"No hit for \\\"parse\\\".\\n\"}",
+        },
+        .{
+            .source = "return select(2, pcall(tools.search_index, {}))",
+            .text = "search: query is required (at most 512 bytes)",
+        },
+        .{
+            .source = "return tools.lesson_store{action='find'}",
+            .text = "{\"items\":[],\"text\":\"no lesson about this project\"}",
+        },
+        .{
+            .source = "return select(2, pcall(tools.lesson_store, {action='nope'}))",
+            .text = "lessons: action is find, get or write",
         },
     };
     for (cases) |case| {
