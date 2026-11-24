@@ -207,6 +207,11 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
     return error.Timeout;
 }
 
+/// The guide line on the last result of a batch that changed no file.
+const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads in one call. " ++
+    "Edit when you can name the place, the existing code it reuses and the done check; for a " ++
+    "question, answer from what you read.";
+
 /// A tool set with one tool per lane; `bash` blocks until the stop flag when `block` is set.
 const TestTools = struct {
     block: bool = false,
@@ -649,8 +654,9 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "tool bash {\"command\":\"ls\"}\nresult ran {\"command\":\"ls\"}\nstart\ndelta " ++
-            "donedone\nend donedone\ndone\n",
+        "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult ran " ++
+            "{\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+            "\nstart\ndelta donedone\nend donedone\ndone\n",
         out.written(),
     );
     try testing.expect(h.native.agent().next() == null);
@@ -739,7 +745,8 @@ test "agent core: the tool's result details go out with its end" {
     try testing.expect(std.mem.find(
         u8,
         out.written(),
-        "result ran {\"command\":\"ls\"} details {\"engine\":\"native\",\"calls\":0}\n",
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+            " details {\"engine\":\"native\",\"calls\":0}\n",
     ) != null);
     try h.finish();
 }
@@ -761,9 +768,9 @@ test "agent core: nested script call: a script's call goes out under the call th
     try pull(&h.native, &out, null);
     // The script's call starts and ends inside the call that runs it; its id is the parent's
     // id, "/" and its number.
-    try testing.expect(std.mem.startsWith(u8, out.written(), "tool bash {\"command\":\"ls\"}\nto" ++
-        "ol read {\"path\":\"a\"} in call_fake_1 as call_fake_1/1\nresult alpha\nresult ran " ++
-        "{\"command\":\"ls\"}\n"));
+    try testing.expect(std.mem.startsWith(u8, out.written(), "asked bash {\"command\":\"ls\"}\n" ++
+        "tool bash {\"command\":\"ls\"}\ntool read {\"path\":\"a\"} in call_fake_1 as " ++
+        "call_fake_1/1\nresult alpha\nresult ran {\"command\":\"ls\"}\n"));
     try h.finish();
 }
 
@@ -1180,11 +1187,13 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
-    // Each call of the batch shows as asked, in call order, before the first one runs.
+    // Each call of the batch shows as asked, then starts, in call order, before the first one
+    // runs; the ends follow in call order.
     try testing.expect(std.mem.startsWith(
         u8,
         out.written(),
-        "asked read {}\nasked edit {}\nasked edit {}\nasked bash {}\ntool edit {}\n",
+        "asked read {}\nasked edit {}\nasked edit {}\nasked bash {}\n" ++
+            "tool read {}\ntool edit {}\ntool edit {}\ntool bash {}\nresult ran {}\n",
     ));
     try testing.expectEqual(@as(u32, 2), t.before);
     try testing.expectEqual(@as(u32, 2), t.after);
@@ -1192,6 +1201,103 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings("r1", results[0].tool_result.call_id);
     try testing.expectEqualStrings("b1", results[3].tool_result.call_id);
+    try h.finish();
+}
+
+/// A read, an edit, a script and a read: the writes run first, the script alone, the reads last.
+const MIXED_CALLS = [_][2][]const u8{
+    .{ "r1", "read" }, .{ "e1", "edit" }, .{ "c1", "codemode" }, .{ "r2", "read" },
+};
+
+/// A recorded chat stream whose answer makes `calls` (id, name), each with "{}".
+fn record_calls(record: *std.ArrayList(u8), calls: []const [2][]const u8) !void {
+    const call = "{{\"index\":{d},\"id\":\"{s}\",\"type\":\"function\",\"function\":" ++
+        "{{\"name\":\"{s}\",\"arguments\":\"{{}}\"}}}}";
+    try record.appendSlice(testing.allocator, "data: {\"choices\":[{\"index\":0,\"delta\":" ++
+        "{\"role\":\"assistant\",\"tool_calls\":[");
+    for (calls, 0..) |pair, index| {
+        if (index > 0) try record.append(testing.allocator, ',');
+        try record.print(testing.allocator, call, .{ index, pair[0], pair[1] });
+    }
+    try record.appendSlice(testing.allocator, "]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n");
+}
+
+test "agent core: a mixed answer publishes and keeps its results in answer order" {
+    const calls = MIXED_CALLS;
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record_calls(&record, &calls);
+    const replies = [_]fake.Reply{
+        .{ .recorded = record.items },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    // The edit runs first, the script alone after it, the reads last; each call runs once.
+    try testing.expectEqualStrings("edit codemode read read ", t.runs.items);
+    // One item per call: asked, started and ended, each phase in answer order.
+    const written = out.written();
+    errdefer std.debug.print("output:\n{s}\n", .{written});
+    try testing.expect(std.mem.startsWith(u8, written, "asked read {}\nasked edit {}\n" ++
+        "asked codemode {}\nasked read {}\ntool read {}\ntool edit {}\ntool codemode {}\n" ++
+        "tool read {}\nresult ran {}\nresult ran {}\nresult ran {}\nresult ran {}"));
+    try testing.expect(std.mem.endsWith(u8, written, "\nstart\ndelta ok\nend ok\ndone\n"));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, written, "\nresult "));
+    // The history keeps one result per call in answer order, the text the runner showed.
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqual(calls.len, results.len);
+    for (results, calls) |block, pair| {
+        try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
+        const text = block.tool_result.parts[0].text;
+        try testing.expect(std.mem.find(u8, written, text) != null);
+    }
+    try h.finish();
+}
+
+test "agent core: a cancel in a mixed answer keeps one result per call in answer order" {
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record_calls(&record, &MIXED_CALLS);
+    const replies = [_]fake.Reply{.{ .recorded = record.items }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true, .block = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    var waited: u32 = 0;
+    while (!t.started.load(.acquire) and waited < 5000) : (waited += 1)
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expect(t.started.load(.acquire));
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+    // The edit runs first and ends interrupted; the script and the reads never start.
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 3), messages.len);
+    const results = messages[2].blocks;
+    try testing.expectEqual(MIXED_CALLS.len, results.len);
+    const texts = [_][]const u8{
+        History.NOT_STARTED, tools_module.INTERRUPTED, History.NOT_STARTED, History.NOT_STARTED,
+    };
+    for (results, MIXED_CALLS, texts) |block, pair, text| {
+        try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
+        try testing.expectEqualStrings(text, block.tool_result.parts[0].text);
+        try testing.expect(block.tool_result.is_error);
+    }
     try h.finish();
 }
 
@@ -1233,25 +1339,31 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, true);
     try testing.expectEqualStrings(
-        "tool bash {\"command\":\"ls\"}\nresult Blocked: no shell (error)\nstart\ndelta a\nend " ++
-            "a\ndone\n" ++
-            "tool bash {\"command\":\"ls\"}\napproval run bash?\nresult ran {\"command\":\"ls\"}" ++
-            "\nstart\ndelta b\nend b\ndone\n",
+        "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult Blocked: no " ++
+            "shell\n" ++ NO_CHANGE_GUIDE ++ " (error)\nstart\ndelta a\nend a\ndone\n" ++
+            "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\n" ++
+            "approval run bash?\n" ++
+            "result ran {\"command\":\"ls\"}\nstart\ndelta b\nend b\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
     try h.finish();
 }
 
-test "agent core: a denied ask gives the gate's refusal text, else the default text" {
+test "agent core: a denied ask gives the gate's mode or rule text, else the default text" {
     const Gate = struct {
-        refused: []const u8,
+        refused: ?[]const u8,
         fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             const gate: *@This() = @ptrCast(@alignCast(context.?));
-            return .{ .ask = .{ .call_id = call.id, .what = "ls", .refused = gate.refused } };
+            const refused = gate.refused orelse
+                return .{ .ask = .{ .call_id = call.id, .what = "ls" } };
+            return .{ .ask = .{ .call_id = call.id, .what = "ls", .refused = refused } };
         }
     };
-    // The script's tool call comes only before any tool result: the second one is recorded.
+    const mode_text = "Blocked by ymir's ask mode (the user did not allow it).";
+    const rule_text = "Blocked: the user did not allow it (the project policy rule " ++
+        "\"ask exec ls\").";
+    // The script's tool call comes only before any tool result: the later ones are recorded.
     const bash_ls = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
         "\"tool_calls\":[{\"index\":0,\"id\":\"c9\",\"type\":\"function\",\"function\":{\"name" ++
         "\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null" ++
@@ -1263,6 +1375,8 @@ test "agent core: a denied ask gives the gate's refusal text, else the default t
         .{ .script = .{ .text = "a" } },
         .{ .recorded = bash_ls },
         .{ .script = .{ .text = "b" } },
+        .{ .recorded = bash_ls },
+        .{ .script = .{ .text = "c" } },
     };
     var h: Harness = undefined;
     try h.start(&replies, false);
@@ -1270,24 +1384,96 @@ test "agent core: a denied ask gives the gate's refusal text, else the default t
     var t: TestTools = .{};
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
-    var gate: Gate = .{ .refused = "Blocked by ymir's ask mode (the user did not allow it)." };
+    var gate: Gate = .{ .refused = mode_text };
     h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "one" });
-    try pull(&h.native, &out, false);
-    gate.refused = "";
-    try h.native.agent().prompt(.{ .text = "two" });
-    try pull(&h.native, &out, false);
+    for ([_]?[]const u8{ mode_text, rule_text, null }, [_][]const u8{ "one", "two", "three" }) |
+        refused,
+        prompt_text,
+    | {
+        gate.refused = refused;
+        try h.native.agent().prompt(.{ .text = prompt_text });
+        try pull(&h.native, &out, false);
+    }
+    const asked = "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\napproval ls\n";
     try testing.expectEqualStrings(
-        "tool bash {\"command\":\"ls\"}\napproval ls\n" ++
-            "result Blocked by ymir's ask mode (the user did not allow it). (error)\n" ++
-            "start\ndelta a\nend a\ndone\n" ++
-            "tool bash {\"command\":\"ls\"}\napproval ls\nresult the user denied it (error)\n" ++
-            "start\ndelta b\nend b\ndone\n",
+        asked ++ "result " ++ mode_text ++ "\n" ++ NO_CHANGE_GUIDE ++
+            " (error)\nstart\ndelta a\nend a\ndone\n" ++
+            asked ++ "result " ++ rule_text ++ " (error)\nstart\ndelta b\nend b\ndone\n" ++
+            asked ++ "result the user denied it (error)\nstart\ndelta c\nend c\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
+test "agent core: a worker's batch posts every ask before it waits for any; the calls run after" {
+    const Gate = struct {
+        log: std.ArrayList(u8) = .empty,
+        runs: *const std.ArrayList(u8),
+        const Pending = struct { id: []const u8 };
+        fn check(_: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            return .{ .deny = "Blocked: the batch posts" };
+        }
+        fn post(context: ?*anyopaque, arena: std.mem.Allocator, call: seam.ToolCall) seam.Posted {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const id = arena.create(Pending) catch return .{ .result = .{ .deny = "memory" } };
+            id.id = arena.dupe(u8, call.id) catch return .{ .result = .{ .deny = "memory" } };
+            gate.log.print(testing.allocator, "post {s}\n", .{call.id}) catch
+                return .{ .result = .{ .deny = "memory" } };
+            return .{ .pending = id };
+        }
+        fn settle(
+            context: ?*anyopaque,
+            _: std.mem.Allocator,
+            pending: *anyopaque,
+        ) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const id: *const Pending = @ptrCast(@alignCast(pending));
+            gate.log.print(
+                testing.allocator,
+                "settle {s} after {d} runs\n",
+                .{ id.id, gate.runs.items.len },
+            ) catch return .{ .deny = "memory" };
+            return .allow;
+        }
+    };
+    const record = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+        "\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":" ++
+        "{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make a\\\"}\"}}," ++
+        "{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":" ++
+        "{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make b\\\"}\"}}]}," ++
+        "\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .recorded = record },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{ .runs = &t.runs };
+    defer gate.log.deinit(testing.allocator);
+    h.native.gate = .{
+        .context = &gate,
+        .check_fn = Gate.check,
+        .post_fn = Gate.post,
+        .settle_fn = Gate.settle,
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "post c1\npost c2\nsettle c1 after 0 runs\nsettle c2 after 0 runs\n",
+        gate.log.items,
+    );
+    try testing.expectEqualStrings("bash bash ", t.runs.items);
     try h.finish();
 }
 
@@ -1393,7 +1579,7 @@ test "agent core: approval rejects stale nonces even with the same call id" {
     defer out.deinit();
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "result ran {\"command\":\"ls\"}\nstart\ndelta a\nend a\ndone\n",
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++ "\nstart\ndelta a\nend a\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
@@ -2034,11 +2220,12 @@ test "agent recovery: a terminal request failure does not replay a completed edi
 
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
-    try testing.expectEqualStrings(
-        "tool edit {\"path\":\"a.zig\"}\nresult ran {\"path\":\"a.zig\"}\n" ++
-            "failure HTTP 400: request rejected\n",
-        out.written(),
-    );
+    // The call shows as asked, then runs once; its end holds the text the model gets.
+    const written = out.written();
+    try testing.expect(std.mem.startsWith(u8, written, "asked edit {\"path\":\"a.zig\"}\n" ++
+        "tool edit {\"path\":\"a.zig\"}\nresult ran {\"path\":\"a.zig\"}\n"));
+    try testing.expectEqual(1, std.mem.count(u8, written, "tool edit "));
+    try testing.expect(std.mem.endsWith(u8, written, "\nfailure HTTP 400: request rejected\n"));
     const bodies = try h.finish_recovery();
     try testing.expectEqual(2, bodies.len);
     const result = "\"role\":\"tool\",\"tool_call_id\":\"c1\"";

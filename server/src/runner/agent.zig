@@ -178,8 +178,9 @@ pub const Approval = struct {
     /// The asked actions as `<kind> <target>`, each ended by a 0 byte: what a session or
     /// project answer grants.
     asked: []const u8 = "",
-    /// The model's text when the call does not get an allow. Empty: `FakeAgent.USER_DENIED`.
-    refused: []const u8 = "",
+    /// The model's text when the answer is deny: the mode's or the rule's refusal. A gate
+    /// with no policy keeps the plain text.
+    refused: []const u8 = FakeAgent.USER_DENIED,
 };
 
 /// Where the user's session and project grants go: the policy check that the next calls
@@ -442,10 +443,30 @@ pub const GateResult = union(enum) {
     ask: Approval,
 };
 
+/// A call's answer in a batch: the gate's answer, or a worker's ask that is posted and that
+/// `Gate.settle` waits for.
+pub const Posted = union(enum) {
+    result: GateResult,
+    pending: *anyopaque,
+};
+
 /// The policy seam of an agent: one check for every tool call. `none` allows every call.
 pub const Gate = struct {
     context: ?*anyopaque = null,
     check_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) GateResult = null,
+    /// The check of a batch's call: a worker's ask is posted and not waited for, so a batch
+    /// posts all its asks before it waits for any. Null: `check`, which waits for each ask.
+    post_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        call: ToolCall,
+    ) Posted = null,
+    /// Waits for the answer to a posted ask. Set with `post_fn`.
+    settle_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        pending: *anyopaque,
+    ) GateResult = null,
     /// The outer codemode call needs no argument-dependent check. Nested calls still check policy.
     codemode_stream: bool = false,
     /// Checks without an approval request or an audit row.
@@ -474,10 +495,7 @@ pub const Gate = struct {
             .deny => |text| try arena.dupe(u8, text),
             .ask => |approval| ask: {
                 // The gate's texts last only until its next check: keep the refusal.
-                const refused = if (approval.refused.len > 0)
-                    try arena.dupe(u8, approval.refused)
-                else
-                    FakeAgent.USER_DENIED;
+                const refused = try arena.dupe(u8, approval.refused);
                 if (denied.*) break :ask refused;
                 const owner = waiter orelse break :ask try arena.print(
                     "Blocked: the policy asks before {s} {s}, and a script cannot ask; " ++
@@ -502,6 +520,16 @@ pub const Gate = struct {
     pub fn check(gate: Gate, call: ToolCall) GateResult {
         const check_fn = gate.check_fn orelse return .allow;
         return check_fn(gate.context, call);
+    }
+
+    /// The check of one call of a batch; the pending ask's data lives in `arena`.
+    pub fn post(gate: Gate, arena: std.mem.Allocator, call: ToolCall) Posted {
+        const post_fn = gate.post_fn orelse return .{ .result = gate.check(call) };
+        return post_fn(gate.context, arena, call);
+    }
+
+    pub fn settle(gate: Gate, arena: std.mem.Allocator, pending: *anyopaque) GateResult {
+        return gate.settle_fn.?(gate.context, arena, pending);
     }
 };
 

@@ -362,6 +362,9 @@ fn handshake_and_exit(source: ExitSource) !void {
     const late = try client.expect("\"id\":\"h1\"");
     try testing.expect(std.mem.find(u8, late, "\"kind\":\"conflict\"") != null);
 
+    try forward_rewrite_and_retry(&client, &runner);
+    try open_card_replay(&client, &runner, socket_path);
+
     // An event line reaches the subscriber byte for byte.
     const event = host.EVENT_PREFIX ++
         "{\"seq\":1,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}";
@@ -434,6 +437,98 @@ fn handshake_and_exit(source: ExitSource) !void {
     thread.join();
     joined = true;
     try testing.expectEqual(@as(u8, 0), code);
+}
+
+/// The id of a line the host forwarded to the runner: the digits after "id":.
+fn forwarded_id(line: []const u8) ![]const u8 {
+    const id_start = (std.mem.find(u8, line, "\"id\":") orelse return error.NoId) + 5;
+    var id_end = id_start;
+    while (id_end < line.len and line[id_end] >= '0' and line[id_end] <= '9') id_end += 1;
+    if (id_end == id_start) return error.NoId;
+    return line[id_start..id_end];
+}
+
+/// A forwarded request goes out under a host id with the host's author and level in place of
+/// the client's; a second request with the same client_request_id gets the first result and
+/// does not reach the runner.
+fn forward_rewrite_and_retry(client: *LineIn, runner: *LineIn) !void {
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\",\"author\":{\"id\":\"spoof\"},\"level\":\"admin\"," ++
+        "\"client_request_id\":\"q1\"}}\n");
+    const forwarded = try runner.expect("\"client_request_id\":\"q1\"");
+    const id = try forwarded_id(forwarded);
+    try testing.expect(!std.mem.eql(u8, "6", id));
+    var prefix_buffer: [192]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, forwarded, try std.mem.print(
+        &prefix_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"session/read\",\"params\":{{\"session\":" ++
+            "\"s_1\",\"client_request_id\":\"q1\",\"author\":{{\"id\":\"local:",
+        .{id},
+    )));
+    try testing.expect(std.mem.endsWith(u8, forwarded, ",\"level\":\"drive\"}}"));
+    try testing.expect(std.mem.find(u8, forwarded, "spoof") == null);
+    try testing.expect(std.mem.find(u8, forwarded, "admin") == null);
+    var reply_buffer: [128]u8 = undefined;
+    try runner.send(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":2}}}}\n",
+        .{id},
+    ));
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"ok\":2}}",
+        try client.expect("\"id\":6,"),
+    );
+    // The same client_request_id again: the first result, under the new request's id.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\",\"client_request_id\":\"q1\"}}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"ok\":2}}",
+        try client.expect("\"id\":8,"),
+    );
+    // The runner's next request is a later one: the retry never reached it.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
+    const next = try runner.expect("\"method\":\"session/read\"");
+    try testing.expect(std.mem.find(u8, next, "client_request_id") == null);
+    try runner.send(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":3}}}}\n",
+        .{try forwarded_id(next)},
+    ));
+    _ = try client.expect("\"id\":9,");
+}
+
+/// An open card goes to a drive client that subscribes after it was sent; that client's answer
+/// reaches the runner under the runner's id, and the first client's late answer conflicts.
+fn open_card_replay(client: *LineIn, runner: *LineIn, socket_path: []const u8) !void {
+    const card = "{\"jsonrpc\":\"2.0\",\"id\":\"h2\",\"method\":\"request/approval\",\"params\":" ++
+        "{\"session\":\"s_1\",\"request\":\"rq2\"}}";
+    try runner.send("{\"jsonrpc\":\"2.0\",\"id\":\"r8\",\"method\":\"request/approval\"," ++
+        "\"params\":{\"session\":\"s_1\",\"request\":\"rq2\"}}\n");
+    try testing.expectEqualStrings(card, try client.expect("request/approval"));
+    var other: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(other.fd);
+    try other.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try other.expect("\"id\":1,");
+    try other.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    try other.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":" ++
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}}\n");
+    _ = try other.expect("\"id\":2,");
+    try testing.expectEqualStrings(card, try other.expect("request/approval"));
+    try other.send("{\"jsonrpc\":\"2.0\",\"id\":\"h2\",\"result\":{\"decision\":\"deny\"," ++
+        "\"author\":{\"id\":\"spoof\"}}}\n");
+    const to_runner = try runner.expect("\"id\":\"r8\",");
+    try testing.expect(std.mem.startsWith(
+        u8,
+        to_runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"r8\",\"result\":{\"decision\":\"deny\",\"author\":" ++
+            "{\"id\":\"local:",
+    ));
+    try testing.expect(std.mem.find(u8, to_runner, "spoof") == null);
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":\"h2\",\"result\":{\"decision\":\"allow\"}}\n");
+    const late = try client.expect("\"id\":\"h2\"");
+    try testing.expect(std.mem.find(u8, late, "\"kind\":\"conflict\"") != null);
 }
 
 /// Sends a request line and returns the reply with id `id`.

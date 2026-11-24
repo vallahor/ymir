@@ -2363,7 +2363,7 @@ fn done(
         .status = status,
         .review = risk,
         .git = git,
-        .red_green = if (evidence.len > 0) .{ .line = line, .evidence = evidence } else null,
+        .red_green = .{ .line = line, .evidence = evidence },
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return refused(
@@ -4471,6 +4471,7 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     try testing.expect(!mail.is_error);
     const want_notice = try arena.print(
         \\Git: branch ymir/w · head {s} · 3 ahead, 0 behind main · 2 uncommitted files
+        \\
         \\Result: {s}
         \\Red-green: pkg.regression: verified (history: red at {s} (uncommitted edits), green at {s} (uncommitted edits); the code changed since)
         \\Red-green: pkg.recorded: not_red_at_base (base_run: a red run recorded, no green run after an edit; passes at base {s} with the head's 1 test file(s): it proves nothing)
@@ -4966,8 +4967,7 @@ test "risk review: wait{} on a held worker ends only at the release and gives th
     joined = true;
     try testing.expect(clock.wall_ms() - started >= 100);
     try testing.expectEqualStrings("yw_c done: all done\nRisk review (security: src/policy.zig) " ++
-        "by m2:\nno findings\nVerdict: approve\nReviewed head: h1. Merge this commit, not a " ++
-        "later head of its branch.\n", released.text);
+        "by m2:\nno findings\nVerdict: approve\n", released.text);
     try testing.expect(host.scheduler.actor.get(c).told);
     // The end notice with the verdict is the caller's mail.
     const mails = try db_module.mail_take(coordination.db, gpa, "sup:s_1", 10);

@@ -238,31 +238,38 @@ fn end_text_write(
         try w.writeByte('\n');
         try git_facts.write_line(w, &facts);
     }
-    if (evidence) |report| try red_green.write_notice(w, report);
-    if (review.len != 0) try w.print("\n\n{s}", .{review});
-    if (run.state == .died) {
-        try write_exit_status(w, run);
-        try w.print("\n\n{s}", .{answer});
-    } else if (answer.len != 0) {
-        try w.print("\n\n{s}", .{answer});
+    // The lines before the answer: unless the run simply ended well, its status and what the
+    // parent can do; then report{}'s result and its risk review.
+    const status = Status.status_of(run, .{});
+    var lines = false;
+    if (status.phase != .done) {
+        try w.writeAll("\n\nStatus: ");
+        try Status.write_text(w, run, status);
+        const next = Status.next(status.reason);
+        if (next.len != 0) try w.print("\nNext: {s}", .{next});
+        lines = true;
     }
+    if (evidence) |report| {
+        try w.writeAll(if (lines) "\n" else "\n\n");
+        try red_green.write_notice(w, report);
+        lines = true;
+    }
+    if (review.len != 0) {
+        try w.writeAll(if (lines) "\n" else "\n\n");
+        try w.writeAll(review);
+        lines = true;
+    }
+    if (lines or answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
 
-fn write_exit_status(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!void {
+/// The parent must act on this end: the run did not end well, ended without its report, is
+/// blocked, or its branch moved after its risk review.
+fn end_urgent(gpa: std.mem.Allocator, run: *const Run) error{OutOfMemory}!bool {
     const status = Status.status_of(run, .{});
-    try w.print("\n\nStatus: {t}: {t}", .{ status.phase, status.reason });
-    const next = switch (status.reason) {
-        .provider => next: {
-            try w.print(" ({t})", .{run.cause});
-            break :next "fix the provider (login, quota, network), then worker resume";
-        },
-        .context_limit => "start a fresh worker from brief_of{id}",
-        .needs_user => "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
-        .limit => "read the historical error; resume it if the task still applies",
-        .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the cause is fixed, or do the task another way",
-        else => return,
-    };
-    try w.print("\nNext: {s}", .{next});
+    if (run.state != .done or status.reason == .no_report or status.phase == .blocked) return true;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    return risk_review.moved_of(arena.allocator(), run);
 }
 
 pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
@@ -816,6 +823,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
     // the ring still ends the caller's wait. A risk reviewer's answer is its parent's
     // verdict, which goes in the parent's own end notice.
     const read = run.agent == .consultant or risk_review.is_reviewer(run);
+    const urgent = !read and try end_urgent(gpa, run);
     const watchers = try db_module.monitors_of(scheduler.db, gpa, run.id);
     defer {
         for (watchers) |watcher| gpa.free(watcher);
@@ -839,6 +847,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             .recipient = recipient,
             .text = text,
             .read = read,
+            .urgent = urgent,
         };
         _ = try db_module.mail_send(scheduler.db, notice, now);
         for (watchers) |watcher| {
@@ -1373,6 +1382,49 @@ test "workers scheduler: a run's end lets its claims go; the next in line gets t
     try testing.expectEqual(@as(usize, 0), bus.wants.items.len);
 }
 
+test "workers scheduler: the end notice: status, result and review come before the answer" {
+    const review = "{\"reasons\":[\"security: src/auth.zig\"],\"model\":\"p/m\"," ++
+        "\"head\":\"0123456789abcdef\",\"verdict\":\"no findings\\nVerdict: approve\"}";
+    var run: Run = .{
+        .id = "yw_t",
+        .state = .done,
+        .report = .pass,
+        .report_red_green = "{\"line\":\"pass · 01234567 · 1 check ok\",\"evidence\":[]}",
+        .risk_review = review,
+        .risk_review_state = .done,
+    };
+    const usage_line = "\nUsage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
+        "subtree: cost unknown (excludes summaries and keepwarm)";
+    const done = try end_text(testing.allocator, &run, .{}, "the answer", .{});
+    defer testing.allocator.free(done);
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
+        usage_line ++ "\n\nResult: pass · 01234567 · 1 check ok\nRisk review (security: " ++
+        "src/auth.zig) by p/m:\nno findings\nVerdict: approve\n\nthe answer", done);
+    // A blocked report: the status and the next step come first.
+    run.report = .blocked;
+    run.report_red_green = "{\"line\":\"blocked · 01234567 · no key\",\"evidence\":[]}";
+    run.risk_review_state = .none;
+    const blocked = try end_text(testing.allocator, &run, .{}, "", .{});
+    defer testing.allocator.free(blocked);
+    const blocked_head = "\n\nStatus: blocked: reported_blocked\nNext: read its summary; " ++
+        "remove what blocks it and resume it, or reassign the work\n";
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_t`, exit 0)" ++
+        usage_line ++ blocked_head ++ "Result: blocked · 01234567 · no key\n\n", blocked);
+    // The branch moved after the review: the line says to review again.
+    run.report = .pass;
+    run.risk_review_state = .done;
+    run.risk_review = "{\"reasons\":[\"gate: build.zig\"],\"head\":\"0123456789abcdef\"," ++
+        "\"moved\":\"fedcba9876543210\",\"verdict\":\"Verdict: approve\"}";
+    const moved = try end_text(testing.allocator, &run, .{}, "ok", .{});
+    defer testing.allocator.free(moved);
+    try testing.expect(std.mem.endsWith(u8, moved, "\nRisk review (gate: build.zig):\n" ++
+        "Verdict: approve\nRisk review covers 01234567; the branch moved to fedcba98 after it: " ++
+        "review again before merging\n\nok"));
+    try testing.expect(try end_urgent(testing.allocator, &run));
+    run.risk_review_state = .none;
+    try testing.expect(!try end_urgent(testing.allocator, &run));
+}
+
 test "workers scheduler: a turn without report tells the parent its last text, then its end" {
     var rig = try Rig.init();
     defer rig.deinit();
@@ -1399,11 +1451,13 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(
-        u8,
-        mails[0].text,
-        "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa",
-    ));
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa" ++
+        " · attempt 2\nUsage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
+        "subtree: cost unknown (excludes summaries and keepwarm)\n\nStatus: idle: no_report " ++
+        "(nudged once)\nNext: read its answer; resume it with text that asks for report{}, or " ++
+        "accept the answer\n\nok", mails[0].text);
+    // The parent must act on it.
+    try testing.expect(mails[0].urgent);
 }
 
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {

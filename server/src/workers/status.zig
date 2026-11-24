@@ -145,6 +145,64 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
     };
 }
 
+/// Writes "phase: reason", then in parentheses what makes it precise: the limit, the cause,
+/// the provider retry, the nudge.
+pub fn write_text(
+    w: *std.Io.Writer,
+    run: *const Run,
+    status: Status,
+) std.Io.Writer.Error!void {
+    try w.print("{t}: {t}", .{ status.phase, status.reason });
+    switch (status.reason) {
+        .slot => try w.print(" ({t} limit {d})", .{ run.held, run.held_max }),
+        .retry_wait, .provider => try w.print(" ({t})", .{run.cause}),
+        .retrying_provider => if (run.retry_of > 0)
+            try w.print(" (attempt {d} of {d})", .{ run.retry_n, run.retry_of }),
+        .no_report => if (run.nudged) try w.writeAll(" (nudged once)"),
+        else => {},
+    }
+}
+
+/// What the parent can do now; empty: nothing, the run goes on by itself.
+pub fn next(reason: Reason) []const u8 {
+    return switch (reason) {
+        .slot => "it starts when a slot frees; worker limit raises the tree's limit, or cancel it",
+        .retry_wait => "the host resumes it after a backoff; cancel it to stop",
+        .report_nudge => "it was asked once to call report{}; its end comes next",
+        .waiting_lock => "it waits for a claim another run holds; the holder's end or release " ++
+            "frees it",
+        .retrying_provider => "its runner retries the provider; steer or cancel it if this lasts",
+        .stalled => "steer it (worker steer) or cancel it",
+        .waiting_message => "a message wakes it (msg send)",
+        .paused => "resume it (worker resume)",
+        .no_report => "read its answer; resume it with text that asks for report{}, or accept " ++
+            "the answer",
+        .needs_user => "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
+        .needs_answer => "answer its call (msg reply)",
+        .reported_blocked => "read its summary; remove what blocks it and resume it, or " ++
+            "reassign the work",
+        .provider => "fix the provider (login, quota, network), then worker resume",
+        .context_limit => "start a fresh worker from brief_of{id}",
+        .limit => "read the historical error; resume it if the task still applies",
+        .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the " ++
+            "cause is fixed, or do the task another way",
+        .new,
+        .preparing,
+        .@"resume",
+        .working,
+        .waiting_reply,
+        .waiting_worker,
+        .waiting_children,
+        .waiting_timer,
+        .limit_hold,
+        .pass,
+        .issues,
+        .answered,
+        .cancelled,
+        => "",
+    };
+}
+
 /// Why a run failed, from its end cause, else its state.
 pub fn failed_reason(run: *const Run) Reason {
     return switch (run.cause) {
@@ -291,6 +349,7 @@ test "workers status: the status table" {
     };
     for (rows, 0..) |row, i| {
         const got = status_of(&row.run, row.facts);
+
         if (got.phase != row.phase or got.reason != row.reason) {
             std.debug.print(
                 "row {d}: {t} {t}, want {t} {t}\n",
@@ -299,4 +358,72 @@ test "workers status: the status table" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "workers status: the status text names the detail; next says what the parent can do" {
+    try expect_text(.{ .held = .tree, .held_max = 3 }, .{}, "queued: slot (tree limit 3)", "it " ++
+        "starts when a slot frees; worker limit raises the tree's limit, or cancel it");
+    const retried: Run = .{ .state = .running, .activity = .retry, .retry_n = 2, .retry_of = 4 };
+    const retrying = "its runner retries the provider; steer or cancel it if this lasts";
+    try expect_text(retried, .{}, "running: retrying_provider (attempt 2 of 4)", retrying);
+    try expect_text(
+        .{ .state = .running, .activity = .retry },
+        .{},
+        "running: retrying_provider",
+        retrying,
+    );
+    try expect_text(.{ .state = .running, .nudged = true }, .{}, "running: report_nudge", "it " ++
+        "was asked once to call report{}; its end comes next");
+    const no_report = "read its answer; resume it with text that asks for report{}, or " ++
+        "accept the answer";
+    try expect_text(
+        .{ .state = .done, .task = "report{", .nudged = true },
+        .{},
+        "idle: no_report (nudged once)",
+        no_report,
+    );
+    try expect_text(.{ .state = .done, .task = "report{" }, .{}, "idle: no_report", no_report);
+    try expect_text(.{ .state = .done, .report = .blocked }, .{}, "blocked: reported_blocked", "" ++
+        "read its summary; remove what blocks it and resume it, or reassign the work");
+    try expect_text(.{ .state = .done, .report = .pass }, .{}, "done: pass", "");
+    try expect_text(.{ .state = .failed, .cause = .quota }, .{}, "failed: provider (quota)", "" ++
+        "fix the provider (login, quota, network), then worker resume");
+    try expect_text(
+        .{ .state = .failed, .cause = .context_limit },
+        .{},
+        "failed: context_limit",
+        "start a fresh worker from brief_of{id}",
+    );
+    try expect_text(.{ .state = .cancelled }, .{}, "failed: cancelled", "");
+    try expect_text(.{ .state = .cancelled, .cause = .limit }, .{}, "failed: limit", "read the " ++
+        "historical error; resume it if the task still applies");
+    try expect_text(.{ .state = .died }, .{}, "failed: crash", "read its error; resume it once " ++
+        "the cause is fixed, or do the task another way");
+    try expect_text(
+        .{ .state = .sleeping, .wait_kind = .paused },
+        .{},
+        "idle: paused",
+        "resume it (worker resume)",
+    );
+    try expect_text(
+        .{ .state = .sleeping, .wait_kind = .message },
+        .{},
+        "idle: waiting_message",
+        "a message wakes it (msg send)",
+    );
+    try expect_text(
+        .{ .state = .failed, .cause = .overload },
+        .{ .retrying = true },
+        "queued: retry_wait (overload)",
+        "the host resumes it after a backoff; cancel it to stop",
+    );
+}
+
+fn expect_text(run: Run, facts: Facts, text: []const u8, next_text: []const u8) !void {
+    var buffer: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    const status = status_of(&run, facts);
+    try write_text(&w, &run, status);
+    try testing.expectEqualStrings(text, w.buffered());
+    try testing.expectEqualStrings(next_text, next(status.reason));
 }

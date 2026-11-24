@@ -405,6 +405,25 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
         consultant_start.text,
         "worker start: a consultant starts and commands no workers",
     ) != null);
+    rig.coordinator.caller.role = .main;
+    // A start's own policy that does not parse: the text names the source "worker start".
+    const bad_rule = try rig.go("return tools.worker_start({task=\"x\", name=\"y\", " ++
+        "scout_skip=\"no code\", " ++
+        "policy={rules={{allow=\"Bash(x)\"}}}}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(
+        u8,
+        bad_rule.text,
+        "worker start: policy: worker start: unparsable rule: Bash(x)",
+    ) != null);
+    const bad_json = try rig.go("return tools.worker_start({task=\"x\", name=\"y\", " ++
+        "scout_skip=\"no code\", " ++
+        "policy=\"{nope\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(
+        u8,
+        bad_json.text,
+        "worker start: policy: worker start : not JSON",
+    ) != null);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
     rig.coordinator.caller.role = .oracle;
     const oracle_start = try rig.go(
         "return tools.worker_start({task=\"x\", name=\"y\"}, {expect=\"fail\"})",

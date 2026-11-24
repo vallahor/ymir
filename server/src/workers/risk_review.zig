@@ -653,9 +653,8 @@ fn brief_write(
         "worker's result.");
 }
 
-/// The end notice's part of a review: "Risk review (reasons) by model:\nverdict", then the
-/// reviewed head of a done review (the one commit to merge) and, when the head moved after
-/// the last round, the "Review again" line.
+/// The end notice's part of a review: "Risk review (reasons) by model:\nverdict", then,
+/// when the head moved after the last round, the line that says to review again.
 pub fn notice_text(
     arena: Allocator,
     state: run_module.RiskReview,
@@ -685,16 +684,37 @@ fn notice_write(
         try w.writeAll(review.verdict)
     else
         try w.print("review {t}", .{state});
-    if (state != .done or review.head.len == 0) return;
+    if (!moved_after(review)) return;
     try w.print(
-        "\nReviewed head: {s}. Merge this commit, not a later head of its branch.",
-        .{review.head},
+        "\nRisk review covers {s}; the branch moved to {s} after it: review again before merging",
+        .{ head_short(review.head), head_short(review.moved) },
     );
-    if (review.moved.len != 0) try w.print(
-        "\nReview again: the head moved to {s} after the last of {d} rounds; this verdict " ++
-            "covers {s} only.",
-        .{ review.moved, ROUNDS_MAX, review.head },
-    );
+}
+
+/// The hex digits of a commit in the line that says the branch moved.
+const HEAD_SHORT = 8;
+
+fn head_short(head: []const u8) []const u8 {
+    return head[0..@min(head.len, HEAD_SHORT)];
+}
+
+fn moved_after(review: *const Review) bool {
+    return review.head.len != 0 and review.moved.len != 0 and
+        !std.mem.eql(u8, review.head, review.moved);
+}
+
+/// True when the branch of `run` moved after its finished review: the parent must review
+/// again before it merges.
+pub fn moved_of(arena: Allocator, run: *const Run) error{OutOfMemory}!bool {
+    switch (run.risk_review_state) {
+        .none, .pending, .running => return false,
+        .done, .failed => {},
+    }
+    const review = Review.decode(arena, run.risk_review) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadReview => return false,
+    };
+    return moved_after(&review);
 }
 
 /// What the parent merges of `run`: its reviewed head when a done review has one, else its
@@ -1871,15 +1891,16 @@ test "risk review: a head that moves during a round starts the next one; after t
         mails[0].text,
         "by other, round 3 of 3:\nVerdict: approve",
     ) != null);
-    try testing.expect(std.mem.find(u8, mails[0].text, try arena.print(
-        "Reviewed head: {s}. Merge this commit",
-        .{last},
-    )) != null);
-    try testing.expect(std.mem.find(u8, mails[0].text, try arena.print(
-        "Review again: the head moved to {s} after the last of 3 rounds; this verdict covers " ++
-            "{s} only.",
-        .{ heads[ROUNDS_MAX], last },
-    )) != null);
+    const tail = try arena.print(
+        "\n\nRisk review (security: src/policy.zig) by other, round 3 of 3:\nVerdict: approve\n" ++
+            "Risk review covers {s}; the branch moved to {s} after it: review again before " ++
+            "merging\n\nworker answer",
+        .{ last[0..8], heads[ROUNDS_MAX][0..8] },
+    );
+    const text = mails[0].text;
+    try testing.expectEqualStrings(tail, text[text.len - @min(text.len, tail.len) ..]);
+    // The parent must act on it.
+    try testing.expect(mails[0].urgent);
     // The merge step names the reviewed head, not the branch's later head.
     try testing.expectEqualStrings(try arena.print(
         "its reviewed head {s} (branch ymir/w; a later commit is not reviewed)",

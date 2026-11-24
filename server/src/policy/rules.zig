@@ -28,7 +28,7 @@ pub const Rule = struct {
     /// How specific the pattern is: its length, or for a file rule its longest glob's length.
     weight: u32 = 0,
     /// Position in the layer before rules are grouped by action kind.
-    source_position: u16 = 0,
+    source_position: u32 = 0,
     why: []const u8 = "",
     /// A floor hard lock: the name its deny text gives ("": not a hard lock).
     lock: []const u8 = "",
