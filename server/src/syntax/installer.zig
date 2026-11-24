@@ -244,7 +244,8 @@ const Library = if (builtin.os.tag == .windows) struct {
     }
 
     fn lookup(library: *@This(), comptime T: type, name: [:0]const u8) ?T {
-        return @ptrCast(GetProcAddress(library.handle, name.ptr) orelse return null);
+        // A function pointer has a wider alignment than *anyopaque on aarch64.
+        return @ptrCast(@alignCast(GetProcAddress(library.handle, name.ptr) orelse return null));
     }
 
     fn close(library: *@This()) void {
