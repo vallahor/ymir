@@ -26,6 +26,7 @@ const TreeFinder = @import("../syntax/tree_finder.zig");
 const Check = @import("../checks/Check.zig");
 const CheckCatalog = @import("../runner/CheckCatalog.zig");
 const checks_config = @import("../codemode/checks_config.zig");
+const seam = @import("../runner/agent.zig");
 const FAKE_LSP = @import("test_options").fake_lsp;
 
 const PLAIN: guard.Guard = .{ .kind = .passthrough, .available = false };
@@ -1571,6 +1572,57 @@ test "lsp check: check{} reports a push server's diagnostics of a file no checke
         "no check for: a.fk (Settings → Code checks, ~/.ymir/checks.json)\n" ++
         "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
         "a.fk:2:3: warning: fake warning v1", text);
+}
+
+/// A gate that denies each bash call as a policy deny on its command does; it keeps the args.
+const DenyCommands = struct {
+    args: []const u8 = "",
+
+    fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+        const gate: *DenyCommands = @ptrCast(@alignCast(context.?));
+        if (!std.mem.eql(u8, call.name, "bash")) return .allow;
+        gate.args = call.args;
+        return .{ .deny = "Blocked by rule deny exec true *" };
+    }
+};
+
+test "check: the gate checks the checker command as a bash call; its deny names the rule" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const checks_file = try std.fs.path.join(arena, &.{ fixture.workspace, "checks.json" });
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = checks_file, .data =
+        \\{"checks":[{"id":"fk-true","include":["*.fk"],"run":["true","{file}"]}]}
+    });
+    var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+    const config: checks_config.Config = .{ .files = &.{checks_file} };
+    var gate: DenyCommands = .{};
+    var check: Check = .{
+        .io = testing.io,
+        .clock = fixture.system.clock(),
+        .root = fixture.workspace,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .path_env = "/usr/bin:/bin",
+        .guard = PLAIN,
+        .profile = null,
+        .gate = .{ .context = &gate, .check_fn = DenyCommands.check },
+        .checks = &config,
+        .lsp_tool = &lsp_tool,
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try check.call(arena, "{\"paths\":[\"a.fk\"]}", false, &stop);
+    const file = try std.fs.path.join(arena, &.{ fixture.workspace, "a.fk" });
+    try testing.expectEqualStrings(try arena.print(
+        "{{\"command\":\"true {s}\",\"dir\":\"{s}\"}}",
+        .{ file, fixture.workspace },
+    ), gate.args);
+    try testing.expect(result.failed);
+    try expect_contains(result.text, try arena.print(
+        "fk-true .: did not run: Blocked by rule deny exec true *\n  command: true {s}",
+        .{file},
+    ));
 }
 
 test "lsp check: check{} asks a pull server; a failed pull falls back to the push" {
