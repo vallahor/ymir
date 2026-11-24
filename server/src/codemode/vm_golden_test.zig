@@ -379,7 +379,7 @@ fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
         };
     }
     if (has(args, "\"command\":\"./test.sh pkg\"")) {
-        const details = .{ .exit = @as(u8, 1), .ms = @as(u32, 40), .output = RUNNER_LOG };
+        const details = .{ .exit = @as(u8, 1), .ms = @as(u32, 40) };
         return .{
             .text = RUNNER_LOG,
             .details_json = try std.json.Stringify.valueAlloc(arena, details, .{}),
@@ -392,8 +392,7 @@ fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
     };
     if (has(args, "./headless.sh ")) return .{
         .text = "FAIL testdata/headless/a.txt\nok   0 of 1 scripts",
-        .details_json = "{\"exit\":1,\"ms\":40,\"output\":\"FAIL testdata/headless/a.txt\\n" ++
-            "ok   0 of 1 scripts\"}",
+        .details_json = "{\"exit\":1,\"ms\":40}",
         .failed = true,
     };
     if (has(args, "make test")) return .{
@@ -409,10 +408,8 @@ fn process_answer(arena: Allocator, args: []const u8) Allocator.Error!Result {
 /// A structured bash answer: an ended command with its exit, its milliseconds and its output.
 fn ran(exit: u8, ms: u32, output: []const u8) Result {
     const details = switch (exit) {
-        0 => if (ms ==
-            40) "{\"exit\":0,\"state\":\"passed\",\"ms\":40,\"output\":\"built\"}" else "{\"exit" ++
-            "\":0,\"state\":\"passed\",\"ms\":1200,\"output\":\"err1\\nerr2\"}",
-        else => "{\"exit\":1,\"state\":\"failed\",\"ms\":40,\"output\":\"FAIL t1\\nmore detail\"}",
+        0 => if (ms == 40) "{\"exit\":0,\"ms\":40}" else "{\"exit\":0,\"ms\":1200}",
+        else => "{\"exit\":1,\"ms\":40}",
     };
     return .{ .text = output, .details_json = details, .failed = exit != 0 };
 }
@@ -519,7 +516,7 @@ fn answer(
         "tail -c 65537 -- '/tmp/j1.log'",
     )) return .{
         .text = "start\nready at 3\n",
-        .details_json = "{\"exit\":0,\"output\":\"start\\nready at 3\\n\"}",
+        .details_json = "{\"exit\":0}",
     };
     if (eql(u8, name, "bash") and structured and has(args, "\"background\":true") and !has(
         args,

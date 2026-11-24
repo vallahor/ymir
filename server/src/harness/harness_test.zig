@@ -17,6 +17,7 @@ const guard = @import("../sandbox/guard.zig");
 const Profile = @import("../sandbox/profile.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
+const languages = @import("../settings/languages.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -68,13 +69,21 @@ const Fixture = struct {
     }
 
     fn bash(fixture: *Fixture, args_json: []const u8) catalog.Result {
+        return fixture.bash_as(args_json, .script);
+    }
+
+    fn bash_as(
+        fixture: *Fixture,
+        args_json: []const u8,
+        presentation: bash_module.Presentation,
+    ) catalog.Result {
         return fixture.harness.run(
             fixture.arena_state.allocator(),
             .bash,
             args_json,
             true,
             &fixture.no_stop,
-            .script,
+            presentation,
         );
     }
 
@@ -117,8 +126,11 @@ test "harness bash: output, exit, time limit and structured details" {
     );
     defer details.deinit();
     try testing.expectEqual(@as(i64, 0), details.value.object.get("exit").?.integer);
-    try testing.expectEqualStrings("passed", details.value.object.get("state").?.string);
-    try testing.expect(!details.value.object.get("truncated").?.bool);
+    try testing.expectEqual(@as(i64, 1), details.value.object.get("lines").?.integer);
+    // Only the fields of the reference shape: the text is the output.
+    for ([_][]const u8{ "state", "output", "truncated" }) |name| {
+        try testing.expect(details.value.object.get(name) == null);
+    }
 
     const failed = fixture.bash(
         \\{"command":"echo no; exit 2"}
@@ -137,16 +149,18 @@ test "harness bash: output, exit, time limit and structured details" {
         \\{"command":"sleep 30","timeout":1}
     );
     try testing.expect(timed.failed);
-    try testing.expectEqualStrings("timed out (the check's time limit passed)\n", timed.text);
+    try testing.expect(std.mem.startsWith(u8, timed.text, "(no output)\n[exit 137 · "));
+    try testing.expect(std.mem.find(u8, timed.text, " · timed out after 1 s]\n") != null);
 
-    // 100,000 lines (588,895 bytes): the line cap keeps 500 lines from the head (1,892 bytes)
-    // and 1,500 from the end (9,001 bytes); the cut line names the spill file.
-    const long = fixture.bash(
+    // 100,000 lines (588,895 bytes): the line cap of a direct call keeps 500 lines from the
+    // head (1,892 bytes) and 1,500 from the end (9,001 bytes); the cut line names the spill
+    // file. A script's call keeps the head only (its own test).
+    const long = fixture.bash_as(
         \\{"command":"seq 1 100000"}
-    );
+    , .direct);
     try testing.expect(!long.failed);
     try testing.expect(std.mem.startsWith(u8, long.text, "1\n2\n3\n"));
-    try testing.expect(std.mem.endsWith(u8, long.text, "\n99999\n100000\n"));
+    try testing.expect(std.mem.find(u8, long.text, "\n99999\n100000\n[exit 0 · ") != null);
     const note_start = std.mem.find(
         u8,
         long.text,
@@ -167,13 +181,376 @@ test "harness bash: output, exit, time limit and structured details" {
     );
     defer testing.allocator.free(spilled);
     try testing.expectEqual(@as(usize, 588895), spilled.len);
-    try testing.expectEqual(@as(usize, 2000), std.mem.count(u8, long.text, "\n") - 1);
+    // The kept lines, the cut line and the facts line.
+    try testing.expectEqual(@as(usize, 2000), std.mem.count(u8, long.text, "\n") - 2);
 
     const missing = fixture.bash(
         \\{"timeout":5}
     );
     try testing.expect(missing.failed);
-    try testing.expectEqualStrings("bash needs command (or job)", missing.text);
+    try testing.expectEqualStrings("command is empty", missing.text);
+}
+
+test "harness bash: the changed files line and the details of a command in a repository" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const init = fixture.bash(
+        \\{"command":"git init -q"}
+    );
+    if (init.failed) return error.SkipZigTest;
+    const made = fixture.bash(
+        \\{"command":"echo hi > made.txt; echo 'k.c:2:1: error: boom' >&2; exit 2"}
+    );
+    try testing.expect(made.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        made.text,
+        "]\n[changed: made.txt]\n[errors: 1]\n  k.c:2:1 error: boom\n",
+    ) != null);
+    const details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        made.details_json,
+        .{},
+    );
+    defer details.deinit();
+    const fields = details.value.object;
+    try expect_keys(&.{
+        "exit",  "ms",   "stdout_bytes", "stderr_bytes", "warm",   "lines",
+        "bytes", "tail", "cwd",          "files",        "errors",
+    }, fields);
+    // The details bytes in the reference shape and order: no other field.
+    const cwd = fields.get("cwd").?.string;
+    const ms = fields.get("ms").?.integer;
+    try testing.expectEqualStrings(try fixture.arena_state.allocator().print(
+        "{{\"exit\":2,\"ms\":{d},\"stdout_bytes\":0,\"stderr_bytes\":21,\"warm\":true," ++
+            "\"lines\":2,\"bytes\":21,\"tail\":\"[stderr]\\nk.c:2:1: error: boom\"," ++
+            "\"cwd\":\"{s}\",\"files\":[\"made.txt\"],\"errors\":[{{\"file\":\"k.c\",\"line\":2," ++
+            "\"col\":1,\"text\":\"error: boom\"}}]}}",
+        .{ ms, cwd },
+    ), made.details_json);
+    try testing.expectEqual(@as(i64, 2), fields.get("exit").?.integer);
+    try testing.expectEqual(@as(i64, 0), fields.get("stdout_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 21), fields.get("stderr_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 21), fields.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, 2), fields.get("lines").?.integer);
+    try testing.expect(fields.get("warm").?.bool);
+    try testing.expectEqualStrings("[stderr]\nk.c:2:1: error: boom", fields.get("tail").?.string);
+    try testing.expectEqualStrings("made.txt", fields.get("files").?.array.items[0].string);
+    // A command that only looks runs no git status; a direct call has no tail.
+    const look = fixture.bash_as(
+        \\{"command":"ls"}
+    , .direct);
+    try testing.expect(std.mem.find(u8, look.text, "[changed: ") == null);
+    const looked = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        look.details_json,
+        .{},
+    );
+    defer looked.deinit();
+    try testing.expectEqual(@as(usize, 0), looked.value.object.get("files").?.array.items.len);
+    try testing.expect(looked.value.object.get("tail") == null);
+    // A timeout names how the command was stopped.
+    const timed = fixture.bash(
+        \\{"command":"sleep 30","timeout":0.3}
+    );
+    const timed_details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        timed.details_json,
+        .{},
+    );
+    defer timed_details.deinit();
+    try testing.expectEqualStrings("timeout", timed_details.value.object.get("killed").?.string);
+}
+
+test "harness bash: a known check or test command gets its block in place of the errors" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    fixture.harness.checks = .{ .languages = try languages.merge(arena, &.{}) };
+    try fixture.tmp.dir.createDirPath(io, "root/src/m");
+    const sources = [_][2][]const u8{
+        .{ "root/src/m/window.odin", "package m\n\n" ++
+            "window_sum :: proc(xs: []int, n: int) -> int {\n\ts := 0\n" ++
+            "\tfor i in 0 ..< n - 1 {\n\t\ts += xs[i]\n\t}\n\treturn s\n}\n" },
+        .{ "root/out.txt", "[ERROR] --- [2026-11-11 10:53:27] [m_test.odin:7:test_peak()] " ++
+            "expected 12, got 3\n\nFinished 3 tests in 88µs. 2 tests failed.\n" ++
+            " - m.test_crash \tBounds check failed: 1 is out of range 0..<1\n" ++
+            " - m.test_peak  \texpected 12, got 3\n" },
+        // A fake odin: "check" prints one error, else the test output; both exit 1.
+        .{ "root/odin", "#!/bin/sh\nif [ \"$1\" = check ]; then echo " ++
+            "\"$PWD/src/m/window.odin(6:8) Error: Undeclared name: xz\" >&2; " ++
+            "else cat out.txt; fi\nexit 1\n" },
+    };
+    for (sources) |file| {
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    try testing.expect(!fixture.bash(
+        \\{"command":"chmod +x odin"}
+    ).failed);
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const check = fixture.bash_as(
+            \\{"command":"PATH=$PWD:$PATH odin check src/m -vet"}
+        , presentation);
+        try testing.expect(check.failed);
+        try testing.expect(std.mem.find(u8, check.text, "Undeclared name: xz\n[exit 1") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            check.text,
+            "[check · odin check] 1 errors\nsrc/m/window.odin:6:8 in window_sum:",
+        ) != null);
+        try testing.expect(std.mem.find(u8, check.text, "[errors: ") == null);
+        // A piped test run exits 0 (tail's): a direct call still gets the block; a script's
+        // call that did not fail gives its output alone.
+        const piped = fixture.bash_as(
+            \\{"command":"PATH=$PWD:$PATH odin test src/m 2>&1 | tail -3"}
+        , presentation);
+        try testing.expect(!piped.failed);
+        const block = std.mem.find(u8, piped.text, "[tests · odin test] FAIL 2 of 3 tests\n");
+        switch (presentation) {
+            .direct => {
+                try testing.expect(std.mem.find(u8, piped.text, "[exit 0") != null);
+                try testing.expect(block != null);
+            },
+            .script => try testing.expect(block == null),
+        }
+        const other = fixture.bash_as(
+            \\{"command":"PATH=$PWD:$PATH odin version; echo fine"}
+        , presentation);
+        try testing.expect(std.mem.find(u8, other.text, "[tests ·") == null);
+        try testing.expect(std.mem.find(u8, other.text, "[check ·") == null);
+    }
+}
+
+test "harness bash: a timeout ends with the stack of the stuck process, read before the kill" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const result = fixture.bash_as(
+            \\{"command":"sleep 30","timeout":1}
+        , presentation);
+        try testing.expect(result.failed);
+        const at = std.mem.find(u8, result.text, "stack of ") orelse {
+            // Only macOS has a stack tool on every machine (sample).
+            if (builtin.os.tag != .macos) continue;
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(std.mem.find(u8, result.text, " · timed out after 1 s]\n") != null);
+        try testing.expect(std.mem.endsWith(u8, result.text[0..at], "state and output later " ++
+            "with job=ID.\n"));
+        try testing.expect(std.mem.startsWith(u8, result.text[at..], "stack of sleep (pid "));
+        try testing.expect(std.mem.find(u8, result.text[at..], "):\n") != null);
+        try testing.expect(std.mem.endsWith(u8, result.text, "\n"));
+        if (builtin.os.tag == .macos) {
+            try testing.expect(std.mem.find(u8, result.text[at..], ", via sample):\n") != null);
+            try testing.expect(std.mem.find(u8, result.text[at..], "nanosleep") != null);
+        }
+    }
+    // A command that ends in time has no stack.
+    const quick = fixture.bash(
+        \\{"command":"echo hi","timeout":5}
+    );
+    try testing.expect(std.mem.find(u8, quick.text, "stack of ") == null);
+}
+
+test "harness bash: a script's call past the cap keeps its head and ends with the cut marker" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const marker = "[ymir: output cut here; this text is incomplete: ";
+    // 6000 lines of 10 bytes and a stderr line: over the line limit, over HEAD_MAX (a spill
+    // file of the process thread).
+    const lines_command =
+        \\{"command":"seq -f 'line %04g' 6000; echo warn >&2","structured":true}
+    ;
+    const big = fixture.bash_as(lines_command, .script);
+    try testing.expect(!big.failed);
+    const at = std.mem.find(u8, big.text, marker).?;
+    try testing.expectEqual(20_000, at);
+    try testing.expect(std.mem.startsWith(u8, big.text, "line 0001\nline 0002\n"));
+    try testing.expect(std.mem.endsWith(u8, big.text[0..at], "line 2000\n"));
+    const details = try std.json.parseFromSlice(std.json.Value, arena, big.details_json, .{});
+    const spill_path = details.value.object.get("spill").?.string;
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{
+        marker,
+        "20,000 of 60,014 bytes, lines 1–2000 of 6002; whole output: ",
+        spill_path,
+        "; read that file, not this text]\n",
+    }), big.text[at..]);
+    try testing.expect(std.mem.find(u8, big.text, "[exit ") == null);
+    try testing.expect(std.mem.find(u8, big.text, "bytes cut") == null);
+    const whole = try Io.Dir.cwd().readFileAlloc(io, spill_path, arena, .limited(1 << 20));
+    try testing.expectEqual(60_014, whole.len);
+    try testing.expect(std.mem.endsWith(u8, whole, "line 6000\n[stderr]\nwarn\n"));
+    // Under HEAD_MAX with too many lines and a failure: the trailer, then the marker last;
+    // the spill file is written here.
+    const failed = fixture.bash_as(
+        \\{"command":"seq -f 'line %04g' 3000; exit 1"}
+    , .script);
+    try testing.expect(failed.failed);
+    const mark_at = std.mem.find(u8, failed.text, marker).?;
+    try testing.expect(std.mem.find(u8, failed.text[20_000..mark_at], "[exit 1 · ") != null);
+    try testing.expect(std.mem.find(u8, failed.text[mark_at..], "20,000 of 30,000 bytes, " ++
+        "lines 1–2000 of 3000; whole output: ") != null);
+    try testing.expect(std.mem.endsWith(u8, failed.text, "; read that file, not this text]\n"));
+    // A direct call keeps the middle cut; a small script call is whole.
+    const direct = fixture.bash_as(lines_command, .direct);
+    try testing.expect(std.mem.find(u8, direct.text, " bytes cut (lines ") != null);
+    try testing.expect(std.mem.find(u8, direct.text, marker) == null);
+    const small = fixture.bash_as(
+        \\{"command":"printf 'a\\nb\\n'"}
+    , .script);
+    try testing.expectEqualStrings("a\nb\n", small.text);
+}
+
+/// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.
+fn expect_facts(text: []const u8, before: []const u8, after: []const u8) !void {
+    if (!std.mem.startsWith(u8, text, before) or !std.mem.endsWith(u8, text, after)) {
+        std.debug.print("got: {s}\n", .{text});
+        return error.TestUnexpectedResult;
+    }
+    const time = text[before.len .. text.len - after.len];
+    try testing.expect(time.len > 0 and time.len < 12);
+    try testing.expect(std.mem.endsWith(u8, time, " ms") or std.mem.endsWith(u8, time, " s"));
+}
+
+test "harness bash: the facts line in each presentation, the stop texts and an empty command" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    // A direct call always ends with the facts line, also on exit 0.
+    const direct = fixture.bash_as(
+        \\{"command":"echo hi; echo err >&2"}
+    , .direct);
+    try testing.expect(!direct.failed);
+    try expect_facts(direct.text, "hi\n[stderr]\nerr\n[exit 0 · ", "]\n");
+    const silent = fixture.bash_as(
+        \\{"command":"true"}
+    , .direct);
+    try expect_facts(silent.text, "(no output)\n[exit 0 · ", "]\n");
+    // A script's call that ends well gives its output alone, as written.
+    const plain = fixture.bash_as(
+        \\{"command":"printf abc"}
+    , .script);
+    try testing.expect(!plain.failed);
+    try testing.expectEqualStrings("abc", plain.text);
+    const empty = fixture.bash_as(
+        \\{"command":"true"}
+    , .script);
+    try testing.expectEqualStrings("", empty.text);
+    // A failure gives the trailer in both.
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const failed = fixture.bash_as(
+            \\{"command":"exit 3"}
+        , presentation);
+        try testing.expect(failed.failed);
+        try expect_facts(failed.text, "(no output)\n[exit 3 · ", "]\n");
+        const moved = fixture.bash_as(
+            \\{"command":"mkdir -p sub && cd sub && printf x && exit 4"}
+        , presentation);
+        try expect_facts(moved.text, "x\n[exit 4 · ", " · ended in sub]\n");
+        // A fraction of a second is a limit too.
+        const timed = fixture.bash_as(
+            \\{"command":"sleep 30","timeout":0.5}
+        , presentation);
+        try testing.expect(timed.failed);
+        // A command that waits: the hint to run it in the background. The stack of the
+        // sleep comes last (its own test).
+        const stack_at = std.mem.find(u8, timed.text, "stack of ") orelse timed.text.len;
+        try expect_facts(timed.text[0..stack_at], "(no output)\n[exit 137 · ", " · timed out " ++
+            "after 0.5 s]\n" ++
+            "hint: a command that waits (a sleep, a poll loop): rerun it with background=true " ++
+            "to get a job id at once, do other work, and read its state and output later with " ++
+            "job=ID.\n");
+        // The shell itself ended: a signal to it, not a stop of ymir.
+        const shell = fixture.bash_as(
+            \\{"command":"echo before; kill -9 $$"}
+        , presentation);
+        try testing.expect(shell.failed);
+        try expect_facts(
+            shell.text,
+            "before\n[exit -1 · ",
+            " · the shell ended (signal 9), not a cancel]\n",
+        );
+    }
+    // Exit 1 of a search with no match is an answer: a script's call gets no text and no
+    // error; a direct call says why its exit 1 is not a failure.
+    const no_match = fixture.bash_as(
+        \\{"command":"grep -q needle /dev/null"}
+    , .script);
+    try testing.expect(!no_match.failed);
+    try testing.expectEqualStrings("", no_match.text);
+    const test_false = fixture.bash_as(
+        \\{"command":"test -f nope"}
+    , .script);
+    try testing.expect(!test_false.failed);
+    try testing.expectEqualStrings("", test_false.text);
+    const said = fixture.bash_as(
+        \\{"command":"grep -q needle /dev/null"}
+    , .direct);
+    try testing.expect(!said.failed);
+    try expect_facts(said.text, "(no output)\n(exit 1: no match)\n[exit 1 · ", "]\n");
+    // A direct call: test exit 1 stays an error.
+    const direct_test = fixture.bash_as(
+        \\{"command":"test -f nope"}
+    , .direct);
+    try testing.expect(direct_test.failed);
+    try expect_facts(direct_test.text, "(no output)\n[exit 1 · ", "]\n");
+    const other = fixture.bash_as(
+        \\{"command":"grep -q x /dev/null || exit 1"}
+    , .script);
+    try testing.expect(other.failed);
+    try expect_facts(other.text, "(no output)\n[exit 1 · ", "]\n");
+    // A codemode call given to bash: the hint names the codemode tool.
+    const lua = fixture.bash_as(
+        \\{"command":"tools.read{path=x}"}
+    , .direct);
+    try testing.expect(lua.failed);
+    try testing.expect(std.mem.endsWith(u8, lua.text, "]\nhint: tools.NAME{...} is Lua: run " ++
+        "it with the codemode tool, not bash.\n"));
+    // A limit that is not a number above 0 is the default, not an error.
+    for ([_][]const u8{
+        \\{"command":"echo ok","timeout":0}
+        ,
+        \\{"command":"echo ok","timeout":-3}
+        ,
+        \\{"command":"echo ok","timeout":"5"}
+    }) |args| {
+        const result = fixture.bash_as(args, .script);
+        try testing.expect(!result.failed);
+        try testing.expectEqualStrings("ok\n", result.text);
+    }
+    // No command, a command that is not a string and a blank one: one error.
+    for ([_][]const u8{
+        \\{}
+        ,
+        \\{"command":5}
+        ,
+        \\{"command":" \t\n"}
+        ,
+        \\{"command":"","timeout":-1}
+    }) |args| {
+        for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+            const result = fixture.bash_as(args, presentation);
+            try testing.expect(result.failed);
+            try testing.expectEqualStrings("command is empty", result.text);
+        }
+    }
 }
 
 test "harness bash: a background job is started, read and killed" {

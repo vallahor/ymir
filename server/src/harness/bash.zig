@@ -3,6 +3,7 @@
 //! reads (a cleaned preview of the output, the spill file of a cut output, the end).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = std.debug.assert;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
@@ -12,11 +13,15 @@ const cap = @import("cap.zig");
 const Spill = @import("spill.zig").Spill;
 const Procs = @import("procs.zig");
 const guard = @import("../sandbox/guard.zig");
+const bash_facts = @import("bash_facts.zig");
+const ChangedFiles = @import("changed_files.zig");
+const bash_known = @import("bash_known.zig");
+const proc_stacks = @import("../platform/proc_stacks.zig");
 
 const Result = catalog.Result;
 const Args = files.Args;
 
-pub const TIMEOUT_S_DEFAULT: u32 = 120;
+pub const TIMEOUT_S_DEFAULT: u32 = bash_facts.TIMEOUT_S_DEFAULT;
 pub const TIMEOUT_S_MAX: u32 = 3600;
 /// The longest wait on a job in one call.
 pub const WAIT_S_MAX: u32 = 600;
@@ -77,6 +82,8 @@ const Preview = struct {
     text: []const u8,
     /// The text is not the whole output.
     cut: bool,
+    /// When `cut`: the file with the whole output; "" none.
+    spill: []const u8 = "",
 };
 
 /// The whole output when it fits the tool cap; else its head and its end around the cut
@@ -110,12 +117,12 @@ fn preview_of(
         return .{ .text = try arena.print(
             "(binary output: {d} bytes)",
             .{parts.total},
-        ), .cut = true };
+        ), .cut = true, .spill = path };
     return .{ .text = try std.mem.concat(
         arena,
         u8,
         &.{ head.text, kept.note, tail.text },
-    ), .cut = true };
+    ), .cut = true, .spill = path };
 }
 
 fn parts_of(finished: Procs.Finished) cap.Parts {
@@ -231,7 +238,98 @@ fn preview_split(
     return .{
         .text = try std.mem.concat(arena, u8, &.{ out_shown, shown_sep, "[stderr]\n", err_shown }),
         .cut = over,
+        .spill = path,
     };
+}
+
+/// The first words of the end marker of a script's cut text: json.decode and a script's line
+/// loop look for them.
+const SCRIPT_CUT = "[ymir: output cut here;";
+
+/// A script's output and the end marker of its cut ("" when it is whole).
+const ScriptCut = struct { preview: Preview, mark: []const u8 };
+
+/// The output of a script's call. Past the tool cap: its head (at a line end when one is near)
+/// and a marker that ends the whole text. A middle cut would hide lines while the text still
+/// reads whole, so only the head is kept. The marker names the spill file with the whole
+/// output. A stream that memory did not keep whole counts its bytes and lines as written.
+fn script_cut(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    finished: Procs.Finished,
+) error{OutOfMemory}!ScriptCut {
+    const out = parts_of(finished);
+    const err = stream_parts(finished.err);
+    const has_err = err.total > 0;
+    const sep = if (has_err) stderr_sep(out) else "";
+    const err_head = if (has_err) "[stderr]\n" else "";
+    const whole_here = !finished.cut and !finished.err.cut;
+    const out_text = try whole_text(arena, out.head);
+    const text = if (finished.cut) out_text else try std.mem.concat(arena, u8, &.{
+        out_text, sep, err_head, try whole_text(arena, err.head),
+    });
+    const total: u64 = if (whole_here) text.len else out.total + sep.len + err_head.len +
+        err.total;
+    const lines: u64 = if (whole_here)
+        line_count(.of_text(text))
+    else
+        line_count(out) + line_count(err) + @intFromBool(has_err);
+    if (total <= cap.OUT_MAX and lines <= cap.OUT_LINES) return .{
+        .preview = try preview_split(arena, spill, kind, finished),
+        .mark = "",
+    };
+    var head: usize = @intCast(@min(cap.OUT_MAX, cap.line_end(text, cap.OUT_LINES), text.len));
+    if (head == cap.OUT_MAX) {
+        if (std.mem.findScalarLast(u8, text[0..head], '\n')) |newline| {
+            if (newline >= head / 2) head = newline + 1;
+        }
+    }
+    while (head > 0 and head < text.len and (text[head] & 0xC0) == 0x80) head -= 1;
+    const ends_line = head > 0 and text[head - 1] == '\n';
+    var path = finished.spill;
+    if (path.len == 0 and whole_here) {
+        const raw = if (has_err)
+            try std.mem.concat(arena, u8, &.{ out.head, sep, err_head, err.head })
+        else
+            out.head;
+        path = (try spill.write(arena, kind, raw)) orelse "";
+    }
+    var mark: std.Io.Writer.Allocating = .init(arena);
+    write_script_mark(&mark.writer, .{
+        .kept = head,
+        .total = total,
+        .lines_kept = std.mem.count(u8, text[0..head], "\n") + @intFromBool(!ends_line),
+        .lines = lines,
+        .spill = path,
+    }) catch return error.OutOfMemory;
+    const kept = if (head == 0 or ends_line)
+        text[0..head]
+    else
+        try std.mem.concat(arena, u8, &.{ text[0..head], "\n" });
+    return .{ .preview = .{ .text = kept, .cut = true, .spill = path }, .mark = mark.written() };
+}
+
+const ScriptMark = struct {
+    kept: u64,
+    total: u64,
+    lines_kept: u64,
+    lines: u64,
+    /// The file with the whole output; "": none was kept.
+    spill: []const u8,
+};
+
+fn write_script_mark(writer: *std.Io.Writer, mark: ScriptMark) std.Io.Writer.Error!void {
+    try writer.writeAll(SCRIPT_CUT ++ " this text is incomplete: ");
+    try cap.write_thousands(writer, mark.kept);
+    try writer.writeAll(" of ");
+    try cap.write_thousands(writer, mark.total);
+    try writer.print(" bytes, lines 1–{d} of {d}; ", .{ mark.lines_kept, mark.lines });
+    if (mark.spill.len > 0) {
+        try writer.print("whole output: {s}; read that file, not this text]\n", .{mark.spill});
+    } else {
+        try writer.writeAll("the whole output was not saved]\n");
+    }
 }
 
 /// The folder a command ended in as its exit line shows it: null when it is unknown or the
@@ -287,73 +385,267 @@ fn sandbox_notice(
     return text;
 }
 
-/// One ended command as a result: the preview, then a cut note, then the end when it is not
-/// a plain success. `notice`: the sandbox lines, after stderr.
-fn ended(
+fn missing_capabilities(arena: std.mem.Allocator, finished: Procs.Finished) error{
+    OutOfMemory,
+}!Result {
+    return files.fail(
+        arena,
+        "the sandbox cannot start this command: it lacks {d} capabilities the profile needs",
+        .{finished.missing.count()},
+    );
+}
+
+/// The preview with the sandbox lines (`notice`) and the process-wide notice about the outer
+/// sandbox as the end of stderr.
+fn with_notice(
+    arena: std.mem.Allocator,
+    preview: Preview,
+    finished: Procs.Finished,
+    notice: []const u8,
+) error{OutOfMemory}!Preview {
+    const inherited = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
+    if (notice.len + inherited.len == 0) return preview;
+    var shown = preview;
+    const separator = if (finished.err.total > 0) "" else if (shown.text.len == 0 or
+        std.mem.endsWith(u8, shown.text, "\n")) "[stderr]\n" else "\n[stderr]\n";
+    shown.text = try std.mem.concat(arena, u8, &.{ shown.text, separator, notice, inherited });
+    return shown;
+}
+
+/// The time limit of a foreground command.
+const Limit = struct {
+    seconds: f64,
+    /// No timeout was given: the default applies.
+    default: bool = false,
+
+    fn of(args: Args, command: []const u8) Limit {
+        // A limit that is not a number above 0 is no limit given: the default applies.
+        const given = args.number("timeout") orelse 0;
+        var limit: Limit = .{ .seconds = given, .default = !(given > 0) };
+        if (limit.default) limit.seconds = TIMEOUT_S_DEFAULT;
+        // `sleep 150; echo x` with no timeout: the wait it asks for and room for the rest.
+        const sleeps = bash_facts.plain_sleeps(command);
+        if (limit.default and sleeps >= limit.seconds) limit = .{
+            .seconds = sleeps + bash_facts.SLEEP_ROOM_S,
+        };
+        limit.seconds = @min(limit.seconds, @as(f64, TIMEOUT_S_MAX));
+        return limit;
+    }
+
+    fn ns(limit: Limit) u64 {
+        assert(limit.seconds > 0);
+        return @max(1, @as(u64, @intFromFloat(limit.seconds * std.time.ns_per_s)));
+    }
+};
+
+/// The facts of a foreground command's end. `no_output`: stdout and stderr are both empty.
+fn facts_of(
+    finished: Procs.Finished,
+    limit: Limit,
+    base: []const u8,
+    no_output: bool,
+) bash_facts.Facts {
+    const stop: bash_facts.Stop = switch (finished.stop) {
+        .none => .none,
+        .timeout => .timeout,
+        .kill, .interrupt => .cancel,
+    };
+    var facts: bash_facts.Facts = .{
+        .code = bash_facts.EXIT_UNKNOWN,
+        .ms = finished.ms,
+        .stop = stop,
+        .limit_s = limit.seconds,
+        .default_limit = limit.default,
+        .ended_in = ended_in(finished.cwd, base),
+        .no_output = no_output,
+    };
+    if (stop != .none) {
+        facts.code = bash_facts.EXIT_KILLED;
+        return facts;
+    }
+    switch (finished.end) {
+        .exited => |code| facts.code = code,
+        // The command's shell is the process: a signal that ended it ended the shell.
+        .signaled => |signal| facts.shell_end = .{ .signal = signal },
+        .crashed => facts.shell_end = .unknown,
+        .failed_start => {},
+    }
+    return facts;
+}
+
+/// A foreground command's end as a result: its output, then the trailer. A script's call
+/// (`presentation == .script`) that ended well gives its output alone.
+fn command_end(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
+    command: []const u8,
     finished: Procs.Finished,
-    timeout_s: u32,
-    stop_reason: []const u8,
-    job: ?u32,
+    limit: Limit,
     structured: bool,
     base: []const u8,
     presentation: Presentation,
+    changed: []const []const u8,
+    known: ?bash_known.Context,
+    stack: []const u8,
     notice: []const u8,
 ) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
-    if (finished.missing.count() > 0) {
-        return files.fail(
-            arena,
-            "the sandbox cannot start this command: it lacks {d} capabilities the profile needs",
-            .{finished.missing.count()},
+    if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
+    const script = if (presentation == .script)
+        try script_cut(arena, spill, kind, finished)
+    else
+        null;
+    const preview = if (script) |cut| cut.preview else try preview_split(
+        arena,
+        spill,
+        kind,
+        finished,
+    );
+    const shown = try with_notice(arena, preview, finished, notice);
+    const no_output = finished.total == 0 and finished.err.total == 0 and
+        !finished.inherited_sandbox;
+    var facts = facts_of(finished, limit, base, no_output);
+    // The notice about the outer sandbox is a part of stderr.
+    const stderr = if (finished.inherited_sandbox)
+        try std.mem.concat(arena, u8, &.{ finished.err.output, INHERITED_SANDBOX_NOTICE })
+    else
+        finished.err.output;
+    facts.command = command;
+    facts.stderr = stderr;
+    facts.files = changed;
+    // The stack of a stuck command: only a timeout keeps it.
+    if (finished.stop == .timeout) facts.stack = stack;
+    facts.benign = bash_facts.exit1_benign(
+        command,
+        facts.code,
+        facts.stop,
+        stderr,
+        presentation == .script,
+    );
+    // The error lines and the known block read the whole output, not the cut text.
+    const both = try arena.print("{s}\n{s}", .{
+        try whole_text(arena, finished.output),
+        try whole_text(arena, stderr),
+    });
+    if (facts.code != 0) facts.errors = try bash_known.error_lines(arena, both);
+    if (known) |context| facts.known = try bash_known.known_block(
+        arena,
+        context,
+        command,
+        finished.cwd,
+        base,
+        both,
+        facts.code,
+    );
+    const plain = presentation == .script and !facts.failed();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writer.writeAll(shown.text) catch return error.OutOfMemory;
+    if (!plain) {
+        if (shown.text.len > 0 and shown.text[shown.text.len - 1] != '\n')
+            writer.writeByte('\n') catch return error.OutOfMemory;
+        bash_facts.write_trailer(writer, facts) catch return error.OutOfMemory;
+    }
+    // The marker of a script's cut ends the text, after the trailer.
+    if (script) |cut| writer.writeAll(cut.mark) catch return error.OutOfMemory;
+    const details = if (structured)
+        try details_of(arena, finished, facts, preview, presentation)
+    else
+        "";
+    return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
+}
+
+/// `bytes` as the model reads them; "" for binary data, which has no error lines.
+fn whole_text(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    const clean = try model_text.clean(arena, bytes);
+    return if (clean.binary) "" else clean.text;
+}
+
+/// The details JSON of a foreground command: the facts of its end, the size of its whole
+/// output and, for a script's call, the output's tail.
+fn details_of(
+    arena: std.mem.Allocator,
+    finished: Procs.Finished,
+    facts: bash_facts.Facts,
+    preview: Preview,
+    presentation: Presentation,
+) error{OutOfMemory}![]const u8 {
+    // The notice about the outer sandbox is the end of stderr.
+    const notice = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
+    const err_total = finished.err.total + notice.len;
+    const has_err = err_total > 0;
+    const sep = if (has_err) stderr_sep(parts_of(finished)) else "";
+    const err_head = if (has_err) "[stderr]\n" else "";
+    const newlines = finished.newlines + sep.len + @intFromBool(has_err) +
+        finished.err.newlines + std.mem.count(u8, notice, "\n");
+    const last: ?u8 = if (notice.len > 0) notice[notice.len - 1] else if (has_err)
+        finished.err.output[finished.err.output.len - 1]
+    else if (finished.total > 0)
+        finished.output[finished.output.len - 1]
+    else
+        null;
+    var tail: ?[]const u8 = null;
+    if (presentation == .script and last != null) {
+        const end = try model_text.clean(arena, try std.mem.concat(arena, u8, &.{
+            finished.output, sep, err_head, finished.err.output, notice,
+        }));
+        if (!end.binary) tail = bash_facts.text_tail(
+            end.text,
+            bash_facts.TAIL_LINES,
+            bash_facts.TAIL_BYTES,
         );
     }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    bash_facts.write_details(&out.writer, .{
+        .facts = facts,
+        .stdout_bytes = finished.total,
+        .stderr_bytes = err_total,
+        // Every POSIX command runs in a shell of the pool: a warm one, or one started for it.
+        .warm = builtin.os.tag != .windows,
+        .lines = newlines + @intFromBool(last != null and last.? != '\n'),
+        .spill = if (preview.cut) preview.spill else "",
+        .tail = tail,
+        .cwd = finished.cwd,
+    }, "") catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// An ended background job as a result: `job N ended`, its output, then the end when it is not
+/// a plain success. A job's output is one file in write order, with no folder it ended in.
+fn job_end(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    finished: Procs.Finished,
+    job: u32,
+    structured: bool,
+) error{OutOfMemory}!Result {
+    if (finished.stop == .interrupt) return interrupted();
+    if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
     const how: outcome.Run = .{
         .end = finished.end,
         .stop = finished.stop,
-        .stop_reason = stop_reason,
-        .timeout_s = timeout_s,
+        .stop_reason = KILL_REASON,
         .machine = finished.machine,
         .output = finished.output,
     };
     const result = try outcome.of(arena, how, NO_COUNTS);
-    const preview = try preview_split(arena, spill, kind, finished);
+    const preview = try preview_split(arena, spill, "out", finished);
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
-    // A job's output is one file in write order, with no folder it ended in.
-    const cwd = if (job == null) ended_in(finished.cwd, base) else null;
-    var shown = preview;
-    const inherited = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
-    if (notice.len + inherited.len > 0) {
-        const separator = if (finished.err.total > 0) "" else if (shown.text.len == 0 or
-            std.mem.endsWith(u8, shown.text, "\n")) "[stderr]\n" else "\n[stderr]\n";
-        shown.text = try std.mem.concat(arena, u8, &.{ shown.text, separator, notice, inherited });
-    }
-    write_text(writer, shown, result, exit, finished.ms, job, cwd) catch return error.OutOfMemory;
-    if (result.state == .passed and finished.inherited_sandbox and presentation == .direct) {
-        writer.writeAll("[exit 0 · ") catch return error.OutOfMemory;
-        write_time(writer, finished.ms) catch return error.OutOfMemory;
-        if (cwd) |dir| writer.print(" · ended in {s}", .{dir}) catch return error.OutOfMemory;
-        writer.writeAll("]\n") catch return error.OutOfMemory;
-    }
+    const shown = try with_notice(arena, preview, finished, "");
+    write_text(writer, shown, result, exit, finished.ms, job) catch return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
-        var job_buffer: [16]u8 = undefined;
-        const job_text: ?[]const u8 = if (job) |n|
-            std.mem.print(&job_buffer, "{d}", .{n}) catch unreachable
-        else
-            null;
         details = try json(arena, .{
             .exit = exit,
-            .state = if (job != null) JOB_STATE_WORDS.get(result.state) else @tagName(result.state),
+            .state = JOB_STATE_WORDS.get(result.state),
             .ms = finished.ms,
             .output = preview.text,
             .truncated = preview.cut,
             .spill = if (finished.spill.len > 0) finished.spill else null,
-            .job = job_text,
+            .job = try arena.print("{d}", .{job}),
         });
     }
     return .{ .text = out.written(), .details_json = details, .failed = result.state != .passed };
@@ -365,10 +657,9 @@ fn write_text(
     result: outcome.Outcome,
     exit: ?u32,
     ms: u64,
-    job: ?u32,
-    cwd: ?[]const u8,
+    job: u32,
 ) std.Io.Writer.Error!void {
-    if (job) |n| try writer.print("job {d} ended\n", .{n});
+    try writer.print("job {d} ended\n", .{job});
     try writer.writeAll(preview.text);
     if (preview.text.len > 0 and preview.text[preview.text.len - 1] != '\n')
         try writer.writeByte('\n');
@@ -379,7 +670,6 @@ fn write_text(
             if (preview.text.len == 0) try writer.writeAll("(no output)\n");
             try writer.print("[exit {d} · ", .{exit.?});
             try write_time(writer, ms);
-            if (cwd) |dir| try writer.print(" · ended in {s}", .{dir});
             try writer.writeAll("]\n");
         },
         else => try writer.print("{s}\n", .{result.report}),
@@ -435,6 +725,8 @@ pub fn run(
     stop: *const std.atomic.Value(bool),
     presentation: Presentation,
     lines: ?SandboxLines,
+    changed: *ChangedFiles,
+    known: bash_known.Context,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
     if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
@@ -443,19 +735,21 @@ pub fn run(
         "status_only requires an owned background job; no command ran",
         .{},
     );
-    const command = args.string("command") orelse return files.fail(
-        arena,
-        "bash needs command (or job)",
-        .{},
-    );
-    if (std.mem.trim(u8, command, " \t\r\n").len == 0)
-        return files.fail(arena, "bash needs a command that is not empty", .{});
-    const timeout_s = seconds_arg(args, "timeout", TIMEOUT_S_DEFAULT, TIMEOUT_S_MAX) orelse
-        return files.fail(arena, "timeout must be a number of seconds above 0", .{});
+    // A command that is not a string is no command.
+    const command = args.string("command") orelse "";
+    if (std.mem.trim(u8, command, " \t\r\n\x0b\x0c").len == 0)
+        return files.fail(arena, "command is empty", .{});
+    const limit: Limit = .of(args, command);
     const background = args.boolean("background");
+    const repository = if (background or ChangedFiles.looks_only(command))
+        null
+    else
+        try ChangedFiles.git_root(arena, changed.io, shells.root);
+    const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
         .command = command,
-        .timeout_ns = if (background) 0 else @as(u64, timeout_s) * std.time.ns_per_s,
+        // A foreground command's limit is `wait_foreground`'s: it reads the stack first.
+        .timeout_ns = 0,
         .job = background,
         .streams = if (background) .merged else .split,
         .track_sandbox = lines != null and !background,
@@ -485,25 +779,54 @@ pub fn run(
             .{ number, number },
         ), .details_json = details };
     }
-    if (!shells.wait(id, stop, null, true)) return files.fail(arena, outcome.NOT_WATCHED, .{});
+    const stack = try wait_foreground(arena, shells, id, stop, limit, changed.io) orelse
+        return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
     const notice = if (lines) |model|
         try sandbox_notice(arena, shells, finished, command, model)
     else
         "";
-    return ended(
+    const changed_files = if (repository) |root|
+        try changed.since(arena, root, started)
+    else
+        &.{};
+    return command_end(
         arena,
         spill,
         "out",
+        command,
         finished,
-        timeout_s,
-        "",
-        null,
+        limit,
         structured,
         shells.root,
         presentation,
+        changed_files,
+        known,
+        stack,
         notice,
     );
+}
+
+/// Waits for a foreground command until its limit. At the limit it reads the stack of the
+/// command's deepest process before the kill, then ends the command as a timeout. Gives the
+/// stack ("" when the command ended in time or no tool read it); null: the wait gave up.
+fn wait_foreground(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+    id: Procs.SlotId,
+    stop: *const std.atomic.Value(bool),
+    limit: Limit,
+    io: std.Io,
+) error{OutOfMemory}!?[]const u8 {
+    if (shells.wait(id, stop, limit.ns(), true)) return "";
+    var stack: []const u8 = "";
+    // A stop asked an interrupt already: the command ends by it, with no stack.
+    if (!stop.load(.acquire)) {
+        stack = try proc_stacks.hang_stack(arena, io, shells.shell_pid(id));
+        shells.cancel(id, .timeout);
+    }
+    if (!shells.wait(id, stop, null, true)) return null;
+    return stack;
 }
 
 /// A user's shell line (`command/exec`) that ended, as its item keeps it.
@@ -525,19 +848,24 @@ pub fn user_end(
     timeout_s: u32,
     base: []const u8,
 ) error{OutOfMemory}!UserEnd {
-    const result = try ended(
-        arena,
-        spill,
-        "user",
-        finished,
-        timeout_s,
-        "",
-        null,
-        false,
-        base,
-        .direct,
-        "",
-    );
+    assert(timeout_s > 0);
+    const limit: Limit = .{ .seconds = @floatFromInt(timeout_s) };
+    const result =
+        try command_end(
+            arena,
+            spill,
+            "user",
+            "",
+            finished,
+            limit,
+            false,
+            base,
+            .direct,
+            &.{},
+            null,
+            "",
+            "",
+        );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
 }
@@ -562,19 +890,7 @@ fn run_job(
     if (status_only) return status(arena, shells, id, number, structured);
     if (done) {
         const finished = try shells.take(id, arena);
-        return ended(
-            arena,
-            spill,
-            "out",
-            finished,
-            0,
-            KILL_REASON,
-            number,
-            structured,
-            shells.root,
-            .script,
-            "",
-        );
+        return job_end(arena, spill, finished, number, structured);
     }
     const peek = try shells.peek(id, arena);
     const parts: cap.Parts = if (peek.head.len == peek.total) .of_text(
@@ -696,13 +1012,7 @@ fn write_status(
     try writer.writeAll("]\n");
 }
 
-/// A run time as people read it: `850 ms`, `2.5 s`, `3m 7s`.
-fn write_time(writer: *std.Io.Writer, ms: u64) std.Io.Writer.Error!void {
-    if (ms < std.time.ms_per_s) return writer.print("{d} ms", .{ms});
-    if (ms < std.time.ms_per_min)
-        return writer.print("{d:.1} s", .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s});
-    return writer.print("{d}m {d}s", .{ ms / std.time.ms_per_min, ms / std.time.ms_per_s % 60 });
-}
+const write_time = bash_facts.write_time;
 
 /// Runs one check, test or gate command and gives its outcome. `stop` interrupts it.
 pub fn check(
@@ -789,30 +1099,13 @@ test "harness bash: the exit line names the folder the command ended in when it 
     try testing.expectEqualStrings("/", ended_in("/", "/r").?);
     // The base as given, not cleaned: the shell's `$PWD` of a base with a doubled '/' differs.
     try testing.expectEqualStrings("/t/r", ended_in("/t/r", "/t//r").?);
-    var buffer: [128]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    const failed: outcome.Outcome = .{ .state = .failed, .report = "" };
-    try write_text(
-        &writer,
-        .{ .text = "out\n", .cut = false },
-        failed,
-        3,
-        12,
-        null,
-        ended_in("/r/sub", "/r"),
-    );
-    try testing.expectEqualStrings("out\n[exit 3 · 12 ms · ended in sub]\n", writer.buffered());
-    writer = .fixed(&buffer);
-    try write_text(
-        &writer,
-        .{ .text = "out\n", .cut = false },
-        failed,
-        3,
-        12,
-        null,
-        ended_in("/r", "/r"),
-    );
-    try testing.expectEqualStrings("out\n[exit 3 · 12 ms]\n", writer.buffered());
+    var finished = split_finished("out\n", "", "");
+    finished.cwd = "/r/sub";
+    const limit: Limit = .{ .seconds = 1 };
+    try testing.expectEqualStrings("sub", facts_of(finished, limit, "/r", false).ended_in.?);
+    finished.cwd = "/r";
+    const at_base = facts_of(finished, limit, "/r", false);
+    try testing.expectEqual(@as(?[]const u8, null), at_base.ended_in);
 }
 
 test "harness bash: stderr keeps up to a quarter of the cap; a stream's unused share goes to the other" {
