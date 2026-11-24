@@ -178,6 +178,8 @@ pub const Approval = struct {
     /// The asked actions as `<kind> <target>`, each ended by a 0 byte: what a session or
     /// project answer grants.
     asked: []const u8 = "",
+    /// The model's text when the call does not get an allow. Empty: `FakeAgent.USER_DENIED`.
+    refused: []const u8 = "",
 };
 
 /// Where the user's session and project grants go: the policy check that the next calls
@@ -453,7 +455,12 @@ pub const Gate = struct {
             .allow => "",
             .deny => |text| try arena.dupe(u8, text),
             .ask => |approval| ask: {
-                if (denied.*) break :ask FakeAgent.USER_DENIED;
+                // The gate's texts last only until its next check: keep the refusal.
+                const refused = if (approval.refused.len > 0)
+                    try arena.dupe(u8, approval.refused)
+                else
+                    FakeAgent.USER_DENIED;
+                if (denied.*) break :ask refused;
                 const owner = waiter orelse break :ask try arena.print(
                     "Blocked: the policy asks before {s} {s}, and a script cannot ask; " ++
                         "make this call directly.",
@@ -463,7 +470,7 @@ pub const Gate = struct {
                     .allow => "",
                     .deny => refused: {
                         denied.* = true;
-                        break :refused FakeAgent.USER_DENIED;
+                        break :refused refused;
                     },
                     .stopped => "interrupted",
                     .unavailable => "the approval request could not be shown",
@@ -944,7 +951,12 @@ const TestGate = struct {
 };
 
 test "gate: a denied nested ask refuses later asks without a wait" {
-    var gate: TestGate = .{ .result = .{ .ask = .{ .call_id = "c1", .what = "out.txt" } } };
+    const mode_refused = "Blocked by ymir's ask mode (the user did not allow it).";
+    var gate: TestGate = .{ .result = .{ .ask = .{
+        .call_id = "c1",
+        .what = "out.txt",
+        .refused = mode_refused,
+    } } };
     const Waiter = struct {
         waits: u32 = 0,
 
@@ -959,8 +971,10 @@ test "gate: a denied nested ask refuses later asks without a wait" {
     const owner: ApprovalWait = .{ .context = &waiter, .wait = Waiter.wait };
     const call: ToolCall = .{ .id = "c1", .name = "write", .args = "{}" };
     for (0..3) |_| {
-        const refused = try gate.of().nested_refusal(testing.allocator, call, owner, &denied);
-        try testing.expectEqualStrings(FakeAgent.USER_DENIED, refused);
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const refused = try gate.of().nested_refusal(arena_state.allocator(), call, owner, &denied);
+        try testing.expectEqualStrings(mode_refused, refused);
     }
     try testing.expectEqual(1, waiter.waits);
     try testing.expectEqual(3, gate.calls);

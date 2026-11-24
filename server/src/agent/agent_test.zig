@@ -1084,6 +1084,54 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.finish();
 }
 
+test "agent core: a denied ask gives the gate's refusal text, else the default text" {
+    const Gate = struct {
+        refused: []const u8,
+        fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            return .{ .ask = .{ .call_id = call.id, .what = "ls", .refused = gate.refused } };
+        }
+    };
+    // The script's tool call comes only before any tool result: the second one is recorded.
+    const bash_ls = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+        "\"tool_calls\":[{\"index\":0,\"id\":\"c9\",\"type\":\"function\",\"function\":{\"name" ++
+        "\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null" ++
+        "}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\nda" ++
+        "ta: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "a" } },
+        .{ .recorded = bash_ls },
+        .{ .script = .{ .text = "b" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{ .refused = "Blocked by ymir's ask mode (the user did not allow it)." };
+    h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "one" });
+    try pull(&h.native, &out, false);
+    gate.refused = "";
+    try h.native.agent().prompt(.{ .text = "two" });
+    try pull(&h.native, &out, false);
+    try testing.expectEqualStrings(
+        "tool bash {\"command\":\"ls\"}\napproval ls\n" ++
+            "result Blocked by ymir's ask mode (the user did not allow it). (error)\n" ++
+            "start\ndelta a\nend a\ndone\n" ++
+            "tool bash {\"command\":\"ls\"}\napproval ls\nresult the user denied it (error)\n" ++
+            "start\ndelta b\nend b\ndone\n",
+        out.written(),
+    );
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: a direct special tool meets the gate; a refused one never runs" {
     const Gate = struct {
         count: usize = 0,
