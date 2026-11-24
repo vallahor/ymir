@@ -79,6 +79,7 @@ pub const Runner = struct {
     failed: []u8 = &.{},
     backlog: std.ArrayList(Backlog) = .empty,
     backlog_bytes: u32 = 0,
+    invocation_trust: bool = false,
     has_process: bool = false,
     child: process.Child = undefined,
     ready_timer: ?TimerId = null,
@@ -131,6 +132,22 @@ pub fn runner_for(
     cwd: []const u8,
 ) ?u32 {
     if (runner_of(h, session)) |slot| return slot;
+    const root = h.projects.items[index].root;
+    const folder = if (cwd.len == 0) root else cwd;
+    const grant = if (h.config.invocation_root) |wanted| matching_root(h, root, folder, wanted) else null;
+    return start_session(h, index, session, backend, cwd, grant);
+}
+
+pub fn matching_root(h: *Host, project: []const u8, cwd: []const u8, wanted: []const u8) ?[]const u8 {
+    for ([_][]const u8{ cwd, project }) |folder| {
+        const tree = @import("../settings/trust.zig").tree_root(h.arena.allocator(), h.io, folder) catch return null;
+        if (!std.mem.eql(u8, wanted, tree)) return null;
+    }
+    return wanted;
+}
+
+pub fn start_session(h: *Host, index: u32, session: []const u8, backend: ?host.Backend, cwd: []const u8, grant: ?[]const u8) ?u32 {
+    if (runner_of(h, session)) |slot| return slot;
     if (h.stopping) return null;
     const slot = for (h.runners, 0..) |*entry, position| {
         if (entry.state == .free) break @as(u32, @intCast(position));
@@ -156,6 +173,7 @@ pub fn runner_for(
         .session = session,
         .backend = backend,
         .cwd = cwd,
+        .invocation_root = grant,
         .child = &entry.child,
         .token_base = host.token(.runner_child, slot, gen, 0),
     }) orelse {
@@ -169,6 +187,7 @@ pub fn runner_for(
     entry.state = .live;
     entry.fd = started.fd;
     entry.session = session_copy;
+    entry.invocation_trust = grant != null;
     entry.project = index;
     entry.reader = reader;
     entry.outbox = .init(RUNNER_OUT_BYTES);
@@ -1265,6 +1284,11 @@ pub const ProcessStarter = struct {
         if (self.state.len > 0) {
             argv_buffer[argc] = "--state";
             argv_buffer[argc + 1] = self.state;
+            argc += 2;
+        }
+        if (request.invocation_root) |root| {
+            argv_buffer[argc] = "--invocation-trust-root";
+            argv_buffer[argc + 1] = root;
             argc += 2;
         }
         const pair = socket_pair() orelse return null;

@@ -26,14 +26,12 @@ const assert = std.debug.assert;
 pub const STORE_FILE = "trust.db";
 /// The process-only trusted roots, joined by the path list delimiter (`:`, Windows `;`).
 pub const ENV = "YMIR_TRUST_ROOTS";
-// Keep the flag's root whole: a folder name can contain the path list delimiter.
-const ROOT_ENV = "YMIR_TRUST_ROOT";
 pub const ProcessRoots = struct {
     list: []const u8 = "",
     root: []const u8 = "",
 
     pub fn from_env(env: *const std.process.Environ.Map) ProcessRoots {
-        return .{ .list = env.get(ENV) orelse "", .root = env.get(ROOT_ENV) orelse "" };
+        return .{ .list = env.get(ENV) orelse "" };
     }
 };
 /// Folders walked up from the working folder to its working-tree root.
@@ -290,7 +288,7 @@ pub fn listed(list: []const u8, root: []const u8) bool {
 pub const Scope = enum { process, save };
 const RunError = paths.Error || std.Io.Writer.Error;
 
-pub const Invocation = struct { state: ?[]const u8 = null };
+pub const Invocation = struct { state: ?[]const u8 = null, granted: ?*?[]const u8 = null };
 
 pub fn run(
     init: std.process.Init,
@@ -372,7 +370,9 @@ fn run_in(
         try err.print("ymir-server {s}: {s}\n", .{ flag, reason });
         return 1;
     };
-    if (scope == .process) try environ_map.put(ROOT_ENV, root);
+    if (scope == .process) {
+        if (options.granted) |granted| granted.* = root;
+    }
     try err.print("ymir-server: trusted {s}\n", .{root});
     return 0;
 }
@@ -733,6 +733,9 @@ test "workspace trust flags: process consent leaves existing store files and row
     try env.put("HOME", fixture.base);
     try env.put(paths.STATE_ENV, state);
     var err: std.Io.Writer.Allocating = .init(arena);
+    var granted: ?[]const u8 = null;
+    const options: Invocation = .{ .granted = &granted };
+    try env.put("YMIR_TRUST_ROOT", repo); // An inherited variable is not consent.
     for ([_][]const []const u8{ &.{}, &.{""}, &.{"--host"} }) |invalid| {
         const code = try run_in(arena, io, &env, .process, invalid, .{}, 1, &err.writer);
         try testing.expectEqual(@as(u8, 2), code);
@@ -744,8 +747,9 @@ test "workspace trust flags: process consent leaves existing store files and row
         err.written(),
         "ymir-server --trust: the working-tree root is unavailable\n",
     ));
-    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, .{}, 1, &err.writer));
-    try testing.expect((try check(arena, io, store_path, repo, .from_env(&env))).trusted);
+    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, options, 1, &err.writer));
+    try testing.expectEqualStrings(repo, granted.?);
+    try testing.expect(!(try check(arena, io, store_path, repo, .from_env(&env))).trusted);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store_path, .{}));
 
     _ = try trust(arena, io, store_path, other, 2);
@@ -759,8 +763,8 @@ test "workspace trust flags: process consent leaves existing store files and row
         try snapshot.put(arena, try arena.dupe(u8, entry.name), data);
     }
     try testing.expect(snapshot.contains(STORE_FILE));
-    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, .{}, 3, &err.writer));
-    try testing.expect((try check(arena, io, store_path, repo, .from_env(&env))).trusted);
+    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, options, 3, &err.writer));
+    try testing.expect((try check(arena, io, store_path, repo, .{ .root = granted.? })).trusted);
     entries = dir.iterate();
     while (try entries.next(io)) |entry| {
         const before = snapshot.fetchRemove(entry.name) orelse return error.UnexpectedStoreFile;

@@ -947,6 +947,21 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
 
 /// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
 /// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment.
+/// A worker inherits transient trust only from the live session at the head of its chain.
+fn session_granted(h: *Host, project: *Project, run: *const Run) bool {
+    var parent = run.parent;
+    for (0..Actor.DEPTH_MAX) |_| {
+        if (std.mem.cutPrefix(u8, parent, "sup:")) |session| {
+            const slot = host.runners.runner_of(h, session) orelse return false;
+            const runner = &h.runners[slot];
+            return runner.project == project.index and runner.invocation_trust;
+        }
+        const index = project.scheduler.actor.find(parent) orelse return false;
+        parent = project.scheduler.actor.get(index).parent;
+    }
+    return false;
+}
+
 fn start_options(
     arena: std.mem.Allocator,
     h: *Host,
@@ -975,9 +990,11 @@ fn start_options(
     var env: std.ArrayList([]const u8) = .empty;
     for (h.config.worker_env) |entry| {
         if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or
+            std.mem.startsWith(u8, entry, "YMIR_TRUST=") or
             std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
         try env.append(arena, entry);
     }
+    if (session_granted(h, project, run)) try env.append(arena, "YMIR_TRUST=1");
     try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
     const state = try paths.project_file(arena, .native, root, .state);
     try env.append(arena, try arena.print("YMIR_WORKERS_DIR={s}", .{state}));

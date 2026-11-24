@@ -417,6 +417,51 @@ fn expect_start_folder(case: FolderCase) !void {
     try testing.expectEqual(case != .git_root, std.mem.find(u8, body, root_line) != null);
 }
 
+test "one-shot invocation trust: a warm host trusts only the fresh session" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = .{};
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "ok" });
+    var client: Client = try .init(testing.allocator, io, .{ .name = "scope-test" });
+    defer client.deinit();
+    try client.connect(fixture.host.?.socket_path());
+    _ = try client.handshake(arena);
+    const project = try std.Io.Dir.cwd().realPathFileAlloc(io, fixture.project(), arena);
+    const key = "x-ymir/invocation-trust-root";
+    try testing.expectError(error.Remote, client.call(arena, .@"session/create", .{
+        .root = project,
+        .settings = .{ .@"x-ymir/invocation-trust-root" = fixture.root() },
+    }));
+    try testing.expectEqual(@as(i64, -32602), client.last_error.code);
+    for ([_]bool{ true, false }) |trusted| {
+        const created = try client.call(arena, .@"session/create", .{
+            .root = project,
+            .settings = if (trusted) .{ .@"x-ymir/invocation-trust-root" = project } else null,
+        });
+        const session = created.session.id;
+        const read = try client.call(arena, .@"session/read", .{ .session = session });
+        const state = for (read.settings) |setting| {
+            try testing.expect(!std.mem.eql(u8, setting.key, key));
+            if (std.mem.eql(u8, setting.key, "x-ymir/state")) break setting.value;
+        } else return error.MissingState;
+        const trust = state.object.get("workspaceTrust") orelse return error.MissingTrust;
+        try testing.expectEqual(trusted, (trust.object.get("trusted") orelse return error.MissingTrust).bool);
+        try testing.expectEqualStrings(project, (trust.object.get("root") orelse return error.MissingTrust).string);
+        try testing.expectError(error.Remote, client.call(arena, .@"settings/write", .{
+            .session = session,
+            .scope = .session,
+            .key = key,
+            .value = .{ .string = project },
+        }));
+        _ = try client.call(arena, .@"session/close", .{ .session = session, .force = false });
+    }
+    const store = try std.fs.path.join(arena, &.{ fixture.state_dir(), "trust.db" });
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store, .{}));
+}
+
 test "oneshot: the command line" {
     try testing.expect(oneshot.wanted(&.{ "-p", "hi" }));
     try testing.expect(oneshot.wanted(&.{ "--mode", "ask", "--print", "hi" }));

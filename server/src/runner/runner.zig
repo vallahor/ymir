@@ -111,6 +111,8 @@ project_id: []u8,
 settings_files: files.Files,
 /// Copies of `Options.checks_files`, in `settings_arena`.
 checks_files: []const []const u8 = &.{},
+/// The invocation grant, reported in session/read while this runner lives.
+invocation_root: ?[]const u8 = null,
 /// `Options.untrusted_root`, in `settings_arena`.
 untrusted_root: ?[]const u8 = null,
 settings_arena: std.heap.ArenaAllocator,
@@ -479,6 +481,7 @@ pub const Options = struct {
     /// The working-tree root when the tree is not trusted (settings/trust.zig): the shared
     /// settings file only narrows and commands/list lists no skills of the tree. Null: trusted.
     untrusted_root: ?[]const u8 = null,
+    invocation_root: ?[]const u8 = null,
     /// The `net_allow` hosts of the shared settings file that the user accepted with the
     /// trust; null: every host. Not read while the tree is untrusted.
     trust_hosts: ?[]const []const u8 = null,
@@ -755,6 +758,8 @@ pub fn open(
             try runner.settings_arena.allocator().dupe(u8, from);
         runner.checks_files = checks_files;
     }
+    if (options.invocation_root) |tree|
+        runner.invocation_root = try runner.settings_arena.allocator().dupe(u8, tree);
     if (options.untrusted_root) |tree|
         runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
     if (options.trust_hosts) |hosts| runner.trust_hosts = try dupe_all(
@@ -3517,7 +3522,7 @@ fn model_settings(
     try codec.write_string(w, runner.session_id);
     try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTr" ++
         "ust\":{\"root\":");
-    try codec.write_string(w, runner.untrusted_root orelse "");
+    try codec.write_string(w, runner.untrusted_root orelse runner.invocation_root orelse "");
     try w.print(",\"trusted\":{}", .{runner.untrusted_root == null});
     const pending = try runner.pending_hosts(arena);
     if (pending.len > 0) {

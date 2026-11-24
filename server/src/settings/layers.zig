@@ -389,7 +389,8 @@ fn key_names(
     for (stacks) |stack| {
         for (stack.values) |values| {
             for (values.members) |entry| {
-                if (table.is_removed(entry.key)) continue;
+                if (table.is_removed(entry.key) or
+                    std.meta.stringToEnum(table.CreateKey, entry.key) != null) continue;
                 if (contains(names.items, entry.key)) continue;
                 try names.append(gpa, entry.key);
             }

@@ -153,6 +153,7 @@ pub const StartRequest = struct {
     loop: *Loop,
     root: []const u8,
     session: []const u8,
+    invocation_root: ?[]const u8 = null,
     /// A new session's backend; null: the session's own.
     backend: ?Backend,
     /// A new session's working folder below the root; empty: the root.
@@ -203,6 +204,7 @@ pub const Config = struct {
     state_root: []const u8 = "",
     settings_file: []const u8 = "",
     /// The same process-only trust roots that the host passes on to its runners.
+    invocation_root: ?[]const u8 = null,
     trust_roots: @import("../settings/trust.zig").ProcessRoots = .{},
     /// The client author's name (USER).
     user: []const u8 = "local",
@@ -1595,12 +1597,33 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
         var session_buffer: [18]u8 = undefined;
         const session = new_session_id(h, &session_buffer, "s_");
         if (backend == null) backend = default_driver(h.gpa, h.io, h.config.settings_file);
-        const slot = runners.runner_for(
+        const cwd = work_dir(h, params, entry.root);
+        const key = @tagName(@import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root");
+        var settings: [MEMBERS_MAX]Member = undefined;
+        var explicit: ?[]const u8 = null;
+        if (members_module.find(params, "settings")) |object| {
+            if (object.kind == .object) {
+                const list = members_module.members(object.value, &settings) catch
+                    return reply_error(h, ref, id, .invalid_params, "invalid session/create settings");
+                if (members_module.find(list, key)) |member| {
+                    explicit = members_module.string(member, h.arena.allocator()) catch
+                        return reply_error(h, ref, id, .invalid_params, "invalid invocation trust root");
+                }
+            }
+        }
+        const folder = if (cwd.len > 0) cwd else entry.root;
+        const grant = if (explicit orelse h.config.invocation_root) |wanted| grant: {
+            if (runners.matching_root(h, entry.root, folder, wanted)) |match| break :grant match;
+            if (explicit != null) return reply_error(h, ref, id, .invalid_params, "invalid invocation trust root");
+            break :grant null;
+        } else null;
+        const slot = runners.start_session(
             h,
             @intCast(index),
             session,
             backend,
-            work_dir(h, params, entry.root),
+            cwd,
+            grant,
         ) orelse {
             reply_error(h, ref, id, .internal, "the session runner did not start");
             return;

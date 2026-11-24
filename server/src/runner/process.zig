@@ -140,6 +140,7 @@ const BackendArg = union(enum) {
 };
 
 const Args = struct {
+    invocation_root: ?[]const u8 = null,
     root: ?[]const u8 = null,
     session: ?[]const u8 = null,
     backend: BackendArg = .unspecified,
@@ -154,6 +155,7 @@ const Args = struct {
 
 /// The flags of the runner command line.
 const Flag = enum {
+    @"--invocation-trust-root",
     @"--worker",
     @"--session-db",
     @"--model",
@@ -183,6 +185,7 @@ fn parse_args(args: []const []const u8) ?Args {
         const value = args[index + 1];
         index += 2;
         switch (flag) {
+            .@"--invocation-trust-root" => parsed.invocation_root = value,
             .@"--worker" => unreachable,
             .@"--session-db" => parsed.session_db = value,
             .@"--model" => parsed.model = value,
@@ -481,6 +484,7 @@ pub fn run(
     args: []const []const u8,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
+    granted: ?[]const u8,
 ) !u8 {
     const parsed = parse_args(args) orelse {
         try err_out.writeAll(if (has_worker_flag(args)) WORKER_USAGE else USAGE);
@@ -586,7 +590,21 @@ pub fn run(
     else
         try paths.run_file(arena, os, root, .session, session_id);
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
-    const workspace_trust = try workspace_trust_of(
+    const invocation: ?trust.Answer = answer: {
+        if (worker_run != null) {
+            if (init.environ_map.get("YMIR_TRUST")) |worker_trust| {
+                if (std.mem.eql(u8, worker_trust, "1")) break :answer .{ .trusted = true, .root = root };
+                break :answer .{ .trusted = false, .root = root };
+            }
+        }
+        const grant = granted orelse parsed.invocation_root orelse break :answer null;
+        for ([_][]const u8{ root, launch }) |folder| {
+            const tree = trust.tree_root(arena, io, folder) catch break :answer null;
+            if (!std.mem.eql(u8, tree, grant)) break :answer null;
+        }
+        break :answer .{ .trusted = true, .root = grant, .hosts = null };
+    };
+    const workspace_trust = invocation orelse try workspace_trust_of(
         arena,
         io,
         &layout,
@@ -1257,6 +1275,7 @@ pub fn run(
         .grammars = &session_catalog.store,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
+        .invocation_root = if (invocation) |grant| (if (grant.trusted) grant.root else null) else null,
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,
         .trust_hosts = workspace_trust.hosts,
     }) catch |err| {

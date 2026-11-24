@@ -202,6 +202,10 @@ pub fn describe(err: ParseError) []const u8 {
 /// `ymir-tui -p ...` (`args` without the program name): the exit code. It connects to the host
 /// of the state folder, or starts one that serves the working folder.
 pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
+    return main_run_granted(init, args, null);
+}
+
+pub fn main_run_granted(init: std.process.Init, args: []const []const u8, granted: ?[]const u8) !u8 {
     const io = init.io;
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
@@ -281,7 +285,11 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
             .git_root => null,
         };
     };
-    const project: wire.SessionCreateParams = .{ .root = dir, .cwd = cwd };
+    const project: wire.SessionCreateParams = .{
+        .root = dir,
+        .cwd = cwd,
+        .settings = if (granted) |root| .{ .@"x-ymir/invocation-trust-root" = root } else null,
+    };
     const exit = try run(init.gpa, &client, options, project, out, err_out);
     try out.flush();
     try err_out.flush();

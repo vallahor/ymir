@@ -138,6 +138,7 @@ pub fn run(
     args: []const []const u8,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
+    granted: ?[]const u8,
 ) !u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -264,6 +265,7 @@ pub fn run(
         .state_root = state_real,
         .settings_file = layout.settings_file,
         .trust_roots = .from_env(init.environ_map),
+        .invocation_root = granted,
         .user = init.environ_map.get("USER") orelse "local",
         .out_limit = out_limit,
         .idle_exit_ns = idle_ns,

@@ -102,21 +102,23 @@ pub fn main(os_init: std.process.Init) !u8 {
         });
         return 1;
     }
+    var granted: ?[]const u8 = null;
     var first: usize = 1;
     if (command == .@"--trust" or command == .@"--trust-save") {
         const scope: ymir_server.settings.trust.Scope =
             if (command == .@"--trust") .process else .save;
-        const options: Invocation = if (args.len <= 3) .{} else (try suffix(init, args[3..])) orelse {
+        var options: Invocation = if (args.len <= 3) .{} else (try suffix(init, args[3..])) orelse {
             try err.writeAll(@embedFile("settings/trust_usage.txt"));
             return 2;
         };
+        options.granted = &granted;
         const code = try ymir_server.settings.trust.run(init, scope, args[2..], options, err);
         if (code != 0 or args.len == 3) return code;
         first = 3;
         command = if (args.len > first) std.meta.stringToEnum(Command, args[first]) else null;
     }
     if (command == null and @import("oneshot").wanted(args[first..])) {
-        return @import("oneshot").main_run(init, args[first..]);
+        return @import("oneshot").main_run_granted(init, args[first..], granted);
     }
     if (command == null or command == .@"--trust" or command == .@"--trust-save" or
         (command == .@"--version" and args.len != first + 1))
@@ -133,13 +135,13 @@ pub fn main(os_init: std.process.Init) !u8 {
         .@"provider-check" => return providers.provider_check(init, rest, out, err),
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
-        .@"--run" => return ymir_server.runner.process.run(init, rest, out, err),
+        .@"--run" => return ymir_server.runner.process.run(init, rest, out, err, granted),
         .@"--host" => {
             // The host runs on the event loop, which has no Windows code yet.
             if (comptime builtin.os.tag == .windows) {
                 try err.writeAll("ymir-server: --host is not available on Windows yet\n");
                 return 2;
-            } else return ymir_server.host.serve.run(init, rest, out, err);
+            } else return ymir_server.host.serve.run(init, rest, out, err, granted);
         },
         .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),
         .update => {

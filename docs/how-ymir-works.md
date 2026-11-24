@@ -697,6 +697,11 @@ Only `/ymir-trust` and `--trust-save` write a row of `<state>/trust.db`, a conse
 its user can read. Any failure of the store gives an untrusted tree: the check fails closed. Only a
 user's act writes a row; there is no "known before" rule. `session/read` shows the trust in `x-ymir/state` as `workspaceTrust` (`root` and `trusted`).
 
+For print mode, `session/create.settings["x-ymir/invocation-trust-root"]` carries the canonical
+root to the new session. Only that session and its workers receive the grant. The host does not
+save it, and a new invocation does not inherit it. A directly started `--trust DIR --host` uses
+its own argument for matching trees until it exits. See `00-phases.md`, carried item at line 135.
+
 **Repository hosts.** The tree's `<root>/.ymir/settings.json` can add hosts to the sandbox's network allowlist with
 `net_allow`. They apply only in a trusted tree, and only the hosts that the user accepted with the trust
 (`server/src/settings/layers.zig:shared_narrow`). A trust records the hosts that the file has at that time. A host
