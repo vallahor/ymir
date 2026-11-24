@@ -126,6 +126,9 @@ pub const Probe = struct {
 pub const Config = struct {
     mode: Mode = .reads,
     gate: seam.Gate = .none,
+    /// The outer call owns the approval request. Its id lives until the stream is destroyed.
+    call_id: []const u8 = "",
+    approval: ?seam.ApprovalWait = null,
     steered: ?*const std.atomic.Value(bool) = null,
     /// The one check of the held statements before they run (`on` mode).
     prerun: ?codemode.Prerun = null,
@@ -483,14 +486,19 @@ fn check_gate(
     args_json: []const u8,
 ) Allocator.Error![]const u8 {
     const stream: *Stream = @ptrCast(@alignCast(context));
-    const call: seam.ToolCall = .{ .id = "", .name = name, .args = args_json, .stop = &stream.stop };
+    const call: seam.ToolCall = .{
+        .id = stream.config.call_id,
+        .name = name,
+        .args = args_json,
+        .stop = &stream.stop,
+    };
     if (stream.config.gate.allows_early(call)) return "";
     // A check that can ask must not block or publish an approval during the answer.
     stream.mutex.lockUncancelable(stream.io);
     while (!stream.ended) stream.changed.waitUncancelable(stream.io, &stream.mutex);
     stream.mutex.unlock(stream.io);
     if (stream.stop.load(.acquire)) return "interrupted";
-    return stream.config.gate.nested_refusal(arena, call);
+    return stream.config.gate.nested_refusal(arena, call, stream.config.approval);
 }
 
 fn run_main(stream: *Stream) void {

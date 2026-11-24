@@ -2987,7 +2987,10 @@ fn start_catalog(
     structured: bool,
 ) Allocator.Error!CatalogJob {
     if (runner.options.gate) |gate| {
+        // Time spent waiting for permission is not script execution time.
+        const before = runner.clock.mark();
         const refused = try gate.check(gate.context, arena, name, args_json);
+        runner.clock.add_untimed(runner.clock.since(before));
         if (refused.len > 0) {
             runner.gate_refused = true;
             return .{ .refused = .{ .text = refused, .failed = true } };

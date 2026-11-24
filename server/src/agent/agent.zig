@@ -3021,41 +3021,61 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
             return false;
         },
         .ask => |approval| {
-            const waiting_call = try native.gpa.dupe(u8, slot.call.id);
-            native.answer_event.reset();
-            native.lock();
-            native.waiting_approval = true;
-            native.waiting_call = waiting_call;
-            native.unlock();
-            defer {
-                native.lock();
-                native.waiting_approval = false;
-                native.gpa.free(native.waiting_call);
-                native.waiting_call = &.{};
-                native.unlock();
-            }
-            var item = try Item.copy(
-                native.gpa,
-                .approval,
-                &.{
-                    approval.call_id,
-                    approval.what,
-                    approval.tool,
-                    approval.policy,
-                    approval.asked,
-                },
-            );
-            item.audit = approval.audit_id;
-            try native.push(item);
-            native.wake.call();
-            native.answer_event.waitUncancelable(native.io);
+            if (try native.wait_approval(approval)) return true;
             if (native.stopped()) return false;
-            if (native.answer_allow) return true;
             slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
             slot.refused = true;
             return false;
         },
     }
+}
+
+fn wait_approval(
+    native: *Native,
+    approval: seam.Approval,
+) error{ OutOfMemory, QueueFull }!bool {
+    const waiting_call = try native.gpa.dupe(u8, approval.call_id);
+    native.answer_event.reset();
+    native.lock();
+    assert(!native.waiting_approval);
+    native.waiting_approval = true;
+    native.waiting_call = waiting_call;
+    native.unlock();
+    defer {
+        native.lock();
+        native.waiting_approval = false;
+        native.gpa.free(native.waiting_call);
+        native.waiting_call = &.{};
+        native.unlock();
+    }
+    // A stop may have set the event before it was reset above.
+    if (native.stopped()) return false;
+    var item = try Item.copy(native.gpa, .approval, &.{
+        approval.call_id,
+        approval.what,
+        approval.tool,
+        approval.policy,
+        approval.asked,
+    });
+    item.audit = approval.audit_id;
+    try native.push(item);
+    native.wake.call();
+    native.answer_event.waitUncancelable(native.io);
+    if (native.stopped()) return false;
+    return native.answer_allow;
+}
+
+fn nested_approval(
+    context: *anyopaque,
+    approval: seam.Approval,
+) Allocator.Error![]const u8 {
+    const native = from(context);
+    const allowed = native.wait_approval(approval) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.QueueFull => return "the approval request could not be shown",
+    };
+    if (native.stopped()) return tools_module.INTERRUPTED;
+    return if (allowed) "" else seam.FakeAgent.USER_DENIED;
 }
 
 fn run_one(native: *Native, slot: *Slot) TurnError!void {
@@ -3068,6 +3088,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
+        call.approval = .{ .context = native, .wait = nested_approval };
         if (slot.first and !streamed and native.config.descriptor.wire != .custom and
             std.mem.eql(u8, call.name, CODEMODE_NAME))
         {
@@ -3076,6 +3097,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
                 .name = call.name,
                 .args_json = call.args_json,
                 .rewind = native.rewind_tools(),
+                .approval = call.approval,
             });
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
@@ -3355,6 +3377,7 @@ const Collect = struct {
             .args_json = args,
             .rewind = collect.native.rewind_tools(),
             .steered = &collect.native.steered,
+            .approval = .{ .context = collect.native, .wait = nested_approval },
         };
     }
 

@@ -310,10 +310,13 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         if (slot.serial < pick.serial) pick = slot;
     }
     tool.end_stream(pick);
+    @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
         .mode = tool.mode,
         .steered = call.steered,
         .gate = tool.gate,
+        .call_id = pick.id[0..id.len],
+        .approval = call.approval,
         .prerun = tool.prerun,
         .probe = tool.probe,
         .coordination = tool.coordination,
@@ -338,7 +341,6 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
             return null;
         },
     };
-    @memcpy(pick.id[0..id.len], id);
     pick.id_len = @intCast(id.len);
     tool.serial += 1;
     pick.serial = tool.serial;
@@ -423,6 +425,12 @@ fn run(
         break :joined rewind.catalog();
     } else tool.catalog;
     defer if (call.rewind != null) rewind.deinit(tool.gpa);
+    var policy: NestedPolicy = .{
+        .gate = tool.gate,
+        .call_id = call.id,
+        .stop = stop,
+        .approval = call.approval,
+    };
     const started = std.Io.Timestamp.now(tool.io, .awake);
     const result = codemode.run(tool.gpa, arena, catalog, args.code, .{
         .stop = stop,
@@ -430,7 +438,7 @@ fn run(
         .observer = call.observer,
         .io = tool.io,
         .prerun = tool.prerun,
-        .gate = .{ .context = tool, .check = gate_check },
+        .gate = .{ .context = &policy, .check = NestedPolicy.check },
         .coordination = tool.coordination,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
@@ -544,16 +552,27 @@ fn write_spill(
     return path;
 }
 
-/// The agent's gate for one nested call: "" allows it.
-fn gate_check(
-    context: *anyopaque,
-    arena: Allocator,
-    name: []const u8,
-    args_json: []const u8,
-) Allocator.Error![]const u8 {
-    const tool: *AgentTool = @ptrCast(@alignCast(context));
-    return tool.gate.nested_refusal(arena, .{ .id = "", .name = name, .args = args_json });
-}
+const NestedPolicy = struct {
+    gate: seam.Gate,
+    call_id: []const u8,
+    stop: *const std.atomic.Value(bool),
+    approval: ?seam.ApprovalWait,
+
+    fn check(
+        context: *anyopaque,
+        arena: Allocator,
+        name: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error![]const u8 {
+        const policy: *const NestedPolicy = @ptrCast(@alignCast(context));
+        return policy.gate.nested_refusal(arena, .{
+            .id = policy.call_id,
+            .name = name,
+            .args = args_json,
+            .stop = policy.stop,
+        }, policy.approval);
+    }
+};
 
 comptime {
     assert(std.mem.eql(u8, AgentTool.SCHEMAS[0].name, NAME));
