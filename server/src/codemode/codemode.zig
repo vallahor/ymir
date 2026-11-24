@@ -3845,7 +3845,8 @@ fn give_result(
         "{s}\n{s}",
         .{ result.text, form.note },
     ) else result.text;
-    const v = if (form.structured) try structured_value(ev, result) else try value.str_copy(
+    const kept = std.meta.stringToEnum(recent_text.Tool, name);
+    const v = if (form.structured) try structured_value(ev, kept, result) else try value.str_copy(
         &ev.o,
         ev.arena,
         text,
@@ -3897,8 +3898,10 @@ fn has_exit(ev: *Eval, v: Value) bool {
 }
 
 /// A structured result: the details as a table, with `text`; its outcome fields (ok and the
-/// others) are read through a metatable, so a read of one marks the outcome read.
-fn structured_value(ev: *Eval, result: Result) LuaFailure!Value {
+/// others) are read through a metatable, so a read of one marks the outcome read. A find or ls
+/// result also has the paths its text shows (`items`), their count (`shown`), `total` and
+/// `truncated`.
+fn structured_value(ev: *Eval, kept: ?recent_text.Tool, result: Result) LuaFailure!Value {
     var t: TableId = undefined;
     const decoded = if (result.details_json.len > 0) try json.decode(
         ev,
@@ -3917,6 +3920,7 @@ fn structured_value(ev: *Eval, result: Result) LuaFailure!Value {
         try value.raw_set_str(&ev.o, ev.arena, t, field, NIL);
     }
     try value.raw_set_str(&ev.o, ev.arena, outcome, "ok", value.bool_value(!result.failed));
+    if (kept == .find or kept == .ls) try add_path_list(ev, t, result.text);
     if (value.raw_get_str(&ev.o, t, "text").kind == .nil) {
         try value.raw_set_str(
             &ev.o,
@@ -3937,6 +3941,17 @@ fn structured_value(ev: *Eval, result: Result) LuaFailure!Value {
     try value.raw_set_str(&ev.o, ev.arena, mt, "__outcome", value.table_value(outcome));
     ev.o.tables.items(.mt)[@backingInt(t)] = mt;
     return value.table_value(t);
+}
+
+/// The path list fields of a find or ls text that the details do not hold.
+fn add_path_list(ev: *Eval, t: TableId, text: []const u8) LuaFailure!void {
+    const s = try value.str_copy(&ev.o, ev.arena, text);
+    const fields = [_]recent_text.Field{ .items, .shown, .total, .truncated };
+    for (fields) |field| {
+        if (value.raw_get_str(&ev.o, t, @tagName(field)).kind != .nil) continue;
+        const v = (try recent_text.list_field(ev, s, field)) orelse continue;
+        try value.raw_set_str(&ev.o, ev.arena, t, @tagName(field), v);
+    }
 }
 
 /// __index of a structured result: an outcome field, and the mark that the script read it.
