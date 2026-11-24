@@ -3297,6 +3297,8 @@ test "harness files: an edit and a write keep the file mode and write through a 
         .data = "echo a\n",
         .flags = .{ .permissions = .fromMode(0o755) },
     });
+    // The create mode passes through the umask: set the mode the test needs.
+    try dir.setFilePermissions(io, "run.sh", .fromMode(0o755), .{});
     const edited = try fixture.call(edit, "{\"path\":\"run.sh\",\"oldText\":\"echo a\"," ++
         "\"newText\":\"echo b\"}", false);
     try testing.expect(!edited.failed);
