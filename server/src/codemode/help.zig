@@ -828,6 +828,14 @@ pub const TOOL_RETURNS_JSON =
     "[{\"mode\":\"text\",\"when\":\"default\",\"shape\":\"string\"},{\"mode\":\"data\",\"when\":\"structured=true\",\"shape\":\"table\",\"required\":[\"text\"],\"optional\":[\"metadata\",\"navigation\"]}]";
 pub const UNKNOWN_RETURNS_JSON =
     "[{\"unknown\":true}]";
+/// signature() of the tools whose path takes a library root ends with ROOT_PATHS.
+pub const ROOT_TOOLS: std.StaticStringMap(void) = .initComptime(.{
+    .{"read"}, .{"grep"}, .{"find"}, .{"ls"}, .{"scout"},
+});
+pub const ROOT_PATHS =
+    "\npath also takes a library root NAME:REL (read-only, e.g. \"lib:pkg/file\"); results " ++
+    "show that form; ls{path=\":\"} lists the roots.";
+
 pub const SCOUT_RECIPES =
     \\Scout recipes (run in any checkout; no local design document required):
     \\-- Orient: explicit scopes, bounded repository facts, not instructions.

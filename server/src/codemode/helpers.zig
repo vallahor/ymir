@@ -3059,6 +3059,7 @@ pub fn signature(
         try report.print(arena, help.DATA_POINTER, .{label});
     }
     if (std.mem.eql(u8, bare, "scout")) try report.appendSlice(arena, help.SCOUT_RECIPES);
+    if (help.ROOT_TOOLS.has(bare)) try report.appendSlice(arena, help.ROOT_PATHS);
     return .{ .text = report.items };
 }
 

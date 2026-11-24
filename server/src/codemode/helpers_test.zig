@@ -1294,6 +1294,17 @@ test "codemode helpers: fmt, signature and contract" {
             .source = "return signature('async.read') == signature('tools.read')",
             .text = "true",
         },
+        // The tools whose path takes a library root end with that line, as the reference's
+        // lib_signature (ROOT_TOOLS, ROOT_PATHS); the others do not.
+        .{
+            .source = "return signature('read'):match('\\n[^\\n]+$')",
+            .text = "\npath also takes a library root NAME:REL (read-only, e.g. " ++
+                "\"lib:pkg/file\"); results show that form; ls{path=\":\"} lists the roots.",
+        },
+        .{
+            .source = "return tostring(signature('bash'):find('library root', 1, true))",
+            .text = "nil",
+        },
         .{
             .source = "return tostring(contract('fmt'))",
             .text =

@@ -11,6 +11,7 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const metric = @import("../metric.zig");
 const helpers = @import("helpers.zig");
+const help = @import("help.zig");
 const checks_config = @import("checks_config.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 
@@ -931,13 +932,16 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
                 "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
             }) |want| try testing.expect(has(result.text, want));
         }
-        const same_text = std.mem.eql(u8, row.text, result.text);
-        if (case_passes(row, result.text, fake.calls.items)) {
+        // The library root line of signature() postdates the recorded texts: the reference's
+        // VM golden test drops it the same way (native_eval_test.odin, P898).
+        const text = try std.mem.replaceOwned(u8, arena, result.text, help.ROOT_PATHS, "");
+        const same_text = std.mem.eql(u8, row.text, text);
+        if (case_passes(row, text, fake.calls.items)) {
             passed += 1;
         } else {
             failed += 1;
             const want = if (!same_text) row.text else row.calls;
-            const got = if (!same_text) result.text else fake.calls.items;
+            const got = if (!same_text) text else fake.calls.items;
             const at = std.mem.findDiff(u8, want, got) orelse 0;
             try metric.line(
                 "vm_golden {d}: {s} differ at byte {d}",
