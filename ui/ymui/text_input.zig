@@ -823,9 +823,9 @@ fn draw_input(
     if (last_line + 1 < edit.top_line + lines) {
         edit.top_line = (last_line + 1) -| lines;
     }
-    // One line: the view moves sideways with the caret, in the width of the last layout.
+    // A fit field grows with its content. Scrolling against the old width would shrink it.
     edit.first = 0;
-    if (options.multiline) {
+    if (options.multiline or options.width == .fit) {
         edit.scroll_x = 0;
     } else if (hit.target) |target| {
         const text = buffer.text();
