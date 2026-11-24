@@ -3,7 +3,7 @@
 //!
 //! The project's file types are the extensions of its listed files (`git ls-files -z`); a code
 //! type under SHARE_MIN_PERCENT of the code files is left out. A `Probe` passed in says which
-//! tool covers a language. The block goes into the system text after the pin, as the policy
+//! tool covers a file type. The block goes into the system text after the pin, as the policy
 //! block does: a change keeps the sent text, so the cached prefix stays, and the model gets one
 //! notice instead (agent.zig, `tooling_notice`); the notice is stored as a session item.
 const std = @import("std");
@@ -53,10 +53,10 @@ pub const Tool = enum {
     }
 };
 
-/// Which tool covers a language now: the server's grammars and language servers, or a fake.
+/// Which tool covers a file type now: the server's grammars and language servers, or a fake.
 pub const Probe = struct {
     context: *anyopaque,
-    covers: *const fn (context: *anyopaque, language: Language, tool: Tool) bool,
+    covers: *const fn (context: *anyopaque, file_type: FileType, tool: Tool) bool,
 
     /// No tool covers any language: the block is empty.
     pub const none: Probe = .{
@@ -74,11 +74,11 @@ pub const Source = struct {
     block: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error![]const u8,
 };
 
-fn covers_none(_: *anyopaque, _: Language, _: Tool) bool {
+fn covers_none(_: *anyopaque, _: FileType, _: Tool) bool {
     return false;
 }
 
-/// One file name of each language: the grammar and the language server are found by it.
+/// One file name of each language: the grammar is found by it.
 const SAMPLE = std.EnumArray(Language, []const u8).init(.{
     .zig = "a.zig",
     .lua = "a.lua",
@@ -100,8 +100,9 @@ const SAMPLE = std.EnumArray(Language, []const u8).init(.{
 
 /// The probe of the running server: tree-sitter covers a language when a grammar with an outline
 /// query is present (built in, or installed in the store) for its files; a grammar that can be
-/// downloaded but is not installed does not count. LSP covers it when the language table gives it
-/// a server whose program is installed (on PATH or at its path). The probe starts no server.
+/// downloaded but is not installed does not count. LSP covers a type when the language table
+/// gives its first listed file a server that does not skip the file's folder and whose program
+/// is installed (on PATH or at its path). The probe starts no server.
 pub const SystemProbe = struct {
     io: Io,
     /// The table of the session's settings; it outlives the probe.
@@ -132,12 +133,11 @@ pub const SystemProbe = struct {
         return .{ .context = system, .covers = covers };
     }
 
-    fn covers(context: *anyopaque, language: Language, tool: Tool) bool {
+    fn covers(context: *anyopaque, file_type: FileType, tool: Tool) bool {
         const system: *SystemProbe = @ptrCast(@alignCast(context));
-        const sample = SAMPLE.get(language);
         return switch (tool) {
             .tree_sitter => {
-                const extension = grammars.extension_of(sample);
+                const extension = grammars.extension_of(SAMPLE.get(file_type.language));
                 if (grammars.known_of_extension(extension)) |known| switch (known) {
                     .builtin => return grammars.outline_of(known).len > 0,
                     .download => {},
@@ -148,18 +148,19 @@ pub const SystemProbe = struct {
             .lsp => {
                 defer _ = system.scratch.reset(.retain_capacity);
                 // No memory for the probe: the tool counts as missing.
-                return system.server_installed(sample) catch |err| switch (err) {
+                return system.server_installed(file_type.path) catch |err| switch (err) {
                     error.OutOfMemory => false,
                 };
             },
         };
     }
 
-    /// Any server that reads `sample` is installed: a tie between servers still covers the
-    /// type, since lsp{server=...} picks one.
-    fn server_installed(system: *SystemProbe, sample: []const u8) Allocator.Error!bool {
+    /// Any server that reads `path` and does not skip its folder is installed: a tie between
+    /// servers still covers the type, since lsp{server=...} picks one.
+    fn server_installed(system: *SystemProbe, path: []const u8) Allocator.Error!bool {
         const arena = system.scratch.allocator();
-        for (try lsp_config.candidates(arena, system.table, sample)) |candidate| {
+        for (try lsp_config.candidates(arena, system.table, path)) |candidate| {
+            if (lsp_config.skipped_folder(path, candidate.config.skip) != null) continue;
             const program = candidate.config.command[0];
             if (try lsp_config.find_program(arena, system.io, system.path_env, program) != null)
                 return true;
@@ -172,6 +173,9 @@ pub const FileType = struct {
     /// ".zig": lower case, the dot included.
     extension: []const u8,
     language: Language,
+    /// The first listed file of the type, relative to the workspace: the language server is
+    /// found by it.
+    path: []const u8,
 };
 
 /// Prose and data have no code tooling.
@@ -196,7 +200,12 @@ fn is_code(language: Language) bool {
 
 /// The code file types of `listing` (paths split by NUL), in extension order.
 pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const FileType {
-    const Count = struct { extension: []const u8, language: Language, files: u32 };
+    const Count = struct {
+        extension: []const u8,
+        language: Language,
+        files: u32,
+        path: []const u8,
+    };
     var counts: std.ArrayList(Count) = .empty;
     var total: u32 = 0;
     var files: u32 = 0;
@@ -222,10 +231,12 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
             }
         } else {
             if (counts.items.len == TYPES_MAX) continue;
-            try counts.append(
-                arena,
-                .{ .extension = try arena.dupe(u8, lower), .language = language, .files = 1 },
-            );
+            try counts.append(arena, .{
+                .extension = try arena.dupe(u8, lower),
+                .language = language,
+                .files = 1,
+                .path = try arena.dupe(u8, path),
+            });
         }
     }
     assert(counts.items.len <= TYPES_MAX);
@@ -233,7 +244,11 @@ pub fn file_types(arena: Allocator, listing: []const u8) Allocator.Error![]const
     var out: std.ArrayList(FileType) = .empty;
     for (counts.items) |count| {
         if (count.files * 100 < total * SHARE_MIN_PERCENT) continue;
-        try out.append(arena, .{ .extension = count.extension, .language = count.language });
+        try out.append(arena, .{
+            .extension = count.extension,
+            .language = count.language,
+            .path = count.path,
+        });
     }
     std.mem.sortUnstable(FileType, out.items, {}, struct {
         fn less(_: void, a: FileType, b: FileType) bool {
@@ -249,7 +264,7 @@ pub fn section(arena: Allocator, types: []const FileType, probe: Probe) Allocato
     inline for (comptime std.enums.values(Tool)) |tool| {
         var covered: std.ArrayList(u8) = .empty;
         for (types) |file_type| {
-            if (!probe.covers(probe.context, file_type.language, tool)) continue;
+            if (!probe.covers(probe.context, file_type, tool)) continue;
             if (covered.items.len > 0) try covered.append(arena, ' ');
             try covered.appendSlice(arena, file_type.extension);
         }
@@ -272,7 +287,7 @@ fn covers_in(text: []const u8, tool: Tool) bool {
 /// Some type of `types` is covered by `tool` now.
 pub fn covers_any(types: []const FileType, probe: Probe, tool: Tool) bool {
     for (types) |file_type| {
-        if (probe.covers(probe.context, file_type.language, tool)) return true;
+        if (probe.covers(probe.context, file_type, tool)) return true;
     }
     return false;
 }
@@ -336,10 +351,10 @@ pub const Block = struct {
 const testing = std.testing;
 
 const FakeProbe = struct {
-    fn covers(_: *anyopaque, language: Language, tool: Tool) bool {
+    fn covers(_: *anyopaque, file_type: FileType, tool: Tool) bool {
         return switch (tool) {
-            .tree_sitter => language == .zig or language == .lua,
-            .lsp => language == .zig,
+            .tree_sitter => file_type.language == .zig or file_type.language == .lua,
+            .lsp => file_type.language == .zig,
         };
     }
 };
@@ -358,6 +373,9 @@ test "tooling: file types by share, the block per tool, and the notice on a chan
     try testing.expectEqualStrings(".lua", types[0].extension);
     try testing.expectEqualStrings(".sh", types[1].extension);
     try testing.expectEqualStrings(".zig", types[2].extension);
+    try testing.expectEqualStrings("tools/t0.LUA", types[0].path);
+    try testing.expectEqualStrings("run.sh", types[1].path);
+    try testing.expectEqualStrings("src/f0.zig", types[2].path);
     const probe: Probe = .{
         .context = @ptrCast(@constCast(&NONE_STATE)),
         .covers = FakeProbe.covers,
@@ -434,9 +452,9 @@ test "tooling: the system probe fills the block when a grammar or a server cover
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
     const types = [_]FileType{
-        .{ .extension = ".js", .language = .javascript },
-        .{ .extension = ".ts", .language = .typescript },
-        .{ .extension = ".zig", .language = .zig },
+        .{ .extension = ".js", .language = .javascript, .path = "a.js" },
+        .{ .extension = ".ts", .language = .typescript, .path = "a.ts" },
+        .{ .extension = ".zig", .language = .zig, .path = "src/a.zig" },
     };
     try testing.expectEqualStrings(OPEN ++
         "Tree-sitter covers .js .ts .zig: outline, symbols, callers, refs and region work on " ++
@@ -450,7 +468,7 @@ test "tooling: a missing server gives no LSP line; another installed server of t
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const types = [_]FileType{.{ .extension = ".zig", .language = .zig }};
+    const types = [_]FileType{.{ .extension = ".zig", .language = .zig, .path = "a.zig" }};
     const tree_sitter = "Tree-sitter covers .zig: outline, symbols, callers, refs and " ++
         "region work on these files.\n";
     const missing = try languages.merge(arena, &.{
@@ -475,6 +493,31 @@ test "tooling: a missing server gives no LSP line; another installed server of t
         CLOSE, try section(arena, &types, with.probe()));
 }
 
+test "tooling: a server that skips the folder of the first file of a type gives no LSP line" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const program = try std.process.executablePathAlloc(testing.io, arena);
+    const table = try languages.merge(arena, &.{try arena.print(
+        \\[{{"id":"zig","lsp":{{"id":"zls","skip":["vendor"],"command":[{f}]}}}}]
+    , .{std.json.fmt(program, .{})})});
+    var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
+    defer system.deinit();
+    const tree_sitter = OPEN ++ "Tree-sitter covers .zig: outline, symbols, callers, refs and " ++
+        "region work on these files.\n";
+    const skipped = [_]FileType{
+        .{ .extension = ".zig", .language = .zig, .path = "lib/vendor/a.zig" },
+    };
+    try testing.expectEqualStrings(
+        tree_sitter ++ CLOSE,
+        try section(arena, &skipped, system.probe()),
+    );
+    const read = [_]FileType{.{ .extension = ".zig", .language = .zig, .path = "lib/a.zig" }};
+    try testing.expectEqualStrings(tree_sitter ++
+        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
+        CLOSE, try section(arena, &read, system.probe()));
+}
+
 test "tooling: the system probe gives no block when no grammar and no server covers a type" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -483,9 +526,9 @@ test "tooling: the system probe gives no block when no grammar and no server cov
     const table = try languages.merge(arena, &.{});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
-    const types = [_]FileType{.{ .extension = ".sh", .language = .shell }};
+    const types = [_]FileType{.{ .extension = ".sh", .language = .shell, .path = "a.sh" }};
     try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
     // The python grammar can be downloaded but is not installed: it does not count.
-    const python = [_]FileType{.{ .extension = ".py", .language = .python }};
+    const python = [_]FileType{.{ .extension = ".py", .language = .python, .path = "a.py" }};
     try testing.expectEqualStrings("", try section(arena, &python, system.probe()));
 }
