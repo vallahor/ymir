@@ -557,7 +557,11 @@ const TEST_ROOTS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "/sdk/pkg/a\"b", "sdk:pkg/a\"b" },
 });
 
-fn test_resolve(context: *const anyopaque, _: Allocator, word: []const u8) Allocator.Error![]const u8 {
+fn test_resolve(
+    context: *const anyopaque,
+    _: Allocator,
+    word: []const u8,
+) Allocator.Error![]const u8 {
     const roots: *const std.StaticStringMap([]const u8) = @ptrCast(@alignCast(context));
     return roots.get(word) orelse "";
 }

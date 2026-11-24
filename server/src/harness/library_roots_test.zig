@@ -139,7 +139,13 @@ test "library roots: only the outside user file can run a command" {
     try has(refused.text, "a file in the project may not run commands");
     try testing.expect(std.mem.find(u8, refused.text, "root bytes") == null);
 
-    try fixture.tmp.dir.hardLink("settings/roots.json", fixture.tmp.dir, "project/linked.json", testing.io, .{});
+    try fixture.tmp.dir.hardLink(
+        "settings/roots.json",
+        fixture.tmp.dir,
+        "project/linked.json",
+        testing.io,
+        .{},
+    );
     roots.set_file(try fixture.path("settings/roots.json"));
     const linked = fixture.call(.read, "{\"path\":\"mine:a.txt\",\"raw\":true}");
     try testing.expect(linked.failed);
@@ -277,7 +283,9 @@ test "library roots: glob and listing stop at an aggregate entry limit" {
     var fixture: Fixture = undefined;
     try fixture.init(false);
     defer fixture.deinit();
-    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"globbed\":{\"glob\":[\"../lib/*/*/root\"]},\"known\":\"../lib\"}}");
+    const config = "{\"roots\":{\"globbed\":{\"glob\":[\"../lib/*/*/root\"]}," ++
+        "\"known\":\"../lib\"}}";
+    try fixture.put("project/.ymir/roots.json", config);
     try fixture.put("lib/branch/leaf/root/answer.txt", "answer\n");
     const before = fixture.call(.read, "{\"path\":\"globbed:answer.txt\",\"raw\":true}");
     try testing.expect(!before.failed);
@@ -288,7 +296,7 @@ test "library roots: glob and listing stop at an aggregate entry limit" {
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "" });
     }
     // Change the source stamp to make the same receiver discover the roots again.
-    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"globbed\":{\"glob\":[\"../lib/*/*/root\"]},\"known\":\"../lib\"}}\n");
+    try fixture.put("project/.ymir/roots.json", config ++ "\n");
     const after = fixture.call(.read, "{\"path\":\"globbed:answer.txt\",\"raw\":true}");
     try testing.expect(after.failed);
     try has(after.text, "no library root \"globbed\" here");
@@ -387,7 +395,12 @@ test "library roots: refusals name the rule and a file problem shows once" {
         "\"newText\":\"beta\"}");
     try testing.expect(edit.failed);
     try has(edit.text, "read-only");
-    const kept = try fixture.tmp.dir.readFileAlloc(testing.io, "lib/a.txt", fixture.arena(), .limited(16));
+    const kept = try fixture.tmp.dir.readFileAlloc(
+        testing.io,
+        "lib/a.txt",
+        fixture.arena(),
+        .limited(16),
+    );
     try testing.expectEqualStrings("alpha\n", kept);
     const lexical = fixture.call(.read, "{\"path\":\"lib:../project/main.txt\"}");
     try testing.expect(lexical.failed);

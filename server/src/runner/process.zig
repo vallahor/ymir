@@ -7402,7 +7402,9 @@ test "runner process: library roots protection refuses write, edit and Bash" {
     const protected_paths = [_][]const u8{
         "root/project-roots", "root/config/user-roots", "home/.ymir/roots.json",
     };
-    for (protected_paths) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "original" });
+    for (protected_paths) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "original" });
+    }
     try tmp.dir.symLink(io, "../project-roots", "root/.ymir/roots.json", .{});
     try tmp.dir.symLink(io, "config/user-roots", "root/user-alias", .{});
     const cases = [_]PolicyCall{
