@@ -1308,6 +1308,21 @@ test "codemode store: the budget refusal is the message alone; a key that is no 
         try testing.expectEqualStrings(case.head, head);
         try testing.expect(std.mem.find(u8, result.text, "[string \"codemode\"]") == null);
     }
+    // The budget is per run: each run may store 4 MiB; a replaced value counts again.
+    const per_run = [_]struct { code: []const u8, refused: bool }{
+        .{ .code = "for i = 1, 3 do store('a' .. i, string.rep('x', 1000000)) end", .refused = false },
+        .{ .code = "for i = 1, 3 do store('b' .. i, string.rep('x', 1000000)) end", .refused = false },
+        .{ .code = "for i = 1, 5 do store('a1', string.rep('x', 1000000)) end", .refused = true },
+    };
+    for (per_run) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const call: agent_tools.Call = .{ .id = "budget", .name = "codemode", .args_json = args };
+        const result = tools.run(arena, call, &r.stop);
+        try testing.expectEqual(case.refused, result.is_error);
+        if (case.refused) {
+            try testing.expect(std.mem.startsWith(u8, result.text, "[script error]\nstore budget"));
+        }
+    }
 }
 
 test "codemode: each run of bytes that are not UTF-8 becomes one U+FFFD in the text, the print lines and the return" {

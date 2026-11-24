@@ -390,6 +390,8 @@ const Runner = struct {
     /// The head of an error that ended the run and is no tool's.
     failure_head: []const u8 = "script error",
     local_store: SessionStore = .{},
+    /// The key and value bytes this run stored, replaced values included (STORE_BYTES_MAX).
+    stored_bytes: usize = 0,
     /// The script may name TOOL_CATALOG: setup decodes the catalog for it.
     catalog_global: bool = true,
     /// The trace of the calls with effects; null: off (Options.files).
@@ -465,14 +467,14 @@ const MAIL_KEPT_MAX: usize = 16;
 /// The head of the line that confirms a filed report.
 pub const REPORT_FILED = "report filed: ";
 
-/// The bytes store keeps in one session, keys and values.
+/// The bytes one run may store, keys and values: each store counts, also one that replaces a
+/// value.
 const STORE_BYTES_MAX: usize = 4 << 20;
 
 /// Stores JSON outside the Lua heap. Concurrent streamed calls share the session's store.
 pub const SessionStore = struct {
     mutex: std.Io.Mutex = .init,
     values: std.StringHashMapUnmanaged([]const u8) = .empty,
-    bytes: usize = 0,
 
     pub fn deinit(store: *SessionStore, gpa: Allocator) void {
         var entries = store.values.iterator();
@@ -489,26 +491,18 @@ pub const SessionStore = struct {
         gpa: Allocator,
         key: []const u8,
         json_text: []const u8,
-    ) Allocator.Error![]const u8 {
+    ) Allocator.Error!void {
         if (store.values.getPtr(key)) |previous| {
-            const base = store.bytes - previous.len;
-            if (json_text.len > STORE_BYTES_MAX - base) return "store budget exceeded";
             const kept = try gpa.dupe(u8, json_text);
             gpa.free(previous.*);
             previous.* = kept;
-            store.bytes = base + kept.len;
-            return "";
-        }
-        if (key.len + json_text.len > STORE_BYTES_MAX - store.bytes) {
-            return "store budget exceeded";
+            return;
         }
         const kept_key = try gpa.dupe(u8, key);
         errdefer gpa.free(kept_key);
         const kept = try gpa.dupe(u8, json_text);
         errdefer gpa.free(kept);
         try store.values.put(gpa, kept_key, kept);
-        store.bytes += kept_key.len + kept.len;
-        return "";
     }
 };
 /// A longer key is kept as its first STORE_KEY_PREFIX bytes and a hash of the whole key.
@@ -1226,18 +1220,20 @@ fn host_store(
 ) Allocator.Error![]const u8 {
     const runner: *Runner = @ptrCast(@alignCast(context));
     const kept_key = try store_key(runner.arena, key);
+    const bytes = kept_key.len + json_text.len;
+    if (bytes > STORE_BYTES_MAX - runner.stored_bytes) return "store budget exceeded";
+    runner.stored_bytes += bytes;
     const shared = runner.options.session_store orelse {
-        return runner.local_store.put(runner.arena, kept_key, json_text);
+        try runner.local_store.put(runner.arena, kept_key, json_text);
+        return "";
     };
     const io = runner.options.io.?;
     shared.mutex.lockUncancelable(io);
     defer shared.mutex.unlock(io);
-    const refused = try shared.put(runner.options.store_allocator.?, kept_key, json_text);
-    if (refused.len == 0) {
-        runner.effect_ran = true;
-        runner.stream_effects = true;
-    }
-    return refused;
+    try shared.put(runner.options.store_allocator.?, kept_key, json_text);
+    runner.effect_ran = true;
+    runner.stream_effects = true;
+    return "";
 }
 
 fn runner_of(ev: *Eval) *Runner {
