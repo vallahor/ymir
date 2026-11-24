@@ -321,7 +321,10 @@ fn grep_args(tool: Tool, words: []const Word) ?GrepArgs {
             for (text[1..], 2..) |byte, after| {
                 const option = short_option(byte, rg) orelse return null;
                 if (takes_value(option)) {
-                    const value = if (after < text.len) text[after..] else option_value(words, &index) orelse return null;
+                    const value = if (after < text.len)
+                        text[after..]
+                    else
+                        option_value(words, &index) orelse return null;
                     if (!args.apply(option, value, rg)) return null;
                     break;
                 }
@@ -332,7 +335,12 @@ fn grep_args(tool: Tool, words: []const Word) ?GrepArgs {
     return args;
 }
 
-fn grep_form(arena: Allocator, scope: Scope, tool: Tool, words: []const Word) ![]const u8 {
+fn grep_form(
+    arena: Allocator,
+    scope: Scope,
+    tool: Tool,
+    words: []const Word,
+) Allocator.Error![]const u8 {
     const args = grep_args(tool, words) orelse return "";
     const pattern = args.pattern orelse return "";
     const word = args.path orelse return "";
@@ -438,7 +446,12 @@ fn extended_regex(pattern: []const u8) ?[]const u8 {
 
 const FindOption = enum { @"-name", @"-type", @"-print" };
 
-fn path_form(arena: Allocator, scope: Scope, tool: Tool, words: []const Word) ![]const u8 {
+fn path_form(
+    arena: Allocator,
+    scope: Scope,
+    tool: Tool,
+    words: []const Word,
+) Allocator.Error![]const u8 {
     var path: ?[]const u8 = null;
     var name: []const u8 = "";
     var index: usize = 0;
@@ -478,7 +491,7 @@ fn path_form(arena: Allocator, scope: Scope, tool: Tool, words: []const Word) ![
     return render(arena, scope, path orelse return "", form);
 }
 
-fn render(arena: Allocator, scope: Scope, path: []const u8, form: Form) ![]const u8 {
+fn render(arena: Allocator, scope: Scope, path: []const u8, form: Form) Allocator.Error![]const u8 {
     const root = try scope.resolve(scope.context, arena, path);
     if (root.len == 0) return "";
     var out: Writer.Allocating = .init(arena);
