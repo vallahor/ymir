@@ -88,6 +88,8 @@ pub const Op = struct {
     report: []const u8 = "",
     /// A failure's locations in the file of `loc`, one path:line per line.
     locs: []const u8 = "",
+    /// A runner run: each run writes its own log, so no two runs are the same verification.
+    fresh: bool = false,
 };
 
 /// The last operation's signal: it picks the composite.
@@ -228,17 +230,12 @@ pub const State = struct {
                 try state.set(&state.report, if (op.failed) op.report else "");
                 if (op.declared and std.mem.startsWith(u8, op.call, "tests{"))
                     try state.set(&state.tests_call, op.call);
+                const same = !op.fresh and eql(state.fail_key, op.key);
                 if (op.failed) {
-                    const hard = eql(
-                        state.fail_key,
-                        op.key,
-                    ) and state.fixed and eql(state.fail_loc, op.loc);
+                    const hard = same and state.fixed and eql(state.fail_loc, op.loc);
                     // The same failure after a fix in the same file at another line: the
                     // first fix did not hold.
-                    const again = !hard and eql(
-                        state.fail_key,
-                        op.key,
-                    ) and state.fixed and op.loc.len > 0 and
+                    const again = !hard and same and state.fixed and op.loc.len > 0 and
                         state.fail_loc.len > 0 and eql(loc_file(op.loc), loc_file(state.fail_loc));
                     state.signal = if (again) .fail_again else .fail;
                     try state.set(&state.fail_key, op.key);
@@ -249,7 +246,7 @@ pub const State = struct {
                     return;
                 }
                 state.signal = if (op.compile) .compile_pass else .none;
-                const cleared = eql(state.fail_key, op.key);
+                const cleared = same;
                 if (cleared) try state.set(&state.fail_key, "");
                 const covered = op.gate or (state.declared and op.declared and
                     state.covers(op.scope));
