@@ -48,6 +48,10 @@ const Check = @import("../checks/Check.zig");
 const CheckCatalog = @import("CheckCatalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig");
+const ask_card = @import("ask_card.zig");
+const harness_tools = @import("../harness/agent_tools.zig");
+const platform_paths = @import("../platform/paths.zig");
+const SystemClock = @import("../clock.zig").SystemClock;
 const prompt = @import("../agent/prompt.zig");
 const SkillSession = @import("skill_session.zig");
 
@@ -2535,4 +2539,169 @@ test "session catalog: every native tool is a fields tool; another tool is not" 
     );
     try testing.expect(view.tools[0].strict);
     try testing.expect(!view.tools[view.tools.len - 1].strict);
+}
+
+/// The runner's side of a grant card in a test: it answers each posted card, "session" for
+/// `allowed` and "deny" for any other path, and keeps the titles.
+const GrantAnswerer = struct {
+    card: *ask_card.Card,
+    allowed: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    titles: [4][]const u8 = @splat(""),
+    count: u32 = 0,
+    arena: std.heap.ArenaAllocator,
+
+    fn run(answerer: *GrantAnswerer) void {
+        while (!answerer.done.load(.acquire)) {
+            const posted = answerer.card.take_posted_card(answerer.arena.allocator()) catch
+                return orelse {
+                testing.io.sleep(.fromMilliseconds(1), .awake) catch return;
+                continue;
+            };
+            if (answerer.count < answerer.titles.len) {
+                answerer.titles[answerer.count] = posted.text;
+            }
+            answerer.count += 1;
+            const allow = std.mem.eql(u8, posted.grant, answerer.allowed);
+            answerer.card.resolve(if (allow) "session" else "deny") catch return;
+        }
+    }
+};
+
+const GrantMode = enum { native, codemode };
+
+/// A sandbox that hides two files; the user allows the first and denies the second. Each
+/// bash command runs as `mode` runs it.
+fn grant_case(mode: GrantMode) !void {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const seatbelt = guard_module.detect(gpa, io, .seatbelt);
+    if (!seatbelt.available) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.writeFile(io, .{ .sub_path = "allowed.txt", .data = "s3cret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "denied.txt", .data = "t0ken" });
+    const base = try platform_paths.real_path(
+        arena,
+        io,
+        try tmp.dir.realPathFileAlloc(io, ".", arena),
+    );
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const allowed = try std.fs.path.join(arena, &.{ base, "allowed.txt" });
+    const denied = try std.fs.path.join(arena, &.{ base, "denied.txt" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{root},
+        .hide = &.{ .{ .path = allowed, .tree = false }, .{ .path = denied, .tree = false } },
+        .net = .{ .mode = .off },
+    });
+    var system: SystemClock = .init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system.clock(),
+        .guard = seatbelt,
+        .profiles = try arena.dupe(?Profile, &.{profile}),
+        .root = root,
+        .home = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var card: ask_card.Card = .init(gpa, io);
+    defer card.deinit();
+    var grant: ask_card.GrantCard = .{
+        .gpa = gpa,
+        .io = io,
+        .card = &card,
+        .procs = &harness.procs,
+    };
+    defer grant.deinit();
+    harness.sandbox_lines = .{ .grant = grant.hook(), .ask_user = true };
+    var answerer: GrantAnswerer = .{ .card = &card, .allowed = allowed, .arena = .init(gpa) };
+    defer answerer.arena.deinit();
+    const thread = try std.Thread.spawn(.{}, GrantAnswerer.run, .{&answerer});
+    defer thread.join();
+    defer answerer.done.store(true, .release);
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    const Bash = struct {
+        mode: GrantMode,
+        harness: *Harness,
+        view: *HarnessView,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(bash: *@This(), scratch: Allocator, path: []const u8) ![]const u8 {
+            const command = try scratch.print("cat {s}", .{path});
+            switch (bash.mode) {
+                .native => {
+                    const tools = harness_tools.of(bash.harness);
+                    const args = try scratch.print("{{\"command\":\"{s}\"}}", .{command});
+                    const result = tools.run(
+                        scratch,
+                        .{ .id = "1", .name = "bash", .args_json = args },
+                        &bash.stop,
+                    );
+                    return result.text;
+                },
+                .codemode => {
+                    const code = try scratch.print(
+                        "local ok, e = pcall(tools.bash, {{command=\"{s}\"}}) text(e)",
+                        .{command},
+                    );
+                    const ran = try codemode_module.run(
+                        testing.allocator,
+                        scratch,
+                        bash.view.catalog(),
+                        code,
+                        .{ .stop = &bash.stop },
+                    );
+                    return ran.text;
+                },
+            }
+        }
+    };
+    var bash: Bash = .{ .mode = mode, .harness = &harness, .view = &view };
+
+    // Allowed: the card names the path and the command; the next command reads the file.
+    const first = try bash.run(arena, allowed);
+    try testing.expect(std.mem.find(u8, first, guard_module.HINT) != null);
+    try testing.expect(std.mem.find(u8, first, try arena.print("ymir: the user allowed {s}; " ++
+        "the next bash command can read it: run the command again.\n", .{allowed})) != null);
+    try testing.expectEqual(@as(u32, 1), answerer.count);
+    try testing.expectEqualStrings(try arena.print("Allow access to a hidden path?\n\n{s}\n\n" ++
+        "bash: cat {s}\n\nThe sandbox hides it: only its owner can read it.", .{
+        allowed,
+        allowed,
+    }), answerer.titles[0]);
+    const again = try bash.run(arena, allowed);
+    try testing.expect(std.mem.find(u8, again, "s3cret") != null);
+    try testing.expect(std.mem.find(u8, again, guard_module.HINT) == null);
+
+    // Denied: the file stays hidden, and the deny holds for the session with no second card.
+    const refused = try bash.run(arena, denied);
+    try testing.expect(std.mem.find(u8, refused, "t0ken") == null);
+    try testing.expect(std.mem.find(u8, refused, try arena.print("ymir: {s} is hidden by the " ++
+        "sandbox (only its owner can read it); the user denied access to it.\n", .{denied})) !=
+        null);
+    try testing.expectEqual(@as(u32, 2), answerer.count);
+    const later = try bash.run(arena, denied);
+    try testing.expect(std.mem.find(u8, later, "t0ken") == null);
+    try testing.expect(std.mem.find(u8, later, try arena.print("ymir: {s} is hidden by the " ++
+        "sandbox (only its owner can read it); the user denied access to it earlier in this " ++
+        "session.\n", .{denied})) != null);
+    try testing.expectEqual(@as(u32, 2), answerer.count);
+}
+
+test "session catalog: a hidden path's grant card in native bash: allow, then deny" {
+    try grant_case(.native);
+}
+
+test "session catalog: a hidden path's grant card in codemode tools.bash: allow, then deny" {
+    try grant_case(.codemode);
 }

@@ -709,7 +709,8 @@ fn refused_word(
 }
 
 /// The user's answer for a hidden path a refused command's output names: the grant card's
-/// line (the path is allowed now, or why not).
+/// line (the path is allowed now, or why not). A `stop` that turns true ends the wait for the
+/// user as a denial.
 pub const SecretGrant = struct {
     context: *anyopaque,
     line_fn: *const fn (
@@ -717,6 +718,7 @@ pub const SecretGrant = struct {
         arena: std.mem.Allocator,
         path: []const u8,
         command: []const u8,
+        stop: *const std.atomic.Value(bool),
     ) error{OutOfMemory}![]const u8,
 };
 
@@ -731,11 +733,12 @@ pub fn secret_line(
     command: []const u8,
     stdout: []const u8,
     stderr: []const u8,
+    stop: *const std.atomic.Value(bool),
 ) error{OutOfMemory}![]const u8 {
     const text = try std.mem.concat(arena, u8, &.{ stderr, "\n", stdout });
     const path = secret_named(text, profile.hide) orelse return if (ask_user) ASK_PATH else "";
     const answer = grant orelse return "";
-    return answer.line_fn(answer.context, arena, path, command);
+    return answer.line_fn(answer.context, arena, path, command, stop);
 }
 
 /// The hidden path a word of `text` names (a path at or under a hidden tree, or a hidden
@@ -1183,6 +1186,7 @@ test "sandbox guard: the secret line offers the grant of a hidden path, else ask
             _: std.mem.Allocator,
             path: []const u8,
             command: []const u8,
+            _: *const std.atomic.Value(bool),
         ) error{OutOfMemory}![]const u8 {
             const grant: *@This() = @ptrCast(@alignCast(context));
             grant.asked = path;
@@ -1191,6 +1195,7 @@ test "sandbox guard: the secret line offers the grant of a hidden path, else ask
         }
     };
     var answer: Grant = .{};
+    const no_stop: std.atomic.Value(bool) = .init(false);
     const grant: SecretGrant = .{ .context = &answer, .line_fn = Grant.line };
     const profile: Profile = .{ .hide = &.{
         .{ .path = "/h/.cfg/app", .tree = true },
@@ -1199,30 +1204,30 @@ test "sandbox guard: the secret line offers the grant of a hidden path, else ask
     const key = "tool: '/h/.cfg/app/key.json': Operation not permitted\n";
     try testing.expectEqualStrings(
         "granted\n",
-        try secret_line(arena, &profile, grant, true, "tool run", "", key),
+        try secret_line(arena, &profile, grant, true, "tool run", "", key, &no_stop),
     );
     try testing.expectEqualStrings("/h/.cfg/app", answer.asked);
     try testing.expectEqualStrings("tool run", answer.command);
     const token = "open /h/.tok: Operation not permitted";
     try testing.expectEqualStrings(
         "granted\n",
-        try secret_line(arena, &profile, grant, true, "cat x", token, ""),
+        try secret_line(arena, &profile, grant, true, "cat x", token, "", &no_stop),
     );
     try testing.expectEqualStrings("/h/.tok", answer.asked);
     const no_path = "x: Operation not permitted\n";
     try testing.expectEqualStrings(
         ASK_PATH,
-        try secret_line(arena, &profile, grant, true, "x", "", no_path),
+        try secret_line(arena, &profile, grant, true, "x", "", no_path, &no_stop),
     );
     // A name prefix is not the path.
     const prefix = "/h/.tokens: Operation not permitted\n";
     try testing.expectEqualStrings(
         ASK_PATH,
-        try secret_line(arena, &profile, grant, true, "x", "", prefix),
+        try secret_line(arena, &profile, grant, true, "x", "", prefix, &no_stop),
     );
     // No grant: a hidden path gets no line; a run without ask_user{} is not told to call it.
-    const ungranted = try secret_line(arena, &profile, null, true, "x", token, "");
+    const ungranted = try secret_line(arena, &profile, null, true, "x", token, "", &no_stop);
     try testing.expectEqualStrings("", ungranted);
-    const no_card = try secret_line(arena, &profile, grant, false, "x", "", no_path);
+    const no_card = try secret_line(arena, &profile, grant, false, "x", "", no_path, &no_stop);
     try testing.expectEqualStrings("", no_card);
 }

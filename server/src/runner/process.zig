@@ -90,6 +90,7 @@ const Status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
 const AskCard = @import("ask_card.zig").Card;
+const GrantCard = @import("ask_card.zig").GrantCard;
 const oracle_seed = @import("oracle_seed.zig");
 const Coordinator = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
@@ -802,6 +803,17 @@ pub fn run(
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     // A refused bash command names ask_user{} only when the run has it.
     session_tools.harness.sandbox_lines.ask_user = coordinated and worker_run == null;
+    // A hidden path that a refused bash command names gets the user's grant card; a worker
+    // gets none and is told to ask its supervisor, when it has msg{}.
+    var grant_card: GrantCard = .{
+        .gpa = gpa,
+        .io = io,
+        .card = if (worker_run == null) &question_card else null,
+        .procs = &session_tools.harness.procs,
+    };
+    defer grant_card.deinit();
+    if (worker_run == null or coordinated)
+        session_tools.harness.sandbox_lines.grant = grant_card.hook();
     if (coordinated and worker_run != null) {
         const risk = try settings_layers.risk_review(arena, &loaded.stack);
         coordination.risk = .{
