@@ -39,7 +39,10 @@ const RETRY_TEXT = "You were interrupted (your process stopped). " ++
     "Go on with the task from where you were; do not redo finished steps.";
 
 /// The notice text a run gets when its turn ended without `report{}`.
-pub const NUDGE_TEXT = "Your turn ended without report{}. Send report{status, summary} now.";
+pub const NUDGE_TEXT = "[ymir report] Your turn ended without report{}. " ++
+    "Call report{status, summary, checks} in codemode now (status \"pass\", \"issues\" or " ++
+    "\"blocked\"; a pass needs its checks with their exits, unless the run changed no files). " ++
+    "Do not redo the work. Then end your turn with a short final answer.";
 
 /// The head of a woken run's prompt; the reason follows.
 pub const WAKE_PREFIX = "[ymir wake] ";
