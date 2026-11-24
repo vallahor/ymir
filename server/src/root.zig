@@ -222,6 +222,7 @@ test {
     _ = @import("regex/call.zig");
     _ = @import("regex/regex.zig");
     _ = @import("regex/pike.zig");
+    _ = @import("agent/rules.zig");
     _ = @import("lua/support/regex.zig");
     _ = @import("codemode/static_check.zig");
     _ = @import("codemode/codemode_test.zig");
