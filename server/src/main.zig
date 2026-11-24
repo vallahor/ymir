@@ -35,6 +35,43 @@ const Command = enum {
     @"--trust-save",
 };
 
+const Invocation = ymir_server.settings.trust.Invocation;
+
+/// Validate the entire suffix without starting it or granting consent. Each command owns
+/// its option grammar, including where its state option may occur.
+fn suffix(init: std.process.Init, args: []const []const u8) !?Invocation {
+    if (args.len == 0) return .{};
+    const print = @import("oneshot");
+    const command = std.meta.stringToEnum(Command, args[0]) orelse {
+        if (!print.wanted(args)) return null;
+        _ = print.parse(args) catch return null;
+        return .{};
+    };
+    const rest = args[1..];
+    const arena = init.arena.allocator();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    const err = &discard.writer;
+    const providers = ymir_server.providers.cli;
+    switch (command) {
+        .@"--trust", .@"--trust-save" => return null,
+        .@"--version" => if (rest.len != 0) return null,
+        .script => if (rest.len == 0) return null,
+        .update => if (rest.len != 1 or std.meta.stringToEnum(ymir_server.update.Option, rest[0]) == null) return null,
+        .@"--run" => return .{ .state = (ymir_server.runner.process.valid_args(rest) orelse return null).state },
+        .@"--host" => {
+            if (comptime builtin.os.tag == .windows) return null;
+            const parsed = (try ymir_server.host.serve.parse(arena, rest, err)) orelse return null;
+            return .{ .state = parsed.state };
+        },
+        .plugin => return .{ .state = ((try ymir_server.plugin.cli.parse(rest, err)) orelse return null).state },
+        .@"plugin-check" => _ = (try ymir_server.plugin.check.parse(rest, err)) orelse return null,
+        .@"provider-check" => if (!providers.valid_check_args(rest)) return null,
+        .@"fake-provider" => _ = (try providers.parse_fake(arena, init.io, rest, err)) orelse return null,
+        .@"net-relay" => _ = ymir_server.sandbox.relay.parse(rest) orelse return null,
+    }
+    return .{};
+}
+
 pub fn main(os_init: std.process.Init) !u8 {
     // First: no core files, no loader injection variables for children, no debugger in release.
     var hardened_io: ?std.Io.Threaded = null;
@@ -69,7 +106,11 @@ pub fn main(os_init: std.process.Init) !u8 {
     if (command == .@"--trust" or command == .@"--trust-save") {
         const scope: ymir_server.settings.trust.Scope =
             if (command == .@"--trust") .process else .save;
-        const code = try ymir_server.settings.trust.run(init, scope, args[2..], err);
+        const options: Invocation = if (args.len <= 3) .{} else (try suffix(init, args[3..])) orelse {
+            try err.writeAll(@embedFile("settings/trust_usage.txt"));
+            return 2;
+        };
+        const code = try ymir_server.settings.trust.run(init, scope, args[2..], options, err);
         if (code != 0 or args.len == 3) return code;
         first = 3;
         command = if (args.len > first) std.meta.stringToEnum(Command, args[first]) else null;

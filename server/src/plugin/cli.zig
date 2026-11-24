@@ -21,10 +21,9 @@ const Flag = enum { @"--root", @"--state" };
 /// The most positional arguments: `config ID JSON`.
 const POSITIONAL_MAX = 3;
 
-/// Exit 0 when done, 1 when refused, 2 on a usage error.
-pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
-    const arena = init.arena.allocator();
-    const io = init.io;
+const Options = struct { positional: [POSITIONAL_MAX][]const u8, action: Action, root: []const u8, state: ?[]const u8 };
+
+pub fn parse(args: []const []const u8, err: *Writer) !?Options {
     var positional: [POSITIONAL_MAX][]const u8 = undefined;
     var count: usize = 0;
     var root_flag: []const u8 = ".";
@@ -55,6 +54,18 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
         .config => 3,
     };
     if (count != wanted) return usage(err, "wrong number of arguments");
+    return .{ .positional = positional, .action = action, .root = root_flag, .state = state_flag };
+}
+
+/// Exit 0 when done, 1 when refused, 2 on a usage error.
+pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const options = (try parse(args, err)) orelse return 2;
+    const positional = options.positional;
+    const action = options.action;
+    const state_flag = options.state;
+    const root_flag = options.root;
     const root = paths.real_path(arena, io, root_flag) catch {
         try err.print("plugin: the root {s} does not resolve\n", .{root_flag});
         return 1;
@@ -104,7 +115,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
     return 0;
 }
 
-fn usage(err: *Writer, why: []const u8) !u8 {
+fn usage(err: *Writer, why: []const u8) !?Options {
     try err.print("plugin: {s}\n" ++ USAGE, .{why});
-    return 2;
+    return null;
 }

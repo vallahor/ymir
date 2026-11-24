@@ -93,6 +93,45 @@ fn install_signals() void {
 /// The options of `--host`; each takes one value.
 const Flag = enum { @"--listen", @"--project", @"--state" };
 
+const Options = struct { listen: ?[]const u8, state: ?[]const u8, roots: std.ArrayList([]const u8) };
+
+pub fn parse(arena: std.mem.Allocator, args: []const []const u8, err_out: *std.Io.Writer) !?Options {
+    var listen: ?[]const u8 = null;
+    var state: ?[]const u8 = null;
+    var roots: std.ArrayList([]const u8) = .empty;
+    var index: usize = 0;
+    while (index < args.len) : (index += 2) {
+        if (index + 1 >= args.len) {
+            try err_out.writeAll(USAGE);
+            return null;
+        }
+        const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
+            try err_out.writeAll(USAGE);
+            return null;
+        };
+        const value = args[index + 1];
+        switch (flag) {
+            .@"--listen" => {
+                if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
+                    try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
+                    return null;
+                }
+                listen = value["unix:".len..];
+            },
+            .@"--project" => {
+                if (roots.items.len >= host.PROJECTS_MAX) {
+                    try err_out.writeAll("ymir-server --host: too many projects\n");
+                    return null;
+                }
+                try roots.append(arena, value);
+            },
+            .@"--state" => state = value,
+        }
+    }
+
+    return .{ .listen = listen, .state = state, .roots = roots };
+}
+
 /// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
 pub fn run(
     init: std.process.Init,
@@ -104,38 +143,10 @@ pub fn run(
     const io = init.io;
     const arena = init.arena.allocator();
     const os = paths.Os.native;
-    var listen: ?[]const u8 = null;
-    var state: ?[]const u8 = null;
-    var roots: std.ArrayList([]const u8) = .empty;
-    var index: usize = 0;
-    while (index < args.len) : (index += 2) {
-        if (index + 1 >= args.len) {
-            try err_out.writeAll(USAGE);
-            return 2;
-        }
-        const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
-            try err_out.writeAll(USAGE);
-            return 2;
-        };
-        const value = args[index + 1];
-        switch (flag) {
-            .@"--listen" => {
-                if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
-                    try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
-                    return 2;
-                }
-                listen = value["unix:".len..];
-            },
-            .@"--project" => {
-                if (roots.items.len >= host.PROJECTS_MAX) {
-                    try err_out.writeAll("ymir-server --host: too many projects\n");
-                    return 2;
-                }
-                try roots.append(arena, value);
-            },
-            .@"--state" => state = value,
-        }
-    }
+    const options = (try parse(arena, args, err_out)) orelse return 2;
+    const listen = options.listen;
+    const state = options.state;
+    const roots = options.roots;
 
     try write_bench_env(err_out, init.environ_map);
     try err_out.flush();

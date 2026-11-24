@@ -97,20 +97,35 @@ pub fn own_closed_folder(path: [*:0]const u8) bool {
         meta.mode & 0o077 == 0;
 }
 
-const Meta = struct { mode: u32, uid: u32 };
+/// Consent folders may be readable but not writable by other users.
+pub fn safe_folder(path: [:0]const u8) bool {
+    if (IS_WINDOWS) return false;
+    const meta = meta_of(path) orelse return false;
+    return meta.mode & std.c.S.IFMT == std.c.S.IFDIR and meta.uid == std.c.getuid() and
+        meta.mode & 0o022 == 0;
+}
+
+pub fn safe_consent_file(path: [:0]const u8) bool {
+    if (IS_WINDOWS) return false;
+    const meta = meta_of(path) orelse return false;
+    return meta.mode & std.c.S.IFMT == std.c.S.IFREG and meta.uid == std.c.getuid() and
+        meta.links == 1 and meta.mode & 0o022 == 0;
+}
+
+const Meta = struct { mode: u32, uid: u32, links: u64 };
 
 fn meta_of(path: [*:0]const u8) ?Meta {
     const c = std.c;
     if (IS_LINUX) {
         const linux = std.os.linux;
         var status: linux.Statx = undefined;
-        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true };
         if (c.statx(c.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &status) != 0) return null;
-        return .{ .mode = status.mode, .uid = status.uid };
+        return .{ .mode = status.mode, .uid = status.uid, .links = status.nlink };
     }
     var status: c.Stat = undefined;
     if (c.fstatat(c.AT.FDCWD, path, &status, c.AT.SYMLINK_NOFOLLOW) != 0) return null;
-    return .{ .mode = @intCast(status.mode), .uid = status.uid };
+    return .{ .mode = @intCast(status.mode), .uid = status.uid, .links = status.nlink };
 }
 
 const testing = std.testing;

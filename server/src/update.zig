@@ -36,7 +36,7 @@ pub const EXIT_USAGE: u8 = 2;
 pub const USAGE = "usage: ymir-server update --check|--install\n";
 
 /// The options of `update`.
-const Option = enum { @"--check", @"--install" };
+pub const Option = enum { @"--check", @"--install" };
 
 /// What one fetch reads.
 pub const FetchKind = enum {

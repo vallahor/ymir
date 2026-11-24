@@ -83,25 +83,40 @@ pub fn tree_root(
     io: std.Io,
     folder: []const u8,
 ) TreeRootError![]const u8 {
-    const real = paths.real_path(arena, io, folder) catch |err| switch (err) {
+    const dir = std.Io.Dir.cwd().openDir(io, folder, .{}) catch return error.NoTreeRoot;
+    defer dir.close(io);
+    // Both Git probes and the non-Git fallback refer to this open directory, not the symlink.
+    if ((try git_path(arena, io, dir, "--git-dir")) == null) {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const len = dir.realPath(io, &buffer) catch return error.NoTreeRoot;
+        return paths.display_path(arena, .native, buffer[0..len]) catch return error.NoTreeRoot;
+    }
+    const top = (try git_path(arena, io, dir, "--show-toplevel")) orelse return error.NoTreeRoot;
+    if (!std.fs.path.isAbsolute(top)) return error.NoTreeRoot;
+    return paths.real_path(arena, io, top) catch return error.NoTreeRoot;
+}
+
+fn git_path(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, option: []const u8) TreeRootError!?[]const u8 {
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    // In particular, an inherited GIT_DIR must not choose a different worktree.
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    const git = if (IS_WINDOWS) "git.exe" else "/usr/bin/git";
+    const result = std.process.run(arena, io, .{
+        .argv = &.{ git, "rev-parse", option },
+        .cwd = .{ .dir = dir },
+        .environ_map = &env,
+        .stdout_limit = .limited(std.fs.max_path_bytes + 2),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NoTreeRoot,
     };
-    const stat = std.Io.Dir.cwd().statFile(io, real, .{}) catch return error.NoTreeRoot;
-    if (stat.kind != .directory) return error.NoTreeRoot;
-    var current: []const u8 = real;
-    for (0..LEVELS_MAX) |_| {
-        const git = try std.fs.path.join(arena, &.{ current, ".git" });
-        if (std.Io.Dir.cwd().access(io, git, .{})) |_| {
-            return current;
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            // A `.git` that does not read could be the root: no guess at a higher one.
-            else => return error.NoTreeRoot,
-        }
-        current = std.fs.path.dirname(current) orelse return real;
-    }
-    return real;
+    if (result.term != .exited) return error.NoTreeRoot;
+    if (result.term.exited != 0) return null;
+    // Strip Git's terminator, not whitespace in the directory's own name.
+    return std.mem.cutSuffix(u8, result.stdout, "\n") orelse result.stdout;
 }
 
 /// Is the working tree of `folder` trusted? `store_path`: `<state>/trust.db`. `process_roots`:
@@ -143,7 +158,16 @@ pub fn trust(
     folder: []const u8,
     now_ns: i64,
 ) TrustError!Answer {
-    const root = try tree_root(arena, io, folder);
+    return trust_root(arena, io, store_path, try tree_root(arena, io, folder), now_ns);
+}
+
+fn trust_root(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    store_path: []const u8,
+    root: []const u8,
+    now_ns: i64,
+) TrustError!Answer {
     const hosts = try shared_hosts(arena, io, root);
     if (std.fs.path.dirname(store_path)) |state|
         std.Io.Dir.cwd().createDirPath(io, state) catch return error.Unsafe;
@@ -266,15 +290,18 @@ pub fn listed(list: []const u8, root: []const u8) bool {
 pub const Scope = enum { process, save };
 const RunError = paths.Error || std.Io.Writer.Error;
 
+pub const Invocation = struct { state: ?[]const u8 = null };
+
 pub fn run(
     init: std.process.Init,
     scope: Scope,
     args: []const []const u8,
+    options: Invocation,
     err: *std.Io.Writer,
 ) RunError!u8 {
     var system: SystemClock = .init(init.io);
     const now_ns = system.clock().wall_ms() * std.time.ns_per_ms;
-    return run_in(init.arena.allocator(), init.io, init.environ_map, scope, args, now_ns, err);
+    return run_in(init.arena.allocator(), init.io, init.environ_map, scope, args, options, now_ns, err);
 }
 
 fn run_in(
@@ -283,6 +310,7 @@ fn run_in(
     environ_map: *std.process.Environ.Map,
     scope: Scope,
     args: []const []const u8,
+    options: Invocation,
     now_ns: i64,
     err: *std.Io.Writer,
 ) RunError!u8 {
@@ -296,13 +324,19 @@ fn run_in(
     }
     const result = switch (scope) {
         .process => tree_root(arena, io, args[0]),
-        .save => if (save(arena, io, environ_map, args, now_ns)) |answer| answer.root else |e| e,
+        .save => if (save(arena, io, environ_map, args[0], options.state, now_ns)) |answer| answer.root else |e| e,
     };
     const root = result catch |failure| {
         const reason = switch (failure) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoTreeRoot => "the working-tree root is unavailable",
             error.NoHome => "HOME is unavailable",
+            error.UnsafeHome => "HOME ownership or permissions are unsafe",
+            error.LinkedFolder => "the user directory must not be a symlink",
+            error.UnsafeFolder => "Workspace trust user directory ownership or permissions are unsafe",
+            error.CreateFolder => "Workspace trust user directory cannot be created",
+            error.CreateFile => "Workspace trust database cannot be created",
+            error.SetPermissions => "Workspace trust database permissions cannot be set",
             error.Unsafe => "Workspace trust user database ownership, permissions or " ++
                 "path are unsafe",
             error.CantOpen,
@@ -347,28 +381,65 @@ fn save(
     arena: std.mem.Allocator,
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
-    args: []const []const u8,
+    folder: []const u8,
+    state: ?[]const u8,
     now_ns: i64,
-) (TrustError || paths.Error)!Answer {
+) (TrustError || paths.Error || SaveError)!Answer {
+    const root = try tree_root(arena, io, folder);
     const current = paths.real_path(arena, io, ".") catch return error.NoTreeRoot;
     const folders = try paths.native_folders(arena, environ_map);
+    if (!std.fs.path.isAbsolute(folders.home)) return error.NoHome;
+    const home = paths.real_path(arena, io, folders.home) catch return error.NoHome;
+    const home_stat = std.Io.Dir.cwd().statFile(io, home, .{}) catch return error.NoHome;
+    if (home_stat.kind != .directory) return error.NoHome;
+    if (!private.safe_folder(try arena.dupeSentinel(u8, home, 0))) return error.UnsafeHome;
     const layout = try paths.state_layout(
         arena,
         .native,
         folders,
-        paths.state_override(state_flag(args[1..]), environ_map),
+        paths.state_override(state, environ_map),
         current,
     );
     const store_path = try layout.file(arena, .native, STORE_FILE);
-    return trust(arena, io, store_path, args[0], now_ns);
+    try prepare_save(arena, io, layout.root, store_path);
+    return trust_root(arena, io, store_path, root, now_ns);
 }
 
-/// The value of the command's `--state` flag; null when it has none.
-fn state_flag(command: []const []const u8) ?[]const u8 {
-    for (command, 0..) |arg, at| {
-        if (std.mem.eql(u8, arg, "--state") and at + 1 < command.len) return command[at + 1];
+const SaveError = error{ UnsafeHome, LinkedFolder, UnsafeFolder, CreateFolder, CreateFile, SetPermissions };
+
+fn prepare_save(arena: std.mem.Allocator, io: std.Io, state: []const u8, path: []const u8) (SaveError || error{ Unsafe, OutOfMemory })!void {
+    if (IS_WINDOWS) return error.Unsafe;
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(io, state, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind == .sym_link) return error.LinkedFolder;
+        if (stat.kind != .directory) return error.UnsafeFolder;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return error.UnsafeFolder,
     }
-    return null;
+    const dir = cwd.createDirPathOpen(io, state, .{ .permissions = .fromMode(0o700) }) catch return error.CreateFolder;
+    defer dir.close(io);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const n = dir.realPath(io, &buffer) catch return error.UnsafeFolder;
+    if (!std.mem.eql(u8, buffer[0..n], state)) return error.LinkedFolder;
+    if (!private.safe_folder(try arena.dupeSentinel(u8, state, 0))) return error.UnsafeFolder;
+    for ([_][]const u8{ "", "-wal", "-shm", "-journal" }) |suffix| {
+        const file = try std.mem.concatWithSentinel(arena, u8, &.{ path, suffix }, 0);
+        _ = cwd.statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return error.Unsafe,
+        };
+        if (!private.safe_consent_file(file)) return error.Unsafe;
+    }
+    const path_z = try arena.dupeSentinel(u8, path, 0);
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+    const owned = if (fd >= 0) fd else existing: {
+        if (std.c.errno(fd) != .EXIST) return error.CreateFile;
+        break :existing std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    };
+    if (owned < 0) return error.SetPermissions;
+    defer _ = std.c.close(owned);
+    if (std.c.fchmod(owned, 0o600) != 0) return error.SetPermissions;
 }
 
 const testing = std.testing;
@@ -383,13 +454,16 @@ const Fixture = struct {
     fn init(arena: std.mem.Allocator) !Fixture {
         var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        for ([_][]const u8{ "repo/.git", "repo/sub", "other/.git", "state" }) |folder|
+        for ([_][]const u8{ "repo/sub", "other", "state" }) |folder|
             try tmp.dir.createDirPath(testing.io, folder);
         const base = try paths.real_path(
             arena,
             testing.io,
             try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
         );
+        for ([_][]const u8{ "repo", "other" }) |folder| {
+            _ = try fixture_git(arena, base, &.{ "-C", folder, "init", "--quiet", "--template=" });
+        }
         return .{ .tmp = tmp, .base = base };
     }
 
@@ -397,6 +471,21 @@ const Fixture = struct {
         return std.fs.path.join(arena, &.{ fixture.base, name });
     }
 };
+
+fn fixture_git(arena: std.mem.Allocator, base: []const u8, args: []const []const u8) !void {
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", base);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    const argv = try std.mem.concat(arena, []const u8, &.{ &.{"/usr/bin/git"}, args });
+    const result = try std.process.run(arena, testing.io, .{
+        .argv = argv,
+        .cwd = .{ .path = base },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    if (!result.term.success()) return error.GitFailed;
+}
 
 test "workspace trust: a new tree is untrusted until trust; trust is per working-tree root and lives in the state folder" {
     if (IS_WINDOWS) return error.SkipZigTest;
@@ -481,14 +570,8 @@ test "workspace trust: a linked worktree is its own root" {
     const arena = arena_state.allocator();
     var fixture: Fixture = try .init(arena);
     defer fixture.tmp.cleanup();
+    try fixture_git(arena, fixture.base, &.{ "-C", "repo", "worktree", "add", "--orphan", "-b", "linked", ".ymir/local/worktrees/w" });
     try fixture.tmp.dir.createDirPath(testing.io, "repo/.ymir/local/worktrees/w/src");
-    try fixture.tmp.dir.writeFile(
-        testing.io,
-        .{
-            .sub_path = "repo/.ymir/local/worktrees/w/.git",
-            .data = "gitdir: ../../../../.git/worktrees/w\n",
-        },
-    );
     const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
     _ = try trust(arena, testing.io, store_path, try fixture.path(arena, "repo"), 1);
     const answer = try check(
@@ -651,17 +734,17 @@ test "workspace trust flags: process consent leaves existing store files and row
     try env.put(paths.STATE_ENV, state);
     var err: std.Io.Writer.Allocating = .init(arena);
     for ([_][]const []const u8{ &.{}, &.{""}, &.{"--host"} }) |invalid| {
-        const code = try run_in(arena, io, &env, .process, invalid, 1, &err.writer);
+        const code = try run_in(arena, io, &env, .process, invalid, .{}, 1, &err.writer);
         try testing.expectEqual(@as(u8, 2), code);
     }
     const missing = try fixture.path(arena, "missing");
-    try testing.expectEqual(1, try run_in(arena, io, &env, .process, &.{missing}, 1, &err.writer));
+    try testing.expectEqual(1, try run_in(arena, io, &env, .process, &.{missing}, .{}, 1, &err.writer));
     try testing.expect(std.mem.endsWith(
         u8,
         err.written(),
         "ymir-server --trust: the working-tree root is unavailable\n",
     ));
-    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, 1, &err.writer));
+    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, .{}, 1, &err.writer));
     try testing.expect((try check(arena, io, store_path, repo, .from_env(&env))).trusted);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store_path, .{}));
 
@@ -676,7 +759,7 @@ test "workspace trust flags: process consent leaves existing store files and row
         try snapshot.put(arena, try arena.dupe(u8, entry.name), data);
     }
     try testing.expect(snapshot.contains(STORE_FILE));
-    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, 3, &err.writer));
+    try testing.expectEqual(0, try run_in(arena, io, &env, .process, &.{sub}, .{}, 3, &err.writer));
     try testing.expect((try check(arena, io, store_path, repo, .from_env(&env))).trusted);
     entries = dir.iterate();
     while (try entries.next(io)) |entry| {
@@ -722,8 +805,8 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
             &.{ binary, flag },
             &.{ binary, flag, "" },
             &.{ binary, flag, peer },
-            &.{ binary, flag, "missing", "--state", state },
-            &.{ binary, flag, "file", "--state", state },
+            &.{ binary, flag, "missing", "--host", "--state", state },
+            &.{ binary, flag, "file", "--host", "--state", state },
         };
         for (cases, 0..) |argv, index| {
             const result = try std.process.run(arena, io, .{
@@ -744,10 +827,29 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
             try testing.expectEqualStrings(if (syntax) usage else reason, result.stderr);
         }
     }
-    try testing.expectError(
-        error.FileNotFound,
-        fixture.tmp.dir.access(io, "state/" ++ STORE_FILE, .{}),
-    );
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "state/" ++ STORE_FILE, .{}));
+    const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
+    _ = try trust(arena, io, store_path, try fixture.path(arena, "other"), 1);
+    const before = try fixture.tmp.dir.readFileAlloc(io, "state/" ++ STORE_FILE, arena, .limited(1024 * 1024));
+    for ([_][]const []const u8{
+        &.{ "unknown", "--state", state },
+        &.{ "--trust", "other", "--host", "--state", state },
+        &.{ "--host", "--state", state, "--bogus", "x" },
+        &.{ "--run", "--state", state, "--backend", "bogus" },
+    }) |suffix_args| {
+        const argv = try std.mem.concat(arena, []const u8, &.{ &.{ binary, "--trust-save", "repo" }, suffix_args });
+        const result = try std.process.run(arena, io, .{
+            .argv = argv,
+            .environ_map = &env,
+            .cwd = .{ .path = fixture.base },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+        });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+        try testing.expectEqualStrings(usage, result.stderr);
+        try testing.expectEqualStrings("", result.stdout);
+        const after = try fixture.tmp.dir.readFileAlloc(io, "state/" ++ STORE_FILE, arena, .limited(1024 * 1024));
+        try testing.expectEqualSlices(u8, before, after);
+    }
 }
 
 test "workspace trust flags: saved consent uses the command state folder" {
@@ -768,15 +870,15 @@ test "workspace trust flags: saved consent uses the command state folder" {
     const env_store = try fixture.path(arena, "state/" ++ STORE_FILE);
     const flag_store = try fixture.path(arena, "flagged/" ++ STORE_FILE);
 
-    const usage = try run_in(arena, testing.io, &env, .save, &.{}, 1, &err.writer);
+    const usage = try run_in(arena, testing.io, &env, .save, &.{}, .{}, 1, &err.writer);
     try testing.expectEqual(@as(u8, 2), usage);
     try testing.expectEqual(
         @as(u8, 2),
-        try run_in(arena, testing.io, &env, .save, &.{"--host"}, 1, &err.writer),
+        try run_in(arena, testing.io, &env, .save, &.{"--host"}, .{}, 1, &err.writer),
     );
     try testing.expectEqual(
         @as(u8, 2),
-        try run_in(arena, testing.io, &env, .save, &.{""}, 1, &err.writer),
+        try run_in(arena, testing.io, &env, .save, &.{""}, .{}, 1, &err.writer),
     );
     try testing.expectError(
         error.FileNotFound,
@@ -791,12 +893,13 @@ test "workspace trust flags: saved consent uses the command state folder" {
             &env,
             .save,
             &.{try fixture.path(arena, "repo/sub")},
+            .{},
             1,
             &err.writer,
         ),
     );
     try testing.expect((try check(arena, testing.io, env_store, repo, .{})).trusted);
-    try testing.expect(std.mem.find(u8, err.written(), repo) != null);
+    try testing.expect(std.mem.endsWith(u8, err.written(), try arena.print("ymir-server: trusted {s}\n", .{repo})));
 
     // The command's --state wins over YMIR_STATE_DIR.
     try testing.expectEqual(@as(u8, 0), try run_in(
@@ -804,7 +907,8 @@ test "workspace trust flags: saved consent uses the command state folder" {
         testing.io,
         &env,
         .save,
-        &.{ other, "--host", "--state", try fixture.path(arena, "flagged") },
+        &.{other},
+        .{ .state = try fixture.path(arena, "flagged") },
         1,
         &err.writer,
     ));
@@ -815,7 +919,7 @@ test "workspace trust flags: saved consent uses the command state folder" {
     const missing = try fixture.path(arena, "missing");
     try testing.expectEqual(
         @as(u8, 1),
-        try run_in(arena, testing.io, &env, .save, &.{missing}, 1, &err.writer),
+        try run_in(arena, testing.io, &env, .save, &.{missing}, .{}, 1, &err.writer),
     );
 }
 
