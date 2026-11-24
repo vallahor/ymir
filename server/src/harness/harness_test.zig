@@ -460,6 +460,44 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     try testing.expectEqualStrings(tools_module.INTERRUPTED, stopped.text);
 }
 
+test "harness agent tools: a wide grep gives the hit map as a tool and as a codemode text call" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const folder = try std.fs.path.join(arena, &.{ fixture.root, "w" });
+    try Io.Dir.cwd().createDirPath(io, folder);
+    var body: std.ArrayList(u8) = .empty;
+    for (0..30) |_| try body.appendSlice(arena, "hit\nzap\n");
+    for ([_][]const u8{ "a.txt", "b.txt" }) |name| try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ folder, name }),
+        .data = body.items,
+    });
+    const args = "{\"pattern\":\"hit|zap|qux\",\"path\":\"w\"}";
+    const head = "[hit map: the first 100 of 120 hit lines (limit) in 2 files, more than 40: " ++
+        "per file its hits, each enclosing definition with its lines and hit lines, the first 3 " ++
+        "hits. Every hit line: ";
+    const tool = agent_tools.of(&fixture.harness).run(
+        arena,
+        .{ .id = "1", .name = "grep", .args_json = args },
+        &fixture.no_stop,
+    );
+    const text = fixture.harness.run(arena, .grep, args, false, &fixture.no_stop, .script);
+    for ([_][]const u8{ tool.text, text.text }) |got| {
+        try testing.expectStringStartsWith(got, head);
+        const tail = "(read or grep it), or narrow the pattern or path]\n" ++
+            "w/a.txt: 60 hits\n  (no definition): ";
+        try testing.expect(std.mem.find(u8, got, tail) != null);
+        try testing.expect(std.mem.endsWith(u8, got, "w/b.txt: 40 hits\n  (no definition): " ++
+            "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 " ++
+            "31 32 33 34 35 36 37 38 39 40\n  1: hit\n  2: zap\n  3: hit\n"));
+    }
+    const structured = fixture.harness.run(arena, .grep, args, true, &fixture.no_stop, .script);
+    try testing.expect(std.mem.find(u8, structured.text, "[hit map") == null);
+}
+
 /// The user's answer to a hidden path's grant: allowed, as the runner's card line says it.
 const Granted = struct {
     asked: []const u8 = "",

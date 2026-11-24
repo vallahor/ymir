@@ -25,6 +25,7 @@ const rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
 const platform_paths = @import("../platform/paths.zig");
 const LibraryRoots = @import("library_roots.zig");
+const Spill = @import("spill.zig").Spill;
 pub const Stop = @import("../search/stop.zig");
 
 const Result = catalog.Result;
@@ -103,6 +104,9 @@ pub const Context = struct {
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an
     /// item written against the original file with `staged`.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
+    /// The call's spill files, for one call: a wide grep's hit map writes the whole list there;
+    /// null: grep keeps its list.
+    spill: ?*Spill = null,
 };
 
 /// The arguments of one call: a JSON object.
@@ -1558,6 +1562,18 @@ const NAV_TAG_HITS: u32 = 50;
 const TREE_FILES_MAX: u32 = 20;
 /// The context lines grep shows on each side of a match at most.
 const CONTEXT_MAX: u32 = 1000;
+/// A text grep (no expand, no context, not literal) with more than GREP_MAP_AT shown hit lines
+/// and a pattern of GREP_MAP_ALTS or more alternatives ("where do these words live") prints a
+/// hit map, not the list: per file its hit count, per enclosing definition its name, line
+/// range and hit lines, and its first GREP_MAP_FIRST hits. The list goes to a spill file. A
+/// one-pattern audit, a literal, list=true, a structured call, a call with no spill file and a
+/// map not under 3/4 of the list keep the list.
+const GREP_MAP_AT: u32 = 40;
+const GREP_MAP_ALTS: u32 = 3;
+/// Hit texts a map shows per file.
+const GREP_MAP_FIRST: u32 = 3;
+/// Bytes of a hit text the map shows.
+const GREP_MAP_TEXT: usize = 160;
 const NO_MATCHES = "No matches";
 const LITERAL_HINT = "literal=true searched these characters as text (| ( * \\ are not regex " ++
     "here): drop literal for a regex.";
@@ -1652,6 +1668,32 @@ const GrepRun = struct {
     left: u32 = 0,
     /// The shown match lines in files that a grammar reads.
     code_hits: u32 = 0,
+    /// The call may print a hit map: `map_hits` gathers the shown hits.
+    map: bool = false,
+    map_hits: std.ArrayList(MapHit) = .empty,
+
+    /// A shown hit for the map, with its innermost definition (the doc lines not counted).
+    fn add_map_hit(
+        run: *GrepRun,
+        path: []const u8,
+        line: u32,
+        text: []const u8,
+        entries: []const read_defs.Entry,
+    ) error{OutOfMemory}!void {
+        assert(run.map);
+        const trimmed = std.mem.trim(u8, text, " \t\r\n\x0b\x0c");
+        const shown = if (trimmed.len > GREP_MAP_TEXT)
+            try std.mem.concat(run.arena, u8, &.{ utf8_prefix(trimmed, GREP_MAP_TEXT), "…" })
+        else
+            try run.arena.dupe(u8, trimmed);
+        var hit: MapHit = .{ .path = path, .line = line, .text = shown };
+        if (read_defs.innermost(entries, line, false)) |entry| {
+            hit.name = try run.arena.dupe(u8, entry.name);
+            hit.first = entry.first;
+            hit.last = entry.last;
+        }
+        try run.map_hits.append(run.arena, hit);
+    }
 
     /// The definitions of `file`: from its tree while the budget lasts, else guessed from lines.
     fn defs_of(
@@ -1700,6 +1742,7 @@ const GrepRun = struct {
                 .kind = .of(role),
             });
             if (file.grammar) run.code_hits += 1;
+            if (run.map) try run.add_map_hit(file.shown, line, text, entries);
         }
     }
 
@@ -1773,6 +1816,15 @@ const GrepRun = struct {
                     .suffix = suffix,
                 });
                 if (context) continue;
+                if (run.map) {
+                    if (!defs_read) {
+                        defs_read = true;
+                        defs = try run.defs_of(scratch, file);
+                    }
+                    const entries: []const read_defs.Entry =
+                        if (defs) |found| found.entries else &.{};
+                    try run.add_map_hit(file.shown, line, file.lines[index], entries);
+                }
                 if (run.form == .body) {
                     if (!defs_read) {
                         defs_read = true;
@@ -1826,6 +1878,123 @@ const GrepRun = struct {
         );
     }
 };
+
+/// A shown hit of a grep that may print a hit map. `name` "": outside every definition.
+const MapHit = struct {
+    path: []const u8,
+    line: u32,
+    name: []const u8 = "",
+    first: u32 = 0,
+    last: u32 = 0,
+    /// The line without its outer blanks, cut at GREP_MAP_TEXT bytes with a last "…".
+    text: []const u8,
+};
+
+/// The top-level alternatives of a regex: the `|` outside `[]`, `()` and escapes, plus one.
+fn grep_alternatives(pattern: []const u8) u32 {
+    var count: u32 = 1;
+    var depth: u32 = 0;
+    var class = false;
+    var index: usize = 0;
+    while (index < pattern.len) : (index += 1) {
+        const byte = pattern[index];
+        if (byte == '\\') {
+            index += 1;
+        } else if (class) {
+            if (byte == ']') class = false;
+        } else switch (byte) {
+            '[' => class = true,
+            '(' => depth += 1,
+            ')' => depth -|= 1,
+            '|' => if (depth == 0) {
+                count += 1;
+            },
+            else => {},
+        }
+    }
+    return count;
+}
+
+/// The hit map of `hits` instead of the list `list`, which goes to a spill file; null when the
+/// call keeps its list: GREP_MAP_AT hits or fewer, no spill file, or a map not under 3/4 of
+/// the list. `total`: all hit lines, shown or not.
+fn hit_map(
+    arena: std.mem.Allocator,
+    io: Io,
+    spill: *Spill,
+    hits: []const MapHit,
+    total: u64,
+    list: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (hits.len <= GREP_MAP_AT) return null;
+    const hits_file = (try spill.write(arena, "grep-hits", list)) orelse return null;
+    var files: u32 = 0;
+    for (hits, 0..) |hit, index| {
+        if (index == 0 or !std.mem.eql(u8, hits[index - 1].path, hit.path)) files += 1;
+    }
+    var out: Io.Writer.Allocating = .init(arena);
+    write_hit_map(&out.writer, hits, total, files, hits_file) catch return error.OutOfMemory;
+    const map = out.written();
+    if (map.len * 4 >= list.len * 3) {
+        Io.Dir.cwd().deleteFile(io, hits_file) catch |err|
+            std.log.debug("grep hit map: {s}: {t}", .{ hits_file, err });
+        return null;
+    }
+    return map;
+}
+
+fn write_hit_map(
+    w: *Io.Writer,
+    hits: []const MapHit,
+    total: u64,
+    files: u32,
+    hits_file: []const u8,
+) Io.Writer.Error!void {
+    try w.writeAll("[hit map: ");
+    if (total > hits.len) {
+        try w.print("the first {d} of {d} hit lines (limit) in {d} files", .{
+            hits.len,
+            total,
+            files,
+        });
+    } else try w.print("{d} hit lines in {d} files", .{ hits.len, files });
+    try w.print(", more than {d}: per file its hits, each enclosing definition with its lines " ++
+        "and hit lines, the first {d} hits. Every hit line: {s} (read or grep it), or narrow " ++
+        "the pattern or path]\n", .{ GREP_MAP_AT, GREP_MAP_FIRST, hits_file });
+    var start: usize = 0;
+    while (start < hits.len) {
+        var end = start + 1;
+        while (end < hits.len and std.mem.eql(u8, hits[end].path, hits[start].path)) end += 1;
+        const group = hits[start..end];
+        try w.print("{s}: {d} hit{s}\n", .{
+            group[0].path,
+            group.len,
+            if (group.len == 1) "" else "s",
+        });
+        // Each definition once, in the order of its first hit, with all its hit lines.
+        for (group, 0..) |hit, index| {
+            const seen = for (group[0..index]) |before| {
+                if (same_definition(before, hit)) break true;
+            } else false;
+            if (seen) continue;
+            if (hit.name.len == 0) {
+                try w.writeAll("  (no definition):");
+            } else try w.print("  {s} {d}-{d}:", .{ hit.name, hit.first, hit.last });
+            for (group[index..]) |other| {
+                if (same_definition(other, hit)) try w.print(" {d}", .{other.line});
+            }
+            try w.writeByte('\n');
+        }
+        for (group[0..@min(group.len, GREP_MAP_FIRST)]) |hit| {
+            try w.print("  {d}: {s}\n", .{ hit.line, hit.text });
+        }
+        start = end;
+    }
+}
+
+fn same_definition(a: MapHit, b: MapHit) bool {
+    return a.first == b.first and std.mem.eql(u8, a.name, b.name);
+}
 
 /// The byte column of the match on line `index` (from 0).
 fn matched_column(matches: []const Match, index: usize) u32 {
@@ -2004,6 +2173,9 @@ pub fn grep(
         .context_lines = context_lines,
         .limit = limit,
         .column = context.grep_column,
+        .map = context.spill != null and !structured and !args.boolean("literal") and
+            !args.boolean("list") and context_lines == 0 and
+            (form == .model or form == .plain) and grep_alternatives(pattern) >= GREP_MAP_ALTS,
     };
     for (files) |file| {
         search.stop.check() catch |err| return stopped(arena, "grep", err);
@@ -2102,10 +2274,16 @@ pub fn grep(
             }
         },
     }
-    if (truncated) w.print(
-        "note: the search stopped at {d} files\n",
-        .{WALK_FILES_MAX},
-    ) catch return error.OutOfMemory;
+    var text: []const u8 = out.written();
+    if (run.map) {
+        const hits = run.map_hits.items;
+        const map = try hit_map(arena, context.io, context.spill.?, hits, run.total, text);
+        if (map) |shown| text = shown;
+    }
+    if (truncated) text = try arena.print(
+        "{s}note: the search stopped at {d} files\n",
+        .{ text, WALK_FILES_MAX },
+    );
     var details: []const u8 = "";
     if (structured) {
         const shown_all = switch (form) {
@@ -2129,7 +2307,7 @@ pub fn grep(
             ) catch return error.OutOfMemory;
     }
     return .{
-        .text = out.written(),
+        .text = text,
         .details_json = details,
         .outline_read = structured and form != .body and run.items.items.len > 0,
     };
@@ -3926,4 +4104,98 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
     try testing.expectEqualStrings("summary: 1 file in 1 folder\n\"src/\"[1]: a.zig\n", found.text);
     const listed = try fixture.call(ls, "{}", false);
     try testing.expectEqualStrings("dirs[2]: .hidden,src\nfiles[1]: README.md\n", listed.text);
+}
+
+test "harness files: a wide grep prints a hit map and spills its list" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var body: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{ "a", "b" }) |name| {
+        try body.print(arena, "def {s}():\n", .{name});
+        for (0..10) |_| try body.appendSlice(arena, "    x = hit + 1\n");
+    }
+    for ([_][]const u8{ "w/a.py", "w/b.py", "w/c.py" }) |path| try fixture.put(path, body.items);
+    try fixture.put("w/n.txt", "hit\nzap\n");
+    const spill_dir = try std.fs.path.join(arena, &.{ fixture.context.root, "out" });
+    var spill: Spill = .{ .io = testing.io, .dir = spill_dir, .run = 1 };
+    const wide = [_][]const u8{
+        \\{"pattern":"hit|zap|qux","path":"w"}
+        ,
+        \\{"pattern":"hit|zap|qux","path":"w","expand":"none"}
+        ,
+    };
+    for (wide, 1..) |args, number| {
+        fixture.context.spill = &spill;
+        const got = try fixture.search(grep, args, false);
+        fixture.context.spill = null;
+        const list = try fixture.search(grep, args, false);
+        try testing.expect(!got.failed);
+        const hits_file = try arena.print("{s}{c}grep-hits-1-{d}.log", .{
+            spill_dir,
+            std.fs.path.sep,
+            number,
+        });
+        try testing.expectEqualStrings(try arena.print(
+            "[hit map: 62 hit lines in 4 files, more than 40: per file its hits, each enclosing " ++
+                "definition with its lines and hit lines, the first 3 hits. Every hit line: {s} " ++
+                "(read or grep it), or narrow the pattern or path]\n" ++
+                "w/a.py: 20 hits\n  a 1-11: 2 3 4 5 6 7 8 9 10 11\n" ++
+                "  b 12-22: 13 14 15 16 17 18 19 20 21 22\n" ++
+                "  2: x = hit + 1\n  3: x = hit + 1\n  4: x = hit + 1\n" ++
+                "w/b.py: 20 hits\n  a 1-11: 2 3 4 5 6 7 8 9 10 11\n" ++
+                "  b 12-22: 13 14 15 16 17 18 19 20 21 22\n" ++
+                "  2: x = hit + 1\n  3: x = hit + 1\n  4: x = hit + 1\n" ++
+                "w/c.py: 20 hits\n  a 1-11: 2 3 4 5 6 7 8 9 10 11\n" ++
+                "  b 12-22: 13 14 15 16 17 18 19 20 21 22\n" ++
+                "  2: x = hit + 1\n  3: x = hit + 1\n  4: x = hit + 1\n" ++
+                "w/n.txt: 2 hits\n  (no definition): 1 2\n  1: hit\n  2: zap\n",
+            .{hits_file},
+        ), got.text);
+        const whole =
+            try Io.Dir.cwd().readFileAlloc(testing.io, hits_file, arena, .limited(1 << 20));
+        try testing.expectEqualStrings(list.text, whole);
+        try testing.expectEqual(60, std.mem.count(u8, whole, "hit + 1"));
+        try testing.expect(std.mem.find(u8, whole, "zap") != null);
+    }
+    // Narrow, one pattern, literal, list=true, structured: the list, as with no spill file, and
+    // no new spill file.
+    const keep = [_][]const u8{
+        \\{"pattern":"hit|zap|qux","path":"w/n.txt"}
+        ,
+        \\{"pattern":"hit","path":"w","expand":"none"}
+        ,
+        \\{"pattern":"hit|zap|qux","path":"w","literal":true}
+        ,
+        \\{"pattern":"hit|zap|qux","path":"w","list":true,"expand":"none"}
+        ,
+    };
+    for (keep) |args| {
+        fixture.context.spill = &spill;
+        const got = try fixture.search(grep, args, false);
+        fixture.context.spill = null;
+        const list = try fixture.search(grep, args, false);
+        try testing.expect(!got.failed);
+        try testing.expect(std.mem.find(u8, got.text, "[hit map") == null);
+        try testing.expectEqualStrings(list.text, got.text);
+    }
+    fixture.context.spill = &spill;
+    const structured = try fixture.search(grep, wide[0], true);
+    try testing.expect(std.mem.find(u8, structured.text, "[hit map") == null);
+    try testing.expectEqual(2, spill.number.load(.monotonic));
+    // No spill file: the list with all 60 hits.
+    fixture.context.spill = null;
+    const no_spill = try fixture.search(grep, wide[0], false);
+    try testing.expect(std.mem.find(u8, no_spill.text, "[hit map") == null);
+    try testing.expectEqual(60, std.mem.count(u8, no_spill.text, "hit + 1"));
+    const cases = [_]struct { pattern: []const u8, count: u32 }{
+        .{ .pattern = "a|b|c", .count = 3 },
+        .{ .pattern = "Usage\\{|usage = \\{", .count = 2 },
+        .{ .pattern = "(a|b)|c", .count = 2 },
+        .{ .pattern = "[|]x", .count = 1 },
+        .{ .pattern = "a\\|b", .count = 1 },
+        .{ .pattern = "word", .count = 1 },
+    };
+    for (cases) |case| try testing.expectEqual(case.count, grep_alternatives(case.pattern));
 }
