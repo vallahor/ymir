@@ -186,9 +186,6 @@ pub const Options = struct {
     root: []const u8 = "",
     /// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.
     notes: bool = true,
-    /// Set once a result said that its script rewrote existing files whole: the note comes
-    /// once per session. Null: no note.
-    rewrite_noted: ?*std.atomic.Value(bool) = null,
     /// The session's stored values. Null keeps values only for this script.
     session_store: ?*SessionStore = null,
     /// The session's allocator; required with session_store.
@@ -1953,22 +1950,6 @@ fn with_lines(
     if (lines.len == 0) return text;
     const joined = try std.mem.join(arena, "\n", lines);
     return std.mem.concat(arena, u8, &.{ std.mem.trimEnd(u8, text, "\n"), "\n", joined });
-}
-
-/// `text` with the rewrite note when the script's writes replaced 2 or more existing files
-/// whole: once per session (Options.rewrite_noted).
-fn rewrite_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
-    const noted = runner.options.rewrite_noted orelse return text;
-    const t = if (runner.trace) |*t| t else return text;
-    const n = try t.overwritten(runner.arena);
-    if (n < 2 or noted.swap(true, .acq_rel)) return text;
-    return runner.arena.print(
-        "{s}\n\nnote: this script rewrote {d} existing files whole. For one change in many " ++
-            "files, replace_all{{find=..., with=..., glob={{\"src/**/*.c\",\"docs/**/*.md\"}}, " ++
-            "regex=true, expect=N}} finds them, checks the count and writes only the changed " ++
-            "ones; a moved folder: git mv first.",
-        .{ text, n },
-    );
 }
 
 /// Keeps the explore block of the request's first grep or scout for the end of the run, once
@@ -4268,7 +4249,6 @@ fn report(runner: *Runner, end: engine.End, source: []const u8) Allocator.Error!
     if (runner.trace) |*t| try part(&w, arena, "", try t.text(arena, ending));
     var text: []const u8 = if (w.items.len == 0) "(no output)" else w.items;
     text = try mail_note(runner, text);
-    text = try rewrite_note(runner, text);
     text = try report_note(runner, text);
     text = try with_lines(arena, text, runner.navs.items);
     text = try with_lines(arena, text, runner.hints.items);

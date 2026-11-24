@@ -2457,40 +2457,18 @@ const AllThere = struct {
     }
 };
 
-test "codemode notes: a script that rewrote 2 existing files whole gets the replace_all note once per session" {
+test "codemode notes: a script that rewrote 2 existing files whole gets no note" {
     var r: Run = .init();
     defer r.deinit();
     var all: AllThere = .{};
-    var noted: std.atomic.Value(bool) = .init(false);
     var o = r.opts();
     o.files = all.files();
-    o.rewrite_noted = &noted;
-    // One existing file, written twice: no note.
-    try r.go(
-        \\tools.write{path='a.txt', content='1'}
-        \\tools.write{path='a.txt', content='2'}
-    , o);
-    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
-    // A file outside the workspace does not count.
-    try r.go(
-        \\tools.write{path='a.txt', content='3'}
-        \\tools.write{path='/elsewhere/b.txt', content='3'}
-    , o);
-    try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
     try r.go(
         \\tools.write{path='a.txt', content='4'}
         \\tools.write{path='b.txt', content='4'}
     , o);
-    try testing.expect(std.mem.endsWith(u8, r.result.text,
-        \\
-        \\
-        \\note: this script rewrote 2 existing files whole. For one change in many files, replace_all{find=..., with=..., glob={"src/**/*.c","docs/**/*.md"}, regex=true, expect=N} finds them, checks the count and writes only the changed ones; a moved folder: git mv first.
-    ));
-    // Once per session.
-    try r.go(
-        \\tools.write{path='a.txt', content='5'}
-        \\tools.write{path='b.txt', content='5'}
-    , o);
+    // The result ends with the trace: no replace_all note follows it.
+    try testing.expect(std.mem.endsWith(u8, r.result.text, "verified: none in this run"));
     try testing.expect(std.mem.find(u8, r.result.text, "note: this script rewrote") == null);
 }
 

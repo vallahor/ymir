@@ -358,20 +358,6 @@ pub fn call_end(t: *Trace, arena: Allocator, index: u32, failed: bool) Allocator
     op.changed = op.created or op.deleted or !std.mem.eql(u8, content, op.before);
 }
 
-/// How many files of the workspace the script's own writes found there and replaced whole,
-/// each file once. A write a helper made does not count.
-pub fn overwritten(t: *const Trace, arena: Allocator) Allocator.Error!u32 {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    for (t.ops.items) |op| {
-        if (!op.done or op.failed or !op.had) continue;
-        if (!std.mem.startsWith(u8, op.label, "write ")) continue;
-        // A file outside the workspace is shown with its whole path.
-        if (std.fs.path.isAbsolute(op.shown) or std.mem.startsWith(u8, op.shown, "..")) continue;
-        try seen.put(arena, op.shown, {});
-    }
-    return seen.count();
-}
-
 /// Call `index` failed as its expect="fail" or "any" asked.
 pub fn expected(t: *Trace, index: u32) void {
     t.ops.items[index].failed = true;
