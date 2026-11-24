@@ -1302,6 +1302,23 @@ test "session catalog: rooted Scout handles use the receiver's current read poli
     }, policy_roots), false);
     try testing.expect(try gate.allows_read(arena, library));
     try testing.expectEqualStrings("", try gate.scout_read_refusal(arena, native_file));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/lib/nested/visible.zig",
+        .data = "// public marker\n",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = relative_file, .data = "// private marker\n" });
+    const native_discovery = try std.json.Stringify.valueAlloc(arena, .{
+        .paths = .{library},
+        .view = "full",
+        .queries = .{.{ .id = "hits", .op = "occurrences", .pattern = "marker" }},
+    }, .{});
+    const discovered = try receiver.call(arena, native_discovery, false);
+    try testing.expect(!discovered.failed);
+    try testing.expect(std.mem.find(u8, discovered.text, "public marker") != null);
+    try testing.expect(std.mem.find(u8, discovered.text, "private marker") == null);
+    try testing.expect(std.mem.find(u8, discovered.text, "private.zig") == null);
+    try testing.expect(std.mem.find(u8, discovered.text, "public:") == null);
+
     const blocked_expansion = try receiver.call(arena, native_expand, false);
     try testing.expect(blocked_expansion.failed);
     try testing.expectEqualStrings(

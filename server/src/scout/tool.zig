@@ -65,7 +65,7 @@ pub const Scout = struct {
     /// The language server's references; null: syntax answers.
     semantic: ?query.Semantic = null,
     read_scope: ?tree_module.ReadScope = null,
-    library_roots: ?*@import("../harness/library_roots.zig") = null,
+    library_roots: ?*LibraryRoots = null,
 
     fn access_tree(scout: *const Scout) tree_module.Tree {
         var tree = scout.tree;
@@ -113,14 +113,15 @@ pub const Scout = struct {
             access.base.read_scope = roots.scope orelse
                 return dispatch_failure(arena, &dispatch, LIBRARY_RECALL_NEEDS_SCOPE);
             for (retained) |root| try add_library_root(arena, &dispatch, root);
-        } else if (dispatch.used.items.len > 0) {
+        } else if (dispatch.used.items.len > 0 or dispatch.native_library) {
             access.base.read_scope = dispatch.scope orelse access.base.read_scope;
         }
         if (!try access.pin_libraries(arena, dispatch.used.items)) {
             return dispatch_failure(arena, &dispatch, "scout library root unavailable");
         }
         try access.pin_request(arena, request);
-        const context = scout.followup_context(access.view(), dispatch.used.items);
+        var context = scout.followup_context(access.view(), dispatch.used.items);
+        if (dispatch.native_library) context.semantic = null;
         const outcome = if (query.get(request, "investigation_id") != null or
             query.get(request, "run") != null)
             try followup.investigate(&context, arena, request)

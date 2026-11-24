@@ -1,6 +1,7 @@
 //! Discover read-only library folders and resolve their logical tool paths.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const paths = @import("../platform/paths.zig");
@@ -1156,6 +1157,8 @@ pub const Dispatch = struct {
     request: std.json.Value,
     used: std.ArrayList(Root) = .empty,
     scope: ?ReadScope = null,
+    /// A native Scout path needs library policy but keeps its native display.
+    native_library: bool = false,
     problems: []const u8 = "",
     result: ?catalog.Result = null,
 
@@ -1191,15 +1194,15 @@ pub fn prepare(
             return dispatch;
         }
     };
-    var values: std.ArrayList(*std.json.Value) = .empty;
-    if (path) |value| if (value.* == .string and split(value.string) != null) {
-        try values.append(arena, value);
+    var buffer: [ARG_PATHS_MAX + 1]*std.json.Value = undefined;
+    var values = std.ArrayList(*std.json.Value).initBuffer(&buffer);
+    if (path) |value| if (dispatch_path(value.*, use)) {
+        values.appendAssumeCapacity(value);
     };
     if (use == .scout) if (many) |array| {
         if (array.* == .array and array.array.items.len <= ARG_PATHS_MAX) {
             for (array.array.items) |*value| {
-                if (value.* == .string and split(value.string) != null)
-                    try values.append(arena, value);
+                if (dispatch_path(value.*, use)) values.appendAssumeCapacity(value);
             }
         }
     };
@@ -1207,6 +1210,12 @@ pub fn prepare(
     const state = try roots.snapshot(arena);
     dispatch.scope = state.scope;
     for (values.items) |value| {
+        if (use == .scout and std.fs.path.isAbsolute(value.string)) {
+            if (try overlaps_library(arena, state.list, value.string)) {
+                dispatch.native_library = true;
+            }
+            continue;
+        }
         const resolved = try state.resolve_path(
             arena,
             value.string,
@@ -1229,6 +1238,37 @@ pub fn prepare(
         }
     }.before);
     return dispatch;
+}
+
+fn dispatch_path(value: std.json.Value, use: Use) bool {
+    if (value != .string) return false;
+    if (split(value.string) != null) return true;
+    return use == .scout and std.fs.path.isAbsolute(value.string);
+}
+
+fn overlaps_library(
+    arena: Allocator,
+    library: []const Root,
+    raw: []const u8,
+) Allocator.Error!bool {
+    const full = try std.fs.path.resolve(arena, &.{raw});
+    for (library) |root| {
+        // A walk from an ancestor can also reach files under the library root.
+        if (native_under(root.path, full) or native_under(full, root.path)) return true;
+    }
+    return false;
+}
+
+fn native_under(parent: []const u8, child: []const u8) bool {
+    if (parent.len == 0 or child.len < parent.len) return false;
+    const prefix = child[0..parent.len];
+    const matches = if (builtin.os.tag == .windows)
+        std.ascii.eqlIgnoreCase(parent, prefix)
+    else
+        eql(parent, prefix);
+    if (!matches) return false;
+    return child.len == parent.len or std.fs.path.isSep(parent[parent.len - 1]) or
+        std.fs.path.isSep(child[parent.len]);
 }
 
 fn translate(
