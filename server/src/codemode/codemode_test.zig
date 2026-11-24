@@ -1418,6 +1418,12 @@ test "codemode: replace_all finds, reads raw and writes through the catalog; rea
         "write {\"path\":\"a.txt\",\"content\":\"new x\\n\"}",
         r.fake.calls.items[2],
     );
+    try r.go("text(select(2, pcall(replace_all, {expect='1'})))", r.opts());
+    try testing.expectEqualStrings(
+        "replace_all: expect is \"ok\", \"fail\" or \"any\", not \"1\"",
+        r.result.text,
+    );
+    try testing.expectEqual(4, r.fake.calls.items.len);
     // A helper error raises; the bad table names the usage.
     try r.go("edit_files{paths={'a.txt'}}", r.opts());
     try testing.expect(r.result.failed);

@@ -1308,7 +1308,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const top = runner.helper_depth == 0;
     var form: CallForm = .{};
     const enabled = runner.options.outcome.contains(.expect);
-    const given = if (enabled) try entry_expect(ev, name, args, &form) else args;
+    const given = if (enabled) try entry_expect(ev, name, helper, args, &form) else args;
     var index: ?u32 = null;
     const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
     if (traced) {
@@ -1346,6 +1346,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
 fn entry_expect(
     ev: *Eval,
     name: []const u8,
+    helper: ?helpers.Helper,
     args: []const Value,
     form: *CallForm,
 ) LuaFailure![]const Value {
@@ -1357,10 +1358,11 @@ fn entry_expect(
     if (e.kind == .string) {
         const text = value.as_str(&ev.o, e);
         form.expect = std.meta.stringToEnum(Expect, text) orelse {
-            return eval.throw_at_caller(ev, try ev.arena.print(
+            const msg = try ev.arena.print(
                 "{s}: expect is \"ok\", \"fail\" or \"any\", not \"{s}\"",
                 .{ name, text },
-            ));
+            );
+            return if (helper == .replace_all) eval.throw(ev, msg) else eval.throw_at_caller(ev, msg);
         };
         form.explicit = true;
     }
