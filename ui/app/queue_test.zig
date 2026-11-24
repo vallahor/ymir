@@ -117,8 +117,10 @@ const Screen = struct {
     // B has no pending work, so open reads A and drops B's subscription.
     fn reopen_a(s: *Screen, items: []const u8) !void {
         // This peer implements the snapshot and session read, not the optional listings.
-        for ([_]wire.Method{ .@"queue/list", .@"settings/read", .@"workers/list" }) |method|
-            s.client.served.remove(method);
+        s.client.served.remove(.@"queue/list");
+        s.client.served.remove(.@"settings/read");
+        s.client.served.remove(.@"workers/list");
+        s.client.served.remove(.@"model/list");
         const session = "{\"id\":\"s_1\",\"status\":\"idle\",\"last_seq\":10}";
         try s.reply(0, try s.arena.allocator().print("{s}{s}{s}", .{
             "\"result\":{\"last_seq\":10,\"snapshot\":{\"snapshot_seq\":10,\"session\":" ++
