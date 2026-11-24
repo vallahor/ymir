@@ -28,6 +28,11 @@ const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
 /// The bash tool's text when the machine has no bash (Windows without Git Bash).
 pub const NO_BASH = "no bash on this machine; use tools.pwsh";
 const KILL_REASON = "the call asked to kill the job";
+pub const Presentation = enum { direct, script };
+
+const INHERITED_SANDBOX_NOTICE =
+    "ymir: no OS sandbox here (already inside a sandbox (its rules apply)): " ++
+    "bash runs with the user's rights; the hard locks and the mode still apply.\n";
 
 /// The word of each end state in a job read (bash job=ID) and its status read: the words the
 /// model reads (running, ended, timeout, cancelled). The state stays an enum inside.
@@ -249,6 +254,7 @@ fn ended(
     job: ?u32,
     structured: bool,
     base: []const u8,
+    presentation: Presentation,
 ) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) {
@@ -273,7 +279,21 @@ fn ended(
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     // A job's output is one file in write order, with no folder it ended in.
     const cwd = if (job == null) ended_in(finished.cwd, base) else null;
-    write_text(writer, preview, result, exit, finished.ms, job, cwd) catch return error.OutOfMemory;
+    var shown = preview;
+    if (finished.inherited_sandbox) {
+        const separator = if (finished.err.total > 0) "" else if (shown.text.len == 0 or
+            std.mem.endsWith(u8, shown.text, "\n")) "[stderr]\n" else "\n[stderr]\n";
+        shown.text = try std.mem.concat(arena, u8, &.{
+            shown.text, separator, INHERITED_SANDBOX_NOTICE,
+        });
+    }
+    write_text(writer, shown, result, exit, finished.ms, job, cwd) catch return error.OutOfMemory;
+    if (result.state == .passed and finished.inherited_sandbox and presentation == .direct) {
+        writer.writeAll("[exit 0 · ") catch return error.OutOfMemory;
+        write_time(writer, finished.ms) catch return error.OutOfMemory;
+        if (cwd) |dir| writer.print(" · ended in {s}", .{dir}) catch return error.OutOfMemory;
+        writer.writeAll("]\n") catch return error.OutOfMemory;
+    }
     var details: []const u8 = "";
     if (structured) {
         var job_buffer: [16]u8 = undefined;
@@ -366,6 +386,7 @@ pub fn run(
     args: Args,
     structured: bool,
     stop: *const std.atomic.Value(bool),
+    presentation: Presentation,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
     if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
@@ -417,7 +438,18 @@ pub fn run(
     }
     if (!shells.wait(id, stop, null, true)) return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
-    return ended(arena, spill, "out", finished, timeout_s, "", null, structured, shells.root);
+    return ended(
+        arena,
+        spill,
+        "out",
+        finished,
+        timeout_s,
+        "",
+        null,
+        structured,
+        shells.root,
+        presentation,
+    );
 }
 
 /// A user's shell line (`command/exec`) that ended, as its item keeps it.
@@ -439,7 +471,18 @@ pub fn user_end(
     timeout_s: u32,
     base: []const u8,
 ) error{OutOfMemory}!UserEnd {
-    const result = try ended(arena, spill, "user", finished, timeout_s, "", null, false, base);
+    const result = try ended(
+        arena,
+        spill,
+        "user",
+        finished,
+        timeout_s,
+        "",
+        null,
+        false,
+        base,
+        .direct,
+    );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
 }
@@ -474,6 +517,7 @@ fn run_job(
             number,
             structured,
             shells.root,
+            .script,
         );
     }
     const peek = try shells.peek(id, arena);

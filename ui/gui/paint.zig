@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const popup_shadow = @import("popup_shadow.zig");
+const toast_shadow = @import("toast_shadow.zig");
 const ymui = @import("ymui");
 const font = @import("font.zig");
 const raster = @import("raster.zig");
@@ -98,6 +99,13 @@ fn label_baseline(box: Rect, density: f32, sized: font.Sized) i32 {
         @floor(y + (height + sized.cap) / 2 + 0.01)
     else
         @round(y + @max(0, @round((height - sized.line) / 2)) + sized.ascent);
+    return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
+}
+
+/// Use the reference's baseline formula with the lowercase band and the nearest device row.
+fn input_baseline(y: f32, height: f32, density: f32, sized: font.Sized) i32 {
+    if (sized.x_height <= 0) return label_baseline(.{ .y = y, .height = height }, density, sized);
+    const baseline = @round((y + height / 2) * density + sized.x_height / 2);
     return @intFromFloat(std.math.clamp(baseline, -COORDINATE_MAX, COORDINATE_MAX));
 }
 
@@ -580,7 +588,7 @@ pub fn Painter(comptime Backend: type) type {
                     for (span.first..@as(usize, span.first) + span.count) |k| {
                         const rgba = layers.COLORS[k];
                         const cp = layers.FIRST + @as(u21, @intCast(k));
-                        try p.icon_layer(command.box, .files, cp, px, 0, 0, .{
+                        try p.icon_layer(command.box, .files, cp, px, .{}, 0, .{
                             .r = @truncate(rgba >> 24),
                             .g = @truncate(rgba >> 16),
                             .b = @truncate(rgba >> 8),
@@ -592,9 +600,22 @@ pub fn Painter(comptime Backend: type) type {
                         const small = fonts.sized(.small, scale);
                         break :bias @max(0, small.cap - small.x_height) / 4;
                     } else 0;
+                    var alignment: IconAlignment = .{ .bias = bias };
+                    if (payload.ink_slot) |ink| {
+                        const kind = ink.kind orelse ymui.metrics.LabelType{ .role = role };
+                        const sized = fonts.label_font(kind, p.scale.ui, p.scale.density);
+                        const slot: Rect = .{
+                            .y = command.box.y + ink.offset_y,
+                            .height = ink.height,
+                        };
+                        const pixel_y = label_baseline(slot, p.scale.density, sized);
+                        const base: f32 = @floatFromInt(pixel_y);
+                        // Match the reference's middle between the capital and lowercase bands.
+                        alignment.middle = base - (sized.cap + sized.x_height) / 4;
+                    }
                     const cp = @import("icon.zig").codepoint(item.icon);
                     const turn = turn_of(item.rotation);
-                    try p.icon_layer(command.box, .lucide, cp, px, bias, turn, payload.color);
+                    try p.icon_layer(command.box, .lucide, cp, px, alignment, turn, payload.color);
                 }
                 return;
             };
@@ -602,7 +623,10 @@ pub fn Painter(comptime Backend: type) type {
                 .role = role,
                 .style = if (data) |item| item.type_style else .normal,
             }, p.scale.ui, p.scale.density);
-            const baseline = label_baseline(command.box, p.scale.density, sized);
+            const baseline = if (payload.ink_slot) |ink|
+                input_baseline(command.box.y + ink.offset_y, ink.height, p.scale.density, sized)
+            else
+                label_baseline(command.box, p.scale.density, sized);
             // Glyphs past the clip's right edge do not show: the run stops there.
             const clip_right: i32 = if (p.depth > 0)
                 p.clips[p.depth - 1].x + p.clips[p.depth - 1].width
@@ -645,13 +669,15 @@ pub fn Painter(comptime Backend: type) type {
             }
         }
 
+        const IconAlignment = struct { bias: f32 = 0, middle: ?f32 = null };
+
         fn icon_layer(
             p: *P,
             slot: Rect,
             face: font.IconFace,
             codepoint: u21,
             px: u16,
-            bias: f32,
+            alignment: IconAlignment,
             /// Of font.TURN_STEPS, clockwise; only a thin icon turns.
             turn: u5,
             color: Rgba,
@@ -672,7 +698,10 @@ pub fn Painter(comptime Backend: type) type {
             if (entry.area.is_empty()) return;
             const middle = (slot.y + slot.height / 2) * density;
             const y = switch (face) {
-                .lucide => @floor(middle + entry.ink_center + bias + 0.01),
+                .lucide => if (alignment.middle) |target|
+                    @round(target + entry.ink_center)
+                else
+                    @floor(middle + entry.ink_center + alignment.bias + 0.01),
                 .files => @round(middle - em / 2),
             };
             const origin: i32 = @intFromFloat(std.math.clamp(y, -COORDINATE_MAX, COORDINATE_MAX));
@@ -817,7 +846,7 @@ pub fn Painter(comptime Backend: type) type {
             if (clip.is_empty()) return;
 
             // Emit disjoint runs of equal coverage through the normal fill and replay paths.
-            const alpha: f32 = if (hill.hot) 12 else 6;
+            const alpha: f32 = @floatFromInt(hill.color.a);
             const right = clip.x + clip.width;
             var y = clip.y;
             while (y < clip.y + clip.height) : (y += 1) {
@@ -832,12 +861,16 @@ pub fn Painter(comptime Backend: type) type {
                     const next: u8 = if (x == right) 0 else @intFromFloat(@round(alpha *
                         hill_coverage(px, y_top, y_base, hill.scale * density)));
                     if (next == ink) continue;
-                    if (ink != 0) try p.backend.fill(.{
-                        .x = first,
-                        .y = y,
-                        .width = x - first,
-                        .height = 1,
-                    }, .{ .r = 255, .g = 255, .b = 255, .a = ink });
+                    if (ink != 0) {
+                        var color = hill.color;
+                        color.a = ink;
+                        try p.backend.fill(.{
+                            .x = first,
+                            .y = y,
+                            .width = x - first,
+                            .height = 1,
+                        }, color);
+                    }
                     ink = next;
                     first = x;
                 }
@@ -884,7 +917,18 @@ pub fn Painter(comptime Backend: type) type {
                 .color => return, // Clay can emit a custom color with no drawing operation.
                 .composer_hill => |hill| return p.composer_hill(item.box, hill),
                 .shimmer => |shine| shine.bands(item.box, &storage),
-                .popup_shadow => |shadow| popup_shadow.bands(item.box, shadow, &storage),
+                .popup_shadow => |shadow| blk: {
+                    if (item.z == ymui.layer.Layer.toast.z()) {
+                        if (@hasDecl(Backend, "shadow")) {
+                            const density = p.scale.density;
+                            const box = pixel_rect(item.box, density);
+                            if (toast_shadow.Shape.from(box, shadow, density)) |geometry|
+                                try p.backend.shadow(geometry, geometry.bounds(), shadow.color);
+                        }
+                        return;
+                    }
+                    break :blk popup_shadow.bands(item.box, shadow, &storage);
+                },
             };
             for (bands) |part| switch (part) {
                 .fill => |fill| {

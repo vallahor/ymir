@@ -162,7 +162,7 @@ pub const Lookups = struct {
         flight: u32 = 0,
         /// Set by the lookup task when it is done, or by the caller's abort flag.
         wake: std.Io.Event = .unset,
-        result: LookupError!Addresses = error.Canceled,
+        result: ResolveFailure!Addresses = error.Canceled,
     };
 
     const Resolved = union(enum) {
@@ -180,6 +180,7 @@ pub const Lookups = struct {
         host: []const u8,
         port: u16,
         abort: *Abort,
+        mode: ConnectMode,
     ) error{Canceled}!Resolved {
         assert(host.len <= HostName.max_len);
         lookups.mutex.lockUncancelable(io);
@@ -216,10 +217,15 @@ pub const Lookups = struct {
         lookups.mutex.unlock(io);
 
         if (start) {
-            detached.concurrent(io, lookup_task, .{ lookups, io, flight_index.? }) catch {
-                // No task can start: the lookup runs here, where a cancel waits for it.
-                lookup_task(lookups, io, flight_index.?);
-            };
+            detached.concurrent(io, lookup_task, .{ lookups, io, flight_index.? }) catch
+                switch (mode) {
+                    .allow_inline => lookup_task(lookups, io, flight_index.?),
+                    .require_task => lookups.finish_lookup(
+                        io,
+                        flight_index.?,
+                        error.ConcurrencyUnavailable,
+                    ),
+                };
         }
         abort.attach_wake(io, &waiter.wake);
         const waited = waiter.wake.wait(io);
@@ -249,6 +255,15 @@ pub const Lookups = struct {
             flight.port,
             &addresses,
         )) addresses else |err| err;
+        lookups.finish_lookup(io, index, result);
+    }
+
+    fn finish_lookup(
+        lookups: *Lookups,
+        io: std.Io,
+        index: u32,
+        result: ResolveFailure!Addresses,
+    ) void {
         lookups.mutex.lockUncancelable(io);
         defer lookups.mutex.unlock(io);
         for (&lookups.waiters) |*waiter| {
@@ -257,7 +272,7 @@ pub const Lookups = struct {
             waiter.done = true;
             waiter.wake.set(io);
         }
-        flight.* = .{};
+        lookups.flights[index] = .{};
     }
 };
 
@@ -347,6 +362,8 @@ pub const Mode = enum {
 pub const Sink = struct {
     context: *anyopaque,
     function: *const fn (context: *anyopaque, event: Event) void,
+    /// False after the recipient has started work from this answer.
+    can_retry: ?*const fn (context: *anyopaque) bool = null,
 
     fn send(sink: Sink, event: Event) void {
         sink.function(sink.context, event);
@@ -360,32 +377,17 @@ pub const Link = struct {
     lookups: *Lookups,
 };
 
-/// The host's credential of a host-managed login. A function writes a new secret into
-/// `buffer` (`adapter.CREDENTIAL_BYTES_MAX` bytes), which lives to the end of the call.
-pub const Login = struct {
-    context: *anyopaque,
-    /// Before the first attempt: the credential to send, renewed when it ends soon.
-    prepare_fn: *const fn (
-        context: *anyopaque,
-        link: Link,
-        current: adapter.Credential,
-        buffer: []u8,
-    ) Prepared,
-    /// After a refused attempt: a new credential, or null when the renewal failed.
-    renew_fn: *const fn (
-        context: *anyopaque,
-        link: Link,
-        rejected: adapter.Credential,
-        buffer: []u8,
-    ) ?adapter.Credential,
-
-    pub const Prepared = struct {
-        credential: adapter.Credential,
-        /// The login has no credential: the call fails with this text and sends nothing.
-        failure: ?[]const u8 = null,
-        /// The login asked for a new credential: the call gets no second renewal.
-        renewed: bool = false,
-    };
+/// The call's host-managed login. The caller (the agent's request loop) renews a refused login
+/// and calls again; the transport only decides which failures it sends again.
+pub const Renewal = enum {
+    /// No host-managed login: a user's own key, or a plugin provider without a credential
+    /// strategy (which also gets no transient retry).
+    none,
+    /// A login that the caller renews: a refusal ends the call at once.
+    ready,
+    /// The caller renewed the login for this request: a refusal is sent again AUTH_RETRIES
+    /// times (a subscription refuses for a moment at times).
+    spent,
 };
 
 /// The wait before a retry, in place of the timed wait on the abort flag.
@@ -395,7 +397,18 @@ pub const Wait = struct {
     wait_fn: *const fn (context: ?*anyopaque, ms: u32) void,
 };
 
+const provider_hook = @import("../plugin/provider_hook.zig");
+
+/// One retained hook result for a request and its login resend.
+pub const HookRequest = struct {
+    arena: std.mem.Allocator,
+    mapped: ?@import("../plugin/custom_wire.zig").Request = null,
+    secret: []const u8 = "",
+};
+
 pub const Options = struct {
+    provider: ?provider_hook.Link = null,
+    hook_request: ?*HookRequest = null,
     mode: Mode = .normal,
     connect_timeout_ms: u32 = CONNECT_TIMEOUT_MS,
     /// The clocks of the retry series and of a usage limit's reset; null: the system's.
@@ -404,8 +417,7 @@ pub const Options = struct {
     wait: ?Wait = null,
     /// The jitter of each backoff in [0, 1); null: random.
     jitter: ?f64 = null,
-    /// Null: no renewal (a plugin provider without a credential strategy also gets no retry).
-    login: ?Login = null,
+    renewal: Renewal = .none,
     /// Overrides the descriptor's base URL (the fake provider, a proxy).
     base_url: ?[]const u8 = null,
     /// `YMIR_CALL_BODY`: each request body, not a ping's, replaces this file. Empty: off.
@@ -417,7 +429,6 @@ pub const Options = struct {
 /// What happened, for the caller's stats. The events went to the sink.
 pub const Outcome = struct {
     attempts: u32 = 0,
-    renewed: bool = false,
     cancelled: bool = false,
     /// The last event was an error.
     failed: bool = false,
@@ -456,7 +467,7 @@ pub const Ended = struct {
 };
 
 pub const Error = adapter.BuildError || adapter.Parser.Error || std.mem.Allocator.Error ||
-    std.Uri.ParseError || error{ KeepwarmNotOffered, Canceled };
+    std.Uri.ParseError || provider_hook.Error || error{ KeepwarmNotOffered, Canceled };
 
 /// The request as the mode sends it.
 pub fn request_for(
@@ -493,11 +504,12 @@ fn jitter_of(io: std.Io, options: Options) f64 {
     return @as(f64, @floatFromInt(bits)) / @as(f64, 1 << 53);
 }
 
-/// One call: build once, send, stream the events to the sink, retry and renew as section 7 of
-/// the provider design says. The same URL, body and non-credential headers go on every attempt.
+/// One call: build once, send, stream the events to the sink, retry as section 7 of the
+/// provider design says. The same URL, body and non-credential headers go on every attempt.
 /// A failure is classified before a resend: a usage limit or a wrong request sends one request;
-/// a passing failure or a refused login is sent again after its wait (`recover.Series`), each
-/// retry announced with a `retry_start` and the series closed with a `retry_end`.
+/// a passing failure, or a refused login that the caller renewed, is sent again after its wait
+/// (`recover.Series`), each retry announced with a `retry_start` and the series closed with a
+/// `retry_end`.
 pub fn call(
     client: *std.http.Client,
     detached: *std.Io.Group,
@@ -505,7 +517,7 @@ pub fn call(
     gpa: std.mem.Allocator,
     request: *const Request,
     descriptor: *const Descriptor,
-    credential_first: adapter.Credential,
+    credential: adapter.Credential,
     abort: *Abort,
     sink: Sink,
     options: Options,
@@ -515,37 +527,51 @@ pub fn call(
     const sent = try request_for(request, descriptor, options.mode);
     const body = try adapter.body_alloc(gpa, &sent, descriptor);
     defer gpa.free(body);
-    if (options.mode != .ping) telemetry.replace(io, .call_body, options.call_body, body);
     var target = descriptor.*;
     if (options.base_url) |base| target.base_url = base;
     var url_buffer: [adapter.URL_BYTES_MAX]u8 = undefined;
-    const url = try adapter.url(&url_buffer, &target);
+    var url = try adapter.url(&url_buffer, &target);
+    var hook_memory: std.heap.ArenaAllocator = .init(gpa);
+    defer hook_memory.deinit();
+    var mapped_body = body;
+    var mapped_headers: ?[]const adapter.Header = null;
+    if (options.provider) |link| {
+        if (abort.is_set()) {
+            var outcome: Outcome = .{};
+            _ = cancel_early(sink, &outcome);
+            return outcome;
+        }
+        var local: HookRequest = .{ .arena = hook_memory.allocator() };
+        const retained = options.hook_request orelse &local;
+        const arena = retained.arena;
+        const mapped = retained.mapped orelse first: {
+            var buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
+            const headers = try adapter.headers(arena, &buffer, &sent, &target, credential);
+            const first = try provider_hook.request(link, arena, .{
+                .url = url,
+                .headers = headers,
+                .body = body,
+                .model = sent.model,
+                .credential = credential.secret,
+            });
+            retained.secret = credential.secret;
+            retained.mapped = first;
+            break :first first;
+        };
+        url = mapped.url;
+        mapped_body = try hook_memory.allocator().dupe(u8, mapped.body);
+        mapped_headers = mapped.headers;
+        if (!std.mem.eql(u8, retained.secret, credential.secret)) {
+            mapped_headers = try renew_headers(arena, mapped.headers, credential.secret);
+        }
+    }
+    if (options.mode != .ping) telemetry.replace(io, .call_body, options.call_body, mapped_body);
     const uri = try std.Uri.parse(url);
 
-    var outcome: Outcome = .{ .body_bytes = @intCast(@min(body.len, std.math.maxInt(u32))) };
-    var credential = credential_first;
-    // One buffer for the prepared secret, one for the renewed secret: the renewal reads the
-    // rejected one while it writes the new one.
-    var secret_buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+    var outcome: Outcome = .{ .body_bytes = @intCast(@min(mapped_body.len, std.math.maxInt(u32))) };
     var series: recover.Series = .{};
-    const link: Link = .{ .client = client, .detached = detached, .lookups = lookups };
-    var login_failure: ?[]const u8 = null;
-    if (options.login) |login| {
-        const prepared = login.prepare_fn(login.context, link, credential, &secret_buffers[0]);
-        credential = prepared.credential;
-        login_failure = prepared.failure;
-        // A login renewed before the request gets no second renewal in this series.
-        series.renewed = prepared.renewed;
-    }
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
-    if (login_failure) |message| {
-        outcome.failed = true;
-        outcome.end = .{ .class = .permanent };
-        sink.send(.{ .@"error" = .{ .class = .permanent, .message = message } });
-        outcome.total_ns = elapsed(io, start);
-        return outcome;
-    }
     // Each pass is one attempt; the series ends before ATTEMPTS_MAX.
     while (outcome.attempts < ATTEMPTS_MAX) {
         if (abort.is_set()) {
@@ -568,7 +594,8 @@ pub fn call(
             uri,
             options.connect_timeout_ms,
             options.http_log,
-            body,
+            mapped_body,
+            mapped_headers,
             abort,
             sink,
             start,
@@ -586,27 +613,22 @@ pub fn call(
                 break;
             },
             .failure => |failure| {
-                // A refused login is renewed once a series: one renewal across workers, a
-                // waiter adopts the other's credential. A user's own key has no login.
+                // The caller renews a refused login once a request; this call sends it again
+                // only after that renewal. A user's own key has no login.
                 const may_retry = switch (failure.class) {
-                    .auth => options.login != null,
+                    .auth => options.renewal == .spent,
                     // A login without a renewal strategy (a plugin provider) gets no retry.
-                    .transient => options.login != null or descriptor.auth != .subscription,
+                    .transient => options.renewal != .none or descriptor.auth != .subscription,
                     .quota, .permanent => false,
                 };
-                if (failure.class == .auth and may_retry and !series.renewed) {
-                    series.renewed = true;
-                    const login = options.login.?;
-                    const buffer = &secret_buffers[1];
-                    if (login.renew_fn(login.context, link, credential, buffer)) |fresh| {
-                        credential = fresh;
-                        outcome.renewed = true;
-                    }
-                }
+                // A mapped request must not replay a response that has already started.
+                const clean = options.provider == null or outcome.first_frame_ns == 0;
+                const replay_allowed = may_retry and clean and
+                    (if (sink.can_retry) |can_retry| can_retry(sink.context) else true);
                 const step = series.next(
                     failure.class,
                     failure.wait_ms,
-                    may_retry,
+                    replay_allowed,
                     monotonic_ns(io, options),
                     jitter_of(io, options),
                 );
@@ -694,6 +716,30 @@ const Attempt = union(enum) {
     failure: types.Failure,
 };
 
+fn renew_headers(
+    arena: std.mem.Allocator,
+    headers: []const adapter.Header,
+    secret: []const u8,
+) std.mem.Allocator.Error![]const adapter.Header {
+    const value = try arena.print("Bearer {s}", .{secret});
+    const out = try arena.alloc(adapter.Header, headers.len + 1);
+    var len: usize = 0;
+    var changed = false;
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+            if (changed) continue;
+            out[len] = .{ .name = header.name, .value = value };
+            changed = true;
+        } else out[len] = header;
+        len += 1;
+    }
+    if (!changed) {
+        out[len] = .{ .name = "authorization", .value = value };
+        len += 1;
+    }
+    return out[0..len];
+}
+
 fn attempt(
     client: *std.http.Client,
     detached: *std.Io.Group,
@@ -708,6 +754,7 @@ fn attempt(
     connect_timeout_ms: u32,
     http_log: []const u8,
     body: []u8,
+    mapped_headers: ?[]const adapter.Header,
     abort: *Abort,
     sink: Sink,
     start: std.Io.Timestamp,
@@ -716,20 +763,8 @@ fn attempt(
 ) Error!Attempt {
     const io = client.io;
     var header_buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
-    const all = try adapter.headers(arena, &header_buffer, request, descriptor, credential);
-    // content-type is a standard header of the client; the rest go as they are.
-    var extra_buffer: [adapter.HEADERS_MAX]std.http.Header = undefined;
-    var extra_count: u32 = 0;
-    var user_agent: std.http.Client.Request.Headers.Value = .default;
-    for (all) |header| {
-        if (std.mem.eql(u8, header.name, "content-type")) continue;
-        if (std.mem.eql(u8, header.name, "user-agent")) {
-            user_agent = .{ .override = header.value };
-            continue;
-        }
-        extra_buffer[extra_count] = header;
-        extra_count += 1;
-    }
+    const headers = mapped_headers orelse
+        try adapter.headers(arena, &header_buffer, request, descriptor, credential);
     const attempt_start = std.Io.Timestamp.now(io, .awake);
     var http: telemetry.Http = .{ .origin = telemetry.origin_of(url) };
     defer if (http_log.len > 0) log_http(io, http_log, &http, attempt_start, abort);
@@ -762,13 +797,20 @@ fn attempt(
             .tls => http.tls_ns = connected_ns,
         }
     }
+    // A known-wire hook can replace headers, but its JSON body retains the wire media type.
+    const has_content_type = for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "content-type")) break true;
+    } else false;
     var http_request = client.request(.POST, uri, .{
         .redirect_behavior = .not_allowed,
         .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .user_agent = user_agent,
+            .content_type = if (has_content_type) .omit else .{ .override = "application/json" },
+            .user_agent = .omit,
+            // The reference does not send Accept-Encoding. Zig 0.17.1 also writes a
+            // colonless line if its default writer has only identity enabled.
+            .accept_encoding = .omit,
         },
-        .extra_headers = extra_buffer[0..extra_count],
+        .extra_headers = headers,
         .connection = connection,
     }) catch |err| {
         http.rc = .connect;
@@ -853,7 +895,7 @@ fn attempt(
                 return transport_failure(arena, "read", cause);
             },
         };
-        if (outcome.first_frame_ns == 0) outcome.first_frame_ns = elapsed(io, start);
+        if (outcome.first_frame_ns == 0) outcome.first_frame_ns = @max(1, elapsed(io, start));
         try parser.push(chunk);
         reader.toss(chunk.len);
         while (try parser.next()) |events| {
@@ -1009,7 +1051,8 @@ const Target = struct {
 };
 
 /// Why a lookup failed: the resolver, or no free slot for the lookup.
-const ResolveFailure = LookupError || error{TooManyLookups};
+const ResolveFailure = LookupError || error{ TooManyLookups, ConcurrencyUnavailable };
+const ConnectMode = enum { allow_inline, require_task };
 
 /// Why a connect failed: the lookup, the connect or the connect timeout.
 pub const ConnectFailure = ResolveFailure || std.http.Client.RequestError || error{Timeout};
@@ -1043,6 +1086,20 @@ pub fn connect(
     return connect_timed(client, detached, lookups, url, abort, timeout_ms, &times);
 }
 
+/// Never fall back to inline DNS or TLS if a worker cannot start. The caller must arm
+/// an abort deadline before this call; the task can complete after the caller leaves.
+pub fn connect_bounded(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+    url: []const u8,
+    abort: *Abort,
+    timeout_ms: u32,
+) Error!Connected {
+    var times: ConnectTimes = .{};
+    return connect_with(client, detached, lookups, url, abort, timeout_ms, &times, .require_task);
+}
+
 /// `connect`, and what it did in `times`.
 pub fn connect_timed(
     client: *std.http.Client,
@@ -1052,6 +1109,19 @@ pub fn connect_timed(
     abort: *Abort,
     timeout_ms: u32,
     times: *ConnectTimes,
+) Error!Connected {
+    return connect_with(client, detached, lookups, url, abort, timeout_ms, times, .allow_inline);
+}
+
+fn connect_with(
+    client: *std.http.Client,
+    detached: *std.Io.Group,
+    lookups: *Lookups,
+    url: []const u8,
+    abort: *Abort,
+    timeout_ms: u32,
+    times: *ConnectTimes,
+    mode: ConnectMode,
 ) Error!Connected {
     const io = client.io;
     assert(url.len <= adapter.URL_BYTES_MAX);
@@ -1071,7 +1141,7 @@ pub fn connect_timed(
     }
     if (target.by_name) {
         const lookup_start = std.Io.Timestamp.now(io, .awake);
-        const resolved = try lookups.resolve(io, detached, target.host(), target.port, abort);
+        const resolved = try lookups.resolve(io, detached, target.host(), target.port, abort, mode);
         times.lookup_ns = elapsed(io, lookup_start);
         switch (resolved) {
             .addresses => |found| addresses = found,
@@ -1095,8 +1165,11 @@ pub fn connect_timed(
     };
     @memcpy(job.url_buffer[0..url.len], url);
     detached.concurrent(io, connect_task, .{job}) catch {
-        // No task can start: connect on this thread, where a cancel waits for the connect.
         defer client.allocator.destroy(job);
+        switch (mode) {
+            .require_task => return .{ .failed = error.ConcurrencyUnavailable },
+            .allow_inline => {},
+        }
         return connected(client, abort, connect_attempt(job), false);
     };
     abort.attach_wake(io, &job.wake);
@@ -1402,7 +1475,7 @@ test "transport: a Claude Code call gets the tool's own name; other providers ke
     const tools = [_]types.ToolSchema{.{ .name = "bash", .description = "", .schema = "{}" }};
     const request: Request = .{ .model = "claude-opus-4-7", .tools = &tools };
     const start: Event = .{ .tool_start = .{ .index = 0, .id = "c1", .name = "mcp__ymir__bash" } };
-    const subscription = descriptor_mod.find("claude-subscription").?;
+    const subscription = &descriptor_mod.test_claude_subscription;
     const own = named(start, &request, subscription);
     try testing.expectEqualStrings("bash", own.tool_start.name);
     try testing.expectEqualStrings("c1", own.tool_start.id);

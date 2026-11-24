@@ -3,7 +3,7 @@
 //! in force as a text. The wire gives a key's JSON type and layers but no list of its values,
 //! so the closed sets come from status.SETTINGS; a string key with no list takes a typed text.
 //! Before the schema comes (or when the server refuses it), the list is KNOWN: the model, the
-//! fallback model and status.SETTINGS at the session scope.
+//! fallback model and status.SETTINGS at their known scopes.
 
 const std = @import("std");
 const ymir_client = @import("ymir_client");
@@ -216,8 +216,8 @@ pub const Schema = struct {
     }
 };
 
-/// The list before the schema comes: the model, the fallback model, then status.SETTINGS, at the
-/// session scope. Every host has both model keys, so Settings shows them before the schema.
+/// The list before the schema comes: the model, the fallback model, then status.SETTINGS.
+/// Every host has both model keys, so Settings shows them before the schema.
 pub const KNOWN: Schema = known: {
     @setEvalBranchQuota(20_000);
     var schema: Schema = .{};
@@ -228,7 +228,7 @@ pub const KNOWN: Schema = known: {
             .string => .string,
             .boolean => .boolean,
         };
-        _ = schema.add(setting.key, edit_of(setting.key, wire_type).?, .session);
+        _ = schema.add(setting.key, edit_of(setting.key, wire_type).?, setting.scope);
     }
     break :known schema;
 };
@@ -278,6 +278,10 @@ comptime {
 }
 
 const testing = std.testing;
+
+test "schema: driver writes globally before the host sends the schema" {
+    try testing.expectEqual(.global, KNOWN.scope_of("driver"));
+}
 
 test "schema: each type gets its edit and the narrowest scope; arrays, objects and long keys stay out" {
     var schema: Schema = KNOWN;

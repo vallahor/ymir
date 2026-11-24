@@ -156,7 +156,10 @@ pub const HttpSource = struct {
         };
         var sent = client.request(.GET, uri, .{
             .redirect_behavior = .unhandled,
-            .headers = .{ .user_agent = .{ .override = http.user_agent } },
+            .headers = .{
+                .user_agent = .{ .override = http.user_agent },
+                .accept_encoding = .{ .override = "identity" },
+            },
             .extra_headers = &.{.{ .name = "accept", .value = accept }},
             .connection = connection,
         }) catch |err| {

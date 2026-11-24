@@ -25,9 +25,9 @@ text 50,92 64x16 role=bold color=strong "Sessions"
 scissor_end 0,0 0x0
 text 223,93 14x14 role=ui color=faint "▾" icon=oct_chevron_down
 rectangle 14,116 232x30 color=selection radius=round tag=session_0
-text 32,123 8x16 role=ui color=focus "●"
-scissor_start 50,123 150x16
-text 50,123 112x16 role=medium color=strong "Fix the parser"
+text 33,124 14x14 role=ui color=focus "◇" icon=diamond
+scissor_start 58,123 142x16
+text 58,123 112x16 role=medium color=strong "Fix the parser"
 scissor_end 0,0 0x0
 text 210,124 28x14 role=small color=faint "idle"
 scissor_end 0,0 0x0
@@ -37,9 +37,10 @@ scissor_start 260,32 638x266
 rectangle 260,32 638x32 color=background radius=none tag=center_tabs
 rectangle 260,34 48x30 color=surface radius=round tag=main_tab
 text 270,41.5 28x14 role=small color=text "Main"
+rectangle 260,63 48x1 color=accent radius=none tag=active_tab_line
 text 316,41.5 14x14 role=ui color=muted "+" icon=plus
 rectangle 260,64 638x234 color=surface radius=card
-text 272,66 176x16 role=ui color=muted "Send a prompt to start"
+text 491,106 176x16 role=ui color=muted "Send a prompt to start"
 composer_hill 563,168 32x18
 text 572,172 14x14 role=ui color=muted "⋯" icon=more tag=more_dots
 scissor_start 268,186 622x100
@@ -51,7 +52,10 @@ text 280,228 24x16 role=ui color=text "now"
 scissor_end 0,0 0x0
 scissor_start 268,250 622x36
 scissor_start 276,250 28x28
-text 278,256 16x16 role=ui color=muted "&" icon=paperclip
+text 282,256 16x16 role=ui color=muted "&" icon=paperclip
+scissor_end 0,0 0x0
+scissor_start 309,250 116x28
+text 317,257 98x14 role=small color=muted "Select model ▾"
 scissor_end 0,0 0x0
 scissor_start 740,250 74x28
 text 748,257 56x14 role=small color=muted "Access ▾"

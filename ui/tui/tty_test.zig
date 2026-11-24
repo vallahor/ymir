@@ -202,10 +202,11 @@ test "tui wait: the renderer wakes for a handle and for input, and the end of th
     r.event_list.clear();
     try testing.expect(!r.input_ended);
 
-    // The other side closes with no hang-up signal: the read gives the end, and the waits
-    // after it return at once instead of a spin on a readable descriptor.
+    // A resize may already be queued when the master closes. End the input without returning
+    // a resize event that would make the caller draw another frame to the closed terminal.
+    try testing.expectEqual(0, c.raise(.WINCH));
     pty.close_master();
-    _ = try r.wait(wait_ms, &handles);
+    try testing.expectEqual(Wake.timeout, try r.wait(wait_ms, &handles));
     try testing.expect(r.input_ended);
     try testing.expectEqual(Wake.timeout, try r.wait(null, &handles));
 }

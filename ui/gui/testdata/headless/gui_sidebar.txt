@@ -3,7 +3,7 @@ size 1400 900
 wait "=Sessions"
 agent-start
 expect "s_headless_1"
-expect-order "●" "s_headless_1" "=idle"
+expect-order "<Diamond>" "s_headless_1" "=idle"
 key tab
 key tab
 key tab

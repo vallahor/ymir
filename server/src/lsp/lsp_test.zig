@@ -6,8 +6,10 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const Io = std.Io;
 const languages = @import("../settings/languages.zig");
+const layers = @import("../settings/layers.zig");
 const guard = @import("../sandbox/guard.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
+const FakeClock = @import("../clock.zig").FakeClock;
 const paths = @import("../platform/paths.zig");
 const LineFinder = @import("../scout/line_finder.zig").LineFinder;
 const Servers = @import("servers.zig");
@@ -91,17 +93,24 @@ const Fixture = struct {
             \\ {{"id":"fake-settle","extensions":[".fks"],"lsp":{{"id":"fake-settle","command":[{f},"settle"]}}}},
             \\ {{"id":"fake-pull","extensions":[".fkp"],"lsp":{{"id":"fake-pull","command":[{f},"pull"]}}}},
             \\ {{"id":"fake-pull-fail","extensions":[".fkf"],"lsp":{{"id":"fake-pull-fail","command":[{f},"pull_fail"]}}}},
+            \\ {{"id":"fake-drop-open","extensions":[".fkd"],"lsp":{{"id":"fake-drop-open","command":[{f},"drop_open"]}}}},
+            \\ {{"id":"fake-end-on-open","extensions":[".fke"],"lsp":{{"id":"fake-end-on-open","command":[{f},"end_on_open"]}}}},
+            \\ {{"id":"fake-block-write","extensions":[".fkb"],"lsp":{{"id":"fake-block-write","command":[{f},"block_write"]}}}},
+            \\ {{"id":"fake-slow-reply","extensions":[".fkw"],"lsp":{{"id":"fake-slow-reply","command":[{f},"slow_reply"]}}}},
             \\ {{"id":"lua","lsp":{{"id":"lua-missing","command":["ymir-no-such-language-server"]}}}},
             \\ {{"id":"zig","lsp":{{"id":"fake-zig","command":[{f},"serve"]}}}},
             \\ {{"id":"python","lsp":{{"id":"fake-python-hang","command":[{f},"hang"]}}}}]
-        , .{ fake, fake, fake, fake, fake, fake, fake, fake })});
+        , .{ fake, fake, fake, fake, fake, fake, fake, fake, fake, fake, fake, fake })});
         try fixture.servers.start(.{
             .gpa = testing.allocator,
             .io = io,
             .clock = fixture.system.clock(),
             .guard = PLAIN,
             .profile = null,
-            .env = &.{"PATH=/usr/bin:/bin"},
+            .env = try arena.dupe([]const u8, &.{
+                "PATH=/usr/bin:/bin",
+                try arena.print("HOME={s}", .{base}),
+            }),
         });
         fixture.client = .init(.{
             .gpa = testing.allocator,
@@ -115,11 +124,42 @@ const Fixture = struct {
         });
     }
 
+    fn use_cached_definition_server(fixture: *Fixture) !void {
+        const arena = fixture.arena_state.allocator();
+        const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+        try fixture.tmp.dir.symLink(testing.io, executable, "ols", .{});
+        const alias = try std.fs.path.join(arena, &.{ std.fs.path.dirname(fixture.workspace).?, "ols" });
+        fixture.table = try languages.merge(arena, &.{try arena.print(
+            \\[{{"id":"zig","lsp":{{"id":"known-cache","command":[{f},"serve"]}}}}]
+        , .{std.json.fmt(alias, .{})})});
+    }
+
     fn deinit(fixture: *Fixture) void {
         fixture.client.deinit();
         fixture.servers.deinit();
         fixture.arena_state.deinit();
         fixture.tmp.cleanup();
+    }
+
+    fn call(fixture: *Fixture, args: []const u8) !catalog_module.Result {
+        var tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+        return tool.call(fixture.arena_state.allocator(), args, false);
+    }
+
+    fn expect_tool_text(fixture: *Fixture, args: []const u8, expected: []const u8) !void {
+        const result = try fixture.call(args);
+        try testing.expectEqualStrings(expected, result.text);
+        try testing.expect(!result.failed);
+    }
+
+    fn expect_tool_failure(fixture: *Fixture, args: []const u8, expected: []const u8) !void {
+        const result = try fixture.call(args);
+        try testing.expectEqualStrings(expected, result.text);
+        try testing.expect(result.failed);
+    }
+
+    fn write(fixture: *Fixture, path: []const u8, data: []const u8) !void {
+        try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
     }
 
     fn ask(fixture: *Fixture, request: Request) !client_module.Answer {
@@ -175,35 +215,896 @@ test "lsp client: definition, references, hover, symbols and diagnostics" {
     const hover = try fixture.ask(.{ .kind = .hover, .path = "a.fk", .line = 2, .symbol = "beta" });
     try expect_contains(hover.text, "fake hover at 1:2");
     const symbols = try fixture.ask(.{ .kind = .symbols, .path = "a.fk" });
-    try expect_contains(symbols.text, "a.fk:2:   variable inner lines 2-2");
+    try expect_contains(symbols.text, "  inner (variable) :2");
     const diagnostics = try fixture.ask(.{ .kind = .diagnostics, .path = "a.fk" });
     try expect_contains(diagnostics.text, "a.fk:2:3: warning: fake warning v1");
     // One server answered every call.
     try testing.expectEqual(@as(u32, 1), fixture.servers.count());
 }
 
-test "lsp client: a crash is reported, and the next call starts a fresh server" {
+test "lsp tool D01: definition includes docs, body and a bounded read hint" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(.{});
     defer fixture.deinit();
-    const first = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
-    try testing.expect(first.failed);
-    try expect_contains(first.text, "fake-crash ended during textDocument/definition (exit 3)");
-    try testing.expectEqual(@as(u32, 0), fixture.servers.count());
-    // The next call initializes a fresh server: it gets as far as the request again.
-    const second = try fixture.ask(.{ .kind = .definition, .path = "c.fkc", .symbol = "alpha" });
-    try expect_contains(second.text, "ended during textDocument/definition");
+    const body: [41][]const u8 = @splat("  beta();\n");
+    const visible: [40][]const u8 = @splat("      beta();\n");
+    const arena = fixture.arena_state.allocator();
+    const source = try std.mem.concat(arena, u8, &.{
+        "/// Explain alpha.\nfn alpha() void {\n",
+        try std.mem.concat(arena, u8, &body),
+        "}\n",
+    });
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "ws/long.zig", .data = source });
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"long.zig","symbol":"alpha"}
+    , try std.mem.concat(arena, u8, &.{
+        "long.zig:2:4: fn alpha() void {\n    /// Explain alpha.\n",
+        try std.mem.concat(arena, u8, &visible),
+        "    … 2 more lines to 44 (read path=long.zig offset=43)",
+    }));
 }
 
-test "lsp client: a server that does not answer in time is stopped" {
+test "lsp tool D02: a reference shows its use kind and enclosing symbol" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
-    try fixture.init(.{ .request_ns = 300 * std.time.ns_per_ms });
+    try fixture.init(.{});
     defer fixture.deinit();
-    const answer = try fixture.ask(.{ .kind = .references, .path = "h.fkh", .symbol = "alpha" });
-    try expect_contains(answer.text, "fake-hang did not answer textDocument/references in time");
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "ws/use.zig",
+        .data = "fn alpha() void {\n  beta(alpha);\n}\n",
+    });
+    try fixture.expect_tool_text(
+        \\{"action":"references","path":"use.zig","symbol":"alpha"}
+    , "1 reference in 1 file (fake-zig)\nuse.zig\n  2:8 [use in alpha]: beta(alpha);");
+}
+
+test "lsp tool D03: a definition reference does not repeat its enclosing symbol" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "ws/decl.zig",
+        .data = "fn alpha() void {}\n",
+    });
+    try fixture.expect_tool_text(
+        \\{"action":"references","path":"decl.zig","symbol":"alpha"}
+    , "1 reference in 1 file (fake-zig)\ndecl.zig\n  1:4 [definition]: fn alpha() void {}");
+}
+
+test "lsp tool D04: a workspace query reports outside-only symbols" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"a.fk","query":"outside"}
+    , "No symbols in the project match \"outside\" (1 outside it).");
+}
+
+test "lsp tool D05: a pathless workspace query reports no symbols" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","query":"absent"}
+    , "No symbols match \"absent\".");
+}
+
+test "lsp tool D06: workspace symbols stop at fifty and suggest a longer query" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"a.fk","query":"many"}
+    , try repeated_text(&fixture, "alpha (function) a.fk:1: fn alpha() {\n", 50, "… 1 more (a longer query narrows them)"));
+}
+
+test "lsp tool D07: workspace symbols report both outside and URI-less hits" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"a.fk","query":"mixed"}
+    , "alpha (function) a.fk:1: fn alpha() {\n(2 outside the project left out)");
+}
+
+test "lsp tool D08: a missing file offers the two symbol lookup routes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"typo.fk"}
+    , "lsp: no file typo.fk. Do not guess paths: symbols path=<folder> outlines a folder, " ++
+        "symbols query=<name> searches the project.");
+}
+
+test "lsp tool D09: a directory that cannot be read fails" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "ws/blocked");
+    const dir = try fixture.tmp.dir.openDir(testing.io, "ws/blocked", .{});
+    defer dir.close(testing.io);
+    const mode = (try dir.stat(testing.io)).permissions;
+    try dir.setPermissions(testing.io, .fromMode(0));
+    defer dir.setPermissions(testing.io, mode) catch |err| {
+        std.debug.panic("could not restore fixture permissions: {t}", .{err});
+    };
+    // A privileged test process can still read the directory.
+    if (fixture.tmp.dir.openDir(testing.io, "ws/blocked", .{ .iterate = true })) |opened| {
+        opened.close(testing.io);
+        return error.SkipZigTest;
+    } else |err| try testing.expectEqual(error.AccessDenied, err);
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"blocked"}
+    , "lsp: cannot read the folder blocked");
+}
+
+test "lsp tool D10: folder symbols stop at the requested file boundary" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "ws/many");
+    try fixture.write("ws/many/many_symbols.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"many"}
+    , try repeated_text(&fixture, "many/many_symbols.fk:1: fn alpha() {\n", 200, "… (more: ask for one file)"));
+}
+
+test "lsp tool D11: folder symbols list visible subfolders in name order" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    for ([_][]const u8{ "ws/folders/z", "ws/folders/.hidden", "ws/folders/a" }) |path|
+        try fixture.tmp.dir.createDirPath(testing.io, path);
+    try fixture.write("ws/folders/a.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"folders"}
+    , "folders/a.fk:1: fn alpha() {\n(subfolders: a, z)");
+}
+
+test "lsp tool D12: a folder without recognized files or subfolders says so" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, "ws/empty_dir");
+    try fixture.write("ws/empty_dir/notes.txt", "Empty\n");
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"empty_dir"}
+    , "No source files with a language server in empty_dir.");
+}
+
+test "lsp tool D13: a positional request rejects a folder" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub","symbol":"alpha"}
+    , "lsp: sub is a folder: give a file (symbols takes a folder: the outline of its files)");
+}
+
+test "lsp tool D14: a pathless query reports no matching server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    fixture.table = .{ .entries = &.{} };
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","query":"alpha"}
+    , "lsp: give path (no server matches the project's files)");
+}
+
+test "lsp tool D15: definitions found by line show the syntax-only prefix" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"m.lua","symbol":"alpha"}
+    , "(no language server for m.lua: declarations found by line)\n" ++
+        "m.lua:1: local function alpha()\n      return beta(alpha)\n    end");
+}
+
+test "lsp tool D16: a document symbol shows its full line range" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/ranged.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"ranged.fk"}
+    , "alpha (function) :1-3");
+}
+
+test "lsp tool D17: a single-line document symbol shows one line number" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/one_line.fk", "fn alpha() {}\n");
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"one_line.fk"}
+    , "alpha (function) :1");
+}
+
+test "lsp tool D18: no document symbols reports the requested path" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/empty.fk", "");
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"empty.fk"}
+    , "No symbols in empty.fk.");
+}
+
+test "lsp tool D26: definition results cap the list and show the protocol column" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/many_locations.fk", "/*é*/ alpha\n");
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"many_locations.fk","symbol":"alpha"}
+    , try repeated_text(&fixture, "many_locations.fk:1:5: /*é*/ alpha\n", 200, "… 1 more"));
+}
+
+test "lsp tool D28: no definitions reports the empty result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/empty.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"empty.fk","symbol":"alpha"}
+    , "No definition found.");
+}
+
+test "lsp tool D31: the syntax outline suggests grep when cut" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var source: std.ArrayList(u8) = .empty;
+    var expected: std.ArrayList(u8) = .empty;
+    for (1..202) |line| {
+        try source.print(arena, "local function alpha{d}() end\n", .{line});
+        if (line <= 200) try expected.print(arena, "alpha{d} (function) :{d}\n", .{ line, line });
+    }
+    try fixture.write("ws/full.lua", source.items);
+    try fixture.expect_tool_text(
+        \\{"action":"symbols","path":"full.lua"}
+    , try std.mem.concat(fixture.arena_state.allocator(), u8, &.{
+        "(no language server for full.lua: declarations found by line)\n", expected.items,
+        "… (more: grep the name)",
+    }));
+}
+fn repeated_text(fixture: *Fixture, row: []const u8, count: u32, tail: []const u8) ![]const u8 {
+    const arena = fixture.arena_state.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    for (0..count) |_| try out.appendSlice(arena, row);
+    try out.appendSlice(arena, tail);
+    return out.items;
+}
+
+test "lsp tool D19: a missing symbol follows its unique workspace location" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/origin.fk", "fn other() {}\n");
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"origin.fk","symbol":"alpha"}
+    , "(alpha is in a.fk:1, not in origin.fk)\na.fk:1:4: fn alpha() {\n      beta(alpha)\n    }");
+}
+
+test "lsp tool D19: a pathless symbol follows its workspace location" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"definition","symbol":"alpha"}
+    , "(alpha is in a.fk:1, found by name)\na.fk:1:4: fn alpha() {\n      beta(alpha)\n    }");
+}
+
+test "lsp tool D20: several declaration files ask for one path" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/a.fk", "fn ambig() {}\n");
+    try fixture.write("ws/sub/b.fk", "fn ambig() {}\n");
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","symbol":"ambig"}
+    , "lsp: \"ambig\" is in several files; ask again with one path:\na.fk:1\nsub/b.fk:1");
+}
+
+test "lsp tool D21: a pathless miss suggests close workspace names" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","symbol":"alph"}
+    , "lsp: no symbol \"alph\" in the project. Close names: alpha (a.fk:1). " ++
+        "symbols query=<part of the name> searches it.");
+}
+
+test "lsp tool D22: a file miss offers close names and outline search" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"a.fk","symbol":"alphabet"}
+    , "lsp: \"alphabet\" is not in a.fk. Close names: alpha (a.fk:1). Do not guess names: " ++
+        "symbols path=a.fk lists its names, symbols query=<name> searches the project.");
+}
+
+test "lsp tool D22: a position past the file says which line is missing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"a.fk","line":10}
+    , "lsp: a.fk has no line 10");
+}
+
+test "lsp tool D23: hover also locates the definition on a different line" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","symbol":"beta"}
+    , "fake hover at 1:2 init={\"probe\":7}\n(defined at a.fk:1)");
+}
+
+test "lsp tool D24: hover reports a moved position" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/a.fk", "fn alpha() {\n  beta()\n}\n");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","line":2,"symbol":"alpha"}
+    , "fake hover at 0:3 init={\"probe\":7}\n(\"alpha\" is on line 1 of a.fk, not 2)");
+}
+
+test "lsp tool D25: empty hover is not a tool error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/empty.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"empty.fk","symbol":"alpha"}
+    , "No hover information there.");
+}
+
+test "lsp tool D27: a changed declaration keeps the server position with a warning" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.use_cached_definition_server();
+    try fixture.write("ws/stale.zig", SOURCE);
+    const args =
+        \\{"action":"definition","path":"stale.zig","symbol":"alpha"}
+    ;
+    const first = try fixture.call(args);
+    try testing.expect(!first.failed);
+    try fixture.write("ws/stale.zig", "fn alpha() void {\n  beta(alpha)\n}\n");
+    try fixture.expect_tool_text(args, "stale.zig:1:4: fn alpha() void { (file changed; position may be stale)");
+}
+
+test "lsp tool D27: both outlines prove that the declaration moved" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.use_cached_definition_server();
+    try fixture.write("ws/repaired.zig", SOURCE);
+    const args =
+        \\{"action":"definition","path":"repaired.zig","symbol":"alpha"}
+    ;
+    const first = try fixture.call(args);
+    try testing.expect(!first.failed);
+    try fixture.write("ws/repaired.zig", "\n" ++ SOURCE);
+    try fixture.expect_tool_text(args, "repaired.zig:2:4: fn alpha() {\n      beta(alpha)\n    }");
+}
+
+test "lsp tool D27: a failed outline keeps the server position with a warning" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.use_cached_definition_server();
+    try fixture.write("ws/broken_outline.zig", SOURCE);
+    const args =
+        \\{"action":"definition","path":"broken_outline.zig","symbol":"alpha"}
+    ;
+    const first = try fixture.call(args);
+    try testing.expect(!first.failed);
+    try fixture.write("ws/broken_outline.zig", "fn alpha() void {\n  beta(alpha)\n}\n");
+    try fixture.expect_tool_text(args, "broken_outline.zig:1:4: fn alpha() void { (file changed; position may be stale)");
+}
+
+test "lsp tool D29: an unknown action names the allowed actions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"rename","path":"a.fk"}
+    , "lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
+}
+
+test "lsp tool D30: hover renders marked code with its language fence" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/markup.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"markup.fk","symbol":"alpha"}
+    , "Signature:\n\n```zig\nfn alpha() void\n```");
+}
+
+test "lsp tool D30: blank marked code does not request a definition" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/blank_markup.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"blank_markup.fk","symbol":"beta"}
+    , "```zig\n\n```");
+    // The fake server exits if it receives a definition request for this file.
+    try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
+test "lsp tool E07: the server exits while the client waits for a reply" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const request =
+        \\{"action":"definition","path":"c.fkc","symbol":"alpha"}
+    ;
+    try fixture.expect_tool_failure(request, "lsp: the server ended");
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    // The server thread frees the slot after the client reports the crash.
+    const poll_ms = 10;
+    for (0..WAIT_MS_MAX / poll_ms) |_| {
+        if (fixture.servers.count() == 0) break;
+        try testing.io.sleep(.fromMilliseconds(poll_ms), .awake);
+    }
+    try testing.expectEqual(@as(u32, 0), fixture.servers.count());
+    // A new server reads the request on the next call and exits again.
+    try fixture.expect_tool_failure(request, "lsp: the server ended");
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+test "lsp tool E02: a rejected initialize stops startup" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try set_startup_fixture(&fixture, "reject_init");
+    const expected = "lsp: failure-fixture did not start: initialize: fixture failure";
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"init.fki"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics","path":"init.fki"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+test "lsp tool E03: a failed initialized notification stops startup" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try set_startup_fixture(&fixture, "close_after_init");
+    var exit_clock: ExitClock = .{ .fixture = &fixture, .phase = .initialize };
+    fixture.client.options.clock = exit_clock.clock();
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"init.fki"}
+    , "lsp: the server ended (cannot send initialized notification)");
+    try testing.expect(exit_clock.clean_exit);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+test "lsp tool E04: the request write finds a closed server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/closed.fke", SOURCE);
+    var exit_clock: ExitClock = .{ .fixture = &fixture, .phase = .document_open };
+    fixture.client.options.clock = exit_clock.clock();
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"closed.fke"}
+    , "lsp: the server ended");
+    try testing.expect(exit_clock.clean_exit);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+const ExitClock = struct {
+    fixture: *Fixture,
+    phase: enum { initialize, document_open },
+    clean_exit: bool = false,
+    waited: bool = false,
+
+    fn clock(exit_clock: *ExitClock) @import("../clock.zig").Clock {
+        return .{ .context = exit_clock, .vtable = &.{ .monotonic_ns = monotonic, .wall_ms = wall } };
+    }
+
+    fn monotonic(context: *anyopaque) u64 {
+        const exit_clock: *ExitClock = @ptrCast(@alignCast(context));
+        const fixture = exit_clock.fixture;
+        if (!exit_clock.waited) exit_clock.wait_for_exit();
+        return fixture.system.clock().monotonic_ns();
+    }
+
+    fn wait_for_exit(exit_clock: *ExitClock) void {
+        const fixture = exit_clock.fixture;
+        if (fixture.client.sessions.items.len != 1) return;
+        const session = &fixture.client.sessions.items[0];
+        switch (exit_clock.phase) {
+            .initialize => fixture.tmp.dir.access(testing.io, "ws/init-response", .{}) catch return,
+            .document_open => if (session.docs.items.len == 0) return,
+        }
+        // Confirm the exit after the expected frame and before the next write.
+        exit_clock.waited = true;
+        const end = fixture.servers.wait_end(session.id, .{ .duration = .{
+            .raw = .fromMilliseconds(WAIT_MS_MAX),
+            .clock = .awake,
+        } }) orelse return;
+        exit_clock.clean_exit = end == .exited and end.exited == 0;
+    }
+
+    fn wall(context: *anyopaque) i64 {
+        const exit_clock: *ExitClock = @ptrCast(@alignCast(context));
+        return exit_clock.fixture.system.clock().wall_ms();
+    }
+};
+
+fn set_startup_fixture(fixture: *Fixture, mode: []const u8) !void {
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    fixture.table = try languages.merge(arena, &.{try arena.print(
+        \\[{{"id":"failure-fixture","extensions":[".fki"],"lsp":{{"command":[{f},{f}]}}}}]
+    , .{ std.json.fmt(executable, .{}), std.json.fmt(mode, .{}) })});
+    try fixture.write("ws/init.fki", SOURCE);
+}
+
+test "lsp tool E08: a silent server reports the method wait and is stopped" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{ .request_ns = std.time.ns_per_s });
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"references","path":"h.fkh","symbol":"alpha"}
+    , "lsp: textDocument/references: no answer in 1 s");
     try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
+}
+
+test "lsp tool E11: no matching server lists the configured inventory and suggests grep" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const fake = std.json.fmt(try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena), .{});
+    const settings = try arena.print(
+        \\ [{{"id":"route-alias","extensions":[".alt"],"lsp":{{"id":"ready"}}}},
+        \\  {{"id":"route-ready","extensions":[".fk"],"lsp":{{"id":"ready","command":[{f},"serve"]}}}},
+        \\  {{"id":"route-missing","files":["Marker"],"lsp":{{"id":"missing","command":["missing-e11"]}}}},
+        \\  {{"id":"route-off","extensions":[".off"],"lsp":{{"id":"off","enabled":false,"command":[{f},"serve"]}}}},
+        \\  {{"id":"go","lsp":null}},{{"id":"rust","lsp":null}},{{"id":"javascript","lsp":null}},
+        \\  {{"id":"python","lsp":null}},{{"id":"odin","lsp":null}},{{"id":"c","lsp":null}},
+        \\  {{"id":"swift","lsp":null}}]
+    , .{ fake, fake });
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    fixture.client.options.path_env = "";
+    try fixture.write("ws/sub/a.txt", "plain text\n");
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/a.txt","line":1}
+    , try arena.print(
+        "lsp: no language server for a.txt (servers: ready (*.alt *.fk), missing (Marker) not installed; " ++
+            "Settings → Code checks, {s}/.ymir/checks.json). grep pattern=<name> path=sub/a.txt finds names.",
+        .{home},
+    ));
+    try testing.expectEqual(0, fixture.servers.count());
+}
+
+test "lsp tool E17: no installed candidate reports missing and skipped servers before launch" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const fake = std.json.fmt(try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena), .{});
+    const settings = try arena.print(
+        \\ [{{"id":"route-skipped","extensions":[".skip",".mix"],"lsp":{{"id":"skipped-a",
+        \\   "skip":["inner","sub"],"command":[{f},"serve"],"init":{{"pick":17}}}}}},
+        \\  {{"id":"route-missing-a","extensions":[".miss",".mix",".lua"],"lsp":{{"id":"missing-a",
+        \\   "command":["missing-e17-a"]}}}},
+        \\  {{"id":"route-skip-alias","extensions":[".skip",".mix"],"lsp":{{"id":"skipped-b"}}}},
+        \\  {{"id":"route-skip-owner","lsp":{{"id":"skipped-b","skip":["inner"],"command":["missing-e17-b"]}}}},
+        \\  {{"id":"route-missing-b","extensions":[".miss",".mix"],"lsp":{{"id":"missing-b",
+        \\   "command":["missing-e17-c"]}}}}]
+    , .{fake});
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    fixture.client.options.path_env = "";
+    try fixture.tmp.dir.createDirPath(testing.io, "ws/sub/inner");
+    try fixture.write("ws/sub/inner/a.miss", SOURCE);
+    try fixture.write("ws/sub/inner/b.skip", SOURCE);
+    try fixture.write("ws/sub/inner/c.mix", SOURCE);
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    const hint = ". Install one, or add another in {s}/.ymir/checks.json: " ++
+        "{{\"servers\": [{{\"id\": \"<name>\", \"include\": [\"*{s}\"], \"command\": [\"<program>\"]}}]}}.";
+    const missing = "missing-a (missing-e17-a not found on PATH), missing-b (missing-e17-c not found on PATH)";
+    const skipped = "skipped-a skips sub/, skipped-b skips inner/";
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/inner/a.miss","line":1}
+    , try arena.print("lsp: no language server for a.miss: " ++ missing ++ hint, .{ home, ".miss" }));
+    try testing.expectEqual(0, fixture.servers.count());
+    try fixture.expect_tool_failure(
+        \\{"action":"references","path":"sub/inner/b.skip","symbol":"alpha"}
+    , try arena.print("lsp: no language server for b.skip: " ++ skipped ++ hint, .{ home, ".skip" }));
+    try testing.expectEqual(0, fixture.servers.count());
+    const mixed = try arena.print(
+        "lsp: no language server for c.mix: " ++ missing ++ ", " ++ skipped ++ hint,
+        .{ home, ".mix" },
+    );
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"sub/inner/c.mix","query":"alpha"}
+    , mixed);
+    try testing.expectEqual(0, fixture.servers.count());
+    try fixture.expect_tool_text(
+        \\{"action":"definition","path":"m.lua","symbol":"alpha"}
+    , "(no language server for m.lua: declarations found by line)\n" ++
+        "m.lua:1: local function alpha()\n      return beta(alpha)\n    end");
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"m.lua","symbol":"unmatched"}
+    , try arena.print("lsp: no language server for m.lua: missing-a (missing-e17-a not found on PATH)" ++
+        hint, .{ home, ".lua" }));
+    try testing.expectEqual(0, fixture.servers.count());
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"sub/inner/c.mix","line":1,"column":4,"server":"skipped-a"}
+    , "fake hover at 0:3 init={\"pick\":17}");
+    try testing.expectEqual(1, fixture.servers.count());
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/inner/c.mix","line":1,"column":4}
+    , mixed);
+}
+
+test "lsp tool E13-E15: explicit server selection uses the settings table" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    const settings = try arena.print(
+        \\ [{{"id":"fake","extensions":[".fk"],"lsp":{{"id":"primary","command":[{f},"serve"]}}}},
+        \\  {{"id":"alternate","extensions":[".alt"],"lsp":{{"id":"other","command":[{f},"serve"],"init":{{"pick":2}}}}}},
+        \\  {{"id":"disabled","lsp":{{"id":"off","enabled":false,"command":[{f},"serve"]}}}},
+        \\  {{"id":"empty-command","lsp":{{"id":"no-command","command":[]}}}},
+        \\  {{"id":"missing","lsp":{{"id":"not-installed","command":["ymir-no-such-language-server"]}}}}]
+    , .{ fake, fake, fake });
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    fixture.client.options.path_env = "";
+
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"off"}
+    , try arena.print(
+        "lsp: server \"off\" is disabled in the settings (\"enabled\": true in {s}/.ymir/checks.json turns it on)",
+        .{home},
+    ));
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"no-command"}
+    , try arena.print(
+        "lsp: server \"no-command\" is disabled in the settings " ++
+            "(\"enabled\": true in {s}/.ymir/checks.json turns it on)",
+        .{home},
+    ));
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"not-installed"}
+    , "lsp: server \"not-installed\" is not installed (ymir-no-such-language-server not found on PATH)");
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"a.fk","query":"alpha","server":"unknown"}
+    , "lsp: no server \"unknown\" (servers: primary, other, not-installed, " ++
+        "gopls, rust-analyzer, typescript, pyright, ols, clangd, sourcekit-lsp)");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4,"server":"other"}
+    , "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"a.fk","line":1,"column":4}
+    , "fake hover at 0:3 init=null");
+}
+
+test "lsp tool E16: equal markers ask for a choice and remember it per session and extension" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    const settings = try arena.print(
+        \\ [{{"id":"route-a","extensions":[".fk",".alt"],"lsp":{{"id":"first","markers":["first.json"],
+        \\   "command":[{f},"serve"],"init":{{"pick":1}}}}}},
+        \\  {{"id":"route-b","extensions":[".fk",".alt"],"lsp":{{"id":"second","markers":["second.json"],
+        \\   "command":[{f},"serve"],"init":{{"pick":2}}}}}}]
+    , .{ fake, fake });
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+
+    try fixture.write("ws/sub/a.fk", SOURCE);
+    try fixture.write("ws/sub/second.json", "{}");
+    try fixture.write("ws/second.json", "{}");
+    try fixture.write("ws/first.json", "{}");
+    const implicit =
+        \\{"action":"hover","path":"sub/a.fk","line":1,"column":4}
+    ;
+    // The second candidate wins while its marker is nearer than the first candidate's.
+    try fixture.expect_tool_text(implicit, "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.write("ws/sub/first.json", "{}");
+    const home = std.fs.path.dirname(fixture.workspace).?;
+    const ambiguity = "lsp: 2 servers take {s} with equally near root markers: first, second. " ++
+        "Name one: lsp{{..., server=\"first\"}} (kept for *{s} this session), " ++
+        "or set \"enabled\": false for the other in {s}/.ymir/checks.json.";
+    const tied_fk = try arena.print(ambiguity, .{ "a.fk", ".fk", home });
+    try fixture.expect_tool_failure(implicit, tied_fk);
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","query":"alpha"}
+    , try arena.print(ambiguity, .{ "x.fk", ".fk", home }));
+
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"sub/a.fk","line":1,"column":4,"server":"second"}
+    , "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.expect_tool_text(
+        \\{"action":"hover","path":"sub/b.fk","line":1,"column":4}
+    , "fake hover at 0:3 init={\"pick\":2}");
+    try fixture.write("ws/sub/a.alt", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"hover","path":"sub/a.alt","line":1,"column":4}
+    , try arena.print(ambiguity, .{ "a.alt", ".alt", home }));
+
+    // A second session sees the same files and settings, but not the first session's choice.
+    var other_client: Client = .init(fixture.client.options);
+    defer other_client.deinit();
+    var other_tool: tool_module.LspTool = .{ .client = &other_client, .table = &fixture.table };
+    const answer = try other_tool.call(arena, implicit, false);
+    try testing.expect(answer.failed);
+    try testing.expectEqualStrings(tied_fk, answer.text);
+}
+
+test "lsp tool E08: a slow write does not shorten the reply wait" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{ .request_ns = 1200 * std.time.ns_per_ms });
+    defer fixture.deinit();
+    try fixture.write("ws/slow.fkw", SOURCE);
+    const args = try wide_workspace_args(&fixture, "slow.fkw");
+    // The two 800 ms waits exceed one 1200 ms window, but each phase fits.
+    try fixture.expect_tool_text(args, "alpha (function) a.fk:1: fn alpha() {");
+}
+
+test "lsp tool E30: a full descriptor table reports pipe failed" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const args =
+        \\{"action":"symbols","path":"a.fk"}
+    ;
+
+    const result = limited: {
+        // Leave one slot for path lookups. The real socket pair needs two.
+        const FD_MAX = 64;
+        var original: std.c.rlimit = undefined;
+        try testing.expectEqual(0, std.c.getrlimit(.NOFILE, &original));
+        const limit: std.c.rlimit = .{ .cur = @min(original.cur, FD_MAX), .max = original.max };
+        try testing.expectEqual(0, std.c.setrlimit(.NOFILE, &limit));
+        defer if (std.c.setrlimit(.NOFILE, &original) != 0) @panic("cannot restore descriptor limit");
+
+        var buffer: [FD_MAX]std.c.fd_t = undefined;
+        var descriptors: std.ArrayList(std.c.fd_t) = .initBuffer(&buffer);
+        defer for (descriptors.items) |fd| {
+            _ = std.c.close(fd);
+        };
+        for (0..FD_MAX) |_| {
+            const fd = std.c.fcntl(fixture.tmp.dir.handle, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+            if (fd >= 0) {
+                descriptors.appendAssumeCapacity(fd);
+                continue;
+            }
+            try testing.expectEqual(.MFILE, std.posix.errno(fd));
+            break;
+        }
+        const last = descriptors.pop() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(0, std.c.close(last));
+        break :limited try fixture.call(args);
+    };
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("lsp: pipe failed", result.text);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    const recovered = try fixture.call(args);
+    try testing.expect(!recovered.failed);
+    try expect_contains(recovered.text, "alpha (function)");
+}
+
+test "lsp tool E33: the spawn error names the configured command and status" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const missing = try arena.print("{s}/missing-interpreter", .{fixture.workspace});
+    const program = try arena.print("{s}/bad-server", .{fixture.workspace});
+    try fixture.write("ws/bad-server", try arena.print("#!{s}\n", .{missing}));
+    try fixture.tmp.dir.setFilePermissions(testing.io, "ws/bad-server", .fromMode(0o755), .{});
+    const settings = try arena.print(
+        \\[{{"id":"broken","extensions":[".fk"],"lsp":{{"command":[{f}]}}}}]
+    , .{std.json.fmt(program, .{})});
+    fixture.table = try languages.merge(arena, &.{settings});
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"a.fk","server":"broken"}
+    , try arena.print("lsp: cannot start {s}: ENOENT", .{program}));
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+test "lsp tool E34: a server that stops reading reaches the write deadline" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    fixture.client.options.write_ns = 300 * std.time.ns_per_ms;
+    try fixture.write("ws/blocked.fkb", SOURCE);
+    const args = try wide_workspace_args(&fixture, "blocked.fkb");
+    try fixture.expect_tool_failure(args, "lsp: language server write deadline reached");
+    try testing.expectEqual(@as(u32, 0), fixture.client.sessions.items.len);
+}
+
+fn wide_workspace_args(fixture: *Fixture, path: []const u8) ![]const u8 {
+    const arena = fixture.arena_state.allocator();
+    // This request cannot fit in the socket buffer while the server is not reading.
+    const search_text = try arena.alloc(u8, 2 * 1024 * 1024);
+    @memset(search_text, 'a');
+    return arena.print(
+        \\{{"action":"symbols","path":{f},"query":{f}}}
+    , .{ std.json.fmt(path, .{}), std.json.fmt(search_text, .{}) });
 }
 
 test "lsp client: the timeouts and diagnostics waits of the doc, and no idle timer" {
@@ -222,6 +1123,214 @@ test "lsp client: the timeouts and diagnostics waits of the doc, and no idle tim
     try testing.expectEqual(5 * std.time.ns_per_s, options.pull_ns);
     // A server lives until the session's agent closes: the servers have no idle setting.
     try testing.expect(!@hasField(Servers.Options, "idle_ns"));
+}
+
+test "lsp tool E05: malformed JSON is not an empty answer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/bad_json.fk", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"bad_json.fk","symbol":"alpha"}
+    , "lsp: a reply that is not JSON");
+}
+
+test "lsp tool E06: a matching reply without result or error is rejected" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/missing_result.fk", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"missing_result.fk","symbol":"alpha"}
+    , "lsp: a reply without a result or error");
+}
+
+test "lsp tool E35: a server error names the method and its message" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/rpc_error.fk", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"definition","path":"rpc_error.fk","symbol":"alpha"}
+    , "lsp: textDocument/definition: server rejected the request");
+}
+
+test "lsp tool E10: diagnostics without a path ask for a file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics"}
+    , "lsp: diagnostics takes path (a file)");
+}
+
+test "lsp tool E12: navigation reports failed document sync" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // A full socket cannot accept this document after the server stops reading.
+    const source = try arena.alloc(u8, 2 * 1024 * 1024);
+    @memset(source, ' ');
+    try fixture.write("ws/open.fkd", source);
+    const expected = "lsp: fake-drop-open did not take open.fkd " ++
+        "(the server stopped or is busy; it restarts on the next call). read path=open.fkd works meanwhile.";
+    try fixture.expect_tool_failure(
+        \\{"action":"symbols","path":"open.fkd"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+    try fixture.expect_tool_failure(
+        \\{"action":"references","path":"open.fkd","symbol":"missing"}
+    , expected);
+    try testing.expectEqual(0, fixture.client.sessions.items.len);
+}
+
+test "lsp tool E18: diagnostics report failed document sync" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // The write must be larger than the socket buffer, so closing the child is observable.
+    const source = try arena.alloc(u8, 2 * 1024 * 1024);
+    @memset(source, ' ');
+    try fixture.write("ws/open.fkd", source);
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics","path":"open.fkd"}
+    , try arena.print("lsp fake-drop-open: fake-drop-open did not take {s}/open.fkd", .{fixture.workspace}));
+}
+
+test "lsp tool E21: a server that ends before publishing is a failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    try fixture.write("ws/ends.fke", SOURCE);
+    try fixture.expect_tool_failure(
+        \\{"action":"diagnostics","path":"ends.fke"}
+    , "lsp fake-end-on-open: the server ended");
+}
+
+test "lsp tool E19: a change without a publish keeps the last diagnostics" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/old.fk", SOURCE);
+    const first = try fixture.call(
+        \\{"action":"diagnostics","path":"old.fk"}
+    );
+    try testing.expect(!first.failed);
+    try fixture.write("ws/old.fk", SOURCE ++ "\n");
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"old.fk"}
+    , "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push; the last published, none newer in 0.2 s, 0.0 s)\nold.fk:2:3: warning: fake warning v1");
+}
+
+test "lsp tool E20: the no-publish mode states the wait" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/quiet.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"quiet.fk"}
+    , "lsp fake-lsp: no diagnostics of quiet.fk (push; none published in 0.2 s, 0.0 s; not a clean result)");
+}
+
+test "lsp tool E22: a failed pull and no push cannot be a clean result" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/quiet.fkf", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"quiet.fkf"}
+    , "lsp fake-pull-fail: no diagnostics of quiet.fkf (push; none published in 0.2 s, 0.0 s; not a clean result)");
+}
+
+test "lsp tool E23: an empty publish reports no problems" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/clean.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"clean.fk"}
+    , "lsp fake-lsp: no problems in clean.fk (push, 0.0 s)");
+}
+
+test "lsp tool E24: the headline counts all severities and sorts errors first" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/mixed_diags.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"mixed_diags.fk"}
+    , "lsp fake-lsp: 1 errors, 1 warnings, 2 other (push, 0.0 s)\n" ++
+        "mixed_diags.fk:3:1: error: error text\n" ++
+        "mixed_diags.fk:4:1: warning: warning text\n" ++
+        "mixed_diags.fk:1:1: hint: hint text\n" ++
+        "mixed_diags.fk:2:1: info: info text");
+}
+
+test "lsp tool E25: diagnostics list fifty entries and count the rest" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/many_diags.fk", SOURCE);
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"many_diags.fk"}
+    , try std.mem.concat(fixture.arena_state.allocator(), u8, &.{
+        "lsp fake-lsp: 51 errors, 0 warnings, 0 other (push, 0.0 s)\n",
+        try repeated_text(&fixture, "many_diags.fk:1:1: error: same message\n", 50, "… 1 more"),
+    }));
+}
+
+test "lsp tool E26: a diagnostic row keeps the protocol column and the first message line" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    var clock: FakeClock = .{};
+    fixture.client.options.clock = clock.clock();
+    fixture.client.options.push_ns = 200 * std.time.ns_per_ms;
+    fixture.client.options.settle_ns = 0;
+    try fixture.write("ws/utf16_diag.fk", "éé alpha\n");
+    try fixture.expect_tool_text(
+        \\{"action":"diagnostics","path":"utf16_diag.fk"}
+    , "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, 0.0 s)\nutf16_diag.fk:1:3: warning: first line");
 }
 
 test "lsp client: a push answer waits until no newer publish comes for the settle time" {
@@ -251,7 +1360,7 @@ test "lsp client: a missing server says why in one line, and the line finder ans
     defer fixture.deinit();
     const answer = try fixture.ask(.{ .kind = .definition, .path = "m.lua", .symbol = "alpha" });
     try testing.expectEqual(client_module.Source.finder, answer.source);
-    try expect_contains(answer.text, "lsp: the language server lua-missing is not installed");
+    try expect_contains(answer.reason, "the language server lua-missing is not installed");
     try testing.expectEqual(@as(u32, 1), answer.items[0].line);
 }
 
@@ -310,11 +1419,11 @@ test "lsp tool: codemode calls lsp{} and tools.lsp through the lsp catalog; a ba
         , .{ .stop = &stop });
     try testing.expect(!result.failed);
     try expect_contains(result.text, "server 2 2:8\n");
-    try expect_contains(result.text, "a.fk:1: function alpha lines 1-3");
-    try expect_contains(result.text, "]:4: lsp: unknown action rename;");
+    try expect_contains(result.text, "alpha (function) :1-3");
+    try expect_contains(result.text, "]:4: lsp: action is definition, references, hover, symbols or diagnostics (not \"rename\")");
 }
 
-test "lsp scout: a confirmed answer has no LSP row; an unavailable, late or spent server gives its row" {
+test "lsp scout E01: the semantic deadline gives its own timeout row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init(.{});
@@ -364,7 +1473,14 @@ test "lsp scout: a confirmed answer has no LSP row; an unavailable, late or spen
     const late = try scout.call(arena,
         \\{"path":"h.py","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
-    try expect_contains(late.text, "  [LSP h.py: timeout; ");
+    const prefix = "  [LSP h.py:";
+    const at = std.mem.find(u8, late.text, prefix) orelse return error.TestExpectedEqual;
+    const length = std.mem.findScalar(u8, late.text[at..], '\n') orelse late.text.len - at;
+    try testing.expectEqualStrings(
+        "  [LSP h.py: timeout; navigation deadline reached; read{path=\"h.py\",outline=true}; " ++
+            "retry lsp{action=\"symbols\",path=\"h.py\"} after checking Settings → Code checks]",
+        late.text[at..][0..length],
+    );
     try testing.expect(clock.monotonic_ns() - started < 3 * std.time.ns_per_s);
     // At most 2 files per scout call: the third query gets no server.
     const spent = try scout.call(arena,

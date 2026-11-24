@@ -74,26 +74,23 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     }).createModule();
-    // Two modules on the same sources: the exe and check use `server`, the test run uses
-    // `server_test`. Only their `test_options` differ; the C libraries are built once.
-    const server = b.addModule("ymir_server", .{
+    // The executables and tests share the server sources, imports and C libraries.
+    var server_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("server/src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-    });
-    const server_test = b.createModule(.{
-        .root_source_file = b.path("server/src/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
+    };
+    const server = b.addModule("ymir_server", server_options);
+    const server_test = b.createModule(server_options);
+    server_options.optimize = .ReleaseSafe;
+    const conformance_server = b.createModule(server_options);
     const native_subscription = b.createModule(.{
         .root_source_file = b.path("shared/native_subscription.zig"),
         .target = target,
         .optimize = optimize,
     });
-    const modules = [_]*std.Build.Module{ server, server_test };
+    const modules = [_]*std.Build.Module{ server, server_test, conformance_server };
     for (modules) |module| {
         module.addImport("native_subscription", native_subscription);
         module.addOptions("build_options", options);
@@ -135,6 +132,7 @@ pub fn build(b: *std.Build) void {
     for (modules) |module| module.addImport("pty", pty);
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
+    conformance_server.addOptions("test_options", no_fixture_options);
     const state_paths = b.createModule(.{
         .root_source_file = b.path("shared/state_paths.zig"),
         .target = target,
@@ -179,6 +177,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
     fixture_options.addOptionPath("custom_wire_native", custom_wire_native.getEmittedBin());
+    const provider_fixture = b.addLibrary(.{
+        .name = "provider_fixture",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/tests/provider_fixture.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "ymir_plugin_h", .module = plugin_header }},
+        }),
+    });
+    fixture_options.addOptionPath("provider_fixture", provider_fixture.getEmittedBin());
     const hello_c = b.addLibrary(.{
         .name = "hello_c",
         .linkage = .dynamic,
@@ -227,8 +236,18 @@ pub fn build(b: *std.Build) void {
     const safe_root_tests = b.addTest(.{ .root_module = safe_root, .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(safe_root_tests).step);
 
-    // The project scripts run on the binary just built, from the repository root, on every OS.
-    const conformance = script_step(b, exe, "tools/conformance.lua");
+    // The pattern step-limit case takes over four billion steps. Optimize this server
+    // so the case can reach the limit before the timeout, with safety checks still on.
+    const conformance_exe = b.addExecutable(.{
+        .name = "ymir-server",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("server/src/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "ymir_server", .module = conformance_server }},
+        }),
+    });
+    const conformance = script_step(b, conformance_exe, "tools/conformance.lua");
     conformance.addPassthruArgs();
     b.step(
         "conformance",
@@ -253,6 +272,29 @@ pub fn build(b: *std.Build) void {
         "state_conformance",
         "Check state conformance between two binaries (-- --writer BIN --reader BIN)",
     ).dependOn(&state_conformance.step);
+    // `zig build codemode_parity -Dparity_reference=BIN [-- FILTER...]`: the codemode results of
+    // this binary against the reference ymir-server BIN (tools/codemode_parity.lua).
+    const parity_reference = b.option(
+        []const u8,
+        "parity_reference",
+        "The reference ymir-server of the codemode_parity step",
+    );
+    const codemode_parity_step = b.step(
+        "codemode_parity",
+        "Compare codemode results with the reference (-Dparity_reference=BIN)",
+    );
+    if (parity_reference) |reference| {
+        const codemode_parity = b.addRunArtifact(exe);
+        codemode_parity.setCwd(b.path("."));
+        codemode_parity.addArgs(&.{ "script", "tools/codemode_parity.lua", reference });
+        codemode_parity.addArtifactArg(exe);
+        codemode_parity.addPassthruArgs();
+        codemode_parity.has_side_effects = true;
+        codemode_parity_step.dependOn(&codemode_parity.step);
+    } else {
+        const missing = b.addFail("codemode_parity needs -Dparity_reference=BIN");
+        codemode_parity_step.dependOn(&missing.step);
+    }
     // `zig build smoke`: the installed ymir-server and ymir-tui (next to each other, as ymir-tui
     // needs) in a throwaway project that is not ymir's own.
     const smoke = b.addRunArtifact(exe);
@@ -658,7 +700,10 @@ fn add_gui(
     });
     if (target.result.os.tag == .macos) {
         rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/system_font.m") });
+        rasterizer.root_module.addCSourceFile(.{ .file = b.path("ui/gui/toast_shadow_metal.m") });
         gui.linkSystemLibrary("objc", .{});
+        gui.linkFramework("Metal", .{});
+        gui.linkFramework("QuartzCore", .{});
         for ([_][]const u8{ "AppKit", "CoreFoundation", "CoreText", "CoreGraphics" }) |framework|
             gui.linkFramework(framework, .{});
     }
@@ -928,6 +973,7 @@ const FIXTURE_NAMES = [_][]const u8{
     "fake_mcp",
     "fake_claude",
     "custom_wire_native",
+    "provider_fixture",
     "hello_c",
     "fake_fff",
     "fake_rg",
@@ -950,6 +996,7 @@ const BuiltinGrammar = struct {
     src: []const u8,
     scanner: bool,
     local_highlights: ?[]const u8 = null,
+    local_root: ?[]const u8 = null,
 };
 
 /// The default highlight query: `queries/highlights.scm` of its package,
@@ -973,6 +1020,18 @@ const BUILTIN_GRAMMARS = [_]BuiltinGrammar{
     .{ .dependency = "grammar_php", .src = "php/src", .scanner = true },
     .{ .dependency = "grammar_zig", .src = "src", .scanner = false },
     .{ .dependency = "grammar_yaml", .src = "src", .scanner = true },
+    .{
+        .dependency = "grammar_javascript",
+        .src = "src",
+        .scanner = true,
+        .local_root = "server/vendor/tree_sitter/javascript",
+    },
+    .{
+        .dependency = "grammar_typescript",
+        .src = "typescript/src",
+        .scanner = true,
+        .local_root = "server/vendor/tree_sitter/typescript",
+    },
 };
 
 /// The tree-sitter runtime (`src/lib.c` of the published 0.27.1 crate, without
@@ -994,21 +1053,24 @@ fn link_tree_sitter(
     for (modules) |module| module.linkLibrary(library);
     // One library per grammar: each one includes its own `tree_sitter/*.h` from its source folder.
     for (BUILTIN_GRAMMARS) |grammar| {
-        const source = b.dependency(grammar.dependency, .{});
+        const source = if (grammar.local_root) |root|
+            b.path(root)
+        else
+            b.dependency(grammar.dependency, .{}).path("");
         const grammar_library = c_library(b, target, grammar.dependency);
-        grammar_library.root_module.addIncludePath(source.path(grammar.src));
+        grammar_library.root_module.addIncludePath(source.path(b, grammar.src));
         grammar_library.root_module.addCSourceFile(.{
-            .file = source.path(b.fmt("{s}/parser.c", .{grammar.src})),
+            .file = source.path(b, b.fmt("{s}/parser.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
         if (grammar.scanner) grammar_library.root_module.addCSourceFile(.{
-            .file = source.path(b.fmt("{s}/scanner.c", .{grammar.src})),
+            .file = source.path(b, b.fmt("{s}/scanner.c", .{grammar.src})),
             .flags = &.{"-std=c11"},
         });
         const highlights = if (grammar.local_highlights) |path|
             b.path(path)
         else
-            source.path(HIGHLIGHTS_PATH);
+            source.path(b, HIGHLIGHTS_PATH);
         for (modules) |module| {
             module.linkLibrary(grammar_library);
             module.addAnonymousImport(b.fmt("{s}_highlights", .{grammar.dependency}), .{

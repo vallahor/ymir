@@ -595,6 +595,21 @@ test "codemode: a plain failure raises, pcall catches it, the report names the t
     , r.result.text);
 }
 
+test "codemode: a failed structured call raises its tool error; a structured bash keeps its exit" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="t", fail=true}, {structured=true})
+        \\print(b.exit)
+        \\local g = tools.read({path="x", fail=true}, {structured=true})
+        \\print("not reached")
+    , r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(r.result.failed);
+    try testing.expect(std.mem.startsWith(u8, r.result.text, "1\n\n[tool error: read]\n"));
+    try testing.expect(std.mem.find(u8, r.result.text, "not reached") == null);
+}
+
 test "codemode: an unread structured failure stops the next call with an effect; reads still run" {
     var r: Run = .init();
     defer r.deinit();
@@ -1388,7 +1403,7 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
     ;
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
-        tools.stream(
+        _ = tools.stream(
             .{
                 .id = "s1",
                 .name = "codemode",
@@ -1435,7 +1450,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
     ;
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
-        tools.stream(
+        _ = tools.stream(
             .{
                 .id = "s2",
                 .name = "codemode",
@@ -1444,7 +1459,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
         );
     }
     // Another call's stream and a call that never runs: deinit ends it.
-    tools.stream(
+    _ = tools.stream(
         .{
             .id = "s3",
             .name = "codemode",
@@ -1470,7 +1485,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
 fn stream_in_pieces(tools: agent_tools.Tools, id: []const u8, args: []const u8) void {
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
-        tools.stream(
+        _ = tools.stream(
             .{ .id = id, .name = "codemode", .args_json = args[index..@min(args.len, index + 4)] },
         );
     }
@@ -2905,7 +2920,7 @@ test "codemode explore: without handoff no start evidence, the brief's first sea
     // EXPLORE=-handoff: the notice is the brief alone, mapped or not.
     tool.explore.pieces = explore_module.pieces_of("-handoff");
     const brief = "Change add_two.";
-    try testing.expectEqualStrings(brief, try tool.start_notice(arena, brief, &stop));
+    try testing.expectEqualStrings(brief, try tool.start_notice(arena, brief, "", &stop));
     try testing.expectEqualStrings("", try tool.start_evidence(arena, true, &stop));
     const options: codemode.Options = .{
         .stop = &stop,

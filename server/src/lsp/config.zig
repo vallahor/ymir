@@ -18,6 +18,8 @@ pub const Config = struct {
     language: []const u8,
     command: []const []const u8,
     markers: []const []const u8,
+    /// Folder names below the workspace that this server does not read implicitly.
+    skip: []const []const u8 = &.{},
     /// The `initializationOptions` as JSON text; "null": none.
     init_json: []const u8,
     /// The server's own diagnostics waits (`push_grace_ms`, `pull_grace_ms`); 0: the client's.
@@ -34,7 +36,9 @@ pub const Resolved = union(enum) {
 const LspField = struct {
     id: []const u8 = "",
     markers: ?[]const []const u8 = null,
+    skip: ?[]const []const u8 = null,
     command: ?[]const []const u8 = null,
+    enabled: ?bool = null,
     init: ?std.json.Value = null,
     push_grace_ms: ?u32 = null,
     pull_grace_ms: ?u32 = null,
@@ -88,35 +92,87 @@ pub fn entry_of_path(
     return null;
 }
 
+pub const Candidate = struct {
+    config: Config,
+    priority: usize,
+    /// The configured suffix that matched the sample, or empty for an exact file name.
+    suffix: []const u8,
+};
+
+/// All distinct servers that can read the path, in language table order.
+pub fn candidates(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+) Allocator.Error![]const Candidate {
+    const base = std.fs.path.basename(path);
+    const extension = if (std.mem.findScalarLast(u8, base, '.')) |dot| base[dot..] else "";
+    var list: std.ArrayList(Candidate) = .empty;
+    var seen: std.array_hash_map.String(void) = .empty;
+    for (table.entries, 0..) |*entry, priority| {
+        if (entry.get("lsp") == null) continue;
+        const suffix = try matching_suffix(arena, entry, base, extension) orelse continue;
+        const config = switch (try of_entry(arena, table, entry)) {
+            .config => |config| config,
+            .missing => continue,
+        };
+        const item = try seen.getOrPut(arena, config.server);
+        if (!item.found_existing) try list.append(arena, .{
+            .config = config,
+            .priority = priority,
+            .suffix = suffix,
+        });
+    }
+    return list.items;
+}
+
+fn matching_suffix(
+    arena: Allocator,
+    entry: *const languages.Entry,
+    base: []const u8,
+    extension: []const u8,
+) Allocator.Error!?[]const u8 {
+    if (extension.len > 0) {
+        for (try parse_names(arena, entry.get("extensions"))) |suffix| {
+            if (std.ascii.eqlIgnoreCase(suffix, extension)) return suffix;
+        }
+    }
+    for (try parse_names(arena, entry.get("files"))) |name| {
+        if (std.mem.eql(u8, name, base)) return "";
+    }
+    return null;
+}
+
 /// The server of a table entry, or why it has none.
 pub fn of_entry(
     arena: Allocator,
     table: *const languages.Table,
     entry: *const languages.Entry,
 ) Allocator.Error!Resolved {
-    const lsp = try parse_lsp(arena, entry) orelse return .{ .missing = try arena.print(
+    var lsp = try parse_lsp(arena, entry) orelse return .{ .missing = try arena.print(
         "the language table has no language server for {s}",
         .{entry.id},
     ) };
-    var command = lsp.command;
-    var markers = lsp.markers;
-    var init = lsp.init;
-    var push_grace_ms = lsp.push_grace_ms;
-    var pull_grace_ms = lsp.pull_grace_ms;
     // An entry that only names the server takes the rest from the entry that describes it.
-    if (command == null and lsp.id.len > 0) {
+    if (lsp.command == null and lsp.id.len > 0) {
         for (table.entries) |*other| {
             const described = try parse_lsp(arena, other) orelse continue;
             if (!std.mem.eql(u8, described.id, lsp.id) or described.command == null) continue;
-            command = described.command;
-            if (markers == null) markers = described.markers;
-            if (init == null) init = described.init;
-            if (push_grace_ms == null) push_grace_ms = described.push_grace_ms;
-            if (pull_grace_ms == null) pull_grace_ms = described.pull_grace_ms;
+            lsp.command = described.command;
+            if (lsp.enabled == null) lsp.enabled = described.enabled;
+            if (lsp.markers == null) lsp.markers = described.markers;
+            if (lsp.skip == null) lsp.skip = described.skip;
+            if (lsp.init == null) lsp.init = described.init;
+            if (lsp.push_grace_ms == null) lsp.push_grace_ms = described.push_grace_ms;
+            if (lsp.pull_grace_ms == null) lsp.pull_grace_ms = described.pull_grace_ms;
             break;
         }
     }
-    const argv = command orelse return .{ .missing = try arena.print(
+    if (!(lsp.enabled orelse true)) return .{ .missing = try arena.print(
+        "the language server {s} is disabled in the settings",
+        .{if (lsp.id.len == 0) entry.id else lsp.id},
+    ) };
+    const argv = lsp.command orelse return .{ .missing = try arena.print(
         "the language table gives no command for the language server of {s}",
         .{entry.id},
     ) };
@@ -125,23 +181,72 @@ pub fn of_entry(
             "the language server command of {s} is empty",
             .{entry.id},
         ) };
+    const server = if (lsp.id.len > 0) lsp.id else entry.id;
+    return .{ .config = try make_config(arena, server, lsp, entry, argv) };
+}
+
+fn make_config(
+    arena: Allocator,
+    server: []const u8,
+    lsp: LspField,
+    entry: *const languages.Entry,
+    argv: []const []const u8,
+) Allocator.Error!Config {
+    assert(argv.len > 0);
     const language = if (entry.get("lsp_id")) |text|
         std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch entry.id
     else
         entry.id;
-    const init_json = if (init) |value|
+    const init_json = if (lsp.init) |value|
         try std.json.Stringify.valueAlloc(arena, value, .{})
     else
         "null";
-    return .{ .config = .{
-        .server = if (lsp.id.len > 0) lsp.id else entry.id,
+    return .{
+        .server = server,
         .language = language,
         .command = argv,
-        .markers = markers orelse &.{},
+        .markers = lsp.markers orelse &.{},
+        .skip = lsp.skip orelse &.{},
         .init_json = init_json,
-        .push_grace_ms = push_grace_ms orelse 0,
-        .pull_grace_ms = pull_grace_ms orelse 0,
-    } };
+        .push_grace_ms = lsp.push_grace_ms orelse 0,
+        .pull_grace_ms = lsp.pull_grace_ms orelse 0,
+    };
+}
+
+pub const Explicit = union(enum) {
+    config: Config,
+    disabled,
+    /// Enabled server IDs in settings order, including programs not installed.
+    unknown: []const u8,
+};
+
+/// Resolve a server ID independently of the file's default server.
+pub fn of_server(
+    arena: Allocator,
+    table: *const languages.Table,
+    path: []const u8,
+    want: []const u8,
+) Allocator.Error!Explicit {
+    assert(want.len > 0);
+    var ids: std.array_hash_map.String(void) = .empty;
+    var known = false;
+    for (table.entries) |*entry| {
+        const lsp = try parse_lsp(arena, entry) orelse continue;
+        const server = if (lsp.id.len > 0) lsp.id else entry.id;
+        const matches = std.mem.eql(u8, server, want);
+        if (matches) known = true;
+        // Entries that only name a server share the definition with a command.
+        const argv = lsp.command orelse continue;
+        const enabled = (lsp.enabled orelse true) and argv.len > 0 and argv[0].len > 0;
+        if (matches) {
+            if (!enabled) return .disabled;
+            const language = (try entry_of_path(arena, table, path)) orelse entry;
+            return .{ .config = try make_config(arena, server, lsp, language, argv) };
+        }
+        if (enabled) try ids.put(arena, server, {});
+    }
+    if (known) return .disabled;
+    return .{ .unknown = try std.mem.join(arena, ", ", ids.keys()) };
 }
 
 /// The server of `path`, or why it has none.
@@ -157,8 +262,61 @@ pub fn of_path(
     return of_entry(arena, table, entry);
 }
 
+const ServerSummary = struct {
+    described: bool = false,
+    program: ?[]const u8 = null,
+    patterns: std.array_hash_map.String(void) = .empty,
+};
+
+/// The enabled server inventory: match patterns, and whether each program can be found.
+pub fn server_list(
+    arena: Allocator,
+    io: Io,
+    path_env: []const u8,
+    table: *const languages.Table,
+) Allocator.Error![]const u8 {
+    var servers: std.array_hash_map.String(ServerSummary) = .empty;
+    var order: std.ArrayList([]const u8) = .empty;
+    for (table.entries) |*entry| {
+        const lsp = try parse_lsp(arena, entry) orelse continue;
+        const id = if (lsp.id.len > 0) lsp.id else entry.id;
+        const slot = try servers.getOrPut(arena, id);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        const summary = slot.value_ptr;
+        const enabled = lsp.enabled orelse true;
+        if (lsp.command) |argv| {
+            if (!summary.described) {
+                summary.described = true;
+                if (enabled and argv.len > 0 and argv[0].len > 0) {
+                    summary.program = argv[0];
+                    try order.append(arena, id);
+                }
+            }
+        }
+        if (!enabled) continue;
+        for (try parse_names(arena, entry.get("extensions"))) |extension| {
+            try summary.patterns.put(arena, try arena.print("*{s}", .{extension}), {});
+        }
+        for (try parse_names(arena, entry.get("files"))) |name| {
+            try summary.patterns.put(arena, name, {});
+        }
+    }
+    var text: std.ArrayList(u8) = .empty;
+    for (order.items) |id| {
+        const summary = servers.get(id).?;
+        const installed = try find_program(arena, io, path_env, summary.program.?) != null;
+        if (text.items.len > 0) try text.appendSlice(arena, ", ");
+        try text.print(arena, "{s} ({s}){s}", .{
+            id,                                      try std.mem.join(arena, " ", summary.patterns.keys()),
+            if (installed) "" else " not installed",
+        });
+    }
+    return if (text.items.len > 0) text.items else "none";
+}
+
 /// Where `program` is: itself when it has a path separator, else the first PATH folder that
-/// holds it as a file; null: not installed.
+/// holds it as a file; null: not installed. Package-local tools such as `node_modules/.bin/tsc`
+/// are found only when their directory is on PATH.
 pub fn find_program(
     arena: Allocator,
     io: Io,

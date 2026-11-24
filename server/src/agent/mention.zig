@@ -475,7 +475,11 @@ fn envelope_match(
 }
 
 /// One read's answer: its text (the JSON of `json=true`, or the refusal) and whether it failed.
-pub const Read = struct { text: []const u8, failed: bool };
+pub const Read = struct {
+    text: []const u8,
+    failed: bool,
+    details: []const u8 = "",
+};
 
 /// How the expansion reads: the agent's gate, then its read tool.
 pub const Reader = struct {
@@ -484,10 +488,16 @@ pub const Reader = struct {
         context: *anyopaque,
         arena: Allocator,
         args_json: []const u8,
+        source_left: *u32,
     ) Allocator.Error!Read,
 
-    pub fn read(reader: Reader, arena: Allocator, args_json: []const u8) Allocator.Error!Read {
-        return reader.read_fn(reader.context, arena, args_json);
+    pub fn read(
+        reader: Reader,
+        arena: Allocator,
+        args_json: []const u8,
+        source_left: *u32,
+    ) Allocator.Error!Read {
+        return reader.read_fn(reader.context, arena, args_json, source_left);
     }
 };
 
@@ -506,6 +516,7 @@ const Budget = struct {
     count: u32 = 0,
     repo: u32 = 0,
     inline_left: usize = INLINE_BYTES_MAX,
+    source_left: u32 = 4 * @import("../harness/read_defs.zig").EAGER_FILE_BYTES_MAX,
 };
 
 fn expand_into(
@@ -611,9 +622,12 @@ fn expand_one(
             "repository search budget exhausted; source not supplied",
         );
     }
-    const read = try reader.read(arena, args);
-    const parsed = parse_object(arena, read.text);
-    var why = try result_error(arena, read, parsed, names.items, kinds.items);
+    const read = try reader.read(arena, args, &budget.source_left);
+    if (read.failed) return read_failure(arena, w, original, read.text, read, null, names.items, kinds.items);
+    const diagnostic = try read_diagnostic(arena, read);
+    // An invalid or unavailable outline cannot establish a declaration's location.
+    const parsed = if (diagnostic == null) try parse_source(arena, read.text) else null;
+    var why = diagnostic orelse try result_error(arena, parsed, names.items, kinds.items);
     var bytes: usize = 0;
     if (why == null) {
         const items = array_of(parsed.?, "items");
@@ -688,12 +702,13 @@ fn failure(w: *Writer, original: []const u8, why: []const u8) Writer.Error!void 
 const Object = std.json.ObjectMap;
 const Value = std.json.Value;
 
-fn parse_object(arena: Allocator, text: []const u8) ?Object {
-    const value = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch return null;
-    return switch (value) {
-        .object => |object| object,
-        else => null,
+fn parse_source(arena: Allocator, text: []const u8) Allocator.Error!?Object {
+    const value = std.json.parseFromSliceLeaky(Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
     };
+    // Valid JSON without declaration fields is empty, not a failed JSON read.
+    return if (value == .object) value.object else .empty;
 }
 
 fn array_of(object: Object, key: []const u8) []Value {
@@ -761,14 +776,27 @@ fn covers(item: Value) bool {
 
 /// Why a read gives no inline source; null: every requested body came whole. A read can
 /// succeed with missing, ambiguous or cut results: none of them is inline source.
+fn read_diagnostic(arena: Allocator, read: Read) Allocator.Error!?[]const u8 {
+    if (read.details.len == 0) return null;
+    const value = std.json.parseFromSliceLeaky(Value, arena, read.details, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "unavailable: invalid read diagnostics",
+    };
+    if (value != .object) return null;
+    const outline = value.object.get("outline") orelse return null;
+    if (outline == .null) return null;
+    return try arena.print("unavailable outline: {s}; {s}", .{
+        string_of(outline, "state"), string_of(outline, "hint"),
+    });
+}
+
 fn result_error(
     arena: Allocator,
-    read: Read,
     parsed: ?Object,
     names: []const []const u8,
     kinds: []const Kind,
 ) Allocator.Error!?[]const u8 {
-    const object = parsed orelse return if (read.failed) read.text else "unavailable: read " ++
+    const object = parsed orelse return "unavailable: read " ++
         "did not return structured source (path may have changed or recovered); source not " ++
         "supplied";
     for ([_][]const u8{ "missing", "ambiguous", "more" }) |key| {
@@ -778,7 +806,6 @@ fn result_error(
             .{key},
         );
     }
-    if (read.failed) return read.text;
     const items = array_of(object, "items");
     if (items.len == 0 or (kinds.len == 0 and items.len > names.len))
         return "missing declarations; no complete source resolved";
@@ -1004,7 +1031,12 @@ const Fixture = struct {
         try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
     }
 
-    fn read_fn(context: *anyopaque, arena: Allocator, args_json: []const u8) Allocator.Error!Read {
+    fn read_fn(
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+        _: *u32,
+    ) Allocator.Error!Read {
         const fixture: *Fixture = @ptrCast(@alignCast(context));
         fixture.reads += 1;
         if (fixture.refusal) |why| return .{ .text = why, .failed = true };

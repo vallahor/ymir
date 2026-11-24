@@ -13,6 +13,7 @@ const assert = std.debug.assert;
 const env_file = @import("env_file.zig");
 const FileLock = @import("../platform/file_lock.zig");
 const transport = @import("../providers/transport.zig");
+const Login = @import("../agent/login.zig");
 const exchange = @import("../providers/exchange.zig");
 const adapter = @import("../providers/adapter.zig");
 
@@ -57,8 +58,8 @@ pub fn init(gpa: Allocator, io: std.Io, env_path: []const u8) ChatgptLogin {
     return .{ .gpa = gpa, .io = io, .env_path = env_path };
 }
 
-/// The login of the transport's calls.
-pub fn login(chatgpt: *ChatgptLogin) transport.Login {
+/// The login of the agent's requests.
+pub fn login(chatgpt: *ChatgptLogin) Login {
     return .{ .context = chatgpt, .prepare_fn = prepare, .renew_fn = renew };
 }
 
@@ -74,7 +75,8 @@ fn prepare(
     link: transport.Link,
     current: adapter.Credential,
     buffer: []u8,
-) transport.Login.Prepared {
+    note: Login.Note,
+) Login.Prepared {
     const chatgpt: *ChatgptLogin = @ptrCast(@alignCast(context));
     const io = chatgpt.io;
     const kept = chatgpt.token_now(current, buffer);
@@ -95,7 +97,7 @@ fn prepare(
                 return .{ .credential = credential, .renewed = result == .refreshed };
             }
         },
-        .failed => |failure| note(failure),
+        .failed => |failure| note_failure(note, failure),
     }
     // A failed renewal before the request: the request's refusal gets no second one.
     return .{ .credential = kept, .renewed = true };
@@ -106,6 +108,7 @@ fn renew(
     link: transport.Link,
     rejected: adapter.Credential,
     buffer: []u8,
+    note: Login.Note,
 ) ?adapter.Credential {
     const chatgpt: *ChatgptLogin = @ptrCast(@alignCast(context));
     var arena: std.heap.ArenaAllocator = .init(chatgpt.gpa);
@@ -122,14 +125,14 @@ fn renew(
             return copy(buffer, fresh);
         },
         .failed => |failure| {
-            note(failure);
+            note_failure(note, failure);
             return null;
         },
     }
 }
 
 /// The token to send: this process's newest one, else the selection's (copied to `buffer`).
-fn token_now(
+pub fn token_now(
     chatgpt: *ChatgptLogin,
     selected: adapter.Credential,
     buffer: []u8,
@@ -156,9 +159,9 @@ fn copy(buffer: []u8, secret: []const u8) ?adapter.Credential {
     return .{ .secret = buffer[0..secret.len] };
 }
 
-fn note(failure: Failure) void {
-    const text = failure.text() orelse return;
-    std.log.warn("{s}", .{text});
+/// The reference notifies the user of a renewal's lock failure; the other failures stay quiet.
+fn note_failure(note: Login.Note, failure: Failure) void {
+    note.send(.@"error", failure.text() orelse return);
 }
 
 pub fn now_s(io: std.Io) i64 {
@@ -713,6 +716,66 @@ test "chatgpt login: two refreshes at once send one request" {
     try testing.expect(endpoint.locks_right);
 }
 
+fn renew_task(
+    chatgpt: *ChatgptLogin,
+    link: transport.Link,
+    buffer: []u8,
+) ?adapter.Credential {
+    return chatgpt.login().renew(link, .{ .secret = "old-access" }, buffer, .none);
+}
+
+test "chatgpt login: two runners refused at once renew with one token request" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try env_of(arena, &tmp, "CHATGPT_ACCESS_TOKEN=old-access\n" ++
+        "CHATGPT_REFRESH_TOKEN=old-refresh\nCHATGPT_CLIENT_ID=fake-client\n");
+    // One answer: a second token request would find no reply and fail its renewal.
+    const replies = [_]fake.Reply{.{ .status = .{ .code = 200, .body = NEW_TOKENS } }};
+    var server = try fake.Server.init(io, 0, &replies);
+    defer server.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &server, io, gpa });
+    defer _ = serving.cancel(io) catch {};
+    const token_url = try arena.print("http://127.0.0.1:{d}/oauth/token", .{server.port});
+    // Each runner has its own login and its own HTTP client.
+    var clients: [2]std.http.Client = @splat(.{ .allocator = gpa, .io = io });
+    defer for (&clients) |*client| client.deinit();
+    var detached: [2]std.Io.Group = @splat(.init);
+    defer for (&detached) |*group| group.cancel(io);
+    var lookups: [2]transport.Lookups = @splat(.{});
+    var logins: [2]ChatgptLogin = @splat(.init(gpa, io, path));
+    var buffers: [2][adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
+    // The test holds the refresh lock until both runners wait for it: the renewals overlap.
+    const lock_path = try arena.print("{s}.refresh-{s}.lock", .{ path, PROVIDER });
+    var held = try FileLock.acquire(io, lock_path, 1_000);
+    var tasks: [2]std.Io.Future(?adapter.Credential) = undefined;
+    for (&tasks, &logins, 0..) |*task, *login_value, index| {
+        login_value.token_url = token_url;
+        const link: transport.Link = .{
+            .client = &clients[index],
+            .detached = &detached[index],
+            .lookups = &lookups[index],
+        };
+        task.* = try io.concurrent(renew_task, .{ login_value, link, &buffers[index] });
+    }
+    try io.sleep(.fromMilliseconds(50), .awake);
+    held.release(io);
+    for (&tasks) |*task| {
+        const fresh = task.await(io) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("new-access", fresh.secret);
+    }
+    try testing.expectEqual(1, server.served);
+    try testing.expectEqual(1, server.bodies.items.len);
+    try testing.expectEqualStrings(
+        "grant_type=refresh_token&client_id=fake-client&refresh_token=old-refresh",
+        server.bodies.items[0],
+    );
+}
+
 test "chatgpt login: a token that ends soon is renewed before the request over HTTP" {
     const gpa = testing.allocator;
     const io = testing.io;
@@ -741,7 +804,7 @@ test "chatgpt login: a token that ends soon is renewed before the request over H
     chatgpt.token_url = try arena.print("http://127.0.0.1:{d}/oauth/token", .{server.port});
     const handle = chatgpt.login();
     var buffer: [adapter.CREDENTIAL_BYTES_MAX]u8 = undefined;
-    const prepared = handle.prepare_fn(handle.context, link, .{ .secret = soon }, &buffer);
+    const prepared = handle.prepare(link, .{ .secret = soon }, &buffer, .none);
     try testing.expect(prepared.renewed);
     try testing.expectEqualStrings(later, prepared.credential.secret);
     try testing.expectEqual(1, server.served);
@@ -750,7 +813,7 @@ test "chatgpt login: a token that ends soon is renewed before the request over H
         server.bodies.items[0],
     );
     // The new token is far from its end: no request; the selection's old token is replaced.
-    const again = handle.prepare_fn(handle.context, link, .{ .secret = soon }, &buffer);
+    const again = handle.prepare(link, .{ .secret = soon }, &buffer, .none);
     try testing.expect(!again.renewed);
     try testing.expectEqualStrings(later, again.credential.secret);
     try testing.expectEqualStrings(later, (try env_file.load(arena, io, path)).get(ACCESS_ENV).?);

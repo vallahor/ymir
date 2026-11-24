@@ -94,22 +94,38 @@ fn draw(
     options: Options,
     search: bool,
 ) Error!Result {
-    const group_id = try element.box_begin(ctx, src, .{
-        .key = options.key,
+    const group_id = try ctx.make_id(src, options.key);
+    var input = options.input;
+    input.disabled = input.disabled or options.disabled;
+    if (options.tab_index != 0) input.tab_index = options.tab_index;
+    const input_src = @src();
+    // Predict the child ID without registering it. The input registers its own ID.
+    const input_id = ids.make(group_id, input_src, input.key);
+    var box: element.BoxOptions = .{
         .tag = options.tag,
         .semantic = .group,
         .width = options.width,
         .gap = .xs,
         .align_y = .center,
-    });
+    };
+    if (search) {
+        box.padding_x = .md;
+        box.padding_y = .sm;
+        box.gap = .text_pad; // One gap on either side of the editable text.
+        box.overlay_border = true;
+        const look = element.resolve(ctx, .input, .xs, .{
+            .disabled = input.disabled,
+            .focus = !input.disabled and (input.focus orelse (ctx.focus == input_id)),
+            .invalid = input.invalid,
+        });
+        try element.styled_open(ctx, group_id, look, box);
+        input.embedded = true;
+        input.embedded_padding = .none;
+    } else {
+        try element.box_open(ctx, group_id, box);
+    }
     defer ctx.close();
-    var input = options.input;
-    input.disabled = input.disabled or options.disabled;
-    if (options.tab_index != 0) input.tab_index = options.tab_index;
     const prefix_fired = try addon(ctx, @src(), options.prefix, input.disabled, input.tab_index);
-    const input_src = @src();
-    // Predict the child ID without registering it. The input registers its own ID.
-    const input_id = ids.make(group_id, input_src, input.key);
     const escape = search and !input.disabled and buffer.len > 0 and
         (input.focus orelse (ctx.focus == input_id)) and take_escape(ctx, src);
     var result: Result = .{

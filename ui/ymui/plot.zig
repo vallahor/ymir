@@ -18,18 +18,126 @@ pub const Span = struct {
     }
 };
 
-/// Time values are UTC Unix seconds. Category values are zero-based indices; their
-/// centers cover the range, with half a band on either end. Inverse values are fractional.
+/// A filled sector or ring segment. Angles start at 12 o'clock and increase clockwise.
+pub const Arc = struct {
+    center: Canvas.Point,
+    inner_radius: f32 = 0,
+    outer_radius: f32,
+    start: f32 = 0,
+    sweep: f32,
+    /// Remove this much angle from the outer edge. The inner gap uses the same arc length.
+    pad: f32 = 0,
+
+    const TURN: f32 = std.math.tau;
+    const STEPS_MAX = 32;
+
+    fn valid(arc: Arc) bool {
+        return std.math.isFinite(arc.center.x) and std.math.isFinite(arc.center.y) and
+            std.math.isFinite(arc.outer_radius) and arc.inner_radius >= 0 and
+            arc.inner_radius <= arc.outer_radius and std.math.isFinite(arc.start) and
+            arc.sweep >= 0 and arc.sweep <= TURN and arc.pad >= 0 and arc.pad <= TURN;
+    }
+
+    fn point(arc: Arc, radius: f32, angle: f32) Canvas.Point {
+        return .{
+            .x = arc.center.x + radius * @sin(angle),
+            .y = arc.center.y - radius * @cos(angle),
+        };
+    }
+
+    pub fn centroid(arc: Arc) error{InvalidGeometry}!Canvas.Point {
+        if (!arc.valid()) return error.InvalidGeometry;
+        const radius = arc.inner_radius + (arc.outer_radius - arc.inner_radius) / 2;
+        return arc.point(radius, @mod(arc.start, TURN) + arc.sweep / 2);
+    }
+
+    /// Test the unpadded slice. Decorative gaps do not make hover targets smaller.
+    pub fn contains(arc: Arc, position: Canvas.Point) bool {
+        if (!arc.valid() or arc.outer_radius <= arc.inner_radius or arc.sweep == 0) return false;
+        const x = @as(f64, position.x) - arc.center.x;
+        const y = @as(f64, position.y) - arc.center.y;
+        const radius = @sqrt(x * x + y * y);
+        if (!(radius >= arc.inner_radius and radius <= arc.outer_radius)) return false;
+        if (arc.inner_radius == 0 and radius == 0) return arc.sweep == TURN;
+        const angle = std.math.atan2(@as(f32, @floatCast(x)), @as(f32, @floatCast(-y)));
+        return @mod(angle - @mod(arc.start, TURN), TURN) < arc.sweep;
+    }
+
+    pub fn draw(arc: Arc, canvas: Canvas, options: Canvas.AreaOptions) Canvas.Error!void {
+        if (!arc.valid()) return error.InvalidGeometry;
+        if (arc.outer_radius == arc.inner_radius or arc.sweep <= arc.pad) return;
+        const start = @mod(arc.start, TURN);
+        const outer_sweep = arc.sweep - arc.pad;
+        const pad_length = @as(f64, arc.pad) * arc.outer_radius;
+        const inner_pad: f32 = if (arc.inner_radius > 0)
+            @floatCast(@min(0.8 * arc.sweep, pad_length / arc.inner_radius))
+        else
+            0;
+        const steps: usize = @intFromFloat(@max(2, @ceil(outer_sweep / TURN * STEPS_MAX)));
+        const count = steps + 1;
+        var points: [2 * (STEPS_MAX + 1)]Canvas.Point = undefined;
+        const total = if (arc.inner_radius == 0) count + 1 else 2 * count;
+        for (0..count) |index| {
+            const offset: f32 = @floatFromInt(index);
+            const scale: f32 = @floatFromInt(steps);
+            const outer_angle = start + arc.pad / 2 + outer_sweep * offset / scale;
+            points[index] = arc.point(arc.outer_radius, outer_angle);
+            if (arc.inner_radius > 0) {
+                const inner_offset = (arc.sweep - inner_pad) * offset / scale;
+                const inner_angle = start + inner_pad / 2 + inner_offset;
+                points[total - 1 - index] = arc.point(arc.inner_radius, inner_angle);
+            }
+        }
+        if (arc.inner_radius == 0) points[count] = arc.center;
+        try canvas.polygon(points[0..total], options);
+    }
+};
+
+/// Accumulate the series for one column in input order. Missing values have zero height.
+/// Reset at each new column. Diverging stacks keep positive and negative baselines separate.
+pub const Stack = struct {
+    pub const Mode = enum { cumulative, diverging };
+    pub const SERIES_MAX = 8;
+    pub const StackError = error{ InvalidValue, TooManySeries };
+
+    mode: Mode = .cumulative,
+    positive: f128 = 0,
+    negative: f128 = 0,
+    count: u8 = 0,
+
+    pub fn push(stack: *Stack, sample: ?f64) StackError!Span {
+        if (stack.count >= SERIES_MAX) return error.TooManySeries;
+        const value = sample orelse 0;
+        if (!std.math.isFinite(value)) return error.InvalidValue;
+        const diverges = stack.mode == .diverging and value < 0;
+        const base = if (diverges) &stack.negative else &stack.positive;
+        const start = base.*;
+        base.* += value;
+        stack.count += 1;
+        return .{ .start = saturated(start), .end = saturated(base.*) };
+    }
+
+    fn saturated(value: f128) f64 {
+        const limit = std.math.floatMax(f64);
+        return @floatCast(std.math.clamp(value, -limit, limit));
+    }
+};
+
+/// Time values are UTC Unix seconds. Category and point values are zero-based indices.
+/// Categories leave half a band at each end; points span both endpoints.
+/// Inverse values are fractional.
 pub const Scale = union(enum) {
     linear: Span,
     log: Span,
     time: Span,
     category: []const []const u8,
+    point: []const []const u8,
 
     pub fn domain(scale: Scale) Error!Span {
         const span: Span = switch (scale) {
             .linear, .log, .time => |span| span,
             .category => |labels| .{ .start = -0.5, .end = number(labels.len) - 0.5 },
+            .point => |labels| .{ .start = 0, .end = number(labels.len -| 1) },
         };
         if (!span.finite()) return error.InvalidDomain;
         if (scale == .log and @min(span.start, span.end) <= 0) return error.InvalidDomain;
@@ -84,14 +192,14 @@ pub const Scale = union(enum) {
             .linear => nice_ticks(low, high, wanted),
             .log => log_ticks(low, high, wanted),
             .time => time_ticks(low, high, wanted),
-            .category => |labels| category_ticks(labels.len, wanted),
+            .category, .point => |labels| category_ticks(labels.len, wanted),
         };
     }
 
     pub fn label(scale: Scale, tick: f64, unit: TimeUnit, buffer: []u8) Error![]const u8 {
         if (!std.math.isFinite(tick)) return error.InvalidValue;
         return switch (scale) {
-            .category => |labels| blk: {
+            .category, .point => |labels| blk: {
                 if (tick < 0 or tick >= number(labels.len)) return error.InvalidValue;
                 if (@trunc(tick) != tick) return error.InvalidValue;
                 const bytes = labels[@intFromFloat(tick)];
@@ -104,6 +212,26 @@ pub const Scale = union(enum) {
         };
     }
 };
+
+pub const CategoryIndex = enum(u32) { _ };
+
+/// Map known category indices to a repeating set of outputs, such as a palette.
+/// Category labels are not keys; callers resolve them at the data boundary.
+pub fn Ordinal(comptime Output: type) type {
+    return struct {
+        const Self = @This();
+        category_count: u32,
+        outputs: []const Output,
+        unknown: ?Output = null,
+
+        pub fn map(scale: Self, index: ?CategoryIndex) ?Output {
+            const position = @backingInt(index orelse return scale.unknown);
+            if (position >= scale.category_count) return scale.unknown;
+            if (scale.outputs.len == 0) return null;
+            return scale.outputs[position % scale.outputs.len];
+        }
+    };
+}
 
 pub const TimeUnit = enum { second, minute, hour, day, week, month, year };
 
@@ -595,12 +723,16 @@ fn measure_axis(ctx: *const Context, axis: ?Axis, max_width: f32) Error!TickLabe
     const ticks = try active.scale.ticks(active.ticks);
     for (ticks.slice()) |tick| {
         var label: TickLabel = .{ .part = @floatCast(try active.scale.unit_part(tick)) };
-        const bytes = switch (active.scale) {
-            .category => |names| names[@intFromFloat(tick)],
-            else => try active.scale.label(tick, ticks.unit, &label.bytes),
+        const names = switch (active.scale) {
+            .category, .point => |names| names,
+            else => null,
         };
+        const bytes = if (names) |text|
+            text[@intFromFloat(tick)]
+        else
+            try active.scale.label(tick, ticks.unit, &label.bytes);
         const fit = fit_text(ctx, .small, bytes, max_width);
-        if (active.scale == .category) @memcpy(label.bytes[0..fit.len], fit);
+        if (names != null) @memcpy(label.bytes[0..fit.len], fit);
         label.len = @intCast(fit.len);
         label.width = ctx.text_size(.small, fit).width;
         result.width = @max(result.width, label.width);

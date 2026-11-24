@@ -98,8 +98,11 @@ URL, the body and the headers other than the credential stay the same.
   set, the call sends one `stop cancelled` and no event after it.
 - **Retryable** errors (a transport failure before the first frame, 408, 409, 425, 429, 5xx,
   overload and rate limit events) are sent again with backoff, up to four retries.
-- **Auth renew.** A complete 401 before any frame on a host-managed login renews the login once
-  and sends the same request again.
+- **Auth renew.** The agent's request loop renews a host-managed login, not the transport.
+  Before the send, the login gives the credential and renews a token that ends soon. A complete
+  401 before any frame ends the call at once; the agent renews the login once and sends the same
+  body again with the new credential. After that renewal (or one before the send), the transport
+  retries a refusal with backoff.
 - **Fatal** errors (an invalid request, a refusal, a missing terminal event) end the call.
 - **DNS.** A free pooled connection needs no lookup. Else a host name is looked up once per host at a
   time: a call for a host whose lookup is pending waits for that lookup and starts no thread, so a

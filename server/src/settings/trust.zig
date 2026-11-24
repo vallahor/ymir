@@ -217,6 +217,28 @@ fn stored(
     return .{ .trusted = true, .root = root, .hosts = hosts.items };
 }
 
+/// Read only explicit consent in the older HOME store. Its implicit migration never grants
+/// trust here, and a legacy record grants no shared network hosts.
+pub fn reference_consent(
+    arena: std.mem.Allocator,
+    home: []const u8,
+    root: []const u8,
+) error{OutOfMemory}!bool {
+    if (root.len == 0 or !std.fs.path.isAbsolute(home)) return false;
+    const dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const path = try std.fs.path.joinZ(arena, &.{ dir, STORE_FILE });
+    private.check_existing(path) catch return false;
+    const sqlite = @import("../store/sqlite.zig");
+    var db = sqlite.Db.open(path, .read_only) catch return false;
+    defer db.close();
+    if ((db.user_version() catch return false) != 0) return false;
+    var row = db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1 AND how = 'user'") catch
+        return false;
+    defer row.finalize();
+    row.bind_text(1, root) catch return false;
+    return row.step() catch false;
+}
+
 /// `root` is one of the roots of `list` (an `ENV` value), at most `ENV_ROOTS_MAX` read.
 pub fn listed(list: []const u8, root: []const u8) bool {
     if (root.len == 0) return false;
@@ -419,6 +441,32 @@ test "workspace trust: a linked worktree is its own root" {
         try fixture.path(arena, "repo/.ymir/local/worktrees/w"),
         answer.root,
     );
+}
+
+test "workspace trust: a private reference store grants only explicit user consent" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
+    const path = try std.fs.path.joinZ(arena, &.{ fixture.base, ".ymir", STORE_FILE });
+    const root = try fixture.path(arena, "repo");
+    try testing.expect(!(try reference_consent(arena, fixture.base, root)));
+    try private.ensure_private(path);
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_write);
+    defer db.close();
+    try db.exec("CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, " ++
+        "at INTEGER NOT NULL) WITHOUT ROWID");
+    var row = try db.prepare("INSERT INTO trusted_root (root, how, at) VALUES (?1, 'known', 1)");
+    defer row.finalize();
+    try row.bind_text(1, root);
+    try testing.expect(!(try row.step()));
+    try testing.expect(!(try reference_consent(arena, fixture.base, root)));
+    try db.exec("UPDATE trusted_root SET how = 'user'");
+    try testing.expect(try reference_consent(arena, fixture.base, root));
+    try testing.expect(!(try reference_consent(arena, fixture.base, fixture.base)));
 }
 
 test "workspace trust: no known-before rule: a project.db older than the store trusts nothing" {

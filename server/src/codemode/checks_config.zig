@@ -50,6 +50,8 @@ pub const Config = struct {
     /// The checks.json files (the user's, then the project's) that each tests{}, headless{},
     /// steps{} and gate{} call reads again with `io`. Empty: the runners and the gate stay.
     files: []const []const u8 = &.{},
+    launch: []const u8 = "",
+    languages: @import("../settings/languages.zig").Table = .{},
 
     /// The config as the files are now: their runners and gate, with these parsers, io and
     /// files. A file that is missing or not valid is skipped, as at the start.
@@ -60,7 +62,52 @@ pub const Config = struct {
         fresh.parsers = config.parsers;
         fresh.io = config.io;
         fresh.files = config.files;
+        fresh.launch = config.launch;
+        fresh.languages = config.languages;
         return fresh;
+    }
+
+    /// A runner example for the nearest matching language in the working tree.
+    pub fn example(config: Config, arena: Allocator) Allocator.Error![]const u8 {
+        const io = config.io orelse return "";
+        var folder = config.launch;
+        for (0..256) |_| {
+            if (folder.len == 0) break;
+            for (config.languages.entries) |entry| {
+                const hint = std.json.parseFromSliceLeaky(struct {
+                    run: []const []const u8 = &.{},
+                    format: []const u8 = "",
+                }, arena, entry.get("test") orelse continue, .{
+                    .ignore_unknown_fields = true,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                if (hint.run.len == 0) continue;
+                const markers = std.json.parseFromSliceLeaky(
+                    []const []const u8,
+                    arena,
+                    entry.get("markers") orelse continue,
+                    .{},
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                for (markers) |marker| {
+                    if (!try has_marker(io, arena, folder, marker)) continue;
+                    const item = if (hint.format.len == 0)
+                        try std.json.Stringify.valueAlloc(arena, .{ .id = "tests", .run = hint.run }, .{})
+                    else
+                        try std.json.Stringify.valueAlloc(arena, .{ .id = "tests", .run = hint.run, .format = hint.format }, .{});
+                    return arena.print(", e.g. {{\"runners\":[{s}]}}", .{item});
+                }
+            }
+            if (try has_marker(io, arena, folder, ".git")) break;
+            const parent = std.fs.path.dirname(folder) orelse break;
+            if (parent.len >= folder.len) break;
+            folder = parent;
+        }
+        return "";
     }
 
     /// The Lua source of the user's parser of that format; null: none.
@@ -79,6 +126,23 @@ pub const Config = struct {
         return null;
     }
 };
+
+fn has_marker(io: std.Io, arena: Allocator, folder: []const u8, marker: []const u8) Allocator.Error!bool {
+    if (std.mem.findAny(u8, marker, "*?[") == null) {
+        const path = try std.fs.path.join(arena, &.{ folder, marker });
+        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+        return true;
+    }
+    var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var entries = dir.iterate();
+    const matches = @import("../policy/rules.zig").star_match;
+    for (0..8192) |_| {
+        const entry = (entries.next(io) catch return false) orelse return false;
+        if (entry.kind != .directory and matches(marker, entry.name)) return true;
+    }
+    return false;
+}
 
 /// The config as the files apply one by one. Everything lives in the arena.
 pub const Builder = struct {

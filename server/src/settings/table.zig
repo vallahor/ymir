@@ -212,6 +212,7 @@ pub const Key = enum(u8) {
     codemode_preferred,
     effort_escalate,
     session_start,
+    worker_start_context,
     driver,
     claim_policy,
     checks,
@@ -267,7 +268,7 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .tools_mode = .{
             .kind = .choice,
             .choices = &TOOLS_MODES,
-            .default = "\"all\"",
+            .default = "\"codemode\"",
             .layers = ALL,
             .effect = "The tools the provider gets: all sends every tool and codemode, codemode " ++
                 "sends codemode alone. The environment variable YMIR_TOOLS overrides it.",
@@ -374,6 +375,11 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .effect = "Where a new session starts: the folder where ymir was started (or the " ++
                 "path given), or the project root (the first folder at or above it with a " ++
                 ".git entry).",
+        },
+        .worker_start_context = .{
+            .kind = .any,
+            .layers = .initOne(.project),
+            .effect = "Receiver-local files and role-specific signatures in a worker's first notice.",
         },
         .driver = .{
             .kind = .choice,

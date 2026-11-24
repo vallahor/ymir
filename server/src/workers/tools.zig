@@ -548,6 +548,11 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
         .text = EFFORT_ERROR,
         .failed = true,
     };
+    if (coordinator.caller.role == .consultant) return coordinator.refuse(
+        arena,
+        "worker start: a consultant starts and commands no workers",
+        .{},
+    );
     try coordinator.may_start(arena);
     if (std.mem.trim(
         u8,

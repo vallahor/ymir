@@ -20,6 +20,13 @@ const catalog_module = @import("../codemode/catalog.zig");
 pub const Notice = struct {
     text: []const u8,
     skill: ?@import("../providers/types.zig").SkillProvenance = null,
+    /// Data from the runner, not user input or a request to read other files.
+    literal: bool = false,
+};
+
+pub const Note = struct {
+    level: protocol.NoticeLevel,
+    text: []const u8,
 };
 
 pub const UserItem = struct {
@@ -64,6 +71,9 @@ pub const Output = union(enum) {
     /// A warning for the user: a `notice` item with code `notify`; the turn goes on. Valid
     /// until the next call.
     warning: []const u8,
+    /// A note for the user at its level (a login renewal): a `notice` item with code
+    /// `notify`; the turn goes on. Valid until the next call.
+    note: Note,
     /// The provider call waits, then sends the failed request again; the turn goes on. The
     /// text is valid until the next call.
     retry_start: provider_types.Retry,
@@ -227,11 +237,22 @@ pub const TrustSink = struct {
 pub const BackendSink = struct {
     context: ?*anyopaque = null,
     to_ymir_fn: ?*const fn (context: ?*anyopaque) void = null,
+    native_models_fn: ?*const fn (?*anyopaque, std.mem.Allocator) error{OutOfMemory}![]const Model =
+        null,
 
     pub const none: BackendSink = .{};
 
     pub fn can_move(sink: BackendSink) bool {
         return sink.to_ymir_fn != null;
+    }
+
+    /// The models the runner can offer before leaving the child backend.
+    pub fn native_models(
+        sink: BackendSink,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}![]const Model {
+        const models = sink.native_models_fn orelse return &.{};
+        return models(sink.context, arena);
     }
 
     /// The session's turns run on ymir's agent from now on; the idle claude child ends.
@@ -261,10 +282,6 @@ pub const RewindTools = struct {
         name: rewind_module.Name,
         args_json: []const u8,
     ) rewind_module.Result,
-
-    pub const DESCRIPTION = "\nExploration: tools.checkpoint{goal=...} marks the context; " ++
-        "tools.rewind{report=..., files=false, force=false} replaces the exploration with " ++
-        "the report after the script. files=true also restores files to the checkpoint.";
 };
 
 /// Overlays the two agent-owned tools on a single script's catalog. A streamed script can
@@ -390,6 +407,31 @@ pub const GateResult = union(enum) {
 pub const Gate = struct {
     context: ?*anyopaque = null,
     check_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) GateResult = null,
+    /// The outer codemode call needs no argument-dependent check. Nested calls still check policy.
+    codemode_stream: bool = false,
+    /// Checks without an approval request or an audit row.
+    preview_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) bool = null,
+
+    pub fn allows_codemode_stream(gate: Gate) bool {
+        return gate.check_fn == null or gate.codemode_stream;
+    }
+
+    pub fn allows_early(gate: Gate, call: ToolCall) bool {
+        if (gate.preview_fn) |preview| return preview(gate.context, call);
+        return gate.check_fn == null;
+    }
+
+    pub fn nested_refusal(gate: Gate, arena: std.mem.Allocator, call: ToolCall) std.mem.Allocator.Error![]const u8 {
+        return switch (gate.check(call)) {
+            .allow => "",
+            .deny => |text| try arena.dupe(u8, text),
+            .ask => |approval| try arena.print(
+                "Blocked: the policy asks before {s} {s}, and a script cannot ask; make this call " ++
+                    "directly.",
+                .{ call.name, approval.what },
+            ),
+        };
+    }
 
     pub const none: Gate = .{};
 

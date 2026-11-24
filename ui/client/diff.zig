@@ -1,7 +1,12 @@
-//! File sections in the Git patch returned by vcs/diff. The patch and paths borrow the reply.
+//! File inputs for the diff view, from Git replies or recorded timeline patches.
 const std = @import("std");
 const timeline = @import("timeline.zig");
 const wire = @import("wire.zig");
+
+pub const Patch = struct {
+    text: []const u8,
+    spans: []const timeline.CodeSpan = &.{},
+};
 
 pub const FileInput = struct {
     path: []const u8,
@@ -9,6 +14,8 @@ pub const FileInput = struct {
     del: u32 = 0,
     patch: []const u8 = "",
     spans: []const timeline.CodeSpan = &.{},
+    /// Independent recorded patches. Git inputs use `patch` and `spans` instead.
+    parts: []const Patch = &.{},
 };
 
 pub const Error = std.mem.Allocator.Error || error{ BadPatch, TooManyFiles };
@@ -66,6 +73,273 @@ pub fn files(arena: std.mem.Allocator, patch: []const u8, limit: usize) Error![]
     return result.items;
 }
 
+// Match the diff store's input limits. The store also bounds decoded rows and display bytes.
+const FILES_MAX = 256;
+const PATCH_BYTES_MAX = 256 << 10;
+const PARTS_MAX = 2048;
+const SPANS_MAX = 4096;
+
+/// Collect patches from successful edits, writes, nested records, and completed file changes.
+/// Paths under `root` become relative, ordered by first appearance. Independent parts keep
+/// their original line numbers and sort stably by their first numbered row. Text borrows
+/// `source` until its next change; result arrays and rebased spans use `arena`.
+/// `TooManyFiles` means the file limit was exceeded; `BadPatch` means a patch budget was exceeded.
+pub fn recorded_files(
+    arena: std.mem.Allocator,
+    source: *const timeline.Timeline,
+    root: []const u8,
+    limit: usize,
+) Error![]const FileInput {
+    var collected: Recorded = .{
+        .arena = arena,
+        .root = root,
+        .limit = @min(limit, FILES_MAX),
+    };
+    for (0..source.row_count()) |index| {
+        const row = source.row(@intCast(index));
+        switch (row.detail) {
+            .tool => |tool| switch (tool.verb) {
+                .codemode => {
+                    // The nested records are individually successful, even if the script failed.
+                    if (row.state == .completed or row.state == .failed) {
+                        try collected.script(row);
+                    }
+                },
+                .edit, .write => {
+                    if (row.state != .completed or row.subject.len == 0 or row.patch.len == 0) {
+                        continue;
+                    }
+                    const path = relative_path(row.subject, root);
+                    if (collected.has_record(source, tool.parent, path, row.patch)) continue;
+                    try collected.add(path, .{ .text = row.patch, .spans = row.patch_code });
+                },
+                else => {},
+            },
+            .file_change => {
+                if (row.state == .completed and row.title.len != 0 and row.body.len != 0) {
+                    try collected.add(relative_path(row.title, root), .{
+                        .text = row.body,
+                        .spans = row.body_code,
+                    });
+                }
+            },
+            else => {},
+        }
+    }
+    return collected.finish();
+}
+
+/// The display spelling of a path in the project.
+pub fn relative_path(path: []const u8, root: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, path, "./")) return path[2..];
+    if (root.len == 0) return path;
+    const base = std.mem.trimEnd(u8, root, "/");
+    if (path.len > base.len + 1 and path[base.len] == '/' and
+        std.mem.startsWith(u8, path, base)) return path[base.len + 1 ..];
+    return path;
+}
+
+const Recorded = struct {
+    const Part = struct {
+        file: u32,
+        line: u64,
+        patch: Patch,
+        claimed: bool = false,
+
+        fn less(_: void, a: Part, b: Part) bool {
+            if (a.file != b.file) return a.file < b.file;
+            return a.line < b.line;
+        }
+    };
+    const Counts = struct { add: u32 = 0, del: u32 = 0 };
+    const Range = struct { start: u32, end: u32 };
+
+    arena: std.mem.Allocator,
+    root: []const u8,
+    limit: usize,
+    paths: std.array_hash_map.String(u32) = .empty,
+    counts: std.ArrayList(Counts) = .empty,
+    parts: std.ArrayList(Part) = .empty,
+    scripts: std.AutoHashMapUnmanaged(timeline.RowIndex, Range) = .empty,
+    bytes_left: usize = PATCH_BYTES_MAX,
+    spans_left: usize = SPANS_MAX,
+
+    fn add(records: *Recorded, path: []const u8, patch: Patch) Error!void {
+        if (patch.text.len > records.bytes_left or patch.spans.len > records.spans_left or
+            records.parts.items.len == PARTS_MAX) return error.BadPatch;
+        const entry = try records.paths.getOrPut(records.arena, path);
+        if (!entry.found_existing) {
+            if (records.counts.items.len == records.limit) return error.TooManyFiles;
+            entry.value_ptr.* = @intCast(records.counts.items.len);
+            try records.counts.append(records.arena, .{});
+        }
+        records.bytes_left -= patch.text.len;
+        records.spans_left -= patch.spans.len;
+        const file = entry.value_ptr.*;
+        const stats = patch_stats(patch.text);
+        records.counts.items[file].add += stats.add;
+        records.counts.items[file].del += stats.del;
+        try records.parts.append(records.arena, .{
+            .file = file,
+            .line = stats.line,
+            .patch = patch,
+        });
+    }
+
+    fn script(records: *Recorded, row: timeline.RowView) Error!void {
+        if (row.patch.len == 0) return;
+        const first = records.parts.items.len;
+        var path: []const u8 = "";
+        var start: usize = 0;
+        var spans = row.patch_code;
+        var lines = std.mem.splitScalar(u8, row.patch, '\n');
+        var offset: usize = 0;
+        while (lines.next()) |line| {
+            const mark = line.len != 0 and line[0] == timeline.PATCH_PATH_MARK;
+            // This is a timeline summary, not a line of the preceding patch.
+            const summary = lines.rest().len == 0 and
+                std.mem.startsWith(u8, line, "\\ ") and std.mem.endsWith(u8, line, " not shown");
+            if (mark or summary) {
+                try records.section(path, row.patch, start, offset, &spans);
+                path = if (mark) line[1..] else "";
+                start = offset + line.len + 1;
+            }
+            offset += line.len + 1;
+        }
+        if (path.len != 0) try records.section(path, row.patch, start, row.patch.len, &spans);
+        if (first != records.parts.items.len) {
+            try records.scripts.put(records.arena, .of(row.index), .{
+                .start = @intCast(first),
+                .end = @intCast(records.parts.items.len),
+            });
+        }
+    }
+
+    fn section(
+        records: *Recorded,
+        path: []const u8,
+        text: []const u8,
+        start: usize,
+        end: usize,
+        spans: *[]const timeline.CodeSpan,
+    ) Error!void {
+        if (path.len == 0 or start == end) return;
+        while (spans.len != 0 and @as(usize, spans.*[0].start) + spans.*[0].len <= start) {
+            spans.* = spans.*[1..];
+        }
+        var local: std.ArrayList(timeline.CodeSpan) = .empty;
+        for (spans.*) |span| {
+            if (span.start >= end) break;
+            if (local.items.len == records.spans_left) return error.BadPatch;
+            const begin = @max(span.start, start);
+            const past = @min(@as(usize, span.start) + span.len, end);
+            try local.append(records.arena, .{
+                .start = @intCast(begin - start),
+                .len = @intCast(past - begin),
+                .role = span.role,
+            });
+        }
+        try records.add(relative_path(path, records.root), .{
+            .text = text[start..end],
+            .spans = local.items,
+        });
+    }
+
+    /// A linked child can repeat a marker section, or carry a patch the script did not retain.
+    /// Match one for one so equal patches from distinct calls do not collapse.
+    fn has_record(
+        records: *Recorded,
+        source: *const timeline.Timeline,
+        parent: timeline.RowIndex,
+        path: []const u8,
+        patch: []const u8,
+    ) bool {
+        const file = records.paths.get(path) orelse return false;
+        const text = without_final_newline(patch);
+        var ancestor = parent;
+        for (0..timeline.DEPTH_MAX) |_| {
+            const index = ancestor.get() orelse break;
+            if (records.scripts.get(ancestor)) |range| {
+                for (records.parts.items[range.start..range.end]) |*part| {
+                    if (part.claimed or part.file != file) continue;
+                    if (std.mem.eql(u8, text, without_final_newline(part.patch.text))) {
+                        part.claimed = true;
+                        return true;
+                    }
+                }
+            }
+            const row = source.row(index);
+            ancestor = if (row.detail == .tool) row.detail.tool.parent else .none;
+        }
+        return false;
+    }
+
+    fn finish(records: *Recorded) Error![]const FileInput {
+        std.mem.sort(Part, records.parts.items, {}, Part.less);
+        const result = try records.arena.alloc(FileInput, records.counts.items.len);
+        const parts = try records.arena.alloc(Patch, records.parts.items.len);
+        var offset: usize = 0;
+        for (result, records.paths.keys(), records.counts.items, 0..) |*file, path, count, index| {
+            const start = offset;
+            while (offset < parts.len) : (offset += 1) {
+                if (records.parts.items[offset].file != index) break;
+                parts[offset] = records.parts.items[offset].patch;
+            }
+            file.* = .{
+                .path = path,
+                .add = count.add,
+                .del = count.del,
+                .parts = parts[start..offset],
+            };
+        }
+        return result;
+    }
+};
+
+fn without_final_newline(text: []const u8) []const u8 {
+    return if (std.mem.endsWith(u8, text, "\n")) text[0 .. text.len - 1] else text;
+}
+
+fn range_start(range: []const u8, side: u8) ?u64 {
+    if (range.len < 2 or range[0] != side) return null;
+    const end = std.mem.findScalar(u8, range, ',') orelse range.len;
+    const first = std.fmt.parseInt(u32, range[1..end], 10) catch return null;
+    return @as(u64, first) + @intFromBool(std.mem.eql(u8, range[end..], ",0"));
+}
+
+const PatchStats = struct { line: u64 = std.math.maxInt(u64), add: u32 = 0, del: u32 = 0 };
+
+fn patch_stats(text: []const u8) PatchStats {
+    var hunk: ?usize = if (std.mem.startsWith(u8, text, "@@ ")) 0 else null;
+    if (hunk == null) {
+        if (std.mem.find(u8, text, "\n@@ ")) |start| hunk = start + 1;
+    }
+    if (hunk == null and std.mem.startsWith(u8, text, "diff --git ")) return .{};
+    var lines = std.mem.splitScalar(u8, text[hunk orelse 0 ..], '\n');
+    var stats: PatchStats = .{};
+    var old: u64 = 1;
+    var new: u64 = 1;
+    while (lines.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len == 0) continue;
+        if (std.mem.startsWith(u8, line, "@@ ")) {
+            var words = std.mem.tokenizeScalar(u8, line, ' ');
+            _ = words.next();
+            old = range_start(words.next() orelse "", '-') orelse old;
+            new = range_start(words.next() orelse "", '+') orelse new;
+            continue;
+        }
+        switch (line[0]) {
+            '+' => stats.add += 1,
+            '-' => stats.del += 1,
+            ' ' => {},
+            else => continue,
+        }
+        if (stats.line == std.math.maxInt(u64)) stats.line = if (line[0] == '-') old else new;
+    }
+    return stats;
+}
+
 test "vcs/diff: split file sections including metadata and count only hunk lines" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -81,4 +355,59 @@ test "vcs/diff: split file sections including metadata and count only hunk lines
     try std.testing.expectEqual(1, found[0].del);
     try std.testing.expectError(error.TooManyFiles, files(state.allocator(), one ++ two, 1));
     try std.testing.expectError(error.BadPatch, files(state.allocator(), "diff --git ?", 1));
+}
+
+test "recorded changes: file order, grouped parts, and only recorded successes" {
+    const testing = std.testing;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var source: timeline.Timeline = .init(testing.allocator);
+    defer source.deinit();
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+        \\{"snapshot_seq":9,"session":{"id":"s","status":"idle","last_seq":9},"items":[
+        \\ {"id":"late","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\  "args":{"path":"/work/z"},"result":{"patch":"@@ -9 +9 @@\n-old\n+late"}}},
+        \\ {"id":"failed","kind":"tool_call","status":"failed","data":{"tool":"edit",
+        \\  "args":{"path":"failed"},"result":{"patch":"+no"}}},
+        \\ {"id":"args","kind":"tool_call","status":"completed","data":{"tool":"edit",
+        \\  "args":{"path":"args","oldText":"old","newText":"new"}}},
+        \\ {"id":"change","kind":"file_change","status":"completed","data":{"path":"a",
+        \\  "kind":"modify","diff":"--- a/a\n+++ b/a\n@@ -2 +2 @@\n-old\n+new"}},
+        \\ {"id":"script","kind":"tool_call","status":"failed","data":{"tool":"codemode",
+        \\  "x-ymir/nested":{"omitted":1,"calls":[
+        \\   {"status":"ok","arguments":{"path":"z"},"details":{"patch":"@@ -2 +0,0 @@\n-cut"}},
+        \\   {"status":"error","arguments":{"path":"ignored"},"details":{"patch":"+no"}},
+        \\   {"status":"ok","arguments":{"path":"z"},"details":{"patch":"@@ -2 +2 @@\n-x\n+y"}}]},
+        \\  "x-ymir/highlight":[{"field":"x-ymir/nested","index":2,"spans":[[16,1,1]]}]}},
+        \\ {"id":"child","kind":"tool_call","status":"completed","data":{
+        \\  "tool":"edit","parent":"script",
+        \\  "args":{"path":"/work/z"},"result":{"patch":"@@ -2 +2 @@\n-x\n+y"}}},
+        \\ {"id":"other_child","kind":"tool_call","status":"completed","data":{"tool":"write",
+        \\  "parent":"script","args":{"path":"/workspace/top"},"result":{"patch":"+++ text"}}}
+        \\ ]}
+    , .{});
+    try source.load(arena, snapshot);
+
+    const result = try recorded_files(arena, &source, "/work", 3);
+    try testing.expectEqual(3, result.len);
+    try testing.expectEqualStrings("z", result[0].path);
+    try testing.expectEqualStrings("a", result[1].path);
+    try testing.expectEqualStrings("/workspace/top", result[2].path);
+    try testing.expectEqual(2, result[0].add);
+    try testing.expectEqual(3, result[0].del);
+    try testing.expectEqual(3, result[0].parts.len);
+    // The equal line-2 keys retain record order, before the earlier line-9 edit.
+    try testing.expectEqualStrings("@@ -2 +0,0 @@\n-cut\n", result[0].parts[0].text);
+    try testing.expectEqualStrings("@@ -2 +2 @@\n-x\n+y\n", result[0].parts[1].text);
+    try testing.expectEqualStrings("@@ -9 +9 @@\n-old\n+late", result[0].parts[2].text);
+    try testing.expectEqual(1, result[0].parts[1].spans.len);
+    try testing.expectEqual(16, result[0].parts[1].spans[0].start);
+    const replacement = "--- a/a\n+++ b/a\n@@ -2 +2 @@\n-old\n+new";
+    try testing.expectEqualStrings(replacement, result[1].parts[0].text);
+    try testing.expectEqual(1, result[1].add);
+    try testing.expectEqual(1, result[1].del);
+    try testing.expectEqualStrings("+++ text", result[2].parts[0].text);
+    try testing.expectEqual(1, result[2].add);
+    try testing.expectError(error.TooManyFiles, recorded_files(arena, &source, "/work", 2));
 }

@@ -20,13 +20,19 @@ const Screen = struct {
     nodes: []const tree_file.Node = NODES,
     state: tree_file.State = .{},
     got: tree_file.Result = .{},
+    mode: @import("list.zig").Mode = .single,
+    loads: u8 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) tree_file.Error!void {
         const got = try tree_file.tree(ctx, @src(), screen.nodes, &screen.state, .{
             .tag = "tree",
             .rows = 5,
+            .mode = screen.mode,
         });
-        if (got.toggled != null or got.activated != null or got.changed) screen.got = got;
+        if (got.load != null) screen.loads += 1;
+        if (got.toggled != null or got.activated != null or got.changed or got.load != null) {
+            screen.got = got;
+        }
     }
 };
 
@@ -50,6 +56,19 @@ const Probe = struct {
 
     fn key(probe: *Probe, code: event.KeyCode) !void {
         try probe.runner.press_key(code, .{});
+        try probe.settle();
+    }
+
+    fn click(probe: *Probe, tag: []const u8, mods: event.Modifiers) !void {
+        const point = probe.box(tag).center();
+        for ([_]event.ButtonAction{ .press, .release }) |action| {
+            try probe.runner.push(.{ .mouse = .{
+                .button = .left,
+                .position = point,
+                .action = action,
+                .mods = mods,
+            } });
+        }
         try probe.settle();
     }
 
@@ -110,6 +129,55 @@ test "ymui tree: pixels record rows; arrows, lazy load, and Enter use original i
     try equal(4, probe.screen.state.selected.?);
     try probe.key(.up);
     try equal(0, probe.screen.state.selected.?);
+}
+
+test "ymui tree: keep selections when a branch closes or lazy children arrive" {
+    var probe: Probe = try .init(.cells(35, 14));
+    defer probe.deinit();
+    probe.screen.mode = .multiple;
+    try probe.settle();
+    try probe.click("root_arrow", .{});
+    try probe.click("leaf", .{});
+    try probe.click("other", .{ .shift = true });
+    const state = &probe.screen.state;
+    const selected = &state.multiple;
+    try expect(selected.contains(@fromBackingInt(1)));
+    try expect(selected.contains(@fromBackingInt(2)));
+    try expect(!selected.contains(@fromBackingInt(3)));
+    try expect(selected.contains(@fromBackingInt(4)));
+    try probe.click("root_arrow", .{});
+    try equal(null, probe.ctx.find_tag("leaf"));
+    try expect(selected.contains(@fromBackingInt(1)));
+    try expect(selected.contains(@fromBackingInt(4)));
+    try probe.click("root_arrow", .{});
+    try probe.click("lazy", .{ .ctrl = true });
+    try expect(!selected.contains(@fromBackingInt(2)));
+    try probe.key(.right);
+    try equal(1, probe.screen.loads);
+    try probe.key(.left);
+    try probe.key(.right);
+    try equal(1, probe.screen.loads);
+    state.retry_load(@fromBackingInt(2));
+    try probe.settle();
+    try equal(2, probe.screen.loads);
+
+    var loaded: [NODES.len + 1]tree_file.Node = undefined;
+    @memcpy(loaded[0..3], NODES[0..3]);
+    @memcpy(loaded[4..], NODES[3..]);
+    loaded[2].lazy_children = 0;
+    loaded[3] = .{ .label = "Loaded", .tag = "loaded", .parent = 2, .depth = 2 };
+    state.insert_positions(NODES.len, 3, 1);
+    probe.screen.nodes = &loaded;
+    try probe.settle();
+    try equal(2, probe.screen.loads);
+    try expect(selected.contains(@fromBackingInt(1)));
+    try expect(selected.contains(@fromBackingInt(5)));
+    try expect(!selected.contains(@fromBackingInt(3)));
+    try expect(!state.pending_loads.isSet(2));
+    try probe.key(.right);
+    try probe.key(.enter);
+    try equal(3, probe.screen.got.activated.?);
+    try expect(selected.contains(@fromBackingInt(5)));
 }
 
 test "ymui tree: reject a depth beyond the limit and a parent outside the current path" {

@@ -15,11 +15,21 @@ pub const POINTS_PER_SERIES_MAX = 2048;
 pub const BINS_MAX = 64;
 pub const SIDE_MAX = 64;
 const PIE_SLICES_MAX = 64;
+pub const RADAR_AXES_MAX = 16;
+pub const CANDLES_MAX = 128;
+pub const SANKEY_NODES_MAX = 32;
+pub const SANKEY_LINKS_MAX = 96;
+pub const SANKEY_COLUMNS_MAX = 8;
+const RIBBON_STEPS = 12;
 const HEAT_BATCH = Canvas.OPS_MAX - 96;
 const MARK_OPS_MAX = Canvas.OPS_MAX - 96;
 const MARK_POINTS_MAX = Canvas.POINTS_MAX - 2 * (2 * plot.TICKS_MAX + 2);
 comptime {
     std.debug.assert(plot.LEGEND_MAX == SERIES_MAX);
+    std.debug.assert(plot.Stack.SERIES_MAX == SERIES_MAX);
+    std.debug.assert(2 * CANDLES_MAX < MARK_OPS_MAX);
+    std.debug.assert(SANKEY_LINKS_MAX + 2 * SANKEY_NODES_MAX < MARK_OPS_MAX);
+    std.debug.assert(2 * (RIBBON_STEPS + 1) * SANKEY_LINKS_MAX < MARK_POINTS_MAX);
     // 24 grid ops, 24 tick labels, three titles, 16 legend ops, clips, and hover.
     std.debug.assert(4 * plot.TICKS_MAX + 2 * SERIES_MAX + 12 < 96);
 }
@@ -34,6 +44,8 @@ pub const Series = struct {
     /// An empty x slice uses zero-based indices.
     x: []const f64 = &.{},
     y: []const f64,
+    /// Null is an unknown key when the chart has an ordinal color scale.
+    category: ?plot.CategoryIndex = null,
 };
 
 pub const Histogram = struct {
@@ -54,6 +66,32 @@ pub const Heatmap = struct {
     high: ColorToken = .accent,
 };
 
+pub const Radar = struct {
+    axes: []const []const u8,
+    /// Each series has one y value in [0, maximum] per axis. Leave x empty.
+    series: []const Series,
+    maximum: f64 = 1,
+};
+
+pub const Candle = struct {
+    x: f64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+};
+
+pub const Sankey = struct {
+    pub const NodeIndex = enum(u8) { _ };
+    pub const Node = struct { name: []const u8, column: u8 };
+    pub const Link = struct { source: NodeIndex, target: NodeIndex, value: f64 };
+
+    /// Every node has a link. Nodes stack in input order in columns starting at zero.
+    nodes: []const Node,
+    /// Positive links from one column to the next. Links stack in input order at each node.
+    links: []const Link,
+};
+
 pub const Data = union(enum) {
     line: []const Series,
     area: []const Series,
@@ -66,6 +104,10 @@ pub const Data = union(enum) {
     sparkline: []const Series,
     histogram: Histogram,
     heatmap: Heatmap,
+    radar: Radar,
+    /// Candle x values must be strictly increasing.
+    candlestick: []const Candle,
+    sankey: Sankey,
 };
 
 pub const PointMark = enum { circle, square, triangle };
@@ -85,6 +127,8 @@ pub const Options = struct {
     y_label: []const u8 = "",
     axes: bool = true,
     legend: LegendMode = .auto,
+    /// Styles line, area, bar, scatter, sparkline, and radar series and their legend.
+    series_colors: ?plot.Ordinal(ColorToken) = null,
     disabled: bool = false,
     tab_index: u16 = 0,
     smooth: bool = false,
@@ -110,6 +154,8 @@ pub const Hit = struct { series: u8, point: u16 };
 pub const Result = struct {
     /// Local canvas coordinates, even when scrolled or nested in another box.
     area: Rect = .{},
+    /// Radar points index axes. Candles use series 0. Sankey uses series 0 for links and
+    /// series 1 for nodes. All indices refer to the supplied data, not the rendered order.
     hovered: ?Hit = null,
 };
 
@@ -119,6 +165,9 @@ const View = struct {
     series: []const Series = &.{},
     histogram_edges: []const f64 = &.{},
     heat: ?Heatmap = null,
+    radar: ?Radar = null,
+    candles: []const Candle = &.{},
+    sankey: ?Sankey = null,
 
     fn radial(view: View) bool {
         return view.kind == .pie or view.kind == .donut;
@@ -133,12 +182,15 @@ const View = struct {
     }
 
     fn count(view: View) usize {
-        if (view.heat != null) return 1;
+        if (view.heat != null or view.kind == .candlestick) return 1;
+        if (view.sankey != null) return 2;
         return view.series.len;
     }
 
     fn point_count(view: View, series: usize) usize {
         if (view.heat) |heat| return heat.values.len;
+        if (view.kind == .candlestick) return view.candles.len;
+        if (view.sankey) |flow| return if (series == 0) flow.links.len else flow.nodes.len;
         const len = view.series[series].y.len;
         return if (view.radial()) @min(len, PIE_SLICES_MAX) else len;
     }
@@ -167,6 +219,9 @@ fn x_at(series: Series, index: usize) f64 {
 
 fn series_bounds(view: View, options: Options) Error!Bounds {
     if (view.heat) |heat| return heat_bounds(heat);
+    if (view.radar) |radar| return radar_bounds(radar);
+    if (view.kind == .candlestick) return candle_bounds(view.candles, options);
+    if (view.sankey) |flow| return (try FlowStats.init(flow)).bounds;
     const series = view.series;
     if (series.len > SERIES_MAX) return error.TooManySeries;
     var bounds: Bounds = .{};
@@ -206,16 +261,15 @@ fn series_bounds(view: View, options: Options) Error!Bounds {
 fn stack_span(series: []const Series, s: usize, i: usize, stacked: bool) Error!plot.Span {
     const value = series[s].y[i];
     if (!stacked) return .{ .start = 0, .end = value };
-    var base: f128 = 0;
+    var stack: plot.Stack = .{ .mode = .diverging };
     const x = x_at(series[s], i);
     std.debug.assert(s < SERIES_MAX);
     for (series[0..s]) |previous| {
         if (i >= previous.y.len) continue;
         if (x_at(previous, i) != x) return error.InvalidData;
-        const add = previous.y[i];
-        if ((value < 0) == (add < 0)) base += add;
+        _ = try stack.push(previous.y[i]);
     }
-    return .{ .start = saturate(base), .end = saturate(base + value) };
+    return try stack.push(value);
 }
 
 fn saturate(value: f128) f64 {
@@ -329,6 +383,12 @@ fn draw_chart(
             }
         },
         .heatmap => |heat| view.heat = heat,
+        .radar => |radar| {
+            view.radar = radar;
+            view.series = radar.series;
+        },
+        .candlestick => |candles| view.candles = candles,
+        .sankey => |flow| view.sankey = flow,
     }
     if (!(options.area_alpha >= 0 and options.area_alpha <= 1)) return error.InvalidData;
     if (!(options.slice_label_angle >= 0 and options.slice_label_angle <= std.math.tau)) {
@@ -360,6 +420,7 @@ const Drawing = struct {
     layout_options: plot.LayoutOptions,
     geometry: plot.Layout,
     buckets: Radial,
+    flow: FlowLayout = .{},
 };
 
 fn draw_view(
@@ -403,8 +464,8 @@ fn draw_view(
             return result;
         }
         if (result.area.width <= 0 or result.area.height <= 0) return result;
-        result.hovered, cursor = try interact(canvas, src, interaction, view, drawing, options);
-        try draw_marks(canvas, view, bounds, drawing, options, cursor);
+        result.hovered, cursor = try interact(canvas, src, interaction, view, &drawing, options);
+        try draw_marks(canvas, view, bounds, &drawing, options, cursor);
         try drawing.geometry.labels(canvas, drawing.layout_options);
         if (interaction.ring) {
             try canvas.draw_rect(local, .{
@@ -438,15 +499,20 @@ fn prepare_drawing(
         .hide => false,
     };
     const inline_plot = view.kind == .sparkline;
-    const axes = options.axes and !inline_plot and !view.radial() and !bounds.empty();
+    const axes = options.axes and !inline_plot and !view.radial() and !bounds.empty() and
+        view.radar == null and view.sankey == null;
     var x: plot.Scale = options.x_scale orelse .{ .linear = default_x(view, bounds) };
     var y: plot.Scale = options.y_scale orelse .{ .linear = bounds.y };
     if (horizontal) std.mem.swap(plot.Scale, &x, &y);
     var count: u8 = 0;
+    const colors = switch (view.kind) {
+        .line, .area, .bar, .scatter, .sparkline, .radar => options.series_colors,
+        .pie, .donut, .histogram, .heatmap, .candlestick, .sankey => null,
+    };
     if (legend and !inline_plot) {
         for (view.series, 0..) |series, s| {
             if (series.name.len == 0 or series.y.len == 0) continue;
-            entries[count] = .{ .name = series.name, .color = palette[s] };
+            entries[count] = .{ .name = series.name, .color = series_color(series, s, colors) };
             count += 1;
         }
     }
@@ -468,10 +534,20 @@ fn prepare_drawing(
         .layout_options = layout_options,
         .geometry = geometry,
         .buckets = if (view.radial() and !bounds.empty()) Radial.init(view.series[0].y) else .{},
+        .flow = if (view.sankey) |flow| try FlowLayout.init(flow, geometry.area) else .{},
     };
 }
 
 fn default_x(view: View, bounds: Bounds) plot.Span {
+    if (view.kind == .candlestick) {
+        if (view.candles.len < 2) return bounds.x;
+        const span = @as(f128, bounds.x.end) - bounds.x.start;
+        const margin = span / (2 * number(view.candles.len - 1));
+        return .{
+            .start = saturate(@as(f128, bounds.x.start) - margin),
+            .end = saturate(@as(f128, bounds.x.end) + margin),
+        };
+    }
     if (view.kind != .bar) return bounds.x;
     for (view.series) |item| {
         if (item.x.len != 0) {
@@ -487,6 +563,11 @@ fn default_x(view: View, bounds: Bounds) plot.Span {
 }
 
 fn accessible_label(view: View, bounds: Bounds, buffer: *[256]u8) []const u8 {
+    if (view.sankey) |flow| {
+        return std.mem.print(buffer, "sankey chart: {d} nodes; {d} links", .{
+            flow.nodes.len, flow.links.len,
+        }) catch unreachable;
+    }
     if (bounds.empty()) {
         return std.mem.print(buffer, "{t} chart: {d} series; No data", .{
             view.kind, view.count(),
@@ -501,7 +582,7 @@ fn draw_marks(
     canvas: Canvas,
     view: View,
     bounds: Bounds,
-    drawing: Drawing,
+    drawing: *const Drawing,
     options: Options,
     cursor: ?Point,
 ) DrawError!void {
@@ -515,6 +596,9 @@ fn draw_marks(
         },
         .pie, .donut => try draw_radial(canvas, area, view, drawing.buckets, options),
         .histogram => try draw_histogram(canvas, view, drawing.mapping),
+        .radar => try draw_radar(canvas, area, view.radar.?, options),
+        .candlestick => try draw_candles(canvas, view.candles, drawing.mapping),
+        .sankey => try draw_flow(canvas, view.sankey.?, &drawing.flow),
         .heatmap => {
             const heat = view.heat.?;
             try canvas.draw_rect(area, .{ .fill = heat.low });
@@ -523,6 +607,14 @@ fn draw_marks(
         },
     }
     if (cursor) |point| try crosshair(canvas, area, point);
+}
+
+fn series_color(series: Series, index: usize, scale: ?plot.Ordinal(ColorToken)) ColorToken {
+    std.debug.assert(index < SERIES_MAX);
+    if (scale) |colors| {
+        if (colors.map(series.category)) |color| return color;
+    }
+    return palette[index];
 }
 
 const Mark = struct { point: Point, base: Point, index: u16 };
@@ -571,7 +663,7 @@ fn draw_series(
             };
         }
         const selected = decimate(marks, mapping, budget);
-        const color = palette[s];
+        const color = series_color(series, s, options.series_colors);
         switch (view.kind) {
             .line, .sparkline => try draw_line(canvas, selected, color, smooth, radius),
             .area => try draw_area(canvas, selected, color, options.area_alpha, radius),
@@ -909,18 +1001,15 @@ fn draw_radial(
         if (angle <= 0) continue;
         const start: f32 = @floatCast(span.start);
         const middle = start + angle / 2;
-        const steps: usize = @intFromFloat(@max(2, @ceil(angle / std.math.tau * 32)));
-        var points: [2 * (32 + 1)]Point = undefined;
-        const count = steps + 1;
-        for (0..count) |j| {
-            const a = start + angle * scalar(j) / scalar(steps);
-            points[j] = radial_point(area, 1, a);
-            points[2 * count - j - 1] = radial_point(area, inner, a);
-        }
-        if (inner == 0) points[count] = area.center();
-        try canvas.polygon(points[0..if (inner == 0) count + 1 else 2 * count], .{
-            .fill = palette[i % SERIES_MAX],
-        });
+        const radius = @min(area.width, area.height) / 2;
+        const arc: plot.Arc = .{
+            .center = area.center(),
+            .outer_radius = radius,
+            .inner_radius = radius * inner,
+            .start = start,
+            .sweep = angle,
+        };
+        try arc.draw(canvas, .{ .fill = palette[i % SERIES_MAX] });
         if (angle < options.slice_label_angle) continue;
         const anchor = radial_point(area, (1 + inner) / 2, middle);
         const width = 2 * @min(anchor.x - area.x, area.x + area.width - anchor.x);
@@ -998,6 +1087,386 @@ fn heat_layer(
     try heat_tiles(canvas, heat, span, area, batch);
     if (cursor) |point| try crosshair(canvas, area, point);
 }
+fn radar_bounds(radar: Radar) Error!Bounds {
+    if (radar.axes.len > RADAR_AXES_MAX) return error.TooManyPoints;
+    if (radar.series.len > SERIES_MAX) return error.TooManySeries;
+    if (!std.math.isFinite(radar.maximum) or radar.maximum <= 0) return error.InvalidData;
+    if (radar.axes.len < 3 and radar.series.len != 0) return error.InvalidData;
+    var bounds: Bounds = .{};
+    for (radar.series) |series| {
+        if (series.x.len != 0 or series.y.len != radar.axes.len) return error.InvalidData;
+        for (series.y) |value| {
+            if (!(value >= 0 and value <= radar.maximum)) return error.InvalidData;
+            include(&bounds.value, value);
+        }
+        bounds.active += 1;
+    }
+    if (bounds.active > 0) {
+        bounds.x = band(radar.axes.len);
+        bounds.y = .{ .start = 0, .end = radar.maximum };
+    }
+    return bounds;
+}
+
+fn axis_angle(index: usize, count: usize) f32 {
+    return std.math.tau * scalar(index) / scalar(count);
+}
+
+fn radar_radius(axes: bool) f32 {
+    return if (axes) 0.7 else 0.92;
+}
+
+fn radar_vertex(radar: Radar, area: Rect, hit: Hit, axes: bool) Point {
+    const angle = axis_angle(hit.point, radar.axes.len);
+    const fraction: f32 = @floatCast(radar.series[hit.series].y[hit.point] / radar.maximum);
+    return radial_point(area, radar_radius(axes) * fraction, angle);
+}
+
+fn draw_radar(canvas: Canvas, area: Rect, radar: Radar, options: Options) DrawError!void {
+    if (options.axes) try draw_spokes(canvas, area, radar.axes);
+    var vertices: [RADAR_AXES_MAX]Point = undefined;
+    for (radar.series, 0..) |series, index| {
+        for (vertices[0..series.y.len], 0..) |*point, i| {
+            point.* = radar_vertex(radar, area, .{
+                .series = @intCast(index),
+                .point = @intCast(i),
+            }, options.axes);
+        }
+        const color = series_color(series, index, options.series_colors);
+        try canvas.polygon(vertices[0..series.y.len], .{
+            .fill = color,
+            .stroke = color,
+            .stroke_width = plot.stroke_width(canvas.ctx),
+            .alpha = options.area_alpha,
+        });
+    }
+}
+
+fn draw_spokes(canvas: Canvas, area: Rect, axes: []const []const u8) DrawError!void {
+    const ink: Canvas.LineOptions = .{ .color = .border, .width = plot.stroke_width(canvas.ctx) };
+    const center = area.center();
+    var ring: [RADAR_AXES_MAX + 1]Point = undefined;
+    const radius = radar_radius(true);
+    for (axes, 0..) |axis, i| {
+        const angle = axis_angle(i, axes.len);
+        ring[i] = radial_point(area, radius, angle);
+        try canvas.line(center, ring[i], ink);
+        const anchor = radial_point(area, 0.87, angle);
+        const width = 2 * @min(anchor.x - area.x, area.x + area.width - anchor.x);
+        try canvas.text(anchor, plot.fit_text(canvas.ctx, .small, axis, width), .{
+            .role = .small,
+            .color = .muted,
+            .anchor = .middle,
+            .baseline = .middle,
+        });
+    }
+    ring[axes.len] = ring[0];
+    try canvas.polyline(ring[0 .. axes.len + 1], ink);
+}
+
+fn radar_hit(radar: Radar, area: Rect, axes: bool, at: Point) ?Hit {
+    const radius = @min(area.width, area.height) / 10;
+    var best = radius * radius;
+    var result: ?Hit = null;
+    for (radar.series, 0..) |series, s| {
+        for (series.y, 0..) |_, i| {
+            const hit: Hit = .{ .series = @intCast(s), .point = @intCast(i) };
+            const point = radar_vertex(radar, area, hit, axes);
+            const x = at.x - point.x;
+            const y = at.y - point.y;
+            const distance = x * x + y * y;
+            if (distance < best) {
+                best = distance;
+                result = hit;
+            }
+        }
+    }
+    return result;
+}
+
+fn candle_bounds(candles: []const Candle, options: Options) Error!Bounds {
+    if (candles.len > CANDLES_MAX) return error.TooManyPoints;
+    var bounds: Bounds = .{};
+    for (candles) |candle| {
+        if (!std.math.isFinite(candle.x) or candle.x <= bounds.x.end) return error.InvalidData;
+        if (!std.math.isFinite(candle.low) or !std.math.isFinite(candle.high)) {
+            return error.InvalidData;
+        }
+        if (!(candle.open >= candle.low and candle.open <= candle.high)) return error.InvalidData;
+        if (!(candle.close >= candle.low and candle.close <= candle.high)) return error.InvalidData;
+        if (options.x_scale) |scale| {
+            if (scale == .log and candle.x <= 0) return error.InvalidValue;
+        }
+        if (options.y_scale) |scale| {
+            if (scale == .log and candle.low <= 0) return error.InvalidValue;
+        }
+        include(&bounds.x, candle.x);
+        include(&bounds.y, candle.low);
+        include(&bounds.y, candle.high);
+    }
+    bounds.value = bounds.y;
+    return bounds;
+}
+
+const CandleMark = struct {
+    x: f32,
+    high: f32,
+    low: f32,
+    body: Rect,
+};
+
+fn candle_mark(candles: []const Candle, i: usize, mapping: Mapping) Error!CandleMark {
+    const candle = candles[i];
+    const high = try mapping.point(candle.x, candle.high);
+    const low = try mapping.point(candle.x, candle.low);
+    const open = try mapping.point(candle.x, candle.open);
+    const close = try mapping.point(candle.x, candle.close);
+    var span = mapping.box.width / scalar(candles.len);
+    if (i > 0) {
+        const previous = try mapping.point(candles[i - 1].x, candle.high);
+        span = @min(span, @abs(high.x - previous.x));
+    }
+    if (i + 1 < candles.len) {
+        const next = try mapping.point(candles[i + 1].x, candle.high);
+        span = @min(span, @abs(high.x - next.x));
+    }
+    return .{
+        .x = high.x,
+        .high = @min(high.y, low.y),
+        .low = @max(high.y, low.y),
+        .body = .{
+            .x = open.x - span * 0.3,
+            .y = @min(open.y, close.y),
+            .width = span * 0.6,
+            .height = @abs(open.y - close.y),
+        },
+    };
+}
+
+fn draw_candles(canvas: Canvas, candles: []const Candle, mapping: Mapping) DrawError!void {
+    const stroke = plot.stroke_width(canvas.ctx);
+    for (candles, 0..) |candle, i| {
+        const mark = try candle_mark(candles, i, mapping);
+        const color: ColorToken = if (candle.close < candle.open) .danger else .success;
+        try canvas.line(.{ .x = mark.x, .y = mark.high }, .{ .x = mark.x, .y = mark.low }, .{
+            .color = color,
+            .width = stroke,
+        });
+        var body = mark.body;
+        // A candle with equal open and close still has a visible body.
+        body.height = @max(stroke, body.height);
+        try fill_rect(canvas, body, color, 1);
+    }
+}
+
+fn candle_hit(candles: []const Candle, mapping: Mapping, at: Point) Error!?Hit {
+    var result: ?Hit = null;
+    var best = std.math.inf(f32);
+    for (0..candles.len) |i| {
+        const mark = try candle_mark(candles, i, mapping);
+        const distance = @abs(at.x - mark.x);
+        const width = @max(mark.body.width / 2, mapping.box.width / scalar(candles.len) / 16);
+        const inside_body = distance <= width and at.y >= mark.body.y and
+            at.y <= mark.body.y + @max(mark.body.height, width / 4);
+        const inside_wick = distance <= width / 3 and at.y >= mark.high and at.y <= mark.low;
+        if ((inside_body or inside_wick) and distance < best) {
+            best = distance;
+            result = .{ .series = 0, .point = @intCast(i) };
+        }
+    }
+    return result;
+}
+
+fn candle_tip(candle: Candle, buffer: []u8) Error![]const u8 {
+    var values: [4][plot.LABEL_BYTES_MAX]u8 = undefined;
+    const open = try plot.number_label(candle.open, &values[0]);
+    const high = try plot.number_label(candle.high, &values[1]);
+    const low = try plot.number_label(candle.low, &values[2]);
+    const close = try plot.number_label(candle.close, &values[3]);
+    return std.mem.print(buffer, "O {s} H {s} L {s} C {s}", .{ open, high, low, close });
+}
+
+const FlowStats = struct {
+    incoming: [SANKEY_NODES_MAX]f128 = @splat(0),
+    outgoing: [SANKEY_NODES_MAX]f128 = @splat(0),
+    columns: u8 = 0,
+    bounds: Bounds = .{},
+
+    fn init(flow: Sankey) Error!FlowStats {
+        if (flow.nodes.len > SANKEY_NODES_MAX) return error.TooManyPoints;
+        if (flow.links.len > SANKEY_LINKS_MAX) return error.TooManyPoints;
+        var stats: FlowStats = .{};
+        for (flow.nodes) |node| {
+            if (node.column >= SANKEY_COLUMNS_MAX) return error.InvalidData;
+            stats.columns = @max(stats.columns, node.column + 1);
+        }
+        for (flow.links) |link| {
+            const source = @backingInt(link.source);
+            const target = @backingInt(link.target);
+            if (source >= flow.nodes.len or target >= flow.nodes.len) return error.InvalidData;
+            if (flow.nodes[target].column != flow.nodes[source].column + 1) {
+                return error.InvalidData;
+            }
+            if (!std.math.isFinite(link.value) or link.value <= 0) return error.InvalidData;
+            stats.outgoing[source] += link.value;
+            stats.incoming[target] += link.value;
+            include(&stats.bounds.value, link.value);
+        }
+        var present: [SANKEY_COLUMNS_MAX]bool = @splat(false);
+        for (flow.nodes, 0..) |node, i| {
+            if (stats.total(i) <= 0) return error.InvalidData;
+            present[node.column] = true;
+        }
+        for (present[0..stats.columns]) |has_nodes| if (!has_nodes) return error.InvalidData;
+        if (flow.links.len > 0) {
+            stats.bounds.x = band(stats.columns);
+            stats.bounds.y = stats.bounds.value;
+        }
+        return stats;
+    }
+
+    fn total(stats: *const FlowStats, index: usize) f128 {
+        return @max(stats.incoming[index], stats.outgoing[index]);
+    }
+};
+
+const Ribbon = struct {
+    left: f32,
+    right: f32,
+    start_y: f32,
+    end_y: f32,
+    height: f32,
+
+    fn y(ribbon: Ribbon, fraction: f32) f32 {
+        const curve = fraction * fraction * (3 - 2 * fraction);
+        return ribbon.start_y + curve * (ribbon.end_y - ribbon.start_y);
+    }
+
+    fn center(ribbon: Ribbon) Point {
+        return .{ .x = (ribbon.left + ribbon.right) / 2, .y = ribbon.y(0.5) + ribbon.height / 2 };
+    }
+
+    fn contains(ribbon: Ribbon, point: Point) bool {
+        if (ribbon.height <= 0 or ribbon.left >= ribbon.right) return false;
+        if (point.x < ribbon.left or point.x >= ribbon.right) return false;
+        const steps = scalar(RIBBON_STEPS);
+        const sample = (point.x - ribbon.left) / (ribbon.right - ribbon.left) * steps;
+        const index = @min(@floor(sample), steps - 1);
+        const first = ribbon.y(index / steps);
+        const next = ribbon.y((index + 1) / steps);
+        const top = first + (sample - index) * (next - first);
+        return point.y >= top and point.y < top + ribbon.height;
+    }
+};
+
+const FlowLayout = struct {
+    nodes: [SANKEY_NODES_MAX]Rect = undefined,
+    ribbons: [SANKEY_LINKS_MAX]Ribbon = undefined,
+    totals: [SANKEY_NODES_MAX]f64 = undefined,
+    step: f32 = 0,
+
+    fn init(flow: Sankey, area: Rect) Error!FlowLayout {
+        const stats = try FlowStats.init(flow);
+        if (stats.columns == 0) return .{};
+        var result: FlowLayout = .{ .step = area.width / scalar(stats.columns) };
+        var column_weight: [SANKEY_COLUMNS_MAX]f128 = @splat(0);
+        var column_count: [SANKEY_COLUMNS_MAX]u8 = @splat(0);
+        var most_nodes: u8 = 0;
+        for (flow.nodes, 0..) |node, i| {
+            const total = stats.total(i);
+            result.totals[i] = saturate(total);
+            column_weight[node.column] += total;
+            column_count[node.column] += 1;
+            most_nodes = @max(most_nodes, column_count[node.column]);
+        }
+        const gap = area.height / (4 * scalar(most_nodes));
+        var unit = std.math.inf(f128);
+        const count = stats.columns;
+        for (column_weight[0..count], column_count[0..count]) |weight, nodes| {
+            const height = area.height - scalar(nodes - 1) * gap;
+            unit = @min(unit, @as(f128, height) / weight);
+        }
+        var top: [SANKEY_COLUMNS_MAX]f32 = undefined;
+        for (top[0..count], column_weight[0..count], column_count[0..count]) |*y, weight, nodes| {
+            y.* = area.y + (area.height - scaled_flow(unit, weight) - scalar(nodes - 1) * gap) / 2;
+        }
+        var from: [SANKEY_NODES_MAX]f32 = undefined;
+        var to: [SANKEY_NODES_MAX]f32 = undefined;
+        for (flow.nodes, 0..) |node, i| {
+            const total = stats.total(i);
+            const rect: Rect = .{
+                .x = area.x + (scalar(node.column) + 0.4) * result.step,
+                .y = top[node.column],
+                .width = 0.2 * result.step,
+                .height = scaled_flow(unit, total),
+            };
+            result.nodes[i] = rect;
+            top[node.column] += rect.height + gap;
+            from[i] = rect.y + scaled_flow(unit, total - stats.outgoing[i]) / 2;
+            to[i] = rect.y + scaled_flow(unit, total - stats.incoming[i]) / 2;
+        }
+        for (flow.links, 0..) |link, i| {
+            const source = @backingInt(link.source);
+            const target = @backingInt(link.target);
+            const width = scaled_flow(unit, link.value);
+            result.ribbons[i] = .{
+                .left = result.nodes[source].x + result.nodes[source].width,
+                .right = result.nodes[target].x,
+                .start_y = from[source],
+                .end_y = to[target],
+                .height = width,
+            };
+            from[source] += width;
+            to[target] += width;
+        }
+        return result;
+    }
+
+    fn hit(layout: *const FlowLayout, flow: Sankey, point: Point) ?Hit {
+        for (layout.nodes[0..flow.nodes.len], 0..) |node, i| {
+            if (node.contains(point)) return .{ .series = 1, .point = @intCast(i) };
+        }
+        for (0..flow.links.len) |index| {
+            const i = flow.links.len - index - 1;
+            if (layout.ribbons[i].contains(point)) return .{ .series = 0, .point = @intCast(i) };
+        }
+        return null;
+    }
+};
+
+fn scaled_flow(unit: f128, value: f128) f32 {
+    return @floatCast(unit * value);
+}
+
+fn draw_flow(canvas: Canvas, flow: Sankey, layout: *const FlowLayout) DrawError!void {
+    for (flow.links, layout.ribbons[0..flow.links.len]) |link, ribbon| {
+        if (ribbon.height <= 0) continue;
+        var points: [2 * (RIBBON_STEPS + 1)]Point = undefined;
+        for (0..RIBBON_STEPS + 1) |i| {
+            const fraction = scalar(i) / scalar(RIBBON_STEPS);
+            const x = ribbon.left + fraction * (ribbon.right - ribbon.left);
+            const y = ribbon.y(fraction);
+            points[i] = .{ .x = x, .y = y };
+            points[points.len - i - 1] = .{ .x = x, .y = y + ribbon.height };
+        }
+        try canvas.polygon(&points, .{
+            .fill = palette[@backingInt(link.source) % SERIES_MAX],
+            .alpha = 0.48,
+        });
+    }
+    for (flow.nodes, layout.nodes[0..flow.nodes.len], 0..) |node, box, i| {
+        try fill_rect(canvas, box, palette[i % SERIES_MAX], 1);
+        if (box.height < canvas.ctx.metrics.line) continue;
+        const label = plot.fit_text(canvas.ctx, .small, node.name, layout.step * 0.8);
+        try canvas.text(box.center(), label, .{
+            .role = .small,
+            .color = .strong,
+            .anchor = .middle,
+            .baseline = .middle,
+        });
+    }
+}
+
 const HoverState = struct {
     picked: ?Hit = null,
     keyboard: bool = false,
@@ -1009,7 +1478,7 @@ fn interact(
     src: std.lang.SourceLocation,
     hit: element.Interaction,
     view: View,
-    drawing: Drawing,
+    drawing: *const Drawing,
     options: Options,
 ) DrawError!struct { ?Hit, ?Point } {
     if (options.disabled) return .{ null, null };
@@ -1055,9 +1524,18 @@ fn interact(
     return .{ picked, cursor };
 }
 
-fn point_position(view: View, drawing: Drawing, options: Options, picked: Hit) Error!Point {
+fn point_position(view: View, drawing: *const Drawing, options: Options, picked: Hit) Error!Point {
     const area = drawing.geometry.area;
     if (view.heat) |heat| return tile_box(heat, area, picked.point).center();
+    if (view.radar) |radar| return radar_vertex(radar, area, picked, options.axes);
+    if (view.kind == .candlestick) {
+        const candle = view.candles[picked.point];
+        return drawing.mapping.point(candle.x, candle.close);
+    }
+    if (view.sankey != null) {
+        if (picked.series == 1) return drawing.flow.nodes[picked.point].center();
+        return drawing.flow.ribbons[picked.point].center();
+    }
     if (view.radial()) {
         const span = drawing.buckets.spans[picked.point];
         const radius: f32 = if (view.kind == .donut) 0.76 else 0.58;
@@ -1079,8 +1557,11 @@ fn point_position(view: View, drawing: Drawing, options: Options, picked: Hit) E
         .{ .x = center.x, .y = point.y };
 }
 
-fn nearest(view: View, drawing: Drawing, options: Options, at: Point) Error!?Hit {
+fn nearest(view: View, drawing: *const Drawing, options: Options, at: Point) Error!?Hit {
     const area = drawing.geometry.area;
+    if (view.sankey) |flow| return drawing.flow.hit(flow, at);
+    if (view.kind == .candlestick) return candle_hit(view.candles, drawing.mapping, at);
+    if (view.radar) |radar| return radar_hit(radar, area, options.axes, at);
     if (view.heat) |heat| {
         const col = @min(heat.columns - 1, @as(u16, @intFromFloat(
             (at.x - area.x) / area.width * scalar(heat.columns),
@@ -1126,6 +1607,9 @@ fn nearest(view: View, drawing: Drawing, options: Options, at: Point) Error!?Hit
 }
 
 fn point_order(view: View, hit: Hit) f64 {
+    if (view.kind == .candlestick or view.sankey != null or view.radar != null) {
+        return number(hit.point);
+    }
     if (view.heat != null or view.radial()) return number(hit.point);
     return x_at(view.series[hit.series], hit.point);
 }
@@ -1164,7 +1648,7 @@ fn next_point(view: View, radial: Radial, picked: ?Hit, right: bool) ?Hit {
 fn hover_tip(
     canvas: Canvas,
     view: View,
-    drawing: Drawing,
+    drawing: *const Drawing,
     options: Options,
     hit: Hit,
     cursor: Point,
@@ -1173,15 +1657,40 @@ fn hover_tip(
 ) DrawError!void {
     const ctx = canvas.ctx;
     const screen = canvas.rect().?;
+    if (view.kind == .candlestick) {
+        var buffer: [4 * plot.LABEL_BYTES_MAX + 16]u8 = undefined;
+        const message = try candle_tip(view.candles[hit.point], &buffer);
+        return request_tip(canvas, message, cursor, hovered, keyboard);
+    }
     var name: []const u8 = "Series";
     var value: f64 = undefined;
-    if (view.heat) |heat| {
+    var flow_name: [2 * plot.LABEL_BYTES_MAX + 8]u8 = undefined;
+    if (view.sankey) |flow| {
+        if (hit.series == 1) {
+            const node = flow.nodes[hit.point];
+            name = if (node.name.len > 0) node.name else "Node";
+            value = drawing.flow.totals[hit.point];
+        } else {
+            const link = flow.links[hit.point];
+            const from = flow.nodes[@backingInt(link.source)].name;
+            const to = flow.nodes[@backingInt(link.target)].name;
+            const source = plot.fit_text(ctx, .small, from, screen.width / 2);
+            const target = plot.fit_text(ctx, .small, to, screen.width / 2);
+            name = std.mem.print(&flow_name, "{s} → {s}", .{ source, target }) catch unreachable;
+            value = link.value;
+        }
+    } else if (view.heat) |heat| {
         name = "Heatmap";
         value = heat.values[hit.point];
     } else {
         const series = view.series[hit.series];
         if (series.name.len != 0) name = series.name;
         value = series.y[hit.point];
+        if (view.radar) |radar| {
+            const axis = plot.fit_text(ctx, .small, radar.axes[hit.point], screen.width / 2);
+            const series_name = plot.fit_text(ctx, .small, name, screen.width / 2);
+            name = std.mem.print(&flow_name, "{s} / {s}", .{ series_name, axis }) catch unreachable;
+        }
         if (view.radial()) {
             const slice = slice_name(view, options, hit.point);
             if (slice.len != 0) name = slice;
@@ -1193,6 +1702,18 @@ fn hover_tip(
     const text = try plot.number_label(value, &value_buffer);
     var buffer: [2 * plot.LABEL_BYTES_MAX + 8]u8 = undefined;
     const message = std.mem.print(&buffer, "{s}: {s}", .{ name, text }) catch unreachable;
+    try request_tip(canvas, message, cursor, hovered, keyboard);
+}
+
+fn request_tip(
+    canvas: Canvas,
+    message: []const u8,
+    cursor: Point,
+    hovered: bool,
+    keyboard: bool,
+) DrawError!void {
+    const ctx = canvas.ctx;
+    const screen = canvas.rect().?;
     const anchor: Rect = .{ .x = screen.x + cursor.x, .y = screen.y + cursor.y };
     if (hovered) {
         try tooltip.request(ctx, canvas.id, message, .above);

@@ -46,7 +46,7 @@ const Tui = struct {
         const tui_path = test_options.ymir_tui;
         // The child gets everything ready before the fork: after it, the child calls only
         // async-signal-safe functions, then exec.
-        var tui_buffer: [PATH_BYTES_MAX]u8 = undefined;
+        var tui_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const tui_len = try std.Io.Dir.cwd().realPathFile(testing.io, tui_path, &tui_buffer);
         var program_buffer: [PATH_BYTES_MAX]u8 = undefined;
         const program = try std.mem.printSentinel(
@@ -363,7 +363,9 @@ fn expect_grid(screen: *Screen, columns: u16, rows: u16, footer: []const u8) !vo
     try testing.expectEqualStrings(expected.written(), shown);
 }
 
-fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
+const Exercise = enum { keys, usage, none };
+
+fn drive(columns: u16, rows: u16, exercise: Exercise, hangup: Hangup) !void {
     if (test_options.ymir_tui.len == 0) return error.SkipZigTest;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -410,7 +412,11 @@ fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const init = if (exercise_keys) INIT ++ ",\"context/compact\"]}}" else INIT ++ "]}}";
+    const init = switch (exercise) {
+        .keys => INIT ++ ",\"context/compact\"]}}",
+        .usage => INIT ++ ",\"x-ymir/usage\"]}}",
+        .none => INIT ++ "]}}",
+    };
     try exchange(peer, arena, .initialize, init);
     const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n";
     var initialized: [notification.len]u8 = undefined;
@@ -422,13 +428,20 @@ fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
     const sessions = "{\"sessions\":[{\"id\":\"s\",\"status\":\"idle\"}]}";
     try exchange(peer, arena, .@"project/sessions", sessions);
     try exchange(peer, arena, .@"session/subscribe", SNAPSHOT);
-    const session = if (exercise_keys) SESSION ++ STATS ++ "}" else SESSION ++ NO_CONTEXT ++ "}";
-    const footer = if (exercise_keys) FOOTER else FOOTER_NO_CONTEXT;
+    const session = if (exercise == .keys)
+        SESSION ++ STATS ++ "}"
+    else
+        SESSION ++ NO_CONTEXT ++ "}";
+    const footer = if (exercise == .keys) FOOTER else FOOTER_NO_CONTEXT;
     try exchange(peer, arena, .@"session/read", session);
     try exchange(peer, arena, .@"settings/read", SETTINGS);
-    try screen.wait_for_text(&stream, &pty, &tui, footer);
-    try expect_grid(&screen, columns, rows, footer);
-    if (exercise_keys) {
+    if (exercise != .usage) {
+        try screen.wait_for_text(&stream, &pty, &tui, footer);
+        try expect_grid(&screen, columns, rows, footer);
+    }
+    if (exercise == .usage) {
+        try drive_usage(&screen, &stream, &pty, &tui, peer, arena);
+    } else if (exercise == .keys) {
         try drive_keys(&screen, &stream, &pty, &tui, peer, arena);
     } else if (hangup == .default) {
         try write_all(pty.master, "/compact\r");
@@ -442,6 +455,38 @@ fn drive(columns: u16, rows: u16, exercise_keys: bool, hangup: Hangup) !void {
 }
 
 const Stream = @TypeOf(@as(*vt.Terminal, undefined).vtStream());
+
+fn drive_usage(
+    screen: *Screen,
+    stream: *Stream,
+    pty: *Pty,
+    tui: *Tui,
+    peer: std.Io.net.Stream,
+    arena: std.mem.Allocator,
+) !void {
+    const usage = try request(peer, arena, .@"x-ymir/usage");
+    try testing.expectEqualStrings("s", usage.params.object.get("session").?.string);
+    try respond(peer, usage.id, "{\"value\":{\"version\":1,\"state\":\"fresh\"," ++
+        "\"provider\":\"anthropic\",\"windows\":[" ++
+        "{\"kind\":\"quota\",\"label\":\"wk\",\"used_fraction\":0.9}]}}");
+    try screen.wait_for_text(stream, pty, tui, "wk 90% | F3: usage");
+    try write_all(pty.master, "keep\x1bOR");
+    try screen.wait_for_text(stream, pty, tui, "Claude usage");
+    try screen.wait_for_text(stream, pty, tui, "Esc: close");
+    try screen.wait_for_text(stream, pty, tui, "Weekly limit");
+    try screen.wait_for_text(stream, pty, tui, "90% used");
+    try write_all(pty.master, "ignored\x1b");
+    try screen.wait_for_text(stream, pty, tui, "> keep");
+    const shown = try screen.terminal.plainString(testing.allocator);
+    defer testing.allocator.free(shown);
+    try testing.expect(std.mem.find(u8, shown, "Claude usage") == null);
+    try testing.expect(std.mem.find(u8, shown, "ignored") == null);
+    try write_all(pty.master, "\x7f\x7f\x7f\x7f");
+}
+
+test "tui: provider usage" {
+    try drive(20, 12, .usage, .default);
+}
 
 fn drive_keys(
     screen: *Screen,
@@ -506,13 +551,13 @@ fn write_all(fd: posix.fd_t, bytes: []const u8) !void {
 }
 
 test "tui app: 80x24 chat grid, prompt, interrupt and model setting" {
-    try drive(80, 24, true, .default);
+    try drive(80, 24, .keys, .default);
 }
 
 test "tui app: 120x40 chat grid and quit" {
-    try drive(120, 40, false, .default);
+    try drive(120, 40, .none, .default);
 }
 
 test "tui app: the end of the terminal ends ymir-tui with exit 0" {
-    try drive(80, 24, false, .ignored);
+    try drive(80, 24, .none, .ignored);
 }

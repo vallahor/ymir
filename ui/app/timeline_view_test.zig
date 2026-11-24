@@ -707,3 +707,74 @@ test "markdown web link: blocked targets and image labels stay inert" {
         try testing.expect(f.view.take_web_url() == null);
     }
 }
+
+test "message footer: keep order, gap and icon size at both densities" {
+    for ([_]f32{ 1, 2 }) |density| {
+        var frame_state: MarkdownFrame = .{ .ctx = try Context.create(gpa, .{}) };
+        defer frame_state.deinit();
+        frame_state.renderer.deinit();
+        const metrics = ymui.metrics.Metrics.pixels(.{ .width = 1400, .height = 900 }, 1);
+        frame_state.renderer = .init(gpa, metrics.with_density(density));
+        const arena = frame_state.arena.allocator();
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena,
+            \\{"snapshot_seq":1,"session":{"id":"s","status":"idle","last_seq":1},"items":[
+            \\{"id":"u","kind":"user_message","status":"completed",
+            \\"at":"2025-10-29T14:03:22Z","data":{"text":"What time is it?"}},
+            \\{"id":"a","kind":"agent_message","status":"completed",
+            \\"at":"2025-10-29T14:04:25Z","data":{"text":"Time to ship.\n\nReady."}}]}
+        , .{ .ignore_unknown_fields = true });
+        try frame_state.timeline.load(arena, snapshot);
+        const initial = try frame_state.record();
+        try testing.expect(frame_state.ctx.find_tag("copy_message") == null);
+        try testing.expect(std.mem.find(u8, initial, "14:03") == null);
+        try testing.expect(std.mem.find(u8, initial, "14:04") == null);
+
+        try frame_state.renderer.move_to(frame_state.ctx, "user_bubble");
+        try expect_message_footer(&frame_state, "14:03", true);
+        try frame_state.renderer.click_tag(frame_state.ctx, "copy_message");
+        _ = try frame_state.record();
+        try testing.expectEqualStrings("What time is it?", frame_state.renderer.clipboard_text());
+
+        const layout = try ymui.renderer.run_frame(
+            frame_state.ctx,
+            &frame_state.renderer,
+            &frame_state,
+        );
+        const first_line = try label_center(&layout, "Time to ship.");
+        try frame_state.renderer.push(.{ .motion = .{ .position = first_line } });
+        try expect_message_footer(&frame_state, "14:04", false);
+        try frame_state.renderer.click_tag(frame_state.ctx, "copy_message");
+        _ = try frame_state.record();
+        const copied = frame_state.renderer.clipboard_text();
+        try testing.expectEqualStrings("Time to ship.\n\nReady.", copied);
+    }
+}
+
+fn expect_message_footer(frame_state: *MarkdownFrame, time: []const u8, user: bool) !void {
+    const ctx = frame_state.ctx;
+    const result = try ymui.renderer.run_frame(ctx, &frame_state.renderer, frame_state);
+    const id = ctx.find_tag("copy_message") orelse return error.MissingCopyButton;
+    const button = ctx.box_of(id) orelse return error.MissingCopyBox;
+    try testing.expectEqual(@as(f32, 18.5), button.width);
+    try testing.expectEqual(button.width, button.height);
+    var icon_count: u8 = 0;
+    var time_count: u8 = 0;
+    for (result.commands) |*cmd| {
+        if (cmd.kind != .text) continue;
+        const data = result.user_data(cmd) orelse continue;
+        if (data.icon == .copy) {
+            icon_count += 1;
+            try testing.expectEqual(@as(f32, 14), data.icon_size.pixels(.copy));
+            try testing.expectApproxEqAbs(button.center().x, cmd.box.center().x, 0.5);
+            try testing.expectApproxEqAbs(button.center().y, cmd.box.center().y, 0.5);
+        } else if (std.mem.eql(u8, result.bytes(cmd.kind.text.text), time)) {
+            time_count += 1;
+            const left, const right = if (user) .{ cmd.box, button } else .{ button, cmd.box };
+            const gap = right.x - (left.x + left.width);
+            try testing.expectApproxEqAbs(@as(f32, 8), gap, 0.5);
+            try testing.expectApproxEqAbs(button.center().y, cmd.box.center().y, 0.5);
+        }
+    }
+    try testing.expectEqual(1, icon_count);
+    try testing.expectEqual(1, time_count);
+}

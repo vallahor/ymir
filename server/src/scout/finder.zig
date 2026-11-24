@@ -40,6 +40,9 @@ pub const Def = struct {
     last: u32,
     /// The comment lines right above `first` that document it.
     doc: u32 = 0,
+    /// Filled by `defs_with_metadata` for prompt source records.
+    signature: []const u8 = "",
+    label: []const u8 = "",
 };
 
 pub const RefKind = enum { call, ref, comment };
@@ -62,6 +65,13 @@ pub const VTable = struct {
         path: []const u8,
         data: []const u8,
     ) Allocator.Error!?[]const Def,
+    /// Definitions with signature and label captured from the same source, if available.
+    defs_with_metadata: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        data: []const u8,
+    ) Allocator.Error!?[]const Def = null,
     /// The uses of `name` in the file, in line order, its definition lines left out; null
     /// when the finder does not know the file's language.
     refs: *const fn (
@@ -102,6 +112,16 @@ pub fn defs(
     data: []const u8,
 ) Allocator.Error!?[]const Def {
     return finder.vtable.defs(finder.context, arena, path, data);
+}
+
+pub fn defs_with_metadata(
+    finder: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error!?[]const Def {
+    const find = finder.vtable.defs_with_metadata orelse finder.vtable.defs;
+    return find(finder.context, arena, path, data);
 }
 
 pub fn refs(

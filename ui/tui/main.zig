@@ -210,7 +210,9 @@ fn app_loop(
         events.clear();
         // A call may have queued events while it waited for its reply.
         const updated = try app.read_host(client, arena, &again);
-        if (redraw or updated) {
+        const clock = @import("ymir_app").ProviderUsage.Clock.read(client.io);
+        const usage_changed = try app.update_usage(client, clock);
+        if (redraw or updated or usage_changed) {
             try screen.draw(arena, terminal, app, .{
                 .columns = renderer.front.cols,
                 .rows = renderer.front.rows,
@@ -222,7 +224,8 @@ fn app_loop(
             handles[0] = @intCast(handle);
             break :ready &handles;
         } else &.{};
-        _ = try renderer.wait(if (again) 0 else null, ready);
+        const delay = if (app.session_len > 0) app.status.usage.wait_ms(clock) else null;
+        _ = try renderer.wait(if (again) 0 else delay, ready);
     }
 }
 
@@ -329,12 +332,12 @@ fn inspect_events(gpa: std.mem.Allocator, io: std.Io) !void {
         if (parser.deadline_ms()) |deadline| timeout_ms = @intCast(std.math.clamp(deadline - now_ms, 0, 1000));
         const ready = try terminal.wait(timeout_ms, &.{});
         const woke_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
-        if (ready.resize) try append_size(gpa, &terminal, &events);
         if (ready.input) {
             // The terminal is gone: nothing more comes.
             const count = (try terminal.read(&read_buffer)) orelse return;
             try parser.feed(gpa, read_buffer[0..count], woke_ms, &events);
         }
+        if (ready.resize) try append_size(gpa, &terminal, &events);
         try parser.flush(gpa, woke_ms, &events);
         for (parser.take_replies()) |reply| {
             var w: std.Io.Writer = .fixed(&line_buffer);

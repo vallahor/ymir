@@ -11,6 +11,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const types = @import("../providers/types.zig");
+const planner = @import("../workers/planner.zig");
+const Allocator = std.mem.Allocator;
 
 /// The two tools. The agent runs them itself; no other tool set has them.
 pub const Name = enum { checkpoint, rewind };
@@ -78,12 +80,15 @@ pub const State = struct {
     rewound: bool = false,
     /// The report of this batch's rewind; empty: no rewind. Owned by the agent's allocator.
     report: std.ArrayList(u8) = .empty,
+    brief: std.ArrayList(u8) = .empty,
+    step_done: bool = false,
     /// This batch's rewind puts the files back too; `force`: also over changes outside ymir.
     files: bool = false,
     force: bool = false,
 
     pub fn deinit(state: *State, gpa: std.mem.Allocator) void {
         state.report.deinit(gpa);
+        state.brief.deinit(gpa);
         state.* = undefined;
     }
 
@@ -130,8 +135,14 @@ pub const State = struct {
                     "rewind: the report has {d} bytes, over the limit of {d}: make it shorter",
                     .{ report.len, REPORT_BYTES_MAX },
                 ), .is_error = true };
+                const brief = clip_brief(string_of(args.get("brief")));
+                try state.report.ensureTotalCapacity(gpa, report.len);
+                try state.brief.ensureTotalCapacity(gpa, brief.len);
                 state.report.clearRetainingCapacity();
-                try state.report.appendSlice(gpa, report);
+                state.report.appendSliceAssumeCapacity(report);
+                state.brief.clearRetainingCapacity();
+                state.brief.appendSliceAssumeCapacity(brief);
+                state.step_done = bool_of(args.get("done"));
                 state.files = bool_of(args.get("files"));
                 state.force = bool_of(args.get("force"));
                 if (state.files) return .{ .text = "Rewound to the checkpoint: the report " ++
@@ -150,6 +161,147 @@ pub const State = struct {
     }
 };
 
+/// Selects the active step at rewind time, not the title in the start prompt. A worker can
+/// write a brief only to the step that still names it as the owner.
+pub const Plan = struct {
+    db: planner.Db,
+    target: union(enum) {
+        main: struct { cwd: []const u8, session: []const u8 },
+        worker: struct { id: []const u8, plan: i64, step: u32 },
+    },
+
+    pub fn apply(
+        source: Plan,
+        arena: Allocator,
+        state: *const State,
+        now: i64,
+    ) planner.Error![]const u8 {
+        const id = switch (source.target) {
+            .main => |main| blk: {
+                var rows = try source.db.prepare(
+                    "SELECT id FROM plan WHERE cwd = ?1 AND session = ?2 AND state = 0 LIMIT 2",
+                );
+                defer rows.finalize();
+                try rows.bind_text(1, main.cwd);
+                try rows.bind_text(2, main.session);
+                if (!try rows.step()) return "";
+                const found = rows.column_int(0);
+                if (try rows.step()) return "";
+                break :blk found;
+            },
+            .worker => |worker| worker.plan,
+        };
+        if (id == 0) return "";
+        const plan = (try planner.load(source.db, arena, id)) orelse return "";
+        if (plan.state != .open) return "";
+        const step = switch (source.target) {
+            .main => main_step(plan.steps) orelse return "",
+            .worker => |worker| blk: {
+                if (worker.step == 0 or worker.step > plan.steps.len) return "";
+                const step = plan.steps[worker.step - 1];
+                if (step.state != .active or !std.mem.eql(u8, step.who, worker.id)) return "";
+                break :blk step;
+            },
+        };
+        const brief = if (state.brief.items.len == 0)
+            clip_brief(state.report.items)
+        else
+            state.brief.items;
+        const result = try planner.set_step(source.db, arena, id, step.n, .{
+            .brief = brief,
+            .state = if (state.step_done) .done else null,
+        }, now);
+        const outcome = switch (result) {
+            .refused => |why| try step_refused(arena, plan, step, why),
+            .ok => |changed| try step_changed(arena, plan, changed),
+        };
+        return arena.print("P{d} step {d} {f}: brief saved; {s}", .{
+            id, step.n, std.json.fmt(step.title, .{}), outcome,
+        });
+    }
+};
+
+fn step_changed(arena: Allocator, plan: planner.Plan, changed: planner.Changed) Allocator.Error![]const u8 {
+    if (changed.state != .done) return "still active: end it with plan step when its work is done";
+    if (changed.next_active != 0) {
+        const next = plan.steps[changed.next_active - 1];
+        return arena.print("done; next: step {d} {f} is active", .{ next.n, std.json.fmt(next.title, .{}) });
+    }
+    if (changed.plan_ended) {
+        const total = plan.steps.len;
+        var count: u32 = 1;
+        for (plan.steps) |step| if (step.state == .done) {
+            count += 1;
+        };
+        return arena.print(
+            "done; every step ended: P{d} {f} done ({d}/{d} steps) and removed from the planner",
+            .{ plan.id, std.json.fmt(plan.title, .{}), count, total },
+        );
+    }
+    return "done";
+}
+
+fn step_refused(
+    arena: Allocator,
+    plan: planner.Plan,
+    step: planner.Step,
+    why: planner.Refusal,
+) Allocator.Error![]const u8 {
+    const reason = switch (why) {
+        .unchecked, .failed => blk: {
+            for (step.criteria, 1..) |criterion, number| {
+                if (criterion.pass == null) break :blk try arena.print("criterion {d} is unchecked.", .{number});
+                if (!criterion.pass.?) break :blk if (criterion.note.len == 0)
+                    try arena.print("criterion {d} failed.", .{number})
+                else
+                    try arena.print("criterion {d} failed: {s}.", .{ number, criterion.note });
+            }
+            break :blk "the step's criteria changed";
+        },
+        .needs_first => blk: {
+            var needed: [planner.PLAN_STEPS_MAX]u32 = undefined;
+            const waits = plan.waits_for(step.n);
+            var count: u32 = 0;
+            for (step.needs) |number| {
+                if (waits & (@as(u32, 1) << @intCast(number)) == 0) continue;
+                needed[count] = number;
+                count += 1;
+            }
+            break :blk try arena.print("step {d} needs step {f} to end first", .{
+                step.n, std.json.fmt(needed[0..count], .{ .whitespace = .minified }),
+            });
+        },
+        else => "planner write failed",
+    };
+    return arena.print("still active (not done: {s})", .{reason});
+}
+
+fn main_step(steps: []const planner.Step) ?planner.Step {
+    var only: ?planner.Step = null;
+    var count: u32 = 0;
+    for (steps) |step| {
+        if (step.state != .active) continue;
+        if (step.who.len == 0 or std.mem.eql(u8, step.who, "main")) return step;
+        only = step;
+        count += 1;
+    }
+    return if (count == 1) only else null;
+}
+
+fn clip_brief(report: []const u8) []const u8 {
+    var end = @min(report.len, planner.BRIEF_BYTES_MAX);
+    if (end < report.len) while (end > 0 and report[end] & 0xc0 == 0x80) {
+        end -= 1;
+    };
+    var lines: u32 = 0;
+    for (report[0..end], 0..) |byte, index| {
+        if (byte != '\n') continue;
+        lines += 1;
+        if (lines == 3) return report[0..index];
+    }
+    return report[0..end];
+}
+
 /// The note that replaces the exploration. `dropped`: the messages that left the context; null:
 /// a fold came after the checkpoint and they stay. `files`: the files line, or "".
 pub fn note(
@@ -157,16 +309,19 @@ pub fn note(
     dropped: ?usize,
     report: []const u8,
     files: []const u8,
+    step: []const u8,
 ) error{OutOfMemory}![]const u8 {
     const separator: []const u8 = if (files.len > 0) "\n" else "";
-    const tail = "\n(Rewind done: do not call rewind again.)";
-    if (dropped) |count| return arena.print("[ymir rewind] Exploration report (the {d} messages " ++
+    const head = "<system-reminder>Exploration report ";
+    const tail = "\n(Rewind done: do not call rewind again.{s}{s}{s})</system-reminder>";
+    const step_gap: []const u8 = if (step.len == 0) "" else " ";
+    const step_end: []const u8 = if (step.len == 0) "" else ".";
+    if (dropped) |count| return arena.print(head ++ "(the {d} messages " ++
         "since the checkpoint left the context):\n{s}{s}{s}" ++
-        tail, .{ count, report, separator, files });
-    return arena.print(
-        "[ymir rewind] Exploration report (kept):\n{s}{s}{s}" ++ tail,
-        .{ report, separator, files },
-    );
+        tail, .{ count, report, separator, files, step_gap, step, step_end });
+    return arena.print(head ++ "(kept):\n{s}{s}{s}" ++ tail, .{
+        report, separator, files, step_gap, step, step_end,
+    });
 }
 
 /// The notice for the client after a rewind dropped `messages`: their count and size.
@@ -333,14 +488,15 @@ test "rewind: the note says how many messages left, or that they stay; the notic
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try testing.expectEqualStrings(
-        "[ymir rewind] Exploration report (the 6 messages since the checkpoint left the " ++
-            "context):\nr\nFiles: nothing to restore.\n(Rewind done: do not call rewind " ++
-            "again.)",
-        try note(arena, 6, "r", "Files: nothing to restore."),
+        "<system-reminder>Exploration report (the 6 messages since the checkpoint left " ++
+            "the context):\nr\nFiles: nothing to restore.\n(Rewind done: do not call rewind " ++
+            "again.)</system-reminder>",
+        try note(arena, 6, "r", "Files: nothing to restore.", ""),
     );
     try testing.expectEqualStrings(
-        "[ymir rewind] Exploration report (kept):\nr\n(Rewind done: do not call rewind again.)",
-        try note(arena, null, "r", ""),
+        "<system-reminder>Exploration report (kept):\nr\n" ++
+            "(Rewind done: do not call rewind again.)</system-reminder>",
+        try note(arena, null, "r", "", ""),
     );
     const big = try arena.alloc(u8, 8000);
     @memset(big, 'x');

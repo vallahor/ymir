@@ -88,7 +88,7 @@ table.
 | `fallback` | a string "provider/id" | none | global, project shared, project local, session | The model to use when model is not usable here. |
 | `thinking` | one of "adaptive", "off", "low", "medium", "high", "xhigh" | `"adaptive"` | global, project shared, project local, session | The thinking level of requests. |
 | `context` | a JSON object | none | global, project shared, project local, session | Context window limits; each layer's object merges field by field into the fold policy. at: the context size in tokens past which the agent summarizes its older steps, at most 85% of the model's window. The environment variable CTX_AT (the bench's) overrides at in a main session. |
-| `tools_mode` | one of "all", "codemode" | `"all"` | global, project shared, project local, session | The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it. |
+| `tools_mode` | one of "all", "codemode" | `"codemode"` | global, project shared, project local, session | The tools the provider gets: all sends every tool and codemode, codemode sends codemode alone. The environment variable YMIR_TOOLS overrides it. |
 | `tools_mode_models` | an object of "provider/id" to "all" or "codemode" | none | global, project shared, project local, session | A model's own tools mode, over tools_mode. A layer replaces the object of the layers below whole. |
 | `sandbox` | one of "on", "off" | `"on"` | global, project shared, project local, session | The OS sandbox around the agent's shells, in every mode. The shared project file may only set it to on. |
 | `sandbox_net` | one of "off", "localhost", "allowlist", "on" | `"allowlist"` | global, project shared, project local, session | The network of sandboxed shells: off, localhost only, the hosts of net_allow, or open. The shared project file may only narrow it (off < localhost < allowlist < on). |
@@ -104,6 +104,7 @@ table.
 | `codemode_preferred` | true or false | `true` | global, project shared, project local, session | The codemode description starts with the line that prefers codemode for chains of calls, and bash's description ends with one. It is prompt text only: it allows or refuses no tool. |
 | `effort_escalate` | one of "off", "on", "force" | `"off"` | global, project shared, project local, session | After a structured failure, send the next request one effort level up: on where the prompt cache keeps, force always, off never. |
 | `session_start` | one of "launch_folder", "git_root" | `"launch_folder"` | global, project shared, project local | Where a new session starts: the folder where ymir was started (or the path given), or the project root (the first folder at or above it with a .git entry). |
+| `worker_start_context` | any JSON value | none | project local | Receiver-local files and role-specific signatures in a worker's first notice. |
 | `driver` | one of "ymir", "claude-code" | `"ymir"` | global | Agent for new sessions. |
 | `claim_policy` | any JSON value | none | global, project shared, project local | How workers claim files. |
 | `checks` | any JSON value | none | global, project shared, project local | The project's checks. |

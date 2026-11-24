@@ -64,6 +64,8 @@ pub const Options = struct {
     /// Log drag transitions at their caller, under the ymui_drag scope.
     log_drag: bool = false,
     view_compare: bool = false,
+    /// Use ink alignment for single-line fields and validation icons.
+    form_ink_alignment: bool = false,
     log_match: bool = false,
     /// Supply a clock to time explicit build zones by call site.
     zone_io: ?std.Io = null,
@@ -229,6 +231,7 @@ pub const Declaration = struct {
     parent: Id,
     layout_id: u32,
     layer: Layer,
+    text_data: DataIndex = .none,
     // Layout ancestry can differ from id ancestry (for example, for tabs and popups).
     clip_parent: Id = .none,
     clip_x: bool = false,
@@ -531,11 +534,28 @@ pub const Context = struct {
             (@as(u16, @backingInt(data.icon)) << 4) | @backingInt(data.role);
         if (data.text_width == .advance) text_config.font_id |= 1 << 15;
         const decl = ctx.ids.getPtr(id).?;
+        decl.text_data = index;
         decl.clip_parent = ctx.scope.getLastOrNull() orelse .none;
         decl.layout_id = clay.ymui_open_text(.{
             .length = @intCast(span.len),
             .chars = ctx.text.items.ptr + span.start,
         }, text_config);
+    }
+
+    /// Match the icon ink to the first line of the label without changing their layout boxes.
+    pub fn align_icon_to_label(ctx: *Context, icon: Id, label: Id) void {
+        if (ctx.metrics.unit == .cell) return;
+        assert(ctx.in_frame);
+        const icon_index = ctx.ids.get(icon).?.text_data;
+        const label_index = ctx.ids.get(label).?.text_data;
+        assert(icon_index != .none);
+        assert(label_index != .none);
+        const text = ctx.data.items[@backingInt(label_index)];
+        const data = &ctx.data.items[@backingInt(icon_index)];
+        assert(data.icon != .none);
+        const kind: metrics_file.LabelType = .{ .role = text.role, .style = text.type_style };
+        const line = ctx.label_size(kind, " ").height;
+        data.ink_anchor = .{ .adjacent_text = .{ .id = label, .line_height = line, .kind = kind } };
     }
 
     /// Copies bytes into the frame's text, which renderers read through spans.
@@ -1145,12 +1165,14 @@ pub fn end_observed(ctx: *Context, observer: anytype) (Error || error{LayoutFail
             ctx.data.items[@backingInt(item.data)].popup_shadow)
         {
             const scale = ctx.metrics.line / 20;
+            const toast = item.z == Layer.toast.z() and ctx.metrics.unit == .pixel;
+            const offset_y: f32 = if (toast) 2 else 6;
             var shadow = item;
             shadow.kind = .{ .custom = .{ .popup_shadow = .{
-                .color = .{ .a = 110 },
+                .color = .{ .a = if (toast) 64 else 110 },
                 .radius = item.kind.rectangle.radius,
-                .blur = 12 * scale,
-                .offset_y = if (ctx.metrics.unit == .cell) 1 else 6 * scale,
+                .blur = @as(f32, if (toast) 4 else 12) * scale,
+                .offset_y = if (ctx.metrics.unit == .cell) 1 else offset_y * scale,
             } } };
             if (ctx.commands.items.len >= ctx.options.commands_max) return error.CommandsFull;
             ctx.commands.appendAssumeCapacity(shadow);
@@ -1381,6 +1403,25 @@ fn image_data(
     return .{ .color = rgba(render.background_color) };
 }
 
+fn ink_slot(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
+    if (ctx.metrics.unit == .cell) return null;
+    switch (data.ink_anchor) {
+        .none => return null,
+        .input => |id| {
+            const field = ctx.box_of(id) orelse return null;
+            return .{ .offset_y = field.y - box.y, .height = field.height };
+        },
+        .adjacent_text => |anchor| {
+            const text = ctx.box_of(anchor.id) orelse return null;
+            return .{
+                .offset_y = text.y - box.y,
+                .height = anchor.line_height,
+                .kind = anchor.kind,
+            };
+        },
+    }
+}
+
 fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
     const index = decode(source.user_data);
     const data: UserData = if (index == .none) .{} else ctx.data.items[@backingInt(index)];
@@ -1417,10 +1458,15 @@ fn convert(ctx: *const Context, source: *const clay.RenderCommand) ?Command {
             },
             .radius = render.border.corner_radius.top_left,
         } },
-        .text => .{ .text = .{
-            .text = ctx.span_of(render.text.string_contents),
-            .color = theme.text_rgba(data.color, data.code),
-        } },
+        .text => painted: {
+            var color = data.ink_override orelse theme.text_rgba(data.color, data.code);
+            color.a = @intCast(@divTrunc(@as(u16, color.a) * data.text_opacity + 127, 255));
+            break :painted .{ .text = .{
+                .text = ctx.span_of(render.text.string_contents),
+                .color = color,
+                .ink_slot = ink_slot(ctx, data, box),
+            } };
+        },
         .image => .{ .image = image_data(ctx, render.image, &box) },
         .scissor_start => .{ .scissor_start = .{
             .horizontal = render.clip.horizontal,

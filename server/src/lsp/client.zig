@@ -26,6 +26,7 @@ const languages = @import("../settings/languages.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
 const rpc = @import("rpc.zig");
+const definition_snapshot = @import("definition_snapshot.zig");
 const config_module = @import("config.zig");
 const Servers = @import("servers.zig");
 const ServerId = Servers.ServerId;
@@ -44,6 +45,7 @@ pub const DIAGNOSTICS_MAX: u32 = 50;
 pub const INIT_NS: u64 = 60 * std.time.ns_per_s;
 /// Any other request waits this long.
 pub const REQUEST_NS: u64 = 20 * std.time.ns_per_s;
+const WRITE_NS: u64 = 10 * std.time.ns_per_s;
 /// A push server's first publish of the file is waited for this long.
 pub const PUSH_NS: u64 = 3 * std.time.ns_per_s;
 /// After a publish, the answer waits until no newer one comes for this long.
@@ -52,8 +54,21 @@ pub const SETTLE_NS: u64 = 300 * std.time.ns_per_ms;
 pub const PULL_NS: u64 = 5 * std.time.ns_per_s;
 /// Files whose lines an answer reads for its rows.
 const FILES_READ_MAX: u32 = 32;
+const SOURCE_LINE_BYTES_MAX: u32 = 160;
+const DEFINITION_BODY_LINES_MAX: u32 = 40;
+const SHARED_BODY_LINES_MAX: u32 = 12;
+const DOC_COMMENT_LINES_MAX: u32 = 8;
+const WORKSPACE_SYMBOLS_MAX: u32 = 50;
+const PROBE_ENTRIES_MAX: u32 = 2048;
+const PROBE_DEPTH_MAX: u32 = 2;
+const PREFERENCES_MAX: u32 = 1024;
+const WORKSPACE_SYMBOL_METHOD = "workspace/symbol";
+const FALLBACK_PATH_BYTES_MAX: u32 = 512;
+const FOLDER_ENTRIES_MAX: u32 = 2048;
+const SymbolView = enum { document, folder_member, symbol_home };
 /// Hover text kept.
-const HOVER_BYTES_MAX: u32 = 8 * 1024;
+const HOVER_BYTES_MAX: u32 = 4000;
+const SNAPSHOT_BYTES_MAX = 64 * 1024;
 /// Documents one server has open at most; the oldest is closed past it.
 const DOCS_MAX: u32 = 128;
 /// Messages one exchange reads at most (notifications and server requests included).
@@ -64,8 +79,6 @@ const ROOT_DEPTH_MAX: u32 = 64;
 const SYMBOL_DEPTH_MAX: u32 = 32;
 const READ_CHUNK: u32 = 64 * 1024;
 /// After a read error, the wait for the server's end, to name it.
-const END_WAIT_MS: u32 = 1000;
-
 /// The request kinds of `lsp{}`.
 pub const Kind = enum { definition, references, hover, symbols, diagnostics };
 
@@ -104,19 +117,20 @@ const SYMBOL_KINDS = [_][]const u8{
     "object",
     "key",
     "null",
-    "enum_member",
+    "enum member",
     "struct",
     "event",
     "operator",
-    "type_parameter",
+    "type parameter",
 };
-/// LSP DiagnosticSeverity 1..4 by name.
-const SEVERITIES = [_][]const u8{ "error", "warning", "information", "hint" };
-
 pub const Request = struct {
     kind: Kind,
     /// Relative to the workspace, or absolute inside it.
     path: []const u8,
+    /// Nonempty on a workspace symbol search. The path can select a server.
+    query: []const u8 = "",
+    /// An explicit server ID from settings; empty means infer.
+    server: []const u8 = "",
     /// 1-based; 0: none.
     line: u32 = 0,
     /// The name the request is about (definition, references, hover); its last part after a
@@ -124,7 +138,7 @@ pub const Request = struct {
     symbol: []const u8 = "",
     /// 1-based byte column on `line` when there is no symbol; 0: the first non-blank byte.
     column: u32 = 0,
-    /// The wait of this call at most, for a server start and for the request; 0: the client's.
+    /// Overall wait for this call; 0: no overall deadline.
     within_ns: u64 = 0,
 };
 
@@ -144,7 +158,14 @@ pub const Source = enum { server, finder, none };
 /// initialize, it did not answer in time, or the call failed otherwise.
 pub const Outcome = enum { answered, unavailable, startup, timeout, failed };
 
+pub const DiagnosticBatch = struct {
+    received: bool = false,
+    total: u32 = 0,
+    errors: u32 = 0,
+};
+
 pub const Answer = struct {
+    diagnostics: ?DiagnosticBatch = null,
     /// The text a model reads.
     text: []const u8,
     items: []const Item = &.{},
@@ -156,12 +177,9 @@ pub const Answer = struct {
     outcome: Outcome = .answered,
     /// Unavailable: why no server answers, in a few words.
     reason: []const u8 = "",
+    /// The file to suggest for syntax-only navigation, on eligible server failures only.
+    fallback_path: []const u8 = "",
 };
-
-/// `limit` capped by a call's wait (0: no cap).
-fn capped(limit: u64, within_ns: u64) u64 {
-    return if (within_ns == 0) limit else @min(limit, within_ns);
-}
 
 pub const Options = struct {
     gpa: Allocator,
@@ -176,6 +194,7 @@ pub const Options = struct {
     fallback: ?Finder = null,
     init_ns: u64 = INIT_NS,
     request_ns: u64 = REQUEST_NS,
+    write_ns: u64 = WRITE_NS,
     push_ns: u64 = PUSH_NS,
     settle_ns: u64 = SETTLE_NS,
     pull_ns: u64 = PULL_NS,
@@ -190,10 +209,19 @@ const Doc = struct {
     fresh: bool = false,
     /// Publishes kept for this document, to see a newer one during the settle wait.
     published: u32 = 0,
+    definition_source: []const u8 = "",
+    definition_before: ?DefinitionBefore = null,
+
+    const DefinitionBefore = struct { source: []const u8, symbols: []const u8 };
 
     fn deinit(doc: *Doc, gpa: Allocator) void {
         gpa.free(doc.uri);
         doc.diagnostics.deinit(gpa);
+        gpa.free(doc.definition_source);
+        if (doc.definition_before) |before| {
+            gpa.free(before.source);
+            gpa.free(before.symbols);
+        }
     }
 };
 
@@ -207,6 +235,7 @@ const Session = struct {
     docs: std.ArrayList(Doc) = .empty,
     /// The server answers `textDocument/diagnostic` (pull diagnostics).
     pull: bool = false,
+    repair_definitions: bool = false,
 
     fn deinit(session: *Session, gpa: Allocator) void {
         gpa.free(session.server);
@@ -218,11 +247,13 @@ const Session = struct {
 };
 
 /// Why an exchange ended early.
-const Broken = error{ Closed, Timeout, BadMessage };
+const Broken = error{ Closed, Timeout, WriteTimeout, BadMessage, NonJson, MissingResult };
 
 pub const Client = struct {
     options: Options,
     sessions: std.ArrayList(Session) = .empty,
+    // The client belongs to one session; keep copies across calls and settings reloads.
+    preferences: std.array_hash_map.String([]const u8) = .empty,
     mutex: Io.Mutex = .init,
 
     pub fn init(options: Options) Client {
@@ -236,7 +267,13 @@ pub const Client = struct {
             client.options.servers.free(session.id);
             session.deinit(client.options.gpa);
         }
-        client.sessions.deinit(client.options.gpa);
+        const gpa = client.options.gpa;
+        client.sessions.deinit(gpa);
+        for (client.preferences.keys(), client.preferences.values()) |extension, server| {
+            gpa.free(extension);
+            gpa.free(server);
+        }
+        client.preferences.deinit(gpa);
         client.* = undefined;
     }
 
@@ -247,19 +284,69 @@ pub const Client = struct {
         table: *const languages.Table,
         request: Request,
     ) Allocator.Error!Answer {
+        const clock = client.options.clock;
+        const deadline = if (request.within_ns > 0)
+            clock.monotonic_ns() +| request.within_ns
+        else
+            std.math.maxInt(u64);
         client.mutex.lockUncancelable(client.options.io);
         defer client.mutex.unlock(client.options.io);
+        if (clock.monotonic_ns() >= deadline) return navigation_timeout();
+        const answer = try client.ask_until(arena, table, request, deadline);
+        if (clock.monotonic_ns() >= deadline) return navigation_timeout();
+        return answer;
+    }
+
+    fn ask_until(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        request: Request,
+        deadline: u64,
+    ) Allocator.Error!Answer {
+        if (request.kind == .symbols and request.query.len > 0)
+            return client.ask_workspace(arena, table, request, deadline);
+        if (is_positional(request.kind) and request.path.len == 0)
+            return client.ask_file(arena, table, request, "", .document, deadline);
         const absolute = try client.resolve(
             arena,
             request.path,
         ) orelse return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
-        const data = Io.Dir.cwd().readFileAlloc(
+        const io = client.options.io;
+        const stat = Io.Dir.cwd().statFile(io, absolute, .{}) catch null;
+        if (stat) |info| {
+            if (info.kind == .directory) {
+                if (request.kind == .symbols) return client.folder_outline(arena, table, absolute, deadline);
+                return .{ .text = try arena.print(
+                    "lsp: {s} is a folder: give a file (symbols takes a folder: the outline of its files)",
+                    .{request.path},
+                ), .failed = true };
+            }
+        }
+        return client.ask_file(arena, table, request, absolute, .document, deadline);
+    }
+
+    fn ask_file(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        request: Request,
+        absolute: []const u8,
+        view: SymbolView,
+        deadline: u64,
+    ) Allocator.Error!Answer {
+        if (client.options.clock.monotonic_ns() >= deadline) return navigation_timeout();
+        const can_search = is_positional(request.kind) and request.symbol.len > 0 and view != .symbol_home;
+        if (absolute.len == 0 and !can_search)
+            return .{ .text = "lsp: give path, or symbol", .failed = true };
+        const data: ?[]const u8 = if (absolute.len == 0) null else Io.Dir.cwd().readFileAlloc(
             client.options.io,
             absolute,
             arena,
             .limited(FILE_BYTES_MAX),
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound => if (can_search) null else return client.no_file(arena, absolute),
             error.StreamTooLong => return fail(
                 arena,
                 "lsp: {s} is over {d} bytes",
@@ -267,68 +354,614 @@ pub const Client = struct {
             ),
             else => return fail(arena, "lsp: cannot read {s}: {t}", .{ request.path, err }),
         };
-        const config = switch (try config_module.of_path(arena, table, absolute)) {
-            .missing => |why| return client.fallback(arena, request, absolute, data, why),
-            .config => |config| config,
+        const path = if (absolute.len > 0) absolute else try client.infer_workspace_path(arena, table) orelse return no_workspace_server();
+        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+            .probe => |selected| selected,
+            .refused => |answer| return answer,
+            .missing => |absence| {
+                if (data == null and absolute.len > 0) return client.no_file(arena, absolute);
+                return client.unavailable(arena, table, request, path, data, absence);
+            },
         };
-        const program = try config_module.find_program(
-            arena,
-            client.options.io,
-            client.options.path_env,
-            config.command[0],
-        ) orelse {
-            return client.fallback(arena, request, absolute, data, try arena.print(
-                "the language server {s} is not installed ({s} is not on PATH)",
-                .{ config.server, config.command[0] },
-            ));
-        };
-        const root = try root_of(
-            arena,
-            client.options.io,
-            client.options.workspace,
-            absolute,
-            config.markers,
-        );
-        var notes: std.ArrayList(u8) = .empty;
+        const config = probe.config;
+        var notes: StartupNotes = .{};
         const index = try client.session_of(
             arena,
             config,
-            program,
-            root,
-            capped(client.options.init_ns, request.within_ns),
+            probe.program,
+            probe.root,
+            deadline,
             &notes,
         ) orelse {
             if (IS_WINDOWS) return client.fallback(
                 arena,
                 request,
                 absolute,
-                data,
+                data orelse "",
                 "language servers do not run on Windows yet",
             );
-            return .{ .text = notes.items, .failed = true, .outcome = .startup };
+            return .{
+                .text = notes.text.items,
+                .failed = true,
+                .outcome = .startup,
+                .reason = if (request.kind == .diagnostics) notes.reason else "",
+                .fallback_path = if (request.kind != .diagnostics and !notes.timed_out)
+                    try client.fallback_file(arena, absolute)
+                else
+                    "",
+            };
         };
-        var answer = client.exchange(
-            arena,
-            index,
-            config,
-            request,
-            absolute,
-            data,
-        ) catch |err| switch (err) {
+        const position = if (is_positional(request.kind) and data != null)
+            position_of(data.?, request.line, request.column, request.symbol)
+        else
+            null;
+        const missing = is_positional(request.kind) and position == null;
+        const method = if (missing and can_search) WORKSPACE_SYMBOL_METHOD else METHODS.get(request.kind);
+        var answer = answer: {
+            if (missing) {
+                if (can_search) break :answer client.find_symbol_home(arena, table, index, config, request, absolute, data, deadline);
+                break :answer no_position(arena, request, "");
+            }
+            break :answer client.exchange(arena, index, config, request, absolute, data.?, view, position, deadline);
+        } catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed, error.Timeout, error.BadMessage => |broken_err| {
-                const line = try client.broken(arena, index, broken_err, METHODS.get(request.kind));
-                const outcome: Outcome = if (broken_err == error.Timeout) .timeout else .failed;
+            else => |broken_err| {
+                const line = try client.broken(arena, index, broken_err, method, client.options.request_ns);
+                const outcome = broken_outcome(broken_err);
                 return .{ .text = try std.mem.concat(
                     arena,
                     u8,
-                    &.{ notes.items, line },
-                ), .failed = true, .outcome = outcome };
+                    &.{ notes.text.items, line },
+                ), .failed = true, .outcome = outcome, .reason = if (request.kind == .diagnostics)
+                    (try request_failure(arena, broken_err, method, client.options.request_ns)) orelse ""
+                else
+                    "" };
             },
         };
-        if (notes.items.len > 0)
-            answer.text = try std.mem.concat(arena, u8, &.{ notes.items, answer.text });
+        if (notes.text.items.len > 0)
+            answer.text = try std.mem.concat(arena, u8, &.{ notes.text.items, answer.text });
         return answer;
+    }
+
+    fn find_symbol_home(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        index: usize,
+        config: config_module.Config,
+        request: Request,
+        absolute: []const u8,
+        data: ?[]const u8,
+        navigation_deadline: u64,
+    ) (Allocator.Error || Broken)!Answer {
+        if (data) |source| {
+            const uri = try uri_of(arena, absolute);
+            _ = client.sync(arena, index, config.language, uri, source, navigation_deadline) catch |err| switch (err) {
+                error.Closed => return client.sync_failed(arena, index, config.server, request.path),
+                else => |other| return other,
+            };
+        }
+        const name = last_part(request.symbol);
+        const params = try arena.print("{{\"query\":{f}}}", .{json_string(name)});
+        const reply = try client.call_reply(
+            arena,
+            index,
+            WORKSPACE_SYMBOL_METHOD,
+            params,
+            navigation_deadline,
+            client.options.request_ns,
+        );
+        const result = switch (reply) {
+            .result => |value| value,
+            .rejected => |message| return rpc_rejected(arena, WORKSPACE_SYMBOL_METHOD, message),
+        };
+        const home = try client.symbol_home(arena, result, name);
+        if (home.count > 1) return .{ .text = try arena.print(
+            "lsp: {f} is in several files; ask again with one path:\n{s}",
+            .{ json_string(request.symbol), std.mem.trimEnd(u8, home.exact.items, "\n") },
+        ), .failed = true };
+        if (home.count == 1 and !std.mem.eql(u8, absolute, home.path)) {
+            const path = client.shown_path(home.path);
+            var next = request;
+            next.path = path;
+            next.server = ""; // The target file uses its own extension preference.
+            next.line = home.line;
+            next.column = 0;
+            var answer = try client.ask_file(arena, table, next, home.path, .symbol_home, navigation_deadline);
+            answer.fallback_path = "";
+            const from = if (request.path.len == 0) "found by name" else try arena.print("not in {s}", .{request.path});
+            answer.text = try arena.print("({s} is in {s}:{d}, {s})\n{s}", .{
+                request.symbol, path, home.line, from, answer.text,
+            });
+            return answer;
+        }
+        if (request.path.len > 0 and data == null) return client.no_file(arena, absolute);
+        return no_position(arena, request, home.nearby.items);
+    }
+
+    const SymbolHome = struct {
+        path: []const u8 = "",
+        line: u32 = 0,
+        count: u32 = 0,
+        exact: std.ArrayList(u8) = .empty,
+        nearby: std.ArrayList(u8) = .empty,
+    };
+
+    fn symbol_home(client: *Client, arena: Allocator, result: JsonValue, name: []const u8) Allocator.Error!SymbolHome {
+        var home: SymbolHome = .{};
+        if (result != .array) return home;
+        var nearby_count: u32 = 0;
+        const workspace = client.options.workspace;
+        for (result.array.items) |value| {
+            const location = field(value, "location") orelse continue;
+            const hit = try Location.decode(arena, location) orelse continue;
+            const absolute = try std.fs.path.resolve(arena, &.{hit.path});
+            if (absolute.len <= workspace.len or !inside(absolute, workspace)) continue;
+            if (std.mem.find(u8, absolute[workspace.len..], "/.") != null) continue;
+            // Do not read a target reached through a link outside the workspace.
+            const io = client.options.io;
+            const real = Io.Dir.cwd().realPathFileAlloc(io, absolute, arena) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (real.len <= workspace.len or !inside(real, workspace)) continue;
+            if (std.mem.find(u8, real[workspace.len..], "/.") != null) continue;
+            const stat = Io.Dir.cwd().statFile(io, real, .{}) catch continue;
+            if (stat.kind != .file) continue;
+            const symbol = field(value, "name") orelse continue;
+            if (symbol != .string) continue;
+            const leaf = last_part(symbol.string);
+            const shown = client.shown_path(real);
+            const line = hit.position.line + 1;
+            if (std.mem.eql(u8, leaf, name)) {
+                if (home.count == 0) {
+                    home.path = real;
+                    home.line = line;
+                }
+                home.count += 1;
+                if (home.count <= WORKSPACE_SYMBOLS_MAX)
+                    try home.exact.print(arena, "{s}:{d}\n", .{ shown, line });
+            } else if (nearby_count < 5 and name.len >= 3) {
+                if (std.ascii.findIgnoreCase(leaf, name) != null or
+                    (leaf.len >= 3 and std.ascii.findIgnoreCase(name, leaf) != null))
+                {
+                    if (nearby_count > 0) try home.nearby.appendSlice(arena, ", ");
+                    try home.nearby.print(arena, "{s} ({s}:{d})", .{ symbol.string, shown, line });
+                    nearby_count += 1;
+                }
+            }
+        }
+        return home;
+    }
+
+    fn no_file(client: *Client, arena: Allocator, absolute: []const u8) Allocator.Error!Answer {
+        return .{ .text = try arena.print(
+            "lsp: no file {s}. Do not guess paths: symbols path=<folder> outlines a folder, " ++
+                "symbols query=<name> searches the project.",
+            .{client.shown_path(absolute)},
+        ), .failed = true };
+    }
+
+    fn folder_outline(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        folder: []const u8,
+        deadline: u64,
+    ) Allocator.Error!Answer {
+        const shown = client.shown_path(folder);
+        const io = client.options.io;
+        const dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch
+            return unreadable_folder(arena, shown);
+        defer dir.close(io);
+        const Entry = struct {
+            name: []const u8,
+            is_folder: bool,
+
+            fn less(_: void, a: @This(), b: @This()) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        };
+        var entries: std.ArrayList(Entry) = .empty;
+        var scratch: std.heap.ArenaAllocator = .init(client.options.gpa);
+        defer scratch.deinit();
+        var iterator = dir.iterate();
+        for (0..FOLDER_ENTRIES_MAX) |_| {
+            const entry = (iterator.next(io) catch return unreadable_folder(arena, shown)) orelse break;
+            switch (entry.kind) {
+                .directory => if (std.mem.startsWith(u8, entry.name, ".")) continue,
+                .file => {},
+                else => continue,
+            }
+            try entries.append(arena, .{
+                .name = try arena.dupe(u8, entry.name),
+                .is_folder = entry.kind == .directory,
+            });
+        }
+        std.mem.sort(Entry, entries.items, {}, Entry.less);
+        var out: std.ArrayList(u8) = .empty;
+        var items: std.ArrayList(Item) = .empty;
+        var subfolders: std.ArrayList([]const u8) = .empty;
+        var files: u32 = 0;
+        var cut = false;
+        for (entries.items) |entry| {
+            if (client.options.clock.monotonic_ns() >= deadline) return navigation_timeout();
+            if (entry.is_folder) {
+                try subfolders.append(arena, entry.name);
+                continue;
+            }
+            _ = scratch.reset(.retain_capacity);
+            const file_arena = scratch.allocator();
+            const absolute = try std.fs.path.join(file_arena, &.{ folder, entry.name });
+            const answer = try client.ask_file(file_arena, table, .{
+                .kind = .symbols,
+                .path = client.shown_path(absolute),
+            }, absolute, .folder_member, deadline);
+            if (answer.failed or answer.source != .server) continue;
+            files += 1;
+            const count = @min(answer.items.len, ROWS_MAX - items.items.len);
+            for (answer.items[0..count]) |item| {
+                try write_item(arena, &out, item);
+                try items.append(arena, .{
+                    .path = try arena.dupe(u8, item.path),
+                    .line = item.line,
+                    .text = try arena.dupe(u8, item.text),
+                });
+            }
+            if (answer.truncated or count < answer.items.len) {
+                cut = true;
+                try out.appendSlice(arena, "… (more: ask for one file)\n");
+            }
+        }
+        if (subfolders.items.len > 0) {
+            const names = try std.mem.join(arena, ", ", subfolders.items);
+            try out.print(arena, "(subfolders: {s})\n", .{names});
+        } else if (files == 0) {
+            try out.print(arena, "No source files with a language server in {s}.", .{shown});
+        }
+        return .{
+            .text = std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+            .items = items.items,
+            .source = .server,
+            .truncated = cut,
+        };
+    }
+
+    fn unreadable_folder(arena: Allocator, shown: []const u8) Allocator.Error!Answer {
+        return .{ .text = try arena.print("lsp: cannot read the folder {s}", .{shown}), .failed = true };
+    }
+
+    fn ask_workspace(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        request: Request,
+        navigation_deadline: u64,
+    ) Allocator.Error!Answer {
+        const absolute = try client.resolve(arena, request.path) orelse
+            return fail(arena, "lsp: {s} is outside the workspace", .{request.path});
+        const stat = Io.Dir.cwd().statFile(client.options.io, absolute, .{}) catch null;
+        if (stat == null and request.path.len > 0) return client.no_file(arena, absolute);
+        const use_workspace = request.path.len == 0 or (stat != null and stat.?.kind == .directory);
+        const path = if (use_workspace)
+            try client.infer_workspace_path(arena, table) orelse return no_workspace_server()
+        else
+            absolute;
+        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+            .probe => |selected| selected,
+            .refused => |answer| return answer,
+            .missing => |absence| return client.unavailable(arena, table, request, path, null, absence),
+        };
+        var notes: StartupNotes = .{};
+        const index = try client.session_of(
+            arena,
+            probe.config,
+            probe.program,
+            probe.root,
+            navigation_deadline,
+            &notes,
+        ) orelse return .{ .text = notes.text.items, .failed = true, .outcome = .startup };
+        const params = try arena.print("{{\"query\":{f}}}", .{json_string(request.query)});
+        const reply = client.call_reply(
+            arena,
+            index,
+            WORKSPACE_SYMBOL_METHOD,
+            params,
+            navigation_deadline,
+            client.options.request_ns,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |broken_err| {
+                const line = try client.broken(arena, index, broken_err, WORKSPACE_SYMBOL_METHOD, client.options.request_ns);
+                return .{
+                    .text = try std.mem.concat(arena, u8, &.{ notes.text.items, line }),
+                    .failed = true,
+                    .outcome = broken_outcome(broken_err),
+                };
+            },
+        };
+        var rows: Rows = .{ .client = client, .arena = arena };
+        var answer = switch (reply) {
+            .result => |value| try rows.workspace_symbols(value, request.query),
+            .rejected => |message| try rpc_rejected(arena, WORKSPACE_SYMBOL_METHOD, message),
+        };
+        if (notes.text.items.len > 0)
+            answer.text = try std.mem.concat(arena, u8, &.{ notes.text.items, answer.text });
+        return answer;
+    }
+
+    const Probe = struct { config: config_module.Config, program: []const u8, root: []const u8 };
+
+    const AbsentCandidate = struct { server: []const u8, detail: []const u8 };
+
+    const Absence = struct {
+        missing: std.ArrayList(AbsentCandidate) = .empty,
+        skipped: std.ArrayList(AbsentCandidate) = .empty,
+    };
+
+    const Selection = union(enum) {
+        probe: Probe,
+        refused: Answer,
+        missing: Absence,
+
+        fn refuse(message: []const u8) Selection {
+            return .{ .refused = .{ .text = message, .failed = true } };
+        }
+    };
+
+    fn select_probe(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+        want: []const u8,
+    ) Allocator.Error!Selection {
+        if (want.len > 0) return client.explicit_probe(arena, table, path, want);
+        const workspace = client.options.workspace;
+        const io = client.options.io;
+        const extension = std.fs.path.extension(path);
+        const preferred = client.preferences.get(extension) orelse "";
+        var best: ?Probe = null;
+        var nearest: usize = 0;
+        var tied: std.ArrayList([]const u8) = .empty;
+        var absence: Absence = .{};
+        for (try config_module.candidates(arena, table, path)) |candidate| {
+            const config = candidate.config;
+            if (skipped_folder(workspace, path, config.skip)) |folder| {
+                try absence.skipped.append(arena, .{ .server = config.server, .detail = folder });
+                continue;
+            }
+            const program = try client.find_program(arena, config) orelse {
+                try absence.missing.append(arena, .{ .server = config.server, .detail = config.command[0] });
+                continue;
+            };
+            const marker = try marked_root(arena, io, workspace, path, config.markers);
+            const probe: Probe = .{ .config = config, .program = program, .root = marker orelse workspace };
+            if (std.mem.eql(u8, config.server, preferred)) return .{ .probe = probe };
+            // All roots are ancestors of the same path. No marker ranks below any marker.
+            const marker_rank = if (marker) |dir| dir.len else 0;
+            if (best == null or marker_rank > nearest) {
+                best = probe;
+                nearest = marker_rank;
+                tied.clearRetainingCapacity();
+            }
+            if (marker_rank == nearest) try tied.append(arena, config.server);
+        }
+        if (best) |probe| {
+            if (tied.items.len == 1) return .{ .probe = probe };
+            return .refuse(try arena.print(
+                "lsp: {d} servers take {s} with equally near root markers: {s}. " ++
+                    "Name one: lsp{{..., server={f}}} (kept for *{s} this session), " ++
+                    "or set \"enabled\": false for the other in {s}.",
+                .{ tied.items.len, std.fs.path.basename(path), try std.mem.join(arena, ", ", tied.items), json_string(tied.items[0]), extension, try client.user_checks_path(arena) },
+            ));
+        }
+        return .{ .missing = absence };
+    }
+
+    fn skipped_folder(workspace: []const u8, path: []const u8, skip: []const []const u8) ?[]const u8 {
+        if (skip.len == 0) return null;
+        assert(inside(path, workspace));
+        const relative = path[workspace.len..];
+        const parent = std.fs.path.dirname(relative) orelse return null;
+        var parts = std.mem.tokenizeAny(u8, parent, if (IS_WINDOWS) "/\\" else "/");
+        while (parts.next()) |part| {
+            for (skip) |folder| {
+                if (std.mem.eql(u8, part, folder)) return part;
+            }
+        }
+        return null;
+    }
+
+    fn unavailable(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        request: Request,
+        path: []const u8,
+        source: ?[]const u8,
+        absence: Absence,
+    ) Allocator.Error!Answer {
+        const miss = try client.no_installed_text(arena, path, absence);
+        // Keep the short detail used by the semantic receiver for a single missing program.
+        const reason = if (absence.missing.items.len == 1 and absence.skipped.items.len == 0)
+            try arena.print("the language server {s} is not installed ({s} is not on PATH)", .{
+                absence.missing.items[0].server, absence.missing.items[0].detail,
+            })
+        else if (miss.len > 0)
+            miss["lsp: ".len..]
+        else
+            "";
+        if (source) |data| {
+            if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
+                if (try outline_fallback(arena, request, path, client.shown_path(path), data, reason)) |answer|
+                    return answer;
+            }
+        }
+        const message = if (miss.len > 0) miss else try arena.print(
+            "lsp: no language server for {s} (servers: {s}; Settings → Code checks, {s}). " ++
+                "grep pattern=<name> path={s} finds names.",
+            .{
+                std.fs.path.basename(path),
+                try config_module.server_list(arena, client.options.io, client.options.path_env, table),
+                try client.user_checks_path(arena),
+                if (request.path.len > 0) request.path else ".",
+            },
+        );
+        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = reason };
+    }
+
+    fn no_installed_text(client: *Client, arena: Allocator, path: []const u8, absence: Absence) Allocator.Error![]const u8 {
+        const missing = absence.missing.items;
+        const skipped = absence.skipped.items;
+        if (missing.len == 0 and skipped.len == 0) return "";
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "lsp: no language server for {s}:", .{std.fs.path.basename(path)});
+        for (missing, 0..) |entry, index| {
+            try out.print(arena, "{s} {s} ({s} not found on PATH)", .{
+                if (index == 0) "" else ",", entry.server, entry.detail,
+            });
+        }
+        for (skipped, 0..) |entry, index| {
+            try out.print(arena, "{s} {s} skips {s}/", .{
+                if (index == 0 and missing.len == 0) "" else ",", entry.server, entry.detail,
+            });
+        }
+        try out.print(
+            arena,
+            ". Install one, or add another in {s}: {{\"servers\": [{{\"id\": \"<name>\", " ++
+                "\"include\": [\"*{s}\"], \"command\": [\"<program>\"]}}]}}.",
+            .{ try client.user_checks_path(arena), std.fs.path.extension(path) },
+        );
+        return out.items;
+    }
+
+    fn explicit_probe(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        path: []const u8,
+        server: []const u8,
+    ) Allocator.Error!Selection {
+        const config = switch (try config_module.of_server(arena, table, path, server)) {
+            .config => |config| config,
+            .disabled => return .refuse(try arena.print(
+                "lsp: server {f} is disabled in the settings (\"enabled\": true in {s} turns it on)",
+                .{ json_string(server), try client.user_checks_path(arena) },
+            )),
+            .unknown => |ids| return .refuse(try arena.print(
+                "lsp: no server {f} (servers: {s})",
+                .{ json_string(server), ids },
+            )),
+        };
+        const program = try client.find_program(arena, config) orelse return .refuse(try arena.print(
+            "lsp: server {f} is not installed ({s} not found on PATH)",
+            .{ json_string(server), config.command[0] },
+        ));
+        const root = try root_of(arena, client.options.io, client.options.workspace, path, config.markers);
+        try client.remember_server(std.fs.path.extension(path), config.server);
+        return .{ .probe = .{ .config = config, .program = program, .root = root } };
+    }
+
+    fn remember_server(client: *Client, extension: []const u8, server: []const u8) Allocator.Error!void {
+        if (extension.len == 0) return;
+        const gpa = client.options.gpa;
+        const preferences = &client.preferences;
+        if (preferences.getPtr(extension)) |saved| {
+            if (std.mem.eql(u8, saved.*, server)) return;
+            const replacement = try gpa.dupe(u8, server);
+            gpa.free(saved.*);
+            saved.* = replacement;
+            return;
+        }
+        const key = try gpa.dupe(u8, extension);
+        errdefer gpa.free(key);
+        const value = try gpa.dupe(u8, server);
+        errdefer gpa.free(value);
+        if (preferences.count() == PREFERENCES_MAX) {
+            // Bound storage even when explicit calls name files with arbitrary extensions.
+            const oldest_key = preferences.keys()[0];
+            const oldest_server = preferences.values()[0];
+            preferences.orderedRemoveAt(0);
+            gpa.free(oldest_key);
+            gpa.free(oldest_server);
+        } else try preferences.ensureUnusedCapacity(gpa, 1);
+        preferences.putAssumeCapacity(key, value);
+    }
+
+    fn user_checks_path(client: *Client, arena: Allocator) Allocator.Error![]const u8 {
+        var home: []const u8 = "";
+        for (client.options.servers.env) |entry| {
+            const key, const value = std.mem.cutScalar(u8, entry, '=') orelse continue;
+            if (std.mem.eql(u8, key, "YMIR_CHECKS_FILE") and value.len > 0) return value;
+            if (std.mem.eql(u8, key, "HOME")) home = value;
+        }
+        return arena.print("{s}/.ymir/checks.json", .{home});
+    }
+
+    fn infer_workspace_path(client: *Client, arena: Allocator, table: *const languages.Table) Allocator.Error!?[]const u8 {
+        var count: u32 = 0;
+        const workspace = client.options.workspace;
+        const sample = try client.workspace_probe(arena, table, workspace, 0, &count) orelse return null;
+        // A workspace search ranks root markers from the workspace, not the sampled subfolder.
+        return try std.fs.path.join(arena, &.{ workspace, sample.name });
+    }
+
+    fn no_workspace_server() Answer {
+        return .{ .text = "lsp: give path (no server matches the project's files)", .failed = true };
+    }
+
+    fn find_program(client: *Client, arena: Allocator, config: config_module.Config) Allocator.Error!?[]const u8 {
+        return config_module.find_program(arena, client.options.io, client.options.path_env, config.command[0]);
+    }
+
+    const WorkspaceProbe = struct { name: []const u8, priority: usize };
+
+    /// Find a file name read by the first installed server in table order.
+    fn workspace_probe(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        folder: []const u8,
+        depth: u32,
+        count: *u32,
+    ) Allocator.Error!?WorkspaceProbe {
+        assert(depth <= PROBE_DEPTH_MAX);
+        const io = client.options.io;
+        var dir = Io.Dir.cwd().openDir(io, folder, .{ .iterate = true, .follow_symlinks = false }) catch return null;
+        defer dir.close(io);
+        var it = dir.iterate();
+        var best: ?WorkspaceProbe = null;
+        while (count.* < PROBE_ENTRIES_MAX) {
+            const item = (it.next(io) catch break) orelse break;
+            count.* += 1;
+            if (std.mem.startsWith(u8, item.name, ".")) continue;
+            const found: WorkspaceProbe = switch (item.kind) {
+                .directory => child: {
+                    if (depth == PROBE_DEPTH_MAX) continue;
+                    const path = try std.fs.path.join(arena, &.{ folder, item.name });
+                    break :child try client.workspace_probe(arena, table, path, depth + 1, count) orelse continue;
+                },
+                .file => file: {
+                    for (try config_module.candidates(arena, table, item.name)) |candidate| {
+                        if (best) |current| {
+                            if (candidate.priority >= current.priority) break;
+                        }
+                        if (try client.find_program(arena, candidate.config) == null) continue;
+                        const name = if (candidate.suffix.len > 0)
+                            try arena.print("x{s}", .{candidate.suffix})
+                        else
+                            try arena.dupe(u8, item.name);
+                        break :file .{ .name = name, .priority = candidate.priority };
+                    }
+                    continue;
+                },
+                else => continue,
+            };
+            if (best == null or found.priority < best.?.priority) best = found;
+            if (found.priority == 0) break;
+        }
+        return best;
     }
 
     /// The absolute path of a request path inside the workspace, or null.
@@ -342,6 +975,12 @@ pub const Client = struct {
         return absolute;
     }
 
+    const StartupNotes = struct {
+        text: std.ArrayList(u8) = .empty,
+        reason: []const u8 = "",
+        timed_out: bool = false,
+    };
+
     /// The session of (server, root), started and initialized when there is none. Null: it
     /// did not start; `notes` says why. A server that ended since the last call adds a line.
     fn session_of(
@@ -350,9 +989,10 @@ pub const Client = struct {
         config: config_module.Config,
         program: []const u8,
         root: []const u8,
-        init_ns: u64,
-        notes: *std.ArrayList(u8),
+        navigation_deadline: u64,
+        notes: *StartupNotes,
     ) Allocator.Error!?usize {
+        if (client.options.clock.monotonic_ns() >= navigation_deadline) return null;
         const servers = client.options.servers;
         for (client.sessions.items, 0..) |*session, index| {
             if (!std.mem.eql(u8, session.server, config.server) or
@@ -360,7 +1000,7 @@ pub const Client = struct {
                 continue;
             if (servers.use(session.id)) return index;
             const state = servers.state(session.id);
-            try notes.print(
+            try notes.text.print(
                 arena,
                 "lsp: {s} ended since the last call ({f}); a fresh server starts.\n",
                 .{ config.server, EndText{ .end = state.end } },
@@ -374,11 +1014,27 @@ pub const Client = struct {
         const launched = servers.launch(argv, root);
         const started = switch (launched) {
             .failure => |failure| {
-                try notes.print(
-                    arena,
-                    "lsp: {s} did not start: {f}\n",
-                    .{ config.server, FailureText{ .failure = failure } },
-                );
+                switch (failure) {
+                    .socket => |step| {
+                        notes.reason = switch (step) {
+                            .create => "pipe failed",
+                            .nonblocking => "cannot make language server stdin nonblocking",
+                        };
+                    },
+                    .start => |status| {
+                        if (posix_status_name(status.code)) |name| {
+                            notes.reason = try arena.print("cannot start {s}: E{s}", .{ config.command[0], name });
+                        }
+                    },
+                    else => {},
+                }
+                if (notes.reason.len > 0) {
+                    try notes.text.print(arena, "lsp: {s}", .{notes.reason});
+                    return null;
+                }
+                const detail: FailureText = .{ .failure = failure };
+                notes.reason = try arena.print("cannot start {s}: {f}", .{ config.command[0], detail });
+                try notes.text.print(arena, "lsp: {s} did not start: {f}\n", .{ config.server, detail });
                 return null;
             },
             .server => |started| started,
@@ -395,33 +1051,63 @@ pub const Client = struct {
             return err;
         };
         client.sessions.appendAssumeCapacity(
-            .{ .server = server, .root = root_copy, .id = started.id, .socket = started.socket },
+            .{
+                .server = server,
+                .root = root_copy,
+                .id = started.id,
+                .socket = started.socket,
+                .repair_definitions = std.mem.eql(u8, std.fs.path.basename(config.command[0]), "ols"),
+            },
         );
         const index = client.sessions.items.len - 1;
-        client.initialize(arena, index, config, init_ns) catch |err| switch (err) {
+        const initialized = client.initialize(arena, index, config, navigation_deadline) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Closed, error.Timeout, error.BadMessage => |broken_err| {
-                try notes.appendSlice(
-                    arena,
-                    try client.broken(arena, index, broken_err, "initialize"),
-                );
+            else => |broken_err| {
+                notes.timed_out = broken_outcome(broken_err) == .timeout;
+                const line = try client.broken(arena, index, broken_err, "initialize", client.options.init_ns);
+                if (try request_failure(arena, broken_err, "initialize", client.options.init_ns)) |cause|
+                    notes.reason = try arena.print("{s} did not start: {s}", .{ config.server, cause });
+                try notes.text.appendSlice(arena, line);
                 return null;
             },
         };
-        return index;
+        switch (initialized) {
+            .accepted => return index,
+            .rejected => |message| {
+                client.drop(index);
+                notes.reason = try arena.print("{s} did not start: initialize: {s}", .{ config.server, message });
+            },
+            .input_closed, .notify_failed => {
+                if (initialized == .notify_failed) notes.timed_out = initialized.notify_failed;
+                client.drop(index);
+                notes.reason = if (initialized == .input_closed)
+                    "the server ended (cannot send initialized notification)"
+                else
+                    "cannot send initialized notification";
+            },
+        }
+        try notes.text.print(arena, "lsp: {s}", .{notes.reason});
+        return null;
     }
+
+    const Initialize = union(enum) {
+        accepted,
+        rejected: []const u8,
+        input_closed,
+        notify_failed: bool,
+    };
 
     fn initialize(
         client: *Client,
         arena: Allocator,
         index: usize,
         config: config_module.Config,
-        init_ns: u64,
-    ) (Allocator.Error || Broken)!void {
+        deadline: u64,
+    ) (Allocator.Error || Broken)!Initialize {
         const session = &client.sessions.items[index];
         const root_uri = try uri_of(arena, session.root);
         const params = try arena.print(
-            \\{{"processId":null,"rootUri":{f},"rootPath":{f},"workspaceFolders":[{{"uri":{f},"name":{f}}}],"initializationOptions":{s},"capabilities":{{"textDocument":{{"synchronization":{{"didSave":false}},"definition":{{"linkSupport":true}},"references":{{}},"hover":{{"contentFormat":["plaintext","markdown"]}},"documentSymbol":{{"hierarchicalDocumentSymbolSupport":true}},"publishDiagnostics":{{"versionSupport":true}},"diagnostic":{{}}}},"workspace":{{"configuration":true,"workspaceFolders":true}}}}}}
+            \\{{"processId":null,"rootUri":{f},"rootPath":{f},"workspaceFolders":[{{"uri":{f},"name":{f}}}],"initializationOptions":{s},"capabilities":{{"textDocument":{{"synchronization":{{"didSave":false}},"definition":{{"linkSupport":true}},"references":{{}},"hover":{{"contentFormat":["plaintext","markdown"]}},"documentSymbol":{{"hierarchicalDocumentSymbolSupport":true}},"publishDiagnostics":{{"versionSupport":true}},"diagnostic":{{}}}},"workspace":{{"configuration":true,"workspaceFolders":true,"symbol":{{}}}}}}}}
         , .{
             json_string(root_uri),
             json_string(session.root),
@@ -429,8 +1115,10 @@ pub const Client = struct {
             json_string(std.fs.path.basename(session.root)),
             config.init_json,
         });
-        const deadline = client.options.clock.monotonic_ns() +| init_ns;
-        const result = try client.call(arena, index, "initialize", params, deadline);
+        const result = switch (try client.call_reply(arena, index, "initialize", params, deadline, client.options.init_ns)) {
+            .result => |value| value,
+            .rejected => |message| return .{ .rejected = message },
+        };
         if (field(result, "capabilities")) |capabilities| {
             if (field(capabilities, "diagnosticProvider")) |provider|
                 client.sessions.items[index].pull = switch (provider) {
@@ -439,7 +1127,12 @@ pub const Client = struct {
                     else => true,
                 };
         }
-        try client.notify(arena, index, "initialized", "{}", deadline);
+        client.notify(arena, index, "initialized", "{}", deadline) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Closed => .input_closed,
+            else => |broken_err| .{ .notify_failed = broken_outcome(broken_err) == .timeout },
+        };
+        return .accepted;
     }
 
     /// Sends the file (open or changed), then asks the request's question.
@@ -451,55 +1144,43 @@ pub const Client = struct {
         request: Request,
         absolute: []const u8,
         data: []const u8,
+        view: SymbolView,
+        found: ?Position,
+        navigation_deadline: u64,
     ) (Allocator.Error || Broken)!Answer {
-        const deadline = client.options.clock.monotonic_ns() +| capped(
-            client.options.request_ns,
-            request.within_ns,
-        );
         const uri = try uri_of(arena, absolute);
-        const synced = try client.sync(arena, index, config.language, uri, data, deadline);
+        if (request.kind == .diagnostics) {
+            const deadline = client.limit_wait(navigation_deadline, client.options.request_ns);
+            return client.diagnostic_answer(arena, index, config, uri, absolute, data, deadline);
+        }
+        if (client.sessions.items[index].repair_definitions and request.kind == .definition)
+            try client.refresh_definitions(index, config.language, uri, navigation_deadline);
+        _ = client.sync(arena, index, config.language, uri, data, navigation_deadline) catch |err| switch (err) {
+            error.Closed => return client.sync_failed(arena, index, config.server, request.path),
+            else => |other| return other,
+        };
         const shown = client.shown_path(absolute);
         var rows: Rows = .{ .client = client, .arena = arena };
         try rows.files.append(
             arena,
-            .{ .path = absolute, .lines = try line_finder.split_lines(arena, data) },
+            try Rows.File.init(arena, absolute, data),
         );
         switch (request.kind) {
-            .diagnostics => {
-                if (try client.diagnostics_of(arena, index, config, synced, uri, deadline)) |list|
-                    try rows.diagnostics(shown, list);
-            },
+            .diagnostics => unreachable,
             .symbols => {
                 const params = try arena.print(
                     "{{\"textDocument\":{{\"uri\":{f}}}}}",
                     .{json_string(uri)},
                 );
-                const result = try client.call(
-                    arena,
-                    index,
-                    METHODS.get(.symbols),
-                    params,
-                    deadline,
-                );
-                try rows.symbols(shown, result);
+                const method = METHODS.get(.symbols);
+                const reply = try client.navigation_reply(arena, index, method, params, absolute, navigation_deadline);
+                return switch (reply) {
+                    .result => |value| rows.symbols(shown, request.path, value, view),
+                    .failure => |answer| answer,
+                };
             },
             .definition, .references, .hover => {
-                const position = position_of(
-                    data,
-                    request.line,
-                    request.column,
-                    request.symbol,
-                ) orelse {
-                    return fail(arena, "lsp {t}: {s} not found in {s}{s}", .{
-                        request.kind,
-                        if (request.symbol.len > 0) request.symbol else "line",
-                        shown,
-                        if (request.line > 0)
-                            try arena.print(" at line {d}", .{request.line})
-                        else
-                            "",
-                    });
-                };
+                const position = found.?;
                 const context = if (request.kind == .references)
                     ",\"context\":{\"includeDeclaration\":true}"
                 else
@@ -509,38 +1190,174 @@ pub const Client = struct {
                         "\"character\":{d}}}{s}}}",
                     .{ json_string(uri), position.line, position.character, context },
                 );
-                const result = try client.call(
-                    arena,
-                    index,
-                    METHODS.get(request.kind),
-                    params,
-                    deadline,
-                );
+                const method = METHODS.get(request.kind);
+                const reply = try client.navigation_reply(arena, index, method, params, absolute, navigation_deadline);
+                const result = switch (reply) {
+                    .result => |value| value,
+                    .failure => |answer| return answer,
+                };
                 if (request.kind == .hover) {
-                    const text = try hover_text(arena, result);
-                    const head = try arena.print(
-                        "lsp hover {s}:{d} ({s})\n",
-                        .{ shown, position.line + 1, config.server },
-                    );
-                    return .{ .text = try std.mem.concat(arena, u8, &.{ head, if (text.len > 0)
-                        text
-                    else
-                        "no hover information", "\n" }), .source = .server };
+                    return client.hover_answer(arena, index, .{
+                        .request = request,
+                        .absolute = absolute,
+                        .position = position,
+                        .params = params,
+                        .deadline = navigation_deadline,
+                    }, result);
                 }
-                try rows.locations(result);
+                return rows.navigation(result, request, config.server, position.line, index, navigation_deadline);
             },
         }
-        // References come sorted by path, then line.
-        if (request.kind == .references) std.mem.sort(Item, rows.items.items, {}, path_line_less);
-        return .{ .text = try render(
-            arena,
-            request.kind,
-            shown,
-            config.server,
-            rows.items.items,
-            rows.cut,
-            rows.left,
-        ), .items = rows.items.items, .truncated = rows.cut, .source = .server };
+    }
+
+    const NavigationReply = union(enum) { result: JsonValue, failure: Answer };
+
+    fn navigation_reply(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        method: []const u8,
+        params: []const u8,
+        absolute: []const u8,
+        deadline: u64,
+    ) Allocator.Error!NavigationReply {
+        const wait_ns = client.options.request_ns;
+        const reply = client.call_reply(arena, index, method, params, deadline, wait_ns) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |broken_err| {
+                const line = try client.broken(arena, index, broken_err, method, wait_ns);
+                const outcome = broken_outcome(broken_err);
+                return .{ .failure = .{
+                    .text = line,
+                    .failed = true,
+                    .outcome = outcome,
+                    .fallback_path = if (outcome == .failed) try client.fallback_file(arena, absolute) else "",
+                } };
+            },
+        };
+        switch (reply) {
+            .result => |value| return .{ .result = value },
+            .rejected => |message| {
+                var answer = try rpc_rejected(arena, method, message);
+                answer.fallback_path = try client.fallback_file(arena, absolute);
+                return .{ .failure = answer };
+            },
+        }
+    }
+
+    fn fallback_file(client: *const Client, arena: Allocator, absolute: []const u8) Allocator.Error![]const u8 {
+        if (absolute.len == 0) return "";
+        const io = client.options.io;
+        const real = Io.Dir.cwd().realPathFileAlloc(io, absolute, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+        if (real.len > FALLBACK_PATH_BYTES_MAX) return "";
+        const info = Io.Dir.cwd().statFile(io, real, .{}) catch return "";
+        return if (info.kind == .file) real else "";
+    }
+
+    fn sync_failed(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        server: []const u8,
+        path: []const u8,
+    ) Allocator.Error!Answer {
+        client.drop(index);
+        return .{
+            .text = try arena.print(
+                "lsp: {s} did not take {s} (the server stopped or is busy; it restarts on the next call). " ++
+                    "read path={s} works meanwhile.",
+                .{ server, path, path },
+            ),
+            .failed = true,
+            .outcome = .failed,
+        };
+    }
+
+    fn diagnostic_answer(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        config: config_module.Config,
+        uri: []const u8,
+        absolute: []const u8,
+        source: []const u8,
+        deadline: u64,
+    ) (Allocator.Error || Broken)!Answer {
+        const clock = client.options.clock;
+        const started = clock.monotonic_ns();
+        const synced = client.sync(arena, index, config.language, uri, source, deadline) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.WriteTimeout => return error.WriteTimeout,
+            else => {
+                client.drop(index);
+                return .{
+                    .text = try arena.print("lsp {s}: {s} did not take {s}", .{ config.server, config.server, absolute }),
+                    .reason = try arena.print("{s} did not take {s}", .{ config.server, absolute }),
+                    .outcome = .failed,
+                    .failed = true,
+                };
+            },
+        };
+        const report = client.diagnostics_of(arena, index, config, synced, uri, deadline) catch |err| switch (err) {
+            error.Closed => {
+                client.drop(index);
+                return .{
+                    .text = try arena.print("lsp {s}: the server ended", .{config.server}),
+                    .reason = "the server ended",
+                    .outcome = .failed,
+                    .failed = true,
+                };
+            },
+            else => |other| return other,
+        };
+        const elapsed = clock.monotonic_ns() -| started;
+        return render_diagnostics(arena, config.server, client.shown_path(absolute), report, elapsed);
+    }
+
+    fn hover_answer(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        site: NavigationSite,
+        result: JsonValue,
+    ) (Allocator.Error || Broken)!Answer {
+        var out: std.ArrayList(u8) = .empty;
+        const contents = field(result, "contents") orelse .null;
+        if (try append_hover(arena, &out, contents)) {
+            if (client.call(
+                arena,
+                index,
+                METHODS.get(.definition),
+                site.params,
+                site.deadline,
+                client.options.request_ns,
+            )) |definition| {
+                const first = switch (definition) {
+                    .array => |array| if (array.items.len > 0) array.items[0] else .null,
+                    else => definition,
+                };
+                if (try Location.decode(arena, first)) |location| {
+                    if (location.position.line != site.position.line or !std.mem.eql(u8, location.path, site.absolute)) {
+                        try out.print(arena, "\n(defined at {s}:{d})", .{
+                            client.shown_path(location.path), location.position.line + 1,
+                        });
+                    }
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Hover already answered; a failed definition is not a failed hover.
+                else => client.drop(index),
+            }
+        }
+        try append_moved(arena, &out, site.request, site.position.line);
+        const text = std.mem.trim(u8, out.items, &std.ascii.whitespace);
+        return .{
+            .text = if (text.len == 0) "No hover information there." else text[0..@min(text.len, HOVER_BYTES_MAX)],
+            .source = .server,
+        };
     }
 
     const Synced = struct {
@@ -568,15 +1385,20 @@ pub const Client = struct {
             if (!std.mem.eql(u8, doc.uri, uri)) continue;
             const doc_index: u8 = @intCast(position);
             if (doc.hash == hash) return .{ .doc = doc_index, .sent = false };
-            doc.version += 1;
-            doc.hash = hash;
-            doc.fresh = false;
+            if (session.repair_definitions and doc.definition_before == null) {
+                const symbols = try client.capture_definition_symbols(arena, index, uri, deadline);
+                doc.definition_before = .{ .source = doc.definition_source, .symbols = symbols };
+                doc.definition_source = "";
+            }
             const params = try arena.print(
                 "{{\"textDocument\":{{\"uri\":{f},\"version\":{d}}},\"contentChanges\":[{{\"text" ++
                     "\":{f}}}]}}",
-                .{ json_string(uri), doc.version, json_string(data) },
+                .{ json_string(uri), doc.version + 1, json_string(data) },
             );
             try client.notify(arena, index, "textDocument/didChange", params, deadline);
+            doc.version += 1;
+            doc.hash = hash;
+            doc.fresh = false;
             return .{ .doc = doc_index, .sent = true };
         }
         if (session.docs.items.len >= DOCS_MAX) {
@@ -589,16 +1411,82 @@ pub const Client = struct {
             try client.notify(arena, index, "textDocument/didClose", params, deadline);
         }
         try session.docs.ensureUnusedCapacity(gpa, 1);
-        session.docs.appendAssumeCapacity(
-            .{ .uri = try gpa.dupe(u8, uri), .version = 1, .hash = hash },
-        );
+        const owned_uri = try gpa.dupe(u8, uri);
+        errdefer gpa.free(owned_uri);
+        const source = if (session.repair_definitions and data.len <= SNAPSHOT_BYTES_MAX)
+            try gpa.dupe(u8, data)
+        else
+            "";
+        errdefer gpa.free(source);
         const params = try arena.print(
             "{{\"textDocument\":{{\"uri\":{f},\"languageId\":{f},\"version\":1,\"text\":{f}}}}}",
             .{ json_string(uri), json_string(language), json_string(data) },
         );
         try client.notify(arena, index, "textDocument/didOpen", params, deadline);
+        session.docs.appendAssumeCapacity(.{
+            .uri = owned_uri,
+            .version = 1,
+            .hash = hash,
+            .definition_source = source,
+        });
+        errdefer comptime unreachable;
         assert(session.docs.items.len <= DOCS_MAX);
         return .{ .doc = @intCast(session.docs.items.len - 1), .sent = true };
+    }
+
+    // Refresh previously opened definition targets, not other files in the workspace.
+    fn refresh_definitions(
+        client: *Client,
+        index: usize,
+        language: []const u8,
+        current_uri: []const u8,
+        deadline: u64,
+    ) (Allocator.Error || Broken)!void {
+        var scratch: std.heap.ArenaAllocator = .init(client.options.gpa);
+        defer scratch.deinit();
+        const session = &client.sessions.items[index];
+        for (session.docs.items) |doc| {
+            if (std.mem.eql(u8, doc.uri, current_uri)) continue;
+            if (client.options.clock.monotonic_ns() >= deadline) return error.Timeout;
+            _ = scratch.reset(.retain_capacity);
+            const arena = scratch.allocator();
+            const path = try path_of(arena, doc.uri) orelse continue;
+            const text = Io.Dir.cwd().readFileAlloc(
+                client.options.io,
+                path,
+                arena,
+                .limited(FILE_BYTES_MAX),
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            _ = try client.sync(arena, index, language, doc.uri, text, deadline);
+        }
+    }
+
+    fn capture_definition_symbols(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        uri: []const u8,
+        deadline: u64,
+    ) (Allocator.Error || Broken)![]const u8 {
+        const result = try client.definition_symbols(arena, index, uri, deadline);
+        var buffer: [SNAPSHOT_BYTES_MAX]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        std.json.Stringify.value(result, .{}, &writer) catch return "";
+        return client.options.gpa.dupe(u8, writer.buffered());
+    }
+
+    fn definition_symbols(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        uri: []const u8,
+        deadline: u64,
+    ) (Allocator.Error || Broken)!JsonValue {
+        const params = try arena.print("{{\"textDocument\":{{\"uri\":{f}}}}}", .{json_string(uri)});
+        return client.call(arena, index, METHODS.get(.symbols), params, deadline, client.options.request_ns);
     }
 
     /// The diagnostics array of a document, or null when the server gave none. A pull server
@@ -613,7 +1501,7 @@ pub const Client = struct {
         synced: Synced,
         uri: []const u8,
         deadline: u64,
-    ) (Allocator.Error || Broken)!?JsonValue {
+    ) (Allocator.Error || Broken)!DiagnosticReport {
         const clock = client.options.clock;
         if (client.sessions.items[index].pull) {
             const pull_ns = if (config.pull_grace_ms > 0)
@@ -629,10 +1517,11 @@ pub const Client = struct {
                 index,
                 "textDocument/diagnostic",
                 params,
-                @min(deadline, clock.monotonic_ns() +| pull_ns),
+                deadline,
+                pull_ns,
             )) |result| {
                 if (field(result, "items")) |items| {
-                    if (items == .array) return items;
+                    if (items == .array) return .{ .pull = items };
                 }
             } else |err| switch (err) {
                 // A late answer is skipped when it comes (its id is not asked for).
@@ -645,7 +1534,8 @@ pub const Client = struct {
         else
             client.options.push_ns;
         const doc = synced.doc;
-        if (!client.sessions.items[index].docs.items[doc].fresh) {
+        const before = client.sessions.items[index].docs.items[doc];
+        if (!before.fresh and (synced.sent or before.diagnostics.items.len == 0)) {
             client.wait_diagnostics(
                 arena,
                 index,
@@ -659,9 +1549,11 @@ pub const Client = struct {
         }
         if (synced.sent and client.sessions.items[index].docs.items[doc].fresh)
             try client.settle(arena, index, doc, deadline);
-        const text = client.sessions.items[index].docs.items[doc].diagnostics.items;
-        if (text.len == 0) return null;
-        return try parse(arena, text);
+        const saved = client.sessions.items[index].docs.items[doc];
+        if (saved.diagnostics.items.len == 0) return .{ .missing = push_ns };
+        const list = try parse(arena, saved.diagnostics.items);
+        if (synced.sent and !saved.fresh) return .{ .previous = .{ .list = list, .wait_ns = push_ns } };
+        return .{ .push = list };
     }
 
     /// Reads messages until no newer publish of the document comes for the settle time.
@@ -692,8 +1584,11 @@ pub const Client = struct {
     /// The workspace-relative path when inside, else the absolute one.
     fn shown_path(client: *Client, absolute: []const u8) []const u8 {
         const workspace = client.options.workspace;
-        if (absolute.len > workspace.len and inside(absolute, workspace))
-            return absolute[workspace.len + 1 ..];
+        if (inside(absolute, workspace)) {
+            if (absolute.len == workspace.len) return ".";
+            const separator: usize = if (std.fs.path.isSep(workspace[workspace.len - 1])) 0 else 1;
+            return absolute[workspace.len + separator ..];
+        }
         return absolute;
     }
 
@@ -708,7 +1603,8 @@ pub const Client = struct {
     ) (Allocator.Error || Broken)!void {
         if (body.len > rpc.BODY_BYTES_MAX) return error.BadMessage;
         const bytes = try rpc.frame(arena, body);
-        try write_all(client.options.clock, client.sessions.items[index].socket, bytes, deadline);
+        const write_deadline = client.limit_wait(deadline, client.options.write_ns);
+        try write_all(client.options.clock, client.sessions.items[index].socket, bytes, write_deadline);
     }
 
     fn notify(
@@ -726,7 +1622,7 @@ pub const Client = struct {
         try client.send(arena, index, body, deadline);
     }
 
-    /// One request and its result (null for a JSON null or an error response).
+    /// Best-effort requests can ignore a valid server rejection without losing the session.
     fn call(
         client: *Client,
         arena: Allocator,
@@ -734,7 +1630,23 @@ pub const Client = struct {
         method: []const u8,
         params: []const u8,
         deadline: u64,
+        reply_ns: u64,
     ) (Allocator.Error || Broken)!JsonValue {
+        return switch (try client.call_reply(arena, index, method, params, deadline, reply_ns)) {
+            .result => |value| value,
+            .rejected => .null,
+        };
+    }
+
+    fn call_reply(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        method: []const u8,
+        params: []const u8,
+        navigation_deadline: u64,
+        reply_ns: u64,
+    ) (Allocator.Error || Broken)!Reply {
         const session = &client.sessions.items[index];
         const id = session.next_id;
         session.next_id += 1;
@@ -742,13 +1654,15 @@ pub const Client = struct {
             "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":{f},\"params\":{s}}}",
             .{ id, json_string(method), params },
         );
-        try client.send(arena, index, body, deadline);
+        const write_ns = @min(client.options.write_ns, reply_ns);
+        try client.send(arena, index, body, client.limit_wait(navigation_deadline, write_ns));
+        const deadline = client.limit_wait(navigation_deadline, reply_ns);
         var messages: u32 = 0;
         while (messages < MESSAGES_MAX) : (messages += 1) {
             const message = try client.receive(arena, index, deadline);
             if (try client.handle(arena, index, message, deadline)) |response| {
                 if (response.id != id) continue;
-                return response.result;
+                return response.reply orelse return error.MissingResult;
             }
         }
         return error.BadMessage;
@@ -771,7 +1685,8 @@ pub const Client = struct {
         return error.BadMessage;
     }
 
-    const Response = struct { id: i64, result: JsonValue };
+    const Reply = union(enum) { result: JsonValue, rejected: []const u8 };
+    const Response = struct { id: i64, reply: ?Reply };
 
     /// A response is returned; a server request gets its reply; diagnostics are kept.
     fn handle(
@@ -791,8 +1706,17 @@ pub const Client = struct {
         if (method == null) {
             const number = id orelse return null;
             if (number != .integer) return null;
-            const result = object.get("result") orelse .null;
-            return .{ .id = number.integer, .result = result };
+            const reply: ?Reply = reply: {
+                if (object.get("error")) |failure| {
+                    if (failure != .null) {
+                        const message_value = field(failure, "message") orelse .null;
+                        break :reply .{ .rejected = if (message_value == .string) message_value.string else "" };
+                    }
+                }
+                if (object.get("result")) |value| break :reply .{ .result = value };
+                break :reply null;
+            };
+            return .{ .id = number.integer, .reply = reply };
         }
         if (id) |request_id| {
             // A server request: configuration items get nulls, the rest a null result.
@@ -822,6 +1746,7 @@ pub const Client = struct {
         const uri = p.object.get("uri") orelse return;
         if (uri != .string) return;
         const list = p.object.get("diagnostics") orelse return;
+        if (list != .array) return;
         const session = &client.sessions.items[index];
         for (session.docs.items) |*doc| {
             if (!std.mem.eql(u8, doc.uri, uri.string)) continue;
@@ -854,13 +1779,20 @@ pub const Client = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadHeader, error.TooLarge => return error.BadMessage,
             };
-            if (body) |text| return parse(arena, text) catch error.BadMessage;
+            if (body) |text| return parse(arena, text) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.BadMessage => error.NonJson,
+            };
             const n = try read_some(client.options.clock, session.socket, &buffer, deadline);
             session.inbox.push(client.options.gpa, buffer[0..n]) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadHeader, error.TooLarge => return error.BadMessage,
             };
         }
+    }
+
+    fn limit_wait(client: *const Client, deadline: u64, duration_ns: u64) u64 {
+        return @min(deadline, client.options.clock.monotonic_ns() +| duration_ns);
     }
 
     /// Frees a session whose exchange broke, and the line that reports it.
@@ -870,22 +1802,17 @@ pub const Client = struct {
         index: usize,
         err: Broken,
         method: []const u8,
+        wait_ns: u64,
     ) Allocator.Error![]const u8 {
-        const session = &client.sessions.items[index];
-        const server = try arena.dupe(u8, session.server);
+        const server = client.sessions.items[index].server;
         const line = switch (err) {
-            error.Timeout => try arena.print(
-                "lsp: {s} did not answer {s} in time; it was stopped; the next call starts a " ++
-                    "fresh server.\n",
-                .{ server, method },
-            ),
-            error.Closed => blk: {
-                const end = client.end_of(session.id);
-                break :blk try arena.print(
-                    "lsp: {s} ended during {s} ({f}); the next call starts a fresh server.\n",
-                    .{ server, method, EndText{ .end = end } },
-                );
-            },
+            error.Timeout => try arena.print("lsp: {s}: no answer in {d} s", .{
+                method, @divFloor(wait_ns, std.time.ns_per_s),
+            }),
+            error.WriteTimeout => "lsp: language server write deadline reached",
+            error.Closed => "lsp: the server ended",
+            error.NonJson => "lsp: a reply that is not JSON",
+            error.MissingResult => "lsp: a reply without a result or error",
             error.BadMessage => try arena.print("lsp: {s} sent a message that is not valid " ++
                 "JSON-RPC during {s}; it was stopped; the next call starts a fresh server.\n", .{
                 server,
@@ -894,14 +1821,6 @@ pub const Client = struct {
         };
         client.drop(index);
         return line;
-    }
-
-    /// The end of a server whose output closed, after a short wait for its exit.
-    fn end_of(client: *Client, id: ServerId) ?End {
-        return client.options.servers.wait_end(id, .{ .duration = .{
-            .raw = .fromMilliseconds(END_WAIT_MS),
-            .clock = .awake,
-        } });
     }
 
     fn drop(client: *Client, index: usize) void {
@@ -921,6 +1840,10 @@ pub const Client = struct {
         why: []const u8,
     ) Allocator.Error!Answer {
         const shown = client.shown_path(absolute);
+        if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
+            if (try outline_fallback(arena, request, absolute, shown, data, why)) |answer|
+                return answer;
+        }
         const finder = client.options.fallback orelse return .{ .text = try arena.print(
             "lsp: {s}; no definition finder answers.\n",
             .{why},
@@ -999,9 +1922,68 @@ fn inside(path: []const u8, folder: []const u8) bool {
         (folder.len > 0 and (folder[folder.len - 1] == '/' or folder[folder.len - 1] == '\\'));
 }
 
+fn is_positional(kind: Kind) bool {
+    return switch (kind) {
+        .definition, .references, .hover => true,
+        .symbols, .diagnostics => false,
+    };
+}
+
+fn no_position(arena: Allocator, request: Request, nearby: []const u8) Allocator.Error!Answer {
+    if (request.symbol.len == 0) return .{
+        .text = try arena.print("lsp: {s} has no line {d}", .{ request.path, request.line }),
+        .failed = true,
+    };
+    const close_names = if (nearby.len > 0) try arena.print(" Close names: {s}.", .{nearby}) else "";
+    if (request.path.len == 0) return .{ .text = try arena.print(
+        "lsp: no symbol {f} in the project.{s} symbols query=<part of the name> searches it.",
+        .{ json_string(request.symbol), close_names },
+    ), .failed = true };
+    return .{ .text = try arena.print(
+        "lsp: {f} is not in {s}.{s} Do not guess names: symbols path={s} lists its names, " ++
+            "symbols query=<name> searches the project.",
+        .{ json_string(request.symbol), request.path, close_names, request.path },
+    ), .failed = true };
+}
+
 fn last_part(name: []const u8) []const u8 {
     const cut = std.mem.findLastAny(u8, name, ".:") orelse return name;
     return name[cut + 1 ..];
+}
+
+fn navigation_timeout() Answer {
+    return .{
+        .text = "lsp: navigation deadline reached",
+        .reason = "navigation deadline reached",
+        .failed = true,
+        .outcome = .timeout,
+    };
+}
+
+fn request_failure(arena: Allocator, err: Broken, method: []const u8, wait_ns: u64) Allocator.Error!?[]const u8 {
+    return switch (err) {
+        error.Closed => "the server ended",
+        error.Timeout => try arena.print("{s}: no answer in {d} s", .{ method, @divFloor(wait_ns, std.time.ns_per_s) }),
+        error.WriteTimeout => "language server write deadline reached",
+        error.NonJson => "a reply that is not JSON",
+        error.MissingResult => "a reply without a result or error",
+        error.BadMessage => null,
+    };
+}
+
+fn broken_outcome(err: Broken) Outcome {
+    return switch (err) {
+        error.Timeout, error.WriteTimeout => .timeout,
+        else => .failed,
+    };
+}
+
+fn rpc_rejected(arena: Allocator, method: []const u8, message: []const u8) Allocator.Error!Answer {
+    return .{
+        .text = try arena.print("lsp: {s}: {s}", .{ method, message }),
+        .failed = true,
+        .outcome = .failed,
+    };
 }
 
 fn parse(arena: Allocator, text: []const u8) error{ OutOfMemory, BadMessage }!JsonValue {
@@ -1053,6 +2035,12 @@ const EndText = struct {
     }
 };
 
+fn posix_status_name(code: u32) ?[]const u8 {
+    if (IS_WINDOWS or code == 0 or code > std.math.maxInt(u16)) return null;
+    const status: std.c.E = @fromBackingInt(@as(u16, @intCast(code)));
+    return std.enums.tagName(std.c.E, status);
+}
+
 const FailureText = struct {
     failure: Servers.Failure,
 
@@ -1065,6 +2053,7 @@ const FailureText = struct {
                 var it = missing.iterator();
                 while (it.next()) |capability| try w.print(" {t}", .{capability});
             },
+            .socket => unreachable, // The caller reports the setup step directly.
             .start => |failure| try w.print("{t} (code {d})", .{ failure.reason, failure.code }),
         }
     }
@@ -1114,7 +2103,18 @@ pub fn root_of(
     file: []const u8,
     markers: []const []const u8,
 ) Allocator.Error![]const u8 {
-    var folder = std.fs.path.dirname(file) orelse return workspace;
+    return try marked_root(arena, io, workspace, file, markers) orelse workspace;
+}
+
+fn marked_root(
+    arena: Allocator,
+    io: Io,
+    workspace: []const u8,
+    file: []const u8,
+    markers: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    if (markers.len == 0) return null;
+    var folder = std.fs.path.dirname(file) orelse return null;
     var depth: u32 = 0;
     while (depth < ROOT_DEPTH_MAX and inside(folder, workspace)) : (depth += 1) {
         for (markers) |marker| {
@@ -1126,34 +2126,44 @@ pub fn root_of(
         if (folder.len <= workspace.len) break;
         folder = std.fs.path.dirname(folder) orelse break;
     }
-    return workspace;
+    return null;
 }
 
-const Position = struct { line: u32, character: u32 };
+const Position = definition_snapshot.Position;
 
-/// The LSP position (0-based line, UTF-16 column) of `symbol` (its last part, as a whole word)
-/// on `line` (1-based; 0: its first use in the file), or, when there is no symbol, of `column`
-/// (1-based bytes) or the first non-blank byte of the line. Null: not found.
 fn position_of(data: []const u8, line: u32, column: u32, symbol: []const u8) ?Position {
-    const word = last_part(symbol);
+    const leaf = last_part(symbol);
+    const word = if (std.mem.find(u8, data, symbol) != null) symbol else leaf;
     var lines = std.mem.splitScalar(u8, data, '\n');
     var number: u32 = 0;
+    var closest: ?Position = null;
+    var closest_comment: ?Position = null;
+    const requested = @max(line, 1);
     while (lines.next()) |text| {
         number += 1;
-        if (line > 0 and number != line) continue;
         if (word.len == 0) {
-            if (line == 0) return null;
+            if (number != line) continue;
             const start = if (column > 0)
                 @min(column - 1, text.len)
             else
                 text.len - std.mem.trimStart(u8, text, " \t").len;
             return .{ .line = number - 1, .character = utf16_length(text[0..start]) };
         }
-        if (word_at(text, word)) |at|
-            return .{ .line = number - 1, .character = utf16_length(text[0..at]) };
-        if (line > 0) return null;
+        const at = word_at(text, word) orelse continue;
+        const position: Position = .{
+            .line = number - 1,
+            .character = utf16_length(text[0 .. at + word.len - leaf.len]),
+        };
+        if (line == number) return position;
+        const candidate = if (is_comment_line(text)) &closest_comment else &closest;
+        const distance = @max(number, requested) - @min(number, requested);
+        if (candidate.*) |previous| {
+            const old = previous.line + 1;
+            if (distance >= @max(old, requested) - @min(old, requested)) continue;
+        }
+        candidate.* = position;
     }
-    return null;
+    return closest orelse closest_comment;
 }
 
 fn is_word_byte(byte: u8) bool {
@@ -1224,17 +2234,28 @@ const Rows = struct {
     arena: Allocator,
     items: std.ArrayList(Item) = .empty,
     cut: bool = false,
-    /// The rows `add` left out after ROWS_MAX.
-    left: u32 = 0,
     files: std.ArrayList(File) = .empty,
 
-    const File = struct { path: []const u8, lines: []const []const u8 };
+    const File = struct {
+        path: []const u8,
+        data: []const u8,
+        lines: []const []const u8,
+        definitions: ?[]const Finder.Def = null,
 
-    fn lines_of(rows: *Rows, path: []const u8) Allocator.Error![]const []const u8 {
-        for (rows.files.items) |file| {
-            if (std.mem.eql(u8, file.path, path)) return file.lines;
+        fn init(arena: Allocator, path: []const u8, data: []const u8) Allocator.Error!File {
+            return .{ .path = path, .data = data, .lines = try line_finder.split_lines(arena, data) };
         }
-        if (rows.files.items.len >= FILES_READ_MAX) return &.{};
+
+        fn line_at(file: File, line: u32) []const u8 {
+            return if (line > 0 and line <= file.lines.len) file.lines[line - 1] else "";
+        }
+    };
+
+    fn file_of(rows: *Rows, path: []const u8) Allocator.Error!?usize {
+        for (rows.files.items, 0..) |file, index| {
+            if (std.mem.eql(u8, file.path, path)) return index;
+        }
+        if (rows.files.items.len >= FILES_READ_MAX or !std.fs.path.isAbsolute(path)) return null;
         const data = Io.Dir.cwd().readFileAlloc(
             rows.client.options.io,
             path,
@@ -1244,58 +2265,247 @@ const Rows = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => "",
         };
-        const lines = try line_finder.split_lines(rows.arena, data);
-        try rows.files.append(rows.arena, .{ .path = path, .lines = lines });
-        return lines;
+        const index = rows.files.items.len;
+        try rows.files.append(rows.arena, try File.init(rows.arena, path, data));
+        return index;
+    }
+
+    fn definitions_of(rows: *Rows, index: usize) Allocator.Error![]const Finder.Def {
+        const file = &rows.files.items[index];
+        if (file.definitions) |definitions| return definitions;
+        const definitions = if (rows.client.options.fallback) |finder|
+            (try finder.defs(rows.arena, file.path, file.data)) orelse &.{}
+        else if (line_finder.syntax_of(file.path)) |syntax|
+            try line_finder.defs(rows.arena, syntax, file.data)
+        else
+            &.{};
+        file.definitions = definitions;
+        return definitions;
     }
 
     fn add(rows: *Rows, item: Item) Allocator.Error!void {
         if (rows.items.items.len >= ROWS_MAX) {
             rows.cut = true;
-            // Each row comes from one object in the frame. There are fewer rows than bytes.
-            assert(rows.left < rpc.BODY_BYTES_MAX);
-            rows.left += 1;
             return;
         }
         try rows.items.append(rows.arena, item);
     }
 
-    /// A row at a place of `path`: its column in bytes and its line's text.
-    fn place(rows: *Rows, path: []const u8, position: Position) Allocator.Error!void {
-        const lines = try rows.lines_of(path);
-        const text = if (position.line < lines.len) lines[position.line] else "";
-        const column: u32 = @intCast(byte_offset(text, position.character) + 1);
-        try rows.add(.{ .path = rows.client.shown_path(
-            path,
-        ), .line = position.line + 1, .column = column, .text = std.mem.trim(u8, text, " \t") });
-    }
-
     /// Location, Location[], LocationLink[] or null.
-    fn locations(rows: *Rows, result: JsonValue) Allocator.Error!void {
+    fn navigation(
+        rows: *Rows,
+        result: JsonValue,
+        request: Request,
+        server: []const u8,
+        requested_line: u32,
+        session_index: usize,
+        deadline: u64,
+    ) Allocator.Error!Answer {
+        assert(request.kind == .definition or request.kind == .references);
+        const arena = rows.arena;
+        var locations: std.ArrayList(Location) = .empty;
         const list: []const JsonValue = switch (result) {
             .array => |array| array.items,
             .object => &.{result},
             else => &.{},
         };
-        for (list) |location| {
-            const uri = field(location, "uri") orelse field(location, "targetUri") orelse continue;
-            if (uri != .string) continue;
-            const range = field(
-                location,
-                "range",
-            ) orelse field(location, "targetSelectionRange") orelse field(location, "targetRange");
-            const position = start_of(range) orelse continue;
-            const path = try path_of(rows.arena, uri.string) orelse continue;
-            try rows.place(path, position);
+        for (list) |value| {
+            const location = try Location.decode(arena, value) orelse continue;
+            try locations.append(arena, location);
         }
+        if (locations.items.len == 0) return .{
+            .text = try arena.print("No {t} found.", .{request.kind}),
+            .source = .server,
+        };
+        const references = request.kind == .references;
+        var out: std.ArrayList(u8) = .empty;
+        if (references) {
+            std.mem.sort(Location, locations.items, {}, Location.less);
+            try write_reference_summary(arena, &out, locations.items, server);
+        }
+        const count = @min(locations.items.len, ROWS_MAX);
+        var outline_failed = false;
+        defer if (outline_failed) rows.client.drop(session_index);
+        const body_budget: u32 = switch (locations.items.len) {
+            1 => DEFINITION_BODY_LINES_MAX,
+            2, 3 => SHARED_BODY_LINES_MAX,
+            else => 0,
+        };
+        for (locations.items[0..count], 0..) |initial, index| {
+            var location = initial;
+            const path = rows.client.shown_path(location.path);
+            const file_index = try rows.file_of(location.path);
+            const stale = if (references or !rows.client.sessions.items[session_index].repair_definitions)
+                false
+            else
+                rows.repair_definition(
+                    session_index,
+                    &location,
+                    file_index,
+                    request.symbol,
+                    if (outline_failed) null else deadline,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => failed: {
+                        outline_failed = true;
+                        break :failed true;
+                    },
+                };
+            const line = location.position.line + 1;
+            const raw = if (file_index) |file| rows.files.items[file].line_at(line) else "";
+            const text = source_line(raw);
+            const byte = byte_offset(raw, location.position.character);
+            const column = location.position.character + 1;
+            try rows.add(.{ .path = path, .line = line, .column = @intCast(byte + 1), .text = text });
+            if (references) {
+                if (index == 0 or !std.mem.eql(u8, locations.items[index - 1].path, location.path))
+                    try out.print(arena, "{s}\n", .{path});
+                const enclosing = if (file_index) |file|
+                    Finder.enclosing(try rows.definitions_of(file), line)
+                else
+                    null;
+                const word = if (request.symbol.len > 0) last_part(request.symbol) else word_at_column(raw, byte);
+                try write_reference(arena, &out, location.path, raw, text, line, column, byte, word, enclosing);
+            } else {
+                try out.print(arena, "{s}:{d}:{d}: {s}{s}\n", .{
+                    path, line, column, text, if (stale) " (file changed; position may be stale)" else "",
+                });
+                if (body_budget > 0 and !stale) {
+                    if (file_index) |file| {
+                        const enclosing = Finder.enclosing(try rows.definitions_of(file), line);
+                        const last = if (enclosing != null and enclosing.?.first == line)
+                            enclosing.?.last
+                        else
+                            location.last orelse line;
+                        try write_body(arena, &out, rows.files.items[file].lines, path, line, last, body_budget);
+                    }
+                }
+            }
+        }
+        if (count < locations.items.len) {
+            const more = locations.items.len - count;
+            if (references) {
+                try out.print(arena, "… {d} more (path= with line= narrows to one use)\n", .{more});
+            } else {
+                try out.print(arena, "… {d} more\n", .{more});
+            }
+        }
+        try append_moved(arena, &out, request, requested_line);
+        return .{
+            .text = std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+            .items = rows.items.items,
+            .truncated = count < locations.items.len,
+            .source = .server,
+        };
+    }
+
+    /// Keeps the reported position, marked stale, unless both outlines prove a match.
+    fn repair_definition(
+        rows: *Rows,
+        session_index: usize,
+        location: *Location,
+        file_index: ?usize,
+        name: []const u8,
+        outline_deadline: ?u64,
+    ) (Allocator.Error || Broken)!bool {
+        const client = rows.client;
+        const arena = rows.arena;
+        const uri = try uri_of(arena, location.path);
+        const session = &client.sessions.items[session_index];
+        for (session.docs.items) |doc| {
+            if (!std.mem.eql(u8, doc.uri, uri)) continue;
+            const before = doc.definition_before orelse return false;
+            const file = file_index orelse return true;
+            const deadline = outline_deadline orelse return true;
+            if (name.len == 0 or before.symbols.len == 0 or before.source.len == 0) return true;
+            const old = try parse(arena, before.symbols);
+            const new = try client.definition_symbols(arena, session_index, uri, deadline);
+            const position = try definition_snapshot.repair(arena, name, location.position, .{ .symbols = old, .source = before.source }, .{ .symbols = new, .source = rows.files.items[file].data }) orelse return true;
+            if (location.position.line != position.line) location.last = null;
+            location.position = position;
+            return false;
+        }
+        return false;
+    }
+
+    fn workspace_symbols(rows: *Rows, result: JsonValue, query: []const u8) Allocator.Error!Answer {
+        const arena = rows.arena;
+        var hits: std.ArrayList(WorkspaceHit) = .empty;
+        var outside: u32 = 0;
+        const workspace = rows.client.options.workspace;
+        const list: []const JsonValue = if (result == .array) result.array.items else &.{};
+        for (list) |symbol| {
+            const location = field(symbol, "location") orelse .null;
+            const uri = field(location, "uri") orelse .null;
+            const decoded = if (uri == .string) try path_of(arena, uri.string) else null;
+            if (decoded == null or !std.fs.path.isAbsolute(decoded.?)) {
+                outside += 1;
+                continue;
+            }
+            const path = try std.fs.path.resolve(arena, &.{decoded.?});
+            if (path.len <= workspace.len or !inside(path, workspace)) {
+                outside += 1;
+                continue;
+            }
+            const name = field(symbol, "name") orelse continue;
+            if (name != .string) continue;
+            const range = field(location, "range") orelse .null;
+            const start = field(range, "start") orelse .null;
+            const line = (integer_of(field(start, "line")) orelse 0) +| 1;
+            const kind = integer_of(field(symbol, "kind")) orelse 0;
+            try hits.append(arena, .{
+                .name = name.string,
+                .path = path,
+                .line = line,
+                .rank = WorkspaceHit.rank_of(last_part(name.string), query),
+                .kind = symbol_kind_name(kind),
+            });
+        }
+        if (hits.items.len == 0) return .{
+            .text = if (outside > 0)
+                try arena.print("No symbols in the project match {f} ({d} outside it).", .{ json_string(query), outside })
+            else
+                try arena.print("No symbols match {f}.", .{json_string(query)}),
+            .source = .server,
+        };
+        std.mem.sort(WorkspaceHit, hits.items, {}, WorkspaceHit.less);
+        var out: std.ArrayList(u8) = .empty;
+        const shown = @min(hits.items.len, WORKSPACE_SYMBOLS_MAX);
+        for (hits.items[0..shown]) |hit| {
+            const path = rows.client.shown_path(hit.path);
+            const file_index = try rows.file_of(hit.path);
+            const text = if (file_index) |file| source_line(rows.files.items[file].line_at(hit.line)) else "";
+            try rows.add(.{ .path = path, .line = hit.line, .text = text });
+            try out.print(arena, "{s} ({s}) {s}:{d}", .{ hit.name, hit.kind, path, hit.line });
+            if (text.len > 0) try out.print(arena, ": {s}", .{text});
+            try out.append(arena, '\n');
+        }
+        if (shown < hits.items.len)
+            try out.print(arena, "… {d} more (a longer query narrows them)\n", .{hits.items.len - shown});
+        if (outside > 0)
+            try out.print(arena, "({d} outside the project left out)\n", .{outside});
+        return .{
+            .text = std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+            .items = rows.items.items,
+            .truncated = shown < hits.items.len,
+            .source = .server,
+        };
     }
 
     /// DocumentSymbol[] (nested, walked with a bounded stack) or SymbolInformation[].
-    fn symbols(rows: *Rows, path: []const u8, result: JsonValue) Allocator.Error!void {
-        if (result != .array) return;
+    fn symbols(
+        rows: *Rows,
+        path: []const u8,
+        requested_path: []const u8,
+        result: JsonValue,
+        view: SymbolView,
+    ) Allocator.Error!Answer {
+        const arena = rows.arena;
+        var out: std.ArrayList(u8) = .empty;
         const Frame = struct { list: []const JsonValue, next: usize, depth: u32 };
         var stack: std.ArrayList(Frame) = .empty;
-        try stack.append(rows.arena, .{ .list = result.array.items, .next = 0, .depth = 0 });
+        if (result == .array)
+            try stack.append(arena, .{ .list = result.array.items, .next = 0, .depth = 0 });
         while (stack.items.len > 0) {
             const top = &stack.items[stack.items.len - 1];
             if (top.next >= top.list.len) {
@@ -1307,23 +2517,29 @@ const Rows = struct {
             const depth = top.depth;
             const name = field(symbol, "name") orelse continue;
             if (name != .string) continue;
-            const kind = integer_of(field(symbol, "kind")) orelse 0;
-            const kind_name = if (kind >= 1 and kind <= SYMBOL_KINDS.len)
-                SYMBOL_KINDS[kind - 1]
-            else
-                "symbol";
-            const range = field(symbol, "range") orelse if (field(symbol, "location")) |location|
-                field(location, "range")
-            else
-                null;
-            const start = start_of(range) orelse continue;
-            const last = (end_line_of(range) orelse start.line) + 1;
-            const indent = try rows.arena.alloc(u8, depth * 2);
-            @memset(indent, ' ');
-            try rows.add(.{ .path = path, .line = start.line + 1, .text = try rows.arena.print(
-                "{s}{s} {s} lines {d}-{d}",
-                .{ indent, kind_name, name.string, start.line + 1, last },
-            ) });
+            if (rows.items.items.len >= ROWS_MAX) {
+                rows.cut = true;
+                break;
+            }
+            const kind = symbol_kind_name(integer_of(field(symbol, "kind")) orelse 0);
+            const full = field(symbol, "range");
+            const range = field(symbol, "selectionRange") orelse full orelse
+                if (field(symbol, "location")) |location| field(location, "range") else null;
+            const start = field(range orelse continue, "start") orelse continue;
+            const line = (integer_of(field(start, "line")) orelse continue) +| 1;
+            const last = (end_line_of(full) orelse 0) +| 1;
+            const text = switch (view) {
+                .folder_member => text: {
+                    assert(rows.files.items.len == 1);
+                    const source = source_line(rows.files.items[0].line_at(line));
+                    break :text if (source.len > 0) source else try arena.print("{s} ({s})", .{ name.string, kind });
+                },
+                .document, .symbol_home => try outline_row(arena, depth, name.string, kind, line, last),
+            };
+            try rows.add(.{ .path = path, .line = line, .text = text });
+            if (view == .folder_member) continue;
+            try out.appendSlice(arena, text);
+            try out.append(arena, '\n');
             const children = field(symbol, "children") orelse continue;
             if (children != .array or children.array.items.len == 0) continue;
             if (depth + 1 >= SYMBOL_DEPTH_MAX) {
@@ -1335,81 +2551,343 @@ const Rows = struct {
                 .{ .list = children.array.items, .next = 0, .depth = depth + 1 },
             );
         }
-    }
-
-    /// The diagnostics of one file, errors first then by line, DIAGNOSTICS_MAX at most.
-    fn diagnostics(rows: *Rows, path: []const u8, list: JsonValue) Allocator.Error!void {
-        if (list != .array) return;
-        const Row = struct { severity: u32, item: Item };
-        var found: std.ArrayList(Row) = .empty;
-        for (list.array.items) |diagnostic| {
-            const message = field(diagnostic, "message") orelse continue;
-            if (message != .string) continue;
-            const start = start_of(field(diagnostic, "range")) orelse continue;
-            const given = integer_of(field(diagnostic, "severity")) orelse 1;
-            const severity: u32 = if (given >= 1 and given <= SEVERITIES.len) given else 1;
-            try found.append(rows.arena, .{ .severity = severity, .item = .{
-                .path = path,
-                .line = start.line + 1,
-                .column = start.character + 1,
-                .text = try rows.arena.print(
-                    "{s}: {s}",
-                    .{ SEVERITIES[severity - 1], message.string },
-                ),
-            } });
-        }
-        std.mem.sort(Row, found.items, {}, struct {
-            fn less(_: void, a: Row, b: Row) bool {
-                return a.severity < b.severity or (a.severity == b.severity and
-                    a.item.line < b.item.line);
-            }
-        }.less);
-        for (found.items, 0..) |row, count| {
-            if (count >= DIAGNOSTICS_MAX) {
-                rows.cut = true;
-                break;
-            }
-            try rows.add(row.item);
-        }
+        if (view == .document and rows.items.items.len == 0)
+            try out.print(arena, "No symbols in {s}.", .{requested_path});
+        return .{
+            .text = std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+            .source = .server,
+            .items = rows.items.items,
+            .truncated = rows.cut,
+        };
     }
 };
 
-/// The text of a hover result: MarkupContent, a MarkedString or a list of them.
-fn hover_text(arena: Allocator, result: JsonValue) Allocator.Error![]const u8 {
-    const contents = field(result, "contents") orelse return "";
-    const list: []const JsonValue = switch (contents) {
-        .array => |array| array.items,
-        else => &.{contents},
+const NavigationSite = struct {
+    request: Request,
+    absolute: []const u8,
+    position: Position,
+    params: []const u8,
+    deadline: u64,
+};
+
+fn append_moved(arena: Allocator, out: *std.ArrayList(u8), request: Request, line: u32) Allocator.Error!void {
+    if (request.symbol.len == 0 or request.line == 0 or request.line == line + 1) return;
+    if (!std.mem.endsWith(u8, out.items, "\n")) try out.append(arena, '\n');
+    try out.print(arena, "({f} is on line {d} of {s}, not {d})\n", .{
+        json_string(request.symbol), line + 1, request.path, request.line,
+    });
+}
+
+fn append_hover(arena: Allocator, out: *std.ArrayList(u8), first: JsonValue) Allocator.Error!bool {
+    const Frame = struct { items: []const JsonValue, next: usize = 0 };
+    var frames: [SYMBOL_DEPTH_MAX]Frame = undefined;
+    var depth: u32 = 0;
+    var value = first;
+    var present = false;
+    while (out.items.len < HOVER_BYTES_MAX) {
+        if (value == .array) {
+            if (depth < frames.len) {
+                frames[depth] = .{ .items = value.array.items };
+                depth += 1;
+            }
+        } else {
+            present = (try append_hover_part(arena, out, value)) or present;
+        }
+        value = while (depth > 0) {
+            const frame = &frames[depth - 1];
+            if (frame.next == frame.items.len) {
+                depth -= 1;
+                continue;
+            }
+            if (frame.next > 0) try out.appendSlice(arena, "\n\n");
+            const part = frame.items[frame.next];
+            frame.next += 1;
+            break part;
+        } else break;
+    }
+    return present;
+}
+
+fn append_hover_part(arena: Allocator, out: *std.ArrayList(u8), contents: JsonValue) Allocator.Error!bool {
+    const raw = switch (contents) {
+        .string => contents,
+        .object => field(contents, "value") orelse return false,
+        else => return false,
     };
-    var out: std.ArrayList(u8) = .empty;
-    for (list) |part| {
-        const text = switch (part) {
-            .string => |s| s,
-            .object => if (field(part, "value")) |v| (if (v == .string) v.string else "") else "",
-            else => "",
-        };
-        if (text.len == 0) continue;
-        if (out.items.len > 0) try out.append(arena, '\n');
+    if (raw != .string) return false;
+    const text = raw.string[0..@min(raw.string.len, HOVER_BYTES_MAX)];
+    const language = field(contents, "language") orelse .null;
+    if (language == .string) {
+        const name = language.string[0..@min(language.string.len, HOVER_BYTES_MAX)];
+        try out.print(arena, "```{s}\n{s}\n```", .{ name, text });
+    } else {
         try out.appendSlice(arena, text);
-        if (out.items.len >= HOVER_BYTES_MAX) {
-            out.shrinkRetainingCapacity(HOVER_BYTES_MAX);
-            try out.appendSlice(arena, "…");
+    }
+    return std.mem.trim(u8, raw.string, &std.ascii.whitespace).len > 0;
+}
+
+const Location = struct {
+    path: []const u8,
+    position: Position,
+    last: ?u32,
+
+    fn decode(arena: Allocator, value: JsonValue) Allocator.Error!?Location {
+        const uri = field(value, "uri") orelse field(value, "targetUri") orelse return null;
+        if (uri != .string) return null;
+        const range = field(value, "range") orelse field(value, "targetSelectionRange") orelse field(value, "targetRange");
+        const position = start_of(range) orelse return null;
+        if (position.line == std.math.maxInt(u32) or position.character == std.math.maxInt(u32)) return null;
+        const path = try path_of(arena, uri.string) orelse return null;
+        const last = end_line_of(field(value, "targetRange"));
+        return .{ .path = path, .position = position, .last = if (last) |line| line +| 1 else null };
+    }
+
+    fn less(_: void, a: Location, b: Location) bool {
+        return switch (std.mem.order(u8, a.path, b.path)) {
+            .lt => true,
+            .gt => false,
+            .eq => a.position.line < b.position.line,
+        };
+    }
+};
+
+const WorkspaceHit = struct {
+    name: []const u8,
+    path: []const u8,
+    line: u32,
+    kind: []const u8,
+    rank: Rank,
+
+    const Rank = enum { exact, prefix, contains, fuzzy };
+
+    fn rank_of(name: []const u8, query: []const u8) Rank {
+        if (std.ascii.eqlIgnoreCase(name, query)) return .exact;
+        if (std.ascii.startsWithIgnoreCase(name, query)) return .prefix;
+        if (std.ascii.findIgnoreCase(name, query) != null) return .contains;
+        return .fuzzy;
+    }
+
+    fn less(_: void, a: WorkspaceHit, b: WorkspaceHit) bool {
+        return @backingInt(a.rank) < @backingInt(b.rank);
+    }
+};
+
+fn symbol_kind_name(kind: u32) []const u8 {
+    return if (kind > 0 and kind <= SYMBOL_KINDS.len) SYMBOL_KINDS[kind - 1] else "?";
+}
+
+fn outline_fallback(
+    arena: Allocator,
+    request: Request,
+    absolute: []const u8,
+    shown: []const u8,
+    data: []const u8,
+    why: []const u8,
+) Allocator.Error!?Answer {
+    const syntax = line_finder.syntax_of(absolute) orelse return null;
+    const definitions = try line_finder.defs(arena, syntax, data);
+    const lines = try line_finder.split_lines(arena, data);
+    const name = last_part(request.symbol);
+    var out: std.ArrayList(u8) = .empty;
+    var items: std.ArrayList(Item) = .empty;
+    var cut = false;
+    for (definitions) |definition| {
+        const raw = lines[definition.first - 1];
+        switch (request.kind) {
+            .symbols => {
+                if (definition.kind != .method and raw.len > 0 and
+                    (raw[0] == ' ' or raw[0] == '\t')) continue;
+            },
+            .definition => if (!std.mem.eql(u8, last_part(definition.name), name)) continue,
+            else => unreachable,
+        }
+        if (items.items.len == ROWS_MAX) {
+            cut = true;
+            try out.appendSlice(arena, "… (more: grep the name)\n");
             break;
         }
+        const text = switch (request.kind) {
+            .symbols => try outline_row(arena, 0, definition.name, @tagName(definition.kind), definition.first, definition.last),
+            .definition => std.mem.trim(u8, raw, &std.ascii.whitespace),
+            else => unreachable,
+        };
+        try items.append(arena, .{ .path = shown, .line = definition.first, .text = text });
+        if (request.kind == .definition) {
+            try out.print(arena, "{s}:{d}: {s}\n", .{ shown, definition.first, text });
+            try write_body(arena, &out, lines, shown, definition.first, definition.last, SHARED_BODY_LINES_MAX);
+        } else {
+            try out.appendSlice(arena, text);
+            try out.append(arena, '\n');
+        }
     }
-    return out.items;
-}
-
-fn path_line_less(_: void, a: Item, b: Item) bool {
-    return switch (std.mem.order(u8, a.path, b.path)) {
-        .lt => true,
-        .gt => false,
-        .eq => a.line < b.line,
+    if (items.items.len == 0) return null;
+    return .{
+        .text = try arena.print("(no language server for {s}: declarations found by line)\n{s}", .{
+            std.fs.path.basename(absolute), std.mem.trimEnd(u8, out.items, &std.ascii.whitespace),
+        }),
+        .items = items.items,
+        .truncated = cut,
+        .source = .finder,
+        .outcome = .unavailable,
+        .reason = why,
     };
 }
 
-/// The answer's text. References start with a line of the count, the files and the server; `left`
-/// rows over ROWS_MAX end it.
+fn outline_row(arena: Allocator, depth: u32, name: []const u8, kind: []const u8, line: u32, last: u32) Allocator.Error![]const u8 {
+    assert(depth < SYMBOL_DEPTH_MAX);
+    const spaces: [SYMBOL_DEPTH_MAX * 2]u8 = @splat(' ');
+    const indent = spaces[0 .. depth * 2];
+    return if (last > line)
+        arena.print("{s}{s} ({s}) :{d}-{d}", .{ indent, name, kind, line, last })
+    else
+        arena.print("{s}{s} ({s}) :{d}", .{ indent, name, kind, line });
+}
+
+fn source_line(raw: []const u8) []const u8 {
+    const text = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    return text[0..@min(text.len, SOURCE_LINE_BYTES_MAX)];
+}
+
+fn is_doc_line(raw: []const u8) bool {
+    const text = std.mem.trimStart(u8, raw, &std.ascii.whitespace);
+    return std.mem.startsWith(u8, text, "@") or is_comment_line(raw);
+}
+
+fn is_comment_line(raw: []const u8) bool {
+    const text = std.mem.trimStart(u8, raw, &std.ascii.whitespace);
+    for ([_][]const u8{ "//", "#", "--", "*", "/*" }) |prefix| {
+        if (std.mem.startsWith(u8, text, prefix)) return true;
+    }
+    return false;
+}
+
+fn write_body(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    lines: []const []const u8,
+    path: []const u8,
+    line: u32,
+    end: u32,
+    budget: u32,
+) Allocator.Error!void {
+    if (line == 0 or line > lines.len) return;
+    var doc = line - 1;
+    while (doc > 0 and line - 1 - doc < DOC_COMMENT_LINES_MAX) : (doc -= 1) {
+        if (!is_doc_line(lines[doc - 1])) break;
+    }
+    for (lines[doc .. line - 1]) |text|
+        try out.print(arena, "    {s}\n", .{std.mem.trimEnd(u8, text, &std.ascii.whitespace)});
+    const last = @min(end, lines.len);
+    const shown = @min(last, line + budget);
+    if (shown > line) {
+        for (lines[line..shown]) |text|
+            try out.print(arena, "    {s}\n", .{std.mem.trimEnd(u8, text, &std.ascii.whitespace)});
+    }
+    if (last > shown) try out.print(arena, "    … {d} more lines to {d} (read path={s} offset={d})\n", .{
+        last - shown, last, path, shown + 1,
+    });
+}
+
+fn write_reference_summary(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    locations: []const Location,
+    server: []const u8,
+) Allocator.Error!void {
+    var files: u32 = 0;
+    for (locations, 0..) |location, index| {
+        if (index == 0 or !std.mem.eql(u8, locations[index - 1].path, location.path)) files += 1;
+    }
+    try out.print(arena, "{d} reference{s} in {d} file{s} ({s})\n", .{
+        locations.len, if (locations.len == 1) "" else "s", files, if (files == 1) "" else "s", server,
+    });
+}
+
+fn word_at_column(raw: []const u8, byte: usize) []const u8 {
+    assert(byte <= raw.len);
+    var start = byte;
+    while (start > 0 and is_word_byte(raw[start - 1])) : (start -= 1) {}
+    var end = byte;
+    while (end < raw.len and is_word_byte(raw[end])) : (end += 1) {}
+    return raw[start..end];
+}
+
+const ReferenceKind = enum { definition, comment, string, @"test", call, use };
+
+fn reference_kind(path: []const u8, raw: []const u8, byte: usize, word: []const u8, enclosing: ?Finder.Def, line: u32) ReferenceKind {
+    const text = std.mem.trimStart(u8, raw, &std.ascii.whitespace);
+    for ([_][]const u8{ "*", "/*", "--" }) |prefix| {
+        if (std.mem.startsWith(u8, text, prefix)) return .comment;
+    }
+    if (std.mem.startsWith(u8, text, "#")) {
+        if (!std.mem.startsWith(u8, text, "#include") and
+            !std.mem.startsWith(u8, text, "#define") and
+            !std.mem.startsWith(u8, text, "#if")) return .comment;
+    }
+    var quote: u8 = 0;
+    var index: usize = 0;
+    while (index < byte) : (index += 1) {
+        const c = raw[index];
+        if (quote != 0) {
+            if (c == '\\') {
+                index += 1;
+            } else if (c == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        switch (c) {
+            '"', '`' => quote = c,
+            '\'' => if (index == 0 or !is_word_byte(raw[index - 1])) {
+                quote = c;
+            },
+            '/' => if (index + 1 < raw.len and raw[index + 1] == '/') return .comment,
+            '#' => if (index > 0 and (raw[index - 1] == ' ' or raw[index - 1] == '\t')) return .comment,
+            else => {},
+        }
+    }
+    if (quote != 0) return .string;
+    const name = if (enclosing) |definition| definition.name else "";
+    if (enclosing) |definition| {
+        if (definition.first == line and (word.len == 0 or std.mem.eql(u8, last_part(name), word)))
+            return .definition;
+    }
+    const base = std.fs.path.basename(path);
+    for ([_][]const u8{ "_test.", ".test.", ".spec." }) |part| {
+        if (std.mem.find(u8, base, part) != null) return .@"test";
+    }
+    if (std.mem.startsWith(u8, base, "test_") or std.mem.startsWith(u8, name, "test") or
+        std.mem.startsWith(u8, name, "Test") or std.mem.find(u8, path, "/tests/") != null or
+        std.mem.find(u8, path, "/test/") != null) return .@"test";
+    if (word.len == 0) return .use;
+    const rest = std.mem.trimStart(u8, raw[@min(byte + word.len, raw.len)..], &std.ascii.whitespace);
+    if (std.mem.startsWith(u8, rest, "(")) return .call;
+    if (std.mem.startsWith(u8, rest, "{") and std.ascii.isUpper(word[0])) return .call;
+    return .use;
+}
+
+fn write_reference(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    path: []const u8,
+    raw: []const u8,
+    text: []const u8,
+    line: u32,
+    column: u32,
+    byte: usize,
+    word: []const u8,
+    enclosing: ?Finder.Def,
+) Allocator.Error!void {
+    const kind = reference_kind(path, raw, byte, word, enclosing, line);
+    const name = if (enclosing) |definition| definition.name else "";
+    if (name.len > 0 and kind != .definition) {
+        try out.print(arena, "  {d}:{d} [{t} in {s}]: {s}\n", .{ line, column, kind, name, text });
+    } else {
+        try out.print(arena, "  {d}:{d} [{t}]: {s}\n", .{ line, column, kind, text });
+    }
+}
+
+/// The text of a document outline or a diagnostic report.
 fn render(
     arena: Allocator,
     kind: Kind,
@@ -1436,14 +2914,158 @@ fn render(
         return out.items;
     }
     try out.print(arena, "lsp {t} {s} ({s}): {d} rows{s}\n", .{ kind, path, by, items.len, if (cut)
-        try arena.print(", cut at {d}", .{if (kind == .diagnostics)
-            DIAGNOSTICS_MAX
-        else
-            ROWS_MAX})
+        try arena.print(", cut at {d}", .{ROWS_MAX})
     else
         "" });
     for (items) |item| try write_item(arena, &out, item);
     return out.items;
+}
+
+const DiagnosticReport = union(enum) {
+    push: JsonValue,
+    pull: JsonValue,
+    previous: struct { list: JsonValue, wait_ns: u64 },
+    missing: u64,
+
+    const ModeText = struct {
+        report: DiagnosticReport,
+
+        pub fn format(mode: ModeText, writer: *Io.Writer) Io.Writer.Error!void {
+            switch (mode.report) {
+                .push => try writer.writeAll("push"),
+                .pull => try writer.writeAll("pull"),
+                .previous => |previous| try writer.print(
+                    "push; the last published, none newer in {f}",
+                    .{Seconds{ .ns = previous.wait_ns }},
+                ),
+                .missing => |wait_ns| try writer.print(
+                    "push; none published in {f}",
+                    .{Seconds{ .ns = wait_ns }},
+                ),
+            }
+        }
+    };
+
+    fn list(report: DiagnosticReport) JsonValue {
+        return switch (report) {
+            .push, .pull => |value| value,
+            .previous => |previous| previous.list,
+            .missing => .null,
+        };
+    }
+};
+
+const Seconds = struct {
+    ns: u64,
+
+    pub fn format(seconds: Seconds, writer: *Io.Writer) Io.Writer.Error!void {
+        const tenth_ns = std.time.ns_per_s / 10;
+        const tenth = @divFloor(seconds.ns +| (tenth_ns / 2), tenth_ns);
+        try writer.print("{d}.{d} s", .{ @divFloor(tenth, 10), tenth % 10 });
+    }
+};
+
+const Diagnostic = struct {
+    severity: Severity,
+    position: Position,
+    message: []const u8,
+
+    const Severity = enum { @"error", warning, info, hint };
+    const Sort = struct {
+        severity: []const Severity,
+        positions: []const Position,
+
+        pub fn lessThan(sort: Sort, a: usize, b: usize) bool {
+            const rank_a = @min(@backingInt(sort.severity[a]), @backingInt(Severity.info));
+            const rank_b = @min(@backingInt(sort.severity[b]), @backingInt(Severity.info));
+            return rank_a < rank_b or (rank_a == rank_b and sort.positions[a].line < sort.positions[b].line);
+        }
+    };
+
+    fn decode(value: JsonValue) Diagnostic {
+        const given = integer_of(field(value, "severity")) orelse 1;
+        const range = field(value, "range") orelse .null;
+        const start = field(range, "start") orelse .null;
+        const raw = field(value, "message") orelse .null;
+        const trimmed = if (raw == .string) std.mem.trim(u8, raw.string, &std.ascii.whitespace) else "";
+        const first = std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len;
+        const message = std.mem.trimEnd(u8, trimmed[0..first], &std.ascii.whitespace);
+        return .{
+            .severity = switch (given) {
+                2 => .warning,
+                3 => .info,
+                4 => .hint,
+                else => .@"error",
+            },
+            .position = .{
+                .line = (integer_of(field(start, "line")) orelse 0) +| 1,
+                .character = (integer_of(field(start, "character")) orelse 0) +| 1,
+            },
+            .message = message[0..@min(message.len, 300)],
+        };
+    }
+};
+
+fn render_diagnostics(
+    arena: Allocator,
+    server: []const u8,
+    path: []const u8,
+    report: DiagnosticReport,
+    elapsed_ns: u64,
+) Allocator.Error!Answer {
+    const mode: DiagnosticReport.ModeText = .{ .report = report };
+    const elapsed: Seconds = .{ .ns = elapsed_ns };
+    var batch: DiagnosticBatch = .{};
+    if (report == .missing) return .{
+        .text = try arena.print("lsp {s}: no diagnostics of {s} ({f}, {f}; not a clean result)", .{ server, path, mode, elapsed }),
+        .diagnostics = batch,
+    };
+    batch.received = true;
+    const data = report.list();
+    const list = if (data == .array) data.array.items else &.{};
+    if (list.len == 0) return .{
+        .text = try arena.print("lsp {s}: no problems in {s} ({f}, {f})", .{ server, path, mode, elapsed }),
+        .source = .server,
+        .diagnostics = batch,
+    };
+    var diagnostics: std.MultiArrayList(Diagnostic) = .empty;
+    try diagnostics.ensureTotalCapacity(arena, list.len);
+    var counts: std.EnumArray(Diagnostic.Severity, u32) = .initFill(0);
+    for (list) |value| {
+        const diagnostic = Diagnostic.decode(value);
+        diagnostics.appendAssumeCapacity(diagnostic);
+        counts.getPtr(diagnostic.severity).* += 1;
+    }
+    const errors = counts.get(.@"error");
+    const warnings = counts.get(.warning);
+    const view = diagnostics.slice();
+    diagnostics.sort(Diagnostic.Sort{ .severity = view.items(.severity), .positions = view.items(.position) });
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "lsp {s}: {d} errors, {d} warnings, {d} other ({f}, {f})\n", .{
+        server, errors, warnings, diagnostics.len - errors - warnings, mode, elapsed,
+    });
+    const count = @min(DIAGNOSTICS_MAX, diagnostics.len);
+    const items = try arena.alloc(Item, count);
+    for (items, 0..) |*item, index| {
+        const row = view.get(index);
+        item.* = .{
+            .path = path,
+            .line = row.position.line,
+            .column = row.position.character,
+            .text = try arena.print("{t}: {s}", .{ row.severity, row.message }),
+        };
+        try write_item(arena, &text, item.*);
+    }
+    if (count < diagnostics.len) try text.print(arena, "… {d} more\n", .{diagnostics.len - count});
+    batch.total = @intCast(diagnostics.len);
+    batch.errors = errors;
+    return .{
+        .text = std.mem.trimEnd(u8, text.items, &std.ascii.whitespace),
+        .items = items,
+        .truncated = count < diagnostics.len,
+        .source = .server,
+        .diagnostics = batch,
+    };
 }
 
 fn write_item(arena: Allocator, out: *std.ArrayList(u8), item: Item) Allocator.Error!void {
@@ -1469,6 +3091,7 @@ fn write_all(clock: Clock, socket: Fd, bytes: []const u8, deadline: u64) Broken!
     if (IS_WINDOWS) return error.Closed;
     var rest = bytes;
     while (rest.len > 0) {
+        if (clock.monotonic_ns() >= deadline) return error.WriteTimeout;
         const flags: u32 = if (builtin.os.tag == .linux) std.c.MSG.NOSIGNAL else 0;
         const n = std.c.send(socket, rest.ptr, rest.len, flags);
         if (n > 0) {
@@ -1484,7 +3107,8 @@ fn write_all(clock: Clock, socket: Fd, bytes: []const u8, deadline: u64) Broken!
                     var poll_fd = [1]std.c.pollfd{
                         .{ .fd = socket, .events = std.c.POLL.OUT, .revents = 0 },
                     };
-                    _ = std.c.poll(&poll_fd, 1, try ms_left(clock, deadline));
+                    const wait_ms = ms_left(clock, deadline) catch return error.WriteTimeout;
+                    if (std.c.poll(&poll_fd, 1, wait_ms) == 0) return error.WriteTimeout;
                     continue;
                 },
                 else => return error.Closed,
@@ -1507,7 +3131,7 @@ fn read_some(clock: Clock, socket: Fd, buffer: []u8, deadline: u64) Broken!usize
                 var poll_fd = [1]std.c.pollfd{
                     .{ .fd = socket, .events = std.c.POLL.IN, .revents = 0 },
                 };
-                _ = std.c.poll(&poll_fd, 1, try ms_left(clock, deadline));
+                if (std.c.poll(&poll_fd, 1, try ms_left(clock, deadline)) == 0) return error.Timeout;
             },
             else => return error.Closed,
         }
@@ -1528,7 +3152,7 @@ test "lsp client: positions in UTF-16, URIs and the root by markers" {
     );
     try testing.expectEqual(Position{ .line = 1, .character = 2 }, position_of(data, 2, 0, "").?);
     try testing.expectEqual(Position{ .line = 1, .character = 3 }, position_of(data, 2, 5, "").?);
-    try testing.expectEqual(@as(?Position, null), position_of(data, 1, 0, "foo"));
+    try testing.expectEqual(Position{ .line = 1, .character = 6 }, position_of(data, 1, 0, "foo").?);
     try testing.expectEqual(@as(usize, 9), byte_offset("  é😀 foo", 6));
     const uri = try uri_of(arena, "/a b/c%.zig");
     try testing.expectEqualStrings("file:///a%20b/c%25.zig", uri);

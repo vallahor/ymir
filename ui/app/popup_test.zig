@@ -476,6 +476,71 @@ test "app slash menu: a session can advertise the old local shortcut names" {
     }
 }
 
+test "model picker receiver: anchor, bands, and live choices" {
+    var screen: Screen = .{};
+    try screen.init(.pixels(.{ .width = 1400, .height = 900 }, 1));
+    defer screen.deinit();
+    const app = &screen.app;
+    try app.palette.fill(gpa, .{}, .{ .models = &.{
+        .{ .provider = "anthropic", .id = "claude-opus-4-6", .name = "Live Opus" },
+        .{ .provider = "zai", .id = "glm-first", .name = "Live GLM One" },
+        .{ .provider = "zai", .id = "glm-second", .name = "Live GLM Two" },
+    } }, &.{});
+    app.status.set_setting(.{ .key = "model", .value = .{ .string = "anthropic/claude-opus-4-6" } });
+    try screen.settle();
+    const chip = try picker_box(&screen, "model");
+    try screen.t.click_tag(screen.ctx, "model");
+    try screen.settle();
+    try testing.expectEqual(Intent.palette_load, app.take_intent());
+    const card = try picker_box(&screen, "palette");
+    const search = try picker_box(&screen, "model_search");
+    const list = try picker_box(&screen, "model_list");
+    const heading = try picker_box(&screen, "palette_provider_band");
+    const row = try picker_box(&screen, "palette_selected");
+    const band = try picker_box(&screen, "model_thinking");
+    // The widest equal segment can make the card wider than its baseline.
+    try testing.expect(card.width >= 400);
+    try testing.expectEqual(chip.x, card.x);
+    try testing.expectEqual(chip.y - 4, card.y + card.height);
+    try testing.expectEqual(card.x + 6, search.x);
+    try testing.expectEqual(card.y + 6, search.y);
+    try testing.expectEqual(32, search.height);
+    try testing.expectEqual(search.y + 40, list.y);
+    try testing.expectEqual(24, heading.height);
+    try testing.expectEqual(32, row.height);
+    try testing.expectEqual(list.y + list.height, band.y);
+    try testing.expectEqual(band.y + band.height + 6, card.y + card.height);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "icon=oct_search") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live GLM Two\"") != null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"glm-second\"") != null);
+    try testing.expect(screen.ctx.find_tag("model_effort_xhigh") == null);
+    try screen.t.click_tag(screen.ctx, "model_effort_adaptive");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .write_setting = .{ .thinking = .adaptive } }, app.take_intent());
+    try screen.t.click_tag(screen.ctx, "model_effort_high");
+    try screen.settle();
+    try testing.expectEqual(Intent{ .write_setting = .{ .thinking = .high } }, app.take_intent());
+    try testing.expect(app.palette.shown);
+
+    try screen.t.write_text("glm");
+    try screen.settle();
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live Opus\"") == null);
+    try testing.expect(std.mem.find(u8, screen.t.recorded(), "\"Live GLM One\"") != null);
+    try screen.t.press_key(.down, .{});
+    try screen.t.press_key(.enter, .{});
+    try screen.settle();
+    const intent = app.take_intent();
+    try testing.expectEqual(.write_setting, std.meta.activeTag(intent));
+    const write = app.palette.write_of(intent.write_setting).?;
+    try testing.expectEqualStrings("zai/glm-second", write.value.string);
+    try testing.expect(!app.palette.shown);
+}
+
+fn picker_box(screen: *const Screen, tag: []const u8) !ymui.metrics.Rect {
+    const id = screen.ctx.find_tag(tag) orelse return error.PickerTagMissing;
+    return screen.ctx.box_of(id) orelse error.PickerBoxMissing;
+}
+
 test "app palette: with no model listed the models level says to type provider/id; Enter writes it" {
     var screen: Screen = .{};
     try screen.init(cells);
@@ -1225,7 +1290,7 @@ test "status More: the menu follows its opener and leaves status and prompt regi
     screen.app.status.input = 30;
     screen.app.status.output = 20;
     screen.app.status.cost = 1;
-    screen.app.status.weekly_percent = 42;
+    try @import("usage_test_fixture.zig").weekly(&screen.app.status.usage, "0.42");
     try screen.settle();
     try open_more(&screen);
     const wide = try Testing.center_of(screen.ctx, "status_more");
@@ -1321,7 +1386,11 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     for (frame.commands) |*cmd| switch (cmd.kind) {
         .custom => |custom| if (custom == .composer_hill) {
             try testing.expectEqual(face, cmd.box);
-            try testing.expectEqual(hot, custom.composer_hill.hot);
+            const expected: ymui.command.Rgba = if (ctx.options.theme.tone == .light)
+                .{ .r = 31, .g = 35, .b = 40, .a = if (hot) 13 else 5 }
+            else
+                .{ .r = 255, .g = 255, .b = 255, .a = if (hot) 12 else 6 };
+            try testing.expectEqual(expected, custom.composer_hill.color);
             try testing.expectEqual(scale, custom.composer_hill.scale);
             hills += 1;
         },
@@ -1377,11 +1446,16 @@ fn more_record(screen: *Screen, scale: f32, hot: bool, tooltip: bool, plain: boo
     try testing.expectEqual(hints, fills);
 }
 
-fn more_pixels(scale: f32) !void {
+fn more_pixels(scale: f32, theme: ymui.themes.ThemeId) !void {
     var screen: Screen = .{};
     const size: ymui.metrics.Size = .{ .width = 900 * scale, .height = 500 * scale };
     try more_screen(&screen, .pixels(size, scale), &MORE_COMMANDS);
     defer screen.deinit();
+    screen.app.take_setting(.{ .key = "theme", .value = .{ .string = @tagName(theme) } });
+    try screen.settle();
+    try testing.expectEqual(theme, screen.app.status.theme());
+    const tone: ymui.themes.Tone = if (theme == .github_light) .light else .dark;
+    try testing.expectEqual(tone, screen.ctx.options.theme.tone);
     try more_record(&screen, scale, false, false, false);
     try screen.t.move_to(screen.ctx, "status_more");
     try screen.settle();
@@ -1401,7 +1475,7 @@ fn more_pixels(scale: f32) !void {
     screen.app.status.input = 123456;
     screen.app.status.output = 123456;
     screen.app.status.cost = 1234567.89;
-    screen.app.status.weekly_percent = 42;
+    try @import("usage_test_fixture.zig").weekly(&screen.app.status.usage, "0.42");
     try screen.settle();
     try screen.t.move_to(screen.ctx, "status_more");
     try screen.settle();
@@ -1521,11 +1595,15 @@ test "status More: the fresh composer has a centered handle and no session skill
 }
 
 test "status More: idle, hot, open and crowded pixel records at s1" {
-    try more_pixels(1);
+    try more_pixels(1, .targino);
 }
 
 test "status More: idle, hot, open and crowded pixel records at s2" {
-    try more_pixels(2);
+    try more_pixels(2, .targino);
+}
+
+test "status More: GitHub Light uses text ink for the idle and highlighted hill" {
+    try more_pixels(1, .github_light);
 }
 
 test "app skills menu: Skills (N) opens it; Available opens the others; Enter puts /skill:NAME" {
@@ -1726,4 +1804,70 @@ test "app status: the chosen model shows; one the agent cannot run gets a no key
     const default_model = "\"default ▾\"";
     try testing.expect(std.mem.indexOf(u8, t.recorded(), default_model) != null);
     try testing.expect(screen.ctx.find_tag("status_no_key") == null);
+}
+
+test "direct ChatGPT usage: do not send quota reads or publish a previous reply" {
+    var screen: Screen = .{};
+    try screen.init(pixels);
+    defer screen.deinit();
+    const app = &screen.app;
+    const status = &app.status;
+    const usage = &status.usage;
+    const method = ymir_client.provider_usage.METHOD;
+    var client = try ymir_client.Client.init(gpa, testing.io, .{});
+    defer client.deinit();
+    client.served.insert(method);
+    const clock: @import("ProviderUsage.zig").Clock = .{ .elapsed_ms = 0, .unix_ms = 0 };
+
+    const direct: wire.SettingValue = .{
+        .key = "model",
+        .value = .{ .string = "openai-chatgpt/gpt" },
+    };
+    const codex: wire.SettingValue = .{
+        .key = "model",
+        .value = .{ .string = "openai-codex/gpt" },
+    };
+    status.set_setting(direct);
+    try testing.expect(usage.available()); // The usage capability is still off.
+    usage.connected(true);
+    usage.shown = true;
+    const next_id = client.next_id;
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    try testing.expectEqual(next_id, client.next_id);
+    try testing.expectEqual(null, client.provider_usage.id);
+    try testing.expectEqual(null, usage.wait_ms(clock));
+
+    const no_key = "{\"model\":{\"x-ymir/usable\":false}}";
+    const arena = screen.arena.allocator();
+    const state = try std.json.parseFromSliceLeaky(wire.Value, arena, no_key, .{});
+    status.set_setting(.{ .key = "x-ymir/state", .value = state });
+    try testing.expect(!usage.available());
+    try testing.expect(!usage.shown);
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    try testing.expectEqual(next_id, client.next_id);
+    status.set_setting(.{ .key = "x-ymir/state", .value = .{ .object = .empty } });
+    try testing.expect(usage.available());
+
+    status.set_setting(codex);
+    try testing.expectEqual(null, usage.website());
+    try testing.expect(usage.advance(&client.provider_usage, clock, true).start);
+    // The Codex reply arrives after the user selects ChatGPT, then switches back to Codex.
+    client.provider_usage.begin(next_id);
+    usage.sent(clock);
+    status.set_setting(direct);
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    status.set_setting(codex);
+    const reply = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"value\":{\"version\":1," ++
+        "\"state\":\"fresh\",\"provider\":\"openai-codex\",\"windows\":[]}}}";
+    try testing.expect(client.provider_usage.receive(next_id, arena, reply));
+    try testing.expect(client.provider_usage.outcome.? == .snapshot);
+    try testing.expect(!try usage.update(&client, app.current(), clock));
+    try testing.expectEqual(next_id, client.next_id);
+    try testing.expectEqual(null, usage.snapshot);
+    try testing.expectEqual(null, usage.deadline_ms);
+    try testing.expectEqual(null, usage.take_web_url());
+
+    status.set_setting(direct);
+    try app.switch_session("s_beta", .existing);
+    try testing.expectEqual(null, usage.website());
 }

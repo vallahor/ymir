@@ -62,8 +62,7 @@ pub fn attachment(
         .accessible_label = name,
         .semantic = if (options.openable) .button else .group,
         .width = options.width,
-        .direction = options.axis,
-        .align_y = .center,
+        .direction = .column,
         .gap = .sm,
         .padding = if (options.variant == .card) .md else .sm,
         .fill = if (options.variant == .card) .surface else .raised,
@@ -73,14 +72,42 @@ pub fn attachment(
         .clip_x = true,
     });
     defer element.box_end(ctx);
-    const color: command.ColorToken = if (options.disabled) .faint else .muted;
-    const icon = options.kind.icon();
-    _ = try element.label(ctx, @src(), icon.glyph(), .{
-        .icon = icon,
-        .color = color,
-        .wrap = .none,
+    var result = try header(ctx, name, options, id);
+    if (options.state == .uploading) {
+        if (upload_rows(options)) try upload_metadata(ctx, options);
+        try progress.progress_bar(ctx, @src(), options.state.uploading, .{
+            .tag = "attachment_progress",
+            .width = .grow,
+            .disabled = options.disabled,
+        });
+    }
+    if (options.openable) {
+        const hit = try element.interact(ctx, src, id, .{
+            .disabled = options.disabled,
+            .tab_index = options.tab_index,
+        });
+        result.opened = hit.fired();
+    }
+    return result;
+}
+
+fn upload_rows(options: AttachmentOptions) bool {
+    return options.axis == .row and options.state == .uploading;
+}
+
+fn header(
+    ctx: *context.Context,
+    name: []const u8,
+    options: AttachmentOptions,
+    id: @import("id.zig").Id,
+) context.Error!Result {
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .sm,
+        .align_y = if (upload_rows(options)) .center else .start,
     });
-    try details(ctx, name, options, color, id);
+    defer element.box_end(ctx);
+    try media_and_details(ctx, name, options, id);
     var result: Result = .{};
     if (options.retryable and options.state == .failed) {
         result.retried = try component.icon_button(ctx, @src(), .refresh, .{
@@ -94,18 +121,73 @@ pub fn attachment(
         result.removed = try component.icon_button(ctx, @src(), .close, .{
             .tag = "attachment_remove",
             .accessible_label = "Remove attachment",
+            .align_x = if (upload_rows(options)) .end else .center,
             .disabled = options.disabled,
             .tab_index = options.tab_index,
         });
-    }
-    if (options.openable) {
-        const hit = try element.interact(ctx, src, id, .{
-            .disabled = options.disabled,
-            .tab_index = options.tab_index,
-        });
-        result.opened = hit.fired();
     }
     return result;
+}
+
+fn media_and_details(
+    ctx: *context.Context,
+    name: []const u8,
+    options: AttachmentOptions,
+    id: @import("id.zig").Id,
+) context.Error!void {
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .direction = options.axis,
+        .align_y = .center,
+        .gap = .sm,
+    });
+    defer element.box_end(ctx);
+    const color: command.ColorToken = if (options.disabled) .faint else .muted;
+    const icon = options.kind.icon();
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .icon = icon,
+        .color = color,
+        .wrap = .none,
+    });
+    if (upload_rows(options)) {
+        try file_name(ctx, name, options, id);
+    } else {
+        try details(ctx, name, options, color, id);
+    }
+}
+
+fn upload_metadata(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
+    if (options.size == null and options.description.len == 0) return;
+    _ = try element.box_begin(ctx, @src(), .{
+        .width = .grow,
+        .gap = .xs,
+        .align_x = .center,
+        .align_y = .center,
+    });
+    defer element.box_end(ctx);
+    const color: command.ColorToken = if (options.disabled) .faint else .muted;
+    const label: element.LabelOptions = .{ .role = .small, .color = color, .wrap = .none };
+    if (options.size) |size| {
+        var buffer: [32]u8 = undefined;
+        const bytes = std.mem.print(&buffer, "{d}", .{size}) catch unreachable;
+        _ = try element.label(ctx, @src(), bytes, label);
+        _ = try element.label(ctx, @src(), "B", label);
+    }
+    if (options.description.len > 0) _ = try element.label(ctx, @src(), options.description, label);
+}
+
+fn file_name(
+    ctx: *context.Context,
+    name: []const u8,
+    options: AttachmentOptions,
+    id: @import("id.zig").Id,
+) context.Error!void {
+    _ = try element.label(ctx, @src(), name, .{
+        .color = if (options.disabled) .faint else .strong,
+        .mods = .{ .underline = options.openable and !options.disabled and
+            ctx.focus == id and ctx.tabs.visible },
+        .wrap = .none,
+    });
 }
 
 fn details(
@@ -117,12 +199,7 @@ fn details(
 ) context.Error!void {
     _ = try element.box_begin(ctx, @src(), .{ .direction = .column, .gap = .xs });
     defer element.box_end(ctx);
-    _ = try element.label(ctx, @src(), name, .{
-        .color = if (options.disabled) .faint else .strong,
-        .mods = .{ .underline = options.openable and !options.disabled and
-            ctx.focus == id and ctx.tabs.visible },
-        .wrap = .none,
-    });
+    try file_name(ctx, name, options, id);
     if (options.size) |size| {
         var buffer: [32]u8 = undefined;
         const size_text = std.mem.print(&buffer, "{d} B", .{size}) catch unreachable;
@@ -138,19 +215,11 @@ fn details(
         .wrap = .none,
     });
     switch (options.state) {
-        .done => {},
+        .done, .uploading => {},
         .pending => try badge.badge(ctx, @src(), "Pending", .{ .disabled = options.disabled }),
         .failed => try badge.badge(ctx, @src(), "Failed", .{
             .tone = .danger,
             .disabled = options.disabled,
         }),
-        .uploading => |fraction| {
-            const width = ctx.metrics.line * 3;
-            try progress.progress_bar(ctx, @src(), fraction, .{
-                .tag = "attachment_progress",
-                .width = .{ .fixed = width },
-                .disabled = options.disabled,
-            });
-        },
     }
 }

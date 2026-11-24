@@ -70,6 +70,10 @@ local LICENSES = {
   { name = "tree-sitter-ruby", package = "grammar_ruby", file = "LICENSE", into = { SERVER } },
   { name = "tree-sitter-php", package = "grammar_php", file = "LICENSE", into = { SERVER } },
   { name = "tree-sitter-yaml", package = "grammar_yaml", file = "LICENSE", into = { SERVER } },
+  { name = "tree-sitter-javascript", repo = "server/vendor/tree_sitter/javascript/LICENSE",
+    into = { SERVER } },
+  { name = "tree-sitter-typescript", repo = "server/vendor/tree_sitter/typescript/LICENSE",
+    into = { SERVER } },
   -- The published crate holds no licence file; the copy is the grammar repository's LICENSE.
   { name = "tree-sitter-zig", package = "grammar_zig", repo = "licenses/tree-sitter-zig-LICENSE", into = { SERVER } },
   -- macOS links the system library instead; the amalgamation goes into the other targets.

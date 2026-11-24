@@ -63,6 +63,7 @@ accepted: Capabilities,
 self_exe: []const u8,
 warm: bool,
 sandbox: ?SandboxSwitch,
+allow_inherited_sandbox: bool,
 warm_failures: u32 = 0,
 job_counter: u32 = 0,
 
@@ -436,6 +437,8 @@ const Slot = struct {
     cwd_over: bool = false,
     stop: outcome.Stop = .none,
     missing: Capabilities = .empty,
+    inherited_sandbox: bool = false,
+    report_inherited_sandbox: bool = false,
     started_ns: u64 = 0,
     ended_ns: u64 = 0,
     proxy_shell: ?u32 = null,
@@ -520,6 +523,8 @@ pub const Finished = struct {
     machine: outcome.Machine,
     /// The capabilities the sandbox lacked when it refused the start; empty otherwise.
     missing: Capabilities,
+    /// This foreground command gives the process-wide notice about the outer sandbox.
+    inherited_sandbox: bool = false,
     /// stdout (with `Streams.merged` also stderr): the whole of it when it fit in memory; else
     /// its last bytes.
     output: []const u8,
@@ -593,6 +598,8 @@ pub const Options = struct {
     warm: bool = true,
     /// The user's sandbox switch, asked at each command; null: always on.
     sandbox: ?SandboxSwitch = null,
+    /// Allow the default shell profile to run under a detected outer Seatbelt profile.
+    allow_inherited_sandbox: bool = false,
 };
 
 /// The user's sandbox switch. Off: a command starts as a plain child, with no profile.
@@ -627,6 +634,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .self_exe = options.self_exe,
         .warm = options.warm and !IS_WINDOWS,
         .sandbox = options.sandbox,
+        .allow_inherited_sandbox = options.allow_inherited_sandbox,
     };
     procs.thread = std.Thread.spawn(.{}, thread_main, .{procs}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -809,6 +817,7 @@ pub fn take(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemo
         .stop = slot.stop,
         .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
         .missing = slot.missing,
+        .inherited_sandbox = slot.report_inherited_sandbox,
         .output = out.output,
         .head = out.head,
         .total = out.total,
@@ -1076,6 +1085,7 @@ fn refill(procs: *Procs) void {
             procs.slots[index].phase = .warming;
             procs.slots[index].profile = @intCast(profile);
             procs.slots[index].job = false;
+            procs.slots[index].plain = false;
             procs.slots[index].cancel = .none;
             break :blk index;
         };
@@ -1104,6 +1114,8 @@ fn start_shell(procs: *Procs, index: usize) void {
     slot.cwd_over = false;
     slot.stop = .none;
     slot.missing = .empty;
+    slot.inherited_sandbox = false;
+    slot.report_inherited_sandbox = false;
     slot.draining = false;
     slot.failed = null;
     slot.started_ns = procs.clock.monotonic_ns();
@@ -1232,10 +1244,12 @@ fn spawn(
 ) void {
     const slot = &procs.slots[index];
     var missing: Capabilities = .empty;
+    const inherit = profile != null and procs.guard.nested and procs.allow_inherited_sandbox;
+    const accepted: Capabilities = if (inherit) .full else procs.accepted;
     const prepared = guard_module.prepare(arena, &procs.guard, .{
         .profile = profile,
         .options = options,
-        .accepted = procs.accepted,
+        .accepted = accepted,
         .self_exe = procs.self_exe,
     }, &missing) catch |err| switch (err) {
         error.CapabilityMissing => {
@@ -1250,7 +1264,11 @@ fn spawn(
     };
     slot.child.start(procs.gpa, &procs.loop, prepared, token(index, 0));
     slot.child_live = true;
+    slot.inherited_sandbox = inherit;
 }
+
+// A shell that waits in the pool has not run a command. Claim the notice only at dispatch.
+var inherited_sandbox_seen: std.atomic.Value(bool) = .init(false);
 
 /// Sends the slot's command to its warm shell and arms the time limit. A warm shell that
 /// died while it waited is replaced by a fresh one first.
@@ -1276,6 +1294,11 @@ fn send_command(procs: *Procs, index: usize) void {
             procs.release(index);
             procs.start_shell(index);
         }
+    }
+    if (slot.inherited_sandbox) {
+        const first = !inherited_sandbox_seen.swap(true, .monotonic);
+        // A background job uses the outer profile but does not put the notice in its log.
+        slot.report_inherited_sandbox = first and !slot.job and slot.streams == .split;
     }
     // A job's whole output goes to a file from its start: its status read names that file.
     // This thread reads the output only after this call, so the file gets every byte.
@@ -1455,22 +1478,21 @@ fn send_all(socket: Fd, parts: []const []const u8) bool {
 /// A Unix socket pair: [0] the harness's end (non-blocking), [1] the shell's. Both close on
 /// exec; macOS: no SIGPIPE on the harness's end.
 pub fn socket_pair() ?[2]Fd {
-    if (IS_WINDOWS) return null;
+    return socket_pair_checked() catch null;
+}
+
+pub const SocketPairError = error{ Unsupported, Create, CloseOnExec, Nonblocking };
+
+/// Like `socket_pair`, with the failed setup step for callers that report it.
+pub fn socket_pair_checked() SocketPairError![2]Fd {
+    if (IS_WINDOWS) return error.Unsupported;
     const c = std.c;
     var pair: [2]Fd = undefined;
-    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return null;
-    fd_module.set_cloexec(pair[0]) catch {
-        fd_module.close_pair(pair);
-        return null;
-    };
-    fd_module.set_cloexec(pair[1]) catch {
-        fd_module.close_pair(pair);
-        return null;
-    };
-    fd_module.set_nonblock(pair[0]) catch {
-        fd_module.close_pair(pair);
-        return null;
-    };
+    if (c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &pair) != 0) return error.Create;
+    errdefer fd_module.close_pair(pair);
+    fd_module.set_cloexec(pair[0]) catch return error.CloseOnExec;
+    fd_module.set_cloexec(pair[1]) catch return error.CloseOnExec;
+    fd_module.set_nonblock(pair[0]) catch return error.Nonblocking;
     if (builtin.os.tag.isDarwin()) {
         const SO_NOSIGPIPE: c_int = 0x1022;
         const on: c_int = 1;

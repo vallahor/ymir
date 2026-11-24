@@ -22,15 +22,41 @@ const ROWS: []const list.Row = &.{
     .{ .label = "Saw", .tag = "saw" },
 };
 
+const ACTION_ROWS = action_rows: {
+    var rows = ROWS[0..ROWS.len].*;
+    rows[1].actions = &.{
+        .{ .label = "Pin", .tag = "apple_pin", .icon = .oct_pin },
+        .{ .label = "Copy", .tag = "apple_copy", .disabled = true },
+    };
+    rows[2].actions = &.{.{ .label = "Pin", .tag = "apricot_pin", .icon = .oct_pin }};
+    rows[3].actions = &.{.{ .label = "Copy", .tag = "banana_copy" }};
+    break :action_rows rows;
+};
+
+const Pick = struct { row: u32, action: u8 };
+
 const Screen = struct {
     selection: list.Selection = .{},
     options: list.Options = .{ .tag = "list", .rows = 3, .sticky_headers = true },
     first: u32 = 0,
     end: u32 = 0,
     activated: ?u32 = null,
+    picked: ?Pick = null,
+    actions: bool = false,
+    clip_height: ?f32 = null,
 
     pub fn run(screen: *Screen, ctx: *context.Context) list.Error!void {
-        const window = try list.list_begin(ctx, @src(), ROWS, &screen.selection, screen.options);
+        if (screen.clip_height) |height| {
+            _ = try element.box_begin(ctx, @src(), .{
+                .direction = .column,
+                .width = .grow,
+                .height = .{ .fixed = height },
+                .clip_y = true,
+            });
+        }
+        defer if (screen.clip_height != null) ctx.close();
+        const rows: []const list.Row = if (screen.actions) &ACTION_ROWS else ROWS;
+        const window = try list.list_begin(ctx, @src(), rows, &screen.selection, screen.options);
         defer list.list_end(ctx);
         screen.first = window.first;
         screen.end = window.end;
@@ -39,15 +65,25 @@ const Screen = struct {
             const slot = try list.row_begin(
                 ctx,
                 &window,
-                ROWS,
+                rows,
                 @intCast(index),
                 &screen.selection,
                 screen.options,
             );
             defer list.row_end(ctx);
-            if (ROWS[index].kind == .item) {
-                _ = try element.label(ctx, @src(), ROWS[index].label, .{ .color = slot.color });
+            const row = rows[index];
+            if (row.kind != .item) continue;
+            if (row.actions.len == 0) {
+                _ = try element.label(ctx, @src(), row.label, .{ .color = slot.color });
+                continue;
             }
+            {
+                _ = try element.box_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });
+                defer ctx.close();
+                _ = try element.label(ctx, @src(), row.label, .{ .color = slot.color });
+            }
+            try list.row_actions(ctx, row, slot);
+            if (slot.action) |action| screen.picked = .{ .row = @intCast(index), .action = action };
         }
     }
 };
@@ -231,4 +267,58 @@ test "ymui list: Shift selects a range, Ctrl and Super toggle, and disabled clic
     try probe.wheel(-10);
     try equal(8, selection.cursor.?);
     try equal(first, probe.screen.first);
+}
+
+test "ymui list: trailing actions report separately and leave one roving focus stop" {
+    const logical: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
+    for ([_]f32{ 1, 2 }) |density| {
+        var probe = try Probe.init(logical.with_density(density));
+        defer probe.deinit();
+        probe.screen.actions = true;
+        try probe.settle();
+        try probe.key(.tab, .{});
+        const list_id = probe.ctx.find_tag("list").?;
+        try equal(list_id, probe.ctx.focus);
+        try probe.key(.down, .{});
+        try probe.key(.down, .{});
+        try equal(3, probe.screen.selection.cursor.?);
+        const row = probe.box("apple");
+        const pin = probe.box("apple_pin");
+        const copy = probe.box("apple_copy");
+        try equal(row.y, pin.y);
+        try equal(row.height, pin.height);
+        try equal(copy.x - 2, pin.x + pin.width);
+        try equal(row.x + row.width - 4, copy.x + copy.width);
+        try probe.click("apple_pin", .{ .shift = true });
+        try equal(Pick{ .row = 1, .action = 0 }, probe.screen.picked.?);
+        probe.screen.picked = null;
+        try probe.click("apple_copy", .{});
+        try equal(null, probe.screen.picked);
+        try probe.click("apricot_pin", .{});
+        try equal(null, probe.screen.picked);
+        try equal(3, probe.screen.selection.cursor.?);
+        try expect(probe.screen.selection.contains(3));
+        try expect(!probe.screen.selection.contains(1));
+        try equal(list_id, probe.ctx.focus);
+        try probe.key(.tab, .{});
+        try equal(list_id, probe.ctx.focus);
+        try probe.key(.enter, .{});
+        try equal(3, probe.screen.activated.?);
+        try equal(null, probe.screen.picked);
+        try probe.click("apple", .{});
+        try equal(1, probe.screen.selection.cursor.?);
+    }
+}
+
+test "ymui list: a clipped action does not pick or select its row" {
+    var probe = try Probe.init(.pixels(.{ .width = 320, .height = 200 }, 1));
+    defer probe.deinit();
+    probe.screen.actions = true;
+    probe.screen.clip_height = 60;
+    try probe.settle();
+    const target = probe.ctx.target_of(probe.ctx.find_tag("banana_copy").?).?;
+    try expect(!target.clip.?.contains(target.box.center()));
+    try probe.click("banana_copy", .{});
+    try equal(null, probe.screen.picked);
+    try equal(null, probe.screen.selection.cursor);
 }

@@ -25,7 +25,7 @@ pub const HEADERS_MAX: u32 = 64;
 /// The largest integer a JSON number holds exactly.
 const JSON_INTEGER_MAX: i64 = (1 << 53) - 1;
 
-pub const Header = struct { name: []const u8, value: []const u8 };
+pub const Header = std.http.Header;
 
 /// Why a stream fails: a transport limit, or invalid output of the stream callback.
 pub const StreamError = error{
@@ -165,12 +165,16 @@ pub fn request(
     const operation = try arena.print("provider.{s}.request", .{provider_id});
     const outcome = try plugin.invoke(arena, operation, try input_json(arena, input));
     if (outcome.is_error) return .{ .failed = outcome.text };
-    if (outcome.text.len > Plugin.PAYLOAD_BYTES_MAX)
+    return parse_request(arena, outcome.text);
+}
+
+pub fn parse_request(arena: Allocator, output: []const u8) Allocator.Error!RequestOutcome {
+    if (output.len > Plugin.PAYLOAD_BYTES_MAX)
         return .{ .failed = "the request callback output is over 1 MiB" };
     const root = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
-        outcome.text,
+        output,
         .{},
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
