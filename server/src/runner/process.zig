@@ -6212,13 +6212,10 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     try testing.expect(!output.failed);
     // An ended child answers at once with the first line of its answer. A live child, named:
     // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
-    // comes: nil and the text.
+    // comes: nil and the text. An empty wait leaves no effect row.
     try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: " ++
         "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(
-            4,
-            "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-",
-        ), output.text);
+        comptime trace_tail(3, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
