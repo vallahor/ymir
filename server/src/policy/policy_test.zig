@@ -724,13 +724,25 @@ test "policy_match_file: the reference table, rootless and rooted" {
         .{ .kind = .file_write, .pattern = "src/*.odin", .target = "src/sub/a.odin", .ok = false },
         .{ .kind = .file_read, .pattern = "@project/**", .target = "/a", .ok = false },
     });
-    // A target is a real absolute path, so a relative rule needs the workspace root: with no
-    // root it matches nothing, under one it matches the reference's relative cases.
+    // With no workspace a relative rule stays relative and meets a relative target; under a
+    // workspace it is a path inside it.
     try expect_cases(.{}, &.{
-        .{ .kind = .file_read, .pattern = "src/**", .target = "src/a/b.odin", .ok = false },
-        .{ .kind = .file_read, .pattern = "./src/**", .target = "src/a.odin", .ok = false },
-        .{ .kind = .file_write, .pattern = "src/*.odin", .target = "src/a.odin", .ok = false },
+        .{ .kind = .file_read, .pattern = "src/**", .target = "src/a/b.odin", .ok = true },
+        .{ .kind = .file_read, .pattern = "./src/**", .target = "src/a.odin", .ok = true },
+        .{ .kind = .file_write, .pattern = "src/*.odin", .target = "src/a.odin", .ok = true },
     });
+    // A rootless relative deny rule fires: no fail-open without a workspace.
+    var rootless = try Policy.load(testing.allocator, &.{
+        \\{"rules":[{"deny":"file.write src/**"}]}
+    }, .{});
+    defer rootless.deinit();
+    const denied = decide(&rootless, .file_write, "src/a.odin");
+    try testing.expectEqual(policy_module.Decision.deny, denied.decision);
+    try testing.expectEqualStrings("deny file.write src/**", denied.rule);
+    try testing.expectEqual(
+        policy_module.Decision.allow,
+        decide(&rootless, .file_write, "docs/a.odin").decision,
+    );
     try expect_cases(.{ .workspace = "/w" }, &.{
         .{ .kind = .file_read, .pattern = "src/**", .target = "/w/src/a/b.odin", .ok = true },
         .{ .kind = .file_read, .pattern = "src/**", .target = "/w/docs/a.odin", .ok = false },

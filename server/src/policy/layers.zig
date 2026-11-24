@@ -888,7 +888,8 @@ const Builder = struct {
     }
 
     /// The globs of a file rule's pattern: a named set, `~/`, an absolute path, or a path
-    /// under the workspace. A set with no root here matches nothing.
+    /// under the workspace. A set with no root here matches nothing; with no workspace a relative
+    /// pattern stays relative, so it still meets a relative target.
     fn expand(builder: *Builder, rule: *Rule) std.mem.Allocator.Error!void {
         const arena = builder.arena;
         const roots = builder.roots;
@@ -942,8 +943,11 @@ const Builder = struct {
             try builder.add_glob(trim_separator(pattern));
             return;
         }
-        if (roots.workspace.len == 0) return;
         const relative = if (std.mem.startsWith(u8, pattern, "./")) pattern[2..] else pattern;
+        if (roots.workspace.len == 0) {
+            try builder.add_glob(trim_separator(relative));
+            return;
+        }
         try builder.add_glob(try std.mem.concat(
             arena,
             u8,
