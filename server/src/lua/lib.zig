@@ -370,10 +370,8 @@ fn ipairs_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn ipairs_fn_step(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = args;
     const state = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
-    // The step stands for the loop's own call of the function: called from Lua, error(msg, 2)
-    // in the function gets the position of the loop line.
-    ev.lua_call = ev.builtin_lua;
-    const r = try eval.call_function(ev, state[0].u.func, &.{});
+    // The native iterator stands for the callback at line 1851 of the prelude.
+    const r = try eval.call_function_at_prelude(ev, state[0].u.func, &.{}, 1851);
     const v = if (r.len > 0) r[0] else NIL;
     if (v.kind == .nil) return ret1(ev, NIL);
     // resolved again: the call may have added functions
@@ -430,6 +428,13 @@ fn lib_error(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             while (i >= 1 and s.items(.tail)[@intCast(i)]) i -= 1;
             at = i - 1;
             pos = i >= 1 and s.items(.from_lua)[@intCast(i)];
+            if (i >= 0) {
+                const site = s.items(.prelude_caller_line)[@intCast(i)];
+                if (site > 0) {
+                    v = try eval.str_at_prelude(ev, site, value.as_str(&ev.o, v));
+                    pos = false;
+                }
+            }
         }
         if (pos) {
             assert(at >= 0 and at < n);

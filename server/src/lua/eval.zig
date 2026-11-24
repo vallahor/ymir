@@ -70,6 +70,8 @@ pub const Frame = struct {
     from_lua: bool,
     /// Called by return f(...): Lua's stack has no frame for the caller.
     tail: bool,
+    /// The native prelude callback site; 0 for an ordinary call.
+    prelude_caller_line: u16,
 };
 
 comptime {
@@ -290,6 +292,17 @@ pub fn str_at_frame(ev: *Eval, i: u32, msg: []const u8) Error!Value {
     return str_fmt(ev, "[string \"codemode\"]:{d}: {s}", .{ line, msg });
 }
 
+/// A string value with the site of a call in the native prelude.
+pub fn str_at_prelude(ev: *Eval, line: u16, msg: []const u8) Error!Value {
+    assert(line > 0);
+    return str_fmt(ev, "[string \"ymir-prelude\"]:{d}: {s}", .{ line, msg });
+}
+
+pub fn prelude_error(ev: *Eval, line: u16, msg: []const u8) Error {
+    ev.err = try str_at_prelude(ev, line, msg);
+    return error.LuaError;
+}
+
 /// A string value of formatted text (the bytes go to the byte store).
 pub fn str_fmt(ev: *Eval, comptime format: []const u8, args: anytype) Error!Value {
     // Formatted in the arena first: an argument may be a slice of the byte store.
@@ -404,6 +417,7 @@ const FrameInit = struct {
     site: NodeId = 0,
     from_lua: bool = false,
     tail: bool = false,
+    prelude_caller_line: u16 = 0,
 };
 
 /// A new frame on the running coroutine's stack: its slots are nil, the varargs follow them.
@@ -427,6 +441,7 @@ fn push_frame(ev: *Eval, f: FrameInit, va: []const Value) Error!void {
         .site = f.site,
         .from_lua = f.from_lua,
         .tail = f.tail,
+        .prelude_caller_line = f.prelude_caller_line,
     });
     cs.top = index;
     cs.base = base;
@@ -720,6 +735,16 @@ pub fn call_value(ev: *Eval, fv: Value, args: []const Value) Error![]const Value
 
 /// Every call, Lua function or builtin, adds one level.
 pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Value {
+    return call_function_at_prelude(ev, f, args, 0);
+}
+
+/// The prelude caller site belongs to this call, not to calls the callback makes.
+pub fn call_function_at_prelude(
+    ev: *Eval,
+    f: FuncId,
+    args: []const Value,
+    prelude_line: u16,
+) Error![]const Value {
     const from_lua = ev.lua_call;
     const site = ev.call_site;
     const tail = ev.tail_call;
@@ -758,6 +783,7 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
         .site = site,
         .from_lua = from_lua,
         .tail = tail,
+        .prelude_caller_line = prelude_line,
     }, va);
     defer pop_frame(ev);
     for (params, 0..) |v, i| {
