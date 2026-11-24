@@ -3595,9 +3595,15 @@ fn run_runner(
             .{ .emit_null_optional_fields = false },
         );
         const kept = ran.failures[0..@min(ran.failures.len, GUIDE_FAILURES_MAX)];
+        // The record replaces the runner's bash call: a failed run keeps that call's text,
+        // where the guide finds the failure's place.
+        const output = if (value.truthy(try get_field(ev, b, "ok")))
+            ""
+        else
+            try text_of(ev, try get_field(ev, b, "text"));
         const report_json = try std.json.Stringify.valueAlloc(
             arena,
-            .{ .ok = ran.ok, .failures = kept, .command = command },
+            .{ .ok = ran.ok, .failures = kept, .command = command, .output = output },
             .{},
         );
         try amend(ev, 1, @tagName(kind), args_json, report_json, !ran.ok);

@@ -1022,7 +1022,8 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     );
     const nested = result.nested;
     try testing.expectEqual(@as(usize, 3), nested.len);
-    // tests{} records its packages and names, its report and the runner's command.
+    // tests{} records its packages and names, its report, the runner's command and the text of
+    // its failed bash call.
     try testing.expectEqualStrings("tests", nested[0].name);
     try testing.expectEqualStrings(
         "{\"packages\":[\"src\"],\"names\":[\"t1\"]}",
@@ -1031,7 +1032,7 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     try testing.expectEqualStrings(
         "{\"ok\":false,\"failures\":[{\"name\":\"t1\",\"pkg\":\"\",\"path\":\"\",\"line\":0,\"me" ++
             "ssage\":\"FAIL t1\",\"log_excerpt\":\"FAIL t1\",\"finished\":false,\"frames\":[]}]," ++
-            "\"command\":\"./test.sh src\"}",
+            "\"command\":\"./test.sh src\",\"output\":\"FAIL t1\\nmore detail\"}",
         nested[0].text,
     );
     // A failed run is a failed call.
