@@ -43,6 +43,8 @@ pub const Price = struct {
     source_url: []const u8,
     /// Milliseconds since the epoch; a manual row may use 0.
     fetched_at: i64,
+    currency: []const u8 = CURRENCY,
+    unit: []const u8 = UNIT,
     state: State = .valid,
     snapshot: []const u8,
 };
@@ -287,6 +289,8 @@ fn source_valid(url: []const u8) bool {
 
 fn price_valid(scratch: Allocator, price: Price) Allocator.Error!bool {
     if (!identity_valid(price.provider) or !identity_valid(price.model)) return false;
+    if (!std.mem.eql(u8, price.currency, CURRENCY)) return false;
+    if (!std.mem.eql(u8, price.unit, UNIT)) return false;
     if (price.fetched_at < 0) return false;
     const source_ok = switch (price.kind) {
         .manual => price.source_url.len == 0,
@@ -938,6 +942,8 @@ fn expect_denominations(db: sqlite.Db) !void {
 fn expect_price(expected: Price, actual: Price) !void {
     try testing.expectEqualStrings(expected.provider, actual.provider);
     try testing.expectEqualStrings(expected.model, actual.model);
+    try testing.expectEqualStrings(expected.currency, actual.currency);
+    try testing.expectEqualStrings(expected.unit, actual.unit);
     try testing.expectEqual(expected.kind, actual.kind);
     try testing.expectEqualStrings(expected.source_url, actual.source_url);
     try testing.expectEqual(expected.fetched_at, actual.fetched_at);
@@ -1112,21 +1118,22 @@ test "spend prices: an invalid, repeated or cancelled set keeps the last rows" {
             replace_fetched(db, testing.allocator, CATALOG, &.{ initial, bad }, null),
         );
     }
-    var bad_rows: [6]Price = @splat(initial);
+    var bad_rows: [8]Price = @splat(initial);
     bad_rows[0].provider = "";
     bad_rows[1].model = " ";
     bad_rows[2].fetched_at = 0;
     bad_rows[3].source_url = "https://different.example/prices";
     bad_rows[4].kind = .manual;
     bad_rows[5].source_url = "http://prices.example/catalog";
+    bad_rows[6].currency = "EUR";
+    bad_rows[7].unit = "per_token";
     for (bad_rows) |bad| {
         try testing.expectError(
             error.BadValue,
             replace_fetched(db, testing.allocator, CATALOG, &.{bad}, null),
         );
     }
-    // A Price has no currency or unit: only USD per million tokens can be written, and the
-    // table refuses any other.
+    // The table also refuses a direct insert with a different currency or unit.
     for ([_][:0]const u8{
         "INSERT INTO model_price VALUES ('provider','eur','fetched','" ++ CATALOG ++
             "','EUR','per_million_tokens',1,'valid','{}')",
