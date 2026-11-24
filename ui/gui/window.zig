@@ -323,6 +323,7 @@ pub const Renderer = struct {
         reason: frame_stats.Reason,
     ) !Frame {
         // App screens supply an Appearance size. The Gallery keeps the renderer default.
+        if (@hasField(@TypeOf(screen.*), "ui_font")) r.fonts.set_interface_size(screen.ui_font);
         if (@hasField(@TypeOf(screen.*), "code_font")) r.fonts.set_code_size(screen.code_font);
         const item = report orelse return ymui.renderer.run_frame(ctx, r, screen);
         r.observing = true;

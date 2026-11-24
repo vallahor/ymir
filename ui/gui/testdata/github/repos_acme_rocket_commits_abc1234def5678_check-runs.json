@@ -1,0 +1,23 @@
+{
+ "total_count": 3,
+ "check_runs": [
+  {
+   "name": "build",
+   "status": "completed",
+   "conclusion": "success",
+   "html_url": "https://github.com/acme/rocket/runs/1"
+  },
+  {
+   "name": "lint",
+   "status": "completed",
+   "conclusion": "failure",
+   "html_url": "https://github.com/acme/rocket/runs/2"
+  },
+  {
+   "name": "e2e",
+   "status": "in_progress",
+   "conclusion": null,
+   "html_url": "https://github.com/acme/rocket/runs/3"
+  }
+ ]
+}

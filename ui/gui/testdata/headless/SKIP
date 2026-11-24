@@ -4,10 +4,7 @@ real_approval: the fake provider has no --rules (the model's write call)
 real_reconnect: right pane: no host strip and no Restart host flow
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
-a11y_keys_header: the Actions menu: does not draw "Actions" (line 9)
 a11y_keys_menus: needs host state: workers
-a11y_keys_palette: menus: the Actions menu: does not draw "Actions" (line 7)
-a11y_keys_skills: menus: the Actions menu: does not draw "Actions" (line 11)
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
 ask: timeline: no ask_user card (Other row, line 19)
@@ -126,8 +123,6 @@ plan_tool_summary: does not draw "Plan P81: Parser · 2 steps" (line 6)
 plugins_client: menus: no client plugins in the palette: does not draw "A client-only palette callback" (line 6)
 pr_detail: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 pr_error: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
-pr_list: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-pr_list_keys: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 pr_none: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 providers: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 qa2_bg_events: timeline: no ask_user card (=Block, line 20)
@@ -161,6 +156,7 @@ sidebar_fold_height: sidebar: no project groups: does not draw "No Project" (lin
 sidebar_hide: sidebar: the session context menu: does not draw "Hide session" (line 14)
 sidebar_layout_followup: needs host state: workers
 sidebar_menus: sidebar: the session context menu: does not draw "Rename" (line 7)
+# Skills Settings: install from a Git link and check for Git updates are not covered.
 skills: sidebar: the session … menu: does not draw "<Ellipsis>" (line 7)
 skills_auto: the session … menu: does not draw "<Ellipsis>" (line 6)
 spend_alert: needs host state: usage
@@ -174,14 +170,12 @@ tabs_follow: center tabs: the reference runner's tabs-native command (line 9)
 tabs_order: needs host state: workers
 tabs_scroll: needs host state: workers
 tabs_scroll_reverse: needs host state: workers
-terminal_close: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_echo: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
 themes_workers: needs host state: workers
 thinking: does not draw "0 tools" (line 12)
-timeline_find: does not draw "Find in conversation" (line 16)
 toasts: does not draw "Copy" (line 5)
 tool_output: drawn 1 times, want none (line 16)
 tool_running: does not draw "1 running shown" (line 13)
@@ -205,7 +199,6 @@ vis_working_holds: does not draw "error: 529 overloaded_error" (line 14)
 wave1_files_btns: right pane: no Files view: does not draw "=README.md" (line 6)
 wave1_pr_btns: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
 wave1_stage_btns: right pane: a git/jj view: does not draw "<Plus>" (line 5)
-wave1_text_btns: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 5)
 wave2_diff_menus: git branches (the work folder is no git repo): does not draw "=feat" (line 17)
 wave2_menus: sidebar: the session context menu: does not draw "Mark as unread" (line 7)
 wave2_quit: needs host state: workers

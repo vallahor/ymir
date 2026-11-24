@@ -297,6 +297,79 @@ test "app paint: a menu with Shadows off leaves no pixels outside its border" {
     try expect(inside_off > 0);
 }
 
+fn expect_centered_caption(
+    driver: *Driver,
+    ctx: *Context,
+    tag: []const u8,
+    text: []const u8,
+    density: f32,
+) !void {
+    const row = try box(ctx, tag);
+    const label = try caption(ctx, row, text);
+    var image = try driver.inner.capture(gpa);
+    defer image.deinit(gpa);
+    const fill = gui.paint.pixel_rect(row, density);
+    const text_box = gui.paint.pixel_rect(label, density);
+    const top: u32 = @intCast(fill.y);
+    const end: u32 = @intCast(fill.y + fill.height);
+    const background = image.pixel(@intCast(fill.x + @divTrunc(fill.width, 2)), top).*;
+    const left: u32 = @intCast(text_box.x);
+    const right: u32 = @intCast(text_box.x + text_box.width);
+    var first = end;
+    var last = top;
+    for (top..end) |y| {
+        for (left..right) |x| {
+            if (std.meta.eql(image.pixel(@intCast(x), @intCast(y)).*, background)) continue;
+            first = @min(first, @as(u32, @intCast(y)));
+            last = @max(last, @as(u32, @intCast(y)));
+        }
+    }
+    try expect(first > top and first <= last);
+    try expect(last < end - 1);
+    try std.testing.expectApproxEqAbs(
+        @as(f32, @floatFromInt(first - top)),
+        @as(f32, @floatFromInt(end - 1 - last)),
+        1,
+    );
+}
+
+test "palette paint: Skills action and submenu center their ink at both densities" {
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.palette.skill_rows = false;
+        try app.palette.fill(gpa, .{ .skills = &.{.{ .name = "pdf" }} }, .{}, &.{});
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        app.palette.open_command();
+        _ = try driver.settle(ctx, &app);
+        try driver.script.write_text("skills");
+        _ = try driver.settle(ctx, &app);
+        try expect_centered_caption(&driver, ctx, "palette_selected", "Skills", scale);
+        try driver.script.click_tag(ctx, "palette_selected");
+        _ = try driver.settle(ctx, &app);
+        try expect(app.skills.shown);
+        try driver.script.press_key(.right, .{});
+        _ = try driver.settle(ctx, &app);
+        try expect_centered_caption(&driver, ctx, "skill_selected", "pdf", scale);
+        try driver.script.click_tag(ctx, "skill_selected");
+        _ = try driver.settle(ctx, &app);
+        try expect(!app.skills.shown);
+        try std.testing.expectEqualStrings("/skill:pdf ", app.composer.text());
+    }
+}
+
 test "tab paint: Main and a wire worker select, hover, pin and close" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
