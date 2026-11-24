@@ -213,10 +213,15 @@ pub const Effect = union(enum) {
     drift_notice: struct { run: u32, text: []const u8 },
 };
 
+/// The active time one tick adds at most (ms): a stalled host loop does not count.
+const TICK_ACTIVE_MS_MAX: i64 = 10_000;
+
 pub const Entry = struct {
     run: Run,
     preparing: bool = false,
     retained_ready: bool = false,
+    /// The wall time its active time was last counted; 0: not since its start.
+    tick_ms: i64 = 0,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
     /// The last row write of the run did not reach project.db: the scheduler writes the row
@@ -437,6 +442,12 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
         .tick => {
             for (actor.entries.items, 0..) |*entry, index| {
                 const run = &entry.run;
+                if (run.state == .running) {
+                    if (entry.tick_ms > 0 and now_ms > entry.tick_ms) {
+                        run.active_ms += @min(now_ms - entry.tick_ms, TICK_ACTIVE_MS_MAX);
+                    }
+                    entry.tick_ms = now_ms;
+                }
                 if (run.retry_at != 0) {
                     const login_changed = run.cause == .login and
                         actor.login_at_ms > run.ended_ms and actor.login_at_ms <= now_ms;
@@ -991,6 +1002,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         run.drift = .none;
         run.drift_level = 0;
         run.started_ms = now_ms;
+        entry.tick_ms = now_ms;
         run.attempts += 1;
         running += 1;
         try out.add(.{ .persist = index });
@@ -1348,6 +1360,28 @@ test "workers actor: a changed login file advances the retry but a stale file do
     try testing.expectEqual(1, worker.retries.counts[@backingInt(EndCause.login)]);
     try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
     try testing.expectEqual(run_module.Retries{}, worker.retries);
+}
+
+test "workers actor: active time adds the ticks of every attempt, at most 10 s per tick" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const index = try f.admit("yw_active", "sup:s1", .{});
+    const run = f.actor.get(index);
+    try testing.expectEqual(.running, run.state);
+    f.now_ms += 4_000;
+    try f.send(.tick);
+    try testing.expectEqual(4_000, run.active_ms);
+    f.now_ms += 60_000;
+    try f.send(.tick);
+    try testing.expectEqual(14_000, run.active_ms);
+    try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .connection } } } });
+    f.now_ms = run.retry_at;
+    try f.send(.tick);
+    try testing.expectEqual(.running, run.state);
+    try testing.expectEqual(14_000, run.active_ms);
+    f.now_ms += 2_000;
+    try f.send(.tick);
+    try testing.expectEqual(16_000, run.active_ms);
 }
 
 test "workers actor: host loss spends its own retries and does not spend the crash window" {

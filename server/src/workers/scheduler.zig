@@ -218,10 +218,9 @@ fn end_text_write(
         ),
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
-    const active_s = if (run.state == .died and run.started_ms == 0) 0 else @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
     try w.print(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
-        .{ run.turns, subtree.input + subtree.output, active_s },
+        .{ run.turns, subtree.input + subtree.output, @divTrunc(run.active_ms, 1000) },
     );
     try cost_text(w, run.cost);
     try w.writeAll("; subtree: ");

@@ -707,6 +707,8 @@ pub const Run = struct {
     ended_ms: i64 = 0,
     previous_ended_ms: i64 = 0,
     heard_ms: i64 = 0,
+    /// The time it ran, over all its attempts (ms), counted at each scheduler tick.
+    active_ms: i64 = 0,
     input: i64 = 0,
     output: i64 = 0,
     cache_read: i64 = 0,

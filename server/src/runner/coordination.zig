@@ -3217,7 +3217,7 @@ fn worker_text(
     const tree = try tree_usage(coordination.db, run.id);
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    run_line_write(w, run, status, tree, coordination.clock.wall_ms()) catch
+    run_line_write(w, run, status, tree) catch
         return error.OutOfMemory;
     if (next.len > 0) w.print("\nnext: {s}", .{next}) catch return error.OutOfMemory;
     if (view == .status) {
@@ -3302,7 +3302,6 @@ fn run_line_write(
     run: *const run_module.Run,
     status: Status,
     tree: run_module.Usage,
-    now: i64,
 ) std.Io.Writer.Error!void {
     const task_line = run.task[0 .. std.mem.findScalar(u8, run.task, '\n') orelse run.task.len];
     const task_max = 80;
@@ -3315,14 +3314,8 @@ fn run_line_write(
     try w.writeAll("; subtree: ");
     try Scheduler.cost_text(w, tree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
-    const active_ms = if (run.started_ms == 0)
-        0
-    else if (run.state == .running)
-        @max(now - run.started_ms, 0)
-    else
-        @max(run.ended_ms - run.started_ms, 0);
     try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
-        run.turns, run.input + run.output, @divTrunc(active_ms, 1000), tree.input,
+        run.turns, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,
     });
     if (run.stalled) try w.writeAll(" · stalled");
     if (run.state == .sleeping) {
