@@ -45,7 +45,8 @@ pub const RAW_BYTES_MAX: usize = 8 << 20;
 /// The most lines and bytes of one raw page (`raw=true` with `offset`): lines(path) and
 /// jsonl(path) read a file of any size page by page.
 pub const RAW_PAGE_LINES_MAX: u32 = 1_000_000;
-pub const RAW_PAGE_BYTES_MAX: usize = RAW_BYTES_MAX;
+/// A page fits the 1 MiB of a script's whole read, with 64 bytes of room for its fields.
+pub const RAW_PAGE_BYTES_MAX: usize = (1 << 20) - 64;
 /// The read buffer of a raw page.
 const RAW_PAGE_BUFFER_BYTES: usize = 64 << 10;
 /// Bytes at the start of a file that decide whether it is binary.
@@ -330,7 +331,7 @@ fn read_raw_page(
             error.StreamTooLong => {
                 if (count == 0) return fail(
                     arena,
-                    "{s}: line {d} is over {d} bytes: a raw page holds whole lines",
+                    "{s}: line {d} is over the {d} bytes of a page",
                     .{ shown_path, first, RAW_PAGE_BYTES_MAX },
                 );
                 // The line goes to the next page.
@@ -2881,12 +2882,43 @@ test "harness files: a raw read with offset gives a page of whole lines and the 
     const long = try arena.alloc(u8, RAW_PAGE_BYTES_MAX + 1);
     @memset(long, 'l');
     try fixture.put("long.txt", long);
-    const over = try fixture.call(read, "{\"path\":\"long.txt\",\"raw\":true,\"offset\":1}", true);
-    try testing.expect(over.failed);
-    try testing.expectEqualStrings(
-        "long.txt: line 1 is over 8388608 bytes: a raw page holds whole lines",
-        over.text,
-    );
+    try fixture.put("long2.txt", try std.mem.concat(arena, u8, &.{ "a\n", long, "\n" }));
+    for ([_]bool{ false, true }) |structured| {
+        const over = try fixture.call(
+            read,
+            "{\"path\":\"long.txt\",\"raw\":true,\"offset\":1}",
+            structured,
+        );
+        try testing.expect(over.failed);
+        try testing.expectEqualStrings(
+            "long.txt: line 1 is over the 1048512 bytes of a page",
+            over.text,
+        );
+        const second = try fixture.call(
+            read,
+            "{\"path\":\"long2.txt\",\"raw\":true,\"offset\":2,\"limit\":1}",
+            structured,
+        );
+        try testing.expect(second.failed);
+        try testing.expectEqualStrings(
+            "long2.txt: line 2 is over the 1048512 bytes of a page",
+            second.text,
+        );
+        // The line before a long one ends the page; the long line is the next page's.
+        const before = try fixture.call(
+            read,
+            "{\"path\":\"long2.txt\",\"raw\":true,\"offset\":1}",
+            structured,
+        );
+        try testing.expectEqualStrings("a\n", before.text);
+    }
+    // A line that fills the page with its line end fits.
+    const full = try arena.alloc(u8, RAW_PAGE_BYTES_MAX - 1);
+    @memset(full, 'f');
+    try fixture.put("full.txt", try std.mem.concat(arena, u8, &.{ full, "\n" }));
+    const fits = try fixture.call(read, "{\"path\":\"full.txt\",\"raw\":true,\"offset\":1}", false);
+    try testing.expect(!fits.failed);
+    try testing.expectEqual(RAW_PAGE_BYTES_MAX, fits.text.len);
     try fixture.put("b.bin", "a\x00b");
     const binary = try fixture.call(read, "{\"path\":\"b.bin\",\"raw\":true,\"offset\":1}", true);
     try testing.expectEqualStrings("b.bin is a binary file", binary.text);
