@@ -303,6 +303,7 @@ fn expect_centered_caption(
     tag: []const u8,
     text: []const u8,
     density: f32,
+    cap_prefix: ?[]const u8,
 ) !void {
     const row = try box(ctx, tag);
     const label = try caption(ctx, row, text);
@@ -314,7 +315,11 @@ fn expect_centered_caption(
     const end: u32 = @intCast(fill.y + fill.height);
     const background = image.pixel(@intCast(fill.x + @divTrunc(fill.width, 2)), top).*;
     const left: u32 = @intCast(text_box.x);
-    const right: u32 = @intCast(text_box.x + text_box.width);
+    const width = if (cap_prefix) |prefix|
+        driver.inner.measure_text(.ui, prefix).width
+    else
+        label.width;
+    const right: u32 = @intFromFloat(@floor((label.x + width) * density));
     var first = end;
     var last = top;
     for (top..end) |y| {
@@ -326,11 +331,83 @@ fn expect_centered_caption(
     }
     try expect(first > top and first <= last);
     try expect(last < end - 1);
+    if (cap_prefix != null) {
+        const band = driver.inner.cap_ink(.ui, label) orelse return error.MissingCapBand;
+        const cap_top = @ceil((label.y + band.top) * density);
+        const baseline = @round((label.y + band.bottom) * density);
+        // The antialiased edge can overlap the first complete pixel of the capital band.
+        try std.testing.expectApproxEqAbs(cap_top, @as(f32, @floatFromInt(first)), 1);
+        try std.testing.expectApproxEqAbs(baseline, @as(f32, @floatFromInt(last + 1)), 1);
+        try std.testing.expectApproxEqAbs(
+            cap_top - @as(f32, @floatFromInt(top)),
+            @as(f32, @floatFromInt(end)) - baseline,
+            1,
+        );
+        return;
+    }
     try std.testing.expectApproxEqAbs(
         @as(f32, @floatFromInt(first - top)),
         @as(f32, @floatFromInt(end - 1 - last)),
         1,
     );
+}
+
+test "palette paint: search opens under the tabs and close and session rows receive input" {
+    for ([_]u8{ 1, 2 }) |density| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.set_project("Workshop");
+        try app.set_sessions(&.{
+            .{ .id = "s_a", .title = "Build a shelf", .status = .idle, .last_active = "" },
+            .{ .id = "s_b", .title = "Paint a shelf", .status = .idle, .last_active = "" },
+        });
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        app.palette.open_command();
+        _ = try driver.settle(ctx, &app);
+        const palette = try box(ctx, "palette");
+        const search = try box(ctx, "palette_filter");
+        const close = try box(ctx, "palette_close");
+        try std.testing.expectEqual(72, palette.y);
+        try std.testing.expectEqual(560, palette.width);
+        try std.testing.expectEqual(28, close.height);
+        try std.testing.expectEqual(28, (try box(ctx, "palette_selected")).height);
+        try expect(search.x + search.width < close.x);
+        _ = try caption(ctx, search, "Search sessions (title or project) and actions");
+        _ = try caption(ctx, palette, "Recent");
+        _ = try caption(ctx, palette, "Actions");
+        const scale: f32 = @floatFromInt(density);
+        const tag = "palette_selected";
+        try expect_centered_caption(&driver, ctx, tag, "Build a shelf", scale, "B");
+        try std.testing.expectError(error.MissingTabCaption, caption(ctx, palette, "⌘K"));
+        const hint = "type to filter · ↑↓ · Enter run · Esc close";
+        try std.testing.expectError(error.MissingTabCaption, caption(ctx, palette, hint));
+        try driver.script.click_tag(ctx, "palette_close");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("palette") == null);
+        try expect(app.intent == .none);
+
+        app.palette.open_command();
+        _ = try driver.settle(ctx, &app);
+        try driver.script.write_text("Workshop");
+        _ = try driver.settle(ctx, &app);
+        _ = try caption(ctx, try box(ctx, "palette"), "Sessions");
+        try driver.script.press_key(.down, .{});
+        try driver.script.press_key(.enter, .{});
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("palette") == null);
+        try expect(app.intent == .open);
+        try std.testing.expectEqual(@as(u32, 1), app.intent.open);
+    }
 }
 
 test "palette paint: Skills action and submenu center their ink at both densities" {
@@ -356,13 +433,13 @@ test "palette paint: Skills action and submenu center their ink at both densitie
         _ = try driver.settle(ctx, &app);
         try driver.script.write_text("skills");
         _ = try driver.settle(ctx, &app);
-        try expect_centered_caption(&driver, ctx, "palette_selected", "Skills", scale);
+        _ = try caption(ctx, try box(ctx, "palette_selected"), "Skills");
         try driver.script.click_tag(ctx, "palette_selected");
         _ = try driver.settle(ctx, &app);
         try expect(app.skills.shown);
         try driver.script.press_key(.right, .{});
         _ = try driver.settle(ctx, &app);
-        try expect_centered_caption(&driver, ctx, "skill_selected", "pdf", scale);
+        try expect_centered_caption(&driver, ctx, "skill_selected", "pdf", scale, null);
         try driver.script.click_tag(ctx, "skill_selected");
         _ = try driver.settle(ctx, &app);
         try expect(!app.skills.shown);

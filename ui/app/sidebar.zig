@@ -1162,7 +1162,7 @@ fn gap_box(ctx: *Context, src: SourceLocation, height: f32) Error!void {
 
 /// `text` when it fits in `width` in `role`, else its longest start with "…" that fits; whole
 /// codepoints.
-fn fit_text(
+pub fn fit_text(
     ctx: *const Context,
     role: ymui.metrics.TextRole,
     text: []const u8,

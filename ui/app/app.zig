@@ -1097,9 +1097,7 @@ pub const App = struct {
         } else if (app.files.finder_shown) {
             // The file finder takes its input when it draws.
         } else if (app.palette.shown) {
-            if (app.palette.take_keys(ctx, &app.status)) |action| {
-                try app.palette_action(ctx, action);
-            }
+            try app.palette_keys(ctx);
         } else {
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 try timeline_view.Find.keys(&app.view, ctx, &app.focus);
@@ -1130,11 +1128,7 @@ pub const App = struct {
             }
             if (!finding) try app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
-            if (app.palette.shown) {
-                if (app.palette.take_keys(ctx, &app.status)) |action| {
-                    try app.palette_action(ctx, action);
-                }
-            }
+            if (app.palette.shown) try app.palette_keys(ctx);
         }
         app.show_theme(ctx);
         // A key of this frame may have changed the card's mode.
@@ -1942,7 +1936,7 @@ pub const App = struct {
             },
             .settings, .themes, .grammars, .open, .chosen, .models, .page => unreachable,
             .toggle_changes, .compact, .copy_session_path => unreachable,
-            .manage_skills, .skills_menu => unreachable,
+            .manage_skills, .skills_menu, .session => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
     }
@@ -1986,6 +1980,8 @@ pub const App = struct {
         if (popup == .menu and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             app.menu.place(ctx, &app.palette, &app.status, &options);
         }
+        const command = popup == .palette and app.window_command(ctx);
+        if (command) palette_file.Palette.place_command(ctx, &options);
         options.card.tag = @tagName(popup);
         const card_id = switch (app.popup_style) {
             .modal => try ymui.layer_begin(ctx, @src(), options),
@@ -2006,9 +2002,11 @@ pub const App = struct {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
             },
             .palette => {
-                if (try app.palette.draw(ctx, &app.status)) |action| {
-                    try app.palette_action(ctx, action);
-                }
+                const choice = if (command)
+                    try app.palette.draw_command(app, ctx)
+                else
+                    try app.palette.draw(ctx, &app.status);
+                if (choice) |action| try app.palette_action(ctx, action);
             },
             .menu => if (try app.menu.draw(ctx, &app.palette, &app.status)) |choice| {
                 try app.menu_choice(ctx, choice);
@@ -2152,8 +2150,22 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    fn window_command(app: *const App, ctx: *const Context) bool {
+        return app.palette.level == .command and app.popup_style == .modal and
+            ctx.metrics.unit == .pixel;
+    }
+
+    fn palette_keys(app: *App, ctx: *Context) Error!void {
+        if (app.window_command(ctx)) {
+            app.palette.command_keys(app, ctx);
+        } else if (app.palette.take_keys(ctx, &app.status)) |action| {
+            try app.palette_action(ctx, action);
+        }
+    }
+
     fn palette_action(app: *App, ctx: *Context, action: palette_file.Action) Error!void {
         switch (action) {
+            .session => |index| app.ask(.{ .open = index }),
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
             .page => |page| app.show_settings_window(ctx, page),
             .manage_skills => app.show_settings_window(ctx, .skills),
