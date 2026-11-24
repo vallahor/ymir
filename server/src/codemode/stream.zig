@@ -76,6 +76,8 @@ run_memory: std.heap.ArenaAllocator,
 run: codemode.Streamed = undefined,
 /// The run ran out of memory.
 run_failed: bool = false,
+/// Only the run thread checks policy or changes this flag.
+approval_denied: bool = false,
 /// The calls of the run as its observer saw them, in `run_memory`: the call's items at its
 /// end. Only the run thread writes them; the run's call limit bounds their count.
 recorded: std.ArrayList(Recorded) = .empty,
@@ -498,7 +500,12 @@ fn check_gate(
     while (!stream.ended) stream.changed.waitUncancelable(stream.io, &stream.mutex);
     stream.mutex.unlock(stream.io);
     if (stream.stop.load(.acquire)) return "interrupted";
-    return stream.config.gate.nested_refusal(arena, call, stream.config.approval);
+    return stream.config.gate.nested_refusal(
+        arena,
+        call,
+        stream.config.approval,
+        &stream.approval_denied,
+    );
 }
 
 fn run_main(stream: *Stream) void {

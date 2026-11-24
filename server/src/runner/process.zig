@@ -2702,8 +2702,8 @@ const Models = struct {
         return from(context).current().next();
     }
 
-    fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        from(context).current().answer(call_id, allow);
+    fn vt_answer(context: *anyopaque, key: agent_module.ApprovalKey, allow: bool) void {
+        from(context).current().answer(key, allow);
     }
 
     fn vt_stats(context: *anyopaque) agent_module.Stats {

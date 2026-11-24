@@ -557,6 +557,7 @@ const NestedPolicy = struct {
     call_id: []const u8,
     stop: *const std.atomic.Value(bool),
     approval: ?seam.ApprovalWait,
+    approval_denied: bool = false,
 
     fn check(
         context: *anyopaque,
@@ -564,13 +565,13 @@ const NestedPolicy = struct {
         name: []const u8,
         args_json: []const u8,
     ) Allocator.Error![]const u8 {
-        const policy: *const NestedPolicy = @ptrCast(@alignCast(context));
+        const policy: *NestedPolicy = @ptrCast(@alignCast(context));
         return policy.gate.nested_refusal(arena, .{
             .id = policy.call_id,
             .name = name,
             .args = args_json,
             .stop = policy.stop,
-        }, policy.approval);
+        }, policy.approval, &policy.approval_denied);
     }
 };
 
