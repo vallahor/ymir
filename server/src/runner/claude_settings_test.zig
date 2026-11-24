@@ -324,6 +324,35 @@ test "claude settings: sandbox text: Claude's own tree is writable and its crede
     try testing.expectEqualStrings("-p", argv[argv.len - 1]);
 }
 
+test "claude settings: sandbox text: the child's whole profile is the reference text" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const seatbelt = @import("../sandbox/seatbelt.zig");
+    const own = try claude_settings.own_trees(arena, "/h", "");
+    // The floor's hidden paths: the credentials file inside ~/.claude and an atomic-write
+    // sibling of ~/.claude.json are Claude's own; ~/.ssh stays hidden.
+    const base: Profile = .{ .write_roots = &.{"/p"}, .hide = &.{
+        .{ .path = "/h/.ssh", .tree = true },
+        .{ .path = "/h/.claude/.credentials.json", .tree = false },
+        .{ .path = "/h/.claude.json.backup", .tree = false },
+    } };
+    const profile = try claude_settings.sandbox_profile(arena, base, own);
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try seatbelt.write_profile(&text.writer, &profile);
+    // The text that the reference's sandbox_sbpl gives for the same trees and secrets.
+    try testing.expectEqualStrings("(version 1)\n(allow default)\n(deny file-write*)\n" ++
+        "(allow file-write* (subpath \"/dev\") (subpath \"/p\")" ++
+        " (subpath \"/h/.claude\") (regex #\"^/h/\\.claude\\.[^/]*$\")" ++
+        " (subpath \"/h/.claude.json\") (regex #\"^/h/\\.claude\\.json\\.[^/]*$\")" ++
+        " (subpath \"/h/.local/share/claude\")" ++
+        " (regex #\"^/h/\\.local/share/claude\\.[^/]*$\")" ++
+        " (subpath \"/h/.local/state/claude\")" ++
+        " (regex #\"^/h/\\.local/state/claude\\.[^/]*$\")" ++
+        " (subpath \"/h/.cache/claude\") (regex #\"^/h/\\.cache/claude\\.[^/]*$\"))\n" ++
+        "(deny file-read* file-write* (subpath \"/h/.ssh\"))\n", text.written());
+}
+
 test "claude settings: sandbox profile: the network is on and Claude's own trees are writable" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

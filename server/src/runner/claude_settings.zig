@@ -248,7 +248,7 @@ pub fn sandbox_profile(
     profile.own = own;
     var hide: std.ArrayList(Profile.Hide) = .empty;
     for (base.hide) |item| {
-        if (!in_any(own, item.path)) try hide.append(arena, item);
+        if (!in_own(own, item.path)) try hide.append(arena, item);
     }
     profile.hide = hide.items;
     assert(profile.net.effective() == .on);
@@ -256,11 +256,14 @@ pub fn sandbox_profile(
     return profile;
 }
 
-/// True when `path` is one of `trees` or inside one.
-fn in_any(trees: []const []const u8, path: []const u8) bool {
-    for (trees) |tree| {
+/// True when `path` is one of `own`, inside one, or a `name.*` sibling of one (an atomic
+/// write beside an own file).
+fn in_own(own: []const []const u8, path: []const u8) bool {
+    for (own) |tree| {
         if (!std.mem.startsWith(u8, path, tree)) continue;
-        if (path.len == tree.len or std.fs.path.isSep(path[tree.len])) return true;
+        const rest = path[tree.len..];
+        if (rest.len == 0 or rest[0] == '/') return true;
+        if (rest[0] == '.' and std.mem.findScalar(u8, rest, '/') == null) return true;
     }
     return false;
 }
