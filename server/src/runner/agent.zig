@@ -254,6 +254,36 @@ pub const TrustSink = struct {
     }
 };
 
+/// Where the runner reads the session's parts outside it again (reload_settings{}): the
+/// skills at once, the MCP servers when it calls `mcp` at the start of the next turn. `none`
+/// reloads neither.
+pub const ReloadSink = struct {
+    context: ?*anyopaque = null,
+    skills_fn: ?*const fn (
+        context: ?*anyopaque,
+        work: []const u8,
+    ) error{OutOfMemory}!SkillCounts = null,
+    mcp_fn: ?*const fn (context: ?*anyopaque) error{OutOfMemory}!void = null,
+
+    pub const none: ReloadSink = .{};
+
+    /// The count of skills before and after a reload.
+    pub const SkillCounts = struct { before: u32, after: u32 };
+
+    /// Finds the skills of `work` (empty: none of the tree) and of the home again; the agent
+    /// sees the new list from its next request.
+    pub fn skills(sink: ReloadSink, work: []const u8) error{OutOfMemory}!SkillCounts {
+        const skills_fn = sink.skills_fn orelse return .{ .before = 0, .after = 0 };
+        return skills_fn(sink.context, work);
+    }
+
+    /// Stops the MCP servers and starts the trusted and enabled ones again; the agent is idle.
+    pub fn mcp(sink: ReloadSink) error{OutOfMemory}!void {
+        const mcp_fn = sink.mcp_fn orelse return;
+        return mcp_fn(sink.context);
+    }
+};
+
 /// Where the runner moves a claude-code session to ymir's agent: before the session's first
 /// turn, when the user picks a Claude subscription model. `none`: the session cannot move (a
 /// worker run or an oracle).

@@ -41,6 +41,9 @@ pub const Set = struct {
     entries: []const Entry,
     /// One line per MCP tool left out (a name taken, a limit passed).
     refused: []const []const u8,
+    /// A set made again in the same place (a reload of the servers) has a new generation:
+    /// the catalogs that list its tools list them again.
+    generation: u32 = 0,
 
     /// The inner schemas, then the MCP ones in server order. Lives in `arena`.
     pub fn build(

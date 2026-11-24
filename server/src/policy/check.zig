@@ -304,7 +304,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "worker_start",
         .start,
     },
-    .{ "consult", .consult },    .{ "approval", .free },
+    .{ "consult", .consult },    .{ "approval", .free },    .{ "reload_settings", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
