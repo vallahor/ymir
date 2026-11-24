@@ -2227,7 +2227,11 @@ pub fn grep(
         .string => |text| if (text.len == 0)
             .model
         else switch (std.meta.stringToEnum(read_defs.Expand, text) orelse
-            return fail(arena, "unknown expand \"{s}\"; expand: definition, none", .{text})) {
+            return fail(
+                arena,
+                "expand takes \"definition\" or \"none\" (got {s})",
+                .{try quote_escaped(arena, text)},
+            )) {
             .none => .plain,
             .definition => .definition,
         },

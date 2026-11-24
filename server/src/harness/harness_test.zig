@@ -1452,6 +1452,21 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
         }
     }
     try testing.expectEqual(0, failed);
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const got = fixture.harness.run(
+            arena,
+            .grep,
+            "{\"pattern\":\"return\",\"path\":\"py\",\"expand\":\"symbol\"}",
+            false,
+            &fixture.no_stop,
+            presentation,
+        );
+        try testing.expect(got.failed);
+        try testing.expectEqualStrings(
+            "expand takes \"definition\" or \"none\" (got \"symbol\")",
+            got.text,
+        );
+    }
 }
 
 fn put_file(root: []const u8, path: []const u8, data: []const u8) !void {
