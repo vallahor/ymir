@@ -54,13 +54,9 @@ env: []const []const u8,
 env_next: ?[]const []const u8 = null,
 /// The environments `set_env` made; they live until `deinit` (changes are rare).
 env_memory: std.heap.ArenaAllocator,
-/// The hidden paths the user allowed (secret grants), under `mutex`, in `env_memory`: a
-/// profile's hidden item at or under one is not hidden for the shells that start after it.
-allowed_hidden: std.ArrayList([]const u8) = .empty,
-/// A grant came after the warm shells started: they still hide its path. Under `mutex`.
-allowed_next: bool = false,
-/// The secrets of the home that every sandboxed shell hides too; null: none. Must outlive
-/// the thread.
+/// The secrets of the home that every sandboxed shell hides too, and the grants in force
+/// (`secret_grants`): a hidden item at or under a grant is not hidden; null: none. Must
+/// outlive the thread.
 secret_set: ?*home_secrets.Set = null,
 /// The set's generation that the warm shells hide; under `mutex`.
 secret_generation: u32 = 0,
@@ -734,56 +730,24 @@ pub fn set_env(procs: *Procs, changes: []const EnvChange) error{OutOfMemory}!voi
     procs.wake();
 }
 
-/// The most hidden paths the user can allow in one session.
-pub const ALLOWED_HIDDEN_MAX: u32 = 64;
-
-/// The user allowed the hidden path `path`: the shells that start next do not hide it, and the
-/// warm shells that do go. False: the list is full.
-pub fn allow_hidden(procs: *Procs, path: []const u8) error{OutOfMemory}!bool {
-    procs.mutex.lockUncancelable(procs.io);
-    defer procs.mutex.unlock(procs.io);
-    for (procs.allowed_hidden.items) |known| {
-        if (std.mem.eql(u8, known, path)) return true;
-    }
-    if (procs.allowed_hidden.items.len >= ALLOWED_HIDDEN_MAX) return false;
-    const memory = procs.env_memory.allocator();
-    try procs.allowed_hidden.append(memory, try memory.dupe(u8, path));
-    procs.allowed_next = true;
-    procs.wake();
-    return true;
-}
-
-/// The paths a shell hides: `hide`, then the set's secrets that the user did not allow (up
-/// to the profile's list limit, the shallowest first); those at or under a path the user
-/// allowed go. In `arena`.
+/// The paths a shell hides: `hide`, then the set's secrets (up to the profile's list limit,
+/// the shallowest first); those at or under a grant in force go. In `arena`.
 pub fn hide_of(
     procs: *Procs,
     arena: std.mem.Allocator,
     hide: []const Profile.Hide,
 ) error{OutOfMemory}![]const Profile.Hide {
-    const set = procs.secret_set orelse return procs.drop_allowed(arena, hide);
+    const set = procs.secret_set orelse return hide;
     const policy = try set.policy(arena);
     const items = try home_secrets.items_allowed(arena, policy, Profile.LIST_MAX -| hide.len);
-    if (items.len == 0) return procs.drop_allowed(arena, hide);
     const joined = try arena.alloc(Profile.Hide, hide.len + items.len);
     @memcpy(joined[0..hide.len], hide);
     for (joined[hide.len..], items) |*out, item| out.* = .{ .path = item.path, .tree = item.tree };
-    return procs.drop_allowed(arena, joined);
-}
-
-/// The items of `hide` that stay hidden: those at or under an allowed path go. In `arena`.
-fn drop_allowed(
-    procs: *Procs,
-    arena: std.mem.Allocator,
-    hide: []const Profile.Hide,
-) error{OutOfMemory}![]const Profile.Hide {
-    procs.mutex.lockUncancelable(procs.io);
-    defer procs.mutex.unlock(procs.io);
-    if (procs.allowed_hidden.items.len == 0) return hide;
-    var kept: std.ArrayList(Profile.Hide) = try .initCapacity(arena, hide.len);
-    items: for (hide) |item| {
-        for (procs.allowed_hidden.items) |allowed| {
-            if (Profile.in_tree(item.path, allowed)) continue :items;
+    if (policy.allow.len == 0) return joined;
+    var kept: std.ArrayList(Profile.Hide) = try .initCapacity(arena, joined.len);
+    next: for (joined) |item| {
+        for (policy.allow) |allowed| {
+            if (Profile.in_tree(item.path, allowed)) continue :next;
         }
         kept.appendAssumeCapacity(item);
     }
@@ -817,7 +781,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     // A warm shell has the old environment while a new one waits.
     for (procs.slots, 0..) |slot, index| {
         if (plain) break;
-        if (procs.env_next == null and !procs.allowed_next and procs.secrets_seen() and
+        if (procs.env_next == null and procs.secrets_seen() and
             slot.phase == .warm and slot.profile == request.profile)
         {
             chosen = index;
@@ -1147,10 +1111,9 @@ fn service(procs: *Procs) void {
             if (slot.phase == .warm) slot.phase = .releasing;
         }
     }
-    if (procs.allowed_next or !procs.secrets_seen()) {
-        procs.allowed_next = false;
+    if (!procs.secrets_seen()) {
         if (procs.secret_set) |set| procs.secret_generation = set.generation.load(.acquire);
-        // The warm shells hide an allowed path, or not the set's secrets now: they go too.
+        // The warm shells hide a path granted now, or not one revoked or found now: they go.
         for (&procs.slots) |*slot| {
             if (slot.phase == .warm) slot.phase = .releasing;
         }

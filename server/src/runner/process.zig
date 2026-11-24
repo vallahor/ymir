@@ -816,7 +816,6 @@ pub fn run(
         .gpa = gpa,
         .io = io,
         .card = if (worker_run == null) &question_card else null,
-        .procs = &session_tools.harness.procs,
     };
     defer grant_card.deinit();
     // A tool call on a hidden path asks the same way; a worker gets the note.
@@ -2364,6 +2363,8 @@ const PolicyFeed = struct {
             try claude_settings.build(feed.models.gpa, &next, attribution)
         else
             null;
+        // The hidden paths granted now: a revoked one is refused again.
+        try feed.gate.allow_secrets(stack);
         errdefer comptime unreachable;
         const mode = next.mode;
         feed.gate.put(next, mode_written);
