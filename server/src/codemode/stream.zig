@@ -146,6 +146,8 @@ pub const Config = struct {
     notes: bool = true,
     /// The session's rewrite note was given (codemode Options.rewrite_noted).
     rewrite_noted: ?*std.atomic.Value(bool) = null,
+    /// codemode Options.outcome_changed.
+    outcome_changed: ?*std.atomic.Value(bool) = null,
     session_store: ?*codemode.SessionStore = null,
     /// The request's explore state (codemode Options.explore).
     explore: ?*codemode.Explore = null,
@@ -515,6 +517,7 @@ fn run_main(stream: *Stream) void {
         .root = stream.config.root,
         .notes = stream.config.notes,
         .rewrite_noted = stream.config.rewrite_noted,
+        .outcome_changed = stream.config.outcome_changed,
         .session_store = stream.config.session_store,
         .store_allocator = stream.gpa,
         .explore = stream.config.explore,

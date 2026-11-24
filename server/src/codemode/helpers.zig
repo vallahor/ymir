@@ -622,6 +622,9 @@ pub const Amend = *const fn (
     text: []const u8,
     failed: bool,
 ) LuaFailure!void;
+/// The outcome pieces' note at the end of a tests{} or headless{} report text, for a report
+/// that passed (`ok`) or not; empty: no note.
+pub const OutcomeNote = *const fn (ev: *Eval, ok: bool) LuaFailure![]const u8;
 /// Raises the failure of a catalog call a helper made as the script's tool error: the report
 /// names the tool and the call, as for a plain tools.NAME call that failed.
 pub const ToolError = *const fn (ev: *Eval, name: []const u8, text: []const u8) LuaFailure;
@@ -643,6 +646,8 @@ const Context = struct {
     log_dir: []const u8,
     /// Null: the guide has no record of the calls.
     amend: ?Amend,
+    /// Null: the reports of tests{} and headless{} get no outcome note.
+    outcome_note: ?OutcomeNote,
     /// search{}, lessons{} and lesson{} call it; null: they raise "not available in this
     /// server yet".
     coordination: ?Coordination,
@@ -721,6 +726,7 @@ pub fn setup(
     read_page: ReadPage,
     tool_error: ToolError,
     amend: ?Amend,
+    outcome_note: ?OutcomeNote,
     with_catalog: bool,
     checks: checks_config.Config,
     log_dir: []const u8,
@@ -740,6 +746,7 @@ pub fn setup(
         .checks = checks,
         .log_dir = log_dir,
         .amend = amend,
+        .outcome_note = outcome_note,
         .coordination = coordination,
         .git_finder = git_finder,
         .stop = stop,
@@ -3044,6 +3051,13 @@ fn run_runner(
     );
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
     const ran = try runner_report(c, kind, r, command, b);
+    if (c.context.outcome_note) |note_of| {
+        const note = try note_of(ev, ran.ok);
+        if (note.len > 0) {
+            const text = try text_of(ev, try get_field(ev, value.table_value(ran.table), "text"));
+            try put_text(ev, ran.table, "text", try std.mem.concat(arena, u8, &.{ text, note }));
+        }
+    }
     if (c.context.coordination) |coordination| {
         if (coordination.test_record) |record| {
             const exit = try get_field(ev, b, "exit");

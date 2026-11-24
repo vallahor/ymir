@@ -53,6 +53,8 @@ workspace: ?trace_module.Workspace = null,
 notes: bool = true,
 /// A result said that its script rewrote existing files whole: once per session.
 rewrite_noted: std.atomic.Value(bool) = .init(false),
+/// An edit or write of the session's scripts passed: the pass piece's state.
+outcome_changed: std.atomic.Value(bool) = .init(false),
 /// The latest request (owned, at most REQUEST_BYTES_MAX) and whether its first search ran;
 /// its finder outlives the tool.
 explore: codemode.Explore = .{},
@@ -323,6 +325,7 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
         .root = tool.root(),
         .notes = tool.notes,
         .rewrite_noted = &tool.rewrite_noted,
+        .outcome_changed = &tool.outcome_changed,
         .session_store = &tool.session_store,
         .explore = &tool.explore,
         .outcome = tool.outcome,
@@ -439,6 +442,7 @@ fn run(
         .root = tool.root(),
         .notes = tool.notes,
         .rewrite_noted = &tool.rewrite_noted,
+        .outcome_changed = &tool.outcome_changed,
         .session_store = &tool.session_store,
         .store_allocator = tool.gpa,
         .kept = if (tool.outcome.contains(.@"resume")) &tool.kept else null,

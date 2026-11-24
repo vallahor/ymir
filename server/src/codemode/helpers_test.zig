@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const catalog_module = @import("catalog.zig");
 const helpers = @import("helpers.zig");
 const file_helpers = @import("file_helpers.zig");
@@ -685,6 +686,67 @@ test "codemode helpers: a tests{} failure lists its stack frames" {
             "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}",
         ) != null,
     );
+}
+
+test "codemode helpers: a tests{} run that passed after an edit or write ends with the pass line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['ok-runner'], format: 'lines'}]}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const checks: checks_config.Config = .{
+        .io = testing.io,
+        .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var changed: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const catalog: catalog_module.Catalog = .{
+        .context = &fake,
+        .vtable = &.{ .list = write_tools, .start = Fake.start, .wait = Fake.wait },
+    };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .checks = checks,
+        .outcome_changed = &changed,
+    };
+    // No change in the session yet: no pass line.
+    const before = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", options);
+    try testing.expectEqualStrings("ok 0 tests", before.text);
+    try testing.expect(!changed.load(.acquire));
+    const pass = "ok 0 tests\nPassed after the last change: no further verification of these " ++
+        "files is needed here.";
+    const after = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "tools.write{path='a.txt', content='x'}; text(tests{})",
+        options,
+    );
+    try testing.expectEqualStrings(pass, after.text[0..pass.len]);
+    // The change is the session's: a later script's passing run gets the line too.
+    const later = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", options);
+    try testing.expectEqualStrings(pass, later.text);
+    // Without the pass piece: no line.
+    var off = options;
+    off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
+    const quiet = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", off);
+    try testing.expectEqualStrings("ok 0 tests", quiet.text);
+}
+
+/// The fake's tools and a write tool.
+const WRITE_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+};
+
+fn write_tools(_: *anyopaque) []const Tool {
+    return &WRITE_TOOLS;
 }
 
 test "codemode helpers: pick keeps the fields of each item" {

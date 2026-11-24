@@ -188,6 +188,9 @@ pub const Options = struct {
     /// Set once a result said that its script rewrote existing files whole: the note comes
     /// once per session. Null: no note.
     rewrite_noted: ?*std.atomic.Value(bool) = null,
+    /// Set once an edit or write of the session's scripts passed: a tests{} or headless{} run
+    /// that passes then gets the pass line. Null: no pass line.
+    outcome_changed: ?*std.atomic.Value(bool) = null,
     /// The session's stored values. Null keeps values only for this script.
     session_store: ?*SessionStore = null,
     /// The session's allocator; required with session_store.
@@ -1261,6 +1264,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         read_page,
         tool_error,
         amend_record,
+        outcome_note,
         runner.catalog_global,
         runner.options.checks,
         runner.options.log_dir,
@@ -1995,6 +1999,9 @@ fn record_nested(
     );
     try runner.revert.after(runner.arena, call.change);
     runner.last_change = call.change;
+    if (target.is_patch() and !result.failed and runner.options.outcome.contains(.pass)) {
+        if (runner.options.outcome_changed) |changed| changed.store(true, .release);
+    }
     if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(call.untimed_from));
     if (call.traced) |i| {
         const t = &runner.trace.?;
@@ -2099,6 +2106,16 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
         .patch = try arena.dupe(u8, kept_patch),
         .patch_omitted = kept_patch.len < call.patch.len,
     });
+}
+
+/// The pass line of a tests{} or headless{} report that passed after an edit or write of the
+/// session (helpers.OutcomeNote).
+fn outcome_note(ev: *Eval, ok: bool) LuaFailure![]const u8 {
+    const runner = runner_of(ev);
+    if (!ok or !runner.options.outcome.contains(.pass)) return "";
+    const changed = runner.options.outcome_changed orelse return "";
+    if (!changed.load(.acquire)) return "";
+    return "\n" ++ outcome_pieces.PASS_LINE;
 }
 
 /// A helper's call in place of the last `replaced` bash calls it made (helpers.Amend); it stops
