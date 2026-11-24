@@ -1236,7 +1236,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         read_file,
         read_page,
         tool_error,
-        call_runner_bash,
+        call_helper_bash,
         amend_record,
         runner.catalog_global,
         runner.options.checks,
@@ -1580,11 +1580,17 @@ fn lua_begin_tool(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
 
 const ToolReturn = enum { value, handle };
 
-fn call_runner_bash(ev: *Eval, bash: Value, args: []const Value) LuaFailure![]const Value {
+fn call_helper_bash(
+    ev: *Eval,
+    bash: Value,
+    args: []const Value,
+    purpose: catalog_module.BashPurpose,
+) LuaFailure![]const Value {
+    assert(purpose != .tool);
     const runner = runner_of(ev);
-    const purpose = runner.bash_purpose;
-    runner.bash_purpose = .test_runner;
-    defer runner.bash_purpose = purpose;
+    const previous = runner.bash_purpose;
+    runner.bash_purpose = purpose;
+    defer runner.bash_purpose = previous;
     return eval.call_value(ev, bash, args);
 }
 
@@ -1741,6 +1747,7 @@ const NestedCall = struct {
     run: u32,
     number: u32,
     traced: ?u32,
+    hide_unchanged_trace: bool,
     change: ?u32,
     untimed_from: i64,
     refused: bool,
@@ -1835,6 +1842,8 @@ fn begin_nested(
         .expect = expect,
         .number = number,
         .traced = traced,
+        .hide_unchanged_trace = target == .builtin and target.builtin == .bash and
+            runner.bash_purpose == .git_query,
         .change = change,
         .untimed_from = untimed_from,
         .refused = runner.gate_refused,
@@ -2032,6 +2041,7 @@ fn record_nested(
     if (call.traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
+        if (call.hide_unchanged_trace) t.hide_unchanged(i);
         // A helper's own calls take no expect of the script: their failure is a failure.
         if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
     }

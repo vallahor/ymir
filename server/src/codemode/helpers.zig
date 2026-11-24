@@ -680,8 +680,13 @@ pub const Amend = *const fn (
 /// names the tool and the call, as for a plain tools.NAME call that failed.
 pub const ToolError = *const fn (ev: *Eval, name: []const u8, text: []const u8) LuaFailure;
 
-/// Calls tools.bash for a test runner, without a hint to use the helper already in use.
-const RunnerBash = *const fn (ev: *Eval, bash: Value, args: []const Value) LuaFailure![]const Value;
+/// Runs a helper's shell command with its origin, not as a direct shell call.
+const HelperBash = *const fn (
+    ev: *Eval,
+    bash: Value,
+    args: []const Value,
+    purpose: catalog_module.BashPurpose,
+) LuaFailure![]const Value;
 
 /// What the native helpers reach: the script's tools table, the catalog's tools, the read of a
 /// file's exact bytes and re.find. One per run, in the run arena; each helper holds it as its
@@ -692,7 +697,7 @@ const Context = struct {
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
-    runner_bash: RunnerBash,
+    helper_bash: HelperBash,
     re_find: Value,
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
     /// the checks.json files again.
@@ -785,7 +790,7 @@ pub fn setup(
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
-    runner_bash: RunnerBash,
+    helper_bash: HelperBash,
     amend: ?Amend,
     with_catalog: bool,
     checks: checks_config.Config,
@@ -802,7 +807,7 @@ pub fn setup(
         .read_file = read_file,
         .read_page = read_page,
         .tool_error = tool_error,
-        .runner_bash = runner_bash,
+        .helper_bash = helper_bash,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
@@ -1316,7 +1321,7 @@ const Call = struct {
         return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
     }
 
-    const ToolMode = enum { plain, structured, test_runner };
+    const ToolMode = enum { plain, structured, test_runner, git_query };
 
     fn call_tool_with(c: Call, tool_name: []const u8, args: Value, mode: ToolMode) LuaFailure!Value {
         const ev = c.ev;
@@ -1336,7 +1341,8 @@ const Call = struct {
         }
         const r = switch (mode) {
             .plain, .structured => try eval.call_value(ev, f, argv[0..count]),
-            .test_runner => try c.context.runner_bash(ev, f, &argv),
+            .test_runner => try c.context.helper_bash(ev, f, &argv, .test_runner),
+            .git_query => try c.context.helper_bash(ev, f, &argv, .git_query),
         };
         return if (r.len > 0) r[0] else NIL;
     }
@@ -6100,7 +6106,7 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const command = try git_command(c, t, names.items.len > 0);
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", command);
-    const r = try c.call_tool("bash", value.table_value(bash_args), true);
+    const r = try c.call_tool_with("bash", value.table_value(bash_args), .git_query);
     const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
     const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
     if (!value.truthy(try get_field(ev, r, "ok"))) {

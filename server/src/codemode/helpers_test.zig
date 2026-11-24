@@ -2258,6 +2258,53 @@ test "codemode helpers: git case 43 reads one private repository through public 
     }
 }
 
+test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -q --allow-empty -m init",
+    );
+    try testing.expect(!init.failed);
+    var workspace: @import("trace.zig").Workspace = .{ .io = testing.io, .root = root };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{ .stop = &stop, .files = workspace.files() };
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    const queries = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(git({})); text(git_data({}).text)",
+        options,
+    );
+    try testing.expect(std.mem.startsWith(u8, queries.text, "main @ "));
+    try testing.expect(std.mem.endsWith(u8, queries.text, "check: clean"));
+    try testing.expect(std.mem.find(u8, queries.text, "\ntrace[") == null);
+    try testing.expectEqual(2, fake.results.items.len);
+
+    const mixed = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(git({}))\ntext(tools.bash({command='printf shell'}, {structured=true}).output)",
+        options,
+    );
+    try testing.expect(std.mem.endsWith(
+        u8,
+        mixed.text,
+        "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,bash,ok,-\n" ++
+            "net: no file changed\nverified: none in this run",
+    ));
+    try testing.expectEqual(4, fake.results.items.len);
+}
+
 test "codemode helpers: git files bounds commit file lists" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});

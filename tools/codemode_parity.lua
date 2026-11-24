@@ -114,7 +114,7 @@ local tree = {}
 local selected = {}
 -- opts: kind ("description" or "cost"), rules (more fake provider rule lines), want (texts each arm's text must hold), child ({ marker, evidence }: a logged
 -- request whose first user message holds marker must hold evidence) and wire ({ [n] = method }: a wire call with
--- the session after call n).
+-- the session after call n). The optional tree replaces the default source files.
 local function add(set, name, code, opts)
   local id = set .. "/" .. name
   local keep = #filters == 0
@@ -128,7 +128,7 @@ local function add(set, name, code, opts)
     assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
     opts = opts or {}
     cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want, child = opts.child,
-      wire = opts.wire, rules = opts.rules, restart = opts.restart, checks = opts.checks }
+      wire = opts.wire, rules = opts.rules, restart = opts.restart, checks = opts.checks, tree = opts.tree }
   end
 end
 local function lines_of(file)
@@ -164,6 +164,13 @@ for name, code in assert(fs.read(BENCH)):gmatch('{ name = "([%w_]+)", code = %[%
 end
 add("harness", "read", 'text(tools.read{path="src/a.go"})')
 add("harness", "read_unknown_field", 'text(tools.read{path="src/a.go", bogus=1})')
+-- Replay the first Zig script from tslog rep 1 on the same files in both arms.
+local tslog_tree = {}
+for _, name in ipairs({ "README.md", "tsconfig.json", "src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/logger.ts" }) do
+  tslog_tree[name] = assert(fs.read(path.join("tools/parity_tslog", name)))
+end
+add("harness", "tslog_read_git", [[for _,p in ipairs({"src/a.ts","src/b.ts","src/c.ts","src/d.ts","src/logger.ts"}) do text(tools.read{path=p}) end; text(tools.ls{path="."}); text(git{})]],
+  { tree = tslog_tree })
 add("harness", "query_runs", 'local r = query{from="runs"}\ntext(r.text)\ntext(tostring(r.count))')
 add("harness", "query_where", 'local r = query{from="runs", where={state="running"}, select={"id","state"}, limit=5}\n' ..
   'text(r.text)\ntext(tostring(r.count))')
@@ -529,7 +536,7 @@ local function run_arm(bin, case, dir)
   end
   guard(nil)
   for _, d in ipairs({ home, state, repo, tmp }) do assert(fs.mkdir(d)) end
-  for name, text in pairs(tree) do
+  for name, text in pairs(case.tree or tree) do
     local file = path.join(repo, name)
     guard(nil, file)
     assert(fs.mkdir(path.dir(file)))
@@ -817,12 +824,10 @@ local function case_43_rows()
   row("w4",66,66); row("w5",67,67)
   for i = 1, 7 do row("c" .. i, 67 + i, 67 + i) end
   row("separator",75,75)
-  row("trace header",76,76,"trace[21]{line,call,outcome,effect:raw}:", "B6:331-336; 12 retained + 9 public calls")
-  -- Four process reads, four repository reads and one commit lookup through public bash.
-  -- The bad directory and unknown commit fail inside pcall. None changes a file.
-  for _, line in ipairs({15,16,17,21,22,23,25,28,29}) do
-    local outcome = (line == 23 or line == 29) and "expected fail" or "ok"
-    row("public call " .. line,77,76,("  %d,bash,%s,-"):format(line, outcome),
+  row("trace header",76,76,"trace[16]{line,call,outcome,effect:raw}:", "B6:331-336; 12 retained + 4 public calls")
+  -- Only the four stack reads add public bash rows. The Git reads leave the tree unchanged.
+  for _, line in ipairs({15,16,17,21}) do
+    row("public call " .. line,77,76,("  %d,bash,ok,-"):format(line),
       "B6:331-336; case 43 script line " .. line)
   end
   for i = 77, 88 do row("retained call R" .. i, i, i) end

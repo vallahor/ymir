@@ -213,6 +213,7 @@ const Op = struct {
     changed: bool = false,
     print: ?PrintId = null,
     tree_changed: bool = false,
+    hidden: bool = false,
 };
 
 /// A file the run changed: its content before the first change.
@@ -406,11 +407,20 @@ fn end(t: *Trace, op: *Op, failed: bool) void {
     op.seq = t.seq;
 }
 
+/// Keep a private read in the trace only when it changed the workspace.
+pub fn hide_unchanged(t: *Trace, index: u32) void {
+    const op = &t.ops.items[index];
+    assert(op.done);
+    assert(!op.verify);
+    if (!op.changed and !op.tree_changed) op.hidden = true;
+}
+
 /// The trace text; "" when nothing was traced.
 pub fn text(t: *Trace, arena: Allocator, ending: Ending) Allocator.Error![]const u8 {
     if (t.ops.items.len == 0) return "";
     var shown: Text = .{ .summary = ending.summary, .why = ending.why, .not_run = ending.not_run };
     try t.make_rows(arena, &shown);
+    if (shown.rows.len == 0 and shown.in_summary == 0) return "";
     var net: std.ArrayList(NetFile) = .empty;
     for (t.files.items) |f| {
         const there, const content = switch (try t.files_io.read(
@@ -472,6 +482,7 @@ fn make_rows(t: *Trace, arena: Allocator, shown: *Text) Allocator.Error!void {
     var of_stmt: std.AutoHashMapUnmanaged(u32, u32) = .empty;
     var tree_lines: std.array_hash_map.Auto(u32, void) = .empty;
     for (t.ops.items) |op| {
+        if (op.hidden) continue;
         const slot = try of_stmt.getOrPut(arena, op.at.stmt);
         if (!slot.found_existing) {
             slot.value_ptr.* = @intCast(accs.items.len);

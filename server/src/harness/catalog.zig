@@ -51,7 +51,7 @@ pub const CallId = enum(u32) { _ };
 
 pub const StartError = error{ OutOfMemory, UnknownTool, TooManyCalls };
 
-pub const BashPurpose = enum(u8) { tool, test_runner };
+pub const BashPurpose = enum(u8) { tool, test_runner, git_query };
 
 pub const StartOptions = struct {
     structured: bool = false,
