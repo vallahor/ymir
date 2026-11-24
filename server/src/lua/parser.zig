@@ -58,6 +58,8 @@ name_break: NameId,
 name_self: NameId,
 /// Streamed parse: the source offset where the last `stream_next` began.
 batch_start: u32,
+/// Streamed parse: a main-block `return` ran as its own batch; only the end may follow.
+after_return: bool,
 /// The end of the last token consumed.
 last_end: u32,
 
@@ -317,6 +319,7 @@ pub fn stream_begin(p: *Parser, source: Lexer.Source, options: Options) Allocato
     try p.begin("", options);
     p.lx.source = source;
     p.batch_start = 0;
+    p.after_return = false;
     p.chunk_open() catch |e| switch (e) {
         error.ParseFailed => return false,
         error.OutOfMemory => return error.OutOfMemory,
@@ -334,7 +337,8 @@ pub const Streamed = enum {
 };
 
 /// Parses up to the next statements that can run. A main-block goto without its label
-/// keeps its statement and the next ones waiting; a `return` waits for the end.
+/// keeps its statement and the next ones waiting. A `return` can run once the token after
+/// it is read; a token other than the end after it is a syntax error of the next step.
 pub fn stream_next(p: *Parser) Allocator.Error!Streamed {
     const step = p.stream_step() catch |e| switch (e) {
         error.ParseFailed => {
@@ -355,11 +359,13 @@ fn stream_step(p: *Parser) Fail!Streamed {
     p.batch_start = p.t.start;
     // Each statement consumes at least one token: bounded by the source.
     while (true) {
-        if (p.block_follow(true)) break;
+        if (p.after_return or p.block_follow(true)) break;
         const is_return = p.t.kind == .kw_return;
         try p.top_statement();
-        if (is_return) break;
-        if (p.gotos.items.len == 0) return .statements;
+        p.after_return = is_return;
+        if (p.gotos.items.len > 0) continue;
+        if (is_return and p.block_follow(true)) break;
+        return .statements;
     }
     try p.chunk_close();
     return .done;

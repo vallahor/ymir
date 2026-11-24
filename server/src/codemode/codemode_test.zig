@@ -1938,6 +1938,28 @@ test "codemode stream on: a syntax error after a statement ran names what ran an
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
 }
 
+test "codemode stream on: a main-block return ends the run; the rest is not run or checked" {
+    var r: Run = .init();
+    defer r.deinit();
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    const args = "{\"code\":\"return 1\\ntext(\\\"x\\\")\"}";
+    stream_in_pieces(tools, "z1", args);
+    const result = tools.run(
+        r.arena.allocator(),
+        .{ .id = "z1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("1", result.text);
+    try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+}
+
 test "codemode stream on: a stop with no effect yet runs the call whole" {
     const cases = [_]struct { code: []const u8, head: []const u8 }{
         // A statement ran with no effect, then a syntax error: the whole run refuses it.
