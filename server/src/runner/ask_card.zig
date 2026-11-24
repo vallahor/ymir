@@ -1218,14 +1218,7 @@ test "secret_grant_scopes: a worker gets no card and the note to ask its supervi
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // A worker's grant has no card, so the offer never reaches `procs`.
-    var procs: Procs = undefined;
-    var grant: GrantCard = .{
-        .gpa = testing.allocator,
-        .io = testing.io,
-        .card = null,
-        .procs = &procs,
-    };
+    var grant: GrantCard = .{ .gpa = testing.allocator, .io = testing.io, .card = null };
     defer grant.deinit();
     const note = "a worker cannot allow it: ask your supervisor (msg); its own call on the path " ++
         "asks the user, and an Allow for this project reaches you";
