@@ -263,6 +263,7 @@ pub const Status = struct {
     row_id: ymui.Id = .none,
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
+    model_known: bool = false,
     model_label: [MODEL_BYTES_MAX]u8 = undefined,
     model_label_len: u8 = 0,
     model_catalog_due: bool = false,
@@ -435,6 +436,7 @@ pub const Status = struct {
         const SourceKey = enum { model, @"x-ymir/state" };
         const source_key = std.meta.stringToEnum(SourceKey, key);
         if (source_key == .model) {
+            status.model_known = true;
             const name = switch (value) {
                 .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
                 else => "",

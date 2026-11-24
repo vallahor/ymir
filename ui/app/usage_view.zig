@@ -31,8 +31,15 @@ pub const Popover = struct {
     }
 };
 
+fn visible(usage: *const ProviderUsage, ctx: *const Context) bool {
+    if (!usage.available()) return false;
+    if (ctx.metrics.unit == .pixel or usage.website() != null) return true;
+    const snapshot = usage.snapshot orelse return false;
+    return snapshot.count != 0;
+}
+
 pub fn width_of(usage: *const ProviderUsage, ctx: *Context) f32 {
-    if (!usage.available()) return 0;
+    if (!visible(usage, ctx)) return 0;
     const gap: f32 = @floatFromInt(ctx.metrics.space(.row_gap));
     if (usage.website() != null) {
         return ctx.text_size(.small, ProviderUsage.WEBSITE_LABEL).width + gap;
@@ -59,7 +66,7 @@ pub fn draw(
     width_max: f32,
 ) Error!void {
     if (!usage.shown and view.card != .none) view.dismiss(usage);
-    if (!usage.available()) return;
+    if (!visible(usage, ctx)) return;
     const pixels = ctx.metrics.unit == .pixel;
     if (!pixels) {
         try compact_rows(usage, ctx, false);
