@@ -7911,7 +7911,24 @@ test "bench request: all instructions and tools equal the capture" {
     try expect_bench_request(.all, @embedFile("testdata/model_request/all.json.txt"));
 }
 
+test "bench request: all chat bytes after instruction and skill discovery" {
+    try expect_model_request(.all, .chat, @embedFile("testdata/model_request/chat_all.json.txt"));
+}
+
+test "bench request: codemode chat bytes after instruction and skill discovery" {
+    const capture = @embedFile("testdata/model_request/chat_codemode.json.txt");
+    try expect_model_request(.codemode, .chat, capture);
+}
+
 fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
+    try expect_model_request(mode, .responses, capture);
+}
+
+fn expect_model_request(
+    mode: tools_module.Mode,
+    wire: descriptor_module.Wire,
+    capture: []const u8,
+) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -7932,8 +7949,11 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .sub_path = "repo/main.lua",
         .data = "local function twice(n) return n + n end\nreturn twice(2)\n",
     });
-    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = if (wire == .chat) try std.fs.path.join(arena, &.{ base, "h" }) else base;
+    if (wire == .chat) try write_chat_request_tree(tmp.dir, io);
     const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const launch = if (wire == .chat) try std.fs.path.join(arena, &.{ root, "src" }) else root;
     const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
     const store_path = try std.fs.path.join(arena, &.{ state, trust.STORE_FILE });
     const checks = try std.fs.path.join(arena, &.{ state, "checks.json" });
@@ -7945,13 +7965,14 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     const before = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(!before.trusted);
     const denied = try tree_loads(arena, io, checks, root, root, home, before);
-    try testing.expectEqual(1, denied.instructions.len);
+    try testing.expectEqual(if (wire == .chat) @as(usize, 2) else 1, denied.instructions.len);
     // The explicit grant that the private bench launcher records with --trust.
     _ = try trust.trust(arena, io, store_path, root, 1);
     const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(answer.trusted);
-    const loads = try tree_loads(arena, io, checks, root, root, home, answer);
-    try testing.expectEqual(2, loads.instructions.len);
+    const loads = try tree_loads(arena, io, checks, root, launch, home, answer);
+    try testing.expectEqual(if (wire == .chat) @as(usize, 4) else 2, loads.instructions.len);
+    const discovered = try skill_catalog.discover(arena, io, launch, home);
 
     var clock: SystemClock = .init(io);
     var stack = settings_layers.empty_stack();
@@ -8000,7 +8021,7 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .session = "s_request",
     });
     defer catalog.deinit();
-    const code_tooling = try catalog.tooling_block(arena, root);
+    const code_tooling = try catalog.tooling_block(arena, launch);
     try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
 
     const fake = @import("../providers/fake.zig");
@@ -8008,8 +8029,11 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         "{\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n" ++
         "event: response.completed\ndata: " ++
         "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-    const replies: []const fake.Reply = &.{.{ .recorded = response }};
-    var provider = try fake.Server.init(io, 0, replies);
+    const reply: fake.Reply = if (wire == .chat)
+        .{ .script = .{ .text = "Done." } }
+    else
+        .{ .recorded = response };
+    var provider = try fake.Server.init(io, 0, &.{reply});
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
@@ -8018,7 +8042,7 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .id = "fixture",
         .base_url = provider.url(&url),
         .auth = .bearer,
-        .wire = .responses,
+        .wire = wire,
     };
     {
         var native: Native = .init(gpa, io, clock.clock(), .{
@@ -8027,10 +8051,11 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
             .model = "m",
             .session = "s_request",
             .parts = .{
-                .cwd = root,
+                .cwd = launch,
                 .project_root = root,
                 .date = "2026-11-24",
                 .instructions = loads.instructions,
+                .skills = try skill_catalog.prompt(arena, discovered),
             },
             .keepwarm = false,
             .tools_mode = tools_mode,
@@ -8039,7 +8064,7 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         native.tools = catalog.tools();
         try native.set_tooling_block(code_tooling);
         const agent = native.agent();
-        try agent.prompt(.{ .text = "Reply with Done." });
+        try agent.prompt(.{ .text = if (wire == .chat) "PARITY-GO" else "Reply with Done." });
         for (0..5000) |_| {
             switch (agent.next() orelse return error.TestUnexpectedResult) {
                 .done => break,
@@ -8053,13 +8078,33 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     try testing.expectEqual(1, provider.bodies.items.len);
     const actual = provider.bodies.items[0];
     const unwrapped = try std.mem.replaceOwned(u8, arena, capture, "\n", "");
-    const expected = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", home);
+    const expected = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", base);
+    if (wire == .chat) return testing.expectEqualStrings(expected, actual);
     const Body = struct { instructions: []const u8 };
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const want = try std.json.parseFromSliceLeaky(Body, arena, expected, options);
     const got = try std.json.parseFromSliceLeaky(Body, arena, actual, options);
     try testing.expectEqualStrings(want.instructions, got.instructions);
     try testing.expectEqualStrings(try request_tools(expected), try request_tools(actual));
+}
+
+const WriteRequestTreeError = std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError;
+
+fn write_chat_request_tree(dir: std.Io.Dir, io: std.Io) WriteRequestTreeError!void {
+    try dir.createDirPath(io, "h/.ymir");
+    try dir.createDirPath(io, "h/repo/.git");
+    try dir.createDirPath(io, "h/repo/src");
+    try dir.createDirPath(io, "h/repo/.agents/skills/probe");
+    try dir.writeFile(io, .{ .sub_path = "h/.ymir/AGENTS.md", .data = "User rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/CLAUDE.md", .data = "Parent rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/AGENTS.md", .data = "Project rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/CLAUDE.md", .data = "Shadowed rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/src/AGENTS.md", .data = "Project rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/src/main.lua", .data = "return 1\n" });
+    try dir.writeFile(io, .{
+        .sub_path = "h/repo/.agents/skills/probe/SKILL.md",
+        .data = "---\nname: probe\ndescription: Check one file.\n---\nCheck the file once.\n",
+    });
 }
 
 fn request_tools(body: []const u8) error{MissingTools}![]const u8 {
