@@ -1436,6 +1436,7 @@ fn worker_turn(
     // An agent wrote the task: a text that only the user may send is refused.
     try line.writer.writeAll("},\"author\":{\"id\":\"" ++ Runner.AGENT_VIA ++
         "\",\"name\":\"\",\"via\":\"" ++ Runner.AGENT_VIA ++ "\"}}}");
+    const failed_before = runner.failed_calls;
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
@@ -1462,6 +1463,9 @@ fn worker_turn(
         else => {},
     };
     try send_calls(runner, &sent, out);
+    // A call that ended in an error is a turn of the run too: the end notice counts it.
+    const failed = runner.failed_calls - failed_before;
+    if (failed > 0) try worker_wire.write_usage(out, .{ .calls = failed });
     const end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
@@ -4009,6 +4013,12 @@ fn test_worker_provider_turn(
     defer arena_state.deinit();
     const line = worker_wire.find_end(arena_state.allocator(), out.written()).?;
     try testing.expectEqual(.failed, line.status);
+    // Each failed request is a turn of the run: one usage line counts them before the end.
+    const failed_calls: u32 = if (case.cause == .quota) 1 else 5;
+    const usage = try arena_state.allocator().print("{{\"type\":\"usage\",\"usage\":{{" ++
+        "\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0," ++
+        "\"calls\":{d}}}}}\n", .{failed_calls});
+    try testing.expectStringStartsWith(out.written(), usage);
     const ended = line.provider_end orelse return error.MissingProviderEnd;
     if (case.cause == .quota) {
         try testing.expectEqual(.quota, ended.class);

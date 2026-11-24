@@ -210,6 +210,9 @@ last_call: protocol.UsageCount = .{
     .calls = 0,
 },
 call_reports: u32 = 0,
+/// The model calls that ended in an error: each retried attempt and each failed turn. The
+/// usage events leave them out; a worker's end notice counts them as turns.
+failed_calls: u32 = 0,
 /// A limit `hold` ended a turn: the next turn asks the limit again before its first call.
 limit_held: bool = false,
 turn_started_ms: i64 = 0,
@@ -1991,11 +1994,17 @@ pub fn step(runner: *Runner) !void {
             .code = "notify",
         }),
         .compaction => |compaction| try runner.publish_compaction(compaction),
-        .retry_start => |retry| try runner.publish_retry(retry),
+        .retry_start => |retry| {
+            runner.failed_calls += 1;
+            try runner.publish_retry(retry);
+        },
         .retry_end => |end| try runner.publish_retry_end(end),
         .failure, .ended => {
             const text = if (output == .failure) output.failure.text else output.ended;
-            if (output == .failure) runner.last_provider_end = output.failure.provider_end;
+            if (output == .failure) {
+                runner.last_provider_end = output.failure.provider_end;
+                runner.failed_calls += 1;
+            }
             runner.last_text.clearRetainingCapacity();
             try runner.last_text.appendSlice(runner.gpa, text);
             if (runner.message_id.items.len == 0) {
