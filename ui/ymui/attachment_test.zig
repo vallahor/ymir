@@ -10,6 +10,7 @@ const gpa = std.testing.allocator;
 
 const Screen = struct {
     result: *attachment.Result,
+    name: []const u8 = "a.txt",
     interactive: bool = false,
     disabled: bool = false,
     state: attachment.State = .done,
@@ -22,7 +23,7 @@ const Screen = struct {
     retryable: bool = true,
 
     pub fn run(screen: Screen, ctx: *context.Context) context.Error!void {
-        screen.result.* = try attachment.attachment(ctx, @src(), "a.txt", .{
+        screen.result.* = try attachment.attachment(ctx, @src(), screen.name, .{
             .tag = "file",
             .size = screen.size,
             .description = screen.description,
@@ -255,8 +256,8 @@ test "ymui attachment: media card centers the header and ends after one caption 
         var result: attachment.Result = .{};
         const screen: Screen = .{
             .result = &result,
+            .name = "color-bands.png",
             .variant = .card,
-            .width = .{ .fixed = 12 * logical.line },
             .size = null,
             .description = "120 × 60 px",
             .preview = PREVIEW,
@@ -268,7 +269,7 @@ test "ymui attachment: media card centers the header and ends after one caption 
         const preview = ctx.box_of(ctx.find_tag("attachment_preview").?).?;
         const remove = ctx.box_of(ctx.find_tag("attachment_remove").?).?;
         const slot = ctx.box_of(ctx.find_tag("attachment_content").?).?;
-        const title = try text_box(frame, "a.txt", .strong, .ui);
+        const title = try text_box(frame, screen.name, .strong, .ui);
         const dimensions = try text_box(frame, "120 × 60 px", .text, .ui);
         const caption = try text_box(frame, "Annotated", .text, .ui);
         const inset = ctx.metrics.gap(.md);
@@ -278,6 +279,7 @@ test "ymui attachment: media card centers the header and ends after one caption 
         try std.testing.expectEqual(inset, right(card) - right(remove));
         try std.testing.expectEqual(inset, bottom(card) - bottom(slot));
         try std.testing.expectEqual(right(preview) + ctx.metrics.gap(.sm), title.x);
+        try std.testing.expectEqual(ctx.metrics.gap(.sm), remove.x - right(title));
         try std.testing.expectEqual(title.x, dimensions.x);
         try std.testing.expectEqual(bottom(title), dimensions.y);
         const details_center = (title.y + bottom(dimensions)) / 2;
@@ -288,7 +290,7 @@ test "ymui attachment: media card centers the header and ends after one caption 
     }
 }
 
-test "ymui attachment: failed card centers the name and badge and shows only Remove" {
+test "ymui attachment: failed card fits the name and shows only Remove" {
     for ([_]f32{ 1, 2 }) |density| {
         const logical: metrics.Metrics = .pixels(.{ .width = 320, .height = 200 }, 1);
         const ctx = try context.Context.create(gpa, .{});
@@ -300,7 +302,7 @@ test "ymui attachment: failed card centers the name and badge and shows only Rem
             .result = &result,
             .variant = .card,
             .state = .failed,
-            .width = .{ .fixed = 9 * logical.line },
+            .name = "notes.txt",
             .size = null,
             .interactive = true,
             .retryable = false,
@@ -310,7 +312,7 @@ test "ymui attachment: failed card centers the name and badge and shows only Rem
         const remove = ctx.box_of(ctx.find_tag("attachment_remove").?).?;
         const badge = ctx.box_of(ctx.find_tag("attachment_failed").?).?;
         const icon = try text_box(frame, command.Icon.file.glyph(), .muted, .ui);
-        const title = try text_box(frame, "a.txt", .strong, .ui);
+        const title = try text_box(frame, screen.name, .strong, .ui);
         const close = try icon_box(frame, .close);
         const inset = ctx.metrics.gap(.md);
         try std.testing.expectEqual(null, ctx.find_tag("attachment_retry"));
@@ -319,7 +321,11 @@ test "ymui attachment: failed card centers the name and badge and shows only Rem
         try std.testing.expectEqual(inset, right(card) - right(remove));
         try std.testing.expectEqual(inset, bottom(card) - bottom(badge));
         try std.testing.expectEqual(ctx.metrics.gap(.sm), badge.y - bottom(remove));
-        try std.testing.expectApproxEqAbs((right(icon) + remove.x) / 2, title.center().x, 0.5);
+        const gap = ctx.metrics.gap(.sm);
+        try std.testing.expectEqual(gap, title.x - right(icon));
+        try std.testing.expectEqual(gap, remove.x - right(title));
+        const width = 2 * inset + icon.width + title.width + remove.width + 2 * gap;
+        try std.testing.expectEqual(width, card.width);
         try std.testing.expectApproxEqAbs(remove.center().y, title.center().y, 0.5);
         try std.testing.expectApproxEqAbs(remove.center().y, icon.center().y, 0.5);
         try std.testing.expectApproxEqAbs(card.center().x, badge.center().x, 0.5);

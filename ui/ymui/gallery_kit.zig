@@ -1742,7 +1742,6 @@ fn image_attachments(kit: *const GalleryKit, ctx: *Context) Error!void {
         .kind = .image,
         .description = "120 × 60 px",
         .variant = .card,
-        .width = .{ .fixed = 12 * ctx.metrics.line },
         .openable = true,
         .removable = true,
         .preview = if (kit.image_source) |source| .{
@@ -1756,7 +1755,6 @@ fn image_attachments(kit: *const GalleryKit, ctx: *Context) Error!void {
         .tag = "failed_attachment",
         .state = .failed,
         .variant = .card,
-        .width = .{ .fixed = 9 * ctx.metrics.line },
         .removable = true,
     });
     _ = try attachments.attachment(ctx, @src(), "recording.wav", .{
