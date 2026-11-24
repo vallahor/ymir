@@ -827,8 +827,8 @@ test "codemode description examples: each published chain runs on the real tools
         },
         .{
             .desc = "tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}",
-            // The C definition row names its function in the enclosing column.
-            .want = &.{"\n  2,def,main,int main(void)\n"},
+            // The C definition row has no enclosing column, as in the reference.
+            .want = &.{"\n  2,def,int main(void)\n"},
         },
         .{
             .code =
