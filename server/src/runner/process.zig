@@ -8139,6 +8139,8 @@ fn test_client_turn(refuse_pin: bool) !void {
             root,
             "--session",
             "s_colour",
+            "--state",
+            state,
         },
         .environ_map = &env,
         .cwd = .{ .path = root },
