@@ -1058,10 +1058,26 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         \\    scout_skip='No files are needed', worktree=true}
         \\return wait{ids={assert(started:match('yw_%x+'))}, seconds=15}
     ;
+    const exe_path = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    // state_flag: a bash call of the session and a script it starts print the state root they
+    // see, before the worker starts.
+    const seen_lua = try arena.print("{s}/seen.lua", .{root});
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = seen_lua,
+        .data = "text(env.get(\"YMIR_STATE_DIR\") or \"unset\")\n",
+    });
+    const seen_bash = try arena.print("{s}/seen-bash", .{root});
+    const seen_script = try arena.print("{s}/seen-script", .{root});
+    const state_script = try arena.print(
+        \\tools.bash{{command=[[printf %s "${{YMIR_STATE_DIR-unset}}" > '{s}'
+        \\'{s}' script '{s}' > '{s}']]}}
+        \\{s}
+    , .{ seen_bash, exe_path, seen_lua, seen_script, script });
     const replies = [_]fake.Reply{
         .{ .script = .{
             .tool = switch (input) {
-                .session_file, .state_flag => script,
+                .session_file => script,
+                .state_flag => state_script,
                 .one_shot => direct_script,
             },
             .tool_name = "codemode",
@@ -1100,7 +1116,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     };
     const env = try std.mem.concat(arena, []const u8, &.{ state_env, base_env, extra_env });
     var starter: @import("runners.zig").ProcessStarter = .{
-        .exe = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+        .exe = exe_path,
         .log_dir = root,
         .state = state,
         .env = env,
@@ -1175,7 +1191,14 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
     const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     try expect_worker_model_stats(arena, stats_path, parent_db, worker_db);
-    // No runner fell back to the home's state root.
+    if (input == .state_flag) {
+        const limit: std.Io.Limit = .limited(4096);
+        const bash_saw = try std.Io.Dir.cwd().readFileAlloc(io, seen_bash, arena, limit);
+        try testing.expectEqualStrings(state, bash_saw);
+        const script_saw = try std.Io.Dir.cwd().readFileAlloc(io, seen_script, arena, limit);
+        try testing.expectEqualStrings(state, std.mem.trimEnd(u8, script_saw, "\n"));
+    }
+    // No runner, and no program a runner started, fell back to the home's state root.
     const home_state = try arena.print("{s}/.ymir", .{home});
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, home_state, .{}));
 }
