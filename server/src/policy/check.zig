@@ -1634,6 +1634,90 @@ test "one check: a floor path deny names the path in the hard-lock text, the row
     }
 }
 
+test "one check: the secrets' names match in any case, with the lower-case form's text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const allow_all = "{\"rules\":[{\"allow\":\"exec *\"},{\"allow\":\"file.write **\"}," ++
+        "{\"allow\":\"file.read **\"}]}";
+    var policy = try Policy.load(testing.allocator, &.{allow_all}, .{
+        .home = "/u/me",
+        .project = "/w/proj",
+        .workspace = "/w/proj",
+    });
+    defer policy.deinit();
+    const a = arena.allocator();
+    const Case = struct { tool: []const u8, lower: []const u8, other: []const u8 };
+    // A case-insensitive volume (the macOS default) opens the other form as the lower one.
+    const cases = [_]Case{
+        .{ .tool = "read", .lower = ".env", .other = ".ENV" },
+        .{ .tool = "read", .lower = ".env.local", .other = ".Env.local" },
+        .{ .tool = "grep", .lower = ".env", .other = ".ENV" },
+        .{ .tool = "ls", .lower = "sub/.env", .other = "sub/.ENV" },
+        .{ .tool = "bash", .lower = "cat .env", .other = "cat .ENV" },
+        .{ .tool = "bash", .lower = "cat .env.local", .other = "cat .Env.local" },
+        .{ .tool = "write", .lower = ".env", .other = ".ENV" },
+        .{ .tool = "read", .lower = "~/.ssh/x", .other = "~/.SSH/x" },
+        .{ .tool = "bash", .lower = "cat ~/.ssh/x", .other = "cat ~/.SSH/x" },
+        .{ .tool = "read", .lower = "~/.aws/credentials", .other = "~/.AWS/credentials" },
+        .{ .tool = "grep", .lower = "~/.aws", .other = "~/.AWS" },
+        .{ .tool = "read", .lower = "~/.ymir/a.env", .other = "~/.ymir/A.ENV" },
+        .{ .tool = "read", .lower = "~/.docker/config.json", .other = "~/.Docker/Config.json" },
+    };
+    for (cases) |case| {
+        var texts: [2][]const u8 = undefined;
+        for ([_][]const u8{ case.lower, case.other }, &texts) |arg, *text| {
+            const args = if (std.mem.eql(u8, case.tool, "bash"))
+                try std.json.Stringify.valueAlloc(a, .{ .command = arg }, .{})
+            else
+                try std.json.Stringify.valueAlloc(a, .{ .path = arg }, .{});
+            const call: Call = .{ .tool = case.tool, .args = args, .id = "c1" };
+            const outcome = try check(a, &policy, call, .main, .{}, .{});
+            errdefer std.debug.print("{s} {s}: \"{s}\"\n", .{ case.tool, arg, outcome.text });
+            try testing.expectEqual(Decision.deny, outcome.decision);
+            text.* = outcome.text;
+        }
+        try testing.expectEqualStrings(texts[0], texts[1]);
+    }
+    // The texts the model gets, as for the lower-case form.
+    const floor = "Blocked by the floor policy: credentials stay out of the agent's reach " ++
+        "(rule \"deny file.read @secrets\").";
+    const Text = struct { tool: []const u8, arg: []const u8, text: []const u8 };
+    const texts = [_]Text{
+        .{ .tool = "read", .arg = ".ENV", .text = floor },
+        .{ .tool = "bash", .arg = "cat .Env.local", .text = floor },
+        .{ .tool = "write", .arg = ".ENV", .text = "Blocked by a hard lock: writes to .env*" },
+        .{ .tool = "read", .arg = "~/.SSH/x", .text = "Blocked by a hard lock: reads ~/.ssh" },
+    };
+    for (texts) |case| {
+        const args = if (std.mem.eql(u8, case.tool, "bash"))
+            try std.json.Stringify.valueAlloc(a, .{ .command = case.arg }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{ .path = case.arg }, .{});
+        const call: Call = .{ .tool = case.tool, .args = args, .id = "c1" };
+        const outcome = try check(a, &policy, call, .main, .{}, .{});
+        try testing.expectEqualStrings(case.text, outcome.text);
+    }
+    // The samples stay free in any case; so do look-alikes.
+    const free = [_]struct { tool: []const u8, arg: []const u8 }{
+        .{ .tool = "read", .arg = ".env.example" },
+        .{ .tool = "read", .arg = ".ENV.EXAMPLE" },
+        .{ .tool = "bash", .arg = "cat .env.example" },
+        .{ .tool = "bash", .arg = "cat .Env.Sample" },
+        .{ .tool = "read", .arg = ".ENVIRONMENT" },
+        .{ .tool = "read", .arg = "~/.SSHX" },
+    };
+    for (free) |case| {
+        const args = if (std.mem.eql(u8, case.tool, "bash"))
+            try std.json.Stringify.valueAlloc(a, .{ .command = case.arg }, .{})
+        else
+            try std.json.Stringify.valueAlloc(a, .{ .path = case.arg }, .{});
+        const call: Call = .{ .tool = case.tool, .args = args };
+        const outcome = try check(a, &policy, call, .main, .{}, .{});
+        errdefer std.debug.print("{s} {s}: \"{s}\"\n", .{ case.tool, case.arg, outcome.text });
+        try testing.expectEqual(Decision.allow, outcome.decision);
+    }
+}
+
 test "one check: a worker's ask is a deny that names the asked action and the rule" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();

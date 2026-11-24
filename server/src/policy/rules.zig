@@ -36,8 +36,10 @@ pub const Rule = struct {
     /// The file kinds: the expanded globs, a range of `Policy.globs`.
     glob_start: u32 = 0,
     glob_count: u32 = 0,
-    /// The file kinds: `.env*` files match too, except the sample files.
-    env_files: bool = false,
+    /// The file kinds, the `@secrets` set: `.env*` files match too, except the sample files,
+    /// and the names match in any case, as the hard locks do: a case-insensitive volume (the
+    /// macOS default) opens `.ENV` as `.env` and `~/.SSH` as `~/.ssh`.
+    secret_names: bool = false,
     /// The word kinds: the pattern's words, a range of `Policy.words`.
     word_start: u32 = 0,
     word_count: u32 = 0,
@@ -143,6 +145,15 @@ pub const Glob = struct {
     }
 
     pub fn match(glob: Glob, path: []const u8) bool {
+        return glob.match_case(.exact, path);
+    }
+
+    /// `match`, with the letters of both in any case.
+    pub fn match_any_case(glob: Glob, path: []const u8) bool {
+        return glob.match_case(.any, path);
+    }
+
+    fn match_case(glob: Glob, comptime case: Case, path: []const u8) bool {
         assert(glob.head <= glob.text.len);
         // `dir/**` covers `dir` itself: the head's last separator may be the path's end.
         const folder = path.len + 1 == glob.head and glob.head < glob.text.len;
@@ -153,12 +164,22 @@ pub const Glob = struct {
         while (at < head) : (at += 1) {
             const a = glob.text[at];
             const b = path[at];
-            if (a != b and !(is_separator(a) and is_separator(b))) return false;
+            if (!same_byte(case, a, b) and !(is_separator(a) and is_separator(b))) return false;
         }
         if (glob.head == glob.text.len) return glob.head == path.len;
-        return glob_match(glob.text, path);
+        return glob_match_case(case, glob.text, path);
     }
 };
+
+/// How a path matcher compares letters.
+const Case = enum { exact, any };
+
+fn same_byte(comptime case: Case, a: u8, b: u8) bool {
+    return switch (case) {
+        .exact => a == b,
+        .any => std.ascii.toLower(a) == std.ascii.toLower(b),
+    };
+}
 
 /// `"exec git push *"` -> exec, `"git push *"`. Null: no kind word, or no pattern.
 pub fn parse_target(text: []const u8) ?Target {
@@ -182,6 +203,10 @@ pub fn write_text(w: *std.Io.Writer, rule: *const Rule) std.Io.Writer.Error!void
 /// `*` is any text (also none); every other byte is itself. The classic one-backtrack loop:
 /// a later star replaces an earlier one, so the work is at most `pattern.len * text.len`.
 pub fn star_match(pattern: []const u8, text: []const u8) bool {
+    return star_match_case(.exact, pattern, text);
+}
+
+fn star_match_case(comptime case: Case, pattern: []const u8, text: []const u8) bool {
     var p: usize = 0;
     var t: usize = 0;
     var star: ?usize = null;
@@ -195,7 +220,7 @@ pub fn star_match(pattern: []const u8, text: []const u8) bool {
             star = p;
             p += 1;
             mark = t;
-        } else if (p < pattern.len and pattern[p] == text[t]) {
+        } else if (p < pattern.len and same_byte(case, pattern[p], text[t])) {
             p += 1;
             t += 1;
         } else if (star) |at| {
@@ -212,12 +237,16 @@ pub fn star_match(pattern: []const u8, text: []const u8) bool {
 
 /// `a|b*|c` against one word.
 pub fn alternatives_match(pattern: []const u8, text: []const u8) bool {
+    return alternatives_match_case(.exact, pattern, text);
+}
+
+fn alternatives_match_case(comptime case: Case, pattern: []const u8, text: []const u8) bool {
     var start: usize = 0;
     var at: usize = 0;
     while (at <= pattern.len) : (at += 1) {
         if (at < pattern.len and pattern[at] != '|') continue;
         assert(start <= at);
-        if (star_match(pattern[start..at], text)) return true;
+        if (star_match_case(case, pattern[start..at], text)) return true;
         start = at + 1;
     }
     return false;
@@ -272,6 +301,10 @@ fn segment_end(text: []const u8, start: usize) usize {
 /// both separate, so one pattern serves Windows paths. One backtrack point, as in
 /// `star_match`, at segment level.
 pub fn glob_match(pattern: []const u8, path: []const u8) bool {
+    return glob_match_case(.exact, pattern, path);
+}
+
+fn glob_match_case(comptime case: Case, pattern: []const u8, path: []const u8) bool {
     var p: usize = 0;
     var s: usize = 0;
     var star_p: ?usize = null;
@@ -292,7 +325,7 @@ pub fn glob_match(pattern: []const u8, path: []const u8) bool {
                 continue;
             }
             const s_end = segment_end(path, s);
-            if (alternatives_match(segment, path[s..s_end])) {
+            if (alternatives_match_case(case, segment, path[s..s_end])) {
                 p = p_end + 1;
                 s = s_end + 1;
                 continue;
@@ -318,15 +351,16 @@ pub fn glob_match(pattern: []const u8, path: []const u8) bool {
     return true;
 }
 
-/// A `.env*` file that is not a sample (`.example`, `.sample`, `.template`, `.dist`).
+/// A `.env*` file that is not a sample (`.example`, `.sample`, `.template`, `.dist`), in any
+/// case.
 pub fn env_file(path: []const u8) bool {
     var start = path.len;
     while (start > 0 and !is_separator(path[start - 1])) start -= 1;
     const name = path[start..];
-    if (!std.mem.startsWith(u8, name, ".env")) return false;
+    if (!std.ascii.startsWithIgnoreCase(name, ".env")) return false;
     if (name.len > 4 and name[4] != '.') return false;
     for ([_][]const u8{ ".example", ".sample", ".template", ".dist" }) |suffix| {
-        if (std.mem.endsWith(u8, name, suffix)) return false;
+        if (std.ascii.endsWithIgnoreCase(name, suffix)) return false;
     }
     return true;
 }
@@ -347,11 +381,15 @@ pub fn rule_match(
     return switch (rule.kind) {
         .exec => exec_match_words(pattern_words, subject),
         .file_read, .file_write => {
-            if (rule.env_files and env_file(target)) return true;
+            if (rule.secret_names and env_file(target)) return true;
             assert(rule.glob_start <= globs.len);
             assert(rule.glob_count <= globs.len - rule.glob_start);
             for (globs[rule.glob_start..][0..rule.glob_count]) |glob| {
-                if (glob.match(target)) return true;
+                const hit = if (rule.secret_names)
+                    glob.match_any_case(target)
+                else
+                    glob.match(target);
+                if (hit) return true;
             }
             return false;
         },
@@ -411,6 +449,10 @@ test "glob head: a literal head rejects early and keeps the result" {
     try testing.expectEqual(@as(u32, 6), Glob.init("/p/a.b").head);
     try testing.expect(Glob.init("/p/a.b").match("/p/a.b"));
     try testing.expect(Glob.init("C:/p/**").match("C:\\p\\x"));
+    // Any case: in the head and past it.
+    try testing.expect(!glob.match("/P/SRC/a/B.ZIG"));
+    try testing.expect(glob.match_any_case("/P/SRC/a/B.ZIG"));
+    try testing.expect(!glob.match_any_case("/P/SRC/a/B.ZIP"));
 }
 
 test "env files: secrets except the samples" {
@@ -419,6 +461,9 @@ test "env files: secrets except the samples" {
     try testing.expect(!env_file("/p/.env.example"));
     try testing.expect(!env_file("/p/.environment"));
     try testing.expect(!env_file("/p/x.env"));
+    try testing.expect(env_file("/p/.ENV"));
+    try testing.expect(env_file("/p/.Env.local"));
+    try testing.expect(!env_file("/p/.ENV.EXAMPLE"));
 }
 
 test "parse target" {
