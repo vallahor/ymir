@@ -269,7 +269,12 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .failed = true,
         },
         .search => if (has(args, "\"query\":\"q\"")) no_hits("q") else no_hits("x"),
-        .lessons => if (has(args, "\"id\":7"))
+        .lessons => if (has(args, "\"since\":\"1.5d\""))
+            .{
+                .text = "lessons: since \"1.5d\": a day (2026-11-01) or an age (7d)",
+                .failed = true,
+            }
+        else if (has(args, "\"id\":7"))
             missing_lesson("7")
         else if (has(args, "\"id\":2"))
             missing_lesson("2")
@@ -285,6 +290,10 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .lesson => if (std.mem.eql(u8, args, "{}")) .{
             .text = "lesson: topic, title, symptom, cause, fix and cites are the fields " ++
                 "(id=N updates one)",
+            .failed = true,
+        } else if (has(args, "\"verified\":true") and !has(args, "\"symptom\":")) .{
+            .text = "lesson: symptom is required (a new lesson: topic, title, symptom, " ++
+                "cause, fix, cites)",
             .failed = true,
         } else .{
             .text = "lesson 3 saved: docs/lessons/t/x.md",

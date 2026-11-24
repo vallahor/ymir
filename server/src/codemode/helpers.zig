@@ -910,6 +910,14 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
     });
 }
 
+/// These helpers pass only known lesson fields to the store and report dropped fields.
+pub fn ignores_unknown(helper: Helper) bool {
+    return switch (helper) {
+        .lessons, .lesson => true,
+        else => false,
+    };
+}
+
 const NamedForm = struct {
     fields: []const []const u8,
     field_text: []const u8,
@@ -971,6 +979,8 @@ fn check_named_form(
     var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
     var taken_count: usize = 0;
     var problems: std.ArrayList([]const u8) = .empty;
+    var ignored: std.ArrayList([]const u8) = .empty;
+    const lenient = ignores_unknown(helper);
     for (unknown[0..unknown_count]) |k| {
         const field = tool_fields.typo_of(k, fields, &.{}, true);
         const given = field.len > 0 and (get(ev, t.u.t, field).kind != .nil or for (
@@ -981,6 +991,8 @@ fn check_named_form(
         if (field.len > 0 and !given) {
             taken[taken_count] = .{ .key = k, .field = field };
             taken_count += 1;
+        } else if (lenient) {
+            try ignored.append(ev.arena, k);
         } else if (field.len > 0) {
             try problems.append(
                 ev.arena,
@@ -1015,26 +1027,41 @@ fn check_named_form(
             .{ @tagName(helper), joined, form.field_text },
         );
     }
-    if (taken_count == 0) return .{ .table = t.u.t };
+    if (taken_count == 0 and ignored.items.len == 0) return .{ .table = t.u.t };
     const copy = try new_table(ev);
     key = NIL;
     while (value.table_next(&ev.o, t.u.t, key)) |next| {
         if (next.k.kind == .nil) break;
         key = next.k;
         const k = value.as_str(&ev.o, next.k);
-        const name_of = for (taken[0..taken_count]) |x| {
-            if (std.mem.eql(u8, x.key, k)) break x.field;
-        } else k;
-        try put(ev, copy, name_of, next.v);
+        for (ignored.items) |field| {
+            if (std.mem.eql(u8, k, field)) break;
+        } else {
+            const name_of = for (taken[0..taken_count]) |x| {
+                if (std.mem.eql(u8, x.key, k)) break x.field;
+            } else k;
+            try put(ev, copy, name_of, next.v);
+        }
     }
     var took: std.ArrayList([]const u8) = .empty;
     for (taken[0..taken_count]) |x| try took.append(
         ev.arena,
         try ev.arena.print("{s} as {s}", .{ x.key, x.field }),
     );
+    const taken_note = if (took.items.len > 0)
+        try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)})
+    else
+        "";
+    if (ignored.items.len == 0) return .{ .table = copy, .note = taken_note };
     return .{
         .table = copy,
-        .note = try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}),
+        .note = try ev.arena.print("{s}{s}(ignored unknown field{s} {s}; fields: {s})", .{
+            taken_note,
+            if (taken_note.len > 0) "\n" else "",
+            if (ignored.items.len > 1) "s" else "",
+            try std.mem.join(ev.arena, ", ", ignored.items),
+            form.field_text,
+        }),
     };
 }
 

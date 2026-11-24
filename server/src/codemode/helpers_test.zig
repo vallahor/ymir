@@ -2715,8 +2715,7 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
         },
         .{
             .source = "return select(2, pcall(lessons, {about='x', zzz=1}))",
-            .text = "lessons: unknown field zzz; fields: about, query, q, text, file, path, " ++
-                "symbol, since, topic, limit, id, full, items",
+            .text = "lessons: not available in this server yet",
         },
         .{
             .source = "return select(2, pcall(lesson, {fix={1, {}}}))",
@@ -2766,6 +2765,18 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
             .source = "return lessons{abuot='x'}",
             .text = "(took abuot as about)\nsent",
             .seen = "lessons {\"about\":\"x\"}",
+        },
+        .{
+            .source = "return lessons{abuot='x', zz=1}",
+            .text = "(took abuot as about)\n(ignored unknown field zz; fields: about, query, " ++
+                "q, text, file, path, symbol, since, topic, limit, id, full, items)\nsent",
+            .seen = "lessons {\"about\":\"x\"}",
+        },
+        .{
+            .source = "return lesson{topic='t', zz=1}",
+            .text = "(ignored unknown field zz; fields: id, topic, title, symptom, problem, " ++
+                "cause, fix, rule, cites, files, paths, body, verified)\nsent",
+            .seen = "lesson {\"topic\":\"t\"}",
         },
         .{
             .source = "return search{qeury='x'}.text",

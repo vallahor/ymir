@@ -815,12 +815,10 @@ local function case_43_rows()
     "B9:375-379; search fields R47")
   row("q4",50,50); row("q5",51,53); row("q6",54,54)
   for i = 1, 5 do row("l" .. i, 54 + i, 54 + i) end
-  row("l6",60,60,"l6 false string lessons: unknown field zzz; fields: about, query, q, text, file, path, symbol, since, topic, limit, id, full, items",
-    "B9:360-361,375-379; lessons fields R61")
+  row("l6",60,60)
   row("l7",61,62,"l7 true string (took abuot as about)\nno lesson about x", "B9:367-374; B6:341-343")
   row("w1",63,63); row("w2",64,64)
-  row("w3",65,65,"w3 false string lesson: unknown field zz; fields: id, topic, title, symptom, problem, cause, fix, rule, cites, files, paths, body, verified",
-    "B9:360-361,375-379; lesson fields R66")
+  row("w3",65,65)
   row("w4",66,66); row("w5",67,67)
   for i = 1, 7 do row("c" .. i, 67 + i, 67 + i) end
   row("separator",75,75)
