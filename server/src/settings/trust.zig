@@ -136,7 +136,7 @@ pub fn check(
         error.FileNotFound => return .{ .trusted = false, .root = root },
         else => return .{ .trusted = false, .root = root, .failure = .store_unreadable },
     };
-    return stored(arena, store_path, root) catch |err| switch (err) {
+    return stored(arena, io, store_path, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Unsafe => return .{ .trusted = false, .root = root, .failure = .store_unsafe },
         else => return .{ .trusted = false, .root = root, .failure = .store_unreadable },
@@ -227,16 +227,33 @@ pub fn shared_hosts(
     return hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
 }
 
+/// An immutable SQLite connection ignores the WAL. Do not grant from that view if it
+/// could predate a revocation or an unfinished rollback. Never open or change a side file.
+fn checkpointed(io: std.Io, path: []const u8) bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
+        const file = std.mem.print(&buffer, "{s}{s}", .{ path, suffix }) catch return false;
+        const stat = std.Io.Dir.cwd().statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return false,
+        };
+        if (stat.kind != .file or stat.size != 0) return false;
+    }
+    return true;
+}
+
 /// The store's answer for `root`, with its accepted hosts.
 fn stored(
     arena: std.mem.Allocator,
+    io: std.Io,
     store_path: []const u8,
     root: []const u8,
 ) (private.OpenError || error{OutOfMemory})!Answer {
     assert(root.len > 0);
     const path_z = try arena.dupeSentinel(u8, store_path, 0);
-    var refusal: store.Refusal = .{};
-    var db = try private.open_consent(.trust, path_z, &refusal);
+    try private.check_existing(path_z);
+    if (!checkpointed(io, path_z)) return error.Busy;
+    var db = try @import("../store/sqlite.zig").Db.open_checkpoint(arena, path_z);
     defer db.close();
     var statement = try db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1");
     defer statement.finalize();
@@ -249,6 +266,7 @@ fn stored(
     while (hosts.items.len < layers.SHARED_HOSTS_MAX and try rows.step()) {
         try hosts.append(arena, try arena.dupe(u8, rows.column_text(0)));
     }
+    if (!checkpointed(io, path_z)) return error.Busy;
     return .{ .trusted = true, .root = root, .hosts = hosts.items };
 }
 
@@ -256,6 +274,7 @@ fn stored(
 /// trust here, and a legacy record grants no shared network hosts.
 pub fn reference_consent(
     arena: std.mem.Allocator,
+    io: std.Io,
     home: []const u8,
     root: []const u8,
 ) error{OutOfMemory}!bool {
@@ -264,14 +283,15 @@ pub fn reference_consent(
     const path = try std.fs.path.joinZ(arena, &.{ dir, STORE_FILE });
     private.check_existing(path) catch return false;
     const sqlite = @import("../store/sqlite.zig");
-    var db = sqlite.Db.open(path, .read_only) catch return false;
+    if (!checkpointed(io, path)) return false;
+    var db = sqlite.Db.open_checkpoint(arena, path) catch return false;
     defer db.close();
     if ((db.user_version() catch return false) != 0) return false;
     var row = db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1 AND how = 'user'") catch
         return false;
     defer row.finalize();
     row.bind_text(1, root) catch return false;
-    return row.step() catch false;
+    return (row.step() catch false) and checkpointed(io, path);
 }
 
 /// `root` is one of the roots of `list` (an `ENV` value), at most `ENV_ROOTS_MAX` read.
@@ -598,7 +618,7 @@ test "workspace trust: a private reference store grants only explicit user conse
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
     const path = try std.fs.path.joinZ(arena, &.{ fixture.base, ".ymir", STORE_FILE });
     const root = try fixture.path(arena, "repo");
-    try testing.expect(!(try reference_consent(arena, fixture.base, root)));
+    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, root)));
     try private.ensure_private(path);
     var db = try @import("../store/sqlite.zig").Db.open(path, .read_write);
     defer db.close();
@@ -608,10 +628,19 @@ test "workspace trust: a private reference store grants only explicit user conse
     defer row.finalize();
     try row.bind_text(1, root);
     try testing.expect(!(try row.step()));
-    try testing.expect(!(try reference_consent(arena, fixture.base, root)));
+    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, root)));
     try db.exec("UPDATE trusted_root SET how = 'user'");
-    try testing.expect(try reference_consent(arena, fixture.base, root));
-    try testing.expect(!(try reference_consent(arena, fixture.base, fixture.base)));
+    try testing.expect(try reference_consent(arena, testing.io, fixture.base, root));
+    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, fixture.base)));
+    try db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
+    try db.exec("DELETE FROM trusted_root");
+    const wal = try arena.print("{s}-wal", .{path});
+    const cwd = std.Io.Dir.cwd();
+    const before = try cwd.readFileAlloc(testing.io, wal, arena, .limited(1024 * 1024));
+    try testing.expect(before.len > 0);
+    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, root)));
+    const after = try cwd.readFileAlloc(testing.io, wal, arena, .limited(1024 * 1024));
+    try testing.expectEqualSlices(u8, before, after);
 }
 
 test "workspace trust: no known-before rule: a project.db older than the store trusts nothing" {

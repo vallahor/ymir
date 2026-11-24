@@ -3650,7 +3650,7 @@ fn workspace_trust_of(
         const legacy_here = answer.failure == .store_unreadable and
             paths.equal(.native, layout.root, home_state);
         if (answer.failure == null or legacy_here) {
-            if (try trust.reference_consent(arena, home, answer.root)) {
+            if (try trust.reference_consent(arena, io, home, answer.root)) {
                 return .{ .trusted = true, .root = answer.root };
             }
         }
