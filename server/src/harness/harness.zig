@@ -11,6 +11,7 @@ const files = @import("files.zig");
 const confine = @import("../search/confine.zig");
 const LibraryRoots = @import("library_roots.zig");
 const bash = @import("bash.zig");
+const cap = @import("cap.zig");
 const outcome = @import("outcome.zig");
 const Procs = @import("procs.zig");
 const ChangedFiles = @import("changed_files.zig");
@@ -41,6 +42,9 @@ shell: shell_hints.Shell = .{},
 checks: checks_config.Config = .{},
 /// The backends of grep and find: the walk alone until `search.configure`.
 search: Searcher,
+/// The hidden-path grant and the ask_user{} state for a refused bash command's lines. Set
+/// after `init`.
+sandbox_lines: bash.SandboxLines = .{},
 
 /// The most catalog calls open at once.
 pub const CALLS_MAX: u32 = 32;
@@ -201,6 +205,7 @@ fn run_prepared(
             });
         }
     }
+    scoped.spill = &harness.spill;
     const context = &scoped;
     const search: files.Search = .{
         .searcher = if (scoped.library_root == null) &harness.search else null,
@@ -226,6 +231,7 @@ fn run_prepared(
             structured,
             stop,
             presentation,
+            if (options.bash_purpose == .tool) harness.sandbox_lines else null,
             &harness.changed,
             .{ .io = harness.context.io, .config = harness.checks },
         ),
@@ -238,6 +244,19 @@ fn run_prepared(
         if (!result.failed) if (args.string("command")) |command|
             try harness.library_roots.learn_command(arena, command, result.text);
         if (options.bash_purpose == .tool) result.nav = try harness.bash_hint(arena, args, result.failed);
+    }
+    // A script's grep, find or ls past the cap keeps its head and ends with the cut marker,
+    // which names the spill file with the whole text. A read keeps its own limits.
+    switch (kind) {
+        .grep, .find, .ls => if (presentation == .script) {
+            const size: cap.Size = .of_text(result.text);
+            if (size.over()) {
+                const path = try harness.spill.write(arena, @tagName(kind), result.text) orelse "";
+                const cut = (try cap.script_cut(arena, result.text, size, path)).?;
+                result.text = try std.mem.concat(arena, u8, &.{ cut.kept, cut.mark });
+            }
+        },
+        .read, .write, .edit, .bash => {},
     }
     return dispatch.with_problems(arena, result);
 }

@@ -14,6 +14,7 @@ const bash_module = @import("bash.zig");
 const agent_tools = @import("agent_tools.zig");
 const tools_module = @import("../agent/tools.zig");
 const guard = @import("../sandbox/guard.zig");
+const Profile = @import("../sandbox/profile.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
 const languages = @import("../settings/languages.zig");
@@ -979,7 +980,9 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
         \\{"command":"echo hi"}
     }, &fixture.no_stop);
     try testing.expect(!echo.is_error);
-    try testing.expectEqualStrings("hi\n", echo.text);
+    // A direct call ends with the exit trailer.
+    try testing.expectStringStartsWith(echo.text, "hi\n[exit 0 · ");
+    try testing.expectStringEndsWith(echo.text, " ms]\n");
     // A direct write and edit give their details with the patch; a read gives none.
     const wrote = tools.run(arena, .{ .id = "4", .name = "write", .args_json =
         \\{"path":"p.txt","content":"a\nb\n"}
@@ -1018,6 +1021,143 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     const stopped = tools.run(arena, .{ .id = "3", .name = "ls", .args_json = "{}" }, &stop);
     try testing.expect(stopped.is_error);
     try testing.expectEqualStrings(tools_module.INTERRUPTED, stopped.text);
+}
+
+test "harness agent tools: a wide grep gives the hit map as a tool and as a codemode text call" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const folder = try std.fs.path.join(arena, &.{ fixture.root, "w" });
+    try Io.Dir.cwd().createDirPath(io, folder);
+    var body: std.ArrayList(u8) = .empty;
+    for (0..30) |_| try body.appendSlice(arena, "hit\nzap\n");
+    for ([_][]const u8{ "a.txt", "b.txt" }) |name| try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try std.fs.path.join(arena, &.{ folder, name }),
+        .data = body.items,
+    });
+    const args = "{\"pattern\":\"hit|zap|qux\",\"path\":\"w\"}";
+    const head = "[hit map: the first 100 of 120 hit lines (limit) in 2 files, more than 40: " ++
+        "per file its hits, each enclosing definition with its lines and hit lines, the first 3 " ++
+        "hits. Every hit line: ";
+    const tool = agent_tools.of(&fixture.harness).run(
+        arena,
+        .{ .id = "1", .name = "grep", .args_json = args },
+        &fixture.no_stop,
+    );
+    const text = fixture.harness.run(arena, .grep, args, false, &fixture.no_stop, .script);
+    for ([_][]const u8{ tool.text, text.text }) |got| {
+        try testing.expectStringStartsWith(got, head);
+        const tail = "(read or grep it), or narrow the pattern or path]\n" ++
+            "w/a.txt: 60 hits\n  (no definition): ";
+        try testing.expect(std.mem.find(u8, got, tail) != null);
+        try testing.expect(std.mem.endsWith(u8, got, "w/b.txt: 40 hits\n  (no definition): " ++
+            "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 " ++
+            "31 32 33 34 35 36 37 38 39 40\n  1: hit\n  2: zap\n  3: hit\n"));
+    }
+    const structured = fixture.harness.run(arena, .grep, args, true, &fixture.no_stop, .script);
+    try testing.expect(std.mem.find(u8, structured.text, "[hit map") == null);
+}
+
+/// The user's answer to a hidden path's grant: allowed, as the runner's card line says it.
+const Granted = struct {
+    asked: []const u8 = "",
+    fn line(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+        _: []const u8,
+    ) error{OutOfMemory}![]const u8 {
+        const granted: *Granted = @ptrCast(@alignCast(context));
+        granted.asked = try arena.dupe(u8, path);
+        return arena.print(
+            "ymir: the user allowed {s}; the next bash command can read it: run the " ++
+                "command again.\n",
+            .{path},
+        );
+    }
+};
+
+test "harness agent tools: a refused bash shows the sandbox hint and the path lines" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    if (!seatbelt.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "s3cret" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const secret = try std.fs.path.join(arena, &.{ base, "secret.txt" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{root},
+        .home = home,
+        .hide = &.{.{ .path = secret, .tree = false }},
+        .net = .{ .mode = .off },
+    });
+    var system: SystemClock = .init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = system.clock(),
+        .guard = seatbelt,
+        .profiles = try arena.dupe(?Profile, &.{profile}),
+        .root = root,
+        .env = try arena.dupe([]const u8, &.{
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            try arena.print("HOME={s}", .{home}),
+        }),
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var granted: Granted = .{};
+    harness.sandbox_lines = .{
+        .grant = .{ .context = &granted, .line_fn = Granted.line },
+        .ask_user = true,
+    };
+    const tools = agent_tools.of(&harness);
+    var no_stop: std.atomic.Value(bool) = .init(false);
+    // A write outside the writable trees: the hint, then the line that names the trees.
+    const outside = tools.run(arena, .{ .id = "1", .name = "bash", .args_json =
+        \\{"command":"touch ../out.txt"}
+    }, &no_stop);
+    try testing.expect(outside.is_error);
+    const outside_lines = try std.mem.concat(arena, u8, &.{
+        guard.HINT,
+        try arena.print("ymir: the sandbox refused a write to {s}/out.txt: it is outside the " ++
+            "writable trees ({s}, the temp dir and tool caches).\n", .{ base, root }),
+    });
+    try testing.expect(std.mem.find(u8, outside.text, outside_lines) != null);
+    // A hidden file: the hint, then the grant's answer for that exact path.
+    const hidden = tools.run(arena, .{
+        .id = "2",
+        .name = "bash",
+        .args_json = try arena.print("{{\"command\":\"cat {s}\"}}", .{secret}),
+    }, &no_stop);
+    try testing.expect(hidden.is_error);
+    try testing.expectEqualStrings(secret, granted.asked);
+    const hidden_lines = try std.mem.concat(arena, u8, &.{
+        guard.HINT,
+        try arena.print("ymir: the user allowed {s}; the next bash command can read it: run " ++
+            "the command again.\n", .{secret}),
+    });
+    try testing.expect(std.mem.find(u8, hidden.text, hidden_lines) != null);
+    // A passing command gets no hint.
+    const passed = tools.run(arena, .{ .id = "3", .name = "bash", .args_json =
+        \\{"command":"echo ok"}
+    }, &no_stop);
+    try testing.expectStringStartsWith(passed.text, "ok\n[exit 0 · ");
+    try testing.expect(std.mem.find(u8, passed.text, guard.HINT) == null);
 }
 
 test "harness check: each state that is not a normal end has its exact report" {
@@ -1132,4 +1272,59 @@ test "harness check: a full disk on a small RAM volume is a machine problem" {
         "machine problem: disk full (no space left on device)",
         full.report,
     );
+}
+
+test "harness: a script's grep, find or ls past the cap ends with the cut marker" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const folder = try std.fs.path.join(arena, &.{ fixture.root, "many" });
+    try Io.Dir.cwd().createDirPath(io, folder);
+    for (0..2100) |index| {
+        // Long names: find lists a folder's names on one line, so its text passes the bytes.
+        const name = try arena.print("f{d:0>4}-a-long-name-for-the-byte-cap.txt", .{index});
+        try Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ folder, name }),
+            .data = "hit\n",
+        });
+    }
+    const stop = &fixture.no_stop;
+    const calls = [_]struct { kind: @import("catalog.zig").Kind, args: []const u8 }{
+        .{ .kind = .grep, .args = "{\"pattern\":\"hit\",\"path\":\"many\",\"limit\":5000}" },
+        .{ .kind = .find, .args = "{\"pattern\":\"many/*.txt\",\"limit\":5000}" },
+        .{ .kind = .ls, .args = "{\"path\":\"many\",\"limit\":5000}" },
+    };
+    const mark = "[ymir: output cut here; this text is incomplete: ";
+    for (calls) |call| {
+        const got = fixture.harness.run(arena, call.kind, call.args, false, stop, .script);
+        try testing.expect(!got.failed);
+        try testing.expect(std.mem.endsWith(u8, got.text, "; read that file, not this text]\n"));
+        const at = std.mem.find(u8, got.text, mark) orelse return error.TestUnexpectedResult;
+        try testing.expect(at > 0 and got.text[at - 1] == '\n');
+        try testing.expectEqual(1, std.mem.count(u8, got.text, mark));
+        try testing.expect(std.mem.find(u8, got.text[at..], " bytes, lines 1–") != null);
+        // The spill file holds the whole text; the kept head is its start.
+        const from = (std.mem.find(u8, got.text[at..], "whole output: ") orelse
+            return error.TestUnexpectedResult) + at + "whole output: ".len;
+        const to = std.mem.find(u8, got.text[from..], "; read that file") orelse
+            return error.TestUnexpectedResult;
+        const whole = try Io.Dir.cwd().readFileAlloc(
+            io,
+            got.text[from..][0..to],
+            arena,
+            .limited(1 << 20),
+        );
+        try testing.expect(whole.len > at);
+        // A head cut inside a line gets a line end of its own.
+        try testing.expect(std.mem.startsWith(u8, whole, got.text[0 .. at - 1]));
+        // A direct call is not cut here.
+        const direct = fixture.harness.run(arena, call.kind, call.args, false, stop, .direct);
+        try testing.expect(std.mem.find(u8, direct.text, mark) == null);
+    }
+    // A text within the cap stays whole.
+    const small_args = "{\"path\":\"many\",\"limit\":3}";
+    const small = fixture.harness.run(arena, .ls, small_args, false, stop, .script);
+    try testing.expect(std.mem.find(u8, small.text, mark) == null);
 }

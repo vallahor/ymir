@@ -12,6 +12,7 @@ const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const Spill = @import("spill.zig").Spill;
 const Procs = @import("procs.zig");
+const guard = @import("../sandbox/guard.zig");
 const bash_facts = @import("bash_facts.zig");
 const ChangedFiles = @import("changed_files.zig");
 const bash_known = @import("bash_known.zig");
@@ -463,6 +464,50 @@ fn ended_in(cwd: []const u8, base: []const u8) ?[]const u8 {
     return cwd;
 }
 
+/// What a model's bash command needs for its sandbox lines.
+pub const SandboxLines = struct {
+    /// The user's answer for a hidden path a refused command names; null: none.
+    grant: ?guard.SecretGrant = null,
+    /// The run has ask_user{} (a user card): only then the line names it.
+    ask_user: bool = false,
+};
+
+/// The sandbox lines of a finished foreground command, as the stderr part gets them: the hint
+/// with the refused path or hidden path line when the sandbox refused it, then the change of
+/// the sandbox since the last command.
+fn sandbox_notice(
+    arena: std.mem.Allocator,
+    shells: *const Procs,
+    finished: Procs.Finished,
+    command: []const u8,
+    lines: SandboxLines,
+) error{OutOfMemory}![]const u8 {
+    var text: []const u8 = "";
+    if (finished.sandbox) |index| if (shells.profiles[index]) |*profile| {
+        const out = finished.output;
+        const err = finished.err.output;
+        if (guard.hint(true, finished.end.success(), out, err)) |hint| {
+            const cwd = if (finished.cwd.len > 0) finished.cwd else shells.root;
+            var line = try guard.refused_line(arena, shells.io, profile, cwd, out, err);
+            if (line.len == 0) line = try guard.secret_line(
+                arena,
+                profile,
+                lines.grant,
+                lines.ask_user,
+                command,
+                out,
+                err,
+            );
+            text = try std.mem.concat(arena, u8, &.{ hint, line });
+        }
+    };
+    if (finished.change) |change| text = try std.mem.concat(arena, u8, &.{
+        text,
+        try guard.change_line(arena, change.on, change.net, change.old),
+    });
+    return text;
+}
+
 fn missing_capabilities(arena: std.mem.Allocator, finished: Procs.Finished) error{
     OutOfMemory,
 }!Result {
@@ -473,17 +518,20 @@ fn missing_capabilities(arena: std.mem.Allocator, finished: Procs.Finished) erro
     );
 }
 
-/// The preview with the process-wide notice about the outer sandbox as the end of stderr.
-fn with_notice(arena: std.mem.Allocator, preview: Preview, finished: Procs.Finished) error{
-    OutOfMemory,
-}!Preview {
-    if (!finished.inherited_sandbox) return preview;
+/// The preview with the sandbox lines (`notice`) and the process-wide notice about the outer
+/// sandbox as the end of stderr.
+fn with_notice(
+    arena: std.mem.Allocator,
+    preview: Preview,
+    finished: Procs.Finished,
+    notice: []const u8,
+) error{OutOfMemory}!Preview {
+    const inherited = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
+    if (notice.len + inherited.len == 0) return preview;
     var shown = preview;
     const separator = if (finished.err.total > 0) "" else if (shown.text.len == 0 or
         std.mem.endsWith(u8, shown.text, "\n")) "[stderr]\n" else "\n[stderr]\n";
-    shown.text = try std.mem.concat(arena, u8, &.{
-        shown.text, separator, INHERITED_SANDBOX_NOTICE,
-    });
+    shown.text = try std.mem.concat(arena, u8, &.{ shown.text, separator, notice, inherited });
     return shown;
 }
 
@@ -563,6 +611,7 @@ fn command_end(
     changed: []const []const u8,
     known: ?bash_known.Context,
     stack: []const u8,
+    notice: []const u8,
 ) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
@@ -579,8 +628,9 @@ fn command_end(
         finished,
         relative_base,
     );
-    const shown = try with_notice(arena, preview, finished);
-    const no_output = preview.text.len == 0 and !finished.inherited_sandbox;
+    const shown = try with_notice(arena, preview, finished, notice);
+    // The sandbox lines and the outer sandbox's notice are a part of stderr: output.
+    const no_output = shown.text.len == 0;
     var facts = facts_of(finished, limit, base, no_output);
     // The notice about the outer sandbox is a part of stderr.
     const stderr = if (finished.inherited_sandbox)
@@ -795,6 +845,7 @@ pub fn run(
     structured: bool,
     stop: *const std.atomic.Value(bool),
     presentation: Presentation,
+    lines: ?SandboxLines,
     changed: *ChangedFiles,
     known: bash_known.Context,
 ) error{OutOfMemory}!Result {
@@ -826,6 +877,7 @@ pub fn run(
         .timeout_ns = @intFromFloat(job_limit_s * std.time.ns_per_s),
         .job = background,
         .streams = if (background) .merged else .split,
+        .track_sandbox = lines != null and !background,
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Busy => files.fail(arena, "bash is busy: too many shells and jobs run", .{}),
@@ -845,6 +897,10 @@ pub fn run(
     const stack = try wait_foreground(arena, shells, id, stop, limit, changed.io) orelse
         return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
+    const notice = if (lines) |model|
+        try sandbox_notice(arena, shells, finished, command, model)
+    else
+        "";
     const changed_files = if (repository) |root|
         try changed.since(arena, root, started)
     else
@@ -862,6 +918,7 @@ pub fn run(
         changed_files,
         known,
         stack,
+        notice,
     );
 }
 
@@ -921,6 +978,7 @@ pub fn user_end(
             .direct,
             &.{},
             null,
+            "",
             "",
         );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;

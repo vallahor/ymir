@@ -338,7 +338,8 @@ fn parse_query(
 ) (QueryError || Allocator.Error)!void {
     if (x != .object) return error.NotObject;
     var op_name: []const u8 = "";
-    var text_given: ?[]const u8 = null;
+    // The literal aliases of a search pattern, checked in this order.
+    var aliases: [2]?[]const u8 = .{ null, null };
     var offset: ?JsonValue = null;
     var limit: ?JsonValue = null;
     q.* = .{ .id = "", .op = .orient };
@@ -359,12 +360,8 @@ fn parse_query(
                     .symbol => q.symbol = s,
                     .pattern => q.pattern = s,
                     .from => q.from = s,
-                    .text, .query => {
-                        if (text_given) |old| {
-                            if (!std.mem.eql(u8, old, s)) return error.ConflictingSelector;
-                        }
-                        text_given = s;
-                    },
+                    .text => aliases[0] = s,
+                    .query => aliases[1] = s,
                     else => unreachable,
                 }
             },
@@ -398,15 +395,20 @@ fn parse_query(
         }
     }
     if (q.id.len == 0) return error.MissingId;
-    q.op = OPS.get(op_name) orelse {
-        diagnostics.name = op_name;
-        return error.UnknownOp;
-    };
-    if (text_given) |t| {
-        if (q.op != .occurrences) return error.TextNotOccurrences;
+    const op = OPS.get(op_name);
+    for (aliases, [_][]const u8{ "text", "query" }) |alias, name| {
+        const t = alias orelse continue;
+        if (op != .occurrences) {
+            diagnostics.name = name;
+            return error.TextNotOccurrences;
+        }
         if (q.pattern.len > 0 and !std.mem.eql(u8, q.pattern, t)) return error.ConflictingSelector;
         q.pattern = t;
     }
+    q.op = op orelse {
+        diagnostics.name = op_name;
+        return error.UnknownOp;
+    };
     const has_target = q.target.path.len > 0 or q.target.name.len > 0 or q.target.first > 0;
     if (q.op == .occurrences and
         (q.symbol.len > 0 or (has_target and q.from.len == 0))) return error.SearchTarget;
@@ -505,8 +507,10 @@ fn describe_query(
                 "(search; text/pattern literal), references, definition",
             .{diagnostics.name},
         ),
-        error.TextNotOccurrences => "text and query are only supported for search/occurrences; " ++
-            "use " ++ literal,
+        error.TextNotOccurrences => arena.print(
+            "{s} is only supported for search/occurrences; use {s}",
+            .{ diagnostics.name, literal },
+        ),
         error.SearchTarget => "literal search does not accept symbol/target; use " ++ literal ++
             ", or symbols with symbol and a dependent body query",
         error.PatternOp => "pattern is supported only for files and occurrences",
@@ -515,8 +519,9 @@ fn describe_query(
         error.DuplicateId => "duplicate query id",
         error.FromUnknown => arena.print(
             "from=\"{s}\" names no earlier query in this call: from takes the id of a query " ++
-                "listed before it in the same queries; repeat an earlier result's query in this " ++
-                "call",
+                "listed before it in the same queries; for an earlier result use " ++
+                "expand={{result_id=...,targets={{...}},op=\"body\"}} or repeat its query in " ++
+                "this call",
             .{diagnostics.name},
         ),
         error.BadOffsetLimit => "invalid query offset/limit",
