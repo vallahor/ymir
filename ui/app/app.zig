@@ -170,6 +170,7 @@ pub const App = struct {
     crumb_menu: crumb_menu_file.Menu = .{},
     workers: worker_tabs.Tabs = .{},
     worker_profiles: @import("WorkerProfiles.zig"),
+    terminals: @import("TerminalTabs.zig") = .{},
     storage_page: @import("StoragePage.zig") = .{},
     workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
@@ -259,6 +260,7 @@ pub const App = struct {
         app.pulls.deinit();
         app.settings_window.deinit(app.gpa);
         app.worker_profiles.deinit();
+        app.terminals.deinit(app.gpa);
         app.window_themes.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
@@ -918,6 +920,10 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
+        if (app.diff.terminal_requested) {
+            app.diff.terminal_requested = false;
+            app.show_terminal(ctx, .new);
+        }
         app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
@@ -1037,6 +1043,16 @@ pub const App = struct {
             app.skills_dismiss(ctx, false);
         }
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
+        if (card_row == null and !grammars_shown and !image_menu and !app.palette.shown and
+            !app.files.finder_shown and !app.skills.shown and app.diff.launcher == .closed)
+        {
+            app.terminal_shortcut(ctx);
+            if (app.focus == .diff_view and app.terminals.selected != null and
+                app.panels.shown(.right) and !app.composer.image_preview.shown)
+            {
+                try app.terminals.input(ctx, app.gpa);
+            }
+        }
         if (worker_view) {
             try app.take_keys(ctx);
         } else if (card_row) |row| {
@@ -1223,12 +1239,15 @@ pub const App = struct {
             const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
                 try app.composer.image_preview.draw(ctx, cards.right);
                 break :image .none;
-            } else switch (app.diff.surface) {
+            } else if (app.terminals.selected != null)
+                try app.draw_terminal(ctx)
+            else switch (app.diff.surface) {
                 .diff => diff: {
                     app.files.owner = null;
                     break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
                         .width = cards.right,
                         .code_font = app.code_font,
+                        .terminals = &app.terminals,
                     });
                 },
                 .files => files: {
@@ -1244,6 +1263,7 @@ pub const App = struct {
                         .of(frame_metrics),
                         app.panel_maxed,
                         &app.files,
+                        &app.terminals,
                     );
                     try app.files.draw(ctx, cards.right, .{
                         .session = app.files_session(),
@@ -1268,6 +1288,11 @@ pub const App = struct {
                 .close => app.toggle_side(.right),
                 .maximize => app.panel_maxed = true,
                 .restore => app.panel_maxed = false,
+                .focus_terminal => app.focus_terminal(ctx),
+                .close_terminal => |id| {
+                    app.terminals.close(app.gpa, id);
+                    if (app.terminals.selected != null) app.focus_terminal(ctx);
+                },
                 .add_selection => try app.add_diff_selection(ctx),
                 .open_file => |file| {
                     if (app.files.open(.{ .path = app.diff.path(@backingInt(file)) })) {
@@ -2107,7 +2132,9 @@ pub const App = struct {
                     if (key.action != .press) continue;
                     if (key.code != .escape) {
                         const choice = app.launcher_key(ctx, key) orelse continue;
+                        if (choice != .terminal) app.terminals.selected = null;
                         switch (choice) {
+                            .terminal => app.show_terminal(ctx, .new),
                             .diff => app.diff.surface = .diff,
                             .files => app.show_files(),
                             .pulls => {
@@ -2139,8 +2166,11 @@ pub const App = struct {
         }
     }
 
-    fn launcher_key(app: *App, ctx: *Context, key: ymui.event.Key) ?diff_view.Surface {
-        const last: diff_view.Surface = if (ctx.metrics.unit == .pixel) .pulls else .files;
+    fn launcher_key(app: *App, ctx: *Context, key: ymui.event.Key) ?diff_view.LauncherChoice {
+        const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
+        const last: diff_view.LauncherChoice = if (terminal)
+            .terminal
+        else if (ctx.metrics.unit == .pixel) .pulls else .files;
         const count = @as(u8, @backingInt(last)) + 1;
         const choice = app.diff.launcher_choice;
         switch (key.code) {
@@ -2149,6 +2179,7 @@ pub const App = struct {
                 'd', 'D' => .diff,
                 'f', 'F' => .files,
                 'l', 'L' => if (ctx.metrics.unit == .pixel) .pulls else null,
+                't', 'T' => if (terminal) .terminal else null,
                 else => null,
             },
             .up => app.diff.launcher_choice = if (choice) |surface|
@@ -2167,6 +2198,65 @@ pub const App = struct {
         return null;
     }
 
+    const TerminalOpen = enum { new, latest };
+
+    fn show_terminal(app: *App, ctx: *Context, mode: TerminalOpen) void {
+        if (!app.terminals.available or ctx.metrics.unit != .pixel) return;
+        const existing = if (mode == .latest) app.terminals.latest() else null;
+        if (existing) |id| {
+            app.terminals.selected = id;
+        } else app.terminals.open() catch |err| switch (err) {
+            error.TerminalLimit => {
+                app.composer.set_notice(.info, "Close a terminal before opening another", .{});
+                ctx.refresh(@src());
+                return;
+            },
+        };
+        app.composer.image_preview.shown = false;
+        if (!app.panels.shown(.right)) app.toggle_side(.right);
+        app.focus_terminal(ctx);
+    }
+
+    fn focus_terminal(app: *App, ctx: *Context) void {
+        app.focus = .diff_view;
+        ctx.focus = .none;
+        ctx.refresh(@src());
+    }
+
+    fn terminal_shortcut(app: *App, ctx: *Context) void {
+        if (!app.terminals.available or ctx.metrics.unit != .pixel) return;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.code != .codepoint or key.codepoint != '`') continue;
+            if (!key.mods.eql(.{ .ctrl = true })) continue;
+            ctx.handle(event, @src());
+            if (key.action == .press) app.show_terminal(ctx, .latest);
+        }
+    }
+
+    fn draw_terminal(app: *App, ctx: *Context) Error!diff_view.Action {
+        app.files.owner = null;
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const strip = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            null,
+            &app.terminals,
+        );
+        try frame_layout.body_begin(ctx, @src());
+        defer ymui.column_end(ctx);
+        try app.terminals.draw(ctx, app.focus == .diff_view and !app.modal_shown);
+        return strip;
+    }
+
     fn draw_pulls(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
         app.files.owner = null;
         _ = try ymui.column_begin(ctx, @src(), .{
@@ -2181,6 +2271,7 @@ pub const App = struct {
             .of(&ctx.metrics),
             app.panel_maxed,
             null,
+            &app.terminals,
         );
         if (app.diff.pull_tab != app.pulls.selected) app.pulls.open(app.diff.pull_tab);
         // A choice in the right-hand launcher can have changed the surface this frame.
@@ -2194,6 +2285,7 @@ pub const App = struct {
     }
 
     fn show_files(app: *App) void {
+        app.terminals.selected = null;
         app.diff.surface = .files;
         app.diff.launcher = .closed;
         app.composer.image_preview.shown = false;
