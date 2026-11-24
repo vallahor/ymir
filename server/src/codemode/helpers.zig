@@ -623,8 +623,13 @@ pub const Amend = *const fn (
     failed: bool,
 ) LuaFailure!void;
 /// The outcome pieces' note at the end of a tests{} or headless{} report text, for a report
-/// that passed (`ok`) or not; empty: no note.
-pub const OutcomeNote = *const fn (ev: *Eval, ok: bool) LuaFailure![]const u8;
+/// that passed (`ok`) or not; `places`: the PATH:LINE lines of its failures, then its text.
+/// Empty: no note.
+pub const OutcomeNote = *const fn (
+    ev: *Eval,
+    ok: bool,
+    places: []const u8,
+) LuaFailure![]const u8;
 /// Raises the failure of a catalog call a helper made as the script's tool error: the report
 /// names the tool and the call, as for a plain tools.NAME call that failed.
 pub const ToolError = *const fn (ev: *Eval, name: []const u8, text: []const u8) LuaFailure;
@@ -3056,10 +3061,13 @@ fn run_runner(
     const b = try c.call_tool("bash", value.table_value(bash_args), true);
     const ran = try runner_report(c, kind, r, command, b);
     if (c.context.outcome_note) |note_of| {
-        const note = try note_of(ev, ran.ok);
-        if (note.len > 0) {
+        if (ran.parsed) {
             const text = try text_of(ev, try get_field(ev, value.table_value(ran.table), "text"));
-            try put_text(ev, ran.table, "text", try std.mem.concat(arena, u8, &.{ text, note }));
+            const note = try note_of(ev, ran.ok, try report_places(arena, ran, text));
+            if (note.len > 0) {
+                const noted = try std.mem.concat(arena, u8, &.{ text, note });
+                try put_text(ev, ran.table, "text", noted);
+            }
         }
     }
     if (c.context.coordination) |coordination| {
@@ -3121,7 +3129,38 @@ const RunnerCall = struct {
 };
 
 /// A runner's report: its result table, and for the guide whether it passed and its failures.
-const Ran = struct { table: TableId, ok: bool, failures: []const test_report.Failure = &.{} };
+const Ran = struct {
+    table: TableId,
+    ok: bool,
+    failures: []const test_report.Failure = &.{},
+    scripts: []const test_report.ScriptResult = &.{},
+    /// False: bash did not run the command, so no parser read an output.
+    parsed: bool = true,
+};
+
+/// A report's places as PATH:LINE lines (each listed failure's, then its frames; each failed
+/// script's), then `text`.
+fn report_places(arena: Allocator, ran: Ran, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const listed = test_report.FAILURES_SHOWN_MAX;
+    for (ran.failures[0..@min(ran.failures.len, listed)]) |failure| {
+        if (failure.path.len > 0 and failure.line > 0) {
+            try out.print(arena, "{s}:{d}\n", .{ failure.path, failure.line });
+        }
+        for (failure.frames) |frame| {
+            if (frame.path.len > 0 and frame.line > 0) {
+                try out.print(arena, "{s}:{d}\n", .{ frame.path, frame.line });
+            }
+        }
+    }
+    for (ran.scripts[0..@min(ran.scripts.len, listed)]) |script| {
+        if (!script.ok and script.script.len > 0 and script.line > 0) {
+            try out.print(arena, "{s}:{d}\n", .{ script.script, script.line });
+        }
+    }
+    try out.appendSlice(arena, text);
+    return out.items;
+}
 
 /// Bash spills large results itself. Save a complete inline result in the same private folder.
 fn save_test_log(c: Call, output: []const u8) Allocator.Error![]const u8 {
@@ -3178,7 +3217,7 @@ fn runner_report(
         try put(ev, out, "leaks", value.table_value(try new_list(ev)));
         try put_text(ev, out, "error", why);
         try put_text(ev, out, "text", try std.mem.concat(arena, u8, &.{ "FAIL: ", why }));
-        return .{ .table = out, .ok = false };
+        return .{ .table = out, .ok = false, .parsed = false };
     }
     var output = try text_of(
         ev,
@@ -3320,7 +3359,7 @@ fn runner_report(
             test_report.FAILURES_SHOWN_MAX,
         ),
     );
-    return .{ .table = out, .ok = ok, .failures = report.failures };
+    return .{ .table = out, .ok = ok, .failures = report.failures, .scripts = report.scripts };
 }
 
 /// The frames of a failure's log inside the project, for a parser that gave none: each path

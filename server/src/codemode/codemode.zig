@@ -45,6 +45,7 @@ const project_notes = @import("../harness/project_notes.zig");
 const explore_module = @import("../harness/explore.zig");
 const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
+const checks_context = @import("../checks/context.zig");
 const Finder = @import("../scout/finder.zig");
 
 const Eval = eval.Eval;
@@ -2119,10 +2120,22 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
 }
 
 /// The pass line of a tests{} or headless{} report that passed after an edit or write of the
-/// session (helpers.OutcomeNote).
-fn outcome_note(ev: *Eval, ok: bool) LuaFailure![]const u8 {
+/// session; for one that failed, the source around the first places it names
+/// (helpers.OutcomeNote).
+fn outcome_note(ev: *Eval, ok: bool, places: []const u8) LuaFailure![]const u8 {
     const runner = runner_of(ev);
-    if (!ok or !runner.options.outcome.contains(.pass)) return "";
+    if (!ok) {
+        if (!runner.options.outcome.contains(.ctx) or runner.options.root.len == 0) return "";
+        const io = runner.options.checks.io orelse return "";
+        const gate: ?checks_context.ScriptGate = if (runner.options.gate) |g| .{
+            .context = g.context,
+            .check = g.check,
+        } else null;
+        const block = try checks_context.of_text(ev.arena, io, runner.options.root, gate, places);
+        if (block.len == 0) return "";
+        return std.mem.concat(ev.arena, u8, &.{ "\n\n", block });
+    }
+    if (!runner.options.outcome.contains(.pass)) return "";
     const changed = runner.options.outcome_changed orelse return "";
     if (!changed.load(.acquire)) return "";
     return "\n" ++ outcome_pieces.PASS_LINE;

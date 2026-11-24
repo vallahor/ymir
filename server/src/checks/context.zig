@@ -13,6 +13,20 @@ const LINE_BYTES_MAX = 200;
 const FILE_BYTES_MAX = 8 << 20;
 const HEAD = "Source at the failures:";
 
+/// The bytes that end a location token in a text.
+const SEPARATORS = " \t\n\r\"'`<>[]{},;|=";
+
+/// The read check of a codemode run: its refusal text for a call, or "" when it may run.
+pub const ScriptGate = struct {
+    context: *anyopaque,
+    check: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        name: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error![]const u8,
+};
+
 const Window = struct {
     path: []const u8,
     source: []const u8,
@@ -32,9 +46,95 @@ pub fn append(arena: Allocator, io: std.Io, cwd: []const u8, gate: Gate, out: *s
         if (windows.items.len == LOCATIONS_MAX) break;
         const location = std.math.cast(u32, item.line orelse continue) orelse continue;
         if (location == 0) continue;
-        const window = try window_of(scratch, io, cwd, gate, item.path, location, windows.items) orelse continue;
+        const window = try window_of(
+            scratch,
+            io,
+            cwd,
+            gate,
+            null,
+            item.path,
+            location,
+            windows.items,
+        ) orelse continue;
         windows.appendAssumeCapacity(window);
     }
+    const shown = try source_block(scratch, &windows);
+    if (shown.len > 0) {
+        out.shrinkRetainingCapacity(std.mem.trimEnd(u8, out.items, &std.ascii.whitespace).len);
+        try out.appendSlice(arena, "\n\n");
+        try out.appendSlice(arena, shown);
+    }
+}
+
+/// The block for the first LOCATIONS_MAX distinct locations that `text` names in files under
+/// `cwd` (PATH:LINE[:COL] or PATH(LINE...); "" when no window shows. A location past the end
+/// of its file takes its place and shows nothing.
+pub fn of_text(
+    arena: Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    script_gate: ?ScriptGate,
+    text: []const u8,
+) Allocator.Error![]const u8 {
+    var scratch_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const Place = struct { label: []const u8, path: []const u8, line: u32 };
+    var places_storage: [LOCATIONS_MAX]Place = undefined;
+    var places = std.ArrayList(Place).initBuffer(&places_storage);
+    var tokens = std.mem.tokenizeAny(u8, text, SEPARATORS);
+    next: while (places.items.len < LOCATIONS_MAX) {
+        const token = std.mem.trimStart(u8, tokens.next() orelse break, "(");
+        const place = place_of(token) orelse continue;
+        const full = try std.fs.path.resolveAlloc(scratch, &.{ cwd, place.label });
+        const real = paths.real_path(scratch, io, full) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        const path = report.rel(real, cwd);
+        if (std.fs.path.isAbsolute(path)) continue;
+        const info = std.Io.Dir.cwd().statFile(io, real, .{}) catch continue;
+        if (info.kind != .file) continue;
+        for (places.items) |known| {
+            if (known.line == place.line and std.mem.eql(u8, known.path, path)) continue :next;
+        }
+        places.appendAssumeCapacity(.{ .label = place.label, .path = path, .line = place.line });
+    }
+    var storage: [LOCATIONS_MAX]Window = undefined;
+    var windows = std.ArrayList(Window).initBuffer(&storage);
+    for (places.items) |place| {
+        const window = try window_of(
+            scratch,
+            io,
+            cwd,
+            .none,
+            script_gate,
+            place.label,
+            place.line,
+            windows.items,
+        ) orelse continue;
+        windows.appendAssumeCapacity(window);
+    }
+    return arena.dupe(u8, try source_block(scratch, &windows));
+}
+
+/// PATH:LINE[:COL] or PATH(LINE...: the first split whose path is not empty and whose line is
+/// a number above 0.
+fn place_of(token: []const u8) ?struct { label: []const u8, line: u32 } {
+    for (1..token.len) |split| {
+        if (token[split] != ':' and token[split] != '(') continue;
+        var end = split + 1;
+        while (end < token.len and std.ascii.isDigit(token[end])) end += 1;
+        if (end == split + 1) continue;
+        const line = std.fmt.parseInt(u32, token[split + 1 .. end], 10) catch 0;
+        if (line > 0) return .{ .label = token[0..split], .line = line };
+    }
+    return null;
+}
+
+/// HEAD and the windows, merged where they overlap or touch, at most BYTES_MAX bytes; "" when
+/// no window shows.
+fn source_block(scratch: Allocator, windows: *std.ArrayList(Window)) Allocator.Error![]const u8 {
     var index: usize = 0;
     while (index < windows.items.len) {
         const window = &windows.items[index];
@@ -50,19 +150,24 @@ pub fn append(arena: Allocator, io: std.Io, cwd: []const u8, gate: Gate, out: *s
             index += 1;
         }
     }
-    var block: std.ArrayList(u8) = .empty;
-    try block.appendSlice(scratch, HEAD);
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(scratch, HEAD);
     for (windows.items) |window| {
-        if (!try render(scratch, &block, window)) break;
+        if (!try render(scratch, &text, window)) break;
     }
-    if (block.items.len > HEAD.len) {
-        out.shrinkRetainingCapacity(std.mem.trimEnd(u8, out.items, &std.ascii.whitespace).len);
-        try out.appendSlice(arena, "\n\n");
-        try out.appendSlice(arena, block.items);
-    }
+    return if (text.items.len > HEAD.len) text.items else "";
 }
 
-fn window_of(scratch: Allocator, io: std.Io, cwd: []const u8, gate: Gate, label: []const u8, location: u32, known: []const Window) Allocator.Error!?Window {
+fn window_of(
+    scratch: Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    gate: Gate,
+    script_gate: ?ScriptGate,
+    label: []const u8,
+    location: u32,
+    known: []const Window,
+) Allocator.Error!?Window {
     const full = try std.fs.path.resolveAlloc(scratch, &.{ cwd, label });
     const real = paths.real_path(scratch, io, full) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -71,6 +176,10 @@ fn window_of(scratch: Allocator, io: std.Io, cwd: []const u8, gate: Gate, label:
     const path = report.rel(real, cwd);
     if (std.fs.path.isAbsolute(path)) return null;
     if (try report.read_refusal(scratch, gate, real) != null) return null;
+    if (script_gate) |script| {
+        const args = try std.json.Stringify.valueAlloc(scratch, .{ .path = real }, .{});
+        if ((try script.check(script.context, scratch, "read", args)).len > 0) return null;
+    }
     var known_source: ?[]const u8 = null;
     for (known) |previous| {
         if (!std.mem.eql(u8, path, previous.path)) continue;
