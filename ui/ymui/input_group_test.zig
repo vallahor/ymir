@@ -13,11 +13,16 @@ const Screen = struct {
     query: input.TextBuffer,
     search: bool = true,
     disabled: bool = false,
+    read_only: bool = false,
     clicks: u32 = 0,
     submits: u32 = 0,
 
     pub fn run(screen: *Screen, ctx: *context.Context) context.Error!void {
-        const options: input.InputOptions = .{ .tag = "entry", .placeholder = "Find" };
+        const options: input.InputOptions = .{
+            .tag = "entry",
+            .placeholder = "Find",
+            .read_only = screen.read_only,
+        };
         const result = if (screen.search)
             try groups.search_input(ctx, @src(), &screen.query, .{
                 .tag = "group",
@@ -163,5 +168,95 @@ test "ymui input_group: search clears on Escape and button activation only when 
         try view.press_key(.escape, .{});
         _ = try renderer.run_frame(ctx, &view, &screen);
         try std.testing.expectEqualStrings("keep", screen.query.text());
+        screen.disabled = false;
+        screen.read_only = true;
+        _ = try view.settle(ctx, &screen);
+        try view.click_tag(ctx, "clear");
+        _ = try view.settle(ctx, &screen);
+        try std.testing.expectEqualStrings("keep", screen.query.text());
+        try view.click_tag(ctx, "entry");
+        try view.press_key(.escape, .{});
+        _ = try view.settle(ctx, &screen);
+        try std.testing.expectEqualStrings("keep", screen.query.text());
+    }
+}
+
+const Ordered = struct {
+    value: input.TextBuffer,
+    result: groups.Result = undefined,
+    read_only: bool = false,
+    disabled: bool = false,
+
+    pub fn run(screen: *Ordered, ctx: *context.Context) context.Error!void {
+        screen.result = try groups.input_group(ctx, @src(), &screen.value, .{
+            .disabled = screen.disabled,
+            .input = .{ .tag = "value", .read_only = screen.read_only },
+            .prefixes = &.{
+                .{ .button = .{ .face = .{ .text = "First" }, .tag = "first" } },
+                .{ .button = .{ .face = .{ .text = "Second" }, .tag = "second" } },
+            },
+            .suffixes = &.{
+                .{ .custom = counter },
+                .{ .button = .{ .face = .{ .text = "Submit" }, .tag = "submit" } },
+            },
+        });
+    }
+
+    fn counter(ctx: *context.Context, state: groups.AddonState) context.Error!bool {
+        const element = @import("element.zig");
+        const label = if (state.value.len == 1) "One" else "Many";
+        _ = try element.label(ctx, @src(), label, .{ .tag = "counter" });
+        return false;
+    }
+};
+
+test "ymui input_group: ordered add-ons report only the child that fires" {
+    for (modes) |frame_metrics| {
+        const ctx = try context.Context.create(gpa, .{});
+        defer ctx.destroy(gpa);
+        var view: Testing = .init(gpa, frame_metrics);
+        defer view.deinit();
+        var bytes: [16]u8 = undefined;
+        var screen: Ordered = .{ .value = .init(&bytes) };
+        _ = try view.settle(ctx, &screen);
+        const order = [_][]const u8{ "first", "second", "value", "counter", "submit" };
+        for (order[0 .. order.len - 1], order[1..]) |left, right| {
+            const before = ctx.box_of(ctx.find_tag(left).?).?;
+            const after = ctx.box_of(ctx.find_tag(right).?).?;
+            try std.testing.expectEqual(before.x + before.width + frame_metrics.gap(.xs), after.x);
+        }
+        try view.click_tag(ctx, "value");
+        try view.type_char('a');
+        _ = try renderer.run_frame(ctx, &view, &screen);
+        try std.testing.expect(std.mem.find(u8, view.recorded(), "\"One\"") != null);
+        try view.press_key(.enter, .{});
+        _ = try renderer.run_frame(ctx, &view, &screen);
+        try std.testing.expect(screen.result.input.submitted);
+        try std.testing.expectEqual(0, screen.result.suffix_actions.count());
+        try view.click_tag(ctx, "second");
+        _ = try renderer.run_frame(ctx, &view, &screen);
+        try std.testing.expect(screen.result.prefix_actions.isSet(1));
+        try std.testing.expectEqual(1, screen.result.prefix_actions.count());
+        try std.testing.expectEqual(0, screen.result.suffix_actions.count());
+        try std.testing.expect(!screen.result.input.submitted);
+        try std.testing.expect(!screen.result.prefix_fired);
+        screen.read_only = true;
+        _ = try view.settle(ctx, &screen);
+        try view.click_tag(ctx, "value");
+        try view.type_char('b');
+        _ = try renderer.run_frame(ctx, &view, &screen);
+        try std.testing.expectEqualStrings("a", screen.value.text());
+        try view.click_tag(ctx, "submit");
+        _ = try renderer.run_frame(ctx, &view, &screen);
+        try std.testing.expect(screen.result.suffix_actions.isSet(1));
+        try std.testing.expectEqual(1, screen.result.suffix_actions.count());
+        try std.testing.expectEqual(0, screen.result.prefix_actions.count());
+        screen.disabled = true;
+        _ = try view.settle(ctx, &screen);
+        try view.click_tag(ctx, "first");
+        try view.click_tag(ctx, "submit");
+        _ = try renderer.run_frame(ctx, &view, &screen);
+        try std.testing.expectEqual(0, screen.result.prefix_actions.count());
+        try std.testing.expectEqual(0, screen.result.suffix_actions.count());
     }
 }

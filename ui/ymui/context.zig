@@ -1407,9 +1407,15 @@ fn ink_slot(ctx: *const Context, data: UserData, box: Rect) ?command.InkSlot {
     if (ctx.metrics.unit == .cell) return null;
     switch (data.ink_anchor) {
         .none => return null,
-        .input => |id| {
+        .input, .input_mask => |id| {
             const field = ctx.box_of(id) orelse return null;
-            return .{ .offset_y = field.y - box.y, .height = field.height };
+            // The bullet ink sits high on the dense grid. Snap the half-point correction
+            // to a device pixel so it does not move the already centered 1x ink.
+            const bias = if (data.ink_anchor == .input_mask)
+                ctx.metrics.pixel_padding(@floor(ctx.metrics.density / 2))
+            else
+                0;
+            return .{ .offset_y = field.y - box.y + bias, .height = field.height };
         },
         .adjacent_text => |anchor| {
             const text = ctx.box_of(anchor.id) orelse return null;

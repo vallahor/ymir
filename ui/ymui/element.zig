@@ -92,6 +92,8 @@ pub const BoxOptions = struct {
     fill: ColorToken = .none,
     border: metrics.BorderKind = .none,
     border_color: ColorToken = .border,
+    /// Override the painted color without changing the semantic border role.
+    border_override: ?command.Rgba = null,
     border_sides: Sides = .all,
     /// False for a separator painted over an otherwise centered pixel row.
     reserve_border: bool = true,
@@ -266,6 +268,7 @@ fn box_open_fill(ctx: *Context, id: Id, options: BoxOptions, fill: ?command.Rgba
         .color = options.fill,
         .fill_override = fill,
         .border_color = options.border_color,
+        .border_override = options.border_override,
         .border = options.border,
         .radius = options.radius,
         .join = options.join,
@@ -423,10 +426,21 @@ pub fn resolve(ctx: *const Context, style_id: StyleId, padding: metrics.Space, s
     // A one-line terminal control has no cells for a ring; use its focus fill instead.
     // A selected control keeps its selection fill.
     const cell_ring = ctx.metrics.unit == .cell and states.focus and border == .none;
-    if (cell_ring and !states.on) look.fill = .hover;
+    if (cell_ring and !states.on) {
+        look.fill = .hover;
+        look.fill_opacity = 255;
+    }
+    const theme = &ctx.options.theme;
+    if (theme.source == .terminal) {
+        // ANSI has no alpha. Keep the ink, not an opaque fill of the same color.
+        if (look.fill_opacity != 255) look.fill = .clear;
+        look.fill_opacity = 255;
+        look.text_opacity = 255;
+    }
     return .{
         .states = states,
         .look = look,
+        .fill_override = if (look.fill_opacity != 255) styled_fill(theme, look) else null,
         .border = border,
         .radius = style.radius,
     };
@@ -450,10 +464,12 @@ pub fn resolve_hover(
     if (!style.hover_fade or theme.source == .terminal) return result;
     var endpoint = states;
     endpoint.hover = false;
-    const normal = style.resolve(endpoint).fill;
+    const normal = style.resolve(endpoint);
     endpoint.hover = true;
-    const hovered = style.resolve(endpoint).fill;
-    if (normal == hovered) return result;
+    const hovered = style.resolve(endpoint);
+    const from_color = styled_fill(theme, normal);
+    const to_color = styled_fill(theme, hovered);
+    if (std.meta.eql(from_color, to_color)) return result;
     const part = try @import("animation.zig").fade(
         ctx,
         src,
@@ -462,15 +478,25 @@ pub fn resolve_hover(
         states.hover,
         HOVER_FADE_MS,
     );
-    result.look.fill = if (part == 0) normal else hovered;
-    if (part == 0 or part == 1) return result;
+    const endpoint_look = if (part == 0) normal else hovered;
+    result.look.fill = endpoint_look.fill;
+    result.look.fill_opacity = endpoint_look.fill_opacity;
+    if (part == 0 or part == 1) {
+        result.fill_override = if (endpoint_look.fill_opacity != 255)
+            styled_fill(theme, endpoint_look)
+        else
+            null;
+        return result;
+    }
 
     // Keep the hue of the visible endpoint when fading to or from no fill.
-    var from = theme.rgba(normal);
-    var to = theme.rgba(hovered);
-    if (normal == .none) from = .{ .r = to.r, .g = to.g, .b = to.b };
-    if (hovered == .none) to = .{ .r = from.r, .g = from.g, .b = from.b };
-    if (hovered == .none) result.look.fill = normal;
+    var from = from_color;
+    var to = to_color;
+    if (normal.fill == .none) from = .{ .r = to.r, .g = to.g, .b = to.b };
+    if (hovered.fill == .none) {
+        to = .{ .r = from.r, .g = from.g, .b = from.b };
+        result.look.fill = normal.fill;
+    }
     result.fill_override = .{
         .r = blend_channel(from.r, to.r, part),
         .g = blend_channel(from.g, to.g, part),
@@ -478,6 +504,13 @@ pub fn resolve_hover(
         .a = blend_channel(from.a, to.a, part),
     };
     return result;
+}
+
+fn styled_fill(theme: *const command.Theme, look: style_file.Look) command.Rgba {
+    var fill = theme.rgba(look.fill);
+    const product = @as(u16, fill.a) * look.fill_opacity;
+    fill.a = @intCast(@divTrunc(product + 127, 255));
+    return fill;
 }
 
 fn blend_channel(from: u8, to: u8, part: f32) u8 {
@@ -546,6 +579,7 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
     if (options.icon != .none) {
         _ = try label(ctx, @src(), options.icon.glyph(), .{
             .color = resolved.text(),
+            .opacity = resolved.look.text_opacity,
             .icon = options.icon,
             .icon_size = .medium,
             .wrap = .none,
@@ -554,6 +588,7 @@ pub fn button(ctx: *Context, src: SourceLocation, text: []const u8, options: But
     _ = try label(ctx, src, text, .{
         .role = options.role,
         .color = resolved.text(),
+        .opacity = resolved.look.text_opacity,
         .mods = resolved.focus_mark(&ctx.metrics),
         .wrap = .none,
     });

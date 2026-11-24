@@ -61,6 +61,8 @@ forms_email: [64]u8 = undefined,
 forms_email_len: u32 = 0,
 forms_notes: [256]u8 = undefined,
 forms_notes_len: u32 = 0,
+forms_password: [32]u8 = "sample-access".* ++ @as([19]u8, @splat(0)),
+forms_password_len: u32 = "sample-access".len,
 
 // values: sliders and number inputs.
 values_level: f32 = 0.4,
@@ -86,6 +88,13 @@ fruit: u32 = 0,
 fruit_filter_bytes: [32]u8 = undefined,
 fruit_filter_len: u32 = 0,
 locked: u32 = 1,
+choice_selection: select_file.ChoiceSet = plant_choices(&.{ 0, 3 }),
+choice_query_bytes: [32]u8 = undefined,
+choice_query_len: u32 = 0,
+choice_done: bool = false,
+choice_theme: u32 = 0,
+choice_theme_query: [32]u8 = undefined,
+choice_theme_query_len: u32 = 0,
 
 // actions: button variants, badges, key caps, spinners and progress.
 
@@ -119,11 +128,15 @@ chat_cache: @import("message_scroller.zig").Cache = .{},
 chat_count: u32 = 6,
 chat_attachment: bool = true,
 chat_fade_since_ms: ?u64 = null,
+chat_selection: chat_text.Selection = .{ .anchor = 0, .caret = "Café guide".len },
 // content: the example owns only the values; controls manage their own transient state.
 content_search: [80]u8 = undefined,
 content_entry: [80]u8 = undefined,
 content_query_len: u32 = 0,
 content_name_len: u32 = 0,
+content_addon_value: [24]u8 = .{ 'o', 'x', 'o' } ++ @as([21]u8, @splat(0)),
+content_addon_length: u32 = 3,
+content_addon_submitted: bool = false,
 content_saved: bool = false,
 content_tag: bool = true,
 content_toggle: bool = false,
@@ -307,6 +320,7 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
         });
     }
 
+    try kit.forms_password_field(ctx);
     try kit.forms_textarea(ctx);
     try settings.section_header(ctx, @src(), "Validation", .{});
     const form_field = try field.field_begin(ctx, @src(), .{
@@ -329,6 +343,26 @@ fn forms(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     if (result.changed) ctx.refresh(@src());
     kit.forms_email_len = buffer.len;
+}
+
+fn forms_password_field(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Password", .{});
+    const pixel = ctx.metrics.unit == .pixel;
+    var buffer: text_input.TextBuffer = .{
+        .bytes = &kit.forms_password,
+        .len = kit.forms_password_len,
+    };
+    _ = try text_input.text_input(ctx, @src(), &buffer, .{
+        .tag = "forms_password",
+        .accessible_label = "Password",
+        .placeholder = "Enter a password",
+        .width = .fit,
+        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
+        .presentation = .password_with_reveal,
+        .clear_button = true,
+        .escape = .clear,
+    });
+    kit.forms_password_len = buffer.len;
 }
 
 fn forms_textarea(kit: *GalleryKit, ctx: *Context) Error!void {
@@ -492,9 +526,121 @@ fn choices(kit: *GalleryKit, ctx: *Context) Error!void {
         .disabled = true,
     });
     component.row_end(ctx);
+    try kit.choice_example(ctx);
+    try kit.select_example(ctx);
+}
+
+const CHOICE_ITEMS: []const []const u8 = &.{ "Oak", "Pine", "Elm", "Rose", "Aster", "Iris" };
+const CHOICE_GROUPS: []const select_file.ChoiceGroup = &.{
+    .{ .first = 0, .title = "Trees" },
+    .{ .first = 3, .title = "Flowers" },
+};
+
+fn plant_choices(indices: []const u32) select_file.ChoiceSet {
+    std.debug.assert(indices.len <= CHOICE_ITEMS.len);
+    var result: select_file.ChoiceSet = .empty;
+    for (indices) |index| result.set(index);
+    return result;
+}
+
+fn choice_example(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Choose several plants", .{ .role = .bold });
+    var query: text_input.TextBuffer = .{
+        .bytes = &kit.choice_query_bytes,
+        .len = kit.choice_query_len,
+    };
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    const icon_width = ctx.metrics.control_height(.medium);
+    const result = try select_file.combobox_multi(
+        ctx,
+        @src(),
+        &kit.choice_selection,
+        CHOICE_ITEMS,
+        &query,
+        .{
+            .field = .{
+                .tag = "combo_plants",
+                .accessible_label = "Plants",
+                .width = if (ctx.metrics.unit == .pixel) icon_width else null,
+            },
+            .groups = CHOICE_GROUPS,
+            .disabled_items = plant_choices(&.{1}),
+            .clearable = true,
+            .trigger = choice_trigger,
+            .footer_label = "Done",
+        },
+    );
+    kit.choice_query_len = query.len;
+    if (result.changed) kit.choice_done = false;
+    if (result.footer_fired) kit.choice_done = true;
+    var bytes: [24]u8 = undefined;
+    const count = std.mem.print(&bytes, "Items: {d}", .{kit.choice_selection.count()});
+    _ = try element.label(ctx, @src(), count catch unreachable, .{ .wrap = .none });
+    component.row_end(ctx);
+    if (kit.choice_done) _ = try element.label(ctx, @src(), "Selection saved", .{});
+}
+
+fn choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
+    const icon: @import("command.zig").Icon = .tree;
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .color = value.color,
+        .icon = icon,
+        .icon_size = .medium,
+        .ink_anchor = .{ .input = value.field },
+        .wrap = .none,
+    });
 }
 
 const THEMES = [_][]const u8{ "Dark", "Light", "Dim", "Solarized", "High contrast" };
+const THEME_GROUPS: []const select_file.ChoiceGroup = &.{
+    .{ .first = 0, .title = "Standard" },
+    .{ .first = 3, .title = "Variants" },
+};
+
+fn select_example(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Choose one theme", .{ .role = .bold });
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    defer component.row_end(ctx);
+    var query: text_input.TextBuffer = .{
+        .bytes = &kit.choice_theme_query,
+        .len = kit.choice_theme_query_len,
+    };
+    var disabled: select_file.ChoiceSet = .empty;
+    disabled.set(1);
+    const icon_width = ctx.metrics.control_height(.medium);
+    _ = try select_file.select_choices(ctx, @src(), &kit.choice_theme, &THEMES, &query, .{
+        .field = .{
+            .tag = "select_search_theme",
+            .accessible_label = "Search themes",
+            .width = if (ctx.metrics.unit == .pixel) icon_width else null,
+        },
+        .groups = THEME_GROUPS,
+        .disabled_items = disabled,
+        .clearable = true,
+        .search_placeholder = "Find a theme",
+        .empty_label = "No themes match",
+        .trigger = theme_choice_trigger,
+    });
+    kit.choice_theme_query_len = query.len;
+    var bytes: [32]u8 = undefined;
+    const value = if (kit.choice_theme < THEMES.len)
+        std.mem.print(&bytes, "Current: {s}", .{THEMES[kit.choice_theme]}) catch unreachable
+    else
+        "No theme selected";
+    _ = try element.label(ctx, @src(), value, .{ .wrap = .none });
+}
+
+fn theme_choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
+    const icon: @import("command.zig").Icon = .settings;
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .color = value.color,
+        .icon = icon,
+        .icon_size = .medium,
+        .ink_anchor = .{ .input = value.field },
+        .wrap = .none,
+    });
+}
+
 const FRUITS = [_][]const u8{
     "Apple",      "Apricot", "Avocado",   "Banana",     "Blackberry",  "Blueberry",
     "Cherry",     "Coconut", "Cranberry", "Date",       "Dragonfruit", "Durian",
@@ -564,6 +710,21 @@ fn actions(kit: *GalleryKit, ctx: *Context) Error!void {
     }
     component.column_end(ctx);
     try action_ring(ctx);
+    try action_clipboard(ctx);
+}
+
+fn action_clipboard(ctx: *Context) Error!void {
+    const clipboard = @import("clipboard.zig");
+    const path = "build.log";
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    defer component.row_end(ctx);
+    _ = try element.label(ctx, @src(), path, .{ .role = .mono, .wrap = .none });
+    _ = try clipboard.copy_button(ctx, @src(), path, .{ .tag = "copy_icon_example" });
+    _ = try clipboard.copy_button(ctx, @src(), path, .{
+        .tag = "copy_label_example",
+        .label = "Copy path",
+        .show_label = true,
+    });
 }
 
 fn action_ring(ctx: *Context) Error!void {
@@ -1236,7 +1397,7 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
             try chat_row(ctx, row, view.row_height(row), width);
         }
     }
-    try chat_code_example(ctx, width);
+    try kit.chat_text_examples(ctx, width);
     try kit.chat_stream_example(ctx, width);
     _ = try component.row_begin(ctx, @src(), .{ .gap = .md, .width = .grow });
     defer component.row_end(ctx);
@@ -1252,6 +1413,38 @@ fn chat(kit: *GalleryKit, ctx: *Context) ChatError!void {
         });
         if (result.removed) kit.chat_attachment = false;
     }
+}
+
+fn chat_text_examples(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    const line = ctx.metrics.line;
+    const gap = ctx.metrics.gap(.md);
+    const direction: element.Direction = if (width >= 31 * line + gap) .row else .column;
+    _ = try element.box_begin(ctx, @src(), .{ .direction = direction, .gap = .md });
+    defer element.box_end(ctx);
+    try chat_code_example(ctx, width);
+    try kit.chat_selection_example(ctx, width);
+}
+
+fn chat_selection_example(kit: *GalleryKit, ctx: *Context, width: f32) ChatError!void {
+    const guide_end = "Café guide".len;
+    const tail = "Café guide can wrap across two lines.";
+    const text: chat_text.Inline = .{
+        .text = tail,
+        .spans = &.{
+            .{ .start = 0, .end = "Café".len, .style = .strong },
+            .{
+                .start = "Café ".len,
+                .end = guide_end,
+                .style = .{ .link = "https://example.test/guide" },
+            },
+        },
+        .highlights = &.{.{ .start = "Café guide ".len, .end = "Café guide can".len }},
+    };
+    const blocks: []const chat_text.Block = &.{.{ .paragraph = text }};
+    _ = try chat_text.text_view_selectable(ctx, @src(), blocks, &kit.chat_selection, .{
+        .tag = "chat_selection",
+        .width = @min(width, 9 * ctx.metrics.line),
+    });
 }
 
 const CHAT_COPY_COMMAND: chat_text.CodeAction = @fromBackingInt(0);
@@ -1413,6 +1606,8 @@ fn content_page(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     kit.content_query_len = query.len;
     try kit.content_form(ctx);
+    try kit.content_addons(ctx);
+    try content_labels(ctx);
 
     _ = try element.box_begin(ctx, @src(), .{ .gap = .md, .align_y = .center });
     _ = try toggle.toggle_button(ctx, @src(), .{ .text = "Pinned" }, &kit.content_toggle, .{
@@ -1463,6 +1658,113 @@ fn content_form(kit: *GalleryKit, ctx: *Context) Error!void {
         ctx.refresh(@src());
     }
     if (kit.content_saved) _ = try element.label(ctx, @src(), "Saved", .{ .color = .success });
+}
+
+const input_groups = @import("input_group.zig");
+const ContentAddon = enum { count, choices, submit };
+
+fn content_labels(ctx: *Context) Error!void {
+    const labels = @import("styled_label.zig");
+    const pixel = ctx.metrics.unit == .pixel;
+    const width = if (pixel) 12 * ctx.metrics.line else 48;
+    _ = try element.label(ctx, @src(), "Styled labels", .{ .role = .bold });
+    const samples = [_]struct { name: []const u8, options: labels.Options }{
+        .{ .name = "Café group", .options = .{
+            .secondary = "public workspace",
+            .matches = &.{.{ .start = 0, .end = "Café".len }},
+        } },
+        .{ .name = "Token", .options = .{ .secondary = "sample", .masked = true } },
+        .{ .name = "A long name can wrap onto a second line.", .options = .{
+            .secondary = "End note",
+            .layout = .{ .wrap = width },
+        } },
+        .{ .name = "This name is too long for one row", .options = .{
+            .layout = .{ .truncate = width / 2 },
+        } },
+    };
+    for (samples, 0..) |sample, index| {
+        var options = sample.options;
+        options.key = .{ .number = index };
+        // The smaller role separates secondary text without using low-contrast ink.
+        options.secondary_color = .text;
+        _ = labels.label(ctx, @src(), sample.name, options) catch |err| switch (err) {
+            // The gallery uses fixed examples within the label limits.
+            error.InvalidText, error.InvalidRange, error.InvalidWidth => unreachable,
+            error.LabelLimit => unreachable,
+            else => |remaining| return remaining,
+        };
+    }
+}
+
+fn content_addons(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Input add-ons", .{});
+    var value: text_input.TextBuffer = .{
+        .bytes = &kit.content_addon_value,
+        .len = kit.content_addon_length,
+    };
+    const pixel = ctx.metrics.unit == .pixel;
+    const result = try input_groups.input_group(ctx, @src(), &value, .{
+        .tag = "content_addons",
+        .width = .fit,
+        .input = .{
+            .tag = "content_addon_value",
+            .accessible_label = "Example ID",
+            .placeholder = "ID",
+            .width = .fit,
+            .height = if (pixel) .{ .fixed = ctx.metrics.control_height(.medium) } else null,
+            .clear_button = true,
+        },
+        .prefixes = &.{ .{ .icon = .folder }, .{ .text = "ID" } },
+        .suffixes = &.{
+            .{ .custom = content_addon_counter },
+            .{ .custom = content_addon_menu },
+            .{ .button = .{
+                .face = .{ .icon = .{ .glyph = .check, .label = "Submit ID" } },
+                .tag = "content_addon_submit",
+                .size = .medium,
+                .variant = .secondary,
+            } },
+        },
+    });
+    if (result.suffix_actions.isSet(@backingInt(ContentAddon.choices))) {
+        value.set("oxo") catch unreachable; // The gallery buffer has room for the example.
+        ctx.refresh(@src());
+    }
+    kit.content_addon_length = value.len;
+    if (result.input.changed) kit.content_addon_submitted = false;
+    if (result.input.submitted or result.suffix_actions.isSet(@backingInt(ContentAddon.submit))) {
+        kit.content_addon_submitted = true;
+        ctx.refresh(@src());
+    }
+    if (kit.content_addon_submitted) _ = try element.label(ctx, @src(), "ID saved", .{});
+}
+
+fn content_addon_counter(ctx: *Context, state: input_groups.AddonState) Error!bool {
+    var bytes: [10]u8 = undefined;
+    const count = std.unicode.utf8CountCodepoints(state.value) catch state.value.len;
+    // The gallery buffer limits the counter to two decimal digits.
+    const label = std.mem.print(&bytes, "{d} chars", .{count}) catch unreachable;
+    _ = try element.label(ctx, @src(), label, .{ .role = .small, .wrap = .none });
+    return false;
+}
+
+fn content_addon_menu(ctx: *Context, state: input_groups.AddonState) Error!bool {
+    const menu = @import("menu.zig");
+    const open = try ctx.state(bool, state.anchor, 0, false);
+    if (try buttons.icon_only(ctx, @src(), .chevron_down, .{
+        .tag = "content_addon_menu",
+        .accessible_label = "ID options",
+        .variant = .secondary,
+        .size = .medium,
+        .disabled = state.disabled,
+        .tab_index = state.tab_index,
+    })) open.* = !open.*;
+    if (state.disabled) open.* = false;
+    const result = try menu.menu(ctx, @src(), state.anchor, open, &.{.{
+        .label = "Use sample ID",
+        .tag = "content_addon_sample",
+    }}, .{ .disabled = state.disabled, .tab_index = state.tab_index });
+    return result.picked != null;
 }
 
 const structure_tabs = @import("tabs.zig");
@@ -1713,6 +2015,48 @@ fn images_page(kit: *GalleryKit, ctx: *Context) Error!void {
         .photo = kit.image_source,
         .photo_size = kit.image_size,
     }, .{ .size = .lg, .tag = "round-photo" });
+    try kit.image_attachments(ctx);
+}
+
+const attachments = @import("attachment.zig");
+
+fn image_attachments(kit: *const GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Attachments", .{ .role = .h3 });
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .md });
+    defer component.row_end(ctx);
+    _ = try attachments.attachment(ctx, @src(), "color-bands.png", .{
+        .tag = "image_attachment",
+        .kind = .image,
+        .description = "120 × 60 px",
+        .variant = .card,
+        .openable = true,
+        .removable = true,
+        .preview = if (kit.image_source) |source| .{
+            .source = source,
+            .source_size = kit.image_size,
+            .alt = "Color bands",
+        } else null,
+        .content = .{ .draw = attachment_caption, .align_x = .center },
+    });
+    _ = try attachments.attachment(ctx, @src(), "notes.txt", .{
+        .tag = "failed_attachment",
+        .state = .failed,
+        .variant = .card,
+        .removable = true,
+    });
+    _ = try attachments.attachment(ctx, @src(), "recording.wav", .{
+        .kind = .audio,
+        .state = .{ .uploading = 0.65 },
+        .width = .{ .fixed = 9 * ctx.metrics.line },
+    });
+}
+
+fn attachment_caption(ctx: *Context, state: attachments.ContentState) Error!void {
+    _ = try element.label(ctx, @src(), "Preview", .{
+        .role = .small,
+        .color = state.color,
+        .mods = .{ .bold = true },
+    });
 }
 
 fn data_page(kit: *GalleryKit, ctx: *Context) Error!void {

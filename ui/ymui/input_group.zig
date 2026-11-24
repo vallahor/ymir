@@ -12,16 +12,31 @@ const Context = context.Context;
 const Error = context.Error;
 const SourceLocation = std.lang.SourceLocation;
 
+pub const ADDONS_MAX = 8;
+pub const Activations = std.bit_set.Static(ADDONS_MAX);
+
 pub const Addon = union(enum) {
     none,
     text: []const u8,
     icon: command.Icon,
     button: Button,
+    /// Draw in this add-on's scope and report whether it performed an action.
+    custom: *const fn (*Context, AddonState) Error!bool,
+};
+
+pub const AddonState = struct {
+    anchor: ids.Id,
+    disabled: bool,
+    tab_index: u16,
+    /// The value at draw time. A suffix sees the edits from this frame.
+    value: []const u8,
 };
 
 pub const Button = struct {
     face: @import("toggle.zig").Face,
     tag: []const u8 = "",
+    size: @import("metrics.zig").ControlSize = .compact,
+    variant: ?buttons.Variant = null,
     disabled: bool = false,
 };
 
@@ -34,6 +49,9 @@ pub const Options = struct {
     input: text_input.InputOptions = .{},
     prefix: Addon = .none,
     suffix: Addon = .none,
+    /// Extra add-ons follow the legacy slot on each side, in slice order.
+    prefixes: []const Addon = &.{},
+    suffixes: []const Addon = &.{},
 };
 
 pub const SearchOptions = struct {
@@ -51,6 +69,9 @@ pub const Result = struct {
     input: text_input.InputResult,
     prefix_fired: bool = false,
     suffix_fired: bool = false,
+    /// Set bits refer to positions in `prefixes` and `suffixes`, not legacy slots.
+    prefix_actions: Activations = .empty,
+    suffix_actions: Activations = .empty,
     cleared: bool = false,
 };
 
@@ -60,6 +81,8 @@ pub fn input_group(
     buffer: *text_input.TextBuffer,
     options: Options,
 ) Error!Result {
+    if (options.prefixes.len > ADDONS_MAX) return error.ElementsFull;
+    if (options.suffixes.len > ADDONS_MAX) return error.ElementsFull;
     return draw(ctx, src, buffer, options, false);
 }
 
@@ -125,21 +148,27 @@ fn draw(
         try element.box_open(ctx, group_id, box);
     }
     defer ctx.close();
-    const prefix_fired = try addon(ctx, @src(), options.prefix, input.disabled, input.tab_index);
-    const escape = search and !input.disabled and buffer.len > 0 and
+    var state: AddonState = .{
+        .anchor = group_id,
+        .disabled = input.disabled,
+        .tab_index = input.tab_index,
+        .value = buffer.text(),
+    };
+    const prefix_fired = try addon(ctx, @src(), options.prefix, state);
+    const prefix_actions = try addons(ctx, @src(), options.prefixes, state);
+    const can_clear = search and !input.disabled and !input.read_only;
+    const escape = can_clear and buffer.len > 0 and
         (input.focus orelse (ctx.focus == input_id)) and take_escape(ctx, src);
     var result: Result = .{
         .input = try text_input.text_input(ctx, input_src, buffer, input),
         .prefix_fired = prefix_fired,
+        .prefix_actions = prefix_actions,
     };
-    result.suffix_fired = try addon(
-        ctx,
-        @src(),
-        options.suffix,
-        input.disabled or (search and buffer.len == 0),
-        input.tab_index,
-    );
-    if (search and (escape or result.suffix_fired) and buffer.len > 0) {
+    state.value = buffer.text();
+    if (search) state.disabled = !can_clear or buffer.len == 0;
+    result.suffix_fired = try addon(ctx, @src(), options.suffix, state);
+    result.suffix_actions = try addons(ctx, @src(), options.suffixes, state);
+    if (can_clear and (escape or result.suffix_fired) and buffer.len > 0) {
         try clear(ctx, src, buffer, input, &result);
     }
     return result;
@@ -181,14 +210,29 @@ fn clear(
     ctx.refresh(src);
 }
 
-fn addon(
+fn addons(
     ctx: *Context,
     src: SourceLocation,
-    face: Addon,
-    disabled: bool,
-    tab_index: u16,
-) Error!bool {
-    const color: command.ColorToken = if (disabled) .faint else .muted;
+    faces: []const Addon,
+    state: AddonState,
+) Error!Activations {
+    std.debug.assert(faces.len <= ADDONS_MAX);
+    var result: Activations = .empty;
+    for (faces, 0..) |face, index| {
+        if (face == .none) continue;
+        var child = state;
+        child.anchor = try element.box_begin(ctx, src, .{
+            .key = .{ .number = index },
+            .align_y = .center,
+        });
+        defer element.box_end(ctx);
+        if (try addon(ctx, @src(), face, child)) result.set(index);
+    }
+    return result;
+}
+
+fn addon(ctx: *Context, src: SourceLocation, face: Addon, state: AddonState) Error!bool {
+    const color: command.ColorToken = if (state.disabled) .faint else .muted;
     switch (face) {
         .none => {},
         .text => |text| _ = try element.label(ctx, src, text, .{ .color = color, .wrap = .none }),
@@ -200,19 +244,25 @@ fn addon(
                 .wrap = .none,
             });
         },
+        .custom => |draw_child| {
+            const fired = try draw_child(ctx, state);
+            return !state.disabled and fired;
+        },
         .button => |button| return switch (button.face) {
             .text => |text| buttons.button(ctx, src, text, .{
                 .tag = button.tag,
-                .size = .compact,
-                .disabled = disabled or button.disabled,
-                .tab_index = tab_index,
+                .size = button.size,
+                .variant = button.variant orelse .secondary,
+                .disabled = state.disabled or button.disabled,
+                .tab_index = state.tab_index,
             }),
             .icon => |icon| buttons.icon_only(ctx, src, icon.glyph, .{
                 .tag = button.tag,
-                .size = .compact,
+                .size = button.size,
+                .variant = button.variant orelse .icon,
                 .accessible_label = icon.label,
-                .disabled = disabled or button.disabled,
-                .tab_index = tab_index,
+                .disabled = state.disabled or button.disabled,
+                .tab_index = state.tab_index,
             }),
         },
     }

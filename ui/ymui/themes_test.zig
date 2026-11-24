@@ -118,6 +118,18 @@ test "themes: Targino has the values of its source table" {
     try testing.expectEqual(keyword_control, targino.code.get(.keyword_control));
 }
 
+test "themes: only Targino overrides the success notice border" {
+    for (std.enums.values(themes.ThemeId)) |id| {
+        const chosen = themes.theme(id);
+        if (id == .targino) {
+            try testing.expectEqual(try parse_hex("#887589"), chosen.notice_success_border.?);
+            try testing.expectEqual(try parse_hex("#82af5f"), chosen.rgba(.success));
+        } else {
+            try testing.expectEqual(null, chosen.notice_success_border);
+        }
+    }
+}
+
 test "themes: each preset has readable text and dim text, and a selection apart from focus and hover" {
     for (std.enums.values(themes.ThemeId)) |id| {
         const chosen = themes.preset(id);
