@@ -316,6 +316,8 @@ pub const Config = struct {
     /// `YMIR_RUN_STATS`: a `call_stats` line per request and a `run_stats` line per turn go to
     /// this file. Empty: off.
     run_stats: []const u8 = "",
+    /// The session database path for stats, separate from the provider's cache key.
+    stats_session_path: ?[]const u8 = null,
     /// The planner of this session, if a rewind can save its brief.
     rewind_plan: ?rewind_module.Plan = null,
     /// The `thinking` setting: what each request sends, in its provider's form.
@@ -1952,8 +1954,9 @@ fn request(native: *Native, reminder: ?Continuation) TurnError!Answer {
 fn telemetry_meta(native: *const Native) telemetry.Meta {
     return .{
         .ts_ms = native.clock.wall_ms(),
+        .provider = native.config.descriptor.id,
         .model = native.config.model,
-        .session = native.config.session,
+        .session = native.config.stats_session_path orelse native.config.session,
         .cwd = native.config.parts.cwd,
     };
 }

@@ -610,6 +610,15 @@ const StartArgs = struct {
     lessons: []const u8 = "",
 };
 
+/// Use the model in force when the caller did not select one for the worker.
+fn start_model(coordination: *const Coordination, arena: Allocator) Allocator.Error![]const u8 {
+    const agent = coordination.agent orelse return "";
+    const stats = agent.stats();
+    if (stats.provider.len > 0 and stats.model.len > 0)
+        return arena.print("{s}/{s}", .{ stats.provider, stats.model });
+    return agent.selected(arena);
+}
+
 /// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; without a
 /// step it needs a name. details: {run, text}.
 fn start(
@@ -646,7 +655,7 @@ fn start(
         .scout = args.scout,
         .scout_skip = args.scout_skip,
         .name = args.name,
-        .model = args.model,
+        .model = if (args.model.len > 0) args.model else try coordination.start_model(arena),
         .effort = if (args.effort == .number_string and args.effort.number_string.len == 0)
             null
         else
@@ -706,7 +715,10 @@ fn plan(
         if (args.steps.len != 0 and coordination.coordinator.caller.role == .reviewer)
             return .{ .text = REVIEWER_STARTS, .failed = true };
         const steps = try arena.alloc(StepOut, args.steps.len);
+        var default_model: ?[]const u8 = null;
         for (args.steps, steps) |in, *out| {
+            if (in.task != null and in.model.len == 0 and default_model == null)
+                default_model = try coordination.start_model(arena);
             out.* = .{
                 .title = in.title,
                 .summary = in.summary,
@@ -714,7 +726,7 @@ fn plan(
                 .needs = in.needs,
                 .task = in.task,
                 .name = in.name,
-                .model = in.model,
+                .model = if (in.task != null and in.model.len == 0) default_model.? else in.model,
                 .effort = in.effort,
                 .scout = in.scout,
                 .scout_skip = in.scout_skip,

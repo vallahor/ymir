@@ -567,6 +567,182 @@ test "host context/compact saves a completed fold before the reply" {
     try testing.expect(std.mem.find(u8, next, "OLD-CONTEXT") == null);
 }
 
+test "host workers: an omitted model uses the parent's model at the provider and in stats" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("worker model test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    const stats_path = try arena.print("{s}/stats.jsonl", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp, stats_path,
+    } });
+    for ([_][]const u8{ home, state, temp }) |path| try std.Io.Dir.cwd().createDirPath(io, path);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    const parent_db = try session_module.db_path(arena, root, SESSION);
+    {
+        var writer = try session_module.Writer.open(gpa, io, parent_db, SESSION, 1);
+        writer.close();
+    }
+    const parent_folder = std.fs.path.dirname(parent_db).?;
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try arena.print("{s}/settings.json", .{parent_folder}),
+        .data = "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
+    });
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try arena.print("{s}/settings.json", .{state}),
+        .data = "{\"thinking\":\"low\"}",
+    });
+
+    const fake = @import("../providers/fake.zig");
+    const script =
+        \\local worker = start{task='Check the receiver', name='Receiver check',
+        \\    scout_skip='No files are needed', worktree=false}
+        \\return wait{ids={worker.run}, seconds=15}
+    ;
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "Worker finished" } },
+        .{ .script = .{ .text = "Parent finished" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    var url: [64]u8 = undefined;
+    const endpoint = provider.url(&url);
+    const env: []const []const u8 = &.{
+        try arena.print("HOME={s}", .{home}),
+        try arena.print("TMPDIR={s}", .{temp}),
+        try arena.print("YMIR_STATE_DIR={s}", .{state}),
+        try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
+        try arena.print("YMIR_RUN_STATS={s}", .{stats_path}),
+        try arena.print("YMIR_PROVIDER_LOOPBACK_URL={s}", .{endpoint}),
+        try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{endpoint}),
+        try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+        "YMIR_PROVIDER_LOOPBACK_KEY=receiver-key",
+        "YMIR_PROVIDER_LOOPBACK_MODELS=m-variant",
+        "YMIR_MODEL=fake/m-default",
+        "YMIR_WORKERS={\"worker\":{\"thinking\":\"high\"}}",
+        "YMIR_KEEPWARM=0",
+        "YMIR_TOOLS=all",
+        "PATH=/usr/bin:/bin",
+    };
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
+        .log_dir = root,
+        .state = state,
+        .env = env,
+    };
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = starter.starter(),
+        .worker_exe = starter.exe,
+        .worker_env = env,
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    var joined = false;
+    defer if (!joined) {
+        host.request_stop();
+        thread.join();
+    };
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [1024]u8 = undefined;
+    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}"));
+    _ = try result_of(try send_request(&client, &buffer, 3, "turn/start", "{\"session\":\"s_1\",\"input\":{\"text\":\"Start the receiver check\"}}"));
+    _ = try client.expect("\"type\":\"turn.completed\"");
+    try serving.await(io);
+    host.request_stop();
+    thread.join();
+    joined = true;
+    try testing.expectEqual(0, code);
+
+    try testing.expectEqual(3, provider.bodies.items.len);
+    for (provider.bodies.items, provider.routes.items) |body, route| {
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        try testing.expectEqualStrings("m-variant", request.object.get("model").?.string);
+        try testing.expectEqualStrings("Bearer receiver-key", route.authorization);
+        try testing.expectEqualStrings("high", request.object.get("reasoning_effort").?.string);
+    }
+    try testing.expect(std.mem.find(u8, provider.bodies.items[1], "Check the receiver") != null);
+
+    const store = @import("../store/store.zig");
+    var refusal: store.Refusal = .{};
+    const project_db = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
+    var db = try store.open(.project, project_db, .read_only, &refusal);
+    defer db.close();
+    const runs = try @import("../workers/db.zig").run_load(db, arena, false);
+    try testing.expectEqual(1, runs.len);
+    const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
+    const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
+    try expect_worker_model_stats(arena, stats_path, parent_db, worker_db);
+}
+
+fn expect_worker_model_stats(
+    arena: std.mem.Allocator,
+    stats_path: []const u8,
+    parent_db: []const u8,
+    worker_db: []const u8,
+) !void {
+    const data = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        stats_path,
+        arena,
+        .limited(64 * 1024),
+    );
+    var counts: [2][2]u32 = @splat(@splat(0));
+    var lines = std.mem.tokenizeScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        const row = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        try testing.expectEqualStrings("loopback/m-variant", row.object.get("model").?.string);
+        const session = row.object.get("session").?.string;
+        const session_index: u1 = if (std.mem.eql(u8, session, parent_db)) 0 else index: {
+            try testing.expectEqualStrings(worker_db, session);
+            break :index 1;
+        };
+        const kind = row.object.get("type").?.string;
+        const kind_index: u1 = if (std.mem.eql(u8, kind, "call_stats")) 0 else index: {
+            try testing.expectEqualStrings("run_stats", kind);
+            break :index 1;
+        };
+        counts[session_index][kind_index] += 1;
+    }
+    // The worker's notice can start another parent turn before the host stops.
+    try testing.expect(counts[0][0] >= 2);
+    try testing.expect(counts[0][1] >= 1);
+    try testing.expectEqualDeep([2]u32{ 1, 1 }, counts[1]);
+}
+
 fn expect_saved_compact(db_path: [:0]const u8) !void {
     const sqlite = @import("../store/sqlite.zig");
     var db = try sqlite.Db.open(db_path, .read_only);

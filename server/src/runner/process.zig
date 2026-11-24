@@ -989,6 +989,7 @@ pub fn run(
         .model = "",
         .model_control = if (model_control.db != null) model_control.source() else null,
         .session = session_id,
+        .stats_session_path = own_db,
         .skills = &skills,
         .head = prompt.head_of(prompt_role, outcome),
         .parts = .{
