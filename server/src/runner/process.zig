@@ -9738,6 +9738,86 @@ test "bench request: chat bytes with a discovered MCP tool" {
     try expect_model_request(.all, .chat, capture, .mcp_tool);
 }
 
+/// The names, sizes and change times of the files in `folder`, one line each, in name order.
+fn folder_state(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    const order = struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less;
+    std.mem.sort([]const u8, names.items, {}, order);
+    var out: std.ArrayList(u8) = .empty;
+    for (names.items) |name| {
+        const stat = try dir.statFile(io, name, .{});
+        try out.appendSlice(arena, try arena.print("{s} {d} {d}\n", .{
+            name, stat.size, stat.mtime.nanoseconds,
+        }));
+    }
+    return out.items;
+}
+
+test "workspace trust: a private state reads the HOME store and changes none of its files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "h/.ymir");
+    try tmp.dir.createDirPath(io, "h/repo/.git");
+    try tmp.dir.createDirPath(io, "state");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ base, "h" });
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const store_dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const reference = try std.fs.path.joinZ(arena, &.{ store_dir, trust.STORE_FILE });
+    // The reference program's store: a WAL database with the user's consent for repo.
+    try @import("../store/private.zig").ensure_private(reference);
+    var writer = try sqlite.Db.open(reference, .read_write);
+    try writer.exec("PRAGMA journal_mode = WAL");
+    try writer.exec("CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, " ++
+        "at INTEGER NOT NULL) WITHOUT ROWID");
+    var row = try writer.prepare("INSERT INTO trusted_root (root, how, at) VALUES (?1, 'user', 1)");
+    try row.bind_text(1, root);
+    try testing.expect(!(try row.step()));
+    row.finalize();
+    writer.close();
+    // The close checkpoints the WAL. Some SQLite builds keep the -wal and -shm files: remove
+    // them, so this case has none.
+    for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+        const sub_path = try arena.print("h/.ymir/{s}{s}", .{ trust.STORE_FILE, suffix });
+        tmp.dir.deleteFile(io, sub_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |rest| return rest,
+        };
+    }
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const state = try std.fs.path.join(arena, &.{ base, "state" });
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    // The store is closed: only trust.db is there, and no -shm comes.
+    const closed = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, closed, "-shm") == null);
+    try testing.expect((try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(closed, try folder_state(arena, io, store_dir));
+    // The reference program has the store open, with a -wal and a -shm: neither changes.
+    var open = try sqlite.Db.open(reference, .read_write);
+    defer open.close();
+    try open.exec("INSERT INTO trusted_root (root, how, at) VALUES ('/other', 'user', 2)");
+    const live = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, live, "-shm") != null);
+    try testing.expect((try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(live, try folder_state(arena, io, store_dir));
+}
+
 test "bench request: chat bytes on a worker's first request" {
     const capture = @embedFile("testdata/model_request/chat_worker.json.txt");
     try expect_model_request(.all, .chat, capture, .worker);

@@ -254,6 +254,13 @@ pub const Db = struct {
         return open_flags(path, c.OPEN_FULLMUTEX | c.OPEN_READONLY | c.OPEN_NOFOLLOW);
     }
 
+    /// Opens a URI filename (`file:PATH?QUERY`) read-only. Its query can hold `immutable=1`:
+    /// SQLite then takes no lock and makes or changes no `-shm` or `-wal` file.
+    pub fn open_uri_read_only(uri: [:0]const u8) Error!Db {
+        assert(std.mem.startsWith(u8, uri, "file:"));
+        return open_flags(uri, c.OPEN_FULLMUTEX | c.OPEN_READONLY | c.OPEN_URI);
+    }
+
     fn open_flags(path: [:0]const u8, flags: c_int) Error!Db {
         var handle: ?*c.sqlite3 = null;
         const code = c.sqlite3_open_v2(path.ptr, &handle, flags, null);
