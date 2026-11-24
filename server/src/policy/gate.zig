@@ -1717,6 +1717,63 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
     try testing.expect(!try statement.step());
 }
 
+test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordination calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const pol = "{\"rules\":[{\"deny\":\"spawn * model=*opus*\",\"why\":\"workers run on " ++
+        "cheaper models here\"},{\"deny\":\"signal yw_keep\"},{\"deny\":\"msg *\"}," ++
+        "{\"deny\":\"plan create\"}]}";
+    var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
+    defer gate.deinit();
+    const opus = "Blocked by the project policy: workers run on cheaper models here " ++
+        "(rule \"deny spawn * model=*opus*\").";
+    const Case = struct { tool: []const u8, args: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/claude-opus-4\"," ++
+                "\"worktree\":false}",
+            .text = opus,
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/claude-sonnet-4\"," ++
+                "\"worktree\":false}",
+            .text = "",
+        },
+        .{
+            .tool = "start",
+            .args = "{\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
+            .text = opus,
+        },
+        .{ .tool = "consult", .args = "{\"question\":\"q\",\"model\":\"p/opus\"}", .text = opus },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"cancel\",\"id\":\"yw_keep\"}",
+            .text = "Blocked by the project policy rule \"deny signal yw_keep\".",
+        },
+        .{ .tool = "worker", .args = "{\"action\":\"cancel\",\"id\":\"yw_other\"}", .text = "" },
+        .{
+            .tool = "msg",
+            .args = "{\"action\":\"send\",\"to\":\"supervisor\",\"text\":\"x\"}",
+            .text = "Blocked by the project policy rule \"deny msg *\".",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"create\",\"title\":\"t\"}",
+            .text = "Blocked by the project policy rule \"deny plan create\".",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"step\",\"step\":1,\"state\":\"active\"}",
+            .text = "",
+        },
+    };
+    for (cases) |case| try expect_routes(&gate, arena, case.tool, case.args, case.text);
+}
+
 test "policy_approval_batch: a worker's batch posts all its asks before it waits for any" {
     const db_module = @import("../workers/db.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
