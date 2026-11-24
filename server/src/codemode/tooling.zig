@@ -440,11 +440,13 @@ test "tooling: the system probe fills the block when a grammar or a server cover
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
     const types = [_]FileType{
-        .{ .extension = ".lua", .language = .lua },
+        .{ .extension = ".js", .language = .javascript },
+        .{ .extension = ".ts", .language = .typescript },
         .{ .extension = ".zig", .language = .zig },
     };
     try testing.expectEqualStrings(OPEN ++
-        "Tree-sitter covers .lua .zig: outline, symbols, callers, refs and region work on these " ++
+        "Tree-sitter covers .js .ts .zig: outline, symbols, callers, refs and region work on " ++
+        "these " ++
         "files.\n" ++
         "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
         CLOSE, try section(arena, &types, system.probe()));
@@ -454,11 +456,11 @@ test "tooling: the system probe gives no block when no grammar and no server cov
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    // TypeScript has no grammar and no server on an empty PATH.
+    // No built-in shell outline or configured shell server.
     const table = try languages.merge(arena, &.{});
     var system: SystemProbe = .init(testing.allocator, testing.io, &table, "");
     defer system.deinit();
-    const types = [_]FileType{.{ .extension = ".ts", .language = .typescript }};
+    const types = [_]FileType{.{ .extension = ".sh", .language = .shell }};
     try testing.expectEqualStrings("", try section(arena, &types, system.probe()));
     // The python grammar can be downloaded but is not installed: it does not count.
     const python = [_]FileType{.{ .extension = ".py", .language = .python }};
