@@ -22,6 +22,7 @@ const codec = @import("../wire/codec.zig");
 const scan = @import("../wire/scan.zig");
 const telemetry = @import("../telemetry.zig");
 const prompt = @import("prompt.zig");
+const cache_watch = @import("cache_watch.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -87,7 +88,8 @@ pub const AnswerUsage = struct {
     usage: types.Usage,
     cost: telemetry.Cost,
     stop: ?types.StopReason,
-    cache_why: ?prompt.Why,
+    /// Why the request's cached prefix changed.
+    cache_why: cache_watch.Why = .{},
 };
 
 /// The rows of `message`, in `arena`. `calls`: the assistant message before it, whose calls
@@ -207,9 +209,10 @@ fn write_answer_usage(w: *Writer, answer: *const AnswerUsage) Writer.Error!void 
             reported,
         },
     );
-    if (answer.cache_why) |why| {
-        try w.writeAll(",\"cacheWhy\":");
-        try codec.write_string(w, @tagName(why));
+    const why = answer.cache_why;
+    if (why.cause != .none) {
+        try w.print(",\"cacheWhy\":\"{s}\"", .{why.cause.name()});
+        if (why.bytes > 0) try w.print(",\"cacheWhyBytes\":{d}", .{why.bytes});
     }
 }
 

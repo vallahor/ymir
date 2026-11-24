@@ -46,6 +46,7 @@ const mention = @import("mention.zig");
 const tools_module = @import("tools.zig");
 const catalog = @import("../harness/catalog.zig");
 const Keepwarm = @import("keepwarm.zig");
+const cache_watch = @import("cache_watch.zig");
 const Guide = @import("guide.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 pub const effort_escalate = @import("effort_escalate.zig");
@@ -97,11 +98,20 @@ saved_messages: u32 = 0,
 saved_blocks: u32 = 0,
 pin: ?prompt.Pin = null,
 pin_loaded: bool = false,
-/// A fold or a rewind changed the history since the last request.
-rewritten: bool = false,
+/// What changed the history since the last request.
+rewrite: prompt.Rewrite = .none,
+/// The summary of the last fold in bytes.
+fold_bytes: u64 = 0,
 /// Why the last prefix was fresh; null: the pin went out as it was.
 pin_why: ?prompt.Why = null,
-last_request_ms: ?i64 = null,
+/// What the last adoption changed, and whether the pin found the cache cold.
+pin_cause: cache_watch.Why = .{},
+pin_cold: bool = false,
+/// The last use of the provider's cache (wall ms; 0: none) and its life then (0: not known).
+cache_used_ms: i64 = 0,
+cache_ttl_ms: i64 = 0,
+/// The previous request's digests, across runs: what differs from it names the cause.
+cache_seen: cache_watch.Seen = .{},
 /// The first call of the current batch has already joined its stream.
 stream_ready: bool = false,
 stream_answer_ms: ?i64 = null,
@@ -905,7 +915,7 @@ pub fn use_model(native: *Native, pick: ModelPick) void {
     native.history.model_changed();
     native.keepwarm = .{ .enabled = native.config.keepwarm and pick.descriptor.flags.keepwarm };
     native.effort.up = false;
-    native.rewritten = true;
+    if (native.rewrite == .none) native.rewrite = .rewind;
     native.active_route = null;
     native.lock();
     defer native.unlock();
@@ -1659,21 +1669,33 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         CODEMODE_NAME,
     )) mode else .all;
     const schemas = own;
+    const level = native.thinking_now();
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
+        .thinking = if (level == .adaptive) "" else @tagName(level),
         .user = prompt.user_digest(native.config.parts),
+        .parts = prompt.user_parts_of(native.config.parts),
         .head = native.config.head,
         .tail = tail.written(),
         .tools = schemas,
         .preferred = prompt.preferred_of(schemas),
     };
-    const since: ?i64 = if (native.last_request_ms) |last| native.clock.wall_ms() - last else null;
+    const life_ms = if (native.cache_ttl_ms > 0)
+        native.cache_ttl_ms
+    else
+        cache_watch.cache_life_ms(native.config.descriptor.wire);
+    const facts: prompt.Facts = .{
+        .rewrite = native.rewrite,
+        .fold_bytes = native.fold_bytes,
+        .cold = cache_watch.pin_cold(native.clock.wall_ms(), native.cache_used_ms, life_ms),
+    };
     const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
-    native.pin_why = prompt.decide(
-        held,
-        fresh,
-        .{ .rewritten = native.rewritten, .since_last_ms = since },
-    );
+    native.pin_why = prompt.decide(held, fresh, facts);
+    native.pin_cold = facts.cold;
+    native.pin_cause = if (native.pin_why) |why|
+        prompt.adoption_cause(held, why, fresh, facts)
+    else
+        .{};
     const adopts = native.pin_why != null;
     if (adopts or !native.policy_pinned) {
         // The fresh block goes out with a fresh prefix; the model knows it from then on.
@@ -1698,7 +1720,7 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
             } else |_| {}
         }
     }
-    native.rewritten = false;
+    native.rewrite = .none;
     return &native.pin.?;
 }
 
@@ -1799,9 +1821,7 @@ fn request_of(
         with_reminder[projected.len] = .{ .role = .user, .blocks = block[0..1] };
         break :messages with_reminder;
     } else projected;
-    const configured_level = native.thinking_level.load(.acquire);
-    const routed_level = if (native.active_route) |route| route.thinking else null;
-    const level = routed_level orelse configured_level;
+    const level = native.thinking_now();
     const sent = thinking_module.sent(native.config.descriptor, native.config.model, level);
     return .{
         .model = native.config.model,
@@ -1817,6 +1837,45 @@ fn request_of(
         ),
         .cache_key = native.config.session,
     };
+}
+
+/// The thinking level the next request sends: the route's, else the configured one.
+fn thinking_now(native: *const Native) thinking_module.Level {
+    const configured_level = native.thinking_level.load(.acquire);
+    const routed_level = if (native.active_route) |route| route.thinking else null;
+    return routed_level orelse configured_level;
+}
+
+/// Digests `sent` for the run's cache diagnostics and names why its cached prefix changed.
+/// `reminder`: the last message is the request-only continuation reminder.
+fn observe_cache(native: *Native, sent: *const types.Request, reminder: bool) cache_watch.Why {
+    const known = native.cache_seen.ready;
+    const stats = &native.run_stats;
+    assert(sent.messages.len >= @intFromBool(reminder));
+    _ = stats.cache.observe(.{
+        .provider = native.config.descriptor.id,
+        .wire = native.config.descriptor.wire,
+        .session = native.config.session,
+        .request = sent,
+        .messages = sent.messages[0 .. sent.messages.len - @intFromBool(reminder)],
+        .generation = .{ stats.folds, stats.rewinds },
+    }, &native.cache_seen);
+    const why = cache_watch.cause_of(.{
+        .adopted = native.pin_why,
+        .cold = native.pin_cold,
+        .cause = native.pin_cause,
+    }, stats.cache.delta, known, sent);
+    stats.cache.causes.getPtr(why.cause).* += 1;
+    return why;
+}
+
+/// The provider's cache was used now: its life follows the request's cache length.
+fn cache_touched(native: *Native, long: bool) void {
+    native.cache_used_ms = native.clock.wall_ms();
+    native.cache_ttl_ms = if (long)
+        cache_watch.CACHE_LIFE_LONG_MS
+    else
+        cache_watch.cache_life_ms(native.config.descriptor.wire);
 }
 
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
@@ -1987,8 +2046,15 @@ fn request_answer(
     const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
     call.prepare_end_ns = native.clock.monotonic_ns();
-    call.cache_why = if (native.pin_why) |why| @tagName(why) else "";
+    const why = native.observe_cache(&sent, reminder != null);
+    call.cache_why = why.cause.name();
+    call.cache_why_bytes = why.bytes;
     call.effort = if (sent.effort) |effort| @tagName(effort) else "";
+    const gap_cold = cache_watch.gap_cold(
+        native.clock.wall_ms(),
+        native.cache_used_ms,
+        native.cache_ttl_ms,
+    );
     var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
     var appended_answer = false;
     errdefer collect.recover_stream(appended_answer);
@@ -2006,7 +2072,8 @@ fn request_answer(
         call.body_bytes = result.body_bytes;
         native.run_stats.retries += result.attempts -| 1;
     } else |_| {}
-    native.last_request_ms = native.clock.wall_ms();
+    const answered = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
+    if (answered or collect.usage != null) native.cache_touched(sent.cache_long);
     if (collect.oom) return error.OutOfMemory;
     if (collect.queue_full) return error.QueueFull;
     for (collect.partial_text.items) |text| try native.history.append_text(.assistant, text);
@@ -2020,6 +2087,19 @@ fn request_answer(
     call.text_chars = collect.text.items.len;
     call.thinking_chars = collect.thinking_bytes;
     native.run_stats.request(call.usage, cost);
+    const descriptor = native.config.descriptor;
+    native.run_stats.cache.report(descriptor.id, descriptor.wire, collect.usage orelse .{});
+    if (outcome) |result| {
+        // The transport's earlier attempts of this request: counted, with no usage.
+        var earlier = result.attempts -| 1;
+        while (earlier > 0) : (earlier -= 1) {
+            native.run_stats.cache.report(descriptor.id, descriptor.wire, .{});
+        }
+    } else |_| {}
+    if (gap_cold and call.usage.cache_write > 0) {
+        native.run_stats.gap_writes += 1;
+        native.run_stats.gap_write_tokens += call.usage.cache_write;
+    }
     if (native.stopped()) {
         // The text that came stays in the history; calls without their end go.
         if (collect.text.items.len > 0) try native.history.append_text(
@@ -2118,7 +2198,7 @@ fn request_answer(
             .usage = collect.usage orelse .{},
             .cost = cost orelse .unknown,
             .stop = collect.stop,
-            .cache_why = native.pin_why,
+            .cache_why = why,
         },
     });
     if (collect.started) {
@@ -2438,7 +2518,8 @@ fn fold_run(
     try native.save_fold(keep, cut.keep_row);
     native.folds += 1;
     native.run_stats.folds += 1;
-    native.rewritten = true;
+    native.rewrite = .fold;
+    native.fold_bytes = note.len;
     native.context_tokens = 0;
     return .{
         .summary = note,
@@ -2807,7 +2888,7 @@ fn rewind_after(native: *Native) TurnError!void {
                 native.saved_blocks = @intCast(kept_blocks);
             }
             native.tools.folded();
-            native.rewritten = true;
+            if (native.rewrite == .none) native.rewrite = .rewind;
             native.context_tokens = 0;
             try native.append_rewind_reminder(
                 try rewind_module.note(arena, dropped_count, report, files, step),
@@ -3300,6 +3381,7 @@ fn ping(native: *Native) void {
         ok and collect.failure == null,
         usage.cache_read,
     );
+    if (ok and collect.failure == null) native.cache_touched(sent.cache_long);
 }
 
 /// The sink of one call: the text, the thinking, the tool calls and the usage.

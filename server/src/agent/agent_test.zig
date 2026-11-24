@@ -5477,12 +5477,16 @@ test "agent history log: fold scaling survives a restart for threshold and compa
         for (uninterrupted.rows.items[0..last], restarted.rows.items[0..last]) |left, right| {
             try testing.expectEqualStrings(left, right);
         }
-        // The final request rewrites a held pin or makes a new pin after a restart.
-        const live_head, const live_tail = std.mem.cut(
+        // The final request rewrites a held pin for the fold, with the summary's size, or makes
+        // a new pin after a restart.
+        const live_head, const live_rest = std.mem.cut(
             u8,
             uninterrupted.rows.items[last],
-            ",\"cacheWhy\":\"rewrite\"",
+            ",\"cacheWhy\":\"fold\",\"cacheWhyBytes\":",
         ) orelse return error.TestUnexpectedResult;
+        const digits = std.mem.findNone(u8, live_rest, "0123456789") orelse live_rest.len;
+        try testing.expect(digits > 0);
+        const live_tail = live_rest[digits..];
         const reopened_head, const reopened_tail = std.mem.cut(
             u8,
             restarted.rows.items[last],
@@ -5829,7 +5833,27 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
         run.get("costAccounting").?.object.get("unknown").?.integer,
     );
     // The agent keeps no cache diagnostics, and its pings run only between turns.
-    try testing.expectEqual(@as(usize, 0), run.get("cacheDiagnostics").?.object.count());
+    // The cache diagnostics: the first request is unknown, the grown history is stable; one
+    // provider row with both attempts and their reported tokens; one cause, the new pin.
+    const cache = run.get("cacheDiagnostics").?.object;
+    try testing.expectEqualStrings("logical_history_prefix", cache.get("scope").?.string);
+    try testing.expectEqual(@as(i64, 1), cache.get("unknown").?.integer);
+    try testing.expectEqual(@as(i64, 1), cache.get("stable").?.integer);
+    try testing.expectEqual(@as(i64, 0), cache.get("changed").?.integer);
+    try testing.expectEqual(@as(i64, 0), cache.get("reset").?.integer);
+    try testing.expectEqual(@as(i64, 0), cache.get("historyChanges").?.integer);
+    const usage_rows = cache.get("usage").?.array.items;
+    try testing.expectEqual(@as(usize, 1), usage_rows.len);
+    const row = usage_rows[0].object;
+    const provider, _ = std.mem.cutScalar(u8, run.get("model").?.string, '/').?;
+    try testing.expectEqualStrings(provider, row.get("provider").?.string);
+    try testing.expectEqual(@as(i64, 2), row.get("attempts").?.integer);
+    try testing.expectEqual(@as(i64, 200), row.get("uncachedInput").?.integer);
+    try testing.expectEqual(@as(i64, 2), row.get("uncachedInputReported").?.integer);
+    const causes = cache.get("causes").?.object;
+    try testing.expectEqual(@as(usize, 1), causes.count());
+    try testing.expectEqual(@as(i64, 1), causes.get("new").?.integer);
+    try testing.expectEqual(@as(i64, 0), run.get("gapWrites").?.integer);
     try testing.expectEqual(@as(i64, 0), run.get("pings").?.integer);
     const bash = run.get("tools").?.object.get("bash").?.object;
     try testing.expectEqual(@as(i64, 1), bash.get("calls").?.integer);
