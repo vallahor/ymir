@@ -945,7 +945,7 @@ fn name_search(
         &sources,
         &all,
     );
-    if (failure) |result| return result;
+    if (failure) |why| return incomplete_search(arena, why);
     const scope = try files.display_read(arena, context, full);
     var where: Io.Writer.Allocating = .init(arena);
     write_where(
@@ -1232,10 +1232,16 @@ fn collect(
     source_left: ?*u32,
     sources: *std.ArrayList(Source),
     all: *std.ArrayList(Entry),
-) Allocator.Error!?Result {
+) Allocator.Error!?[]const u8 {
     const walked = try files.walk_for(arena, context, full);
     const prefix = try files.walk_prefix(arena, context, full);
-    const sources_start = sources.items.len;
+    // Discovery first, as a grep for each name: the files with a line that holds a name, in
+    // any case. The match count is checked before the candidate count.
+    const Candidate = struct { relative: []const u8, data: []const u8 };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    var over_candidates = false;
+    const line_counts = try arena.alloc(u32, names.len);
+    @memset(line_counts, 0);
     for (walked.files.items) |relative| {
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
@@ -1247,27 +1253,37 @@ fn collect(
         if (source_left == null and
             (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe))) continue;
         if (!holds_any(probe, names)) continue;
-        if (sources.items.len - sources_start >= CANDIDATES_MAX) {
-            return try files.fail(
-                arena,
-                "incomplete search: more than {d} candidate files; narrow the path or symbols",
-                .{CANDIDATES_MAX},
-            );
+        for (names, line_counts) |name, *count| {
+            count.* += matching_lines(probe, bare_of(name));
+            if (count.* > MATCHING_LINES_MAX) return "incomplete candidate search: " ++
+                "matching-line limit reached; narrow the path or symbols";
         }
+        if (candidates.items.len == CANDIDATES_MAX) over_candidates = true;
+        if (over_candidates) continue;
+        try candidates.append(arena, .{
+            .relative = relative,
+            .data = if (source_left == null) try arena.dupe(u8, probe) else "",
+        });
+    }
+    if (over_candidates) return try arena.print(
+        "incomplete search: more than {d} candidate files; narrow the path or symbols",
+        .{CANDIDATES_MAX},
+    );
+    for (candidates.items) |candidate| {
+        const relative = candidate.relative;
+        const file_full = try std.fs.path.join(arena, &.{ full, relative });
         const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
         const data = if (source_left) |left| switch (try read_source(arena, context, file_full, left)) {
             .bytes => |bytes| data: {
-                if (files.has_nul(bytes)) {
-                    const why = try arena.print("binary candidate {s}; source not supplied", .{shown});
-                    return try eager_search_failure(arena, why);
-                }
+                if (files.has_nul(bytes))
+                    return try arena.print("binary candidate {s}; source not supplied", .{shown});
                 break :data bytes;
             },
-            .failure => |failure| {
-                const why = try arena.print("cannot read candidate {s}: {s}", .{ shown, failure.text });
-                return try eager_search_failure(arena, why);
-            },
-        } else try arena.dupe(u8, probe);
+            .failure => |failure| return try arena.print(
+                "cannot read candidate {s}: {s}",
+                .{ shown, failure.text },
+            ),
+        } else candidate.data;
         const source = try source_of(
             arena,
             finder,
@@ -1342,10 +1358,10 @@ fn recover(
             &sources,
             &all,
         );
-        if (failure) |result| return try files.fail(
+        if (failure) |why| return try files.fail(
             arena,
             "{s} does not exist; recovery search failed: {s}",
-            .{ path, result.text },
+            .{ path, why },
         );
         const scope = all.items[start..];
         var next: std.ArrayList([]const u8) = .empty;
@@ -1537,16 +1553,32 @@ fn project_root(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]con
     return dir;
 }
 
-fn eager_search_failure(arena: Allocator, why: []const u8) Allocator.Error!Result {
+fn incomplete_search(arena: Allocator, why: []const u8) Allocator.Error!Result {
     return files.fail(arena, "incomplete symbol search: {s}; absence is not established; " ++
         "narrow the path or use LSP/text search", .{why});
 }
 
+/// The lines one name's candidate search counts at most, as grep's line limit; more: the
+/// search is incomplete.
+const MATCHING_LINES_MAX: u32 = 5000;
+
+/// A name, in any case, is in `data` (grep's literal, case-blind candidate search).
 fn holds_any(data: []const u8, names: []const []const u8) bool {
     for (names) |name| {
-        if (std.mem.find(u8, data, bare_of(name)) != null) return true;
+        if (std.ascii.findIgnoreCase(data, bare_of(name)) != null) return true;
     }
     return false;
+}
+
+/// The lines of `data` that hold `name` in any case.
+fn matching_lines(data: []const u8, name: []const u8) u32 {
+    assert(name.len > 0);
+    var count: u32 = 0;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (std.ascii.findIgnoreCase(line, name) != null) count += 1;
+    }
+    return count;
 }
 
 fn write_where(
@@ -3392,6 +3424,29 @@ test "read defs: a missing file's recovery search over the candidate limit is in
     try testing.expect(std.mem.find(u8, result.text, "does not exist; recovery search failed: " ++
         "incomplete search") != null);
     try testing.expect(std.mem.find(u8, result.text, "Target ·") == null);
+    // Enough references to fill the line limit before a declaration in a later file.
+    const references = try fixture.arena_state.allocator().alloc(u8, 20 * 5001);
+    for (0..5001) |index| @memcpy(references[index * 20 ..][0..20], "// Target reference\n");
+    try fixture.put("lines/a.odin", references);
+    try fixture.put("lines/z.odin", "package p\nTarget :: proc() {}\n");
+    const lines_args = "{\"path\":\"lines/guess.odin\",\"symbol\":\"Target\"}";
+    const lines = try fixture.call(files.read, lines_args, false);
+    try testing.expect(lines.failed);
+    const limit = "incomplete candidate search: matching-line limit reached; narrow the path " ++
+        "or symbols";
+    const lines_failure = "lines/guess.odin does not exist; recovery search failed: " ++ limit;
+    try testing.expectEqualStrings(lines_failure, lines.text);
+    // A folder's symbol search fails whole, as an incomplete search.
+    const folder_args = "{\"path\":\"lines\",\"symbol\":\"Target\"}";
+    const folder = try fixture.call(files.read, folder_args, false);
+    try testing.expect(folder.failed);
+    try testing.expectEqualStrings("incomplete symbol search: " ++ limit ++ "; absence is not " ++
+        "established; narrow the path or use LSP/text search", folder.text);
+    // At the limit the search is complete.
+    try fixture.put("lines/a.odin", references[0 .. 20 * 4999]);
+    const complete = try fixture.call(files.read, lines_args, false);
+    try testing.expect(!complete.failed);
+    try testing.expect(std.mem.find(u8, complete.text, "Target · lines/z.odin:2") != null);
 }
 
 test "read defs: refs_skip of a file with no grammar" {
