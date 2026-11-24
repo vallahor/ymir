@@ -114,6 +114,7 @@ pub const Call = struct {
     failed: bool,
     /// A call without effects: counted, not listed.
     read: bool = false,
+    outline_read: bool = false,
     /// The index of its top-level statement.
     stmt: u32 = 0,
     /// The run of its top-level statement, counted from 0 (a goto runs a statement again).
@@ -602,11 +603,19 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     assert(f.failed <= f.calls.len);
     var ok: usize = 0;
     var ok_reads: usize = 0;
-    for (f.calls) |c| {
+    var outlines: usize = 0;
+    var outlines_before_failure: usize = 0;
+    for (f.calls, 1..) |c, number| {
         if (c.failed) continue;
         ok += 1;
         if (c.read) ok_reads += 1;
+        if (c.outline_read) {
+            outlines += 1;
+            if (number < f.failed) outlines_before_failure += 1;
+        }
     }
+    ok += outlines;
+    ok_reads += outlines;
     var not_run_reads: usize = 0;
     for (f.not_run) |st| {
         if (st.effect != .write) not_run_reads += 1;
@@ -614,15 +623,17 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
     try w.writeAll("summary: ");
     if (f.failed > 0) {
         const c = f.calls[f.failed - 1];
-        try w.print("call {d} failed (line {d}): {s}", .{ f.failed, f.stopped, c.name });
+        const number = f.failed + outlines_before_failure;
+        try w.print("call {d} failed (line {d}): {s}", .{ number, f.stopped, c.name });
         if (c.what.len > 0) {
             try w.writeByte(' ');
             try model_text.raw(w, c.what);
         }
     } else {
+        const calls = f.calls.len + outlines;
         try w.print(
             "the script failed at line {d} after {d} {s}",
-            .{ f.stopped, f.calls.len, plural(f.calls.len, "call", "calls") },
+            .{ f.stopped, calls, plural(calls, "call", "calls") },
         );
     }
     try w.print("; {d} ok", .{ok});
@@ -637,10 +648,13 @@ pub fn render(w: *Writer, f: Failure) Writer.Error!void {
         const k = @min(rows, CALLS_SHOWN);
         try w.print("\ncalls[{d}]{{n,status,tool,arg:raw}}:", .{k});
         var n: usize = 0;
+        var number: usize = 0;
         for (f.calls, 0..) |c, i| {
+            number += 1;
+            defer number += @intFromBool(c.outline_read and !c.failed);
             if (!listed(f, i) or n == k) continue;
             n += 1;
-            try w.print("\n  {d},", .{i + 1});
+            try w.print("\n  {d},", .{number});
             try model_text.cell(w, if (c.failed) "failed" else "ok");
             try w.writeByte(',');
             try model_text.cell(w, c.name);

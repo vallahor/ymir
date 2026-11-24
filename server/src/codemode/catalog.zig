@@ -64,6 +64,8 @@ pub const Result = struct {
     /// The structured fields as one JSON object ("": none).
     details_json: []const u8 = "",
     failed: bool = false,
+    /// The grep result includes a read-only outline of its hits.
+    outline_read: bool = false,
     /// A script's result: the calls it made, in run order.
     nested: []const Nested = &.{},
     /// A navigation line for the model ("" none): the run shows it after the script's output,

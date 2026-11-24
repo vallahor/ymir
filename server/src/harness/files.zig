@@ -1914,7 +1914,11 @@ pub fn grep(
                 .{ .emit_null_optional_fields = false },
             ) catch return error.OutOfMemory;
     }
-    return .{ .text = out.written(), .details_json = details };
+    return .{
+        .text = out.written(),
+        .details_json = details,
+        .outline_read = structured and form != .body and run.items.items.len > 0,
+    };
 }
 
 /// A grep backend can return only files that contain the needle. Use the file list to tell

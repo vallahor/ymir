@@ -455,6 +455,7 @@ const HarnessView = struct {
             .text = result.text,
             .details_json = result.details_json,
             .failed = result.failed,
+            .outline_read = result.outline_read,
             .nav = result.nav,
         };
     }

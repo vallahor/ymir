@@ -261,6 +261,7 @@ fn wait(context: *anyopaque, id: catalog.CallId, arena: std.mem.Allocator) error
         .text = try arena.dupe(u8, result.text),
         .details_json = try arena.dupe(u8, result.details_json),
         .failed = result.failed,
+        .outline_read = result.outline_read,
         .nav = try arena.dupe(u8, result.nav),
     };
 }

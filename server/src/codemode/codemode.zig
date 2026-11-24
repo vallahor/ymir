@@ -2068,6 +2068,7 @@ fn record_nested(
         .what = try call_what(runner.arena, args_json),
         .failed = result.failed,
         .read = read,
+        .outline_read = result.outline_read,
         .stmt = call.stmt,
         .run = call.run,
         .path = call.path,
