@@ -1044,14 +1044,15 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     try h.finish();
 }
 
-test "agent core: a mixed answer publishes and keeps its results in answer order" {
+/// A read, an edit, a script and a read: the writes run first, the script alone, the reads last.
+const MIXED_CALLS = [_][2][]const u8{
+    .{ "r1", "read" }, .{ "e1", "edit" }, .{ "c1", "codemode" }, .{ "r2", "read" },
+};
+
+/// A recorded chat stream whose answer makes `calls` (id, name), each with "{}".
+fn record_calls(record: *std.ArrayList(u8), calls: []const [2][]const u8) !void {
     const call = "{{\"index\":{d},\"id\":\"{s}\",\"type\":\"function\",\"function\":" ++
         "{{\"name\":\"{s}\",\"arguments\":\"{{}}\"}}}}";
-    const calls = [_][2][]const u8{
-        .{ "r1", "read" }, .{ "e1", "edit" }, .{ "c1", "codemode" }, .{ "r2", "read" },
-    };
-    var record: std.ArrayList(u8) = .empty;
-    defer record.deinit(testing.allocator);
     try record.appendSlice(testing.allocator, "data: {\"choices\":[{\"index\":0,\"delta\":" ++
         "{\"role\":\"assistant\",\"tool_calls\":[");
     for (calls, 0..) |pair, index| {
@@ -1061,6 +1062,13 @@ test "agent core: a mixed answer publishes and keeps its results in answer order
     try record.appendSlice(testing.allocator, "]},\"finish_reason\":null}]}\n\n" ++
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
         "data: [DONE]\n\n");
+}
+
+test "agent core: a mixed answer publishes and keeps its results in answer order" {
+    const calls = MIXED_CALLS;
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record_calls(&record, &calls);
     const replies = [_]fake.Reply{
         .{ .recorded = record.items },
         .{ .script = .{ .text = "ok" } },
@@ -1093,6 +1101,42 @@ test "agent core: a mixed answer publishes and keeps its results in answer order
         try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
         const text = block.tool_result.parts[0].text;
         try testing.expect(std.mem.find(u8, written, text) != null);
+    }
+    try h.finish();
+}
+
+test "agent core: a cancel in a mixed answer keeps one result per call in answer order" {
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record_calls(&record, &MIXED_CALLS);
+    const replies = [_]fake.Reply{.{ .recorded = record.items }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true, .block = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    var waited: u32 = 0;
+    while (!t.started.load(.acquire) and waited < 5000) : (waited += 1)
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expect(t.started.load(.acquire));
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+    // The edit runs first and ends interrupted; the script and the reads never start.
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 3), messages.len);
+    const results = messages[2].blocks;
+    try testing.expectEqual(MIXED_CALLS.len, results.len);
+    const texts = [_][]const u8{
+        History.NOT_STARTED, tools_module.INTERRUPTED, History.NOT_STARTED, History.NOT_STARTED,
+    };
+    for (results, MIXED_CALLS, texts) |block, pair, text| {
+        try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
+        try testing.expectEqualStrings(text, block.tool_result.parts[0].text);
+        try testing.expect(block.tool_result.is_error);
     }
     try h.finish();
 }
