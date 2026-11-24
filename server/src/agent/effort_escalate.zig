@@ -183,8 +183,11 @@ const Fixture = struct {
     descriptor: Descriptor,
     model: []const u8,
 
-    fn init(id: []const u8, model: []const u8, mode: Mode) Fixture {
-        return with_descriptor(descriptor_module.find(id).?, model, mode);
+    /// A built-in descriptor by id. An id outside the table is a test failure with an error,
+    /// not a crash of the test binary.
+    fn init(id: []const u8, model: []const u8, mode: Mode) error{NotBuiltIn}!Fixture {
+        const found = descriptor_module.find(id) orelse return error.NotBuiltIn;
+        return with_descriptor(found, model, mode);
     }
 
     fn with_descriptor(descriptor: *const Descriptor, model: []const u8, mode: Mode) Fixture {
@@ -261,35 +264,43 @@ test "effort escalation: each structured failure sends one level up, its pass go
 
 test "effort escalation: one level above the default, capped at the model's highest" {
     // An adaptive Anthropic model: the API's default is high, its highest xhigh.
-    var opus: Fixture = .init("anthropic", "claude-opus-5-5", .force);
+    var opus: Fixture = try .init("anthropic", "claude-opus-5-5", .force);
     defer opus.deinit();
     try testing.expectEqual(.xhigh, try opus.script(&.{CHECK_FAIL}));
     // A second failure: still one level up, not two.
     try testing.expectEqual(.xhigh, try opus.script(&.{CHECK_FAIL}));
     // A 4.6 model stops at high, its default: nothing to send.
-    var opus_46: Fixture = .init("anthropic", "claude-opus-4-6", .force);
+    var opus_46: Fixture = try .init("anthropic", "claude-opus-4-6", .force);
     defer opus_46.deinit();
     try testing.expectEqual(null, try opus_46.script(&.{CHECK_FAIL}));
     try testing.expect(opus_46.state.up);
     // A budget model: its default budget is medium's.
-    var haiku: Fixture = .init("anthropic", "claude-haiku-4-5", .force);
+    var haiku: Fixture = try .init("anthropic", "claude-haiku-4-5", .force);
     defer haiku.deinit();
     try testing.expectEqual(.high, try haiku.script(&.{CHECK_FAIL}));
     // Responses: medium to high; chat: medium to high, its highest.
     var responses: Fixture = .with_descriptor(RESPONSES, "gpt-6", .force);
     defer responses.deinit();
     try testing.expectEqual(.high, try responses.script(&.{CHECK_FAIL}));
-    var chat: Fixture = .init("openai", "gpt-4.1", .force);
+    var chat: Fixture = try .init("openai", "gpt-4.1", .force);
     defer chat.deinit();
     try testing.expectEqual(.high, try chat.script(&.{CHECK_FAIL}));
     // GLM takes no effort levels.
-    var glm: Fixture = .init("zai", "glm-5", .force);
+    var glm: Fixture = try .init("zai", "glm-5", .force);
     defer glm.deinit();
     try testing.expectEqual(null, try glm.script(&.{CHECK_FAIL}));
     // A plugin's custom wire: unknown levels.
     var custom: Descriptor = responses.descriptor;
     custom.wire = .custom;
     try testing.expectEqual(null, effort_up(&custom, "m", null, true));
+}
+
+test "effort escalation: the ChatGPT route is no built-in: a lookup by id fails" {
+    // The subscription routes come from installed plugins, not the built-in table: a test
+    // takes RESPONSES directly. A lookup of its id fails with an error instead of a panic.
+    try testing.expectEqualStrings("openai-chatgpt", RESPONSES.id);
+    try testing.expect(descriptor_module.find(RESPONSES.id) == null);
+    try testing.expectError(error.NotBuiltIn, Fixture.init(RESPONSES.id, "gpt-6", .on));
 }
 
 test "effort escalation: a thinking level is the base: the request sends it, a failure one above it" {
@@ -321,14 +332,14 @@ test "effort escalation: off keeps nothing and clears a pending escalation" {
 
 test "effort escalation: on skips a provider whose prompt cache an effort change breaks" {
     // Anthropic: an effort or budget change re-writes the cached messages.
-    var haiku: Fixture = .init("anthropic", "claude-haiku-4-5", .on);
+    var haiku: Fixture = try .init("anthropic", "claude-haiku-4-5", .on);
     defer haiku.deinit();
     try testing.expectEqual(null, try haiku.script(&.{CHECK_FAIL}));
     // The failure is known; the provider decides.
     try testing.expect(haiku.state.up);
     haiku.state.set_mode(.force);
     try testing.expectEqual(.high, haiku.next());
-    var opus: Fixture = .init("anthropic", "claude-opus-5-5", .on);
+    var opus: Fixture = try .init("anthropic", "claude-opus-5-5", .on);
     defer opus.deinit();
     try testing.expectEqual(null, try opus.script(&.{CHECK_FAIL}));
     // Responses: the effort is outside the cached prefix.
@@ -336,7 +347,7 @@ test "effort escalation: on skips a provider whose prompt cache an effort change
     defer responses.deinit();
     try testing.expectEqual(.high, try responses.script(&.{CHECK_FAIL}));
     // A router may map the effort to a thinking budget: not known, so only force.
-    var router: Fixture = .init("openrouter", "x", .on);
+    var router: Fixture = try .init("openrouter", "x", .on);
     defer router.deinit();
     try testing.expectEqual(null, try router.script(&.{CHECK_FAIL}));
     router.state.set_mode(.force);
