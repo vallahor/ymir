@@ -2448,10 +2448,12 @@ pub fn find(
     }
     var out: Io.Writer.Allocating = .init(arena);
     if (total == 0) {
-        out.writer.print(
-            "summary: no file matches {s}\n",
-            .{pattern},
-        ) catch return error.OutOfMemory;
+        const skipped: Skipped = if (context.library_root == null)
+            try skipped_folders(arena, context.io, context.root, full)
+        else
+            .{};
+        out.writer.writeAll(try find_skip_text(arena, prefix, skipped)) catch
+            return error.OutOfMemory;
     } else {
         const root_bytes = if (context.library_root != null) context.library_name.len + 1 else 0;
         model_text.find(&out.writer, arena, paths.items, total, root_bytes) catch
@@ -2467,6 +2469,115 @@ pub fn find(
             paths.items.len < total },
     ) else "";
     return .{ .text = out.written(), .details_json = details };
+}
+
+/// Skipped folders an empty find names at most.
+const FIND_SKIPPED_SHOWN: u32 = 5;
+/// Entries the walk for an empty find's skipped folders reads at most.
+const FIND_SKIP_VISITS: u32 = 20_000;
+
+/// The folders a walk does not enter, relative to its start: the first shown, and the count
+/// of the rest.
+const Skipped = struct {
+    names: []const []const u8 = &.{},
+    more: u32 = 0,
+};
+
+/// An empty find's text: "No files", and the hidden and ignored folders it did not enter
+/// with how to reach them.
+fn find_skip_text(
+    arena: std.mem.Allocator,
+    prefix: []const u8,
+    skipped: Skipped,
+) error{OutOfMemory}![]const u8 {
+    if (skipped.names.len == 0) return "No files";
+    var out: Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writer.writeAll("No files. find skips hidden and ignored folders; here it skipped ") catch
+        return error.OutOfMemory;
+    for (skipped.names, 0..) |name, index| {
+        if (index > 0) writer.writeAll(", ") catch return error.OutOfMemory;
+        writer.print("{s}{s}/", .{ prefix, name }) catch return error.OutOfMemory;
+    }
+    if (skipped.more > 0) writer.print(" and {d} more", .{skipped.more}) catch
+        return error.OutOfMemory;
+    const first = try std.mem.concat(arena, u8, &.{ prefix, skipped.names[0] });
+    writer.print(". List one with tools.ls{{path={f}}} or read a direct path.", .{
+        std.json.fmt(first, .{}),
+    }) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// The folders under `start` that a walk does not enter (hidden, skipped or ignored; `.git`
+/// left out), breadth first and sorted, with the ignore rules of `top` as `walk_until` reads
+/// them. It reads FIND_SKIP_VISITS entries at most.
+fn skipped_folders(
+    arena: std.mem.Allocator,
+    io: Io,
+    top: []const u8,
+    start: []const u8,
+) error{OutOfMemory}!Skipped {
+    const under = Searcher.scope_of(top, start);
+    const ignore_top = if (under != null) top else start;
+    const scope = if (std.fs.path.sep == '/' or under == null)
+        under orelse ""
+    else
+        try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
+    var ignore: Ignore = .{};
+    var queue: std.ArrayList(Pending) = .empty;
+    try queue.append(arena, .{
+        .relative = "",
+        .level = try ignore.above(arena, io, ignore_top, scope),
+    });
+    var names: std.ArrayList([]const u8) = .empty;
+    var more: u32 = 0;
+    var left: u32 = FIND_SKIP_VISITS;
+    var folders: std.ArrayList([]const u8) = .empty;
+    var next: usize = 0;
+    while (next < queue.items.len and left > 0) : (next += 1) {
+        const pending = queue.items[next];
+        const full = if (pending.relative.len == 0)
+            start
+        else
+            try std.fs.path.join(arena, &.{ start, pending.relative });
+        var dir = Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch continue;
+        defer dir.close(io);
+        folders.clearRetainingCapacity();
+        var has_ignore_file = false;
+        var iterator = dir.iterate();
+        while (left > 0) : (left -= 1) {
+            const entry = (iterator.next(io) catch |err| walk_end(err)) orelse break;
+            if (entry.kind == .directory) {
+                if (!std.mem.eql(u8, entry.name, ".git"))
+                    try folders.append(arena, try arena.dupe(u8, entry.name));
+            } else if (std.mem.eql(u8, entry.name, Ignore.FILE_NAME)) {
+                has_ignore_file = true;
+            }
+        }
+        const from_top = try join_relative(arena, scope, pending.relative);
+        const here = if (has_ignore_file) try ignore.enter(
+            arena,
+            io,
+            try std.fs.path.join(arena, &.{ full, Ignore.FILE_NAME }),
+            from_top,
+            pending.level,
+        ) else pending.level;
+        std.mem.sort([]const u8, folders.items, {}, less_than);
+        for (folders.items) |name| {
+            const relative = try join_relative(arena, pending.relative, name);
+            const ignored = here != .none and
+                ignore.ignored(here, try join_relative(arena, from_top, name), true);
+            if (!skipped_folder(name) and !ignored) {
+                try queue.append(arena, .{ .relative = relative, .level = here });
+            } else if (names.items.len < FIND_SKIPPED_SHOWN) {
+                try names.append(arena, relative);
+            } else {
+                more += 1;
+            }
+        }
+    }
+    std.mem.sort([]const u8, names.items, {}, less_than);
+    return .{ .names = names.items, .more = more };
 }
 
 fn entry_less_than(_: void, a: model_text.Entry, b: model_text.Entry) bool {
@@ -4283,6 +4394,38 @@ test "harness files: a grep with no match names the lines ignoreCase=true finds"
     };
     for (cases) |case| {
         const result = try fixture.search(grep, case.args, false);
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expect(!result.failed);
+    }
+}
+
+test "harness files: an empty find names the hidden and ignored folders it skipped" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put(".gitignore", "local/\n");
+    try fixture.put(".git/HEAD", "ref: refs/heads/main\n");
+    try fixture.put(".state/x.db", "x");
+    try fixture.put("local/s/session.db", "x");
+    try fixture.put("src/a.zig", "const a = 1;\n");
+    try fixture.put("src/.cache/y.db", "y");
+    try fixture.put("lib/b.zig", "const b = 1;\n");
+    const cases = [_]struct { args: []const u8, text: []const u8 }{
+        .{
+            .args = "{\"pattern\":\"*.db\"}",
+            .text = "No files. find skips hidden and ignored folders; here it skipped .state/, " ++
+                "local/, src/.cache/. List one with tools.ls{path=\".state\"} or read a direct " ++
+                "path.",
+        },
+        .{
+            .args = "{\"pattern\":\"*.db\",\"path\":\"src\"}",
+            .text = "No files. find skips hidden and ignored folders; here it skipped " ++
+                "src/.cache/. List one with tools.ls{path=\"src/.cache\"} or read a direct path.",
+        },
+        .{ .args = "{\"pattern\":\"*.none\",\"path\":\"lib\"}", .text = "No files" },
+    };
+    for (cases) |case| {
+        const result = try fixture.search(find, case.args, false);
         try testing.expectEqualStrings(case.text, result.text);
         try testing.expect(!result.failed);
     }
