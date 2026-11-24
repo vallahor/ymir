@@ -1061,6 +1061,11 @@ const PlanArgs = struct {
     verdict: planner.Verdict = .none,
     text: []const u8 = "",
     who: []const u8 = "",
+    needs: ?[]const i64 = null,
+    uses: ?[]const i64 = null,
+    accept: ?[]const []const u8 = null,
+    notes: ?[]const u8 = null,
+    skills: ?[]const []const u8 = null,
 };
 
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
@@ -1164,6 +1169,11 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .state = state,
             .brief = args.brief,
             .who = args.who,
+            .needs = args.needs,
+            .uses = args.uses,
+            .accept = args.accept,
+            .notes = args.notes,
+            .skills = args.skills,
             .checker = coordinator.caller.id,
             .owner = true,
         }, now)) {

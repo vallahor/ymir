@@ -419,7 +419,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{run, text}",
     },
     .plan = .{
-        .fields = &.{ "title", "summary", "steps", "plan", "step", "state", "brief" },
+        .fields = &.{
+            "title", "summary", "steps",  "step",  "state",  "brief", "who",
+            "needs", "uses",    "accept", "notes", "skills", "plan",
+        },
         .usage = "plan{title, steps} or plan{step=N, state?, brief?} or plan{}",
         .returns = "{plan, starts, text} on create; {text} on change or show",
     },

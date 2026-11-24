@@ -6106,6 +6106,15 @@ test "runner process: plan helper names missing plans before it changes selectio
         \\  assert(not ok and text == want, text)
         \\end
         \\refuse(plan, {step=1}, 'plan: this project has no open plan (create one).')
+        \\local open = 'plan: this project has no open plan (create one).'
+        \\refuse(plan, {step=1, who='x'}, open)
+        \\refuse(plan, {step=1, needs={1}}, open)
+        \\refuse(plan, {step=1, accept={'x'}}, open)
+        \\refuse(plan, {step=1, notes='x'}, open)
+        \\refuse(plan, {step=1, uses='x'}, 'plan.uses must be an array')
+        \\refuse(plan, {step=1, skills='x'}, 'plan.skills must be an array')
+        \\refuse(plan, {zz='x'}, 'plan: unknown field zz; fields: title, summary, steps, step, '
+        \\  .. 'state, brief, who, needs, uses, accept, notes, skills, plan')
         \\refuse(plan, {plan=3}, 'plan: no plan P3.')
         \\refuse(close, {step=1}, 'plan: this project has no open plan (create one).')
         \\refuse(close, {step=1, plan=3}, 'plan: no plan P3.')

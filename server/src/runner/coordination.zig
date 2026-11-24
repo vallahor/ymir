@@ -614,7 +614,17 @@ const ForwardArgs = union(enum) {
         lessons: []const u8,
     },
     plan_create: struct { title: []const u8, summary: []const u8, steps: []const StepOut },
-    plan_step: struct { step: u32, state: []const u8, brief: []const u8 },
+    plan_step: struct {
+        step: u32,
+        state: []const u8,
+        brief: []const u8,
+        who: ?std.json.Value,
+        needs: ?std.json.Value,
+        uses: ?std.json.Value,
+        accept: ?std.json.Value,
+        notes: ?std.json.Value,
+        skills: ?std.json.Value,
+    },
     plan_show: struct {},
     close: struct { step: u32, checks: []const CheckOut },
     review: struct { verdict: Verdict, text: []const u8, step: u32 },
@@ -634,7 +644,7 @@ fn forward(
     args: ForwardArgs,
 ) Allocator.Error!catalog_module.Result {
     const json = switch (args) {
-        inline .start, .plan_create => |payload| try std.json.Stringify.valueAlloc(
+        inline .start, .plan_create, .plan_step => |payload| try std.json.Stringify.valueAlloc(
             arena,
             payload,
             .{ .emit_null_optional_fields = false },
@@ -940,7 +950,38 @@ const PlanArgs = struct {
     step: u32 = 0,
     state: []const u8 = "",
     brief: []const u8 = "",
+    who: ?std.json.Value = null,
+    needs: ?std.json.Value = null,
+    uses: ?std.json.Value = null,
+    accept: ?std.json.Value = null,
+    notes: ?std.json.Value = null,
+    skills: ?std.json.Value = null,
 };
+
+fn plan_update_problem(arena: Allocator, args: PlanArgs) Allocator.Error!?[]const u8 {
+    const Field = enum { who, needs, uses, accept, notes, skills };
+    inline for (std.enums.values(Field)) |field| {
+        if (@field(args, @tagName(field))) |item| {
+            if (field == .who or field == .notes) {
+                if (item != .string) return "plan." ++ @tagName(field) ++ " must be string";
+            } else {
+                if (item != .array) return "plan." ++ @tagName(field) ++ " must be an array";
+                const kind: std.meta.Tag(std.json.Value) = switch (field) {
+                    .needs, .uses => .integer,
+                    .accept, .skills => .string,
+                    .who, .notes => unreachable,
+                };
+                for (item.array.items, 1..) |member, index| {
+                    if (member != kind) return try arena.print(
+                        "plan.{s}[{d}] must be {s}",
+                        .{ @tagName(field), index, @tagName(kind) },
+                    );
+                }
+            }
+        }
+    }
+    return null;
+}
 
 /// plan{title, steps} creates a plan (one accept text is one criterion) and starts its
 /// eligible tasks: details {plan, starts, text}. plan{step=N, state?, brief?}
@@ -1015,6 +1056,11 @@ fn plan(
             .text = result.text,
         } });
     }
+    if (args.step != 0) {
+        if (try plan_update_problem(arena, args)) |problem| {
+            return .{ .text = problem, .failed = true };
+        }
+    }
     if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
     const id = coordination.coordinator.caller.plan;
@@ -1033,6 +1079,12 @@ fn plan(
             .step = args.step,
             .state = args.state,
             .brief = args.brief,
+            .who = args.who,
+            .needs = args.needs,
+            .uses = args.uses,
+            .accept = args.accept,
+            .notes = args.notes,
+            .skills = args.skills,
         } });
         if (result.failed) return result;
         return with_text(arena, result, .{ .text = .{ .text = result.text } });
