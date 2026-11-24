@@ -1401,6 +1401,16 @@ const CHECK_MISS = "\n\n[outcome] line 1: check failed (expected ok)";
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
         .{
+            .source = "pcall(tests, {})\nheadless{}",
+            .text = "[tool error: test_run]\ntest_run: the project has no headless runner " ++
+                "in .ymir/checks.json: run the project's own test command with bash. " ++
+                "A runner can be added there (formats: tap, junit, lines, headless, " ++
+                "cargo, gotest, odin, pytest).\nsummary: call 2 failed (line 2): " ++
+                "test_run command; 0 ok; 0 not run\ncalls[1]{n,status,tool,arg:raw}:" ++
+                "\n  1,failed,test_run,command",
+            .calls = "",
+        },
+        .{
             .source = "local ok, t, items = check{paths={'a.zig'}} " ++
                 "return tostring(ok)..' '..t..' '..#items",
             .text = "false 1 error 1" ++ CHECK_MISS,
@@ -1430,7 +1440,7 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .source = "return select(2, pcall(tests, {}))",
             .text = "test_run: the project has no tests runner in .ymir/checks.json: run the " ++
                 "project's own test command with bash. A runner can be added there (formats: " ++
-                "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
+                "tap, junit, lines, headless, cargo, gotest, odin, pytest).",
         },
         .{
             .source = "return select(2, pcall(gate, {}))",
@@ -1442,7 +1452,7 @@ test "codemode helpers: check runs the check tool, the others say they are not a
             .source = "return select(2, pcall(headless, {}))",
             .text = "test_run: the project has no headless runner in .ymir/checks.json: run the " ++
                 "project's own test command with bash. A runner can be added there (formats: " ++
-                "tap, junit, lines, headless, cargo, gotest, odin, pytest, zig).",
+                "tap, junit, lines, headless, cargo, gotest, odin, pytest).",
         },
     });
 }

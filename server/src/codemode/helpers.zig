@@ -678,7 +678,8 @@ pub const Amend = *const fn (
 ) LuaFailure!void;
 /// Raises the failure of a catalog call a helper made as the script's tool error: the report
 /// names the tool and the call, as for a plain tools.NAME call that failed.
-pub const ToolError = *const fn (ev: *Eval, name: []const u8, text: []const u8) LuaFailure;
+pub const ToolErrorSource = enum { read, test_run };
+pub const ToolError = *const fn (ev: *Eval, source: ToolErrorSource, text: []const u8) LuaFailure;
 
 /// Runs a helper's shell command with its origin, not as a direct shell call.
 const HelperBash = *const fn (
@@ -2053,7 +2054,7 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
     if (read.binary) {
         return c.failf("read_lines({s}): is a binary file", .{value.as_str(&ev.o, path)});
     }
-    if (read.err.len > 0) return c.context.tool_error(ev, "read", read.err);
+    if (read.err.len > 0) return c.context.tool_error(ev, .read, read.err);
     var all: std.ArrayList([]const u8) = .empty;
     var it: LineIter = .{ .s = read.content };
     while (it.next()) |line| try all.append(ev.arena, line);
@@ -3441,15 +3442,18 @@ fn run_runner(
     const ev = c.ev;
     const arena = ev.arena;
     c.context.checks = try c.context.checks.reread(arena);
-    const r = c.context.checks.runner(@tagName(kind)) orelse return c.failf(
-        "test_run: the project has no {s} runner in .ymir/checks.json: run the project's own test " ++
-            "command with bash. A runner can be added there{s} (formats: {s}).",
-        .{
-            @tagName(kind),
-            if (kind == .tests) try c.context.checks.example(arena) else "",
-            try lua_parsers.format_names(ev.arena, c.context.checks.parsers),
-        },
-    );
+    const r = c.context.checks.runner(@tagName(kind)) orelse {
+        const message = try arena.print(
+            "test_run: the project has no {s} runner in .ymir/checks.json: run the project's own " ++
+                "test command with bash. A runner can be added there{s} (formats: {s}).",
+            .{
+                @tagName(kind),
+                if (kind == .tests) try c.context.checks.example(arena) else "",
+                try lua_parsers.format_names(arena, c.context.checks.parsers),
+            },
+        );
+        return c.context.tool_error(ev, .test_run, message);
+    };
     const items = try arena.alloc([]const u8, items_given.len);
     for (items_given, items) |x, *y| y.* = if (kind == .tests) checks_config.package_name(
         r.dirs,

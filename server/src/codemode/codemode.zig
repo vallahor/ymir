@@ -1236,7 +1236,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.tools,
         read_file,
         read_page,
-        tool_error,
+        helper_tool_error,
         call_helper_bash,
         amend_record,
         runner.catalog_global,
@@ -2541,6 +2541,24 @@ fn revert_value(ev: *Eval, runner: *Runner, undone: *const Revert.Report) LuaFai
     return lib.ret1(ev, helpers.text_result(ev, t));
 }
 
+/// The runner lookup is local. Record its failed command request in the summary only.
+fn helper_tool_error(ev: *Eval, source: helpers.ToolErrorSource, text: []const u8) LuaFailure {
+    if (source == .test_run) {
+        const runner = runner_of(ev);
+        if (runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
+            runner.arena,
+            .{
+                .name = @tagName(source),
+                .what = "command",
+                .failed = true,
+                .stmt = ev.stmt_index,
+                .run = runner.top_started -| 1,
+            },
+        );
+    }
+    return tool_error(ev, @tagName(source), text);
+}
+
 /// A failed call of the tool `name` ends the run as its tool error, unless pcall catches it.
 fn tool_error(ev: *Eval, name: []const u8, text: []const u8) LuaFailure {
     const runner = runner_of(ev);
@@ -2630,7 +2648,7 @@ fn lua_lsp(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
 fn file_helper(
     ev: *Eval,
     args: []const Value,
-    helper: *const fn (
+    comptime helper: *const fn (
         Allocator,
         file_helpers.Files,
         std.json.Value,
@@ -2638,7 +2656,8 @@ fn file_helper(
     usage: []const u8,
 ) LuaFailure![]const Value {
     const fields = lib.arg(args, 0);
-    if (fields.kind != .table) return eval.throw_at_caller(ev, usage);
+    const raise = if (helper == file_helpers.replace_all) eval.throw else eval.throw_at_caller;
+    if (fields.kind != .table) return raise(ev, usage);
     const encoded = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
@@ -2647,11 +2666,11 @@ fn file_helper(
         .{},
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return eval.throw_at_caller(ev, usage),
+        else => return raise(ev, usage),
     };
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const outcome = try helper(ev.arena, link.files(), parsed);
-    if (outcome.failed) return eval.throw_at_caller(ev, outcome.text);
+    if (outcome.failed) return raise(ev, outcome.text);
     const result = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json));
     if (result.kind != .table) return lib.ret1(ev, result);
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));

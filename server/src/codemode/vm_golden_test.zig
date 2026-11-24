@@ -677,6 +677,7 @@ const FILES_FAILED = [_]struct { []const u8, []const u8 }{
     .{ "gone", "gone.txt: no such file" },
     .{ "e.txt", "e.txt: read failed" },
     .{ "missing", "missing: no such file" },
+    .{ "[exit 0 · 3 ms]", "no such file" },
 };
 
 /// The lines of one raw page of the fake: small, so a case reads more than one page.

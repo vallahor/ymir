@@ -297,14 +297,16 @@ pub fn str_fmt(ev: *Eval, comptime format: []const u8, args: anytype) Error!Valu
     return value.str_copy(&ev.o, ev.arena, s);
 }
 
+/// The chunk label in a runtime error, including the default for the main script.
+pub fn runtime_chunk(ev: *const Eval) []const u8 {
+    const chunk = chunk_name(ev);
+    return if (chunk.len > 0) chunk else "[string \"codemode\"]";
+}
+
 /// A runtime error at line (the VM's luaG_runerror form). Returns the error to raise.
 pub fn rt_error(ev: *Eval, line: i32, msg: []const u8) Error {
     @branchHint(.cold);
-    const chunk = chunk_name(ev);
-    ev.err = if (chunk.len > 0)
-        try str_fmt(ev, "{s}:{d}: {s}", .{ chunk, line, msg })
-    else
-        try str_fmt(ev, "[string \"codemode\"]:{d}: {s}", .{ line, msg });
+    ev.err = try str_fmt(ev, "{s}:{d}: {s}", .{ runtime_chunk(ev), line, msg });
     return error.LuaError;
 }
 
