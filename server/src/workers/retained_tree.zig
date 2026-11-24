@@ -166,11 +166,31 @@ fn directory_id(path: []const u8, buffer: []u8) ?u8 {
     }
     var sentinel: [PATH_BYTES_MAX + 1]u8 = undefined;
     const name = std.mem.printSentinel(&sentinel, "{s}", .{path}, 0) catch return null;
+    // Linux C libraries expose `statx`, not `fstatat`; the other systems `fstatat`.
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var status: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+        const flags = linux.AT.SYMLINK_NOFOLLOW;
+        if (std.c.statx(std.c.AT.FDCWD, name, flags, mask, &status) != 0) return null;
+        if (status.mode & std.c.S.IFMT != std.c.S.IFDIR or status.ino == 0) return null;
+        const device = linux_device(status.dev_major, status.dev_minor);
+        const result = std.mem.print(buffer, "{d}/{d}", .{ device, status.ino }) catch return null;
+        return @intCast(result.len);
+    }
     var stat: std.c.Stat = undefined;
     if (std.c.fstatat(std.c.AT.FDCWD, name, &stat, std.c.AT.SYMLINK_NOFOLLOW) != 0) return null;
     if (stat.mode & std.c.S.IFMT != std.c.S.IFDIR or stat.ino == 0) return null;
     const result = std.mem.print(buffer, "{d}/{d}", .{ stat.dev, stat.ino }) catch return null;
     return @intCast(result.len);
+}
+
+/// The `st_dev` value of a device: the `makedev` encoding of the GNU and musl C libraries.
+fn linux_device(major: u32, minor: u32) u64 {
+    const high: u64 = major;
+    const low: u64 = minor;
+    return ((high & 0xfffff000) << 32) | ((high & 0xfff) << 8) |
+        ((low & 0xffffff00) << 12) | (low & 0xff);
 }
 
 fn registry_contains(io: Io, memory: []u8, repo: []const u8, tree: []const u8) Error!?bool {
