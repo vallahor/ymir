@@ -177,7 +177,6 @@ terminal_select: the reference start screen (Main, the project header and Settin
 themes_targino_source: settings: does not draw "<Oct_Gear>" (line 6)
 themes_workers: needs host state: workers
 thinking: does not draw "0 tools" (line 12)
-timeline_find: does not draw "Find in conversation" (line 16)
 toasts: does not draw "Copy" (line 5)
 tool_output: drawn 1 times, want none (line 16)
 tool_running: does not draw "1 running shown" (line 13)
