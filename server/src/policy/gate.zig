@@ -1277,7 +1277,8 @@ test "policy_closed: a layer that does not parse denies every kind of action, bo
     for (calls) |call| {
         const text = try same_routes(&gate, arena, call[0], call[1]);
         try testing.expect(std.mem.startsWith(u8, text, "Blocked by the project policy"));
-        try testing.expect(std.mem.find(u8, text, "does not parse") != null);
+        try testing.expect(std.mem.find(u8, text, "the policy does not parse, so it denies " ++
+            "every action (project : not JSON)") != null);
     }
 }
 

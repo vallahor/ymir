@@ -457,9 +457,9 @@ fn parse_failure_text(
         error.NotObject => "not a policy object",
         error.RulesNotArray => "rules is not an array",
         error.TooManyRules => "too many rules",
-        error.RuleNotObject => "a rule is not an object",
+        error.RuleNotObject => "rule is not an object",
         error.DecisionNotString => "a rule's decision is not a string",
-        error.NoDecision => "a rule without deny, ask or allow",
+        error.NoDecision => "rule without deny, ask or allow",
         error.BadEscalate => "an escalate entry needs match and to (user or parent_model)",
     };
 }
@@ -638,24 +638,23 @@ const Builder = struct {
         var diagnostics: ParseDiagnostics = .{};
         if (builder.parse(layer_id, text, &diagnostics)) |_| {} else |err| {
             builder.escalations.shrinkRetainingCapacity(escalations_start);
-            const why = switch (err) {
+            const name = action.layer_name(layer_id);
+            // The layer's name, then the failure: "project : not JSON", or for a rule
+            // "project: unparsable rule: <rule>".
+            const message = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.UnparsableRule => try builder.arena.print(
-                    "unparsable rule: {s}",
-                    .{diagnostics.rule},
+                    "{s}: unparsable rule: {s}",
+                    .{ name, diagnostics.rule },
                 ),
-                else => |e| parse_failure_text(e),
+                else => |e| try builder.arena.print("{s} : {s}", .{ name, parse_failure_text(e) }),
             };
             builder.rules.shrinkRetainingCapacity(start);
             builder.closed.insert(layer_id);
-            const message = try builder.arena.print(
-                "{s}: {s}",
-                .{ action.layer_name(layer_id), why },
-            );
             try builder.errors.append(builder.arena, message);
             const closed_why = try builder.arena.print(
-                "the {s} policy does not parse, so it denies every action ({s})",
-                .{ action.layer_name(layer_id), why },
+                "the policy does not parse, so it denies every action ({s})",
+                .{message},
             );
             for (std.enums.values(Kind)) |kind| {
                 const pattern = if (action.is_file(kind)) "**" else "*";
