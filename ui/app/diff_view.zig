@@ -420,18 +420,23 @@ fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, insets: ymui.element.Insets) Error!void {
+const PanelTab = enum { panel_tab, open_file_tab };
+
+fn tab_begin(ctx: *Context, sizes: Sizes, tab: PanelTab) Error!void {
     _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = tag,
+        .tag = @tagName(tab),
         .height = .{ .fixed = sizes.tab_height },
-        .insets = insets,
+        .insets = .{ .top = .xs, .bottom = .tab_gap },
         .square_bottom = ctx.metrics.unit == .pixel,
         .join = if (ctx.metrics.unit == .pixel) .flush_left else .none,
         .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.panel_fill else .raised,
         .radius = .round,
         .align_y = .center,
     });
-    const inset = @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1);
+    const inset = switch (tab) {
+        .panel_tab => sizes.tab_pad,
+        .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
+    };
     try space(ctx, @src(), inset);
 }
 
@@ -667,7 +672,7 @@ pub fn panel_strip(
 ) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
+    try tab_begin(ctx, sizes, .panel_tab);
     const icon: Icon = if (view.surface == .files) .folder else .file_diff;
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
@@ -702,7 +707,7 @@ pub fn panel_strip(
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
     if (opened) |name| {
-        try tab_begin(ctx, sizes, "open_file_tab", .{ .top = .xs, .bottom = .tab_gap });
+        try tab_begin(ctx, sizes, .open_file_tab);
         _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
             .color = .text,
             .role = .small,

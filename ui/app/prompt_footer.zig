@@ -111,6 +111,7 @@ pub fn draw(
     var thinking: [status_file.THINKING_LABEL_BYTES_MAX]u8 = undefined;
     const level = status.thinking_label(&thinking);
     const name = status.model_chip_name();
+    const model_known = project_draft or status.model_known;
     const key = view_key.hash(.{ .composer = .{
         .width = width,
         .model = name,
@@ -121,7 +122,8 @@ pub fn draw(
         .has_text = submission != .empty and submission != .stop,
     } });
     const state_key = (@as(u64, @backingInt(submission)) << 1) | @intFromBool(recalled);
-    const controls_key = (@as(u64, @intFromBool(project_draft)) << 9) |
+    const controls_key = (@as(u64, @intFromBool(model_known)) << 10) |
+        (@as(u64, @intFromBool(project_draft)) << 9) |
         (@as(u64, @intFromBool(attach_open != null)) << 8);
     if (try ymui.view.begin(ctx, @src(), key ^ state_key ^ controls_key)) {
         defer ymui.view.end(ctx);
@@ -140,7 +142,7 @@ pub fn draw(
         const access = std.mem.print(&access_buffer, "{s} ▾", .{mode}) catch unreachable;
         var model_buffer: [MODEL_LABEL_BYTES_MAX]u8 = undefined;
         const model = if (name.len == 0)
-            "Select model ▾"
+            (if (model_known) "Select model ▾" else "")
         else if (level) |value|
             std.mem.print(&model_buffer, "{s} · {s} ▾", .{ name, value }) catch unreachable
         else
@@ -149,8 +151,11 @@ pub fn draw(
             .model = ctx.text_size(.small, model).width,
             .access = ctx.text_size(.small, access).width,
         });
-        if (pixels) try gap(ctx, .attach_model, scale);
-        if (try control(ctx, .model, .none, model, widths.model, true, "") != null) action = .model;
+        if (model.len != 0) {
+            if (pixels) try gap(ctx, .attach_model, scale);
+            const chosen = try control(ctx, .model, .none, model, widths.model, true, "");
+            if (chosen != null) action = .model;
+        }
         if (pixels and (recalled or submission == .queue)) {
             // The hint can shrink to nothing. It must not push either chip or the send target.
             _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .clip_x = true });

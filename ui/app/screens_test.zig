@@ -1895,11 +1895,16 @@ test "app right pane: a row's buttons copy its path and toggle its section" {
     t.clock_ms += 2000;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(null, app.diff.copied);
-    // Design gap: the file's own tab comes with the surfaces; Open changes nothing yet.
+    // Open requests the file without changing the diff section's expansion.
     try t.click_tag(ctx, "open_1");
     _ = try t.settle(ctx, &app);
     try testing.expect(app.diff.files[1].open);
-    try testing.expectEqual(app_file.Intent.none, app.take_intent());
+    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expectEqual(.read_path, app.take_intent());
+    try testing.expectEqualStrings("ui/app/toasts.zig", app.files.wanted_path().?);
+    app.files.missing();
+    app.diff.surface = .diff;
+    _ = try t.settle(ctx, &app);
     // A click on the row closes its section; the toolbar then still collapses all.
     try t.click_tag(ctx, "file_1");
     _ = try t.settle(ctx, &app);
