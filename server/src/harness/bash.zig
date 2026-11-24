@@ -14,6 +14,7 @@ const Spill = @import("spill.zig").Spill;
 const Procs = @import("procs.zig");
 const bash_facts = @import("bash_facts.zig");
 const ChangedFiles = @import("changed_files.zig");
+const bash_known = @import("bash_known.zig");
 
 const Result = catalog.Result;
 const Args = files.Args;
@@ -346,6 +347,7 @@ fn command_end(
     base: []const u8,
     presentation: Presentation,
     changed: []const []const u8,
+    known: ?bash_known.Context,
 ) error{OutOfMemory}!Result {
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
@@ -369,6 +371,21 @@ fn command_end(
         stderr,
         presentation == .script,
     );
+    // The error lines and the known block read the whole output, not the cut text.
+    const both = try arena.print("{s}\n{s}", .{
+        try whole_text(arena, finished.output),
+        try whole_text(arena, stderr),
+    });
+    if (facts.code != 0) facts.errors = try bash_known.error_lines(arena, both);
+    if (known) |context| facts.known = try bash_known.known_block(
+        arena,
+        context,
+        command,
+        finished.cwd,
+        base,
+        both,
+        facts.code,
+    );
     const plain = presentation == .script and !facts.failed();
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
@@ -383,6 +400,12 @@ fn command_end(
     else
         "";
     return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
+}
+
+/// `bytes` as the model reads them; "" for binary data, which has no error lines.
+fn whole_text(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
+    const clean = try model_text.clean(arena, bytes);
+    return if (clean.binary) "" else clean.text;
 }
 
 /// The details JSON of a foreground command: the facts of its end, the size of its whole
@@ -548,6 +571,7 @@ pub fn run(
     stop: *const std.atomic.Value(bool),
     presentation: Presentation,
     changed: *ChangedFiles,
+    known: bash_known.Context,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
     if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
@@ -615,6 +639,7 @@ pub fn run(
         shells.root,
         presentation,
         changed_files,
+        known,
     );
 }
 
@@ -640,7 +665,19 @@ pub fn user_end(
     assert(timeout_s > 0);
     const limit: Limit = .{ .seconds = @floatFromInt(timeout_s) };
     const result =
-        try command_end(arena, spill, "user", "", finished, limit, false, base, .direct, &.{});
+        try command_end(
+            arena,
+            spill,
+            "user",
+            "",
+            finished,
+            limit,
+            false,
+            base,
+            .direct,
+            &.{},
+            null,
+        );
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
 }

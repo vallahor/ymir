@@ -1492,6 +1492,50 @@ test "bash known: a crash and its leak; a passing chain; a run that does not com
         "not found\n", 1));
 }
 
+test "bash known: the summary line of each run that is not a plain failure" {
+    const Case = struct { report: test_report.Report, code: i64, want: []const u8 };
+    const boom: []const test_report.Failure = &.{.{ .name = "m.a", .message = "boom" }};
+    const cases = [_]Case{
+        .{
+            .report = .{ .failures = &.{.{ .name = test_report.NO_MATCH, .message = "m.x" }} },
+            .code = 1,
+            .want = "FAIL 0 tests ran\nno test matched: m.x",
+        },
+        .{
+            .report = .{ .passed = 2, .failed = 1, .timed_out = true, .failures = boom },
+            .code = 137,
+            .want = "FAIL 1 of 3 tests (timed out)\nm.a: boom",
+        },
+        .{
+            .report = .{ .passed = 3, .failures = &.{.{ .name = "build", .message = "ld" }} },
+            .code = 2,
+            .want = "FAIL 0 of 3 tests (exit 2)\nbuild: ld",
+        },
+        .{
+            .report = .{ .passed = 2, .failed = 1, .failures = boom, .leaks = &.{
+                .{ .name = "m.a" },
+                .{ .name = "m.b" },
+                .{ .name = "m.a", .after_crash = true },
+            } },
+            .code = 1,
+            .want = "FAIL 1 of 3 tests, 2 memory problems (leaks), 1 leak after a crash (its " ++
+                "consequence: the crash skipped the frees)\nm.a: boom",
+        },
+        .{
+            .report = .{ .not_ran = "no runner", .failures = boom },
+            .code = 127,
+            .want = "FAIL: the tests did not run: no runner",
+        },
+    };
+    for (cases) |case| {
+        var buffer: [256]u8 = undefined;
+        var w: Writer = .fixed(&buffer);
+        const frames: [1][]const Frame = .{&.{}};
+        try write_report(&w, case.report, frames[0..case.report.failures.len], case.code);
+        try testing.expectEqualStrings(case.want, w.buffered());
+    }
+}
+
 test "bash known: a project runner names tests{} with its packages" {
     var fixture: Fixture = undefined;
     try fixture.init();

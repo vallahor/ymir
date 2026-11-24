@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const bash_known = @import("bash_known.zig");
 
 /// The exit a stopped command shows: its process group ends by SIGKILL at the latest, so the
 /// line reads that end (128 + 9) whichever signal came first in the grace time.
@@ -71,6 +72,10 @@ pub const Facts = struct {
     stderr: []const u8 = "",
     /// The files the command changed (`ChangedFiles.since`), sorted.
     files: []const []const u8 = &.{},
+    /// The block of a known test or check command (`bash_known.known_block`); "" none.
+    known: []const u8 = "",
+    /// The error locations of a failed command's whole output (`bash_known.error_lines`).
+    errors: []const bash_known.ErrLine = &.{},
 
     /// The call failed: an exit that is not 0 and not benign, a stop of ymir or a shell that
     /// ended.
@@ -202,6 +207,7 @@ pub fn write_trailer(writer: *std.Io.Writer, facts: Facts) std.Io.Writer.Error!v
         }
         try writer.writeAll("]\n");
     }
+    try bash_known.write_errors(writer, facts.known, facts.errors);
     if (facts.stop == .timeout) {
         if (facts.default_limit) {
             try writer.print("hint: no timeout was given, so the default of {d} s applied; " ++
@@ -304,8 +310,9 @@ pub fn write_details(
         if (index > 0) try writer.writeByte(',');
         try write_string(writer, path);
     }
-    // The error lines of the output come with the known-command table.
-    try writer.writeAll("],\"errors\":[]");
+    try writer.writeAll("],\"errors\":[");
+    try bash_known.write_errors_json(writer, facts.errors);
+    try writer.writeByte(']');
     try writer.writeAll(extra);
     try writer.writeByte('}');
 }

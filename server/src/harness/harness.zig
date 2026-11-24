@@ -227,6 +227,7 @@ fn run_prepared(
             stop,
             presentation,
             &harness.changed,
+            .{ .io = harness.context.io, .config = harness.checks },
         ),
     };
     // The call was open at the interrupt (01 section 6.9).

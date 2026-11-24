@@ -16,6 +16,7 @@ const tools_module = @import("../agent/tools.zig");
 const guard = @import("../sandbox/guard.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
+const languages = @import("../settings/languages.zig");
 
 const Fixture = struct {
     tmp: testing.TmpDir,
@@ -201,7 +202,11 @@ test "harness bash: the changed files line and the details of a command in a rep
         \\{"command":"echo hi > made.txt; echo 'k.c:2:1: error: boom' >&2; exit 2"}
     );
     try testing.expect(made.failed);
-    try testing.expect(std.mem.find(u8, made.text, "]\n[changed: made.txt]\n") != null);
+    try testing.expect(std.mem.find(
+        u8,
+        made.text,
+        "]\n[changed: made.txt]\n[errors: 1]\n  k.c:2:1 error: boom\n",
+    ) != null);
     const details = try std.json.parseFromSlice(
         std.json.Value,
         testing.allocator,
@@ -220,7 +225,8 @@ test "harness bash: the changed files line and the details of a command in a rep
     try testing.expectEqualStrings(try fixture.arena_state.allocator().print(
         "{{\"exit\":2,\"ms\":{d},\"stdout_bytes\":0,\"stderr_bytes\":21,\"warm\":true," ++
             "\"lines\":2,\"bytes\":21,\"tail\":\"[stderr]\\nk.c:2:1: error: boom\"," ++
-            "\"cwd\":\"{s}\",\"files\":[\"made.txt\"],\"errors\":[]}}",
+            "\"cwd\":\"{s}\",\"files\":[\"made.txt\"],\"errors\":[{{\"file\":\"k.c\",\"line\":2," ++
+            "\"col\":1,\"text\":\"error: boom\"}}]}}",
         .{ ms, cwd },
     ), made.details_json);
     try testing.expectEqual(@as(i64, 2), fields.get("exit").?.integer);
@@ -257,6 +263,68 @@ test "harness bash: the changed files line and the details of a command in a rep
     );
     defer timed_details.deinit();
     try testing.expectEqualStrings("timeout", timed_details.value.object.get("killed").?.string);
+}
+
+test "harness bash: a known check or test command gets its block in place of the errors" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    fixture.harness.checks = .{ .languages = try languages.merge(arena, &.{}) };
+    try fixture.tmp.dir.createDirPath(io, "root/src/m");
+    const sources = [_][2][]const u8{
+        .{ "root/src/m/window.odin", "package m\n\n" ++
+            "window_sum :: proc(xs: []int, n: int) -> int {\n\ts := 0\n" ++
+            "\tfor i in 0 ..< n - 1 {\n\t\ts += xs[i]\n\t}\n\treturn s\n}\n" },
+        .{ "root/out.txt", "[ERROR] --- [2026-11-11 10:53:27] [m_test.odin:7:test_peak()] " ++
+            "expected 12, got 3\n\nFinished 3 tests in 88µs. 2 tests failed.\n" ++
+            " - m.test_crash \tBounds check failed: 1 is out of range 0..<1\n" ++
+            " - m.test_peak  \texpected 12, got 3\n" },
+        // A fake odin: "check" prints one error, else the test output; both exit 1.
+        .{ "root/odin", "#!/bin/sh\nif [ \"$1\" = check ]; then echo " ++
+            "\"$PWD/src/m/window.odin(6:8) Error: Undeclared name: xz\" >&2; " ++
+            "else cat out.txt; fi\nexit 1\n" },
+    };
+    for (sources) |file| {
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    try testing.expect(!fixture.bash(
+        \\{"command":"chmod +x odin"}
+    ).failed);
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const check = fixture.bash_as(
+            \\{"command":"PATH=$PWD:$PATH odin check src/m -vet"}
+        , presentation);
+        try testing.expect(check.failed);
+        try testing.expect(std.mem.find(u8, check.text, "Undeclared name: xz\n[exit 1") != null);
+        try testing.expect(std.mem.find(
+            u8,
+            check.text,
+            "[check · odin check] 1 errors\nsrc/m/window.odin:6:8 in window_sum:",
+        ) != null);
+        try testing.expect(std.mem.find(u8, check.text, "[errors: ") == null);
+        // A piped test run exits 0 (tail's): a direct call still gets the block; a script's
+        // call that did not fail gives its output alone.
+        const piped = fixture.bash_as(
+            \\{"command":"PATH=$PWD:$PATH odin test src/m 2>&1 | tail -3"}
+        , presentation);
+        try testing.expect(!piped.failed);
+        const block = std.mem.find(u8, piped.text, "[tests · odin test] FAIL 2 of 3 tests\n");
+        switch (presentation) {
+            .direct => {
+                try testing.expect(std.mem.find(u8, piped.text, "[exit 0") != null);
+                try testing.expect(block != null);
+            },
+            .script => try testing.expect(block == null),
+        }
+        const other = fixture.bash_as(
+            \\{"command":"PATH=$PWD:$PATH odin version; echo fine"}
+        , presentation);
+        try testing.expect(std.mem.find(u8, other.text, "[tests ·") == null);
+        try testing.expect(std.mem.find(u8, other.text, "[check ·") == null);
+    }
 }
 
 /// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.
