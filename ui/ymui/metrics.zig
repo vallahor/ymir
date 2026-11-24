@@ -31,8 +31,8 @@ pub const Space = enum(u8) {
     /// Page and dialog padding.
     xxl,
     xxxl,
-    /// The logical horizontal inset of a password field.
-    password_pad,
+    /// The logical horizontal inset of a single-line field.
+    field_side_pad,
 };
 
 /// The height of a control (a button, a field, a row of a menu): 18, 22, 28 and 32 logical
@@ -232,7 +232,7 @@ pub const Metrics = struct {
                 .section_pad = 2,
                 .xxl = 3,
                 .xxxl = 4,
-                .password_pad = 0,
+                .field_side_pad = 0,
             }),
             .borders = .init(.{ .none = 0, .thin = 1, .focus = 1, .hairline = 1 }),
             .radii = .init(.{
