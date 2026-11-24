@@ -385,6 +385,8 @@ const Runner = struct {
     /// no hint lines, as a helper's command with its log in the spill folder gets none.
     runner_depth: u32 = 0,
     bash_purpose: catalog_module.BashPurpose = .tool,
+    /// A helper's own tool call runs: StartOptions.helper.
+    helper_call: bool = false,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
@@ -1992,11 +1994,13 @@ fn call_helper_bash(
     args: []const Value,
     purpose: catalog_module.BashPurpose,
 ) LuaFailure![]const Value {
-    assert(purpose != .tool);
     const runner = runner_of(ev);
     const previous = runner.bash_purpose;
+    const previous_helper = runner.helper_call;
     runner.bash_purpose = purpose;
+    runner.helper_call = true;
     defer runner.bash_purpose = previous;
+    defer runner.helper_call = previous_helper;
     return eval.call_value(ev, bash, args);
 }
 
@@ -3726,7 +3730,12 @@ fn start_catalog(
     const id = runner.catalog.start_with(
         name,
         args_json,
-        .{ .structured = structured, .bash_purpose = runner.bash_purpose, .script = true },
+        .{
+            .structured = structured,
+            .bash_purpose = runner.bash_purpose,
+            .script = true,
+            .helper = runner.helper_call,
+        },
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,

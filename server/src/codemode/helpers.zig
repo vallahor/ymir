@@ -710,7 +710,7 @@ pub const ToolError = *const fn (ev: *Eval, source: ToolErrorSource, text: []con
 /// Reads the runner configuration and counts the lookup in the failure summary.
 const StepRunners = *const fn (ev: *Eval, config: *const checks_config.Config) LuaFailure!checks_config.Config;
 
-/// Runs a helper's shell command with its origin, not as a direct shell call.
+/// Runs a helper's tool call with its origin, not as a direct call of the script.
 const HelperBash = *const fn (
     ev: *Eval,
     bash: Value,
@@ -1419,7 +1419,8 @@ const Call = struct {
             count = 2;
         }
         const r = switch (mode) {
-            .plain, .structured => try eval.call_value(ev, f, argv[0..count]),
+            .plain => try eval.call_value(ev, f, argv[0..count]),
+            .structured => try c.context.helper_bash(ev, f, &argv, .tool),
             .test_runner => try c.context.helper_bash(ev, f, &argv, .test_runner),
             .git_query => try c.context.helper_bash(ev, f, &argv, .git_query),
             .stack_query => try c.context.helper_bash(ev, f, &argv, .stack_query),
@@ -3738,7 +3739,8 @@ fn runner_report(
         try put_text(ev, out, "text", try std.mem.concat(arena, u8, &.{ "FAIL: ", why }));
         return .{ .table = out, .ok = false, .parsed = false };
     }
-    var output = try text_of(ev, try get_field(ev, b, "text"));
+    const output_value = either(try get_field(ev, b, "output"), try get_field(ev, b, "text"));
+    var output = try text_of(ev, output_value);
     if (spill.len > 0) {
         const whole = try c.context.read_file(ev, spill);
         if (whole.err.len == 0 and !whole.binary) output = whole.content;

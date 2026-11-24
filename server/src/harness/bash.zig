@@ -34,7 +34,18 @@ const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
 /// The bash tool's text when the machine has no bash (Windows without Git Bash).
 pub const NO_BASH = "no bash on this machine; use tools.pwsh";
 const KILL_REASON = "the call asked to kill the job";
-pub const Presentation = enum { direct, script };
+/// `user`: a user's shell line (`command/exec`). The item keeps the output as the command
+/// wrote it: absolute paths, the direct cut, and the trailer only when it failed.
+pub const Presentation = enum { direct, script, user };
+
+/// What a call's details hold.
+pub const DetailsWant = struct {
+    /// The details JSON; false: none.
+    structured: bool,
+    /// The details also keep `output`, the command's output with no trailer: a codemode
+    /// helper's own call reads it, not the text the model reads.
+    output: bool = false,
+};
 
 const INHERITED_SANDBOX_NOTICE =
     "ymir: no OS sandbox here (already inside a sandbox (its rules apply)): " ++
@@ -611,7 +622,7 @@ fn command_end(
     command: []const u8,
     finished: Procs.Finished,
     limit: Limit,
-    structured: bool,
+    want: DetailsWant,
     base: []const u8,
     presentation: Presentation,
     changed: []const []const u8,
@@ -676,7 +687,7 @@ fn command_end(
     var details_facts = facts;
     if (facts.code != 0 and both_shown.ptr != both.ptr)
         details_facts.errors = try bash_known.error_lines(arena, both);
-    const plain = presentation == .script and !facts.failed();
+    const plain = presentation != .direct and !facts.failed();
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     writer.writeAll(shown.text) catch return error.OutOfMemory;
@@ -687,8 +698,8 @@ fn command_end(
     }
     // The marker of a script's cut ends the text, after the trailer.
     if (script) |cut| writer.writeAll(cut.mark) catch return error.OutOfMemory;
-    const details = if (structured)
-        try details_of(arena, finished, details_facts, preview, presentation)
+    const details = if (want.structured)
+        try details_of(arena, finished, details_facts, preview, presentation, want.output)
     else
         "";
     return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
@@ -708,6 +719,7 @@ fn details_of(
     facts: bash_facts.Facts,
     preview: Preview,
     presentation: Presentation,
+    with_output: bool,
 ) error{OutOfMemory}![]const u8 {
     // The notice about the outer sandbox is the end of stderr.
     const notice = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
@@ -734,6 +746,12 @@ fn details_of(
             bash_facts.TAIL_BYTES,
         );
     }
+    var extra: std.Io.Writer.Allocating = .init(arena);
+    if (with_output) {
+        extra.writer.writeAll(",\"output\":") catch return error.OutOfMemory;
+        std.json.Stringify.encodeJsonString(preview.text, .{}, &extra.writer) catch
+            return error.OutOfMemory;
+    }
     var out: std.Io.Writer.Allocating = .init(arena);
     bash_facts.write_details(&out.writer, .{
         .facts = facts,
@@ -745,7 +763,7 @@ fn details_of(
         .spill = preview.spill,
         .tail = tail,
         .cwd = finished.cwd,
-    }, "") catch return error.OutOfMemory;
+    }, extra.written()) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -848,7 +866,7 @@ pub fn run(
     procs: ?*Procs,
     spill: *Spill,
     args: Args,
-    structured: bool,
+    want: DetailsWant,
     stop: *const std.atomic.Value(bool),
     presentation: Presentation,
     lines: ?SandboxLines,
@@ -856,6 +874,7 @@ pub fn run(
     known: bash_known.Context,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
+    const structured = want.structured;
     // A job is named by its id, a string: any other value names none.
     const job = args.string("job") orelse "";
     if (args.boolean("status_only") and job.len == 0) return files.fail(
@@ -918,7 +937,7 @@ pub fn run(
         command,
         finished,
         limit,
-        structured,
+        want,
         shells.root,
         presentation,
         changed_files,
@@ -979,9 +998,9 @@ pub fn user_end(
             "",
             finished,
             limit,
-            false,
+            .{ .structured = false },
             base,
-            .direct,
+            .user,
             &.{},
             null,
             "",
