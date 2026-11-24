@@ -95,7 +95,14 @@ pub fn deinit(gate: *PolicyGate) void {
 
 pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
     // The outer codemode action is free; each nested action meets the policy.
-    return .{ .context = gate, .check_fn = check_call, .codemode_stream = true, .preview_fn = preview_call };
+    return .{
+        .context = gate,
+        .check_fn = check_call,
+        .post_fn = post_call,
+        .settle_fn = settle_call,
+        .codemode_stream = true,
+        .preview_fn = preview_call,
+    };
 }
 
 /// The gate of the user's own shell lines: a refusal has no guide line, which is for the
@@ -179,6 +186,34 @@ pub fn put(gate: *PolicyGate, policy: Policy, mode_written: bool) void {
     std.mem.swap(Policy, &gate.policy, &next);
     gate.mutex.unlock(gate.io);
     next.deinit();
+}
+
+/// The worker chain of a worker that this session starts, by the policy in force
+/// (`layers.worker_chain`).
+pub fn worker_chain(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    own: []const u8,
+    diagnostics: *layers.ChainDiagnostics,
+) layers.ChainError![]const u8 {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    return layers.worker_chain(arena, &gate.policy, own, diagnostics);
+}
+
+/// The seam the coordinator gets a start's worker chain from.
+pub fn chain_source(gate: *PolicyGate) layers.ChainSource {
+    return .{ .context = gate, .chain_fn = chain_of };
+}
+
+fn chain_of(
+    context: *anyopaque,
+    arena: std.mem.Allocator,
+    own: []const u8,
+    diagnostics: *layers.ChainDiagnostics,
+) layers.ChainError![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return gate.worker_chain(arena, own, diagnostics);
 }
 
 /// True when a policy layer has rules or does not parse; the floor does not count.
@@ -288,6 +323,25 @@ fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.Ga
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
+fn post_call(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    call: agent_module.ToolCall,
+) agent_module.Posted {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.post(arena, call) catch .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } };
+}
+
+fn settle_call(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    pending: *anyopaque,
+) agent_module.GateResult {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    const asked: *const Asked = @ptrCast(@alignCast(pending));
+    return gate.ask_settle(arena, asked) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+}
+
 fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
     return gate.decide(call, .user) catch .{ .deny = OUT_OF_MEMORY_TEXT };
@@ -314,6 +368,13 @@ const Decided = union(enum) {
     up: Up,
 };
 
+/// A worker's ask that went up: its row, or the answer that came at once.
+const Asked = struct {
+    up: Up,
+    nonce: [approval.NONCE_HEX_BYTES]u8,
+    begun: approval.Begin,
+};
+
 /// The decision on one call; the texts are valid until the next call. A worker's ask
 /// waits for its chain's answer without the gate's lock.
 pub fn decide(
@@ -328,7 +389,27 @@ pub fn decide(
     gate.mutex.unlock(gate.io);
     return switch (try decided) {
         .result => |result| result,
-        .up => |up| gate.ask_up(scratch_state.allocator(), up),
+        .up => |up| up: {
+            const scratch = scratch_state.allocator();
+            break :up gate.ask_settle(scratch, try gate.ask_post(scratch, up));
+        },
+    };
+}
+
+/// The decision on one call of a batch: a worker's ask is posted, and `ask_settle` waits
+/// for its answer. The pending ask lives in `arena`; the other texts are valid until the
+/// next call.
+pub fn post(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+) std.mem.Allocator.Error!agent_module.Posted {
+    gate.mutex.lockUncancelable(gate.io);
+    const decided = gate.decide_locked(arena, tool_call, .model);
+    gate.mutex.unlock(gate.io);
+    return switch (try decided) {
+        .result => |result| .{ .result = result },
+        .up => |up| .{ .pending = try gate.ask_post(arena, up) },
     };
 }
 
@@ -422,25 +503,55 @@ fn decide_locked(
     } } };
 }
 
-/// Posts the ask for the worker's parent and waits for the answer: allow runs the call,
-/// anything else is a deny that names who answered. The audit row gets the answer.
-fn ask_up(
+/// Posts the ask for the worker's parent and does not wait; nobody to ask is an answer at
+/// once.
+fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Allocator.Error!*Asked {
+    const asker = gate.asker.?;
+    const asked = try scratch.create(Asked);
+    asked.* = .{ .up = up, .nonce = undefined, .begun = undefined };
+    const nonce = approval.nonce_new(gate.io, &asked.nonce);
+    asked.begun = approval.begin(
+        asker.db,
+        scratch,
+        gate.clock.wall_ms(),
+        gate.run,
+        nonce,
+        up.body,
+        asker.unattended,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |rest| .{ .answered = table_failed(up, rest) },
+    };
+    return asked;
+}
+
+/// Waits for the answer to a posted ask: allow runs the call, anything else is a deny that
+/// names who answered. The audit row gets the answer.
+fn ask_settle(
     gate: *PolicyGate,
     scratch: std.mem.Allocator,
-    up: Up,
+    asked: *const Asked,
 ) std.mem.Allocator.Error!agent_module.GateResult {
     const asker = gate.asker.?;
-    var nonce_buffer: [approval.NONCE_HEX_BYTES]u8 = undefined;
-    const nonce = approval.nonce_new(gate.io, &nonce_buffer);
-    const got = gate.ask_wait(scratch, asker, up, nonce) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |rest| failed: {
-            std.log.warn("policy: the approval of call {s} failed: {t}", .{ up.body.call, rest });
-            break :failed approval.Reply{
-                .answer = .deny,
-                .by = approval.BY_POLICY,
-                .note = "the approval table failed",
-            };
+    const up = asked.up;
+    const got = switch (asked.begun) {
+        .answered => |got| got,
+        .posted => |id| approval.settle(
+            asker.db,
+            scratch,
+            gate.io,
+            gate.clock,
+            id,
+            gate.run,
+            &asked.nonce,
+            .{
+                .unattended = asker.unattended,
+                .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
+            },
+            up.stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |rest| table_failed(up, rest),
         },
     };
     if (up.audit_id != 0) if (gate.db) |db| {
@@ -458,38 +569,10 @@ fn ask_up(
     return .{ .deny = try up_text(gate.arena.allocator(), up, got) };
 }
 
-fn ask_wait(
-    gate: *PolicyGate,
-    scratch: std.mem.Allocator,
-    asker: Asker,
-    up: Up,
-    nonce: []const u8,
-) approval.Error!approval.Reply {
-    return switch (try approval.begin(
-        asker.db,
-        scratch,
-        gate.clock.wall_ms(),
-        gate.run,
-        nonce,
-        up.body,
-        asker.unattended,
-    )) {
-        .answered => |got| got,
-        .posted => |id| approval.settle(
-            asker.db,
-            scratch,
-            gate.io,
-            gate.clock,
-            id,
-            gate.run,
-            nonce,
-            .{
-                .unattended = asker.unattended,
-                .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
-            },
-            up.stop,
-        ),
-    };
+/// The answer when the approval table fails: a deny.
+fn table_failed(up: Up, err: approval.Error) approval.Reply {
+    std.log.warn("policy: the approval of call {s} failed: {t}", .{ up.body.call, err });
+    return .{ .answer = .deny, .by = approval.BY_POLICY, .note = "the approval table failed" };
 }
 
 /// The seam a holder's runner serves its worker approvals through: this gate's policy
@@ -1136,6 +1219,70 @@ fn same_routes(
     return direct;
 }
 
+test "policy_chain: a worker takes the caller's denies and asks; its own allows never widen" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const project = "{\"rules\":[{\"deny\":\"exec git push *\",\"why\":\"the parent merges\"}," ++
+        "{\"ask\":\"exec rm *\"}]}";
+    var parent = try fixture_gate(&.{ null, null, project }, .main, &clock);
+    defer parent.deinit();
+    var diagnostics: layers.ChainDiagnostics = .{};
+    const own = "{\"rules\":[{\"allow\":\"exec rm *\"},{\"deny\":\"exec curl *\"}]}";
+    const chain = try parent.worker_chain(arena, own, &diagnostics);
+    // The parent's deny and ask, then the start's own deny; the start's allow is dropped.
+    try testing.expectEqualStrings("{\"rules\":[{\"deny\":\"exec git push *\",\"why\":" ++
+        "\"the parent merges\"},{\"ask\":\"exec rm *\"},{\"deny\":\"exec curl *\"}]}", chain);
+    // A start's own policy that does not parse is refused.
+    const bad = "{\"rules\":[{\"allow\":\"Bash(x)\"}]}";
+    try testing.expectError(error.OwnPolicy, parent.worker_chain(arena, bad, &diagnostics));
+    try testing.expectEqualStrings("unparsable rule: Bash(x)", diagnostics.why);
+    // The worker: its session allows all three; the chain is its worker layer.
+    const allows = "{\"rules\":[{\"allow\":\"exec git push *\"},{\"allow\":\"exec rm *\"}," ++
+        "{\"allow\":\"exec curl *\"}]}";
+    var worker = try fixture_gate(&.{ null, null, null, allows, chain }, .worker, &clock);
+    defer worker.deinit();
+    // A parent's deny in the chain blocks the worker's allow.
+    const push = worker.policy.decide(.{ .kind = .exec, .target = "git push origin" });
+    try testing.expectEqual(action.Decision.deny, push.decision);
+    try testing.expectEqualStrings("worker", action.layer_name(push.layer));
+    try expect_routes(
+        &worker,
+        arena,
+        "bash",
+        "{\"command\":\"git push origin\"}",
+        "Blocked by the worker policy: the parent merges (rule \"deny exec git push *\").",
+    );
+    // The start's own deny holds over the worker's allow.
+    const curl = worker.policy.decide(.{ .kind = .exec, .target = "curl x" });
+    try testing.expectEqual(action.Decision.deny, curl.decision);
+    try testing.expectEqualStrings("worker", action.layer_name(curl.layer));
+    try expect_routes(
+        &worker,
+        arena,
+        "bash",
+        "{\"command\":\"curl x\"}",
+        "Blocked by the worker policy rule \"deny exec curl *\".",
+    );
+    // The start's allow does not widen the parent's ask.
+    const remove = worker.policy.decide(.{ .kind = .exec, .target = "rm x" });
+    try testing.expectEqual(action.Decision.ask, remove.decision);
+    try testing.expectEqualStrings("worker", action.layer_name(remove.layer));
+    try testing.expectEqualStrings("Blocked: no user to ask; the policy needs approval for " ++
+        "exec rm x (the worker policy rule \"ask exec rm *\").", try direct_text(
+        &worker,
+        arena,
+        "bash",
+        "{\"command\":\"rm x\"}",
+    ));
+    // A worker's child gets the chain again.
+    const again = try worker.worker_chain(arena, "", &diagnostics);
+    try testing.expect(std.mem.find(u8, again, "{\"deny\":\"exec curl *\"}") != null);
+    try testing.expect(std.mem.find(u8, again, "{\"deny\":\"exec git push *\"") != null);
+    try testing.expect(std.mem.find(u8, again, "\"allow\"") == null);
+}
+
 test "policy_refusal: words, paths, layers, modes, asks and MCP, direct and nested" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1569,6 +1716,123 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         try testing.expectEqualStrings("policy", statement.column_text(2));
     }
     try testing.expect(!try statement.step());
+}
+
+test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordination calls" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const pol = "{\"rules\":[{\"deny\":\"spawn * model=*opus*\",\"why\":\"workers run on " ++
+        "cheaper models here\"},{\"deny\":\"signal yw_keep\"},{\"deny\":\"msg *\"}," ++
+        "{\"deny\":\"plan create\"}]}";
+    var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
+    defer gate.deinit();
+    const opus = "Blocked by the project policy: workers run on cheaper models here " ++
+        "(rule \"deny spawn * model=*opus*\").";
+    const Case = struct { tool: []const u8, args: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/claude-opus-4\"," ++
+                "\"worktree\":false}",
+            .text = opus,
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/claude-sonnet-4\"," ++
+                "\"worktree\":false}",
+            .text = "",
+        },
+        .{
+            .tool = "start",
+            .args = "{\"task\":\"x\",\"model\":\"p/opus\",\"worktree\":false}",
+            .text = opus,
+        },
+        .{ .tool = "consult", .args = "{\"question\":\"q\",\"model\":\"p/opus\"}", .text = opus },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"cancel\",\"id\":\"yw_keep\"}",
+            .text = "Blocked by the project policy rule \"deny signal yw_keep\".",
+        },
+        .{ .tool = "worker", .args = "{\"action\":\"cancel\",\"id\":\"yw_other\"}", .text = "" },
+        .{
+            .tool = "msg",
+            .args = "{\"action\":\"send\",\"to\":\"supervisor\",\"text\":\"x\"}",
+            .text = "Blocked by the project policy rule \"deny msg *\".",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"create\",\"title\":\"t\"}",
+            .text = "Blocked by the project policy rule \"deny plan create\".",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"step\",\"step\":1,\"state\":\"active\"}",
+            .text = "",
+        },
+    };
+    for (cases) |case| try expect_routes(&gate, arena, case.tool, case.args, case.text);
+}
+
+test "policy_approval_batch: a worker's batch posts all its asks before it waits for any" {
+    const db_module = @import("../workers/db.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    // The tree: the top session listens; mid is its worker; builder and sib are mid's.
+    for ([_][2][]const u8{
+        .{ "mid", "sup:top" },
+        .{ "builder", "mid" },
+        .{ "sib", "mid" },
+    }) |pair| try db_module.run_put(
+        t.db,
+        testing.allocator,
+        &.{ .id = pair[0], .parent = pair[1], .state = .running },
+        "top",
+        null,
+    );
+    try db_module.bell_put(t.db, 40001, "sup:top", 1);
+    const project = "{\"rules\":[{\"allow\":\"exec make *\"},{\"ask\":\"exec npm publish *\"}," ++
+        "{\"deny\":\"exec npm pack *\",\"why\":\"no tarballs\"}]}";
+    const chain = "{\"rules\":[{\"ask\":\"exec make *\"},{\"ask\":\"exec npm *\"}]}";
+    var builder = try fixture_gate(&.{ null, null, project, null, chain }, .worker, &clock);
+    defer builder.deinit();
+    builder.run = "builder";
+    builder.asker = .{ .db = t.db };
+    var mid = try fixture_gate(&.{ null, null, project }, .worker, &clock);
+    defer mid.deinit();
+    mid.run = "mid";
+    // Both gates return without a wait: each ask is posted.
+    const seam = builder.agent_gate();
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    const make_a = "{\"command\":\"make a\"}";
+    const make_b = "{\"command\":\"make b\"}";
+    const first = seam.post(arena, .{ .id = "c1", .name = "bash", .args = make_a });
+    const second = seam.post(arena, .{ .id = "c2", .name = "bash", .args = make_b });
+    try testing.expect(start.untilNow(testing.io, .awake).toMilliseconds() < 1_000);
+    try testing.expect(first == .pending);
+    try testing.expect(second == .pending);
+    // Both rows are open and held by mid before any wait.
+    var rows = try t.db.prepare("SELECT id, origin, holder FROM approval ORDER BY id");
+    defer rows.finalize();
+    var ids: [2]i64 = undefined;
+    for (&ids) |*id| {
+        try testing.expect(try rows.step());
+        id.* = rows.column_int(0);
+        try testing.expectEqualStrings("builder", rows.column_text(1));
+        try testing.expectEqualStrings("mid", rows.column_text(2));
+    }
+    try testing.expect(!try rows.step());
+    try testing.expect(ids[0] != ids[1]);
+    // Mid's policy allows make: each ask settles with its answer.
+    const for_user = try mid.approval_server().serve_rows(t.db, arena, 6, "mid", "sup:top");
+    try testing.expectEqual(0, for_user.len);
+    try testing.expect(seam.settle(arena, first.pending) == .allow);
+    try testing.expect(seam.settle(arena, second.pending) == .allow);
 }
 
 fn stop_later(flag: *std.atomic.Value(bool)) void {

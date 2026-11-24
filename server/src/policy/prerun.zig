@@ -62,10 +62,11 @@ pub fn literal_calls_from(
         if (args.len != 1) continue;
         if (ast.nodes.items(.kind)[args[0]] != .table) continue;
         var json: std.Io.Writer.Allocating = .init(arena);
-        const literal = write_literal(ast, &json.writer, args[0], 0) catch |err| switch (err) {
-            error.LiteralDepthLimit => continue,
-            error.WriteFailed => return error.OutOfMemory,
-        };
+        const literal = write_literal(ast, arena, &json.writer, args[0], 0) catch |err|
+            switch (err) {
+                error.LiteralDepthLimit => continue,
+                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+            };
         if (!literal) continue;
         try out.append(arena, .{
             .name = callee.name,
@@ -95,10 +96,16 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     }
 }
 
-const LiteralError = std.Io.Writer.Error || error{LiteralDepthLimit};
+const LiteralError = std.Io.Writer.Error || error{ LiteralDepthLimit, OutOfMemory };
 
 /// Writes the literal value at `id` as JSON; false: it is not a literal.
-fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) LiteralError!bool {
+fn write_literal(
+    ast: *const Ast,
+    arena: std.mem.Allocator,
+    w: *std.Io.Writer,
+    id: u32,
+    depth: u32,
+) LiteralError!bool {
     // At most ten frames of scalar and slice locals fit on the normal thread stack.
     if (depth > TABLE_DEPTH_MAX) return error.LiteralDepthLimit;
     const node = ast.full(id);
@@ -118,7 +125,11 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) Litera
             if (variable.flags.assigned or variable.value == 0) return false;
             const value_kind = ast.nodes.items(.kind)[variable.value];
             if (value_kind == .table or value_kind == .local) return false;
-            return write_literal(ast, w, variable.value, depth + 1);
+            return write_literal(ast, arena, w, variable.value, depth + 1);
+        },
+        .binary => {
+            const text = try concat_text(ast, arena, id, depth) orelse return false;
+            try codec.write_string(w, text);
         },
         .table => {
             const values = ast.span_ids(node.list);
@@ -136,7 +147,7 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) Litera
                 try w.writeByte('[');
                 for (values, 0..) |value, i| {
                     if (i > 0) try w.writeByte(',');
-                    if (!try write_literal(ast, w, value, depth + 1)) return false;
+                    if (!try write_literal(ast, arena, w, value, depth + 1)) return false;
                 }
                 try w.writeByte(']');
                 return true;
@@ -149,13 +160,41 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) Litera
                 if (i > 0) try w.writeByte(',');
                 try codec.write_string(w, ast.str_text(@intCast(key_node.v)));
                 try w.writeByte(':');
-                if (!try write_literal(ast, w, value, depth + 1)) return false;
+                if (!try write_literal(ast, arena, w, value, depth + 1)) return false;
             }
             try w.writeByte('}');
         },
         else => return false,
     }
     return true;
+}
+
+/// The text of a `..` of strings and of locals bound to one (the parser folds only two
+/// string constants); null: a computed value, checked when its call runs.
+fn concat_text(
+    ast: *const Ast,
+    arena: std.mem.Allocator,
+    id: u32,
+    depth: u32,
+) LiteralError!?[]const u8 {
+    if (depth > TABLE_DEPTH_MAX) return error.LiteralDepthLimit;
+    const node = ast.full(id);
+    switch (node.kind) {
+        .string => return ast.str_text(@intCast(node.v)),
+        .local => {
+            const variable = ast.vars.items[@intCast(node.v)];
+            if (variable.flags.assigned or variable.value == 0) return null;
+            if (ast.nodes.items(.kind)[variable.value] == .local) return null;
+            return concat_text(ast, arena, variable.value, depth + 1);
+        },
+        .binary => {
+            if (node.op != .concat) return null;
+            const left = try concat_text(ast, arena, node.a, depth + 1) orelse return null;
+            const right = try concat_text(ast, arena, node.b, depth + 1) orelse return null;
+            return try std.mem.concat(arena, u8, &.{ left, right });
+        },
+        else => return null,
+    }
 }
 
 /// Helpers that make no policy action of their own; the rest map to a tool.
@@ -461,6 +500,24 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     const opened =
         try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, "c1", null);
     try testing.expectEqualStrings("", opened.text);
+}
+
+test "policy_prerun: a `..` with a local bound to a string is literal; a computed one is not" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\local w = "publish"
+        \\tools.bash{command="npm " .. w}
+        \\local v = string.lower("PUBLISH")
+        \\tools.bash{command="npm " .. v}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(1, calls.len);
+    try testing.expectEqualStrings("{\"command\":\"npm publish\"}", calls[0].args);
 }
 
 test "policy_prerun: empty tool arguments are an object; nested lists stay arrays" {

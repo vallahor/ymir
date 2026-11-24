@@ -782,6 +782,8 @@ pub fn run(
         break :no_tools false;
     };
     defer if (coordinated) coordination.deinit();
+    // A worker's chain takes the denies and asks of the policy in force.
+    if (coordinated) coordination.coordinator.policy = gate.chain_source();
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     if (coordinated and worker_run != null) {
@@ -7459,6 +7461,8 @@ const PolicyScriptRun = struct {
     nested_ends: []const agent_module.ToolEnd,
     /// Each `policy_event` row as `call_id|tool|decision|layer`.
     audit: []const []const u8,
+    /// The text of the `after` script; empty: none ran.
+    after: []const u8 = "",
 };
 
 /// The one tool call of the fake model: a codemode script by default, or a direct tool call.
@@ -7472,6 +7476,11 @@ const PolicyCall = struct {
     sandbox_net: ?[]const u8 = null,
     /// Dispatch a complete call with the stop flag already set, without a model thread.
     stopped: bool = false,
+    /// Dispatch a complete call (`value` is its arguments JSON) without a model thread: a
+    /// script over the fake model's tool bytes.
+    direct: bool = false,
+    /// Not empty: the code of a second codemode script that `direct` runs after the call.
+    after: []const u8 = "",
 };
 
 fn run_policy_script(
@@ -7558,19 +7567,29 @@ fn run_policy_call(
     });
     defer session_catalog.deinit();
 
-    if (call.stopped) {
-        const stop: std.atomic.Value(bool) = .init(true);
+    if (call.stopped or call.direct) {
+        const stop: std.atomic.Value(bool) = .init(call.stopped);
         const result = session_catalog.tools().run(arena, .{
-            .id = "cancelled",
+            .id = if (call.stopped) "cancelled" else "direct",
             .name = call.name,
             .args_json = call.value,
         }, &stop);
+        var after: []const u8 = "";
+        if (call.after.len > 0) {
+            const args = try std.json.Stringify.valueAlloc(arena, .{ .code = call.after }, .{});
+            after = session_catalog.tools().run(arena, .{
+                .id = "after",
+                .name = "codemode",
+                .args_json = args,
+            }, &stop).text;
+        }
         return .{
             .output = result.text,
             .is_error = result.is_error,
             .details = result.details,
             .nested_ends = &.{},
             .audit = try policy_audit_rows(arena, db),
+            .after = after,
         };
     }
 
@@ -7879,6 +7898,144 @@ test "runner process: a literal denied call refuses the script before it runs; o
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/first.txt", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/locked/a.md", .{}));
     try testing.expectEqual(@as(usize, 1), script_run.audit.len);
+}
+
+test "policy_prerun: a literal deny refuses the whole script; a computed one waits for its call" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prerun_module = @import("../policy/prerun.zig");
+    const fake = @import("../providers/fake.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const policy = "{\"rules\":[{\"deny\":\"exec npm publish *\"},{\"ask\":\"exec npm pack *\"}," ++
+        "{\"deny\":\"spawn * model=*opus*\"}]}";
+    const rule = "\"deny exec npm publish *\"";
+    const write = "tools.write{path=\"marker.txt\", content=\"a\"}\n";
+    const publish = "tools.bash{command=\"npm publish\"}";
+    // A comment over the display parse's 16 KiB: the check reads the parse that runs.
+    const filler: [20 * 1024]u8 = @splat('x');
+    const big = try std.mem.concat(arena, u8, &.{ write, "--", &filler, "\n", publish });
+    const Case = struct { code: []const u8, after: []const u8 = "" };
+    const cases = [_]Case{
+        .{ .code = write ++ "if true then tools.bash{command=\"npm publish --tag next\"} end" },
+        // No statement runs: no store, no output, no write.
+        .{
+            .code = "store(\"prerun_k\", 1)\ntext(\"SIDE EFFECT\")\n" ++ write ++ publish,
+            .after = "text(tostring(load(\"prerun_k\")))",
+        },
+        .{ .code = big },
+        // A local bound to a constant is literal.
+        .{ .code = "local w = \"publish\"\n" ++ write ++ "tools.bash{command=\"npm \" .. w}" },
+        .{ .code = write ++ publish },
+    };
+    for (cases) |case| {
+        // Whole (no stream), then streamed through the model where the code fits its bytes.
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const whole = try run_policy_call(arena, base, policy, .{
+            .value = args,
+            .direct = true,
+            .after = case.after,
+        });
+        var runs: [2]PolicyScriptRun = .{ whole, whole };
+        var count: usize = 1;
+        if (case.code.len <= fake.TOOL_BYTES_MAX) {
+            runs[1] = try run_policy_script(arena, base, policy, case.code);
+            count = 2;
+        }
+        for (runs[0..count]) |script_run| {
+            const shown = case.code[0..@min(case.code.len, 200)];
+            errdefer std.debug.print("{s}\n=> {s}\n", .{ shown, script_run.output });
+            try testing.expect(script_run.is_error);
+            try testing.expect(std.mem.find(u8, script_run.output, prerun_module.REFUSED) != null);
+            try testing.expect(std.mem.find(u8, script_run.output, rule) != null);
+            try testing.expect(std.mem.find(u8, script_run.output, "SIDE EFFECT") == null);
+            try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker.txt", .{}));
+        }
+        if (case.after.len > 0) try testing.expect(std.mem.startsWith(u8, whole.after, "nil"));
+    }
+    // A store does reach a later script: the nil above is no store.
+    const kept = try run_policy_call(arena, base, policy, .{
+        .value = "{\"code\":\"store(\\\"prerun_k\\\", 1)\"}",
+        .direct = true,
+        .after = "text(tostring(load(\"prerun_k\")))",
+    });
+    try testing.expect(!kept.is_error);
+    try testing.expect(std.mem.startsWith(u8, kept.after, "1"));
+    // A computed command: the write runs, the bash call is refused when it runs.
+    const computed = "local w = string.lower(\"PUBLISH\")\n" ++ write ++
+        "tools.bash{command=\"npm \" .. w}";
+    const computed_args = try std.json.Stringify.valueAlloc(arena, .{ .code = computed }, .{});
+    const computed_runs = [_]PolicyCall{
+        .{ .value = computed_args, .direct = true },
+        .{ .value = computed },
+    };
+    for (computed_runs) |call| {
+        const script_run = try run_policy_call(arena, base, policy, call);
+        errdefer std.debug.print("computed => {s}\n", .{script_run.output});
+        try testing.expect(script_run.is_error);
+        try testing.expect(std.mem.find(u8, script_run.output, prerun_module.REFUSED) == null);
+        try testing.expect(std.mem.find(u8, script_run.output, "Refused before") == null);
+        try testing.expect(std.mem.find(u8, script_run.output, rule) != null);
+        try tmp.dir.access(io, "root/marker.txt", .{});
+        try tmp.dir.deleteFile(io, "root/marker.txt");
+    }
+}
+
+test "policy_refusal: a write through a symlink meets the rule of its real path" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prerun_module = @import("../policy/prerun.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/secret");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const secret = try std.fs.path.join(arena, &.{ base, "root", "secret" });
+    try tmp.dir.symLink(io, secret, "root/link", .{ .is_directory = true });
+    const policy = "{\"rules\":[{\"deny\":\"file.write secret/**\"}]}";
+    const rule = "Blocked by the session policy rule \"deny file.write secret/**\".";
+    const args = "{\"path\":\"link/a.txt\",\"content\":\"x\"}";
+    const direct = try run_policy_call(arena, base, policy, .{
+        .name = "write",
+        .args_json = args,
+    });
+    errdefer std.debug.print("direct => {s}\n", .{direct.output});
+    try testing.expect(direct.is_error);
+    try testing.expect(std.mem.startsWith(u8, direct.output, rule));
+    // Nested, computed: the call's own check refuses it.
+    const nested = try run_policy_script(
+        arena,
+        base,
+        policy,
+        "local ok, e = pcall(tools.write, json.decode('" ++ args ++ "')) text(e)",
+    );
+    errdefer std.debug.print("nested => {s}\n", .{nested.output});
+    try testing.expectEqual(@as(usize, 1), nested.nested_ends.len);
+    try testing.expect(nested.nested_ends[0].is_error);
+    try testing.expect(std.mem.startsWith(u8, nested.nested_ends[0].output, rule));
+    // Nested, literal: the pre-run check refuses the script.
+    const literal = try run_policy_script(
+        arena,
+        base,
+        policy,
+        "tools.write{path=\"link/a.txt\", content=\"x\"}",
+    );
+    errdefer std.debug.print("literal => {s}\n", .{literal.output});
+    try testing.expect(literal.is_error);
+    try testing.expect(std.mem.find(u8, literal.output, prerun_module.REFUSED) != null);
+    try testing.expect(std.mem.find(u8, literal.output, rule) != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/secret/a.txt", .{}));
 }
 
 test "runner process: a literal inline-code bash call refuses the script; one inline_code row" {
