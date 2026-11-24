@@ -119,6 +119,10 @@ settings_set_arena: std.heap.ArenaAllocator,
 /// The file stamps of the last hand edit that a check refused: the same files are not read
 /// again until one changes. Null: none.
 refused_stamps: ?files.Stamps = null,
+/// The last roots file of the settings that was refused as not protected, so its warning
+/// goes out once.
+roots_file_warned: [std.fs.max_path_bytes]u8 = undefined,
+roots_file_warned_len: usize = 0,
 /// The language table of `settings`, built from the layers on every load. It is built again
 /// only when the layers' `languages` values change: `languages_texts` holds them.
 languages: languages_module.Table = .{},
@@ -5079,7 +5083,34 @@ fn reload_checked(runner: *Runner, arena: std.mem.Allocator) !Reloaded {
     try runner.install_settings(&raw, false);
     runner.refused_stamps = null;
     if (changed) runner.settings_rev += 1;
+    try runner.warn_roots_file(arena);
     return .{ .changed = changed };
+}
+
+/// A roots file in the settings that no shell protected at session start is not used: the
+/// default roots files are in force. One `status.updated` warning names it, once per path.
+fn warn_roots_file(runner: *Runner, arena: std.mem.Allocator) !void {
+    const file = try layers.library_roots_file(arena, &runner.settings.stack);
+    if (try runner.policy.allows_roots_file(arena, file)) {
+        runner.roots_file_warned_len = 0;
+        return;
+    }
+    const size = @min(file.len, runner.roots_file_warned.len);
+    const warned = runner.roots_file_warned[0..runner.roots_file_warned_len];
+    if (std.mem.eql(u8, warned, file[0..size])) return;
+    @memcpy(runner.roots_file_warned[0..size], file[0..size]);
+    runner.roots_file_warned_len = size;
+    const folder = try std.fs.path.join(arena, &.{ runner.root, ".ymir", "roots.d" });
+    const text = try arena.print("roots_file: {s} is not in use; the default roots files are " ++
+        "in force. The shell sandbox did not protect it at session start. Use the roots file " ++
+        "that the session started with, or a file in {s}{c}.", .{ file, folder, std.fs.path.sep });
+    _ = try runner.publish(.@"status.updated", runner
+        .turn_or_null(), null, null, protocol.StatusUpdatedData{
+        .busy = runner.busy(),
+        .status_line = text,
+        .@"x-ymir/status_key" = "roots_file",
+        .@"x-ymir/level" = .warning,
+    }, null);
 }
 
 /// A hand edit: when a file's modification time or size moved since the set in force was
@@ -5653,7 +5684,12 @@ fn store_settings(
 ) !Stored {
     const layer = write_layer(scope);
     var has_mode = false;
-    for (pairs) |pair| has_mode = has_mode or std.mem.eql(u8, pair.key, "mode");
+    for (pairs) |pair| {
+        switch (table.key_of(pair.key) orelse continue) {
+            .mode => has_mode = true,
+            else => {},
+        }
+    }
     const path = runner.settings_files.of(layer) orelse {
         return .{ .refused = .{
             .kind = .unsupported,
@@ -5661,7 +5697,10 @@ fn store_settings(
         } };
     };
     for (pairs) |pair| {
-        if (!std.mem.eql(u8, pair.key, "roots_file")) continue;
+        switch (table.key_of(pair.key) orelse continue) {
+            .roots_file => {},
+            else => continue,
+        }
         const text = pair.value orelse continue;
         const file = std.json.parseFromSliceLeaky([]const u8, arena, text, .{}) catch |err|
             switch (err) {

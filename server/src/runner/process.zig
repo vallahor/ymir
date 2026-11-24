@@ -35,6 +35,7 @@ const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
+const confine = @import("../search/confine.zig");
 const files = @import("../settings/files.zig");
 const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
@@ -2755,6 +2756,9 @@ fn env_of(
     var entries = map.iterator();
     while (entries.next()) |entry| {
         if (list.items.len == ENV_MAX) break;
+        // The runner's own owner is not the shell's: a ymir process in the shell must not
+        // take the host for its owner. The test harness marker stays (lifeline, safe_root).
+        if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
         try list.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
     return list.items;
@@ -2917,7 +2921,8 @@ const SessionTools = struct {
 
     /// True when every shell protects the roots file at `setting` from its start: a startup
     /// roots file with the same name and target, or a regular file in `.ymir/roots.d` with
-    /// one link. Then no shell started before a settings switch can change it.
+    /// one link. Then no shell started before a settings switch can change it. A roots file
+    /// or a `.ymir/roots.d` that did not exist at the start is not protected: false.
     fn allows_roots_file(
         session_tools: *const SessionTools,
         arena: std.mem.Allocator,
@@ -2930,24 +2935,36 @@ const SessionTools = struct {
         const targets = profile.read_only_targets;
         std.debug.assert(targets.len == session_tools.protected_roots.len);
         const named = try paths.tool_path(arena, roots.workspace, roots.home, setting);
-        const real = paths.real_path(arena, io, named) catch |err| switch (err) {
+        const real: []const u8 = paths.real_path(arena, io, named) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return false,
+            else => "",
         };
         for (session_tools.protected_roots, targets) |file, target| {
-            if (file.len == 0 or target.len == 0) continue;
-            if (paths.equal(.native, file, named) and paths.equal(.native, target, real))
-                return true;
+            if (file.len == 0 or !paths.equal(.native, file, named)) continue;
+            if (target.len != 0 and paths.equal(.native, target, real)) return true;
         }
         const folder = session_tools.protected_roots[ROOTS_FOLDER_INDEX];
         const folder_target = targets[ROOTS_FOLDER_INDEX];
         if (folder_target.len == 0) return false;
         if (!paths.is_inside(.native, named, folder)) return false;
-        if (!paths.is_inside(.native, real, folder_target)) return false;
-        const stat = std.Io.Dir.cwd().statFile(io, named, .{ .follow_symlinks = false }) catch
-            return false;
+        const inner = std.mem.trimStart(u8, named[folder.len..], "/\\");
+        if (inner.len == 0) return false;
+        var dir = std.Io.Dir.openDirAbsolute(io, folder_target, .{}) catch return false;
+        defer dir.close(io);
+        // One open with no link followed: the handle gives the kind, the links and the path.
+        const opened = confine.open_file(io, dir, inner) catch return false;
+        defer opened.close(io);
+        const stat = opened.stat(io) catch return false;
         // A second hard link could live outside the protected folder.
-        return stat.kind == .file and stat.nlink == 1;
+        if (stat.kind != .file or stat.nlink != 1) return false;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const size = opened.realPath(io, &buffer) catch return false;
+        const actual = paths.display_path(arena, .native, buffer[0..size]) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
+        return paths.is_inside(.native, actual, folder_target);
     }
 
     fn has_roots_file(io: std.Io, files_to_protect: []const []const u8) bool {
@@ -3813,6 +3830,26 @@ test "runner process: arguments" {
     try testing.expect(parse_args(&.{ "--root", "/r", "--session", "s", "--what", "x" }) == null);
 }
 
+test "runner process: the shell environment drops the owner and keeps the harness marker" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.process.Environ.Map = .init(arena);
+    try map.put("PATH", "/bin");
+    try map.put(lifeline.OWNER_ENV, "1:2");
+    try map.put(lifeline.HARNESS_ENV, "3");
+    const env = try env_of(arena, &map);
+    try std.testing.expectEqual(2, env.len);
+    for (env) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry, lifeline.OWNER_ENV ++ "="));
+    }
+    var harness_kept = false;
+    for (env) |entry| {
+        if (std.mem.eql(u8, entry, lifeline.HARNESS_ENV ++ "=3")) harness_kept = true;
+    }
+    try std.testing.expect(harness_kept);
+}
+
 test "runner process: the policy feed puts a new policy in the gate and in the live agent" {
     const testing = std.testing;
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -4095,6 +4132,29 @@ test "runner process: settings write and clear switch the live roots file" {
             try testing.expectEqualStrings(original_config, bytes);
         }
     }
+
+    // A hand edit that names an unprotected file keeps the defaults and warns once.
+    const unprotected_json = std.json.fmt(unprotected_file, .{});
+    const edited = try arena.print("{{\"roots_file\":{f}}}", .{unprotected_json});
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/local.json", .data = edited });
+    const notice_offset = out.written().len;
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/settings/reload\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+    );
+    const notice = out.written()[notice_offset..];
+    errdefer std.debug.print("hand edit: {s}\n", .{notice});
+    try testing.expect(std.mem.find(u8, notice, "\"result\":") != null);
+    const key = "\"x-ymir/status_key\":\"roots_file\",\"x-ymir/level\":\"warning\"";
+    try testing.expect(std.mem.find(u8, notice, key) != null);
+    const named = try arena.print("{f}", .{unprotected_json});
+    try testing.expect(std.mem.find(u8, notice, named[1 .. named.len - 1]) != null);
+    try testing.expect(std.mem.find(u8, notice, ".ymir/roots.d/") != null);
+    const read_args = "{\"path\":\"fixture:data.txt\",\"raw\":true}";
+    const kept = harness.run(arena, .read, read_args, true, &stop, .script);
+    try testing.expectEqualStrings(default_bytes, kept.text);
+    // The sandboxed shell part above ran only with Seatbelt: report a skip without it.
+    if (!shell_effect) return error.SkipZigTest;
 }
 
 test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, then tools_mode; each select and each settings change" {
