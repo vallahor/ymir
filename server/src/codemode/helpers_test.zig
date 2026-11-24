@@ -2163,6 +2163,48 @@ test "codemode helpers: a native wait_workers{} without ids gives an empty table
     }
 }
 
+test "codemode helpers: done{} checks its fields and status before the coordination call" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const fields = "fields: status, summary, text, checks, issues, not_checked, red_green, " ++
+        "red_green_verify\nform: done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+        "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
+        "not_checked={\"...\"}}";
+    const cases = [_]struct { source: []const u8, text: []const u8, seen: []const u8 }{
+        .{
+            .source = "local ok = pcall(done, {status='pass', red_green_verify=true}) " ++
+                "return tostring(ok)",
+            .text = "true",
+            .seen = "done {\"red_green_verify\":true,\"status\":\"pass\"}",
+        },
+        .{
+            .source = "return select(2, pcall(done, {summary='s'}))",
+            .text = "done: status is required; " ++ fields,
+            .seen = "",
+        },
+        .{
+            .source = "return select(2, pcall(done, {status='pass', zz=1}))",
+            .text = "done: unknown field zz; " ++ fields,
+            .seen = "",
+        },
+    };
+    for (cases) |c| {
+        var desk: Desk = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            c.source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
+        try testing.expectEqualStrings(c.text, result.text);
+        try testing.expectEqualStrings(c.seen, desk.seen);
+    }
+}
+
 test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers, else to wait" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

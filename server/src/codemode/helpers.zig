@@ -513,7 +513,10 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "{id, state, text}",
     },
     .done = .{
-        .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
+        .fields = &.{
+            "status",           "summary", "text", "checks", "issues", "not_checked", "red_green",
+            "red_green_verify",
+        },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
         .returns = "{status, summary, checks, issues, not_checked, git, line, text}",
@@ -1086,6 +1089,7 @@ fn required_of(ev: *Eval, helper: Helper, t: TableId) []const Required {
         .review => &.{.{ .field = "verdict" }},
         .msg => &.{.{ .field = "text" }},
         .query => &.{.{ .field = "from" }},
+        .done => &.{.{ .field = "status" }},
         // schema=true lists the tables and needs no query.
         .db => if (value.truthy(get(ev, t, "schema")))
             &.{}
@@ -1123,9 +1127,18 @@ fn fail_at(
     comptime format: []const u8,
     args: anytype,
 ) LuaFailure {
-    const msg = try ev.arena.print(format, args);
+    const problem = try ev.arena.print(format, args);
+    // done{}'s field errors end with its whole form, as the reference's report_as gives them.
+    const msg = if (helper == .done)
+        try std.mem.concat(ev.arena, u8, &.{ problem, "\nform: ", DONE_FORM })
+    else
+        problem;
     return if (at_caller(helper, from_lua)) eval.throw_at_caller(ev, msg) else eval.throw(ev, msg);
 }
+
+const DONE_FORM = "done{status=\"pass\"|\"issues\"|\"blocked\", summary=\"...\", " ++
+    "checks={{cmd=\"./test.sh\", exit=0}} or {{n=1, pass=true}}, issues={\"...\"}, " ++
+    "not_checked={\"...\"}}";
 
 /// The compatibility calls have their own required fields and positional forms.
 fn reference_coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!Value {
