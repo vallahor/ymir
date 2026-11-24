@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const Finder = @import("finder.zig");
 const tree_module = @import("tree.zig");
 const line_finder = @import("line_finder.zig");
+const LibraryRoots = @import("../harness/library_roots.zig");
 
 const DefKind = Finder.DefKind;
 const Language = line_finder.Language;
@@ -290,6 +291,73 @@ pub const Packet = struct {
     retention: Retention = .none,
     investigation: ?Investigation = null,
 };
+
+/// Paths to show in a Scout reply. The dispatch orders roots from longest to shortest.
+pub const PathAliases = struct {
+    checkout: []const u8,
+    roots: []const LibraryRoots.Root,
+
+    pub fn path(
+        aliases: PathAliases,
+        arena: Allocator,
+        native_path: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (aliases.roots.len == 0 or native_path.len == 0) return native_path;
+        const absolute = if (std.fs.path.isAbsolute(native_path))
+            native_path
+        else
+            try tree_module.canonical(arena, aliases.checkout, native_path);
+        const full = try tree_module.slash_path(arena, absolute);
+        for (aliases.roots) |root| {
+            const prefix = try tree_module.slash_path(arena, root.path);
+            const tail = tree_module.relative(prefix, full) orelse continue;
+            return arena.print("{s}:{s}", .{ root.name, tail });
+        }
+        return native_path;
+    }
+};
+
+/// A presentation copy. Keep native paths for citation checks, execution and retention.
+/// Borrow non-path payloads and replayable query specifications without rewriting them.
+pub fn display_packet(
+    arena: Allocator,
+    packet: *const Packet,
+    aliases: PathAliases,
+) Allocator.Error!Packet {
+    if (aliases.roots.len == 0) return packet.*;
+    var shown = packet.*;
+    shown.queries = try packet.queries.clone(arena);
+    for (shown.queries.items) |*query| {
+        query.groups = try query.groups.clone(arena);
+        for (query.groups.items) |*group| {
+            group.path = try aliases.path(arena, group.path);
+            group.symbols = try group.symbols.clone(arena);
+            for (group.symbols.items) |*symbol| symbol.path = try aliases.path(arena, symbol.path);
+            group.ranges = try group.ranges.clone(arena);
+            for (group.ranges.items) |*range| range.path = try aliases.path(arena, range.path);
+        }
+        if (query.seed) |*seed| seed.path = try aliases.path(arena, seed.path);
+        if (query.lsp) |*row| row.path = try aliases.path(arena, row.path);
+        query.focus = try aliases.path(arena, query.focus);
+        query.rest = try query.rest.clone(arena);
+        query.tests = try query.tests.clone(arena);
+        for ([_][]Rest{ query.rest.items, query.tests.items }) |rows| {
+            for (rows) |*row| {
+                if (!std.mem.eql(u8, row.path, "…")) row.path = try aliases.path(arena, row.path);
+            }
+        }
+        query.unsearched = try query.unsearched.clone(arena);
+        for (query.unsearched.items) |*row| {
+            if (!std.mem.eql(u8, row.path, "…")) row.path = try aliases.path(arena, row.path);
+        }
+    }
+    if (shown.retention == .available) {
+        const retained = try arena.dupe(RetainedTarget, shown.retention.available.targets);
+        for (retained) |*target| target.path = try aliases.path(arena, target.path);
+        shown.retention.available.targets = retained;
+    }
+    return shown;
+}
 
 const SymbolOut = struct {
     name: []const u8,

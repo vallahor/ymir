@@ -496,6 +496,18 @@ pub fn plain_string(text: []const u8) ?[]const u8 {
     return inner;
 }
 
+/// The user roots file named by the global or project-local settings.
+pub fn library_roots_file(
+    arena: std.mem.Allocator,
+    stack: *const Stack,
+) error{OutOfMemory}![]const u8 {
+    const value = (try merge(arena, stack, "roots_file")).value orelse return "";
+    return std.json.parseFromSliceLeaky([]const u8, arena, value, .{}) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => "",
+    };
+}
+
 pub const PolicyText = struct {
     from: Layer,
     /// JSON text, a view into the stack.

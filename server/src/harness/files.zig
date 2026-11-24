@@ -23,6 +23,8 @@ const Ignore = @import("../search/ignore.zig");
 const fff = @import("../search/fff.zig");
 const rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
+const platform_paths = @import("../platform/paths.zig");
+const LibraryRoots = @import("library_roots.zig");
 pub const Stop = @import("../search/stop.zig");
 
 const Result = catalog.Result;
@@ -49,6 +51,7 @@ const RAW_PAGE_BUFFER_BYTES: usize = 64 << 10;
 pub const BINARY_PROBE: usize = 8192;
 /// The most files one grep or find walks.
 pub const WALK_FILES_MAX: u32 = 50_000;
+const LIBRARY_LS_ENTRIES_MAX: u32 = 4000;
 /// The longest one grep or find runs; at the limit it fails and says so.
 pub const SEARCH_MS_MAX: u64 = 120_000;
 /// The most folders one walk opens.
@@ -91,6 +94,10 @@ pub const Context = struct {
     /// The definitions and references of read's and grep's definition forms; null: the line
     /// finder's guesses. It must be safe to call from several threads.
     finder: ?Finder = null,
+    library_root: ?[]const u8 = null,
+    library_handle: ?Io.Dir = null,
+    library_name: []const u8 = "",
+    library_scope: ?LibraryRoots.ReadScope = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
     grep_column: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an
@@ -214,6 +221,19 @@ fn raw_too_big(
 /// `next_byte` of the page before), so the read skips no lines.
 const PageStart = struct { first: u64, byte: u64 };
 
+/// Show a path without changing the bytes read from it.
+pub fn display_read(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    if (context.library_root) |root| {
+        if (LibraryRoots.relative(root, full)) |part|
+            return arena.print("{s}:{s}", .{ context.library_name, part });
+    }
+    return display(context, full);
+}
+
 /// A raw page: the whole lines from line `first`, at most `limit` lines and RAW_PAGE_BYTES_MAX
 /// bytes, as the file holds them (line ends included). The details name the page's first and
 /// last line and, while the file goes on, `next` and `next_byte`: the first line of the next
@@ -229,8 +249,8 @@ fn read_raw_page(
     const first = start.first;
     assert(first >= 1);
     assert(limit >= 1);
-    const shown_path = display(context, full);
-    const file = Io.Dir.cwd().openFile(context.io, full, .{}) catch |err| switch (err) {
+    const shown_path = try display_read(arena, context, full);
+    const file = open_read(arena, context, full) catch |err| switch (err) {
         error.IsDir => return fail(
             arena,
             "{s} is a folder, not a file: list it with ls{{path=...}} or find{{pattern=\"dir/**/" ++
@@ -383,8 +403,11 @@ pub fn open_error(
     err: FileError,
 ) error{OutOfMemory}!Result {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const shown_path = display(context, full);
-    const near = if (err == error.FileNotFound) try missing_path.hint(arena, context, full) else "";
+    const shown_path = try display_read(arena, context, full);
+    const near = if (err == error.FileNotFound and context.library_root == null)
+        try missing_path.hint(arena, context, full)
+    else
+        "";
     return fail(
         arena,
         "cannot " ++ verb ++ " {s}: {s}{s}",
@@ -398,7 +421,90 @@ pub fn load(
     full: []const u8,
     max: usize,
 ) LoadError![]u8 {
-    return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
+    if (context.library_root == null)
+        return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
+    const file = try open_read(arena, context, full);
+    defer file.close(context.io);
+    var reader = file.reader(context.io, &.{});
+    return reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
+        error.ReadFailed => error.InputOutput,
+        else => |other| other,
+    };
+}
+
+fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8) LoadError!void {
+    const scope = context.library_scope orelse return;
+    var scratch: std.heap.ArenaAllocator = .init(arena);
+    defer scratch.deinit();
+    if ((try scope.check(scope.context, scratch.allocator(), path)).len > 0)
+        return error.AccessDenied;
+}
+
+fn checked_path(
+    arena: std.mem.Allocator,
+    actual: []const u8,
+    expected: []const u8,
+) LoadError!void {
+    const normalized = platform_paths.display_path(arena, .native, actual) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.AccessDenied,
+        };
+    defer arena.free(normalized);
+    if (!std.mem.eql(u8, expected, normalized)) return error.AccessDenied;
+}
+
+fn confine_error(err: confine.OpenError) LoadError {
+    return switch (err) {
+        error.Missing => error.FileNotFound,
+        error.Canceled => error.Canceled,
+        else => error.AccessDenied,
+    };
+}
+
+fn open_read(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+) LoadError!Io.File {
+    const root = context.library_root orelse return Io.Dir.cwd().openFile(context.io, full, .{});
+    const rel = LibraryRoots.relative(root, full) orelse return error.AccessDenied;
+    try admitted(arena, context, full);
+    const base = context.library_handle orelse return error.AccessDenied;
+    const opened = confine.open_entry(context.io, base, rel) catch |err| return confine_error(err);
+    return switch (opened) {
+        .file => |file| blk: {
+            errdefer file.close(context.io);
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const size = file.realPath(context.io, &buffer) catch return error.AccessDenied;
+            try checked_path(arena, buffer[0..size], full);
+            break :blk file;
+        },
+        .folder => |folder| blk: {
+            folder.close(context.io);
+            break :blk error.IsDir;
+        },
+    };
+}
+
+pub fn open_folder(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+) LoadError!Io.Dir {
+    const io = context.io;
+    const root = context.library_root orelse return Io.Dir.cwd().openDir(io, full, .{
+        .iterate = true,
+    });
+    const rel = LibraryRoots.relative(root, full) orelse return error.AccessDenied;
+    try admitted(arena, context, full);
+    const base = context.library_handle orelse return error.AccessDenied;
+    const dir = confine.open_dir(io, base, rel) catch |err| return confine_error(err);
+    errdefer dir.close(io);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const size = dir.realPath(io, &buffer) catch return error.AccessDenied;
+    try checked_path(arena, buffer[0..size], full);
+    return dir;
 }
 
 /// A NUL in the first bytes.
@@ -480,7 +586,7 @@ pub fn read(
     const path = args.string("path") orelse return fail(arena, "read needs path", .{});
     if (read_defs.wanted(args)) return read_defs.read(arena, context, args, structured);
     const full = try resolve(arena, context, path);
-    const shown_path = display(context, full);
+    const shown_path = try display_read(arena, context, full);
     const raw = args.boolean("raw");
     if (raw) {
         if (args.int("offset")) |offset| {
@@ -905,11 +1011,24 @@ fn less_than(_: void, a: []const u8, b: []const u8) bool {
 /// pending folders are a stack. The `.gitignore` files from `start` down and the
 /// `.git/info/exclude` of `start` apply (search/ignore.zig).
 pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemory}!Walk {
-    return walk_until(arena, io, start, start, .{ .io = io }) catch |err| switch (err) {
+    return walk_until(arena, io, start, start, .{ .io = io }, null) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // A stop with no flag and no deadline never ends a walk.
         error.Canceled, error.Timeout => unreachable,
     };
+}
+
+pub fn walk_for(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    start: []const u8,
+) std.mem.Allocator.Error!Walk {
+    if (context.library_root == null) return walk(arena, context.io, start);
+    return walk_until(arena, context.io, start, start, .{ .io = context.io }, context) catch |err|
+        switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled, error.Timeout => unreachable,
+        };
 }
 
 /// A folder the walk will open: its path from the start and the ignore rules of its entries.
@@ -935,6 +1054,7 @@ fn walk_until(
     top: []const u8,
     start: []const u8,
     stop: Stop,
+    library: ?*const Context,
 ) Searcher.Error!Walk {
     const under = Searcher.scope_of(top, start);
     const ignore_top = if (under != null) top else start;
@@ -944,7 +1064,7 @@ fn walk_until(
     else
         try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
     var ignore: Ignore = .{};
-    const level = try ignore.above(arena, io, ignore_top, scope);
+    const level = if (library == null) try ignore.above(arena, io, ignore_top, scope) else .none;
     var result: Walk = .{};
     var stack: std.ArrayList(Pending) = .empty;
     try stack.append(arena, .{ .relative = "", .level = level });
@@ -963,7 +1083,14 @@ fn walk_until(
             start
         else
             try std.fs.path.join(arena, &.{ start, relative });
-        var dir = Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch continue;
+        var dir = if (library) |context|
+            open_folder(arena, context, full) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => continue,
+            }
+        else
+            Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         names.clearRetainingCapacity();
         folders.clearRetainingCapacity();
@@ -975,6 +1102,7 @@ fn walk_until(
                 result.truncated = true;
                 break;
             }
+            if (library != null and entry.kind != .directory and entry.kind != .file) continue;
             const name = try arena.dupe(u8, entry.name);
             if (entry.kind == .directory) {
                 if (!skipped_folder(name)) try folders.append(arena, name);
@@ -985,7 +1113,7 @@ fn walk_until(
         }
         // The folder's path from the ignore top: the base of its own ignore file.
         const from_top = try join_relative(arena, scope, relative);
-        const here = if (has_ignore_file) try ignore.enter(
+        const here = if (library == null and has_ignore_file) try ignore.enter(
             arena,
             io,
             try std.fs.path.join(arena, &.{ full, Ignore.FILE_NAME }),
@@ -1001,6 +1129,15 @@ fn walk_until(
                 false,
             ))
                 continue;
+            if (library) |context| {
+                var scratch: std.heap.ArenaAllocator = .init(arena);
+                defer scratch.deinit();
+                const path = try std.fs.path.join(scratch.allocator(), &.{ full, name });
+                admitted(scratch.allocator(), context, path) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+            }
             if (result.files.items.len >= WALK_FILES_MAX) {
                 result.truncated = true;
                 return result;
@@ -1038,9 +1175,10 @@ fn search_files(
     start: []const u8,
     query: Searcher.Query,
 ) Searcher.Error!Walk {
-    const searcher = search.searcher orelse return walk_until(arena, io, top, start, search.stop);
+    const searcher = search.searcher orelse
+        return walk_until(arena, io, top, start, search.stop, null);
     var found = try searcher.files(arena, start, query, WALK_FILES_MAX, search.stop) orelse
-        return walk_until(arena, io, top, start, search.stop);
+        return walk_until(arena, io, top, start, search.stop, null);
     if (found.backend == .fff) {
         if (!try fff_covers(arena, io, searcher, top, start, search.stop)) {
             found = try searcher.files_after_fff(
@@ -1050,7 +1188,7 @@ fn search_files(
                 WALK_FILES_MAX,
                 search.stop,
             ) orelse
-                return walk_until(arena, io, top, start, search.stop);
+                return walk_until(arena, io, top, start, search.stop, null);
         }
     }
     var result: Walk = .{ .truncated = found.truncated, .backend = found.backend };
@@ -1082,7 +1220,7 @@ fn fff_covers(
         .check => |rescans| rescans,
     };
     const covered = covered: {
-        const walked = try walk_until(arena, io, top, start, stop);
+        const walked = try walk_until(arena, io, top, start, stop, null);
         if (walked.truncated) break :covered false;
         const indexed = try searcher.fff_indexed(
             arena,
@@ -1261,8 +1399,11 @@ pub fn walk_prefix(
     context: *const Context,
     start: []const u8,
 ) error{OutOfMemory}![]const u8 {
-    const shown = display(context, start);
+    const shown = try display_read(arena, context, start);
     if (std.mem.eql(u8, shown, ".")) return "";
+    if (context.library_root) |root| {
+        if (std.mem.eql(u8, root, start)) return shown;
+    }
     return arena.print("{s}/", .{shown});
 }
 
@@ -1288,9 +1429,9 @@ fn search_root(
     full: []const u8,
     comptime directory: bool,
 ) error{OutOfMemory}!SearchRoot {
-    const shown = display(context, full);
+    const shown = try display_read(arena, context, full);
     const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch |err| {
-        const near = if (err == error.FileNotFound)
+        const near = if (err == error.FileNotFound and context.library_root == null)
             try missing_path.hint(arena, context, full)
         else
             "";
@@ -1763,14 +1904,17 @@ pub fn grep(
             .literal = args.boolean("literal"),
             .ignore_case = matcher.ignore_case,
         } };
-        const walked = search_files(
-            arena,
-            context.io,
-            search,
-            context.root,
-            full,
-            query,
-        ) catch |err| switch (err) {
+        const walked = (if (context.library_root != null)
+            walk_until(arena, context.io, full, full, search.stop, context)
+        else
+            search_files(
+                arena,
+                context.io,
+                search,
+                context.root,
+                full,
+                query,
+            )) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
         };
@@ -1778,7 +1922,7 @@ pub fn grep(
         truncated = walked.truncated;
         prefix = try walk_prefix(arena, context, full);
     } else {
-        single[0] = display(context, full);
+        single[0] = try display_read(arena, context, full);
         files = &single;
     }
 
@@ -1983,14 +2127,17 @@ pub fn find(
         .kind => {},
         .failed => |failed| return failed,
     }
-    const walked = search_files(
-        arena,
-        context.io,
-        search,
-        context.root,
-        full,
-        .list,
-    ) catch |err| switch (err) {
+    const walked = (if (context.library_root != null)
+        walk_until(arena, context.io, full, full, search.stop, context)
+    else
+        search_files(
+            arena,
+            context.io,
+            search,
+            context.root,
+            full,
+            .list,
+        )) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled, error.Timeout => |stop| return stopped(arena, "find", stop),
     };
@@ -2009,7 +2156,11 @@ pub fn find(
             "summary: no file matches {s}\n",
             .{pattern},
         ) catch return error.OutOfMemory;
-    } else model_text.find(&out.writer, arena, paths.items, total) catch return error.OutOfMemory;
+    } else {
+        const root_bytes = if (context.library_root != null) context.library_name.len + 1 else 0;
+        model_text.find(&out.writer, arena, paths.items, total, root_bytes) catch
+            return error.OutOfMemory;
+    }
     if (walked.truncated) out.writer.print(
         "note: the search stopped at {d} files\n",
         .{WALK_FILES_MAX},
@@ -2034,12 +2185,8 @@ pub fn ls(
 ) error{OutOfMemory}!Result {
     const limit = count_arg(args, "limit", LS_SHOWN_DEFAULT, SHOWN_MAX);
     const full = try resolve(arena, context, args.string("path") orelse ".");
-    const shown_path = display(context, full);
-    var dir = Io.Dir.cwd().openDir(
-        context.io,
-        full,
-        .{ .iterate = true },
-    ) catch |err| switch (err) {
+    const shown_path = try display_read(arena, context, full);
+    var dir = open_folder(arena, context, full) catch |err| switch (err) {
         error.NotDir => return fail(arena, "{s} is a file: use read", .{shown_path}),
         else => return open_error(arena, context, "list", full, err),
     };
@@ -2047,9 +2194,24 @@ pub fn ls(
     var entries: std.ArrayList(model_text.Entry) = .empty;
     var total: u64 = 0;
     var iterator = dir.iterate();
-    while (iterator.next(context.io) catch |err| walk_end(err)) |entry| {
+    const scan_limit: u64 = if (context.library_root != null)
+        LIBRARY_LS_ENTRIES_MAX
+    else
+        std.math.maxInt(u64);
+    while (total < scan_limit) {
+        const entry = (iterator.next(context.io) catch |err| walk_end(err)) orelse break;
         total += 1;
         if (entries.items.len >= WALK_FILES_MAX) continue;
+        if (context.library_root != null) {
+            if (entry.kind == .sym_link) continue;
+            var scratch: std.heap.ArenaAllocator = .init(arena);
+            defer scratch.deinit();
+            const path = try std.fs.path.join(scratch.allocator(), &.{ full, entry.name });
+            admitted(scratch.allocator(), context, path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+        }
         var folder = entry.kind == .directory;
         if (entry.kind == .sym_link) {
             const target = try std.fs.path.join(arena, &.{ full, entry.name });
@@ -2059,8 +2221,15 @@ pub fn ls(
     }
     std.mem.sort(model_text.Entry, entries.items, {}, entry_less_than);
     const shown = entries.items[0..@min(entries.items.len, limit)];
+    const capped = total == scan_limit and context.library_root != null and
+        (iterator.next(context.io) catch |err| walk_end(err)) != null;
     var out: Io.Writer.Allocating = .init(arena);
-    model_text.ls(&out.writer, arena, shown, total) catch return error.OutOfMemory;
+    if (capped) out.writer.print(
+        "shown: {d} of at least {d} entries (scan limit reached)\n",
+        .{ shown.len, total + 1 },
+    ) catch return error.OutOfMemory;
+    model_text.ls(&out.writer, arena, shown, if (capped) shown.len else total) catch
+        return error.OutOfMemory;
     var details: []const u8 = "";
     if (structured) {
         const Item = struct { name: []const u8, folder: bool };
@@ -2068,7 +2237,7 @@ pub fn ls(
         for (shown, items) |entry, *item| item.* = .{ .name = entry.name, .folder = entry.folder };
         details = try json(
             arena,
-            .{ .entries = items, .total = total, .truncated = shown.len < total },
+            .{ .entries = items, .total = total, .truncated = capped or shown.len < total },
         );
     }
     return .{ .text = out.written(), .details_json = details };

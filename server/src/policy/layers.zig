@@ -138,6 +138,8 @@ pub const Policy = struct {
     /// The language table of the settings in force, in the policy's arena; null: the built-in
     /// table. The inline-code policy reads the project's language from it.
     languages: ?languages.Table = null,
+    /// The configured user file is only writable by the user. Lives in the policy arena.
+    library_roots_file: []const u8 = "",
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker

@@ -338,7 +338,12 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
         .roots_file = .{
             .kind = .file,
             .layers = NO_SESSION,
-            .effect = "The user's library roots file, in place of ~/.ymir/roots.json.",
+            .effect = "The user's library roots file, in place of ~/.ymir/roots.json. A change " ++
+                "in a running session takes only a file that the shell sandbox protected at " ++
+                "session start: the roots file that the session started with, or a file in " ++
+                "`<project>/.ymir/roots.d/` (make that folder before the session starts). " ++
+                "Another file is refused; a hand edit keeps the default roots files and gives " ++
+                "a `roots_file` warning.",
         },
         .codemode_stream = .{
             .kind = .choice,

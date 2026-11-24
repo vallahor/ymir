@@ -14,6 +14,7 @@ pub fn retain(
     request: Value,
     result: *query.Result,
     now_ms: i64,
+    library_roots: []const @import("../harness/library_roots.zig").Root,
 ) Allocator.Error!void {
     if (session.len == 0) return;
     var symbols: [Store.TARGETS_MAX]packet.Symbol = undefined;
@@ -77,6 +78,8 @@ pub fn retain(
         .session = session,
         .result_id = result_id,
         .targets = targets[0..count],
+        .library_rooted = library_roots.len > 0,
+        .library_roots = library_roots,
     }, now_ms)) orelse return;
     result.packet.retention = .{ .available = .{ .result_id = result_id, .targets = identities } };
 }

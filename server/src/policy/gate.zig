@@ -660,7 +660,9 @@ pub fn load_settings(
     errdefer policy.deinit();
     policy.role = role;
     // The inline-code policy reads the project's language from the table in force.
-    policy.languages = try settings_languages.of_stack(policy.arena_state.allocator(), stack);
+    const arena = policy.arena_state.allocator();
+    policy.languages = try settings_languages.of_stack(arena, stack);
+    policy.library_roots_file = try settings_layers.library_roots_file(arena, stack);
     if (mode_override) |mode| {
         policy.mode = mode;
         return policy;

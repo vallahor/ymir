@@ -191,18 +191,18 @@ pub fn clean_path(arena: Allocator, raw: []const u8) Allocator.Error!?[]const u8
 /// Use relative paths inside the checkout and canonical absolute paths outside it.
 fn clean_at(arena: Allocator, checkout: []const u8, raw: []const u8) Allocator.Error!?[]const u8 {
     if (checkout.len == 0 and !std.fs.path.isAbsolute(raw)) return clean_path(arena, raw);
-    const full = try tree_module.canonical(arena, checkout, raw);
-    if (checkout.len == 0 or !under(full, checkout)) return full;
-    if (std.mem.eql(u8, full, checkout)) return ".";
-    return full[std.mem.trimEnd(u8, checkout, "/").len + 1 ..];
+    const native = try tree_module.canonical(arena, checkout, raw);
+    const full = try tree_module.slash_path(arena, native);
+    if (checkout.len == 0) return full;
+    const base = try tree_module.slash_path(arena, checkout);
+    const tail = tree_module.relative(base, full) orelse return full;
+    return if (tail.len == 0) "." else tail;
 }
 
 /// `path` is `scope` or inside it, in the same path namespace.
 pub fn under(path: []const u8, scope: []const u8) bool {
     if (std.mem.eql(u8, scope, ".")) return !std.fs.path.isAbsolute(path);
-    if (std.mem.eql(u8, scope, "/")) return std.fs.path.isAbsolute(path);
-    if (std.mem.eql(u8, path, scope)) return true;
-    return path.len > scope.len and std.mem.startsWith(u8, path, scope) and path[scope.len] == '/';
+    return tree_module.relative(scope, path) != null;
 }
 
 pub fn inside(path: []const u8, roots: []const []const u8) bool {
@@ -584,18 +584,17 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
     try stack.append(scan.arena, root);
     // Each folder is listed once, and every listed entry is charged to the entry bound.
     while (stack.pop()) |dir| {
-        const entries = try scan.tree.list(scan.arena, dir);
-        const sorted = try scan.arena.dupe(tree_module.Entry, entries);
+        const listing = try scan.tree.list(scan.arena, dir, scan.entries_left);
+        std.debug.assert(listing.examined <= scan.entries_left);
+        scan.entries_left -= listing.examined;
+        if (listing.cut) {
+            scan.partial = true;
+            scan.entries_out = true;
+        }
+        const sorted = try scan.arena.dupe(tree_module.Entry, listing.entries);
         std.mem.sort(tree_module.Entry, sorted, {}, entry_less);
         const start = nodes.items.len;
         for (sorted) |entry| {
-            if (entry.name.len == 0 or entry.name[0] == '.') continue;
-            if (scan.entries_left == 0) {
-                scan.partial = true;
-                scan.entries_out = true;
-                break;
-            }
-            scan.entries_left -= 1;
             const path = try join(scan.arena, dir, entry.name);
             if (!try scan.admit(path)) continue;
             try nodes.append(scan.arena, .{ .path = path, .kind = entry.kind });

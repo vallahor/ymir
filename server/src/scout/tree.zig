@@ -2,7 +2,8 @@
 //! `Tree` passed in. `DiskTree` is the project folder on disk; a test gives a tree in memory.
 //! Paths are relative to the project root, with `/` between parts; the root is ".".
 const std = @import("std");
-const assert = std.debug.assert;
+const builtin = @import("builtin");
+const confine = @import("../search/confine.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Kind = enum { file, directory };
@@ -10,6 +11,12 @@ pub const Kind = enum { file, directory };
 pub const Entry = struct {
     name: []const u8,
     kind: Kind,
+};
+
+pub const Listing = struct {
+    entries: []const Entry = &.{},
+    examined: u32 = 0,
+    cut: bool = false,
 };
 
 pub const Read = struct {
@@ -45,7 +52,8 @@ pub const Tree = struct {
             context: *anyopaque,
             arena: Allocator,
             path: []const u8,
-        ) Allocator.Error![]const Entry,
+            entries_max: u32,
+        ) Allocator.Error!Listing,
         /// The bytes of file `path`, at most `bytes_max`.
         read: *const fn (
             context: *anyopaque,
@@ -59,8 +67,19 @@ pub const Tree = struct {
         return tree.vtable.kind(tree.context, path);
     }
 
-    pub fn list(tree: Tree, arena: Allocator, path: []const u8) Allocator.Error![]const Entry {
-        return tree.vtable.list(tree.context, arena, path);
+    pub fn list(
+        tree: Tree,
+        arena: Allocator,
+        path: []const u8,
+        entries_max: u32,
+    ) Allocator.Error!Listing {
+        return tree.vtable.list(tree.context, arena, path, entries_max);
+    }
+
+    pub fn disk_copy(tree: Tree) ?DiskTree {
+        if (tree.vtable != &DiskTree.VTABLE) return null;
+        const disk: *const DiskTree = @ptrCast(@alignCast(tree.context));
+        return disk.*;
     }
 
     pub fn read(
@@ -81,10 +100,31 @@ pub fn canonical(
     return std.fs.path.resolve(arena, &.{ checkout, raw });
 }
 
-/// The project folder on disk.
+/// An additional root already opened by the operation. Prefix uses Scout's slash paths.
+pub const Pin = struct { prefix: []const u8, dir: std.Io.Dir };
+
+/// Convert only the native path separators. A POSIX backslash is a filename byte.
+pub fn slash_path(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    if (builtin.os.tag != .windows) return path;
+    const copy = try arena.dupe(u8, path);
+    std.mem.replaceScalar(u8, copy, '\\', '/');
+    return copy;
+}
+
+/// Match a whole path component in Scout's slash namespace.
+pub fn relative(parent: []const u8, child: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, parent, child)) return "";
+    if (!std.mem.startsWith(u8, child, parent)) return null;
+    if (std.mem.endsWith(u8, parent, "/")) return child[parent.len..];
+    if (child[parent.len] != '/') return null;
+    return child[parent.len + 1 ..];
+}
+
+/// The project folder on disk and the operation's borrowed library handles.
 pub const DiskTree = struct {
     io: std.Io,
     root: std.Io.Dir,
+    pins: []const Pin = &.{},
 
     const VTABLE: Tree.VTable = .{ .kind = kind, .list = list, .read = read };
 
@@ -92,69 +132,64 @@ pub const DiskTree = struct {
         return .{ .context = disk, .vtable = &VTABLE };
     }
 
-    const Parent = struct { dir: std.Io.Dir, name: []const u8, owned: bool };
+    pub const Location = struct { dir: std.Io.Dir, path: []const u8 };
 
-    // Do not follow links in any component, not just at the leaf.
-    fn parent(disk: *DiskTree, path: []const u8) ?Parent {
-        const absolute = std.fs.path.isAbsolute(path);
-        var dir = disk.root;
-        var owned = false;
-        if (absolute) {
-            dir = std.Io.Dir.openDirAbsolute(disk.io, "/", .{}) catch return null;
-            owned = true;
+    /// The handle and sub path that hold Scout path `path`; null: no handle holds it.
+    pub fn locate(disk: *const DiskTree, path: []const u8) ?Location {
+        for (disk.pins) |pin| {
+            const tail = if (std.mem.eql(u8, pin.prefix, "."))
+                if (std.fs.path.isAbsolute(path)) null else path
+            else
+                relative(pin.prefix, path);
+            if (tail) |sub_path| return .{ .dir = pin.dir, .path = sub_path };
         }
-        var parts = std.mem.tokenizeScalar(u8, path, '/');
-        while (parts.next()) |name| {
-            if (std.mem.eql(u8, name, "..")) {
-                if (owned) dir.close(disk.io);
-                return null;
-            }
-            if (parts.peek() == null) return .{ .dir = dir, .name = name, .owned = owned };
-            const next = dir.openDir(disk.io, name, .{ .follow_symlinks = false });
-            if (owned) dir.close(disk.io);
-            dir = next catch return null;
-            owned = true;
-        }
-        return .{ .dir = dir, .name = ".", .owned = owned };
+        if (std.fs.path.isAbsolute(path)) return null;
+        return .{ .dir = disk.root, .path = path };
     }
 
     fn kind(context: *anyopaque, path: []const u8) ?Kind {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        const directory = disk.parent(path) orelse return null;
-        defer if (directory.owned) directory.dir.close(disk.io);
-        const stat = directory.dir.statFile(
-            disk.io,
-            directory.name,
-            .{ .follow_symlinks = false },
-        ) catch return null;
-        return switch (stat.kind) {
+        const location = disk.locate(path) orelse return null;
+        const opened = confine.kind_of(disk.io, location.dir, location.path) catch return null;
+        return switch (opened) {
             .file => .file,
             .directory => .directory,
             else => null,
         };
     }
 
-    fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const Entry {
+    fn list(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        entries_max: u32,
+    ) Allocator.Error!Listing {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        var out: std.ArrayList(Entry) = .empty;
-        const directory = disk.parent(path) orelse return out.items;
-        defer if (directory.owned) directory.dir.close(disk.io);
-        var dir = directory.dir.openDir(
-            disk.io,
-            directory.name,
-            .{ .iterate = true, .follow_symlinks = false },
-        ) catch return out.items;
+        const location = disk.locate(path) orelse return .{};
+        const dir = confine.open_dir(disk.io, location.dir, location.path) catch return .{};
         defer dir.close(disk.io);
+        var out: std.ArrayList(Entry) = .empty;
         var it = dir.iterate();
+        var examined: u32 = 0;
         while (it.next(disk.io) catch |err| list_end(err)) |entry| {
-            const entry_kind: Kind = switch (entry.kind) {
+            if (examined == entries_max) {
+                return .{ .entries = out.items, .examined = examined, .cut = true };
+            }
+            examined += 1;
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            // Directory enumeration alone need not distinguish Windows reparse points.
+            const entry_kind = if (builtin.os.tag == .windows)
+                confine.kind_of(disk.io, dir, entry.name) catch continue
+            else
+                entry.kind;
+            const visible: Kind = switch (entry_kind) {
                 .file => .file,
                 .directory => .directory,
                 else => continue,
             };
-            try out.append(arena, .{ .name = try arena.dupe(u8, entry.name), .kind = entry_kind });
+            try out.append(arena, .{ .name = try arena.dupe(u8, entry.name), .kind = visible });
         }
-        return out.items;
+        return .{ .entries = out.items, .examined = examined };
     }
 
     fn read(
@@ -164,12 +199,9 @@ pub const DiskTree = struct {
         bytes_max: u32,
     ) Allocator.Error!Read {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        const directory = disk.parent(path) orelse return .{ .missing = true };
-        defer if (directory.owned) directory.dir.close(disk.io);
-        const file = directory.dir.openFile(disk.io, directory.name, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        }) catch return .{ .missing = true };
+        const location = disk.locate(path) orelse return .{ .missing = true };
+        const file = confine.open_file(disk.io, location.dir, location.path) catch
+            return .{ .missing = true };
         defer file.close(disk.io);
         var reader = file.reader(disk.io, &.{});
         const data = reader.interface.allocRemaining(
@@ -184,6 +216,28 @@ pub const DiskTree = struct {
         return .{ .data = data };
     }
 };
+
+test "scout tree: disk listing examines and allocates only within the entry bound" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    var disk: DiskTree = .{ .io = io, .root = tmp.dir };
+    const tree = disk.tree();
+    const first = try tree.list(memory.allocator(), ".", 1);
+    try testing.expectEqual(1, first.examined);
+    try testing.expectEqual(1, first.entries.len);
+    try testing.expect(first.cut);
+    const exact = try tree.list(memory.allocator(), ".", 3);
+    try testing.expectEqual(3, exact.examined);
+    try testing.expectEqual(3, exact.entries.len);
+    try testing.expect(!exact.cut);
+}
 
 /// A folder read that fails ends the list: the entries read so far stay.
 fn list_end(err: std.Io.Dir.Iterator.Error) ?std.Io.Dir.Entry {

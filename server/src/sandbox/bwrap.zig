@@ -70,6 +70,8 @@ pub fn wrap(
     );
     for (profile.write_roots) |root| try bind(arena, &out, probe, "--bind", root);
     for (profile.own) |tree| try bind(arena, &out, probe, "--bind", tree);
+    for (profile.mount_guards) |rule|
+        try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
     for (profile.write_rules) |rule|
         try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
     for (profile.deny) |deny| {
@@ -89,7 +91,8 @@ pub fn wrap(
     const relay = profile.net.effective() == .allowlist and relay_ready(probe, profile, relay_exe);
     const socket = profile.net.socket;
     if (relay) try out.appendSlice(arena, &.{ "--bind", socket, socket });
-    try out.appendSlice(arena, &.{ "--die-with-parent", "--" });
+    // When the sandbox ends, its PID namespace also ends jobs in other process groups.
+    try out.appendSlice(arena, &.{ "--unshare-pid", "--die-with-parent", "--" });
     if (relay) {
         const ports = try arena.print(
             "{d},{d}",
@@ -184,12 +187,149 @@ test "sandbox bwrap: binds in order, hidden paths, sockets and the network" {
         " --bind /w/proj /w/proj --ro-bind /w/proj/.git/hooks /w/proj/.git/hooks" ++
         " --ro-bind /w/proj/locked /w/proj/locked --tmpfs /w/secret --ro-bind /dev/null /w/token" ++
         " --unsetenv SSH_AUTH_SOCK --ro-bind /dev/null /w/agent.sock" ++
-        " --unshare-net --die-with-parent -- /bin/bash -s", joined);
+        " --unshare-net --unshare-pid --die-with-parent -- /bin/bash -s", joined);
 
     const open: Profile = .{ .write_roots = &.{"/w/proj"}, .net = .{ .mode = .on } };
     const open_argv = try wrap(arena, list.probe(), &open, &.{"/bin/true"}, "/srv/ymir-server");
     const open_joined = try std.mem.join(arena, " ", open_argv);
     try testing.expect(std.mem.find(u8, open_joined, "--unshare-net") == null);
+}
+
+test "sandbox bwrap: library roots protection pins parents before read-only files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: ListProbe = .{ .entries = &.{ "/w/", "/w/.ymir/", "/w/config.json" } };
+    const profile: Profile = .{
+        .write_roots = &.{"/w"},
+        .mount_guards = &.{.{ .path = "/w/.ymir", .write = false }},
+        .write_rules = &.{.{ .path = "/w/config.json", .write = false }},
+        .net = .{ .mode = .off },
+    };
+    const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
+    const joined = try std.mem.join(arena, " ", argv);
+    try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc" ++
+        " --bind /w /w --ro-bind /w/.ymir /w/.ymir --ro-bind /w/config.json /w/config.json" ++
+        " --unshare-net --unshare-pid --die-with-parent -- /bin/true", joined);
+}
+
+test "sandbox bwrap: missing roots entries leave the project .ymir folder writable" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "project/.ymir/local");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    const ymir = try std.fs.path.join(arena, &.{ project, ".ymir" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{project},
+        .read_only_files = &.{
+            try std.fs.path.join(arena, &.{ ymir, "roots.json" }),
+            try std.fs.path.join(arena, &.{ ymir, "roots.d" }),
+        },
+    });
+    var system: SystemProbe = .{ .io = io };
+    const argv = try wrap(arena, system.probe(), &profile, &.{"/bin/true"}, "");
+    var project_bound = false;
+    for (argv[0 .. argv.len - 1], argv[1..]) |flag, path| {
+        if (std.mem.eql(u8, flag, "--ro-bind")) {
+            try testing.expect(!std.mem.eql(u8, path, ymir));
+            try testing.expect(!std.mem.eql(u8, path, project));
+        }
+        if (std.mem.eql(u8, flag, "--bind") and std.mem.eql(u8, path, project))
+            project_bound = true;
+    }
+    try testing.expect(project_bound);
+}
+
+test "sandbox bwrap: library roots protection leaves files readable and unchanged" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const guard = @import("guard.zig");
+    const Child = @import("../process/root.zig").Child;
+    const SystemClock = @import("../clock.zig").SystemClock;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var system_clock: SystemClock = .init(io);
+    const clock = system_clock.clock();
+    const timeout_ns = 20 * std.time.ns_per_s;
+    const env: []const []const u8 = &.{ "PATH=/usr/bin:/bin", "LC_ALL=C" };
+    var linux = guard.detect(gpa, io, .bwrap);
+    if (!linux.available) return error.SkipZigTest;
+
+    // Detection checks the binary. Probe namespace access before testing the profile.
+    var probe = try Child.run(gpa, io, clock, .{
+        .argv = &.{
+            BWRAP,           "--ro-bind", "/",         "/", "--unshare-net",
+            "--unshare-pid", "--",        "/bin/true",
+        },
+        .env = env,
+    }, timeout_ns);
+    defer probe.deinit(gpa);
+    if (std.mem.startsWith(u8, probe.stderr, "bwrap: No permissions to create a new namespace"))
+        return error.SkipZigTest;
+    const namespace_denied = "bwrap: Creating new namespace failed: Operation not permitted";
+    if (std.mem.startsWith(u8, probe.stderr, namespace_denied)) return error.SkipZigTest;
+    try testing.expect(probe.end.success());
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project_file = "project/.ymir/roots.json";
+    const user_file = "home/.ymir/roots.json";
+    try tmp.dir.createDirPath(io, "project/.ymir");
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    try tmp.dir.writeFile(io, .{ .sub_path = project_file, .data = "project\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = user_file, .data = "user\n" });
+    const profile = try profile_module.build(arena, io, .{
+        .write = &.{base},
+        .home = try std.fs.path.join(arena, &.{ base, "home" }),
+        .read_only_files = &.{
+            try std.fs.path.join(arena, &.{ base, project_file }),
+            try std.fs.path.join(arena, &.{ base, user_file }),
+        },
+        .net = .{ .mode = .off },
+    });
+    var system_probe: SystemProbe = .{ .io = io };
+    linux.probe = system_probe.probe();
+    var missing: guard.Capabilities = .empty;
+    const cases = [_]struct { script: []const u8, refusal: ?[]const u8 = null }{
+        .{ .script = "touch project/.ymir/ordinary && cat " ++ project_file ++ " " ++ user_file },
+        .{ .script = "printf changed > " ++ project_file, .refusal = REFUSED },
+        .{ .script = "printf changed > " ++ user_file, .refusal = REFUSED },
+        .{
+            .script = "mv -T -- project/.ymir project/.ymir-moved",
+            .refusal = "Device or resource busy",
+        },
+    };
+    for (cases) |case| {
+        var output = try guard.run(gpa, io, clock, &linux, .{
+            .profile = &profile,
+            .options = .{ .argv = &.{ "/bin/bash", "-c", case.script }, .env = env, .cwd = base },
+        }, timeout_ns, &missing);
+        defer output.deinit(gpa);
+        if (case.refusal) |marker| {
+            try testing.expect(!output.end.success());
+            try testing.expect(std.mem.find(u8, output.stderr, marker) != null);
+        } else {
+            try testing.expect(output.end.success());
+            try testing.expectEqualStrings("project\nuser\n", output.stdout);
+        }
+    }
+    const project_bytes = try tmp.dir.readFileAlloc(io, project_file, arena, .limited(64));
+    const user_bytes = try tmp.dir.readFileAlloc(io, user_file, arena, .limited(64));
+    try testing.expectEqualStrings("project\n", project_bytes);
+    try testing.expectEqualStrings("user\n", user_bytes);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "project/.ymir-moved", .{}),
+    );
 }
 
 test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell under net-relay" {
@@ -218,7 +358,8 @@ test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell unde
     const joined = try std.mem.join(arena, " ", argv);
     try testing.expectEqualStrings(BWRAP ++
         " --ro-bind / / --dev /dev --proc /proc --bind /w/proj /w/proj" ++
-        " --unshare-net --bind /run/ymir/p.sock /run/ymir/p.sock --die-with-parent --" ++
+        " --unshare-net --bind /run/ymir/p.sock /run/ymir/p.sock" ++
+        " --unshare-pid --die-with-parent --" ++
         " /srv/ymir-server net-relay --socket /run/ymir/p.sock --listen 4100,4101 -- /bin/bash " ++
         "-s", joined);
 

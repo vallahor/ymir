@@ -201,8 +201,26 @@ pub const PolicySink = struct {
     context: ?*anyopaque = null,
     swap_fn: ?*const fn (context: ?*anyopaque, stack: *const settings_layers
         .Stack, mode_written: bool) error{OutOfMemory}!void = null,
+    roots_file_fn: ?*const fn (
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+    ) error{OutOfMemory}!bool = null,
 
     pub const none: PolicySink = .{};
+    pub const ROOTS_FILE_REFUSAL = "roots_file: the shell sandbox did not protect this file " ++
+        "at session start. Use a file in .ymir/roots.d (make that folder before the session " ++
+        "starts) or a roots file that the session started with.";
+
+    /// True when a shell started before this call cannot change the roots file at `path`.
+    pub fn allows_roots_file(
+        sink: PolicySink,
+        arena: std.mem.Allocator,
+        path: []const u8,
+    ) error{OutOfMemory}!bool {
+        const roots_file_fn = sink.roots_file_fn orelse return true;
+        return roots_file_fn(sink.context, arena, path);
+    }
 
     /// Builds the policy of `stack` and puts it in force; on failure the old policy stays.
     /// `mode_written`: a settings write named `mode`, so the merged `mode` setting replaces the

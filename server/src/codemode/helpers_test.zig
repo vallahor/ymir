@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const helpers = @import("helpers.zig");
+const help_module = @import("help.zig");
 const file_helpers = @import("file_helpers.zig");
 const checks_config = @import("checks_config.zig");
 
@@ -32,6 +33,9 @@ const TOOLS = [_]Tool{
         .strict = true,
     },
     .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "find", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "ls", .description = "", .schema_json = "{}", .effect = .read },
+    .{ .name = "scout", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "msg", .description = "", .schema_json = "{}", .effect = .agents },
@@ -1471,6 +1475,42 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
             .text = "true",
         },
     });
+}
+
+test "library roots: signature shows exact suffixes without changing contracts" {
+    const hint = "\npath also takes a library root NAME:REL " ++
+        "(read-only, e.g. \"lib:pkg/file\"); results show that form; " ++
+        "ls{path=\":\"} lists the roots.";
+    const tail = std.fmt.comptimePrint("return signature('{{s}}'):sub(-{d})", .{hint.len});
+    const scout_tail = std.fmt.comptimePrint(
+        "return signature('scout'):sub(-{d})",
+        .{help_module.SCOUT_RECIPES.len + hint.len},
+    );
+    try expect_cases(&.{
+        .{ .source = std.fmt.comptimePrint(tail, .{"read"}), .text = hint },
+        .{ .source = std.fmt.comptimePrint(tail, .{"tools.read"}), .text = hint },
+        .{ .source = std.fmt.comptimePrint(tail, .{"async.read"}), .text = hint },
+        .{ .source = std.fmt.comptimePrint(tail, .{"grep"}), .text = hint },
+        .{ .source = std.fmt.comptimePrint(tail, .{"find"}), .text = hint },
+        .{ .source = std.fmt.comptimePrint(tail, .{"ls"}), .text = hint },
+        // The recipes come before the root hint, as in the reference signature.
+        .{ .source = scout_tail, .text = help_module.SCOUT_RECIPES ++ hint },
+        .{
+            .source =
+            \\local found = {}
+            \\for _, name in ipairs({'read', 'grep', 'find', 'ls', 'scout'}) do
+            \\  if tostring(contract(name)):find('library root', 1, true) then found[#found+1] = name end
+            \\end
+            \\return #found
+            ,
+            .text = "0",
+        },
+    });
+    const root_hint = @import("root_signature.zig");
+    try testing.expectEqualStrings(hint, root_hint.HINT);
+    try testing.expectEqualStrings("", root_hint.of("write"));
+    try testing.expectEqualStrings("", root_hint.of("edit"));
+    try testing.expectEqualStrings("", root_hint.of("bash"));
 }
 
 /// check's false that no outcome field read: the note at the end of the run.

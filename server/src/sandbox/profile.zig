@@ -12,6 +12,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 const paths = @import("../platform/paths.zig");
 const process = @import("../process/root.zig");
+const bash = @import("../policy/bash.zig");
 
 /// The writable trees: the workspace, the session's temp folder, the shared temp folders
 /// and the tool caches.
@@ -27,6 +28,12 @@ sockets_deny: []const []const u8 = &.{},
 /// Folders and links on the way to a hidden, denied or read-only path: a move of one of
 /// them would take the path out from under its rule (Seatbelt rules follow the path).
 guarded: []const []const u8 = &.{},
+/// The directory entries of protected files, including aliases and missing parents.
+protected_entries: []const []const u8 = &.{},
+/// The existing targets protected by build, paired with Inputs.read_only_files.
+read_only_targets: []const []const u8 = &.{},
+/// Linux pins these writable ancestors with self bind mounts.
+mount_guards: []const Rule = &.{},
 net: Net = .{},
 limits: Limits = .{},
 /// The environment keys the process gets; null: every key the caller passes.
@@ -107,6 +114,11 @@ pub fn key(profile: *const Profile) u64 {
     hash_list(&hasher, profile.own);
     hash_list(&hasher, profile.sockets_deny);
     hash_list(&hasher, profile.guarded);
+    hash_list(&hasher, profile.protected_entries);
+    for (profile.mount_guards) |rule| {
+        hash_text(&hasher, rule.path);
+        hasher.update(&.{@intFromBool(rule.write)});
+    }
     hasher.update(&.{@backingInt(profile.net.effective())});
     hasher.update(std.mem.asBytes(&profile.net.http_port));
     hasher.update(std.mem.asBytes(&profile.net.socks_port));
@@ -196,6 +208,8 @@ pub const Inputs = struct {
     temp: []const u8 = "",
     /// Read-only trees under the write roots past the git ones (ymir's state in a project).
     rules: []const Rule = &.{},
+    /// Files whose contents, names and enclosing directories the shell must not replace.
+    read_only_files: []const []const u8 = &.{},
     /// The floor's paths (`@ymir_state`, `@secrets`) and other trees to hide.
     hide: []const Hide = &.{},
     deny: []const DenyPattern = &.{},
@@ -271,6 +285,22 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         );
     }
 
+    if (inputs.read_only_files.len > LIST_MAX) return error.TooManyEntries;
+    const targets = try arena.alloc([]const u8, inputs.read_only_files.len);
+    @memset(targets, "");
+    var protected: std.ArrayList([]const u8) = .empty;
+    for (inputs.read_only_files, targets) |path, *target| {
+        if (!std.fs.path.isAbsolute(path)) continue;
+        target.* = paths.real_path(arena, io, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+        const real = if (target.len != 0) target.* else try bash.real_path(arena, io, path);
+        if (contains(protected.items, real)) continue;
+        try protected.append(arena, real);
+        try rules.append(arena, .{ .path = real, .write = false });
+    }
+
     var hide: std.ArrayList(Hide) = .empty;
     for (inputs.hide) |item| {
         const real = try real_path_lenient_abs(arena, io, item.path);
@@ -309,6 +339,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .deny = deny.items,
         .own = own.items,
         .sockets_deny = sockets.items,
+        .read_only_targets = targets,
         .net = inputs.net,
         .limits = inputs.limits,
         .env_allow = inputs.env_allow,
@@ -321,6 +352,13 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         if (!rule.write) try raw.append(arena, rule.path);
     }
     profile.guarded = try guarded_folders(arena, io, &profile, raw.items, home);
+    if (protected.items.len != 0) try protect_file_entries(
+        arena,
+        io,
+        &profile,
+        inputs.read_only_files,
+        protected.items,
+    );
     return profile;
 }
 
@@ -424,6 +462,100 @@ fn guarded_folders(
     }
     if (out.items.len > LIST_MAX * 4) return error.TooManyEntries;
     return out.items;
+}
+
+fn protect_file_entries(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    profile: *Profile,
+    given: []const []const u8,
+    canonical: []const []const u8,
+) BuildError!void {
+    var guarded: std.ArrayList([]const u8) = .empty;
+    try guarded.appendSlice(arena, profile.protected_entries);
+    var mounts: std.ArrayList(Rule) = .empty;
+    try mounts.appendSlice(arena, profile.mount_guards);
+    var pending: std.ArrayList([]const u8) = .empty;
+    for (given) |path| {
+        if (std.fs.path.isAbsolute(path)) try append_unique(arena, &pending, path);
+    }
+    for (canonical) |path| try append_unique(arena, &pending, path);
+    var index: usize = 0;
+    while (index < pending.items.len) : (index += 1) {
+        if (pending.items.len > LIST_MAX) return error.TooManyEntries;
+        const path = pending.items[index];
+        const missing = !exists(io, path);
+        var pin_parents = !missing;
+        var entry = path;
+        var depth: u32 = 0;
+        while (depth < DEPTH_MAX) : (depth += 1) {
+            const parent = std.fs.path.dirname(entry) orelse break;
+            const real_parent = try bash.real_path(arena, io, parent);
+            const link = is_link(io, entry);
+            if (profile.writable(real_parent)) {
+                try append_unique(arena, &guarded, real_parent);
+                // bwrap cannot mount a symlink: seal the folder that holds it. A missing
+                // entry seals nothing (its folder stays writable): the roots loader and the
+                // roots_file setting skip an entry that did not exist at the start.
+                const seal = link;
+                if (pin_parents or seal) {
+                    try append_mount(arena, &mounts, .{
+                        .path = real_parent,
+                        .write = !seal,
+                    });
+                }
+                pin_parents = pin_parents or seal;
+            }
+            if (link) {
+                const name = try std.fs.path.join(
+                    arena,
+                    &.{ real_parent, std.fs.path.basename(entry) },
+                );
+                if (profile.writable(name)) try append_unique(arena, &guarded, name);
+                try queue_link_target(arena, io, &pending, name, path[entry.len..]);
+            }
+            if (parent.len <= 1) break;
+            entry = parent;
+        }
+        if (depth == DEPTH_MAX) return error.TooManyEntries;
+    }
+    if (guarded.items.len > LIST_MAX * 4 or mounts.items.len > LIST_MAX)
+        return error.TooManyEntries;
+    std.mem.sort(Rule, mounts.items, {}, parent_first);
+    profile.mount_guards = mounts.items;
+    profile.protected_entries = guarded.items;
+}
+
+fn queue_link_target(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    pending: *std.ArrayList([]const u8),
+    link: []const u8,
+    suffix: []const u8,
+) BuildError!void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const length = std.Io.Dir.readLinkAbsolute(io, link, &buffer) catch return;
+    const parent = std.fs.path.dirname(link) orelse return;
+    const target = try std.fs.path.resolveAlloc(arena, &.{ parent, buffer[0..length] });
+    const path = try std.fs.path.join(arena, &.{ target, std.mem.trimStart(u8, suffix, "/\\") });
+    try append_unique(arena, pending, path);
+}
+
+fn append_mount(
+    arena: std.mem.Allocator,
+    mounts: *std.ArrayList(Rule),
+    rule: Rule,
+) BuildError!void {
+    for (mounts.items) |*existing| {
+        if (!paths.equal(.native, existing.path, rule.path)) continue;
+        existing.write = existing.write and rule.write;
+        return;
+    }
+    try mounts.append(arena, rule);
+}
+
+fn parent_first(_: void, left: Rule, right: Rule) bool {
+    return left.path.len < right.path.len;
 }
 
 fn contains(items: []const []const u8, item: []const u8) bool {

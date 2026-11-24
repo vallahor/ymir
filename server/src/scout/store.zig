@@ -6,6 +6,7 @@
 const Store = @This();
 
 const std = @import("std");
+const LibraryRoot = @import("../harness/library_roots.zig").Root;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
@@ -39,6 +40,8 @@ pub const LABEL_BYTES_MAX: u32 = 4096;
 pub const File = struct {
     path: []const u8,
     version: ?u64,
+    /// The logical library citation, separate from the path checked and reopened.
+    display_path: []const u8 = "",
 };
 
 pub const Investigation = struct {
@@ -66,6 +69,8 @@ pub const Record = struct {
     text: []const u8 = "",
     files: []const File = &.{},
     roots: []const []const u8 = &.{},
+    library_rooted: bool = false,
+    library_roots: []const LibraryRoot = &.{},
     files_cut: bool = false,
     at_ms: i64 = 0,
 };
@@ -163,6 +168,8 @@ pub fn put(
         .text = try memory.dupe(u8, record.text),
         .files = files,
         .roots = roots,
+        .library_rooted = record.library_rooted,
+        .library_roots = try copy_library_roots(memory, record.library_roots),
         .files_cut = record.files_cut,
         .at_ms = now_ms,
     };
@@ -178,6 +185,7 @@ fn valid_citations(files: []const File) bool {
     var access_only: u32 = 0;
     for (files) |file| {
         if (file.path.len == 0 or file.path.len > LABEL_BYTES_MAX) return false;
+        if (file.display_path.len > LABEL_BYTES_MAX) return false;
         if (file.version != null) tracked += 1 else access_only += 1;
     }
     return tracked <= FILES_MAX and access_only <= ACCESS_PATHS_MAX;
@@ -191,10 +199,37 @@ fn copy_evidence(
     for (record.files, files) |from, *to| to.* = .{
         .path = try arena.dupe(u8, from.path),
         .version = from.version,
+        .display_path = try arena.dupe(u8, from.display_path),
     };
     const roots = try arena.alloc([]const u8, record.roots.len);
     for (record.roots, roots) |from, *to| to.* = try arena.dupe(u8, from);
     return .{ files, roots };
+}
+
+fn copy_library_roots(
+    arena: Allocator,
+    roots: []const LibraryRoot,
+) Allocator.Error![]const LibraryRoot {
+    const copy = try arena.alloc(LibraryRoot, roots.len);
+    for (roots, copy) |root, *item| item.* = .{
+        .name = try arena.dupe(u8, root.name),
+        .path = try arena.dupe(u8, root.path),
+        .source = root.source,
+    };
+    return copy;
+}
+
+/// Copy the provenance only for a live handle owned by this receiver.
+pub fn handle_roots(
+    store: *Store,
+    arena: Allocator,
+    session: []const u8,
+    id: []const u8,
+    now_ms: i64,
+) Allocator.Error![]const LibraryRoot {
+    const slot = store.by_handle(id, now_ms) orelse return &.{};
+    if (!store.owned(&slot.record, session)) return &.{};
+    return copy_library_roots(arena, slot.record.library_roots);
 }
 
 fn copy_target(arena: Allocator, target: Target) Allocator.Error!Target {
@@ -255,13 +290,18 @@ pub fn update_recipe(
     session: []const u8,
     id: []const u8,
     encoded: []const u8,
+    library_roots: []const LibraryRoot,
     now_ms: i64,
-) bool {
+) Allocator.Error!bool {
     std.debug.assert(encoded.len > 0);
     std.debug.assert(encoded.len <= RECIPE_BYTES_MAX);
     const slot = store.by_handle(id, now_ms) orelse return false;
     if (slot.record.investigation == null) return false;
     if (!store.owned(&slot.record, session)) return false;
+    if (slot.record.library_roots.len == 0 and library_roots.len > 0) {
+        slot.record.library_roots = try copy_library_roots(slot.memory.allocator(), library_roots);
+        slot.record.library_rooted = true;
+    }
     @memcpy(slot.recipe_buffer[0..encoded.len], encoded);
     slot.record.investigation.?.recipe_json = slot.recipe_buffer[0..encoded.len];
     slot.record.at_ms = now_ms;
@@ -317,7 +357,9 @@ pub fn put_evidence(
     if (!valid_citations(record.files)) return null;
     if (record.result_id.len > 0) {
         if (store.by_handle(record.result_id, now_ms)) |slot| {
-            if (slot.record.text.len == 0 and store.owned(&slot.record, record.session)) {
+            if (slot.record.text.len == 0 and store.owned(&slot.record, record.session) and
+                slot.record.library_rooted == record.library_rooted)
+            {
                 const memory = slot.memory.allocator();
                 const files, const roots = try copy_evidence(memory, &record);
                 const handle = try memory.dupe(u8, record.handle);
@@ -356,13 +398,7 @@ pub fn get(
         if (!std.mem.eql(u8, slot.record.short, short)) continue;
         if (!store.owned(&slot.record, session)) return .{ .why = .foreign };
         const r = slot.record;
-        const files = try arena.alloc(File, r.files.len);
-        for (r.files, files) |from, *to| to.* = .{
-            .path = try arena.dupe(u8, from.path),
-            .version = from.version,
-        };
-        const roots = try arena.alloc([]const u8, r.roots.len);
-        for (r.roots, roots) |from, *to| to.* = try arena.dupe(u8, from);
+        const files, const roots = try copy_evidence(arena, &r);
         return .{
             .record = .{
                 .root = try arena.dupe(u8, r.root),
@@ -374,6 +410,8 @@ pub fn get(
                 .request_json = try arena.dupe(u8, r.request_json),
                 .files = files,
                 .roots = roots,
+                .library_rooted = r.library_rooted,
+                .library_roots = try copy_library_roots(arena, r.library_roots),
                 .files_cut = r.files_cut,
                 .at_ms = r.at_ms,
             },

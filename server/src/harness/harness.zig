@@ -8,11 +8,14 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
+const confine = @import("../search/confine.zig");
+const LibraryRoots = @import("library_roots.zig");
 const bash = @import("bash.zig");
 const outcome = @import("outcome.zig");
 const Procs = @import("procs.zig");
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
+const root_bash_hint = @import("root_bash_hint.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const Searcher = @import("../search/backends.zig");
 
@@ -20,6 +23,7 @@ const Result = catalog.Result;
 
 gpa: std.mem.Allocator,
 context: files.Context,
+library_roots: LibraryRoots,
 /// Started only when the machine has bash (`has_bash`); else the bash tool says so.
 procs: Procs = undefined,
 has_bash: bool = false,
@@ -70,8 +74,15 @@ pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, O
             .secrets = options.secrets,
         },
         .search = .init(options.gpa, options.io, root),
+        .library_roots = .init(options.gpa, .{
+            .io = options.io,
+            .cwd = root,
+            .home = home,
+            .env = options.env,
+        }),
     };
     errdefer harness.search.deinit();
+    errdefer harness.library_roots.deinit();
     if (options.bash.len > 0) {
         try harness.procs.start(options);
         harness.has_bash = true;
@@ -83,6 +94,7 @@ pub fn deinit(harness: *Harness) void {
     for (harness.calls) |call| assert(!call.used);
     if (harness.has_bash) harness.procs.deinit();
     harness.search.deinit();
+    harness.library_roots.deinit();
     harness.gpa.free(harness.context.root);
     harness.gpa.free(harness.context.home);
     harness.* = undefined;
@@ -132,12 +144,60 @@ fn run_with(
     stop: *const std.atomic.Value(bool),
     presentation: bash.Presentation,
 ) Result {
-    const structured = options.structured;
     if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
-    const args = files.Args.parse(arena, args_json);
-    const context = &harness.context;
+    return harness.run_prepared(arena, kind, args_json, options, stop, presentation) catch
+        .{ .text = OUT_OF_MEMORY, .failed = true };
+}
+
+fn run_prepared(
+    harness: *Harness,
+    arena: std.mem.Allocator,
+    kind: catalog.Kind,
+    args_json: []const u8,
+    options: catalog.StartOptions,
+    stop: *const std.atomic.Value(bool),
+    presentation: bash.Presentation,
+) std.mem.Allocator.Error!Result {
+    const structured = options.structured;
+    var args = files.Args.parse(arena, args_json);
+    var dispatch: LibraryRoots.Dispatch = .{ .request = .null };
+    if (kind != .bash) if (args.object) |object| {
+        dispatch = try harness.library_roots.prepare(arena, .{ .object = object }, switch (kind) {
+            .ls => .list,
+            .write, .edit => .write,
+            .read, .grep, .find => .read,
+            .bash => unreachable,
+        });
+        if (dispatch.result) |result| return result;
+        args.object = dispatch.request.object;
+    };
+    var scoped = harness.context;
+    defer if (scoped.library_handle) |handle| handle.close(scoped.io);
+    if (dispatch.used.items.len > 0) {
+        const root = dispatch.used.items[0];
+        scoped.library_root = root.path;
+        scoped.library_name = root.name;
+        scoped.library_scope = dispatch.scope;
+        scoped.library_handle = confine.open_absolute_dir(scoped.io, root.path) catch |err| {
+            const path = try arena.print("{s}:", .{root.name});
+            return dispatch.with_problems(arena, try files.file_error(arena, path, switch (err) {
+                error.Missing => error.FileNotFound,
+                error.Canceled => error.Canceled,
+                else => error.AccessDenied,
+            }));
+        };
+        const full = args.string("path") orelse unreachable;
+        if (dispatch.scope) |scope| {
+            const reason = try scope.check(scope.context, arena, full);
+            if (reason.len > 0) return dispatch.with_problems(arena, .{
+                .text = try arena.print("Blocked by a hard lock: {s}", .{reason}),
+                .failed = true,
+            });
+        }
+    }
+    const context = &scoped;
     const search: files.Search = .{
-        .searcher = &harness.search,
+        .searcher = if (scoped.library_root == null) &harness.search else null,
         .stop = .after_ms(context.io, stop, files.SEARCH_MS_MAX),
     };
     // A tool that can change files: fff's index rescans before its next search.
@@ -145,7 +205,7 @@ fn run_with(
         .write, .edit, .bash => harness.search.note_change(),
         .read, .grep, .find, .ls => {},
     }
-    var result = switch (kind) {
+    var result = try switch (kind) {
         .read => files.read(arena, context, args, structured),
         .write => files.write(arena, context, args, structured),
         .edit => files.edit(arena, context, args, structured),
@@ -161,16 +221,17 @@ fn run_with(
             stop,
             presentation,
         ),
-    } catch return .{ .text = OUT_OF_MEMORY, .failed = true };
+    };
     // The call was open at the interrupt (01 section 6.9).
     if (stop.load(.acquire)) return .{ .text = catalog.INTERRUPTED, .failed = true };
-    if (kind == .bash and options.bash_purpose == .tool) {
-        result.nav = harness.bash_hint(arena, args, result.failed) catch return .{
-            .text = OUT_OF_MEMORY,
-            .failed = true,
-        };
+    if (kind == .bash) {
+        // Every bash run teaches the roots, as the reference shell does; only a model's
+        // own command gets the hint lines.
+        if (!result.failed) if (args.string("command")) |command|
+            try harness.library_roots.learn_command(arena, command, result.text);
+        if (options.bash_purpose == .tool) result.nav = try harness.bash_hint(arena, args, result.failed);
     }
-    return result;
+    return dispatch.with_problems(arena, result);
 }
 
 /// The hint lines of a bash command's result. A command that writes to the spill folder is
@@ -185,8 +246,30 @@ fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, fail
         command,
         harness.spill.dir,
     ) != null) return "";
+    var scope: BashScope = .{ .roots = &harness.library_roots };
+    const rooted = try root_bash_hint.hint(arena, command, .{
+        .context = &scope,
+        .resolve = BashScope.resolve,
+    });
+    if (rooted.len != 0) return rooted;
     return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
 }
+
+const BashScope = struct {
+    roots: *LibraryRoots,
+    state: ?LibraryRoots.Snapshot = null,
+
+    fn resolve(
+        context: *const anyopaque,
+        arena: std.mem.Allocator,
+        word: []const u8,
+    ) std.mem.Allocator.Error![]const u8 {
+        // The parser invokes this callback in the same call and never retains the pointer.
+        const scope: *BashScope = @ptrCast(@alignCast(@constCast(context)));
+        if (scope.state == null) scope.state = try scope.roots.snapshot(arena);
+        return scope.state.?.bash_path(arena, word);
+    }
+};
 
 /// Runs one check, test or gate command (07: in the sandbox, like every shell).
 pub fn check(

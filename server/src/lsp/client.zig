@@ -22,6 +22,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const JsonValue = std.json.Value;
 const Clock = @import("../clock.zig").Clock;
+const LibraryRoots = @import("../harness/library_roots.zig");
 const languages = @import("../settings/languages.zig");
 const Finder = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
@@ -192,6 +193,8 @@ pub const Options = struct {
     path_env: []const u8,
     /// The finder that answers a file without a server; null: none.
     fallback: ?Finder = null,
+    /// The session harness owns this store and outlives the client.
+    library_roots: ?*LibraryRoots = null,
     init_ns: u64 = INIT_NS,
     request_ns: u64 = REQUEST_NS,
     write_ns: u64 = WRITE_NS,
@@ -2357,6 +2360,9 @@ const Rows = struct {
             const byte = byte_offset(raw, location.position.character);
             const column = location.position.character + 1;
             try rows.add(.{ .path = path, .line = line, .column = @intCast(byte + 1), .text = text });
+            if (rows.client.options.library_roots) |roots| {
+                if (std.fs.path.isAbsolute(location.path)) try roots.learn(arena, location.path);
+            }
             if (references) {
                 if (index == 0 or !std.mem.eql(u8, locations.items[index - 1].path, location.path))
                     try out.print(arena, "{s}\n", .{path});
@@ -3159,4 +3165,71 @@ test "lsp client: positions in UTF-16, URIs and the root by markers" {
     try testing.expectEqualStrings("/a b/c%.zig", (try path_of(arena, uri)).?);
     try testing.expect(inside("/w/a", "/w"));
     try testing.expect(!inside("/wa", "/w"));
+}
+
+test "lsp client: returned references teach the root listing" {
+    const Harness = @import("../harness/harness.zig");
+    const SystemClock = @import("../clock.zig").SystemClock;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var folder = testing.tmpDir(.{});
+    defer folder.cleanup();
+    try folder.dir.createDirPath(io, "project");
+    try folder.dir.createDirPath(io, "library");
+    try folder.dir.writeFile(io, .{
+        .sub_path = "library/header file.fk",
+        .data = "fn alpha() {}\n",
+    });
+    const project = try folder.dir.realPathFileAlloc(io, "project", arena);
+    const library = try folder.dir.realPathFileAlloc(io, "library", arena);
+    const target = try std.fs.path.join(arena, &.{ library, "header file.fk" });
+    const base = try folder.dir.realPathFileAlloc(io, ".", arena);
+    var system: SystemClock = .init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = system.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = project,
+        .env = &.{},
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .bash = "",
+    });
+    defer harness.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const list_request = "{\"path\":\":\"}";
+    const before = harness.run(arena, .ls, list_request, false, &stop, .script);
+    const learned_line = try arena.print("library: {s} (learned)", .{library});
+    try testing.expect(!before.failed);
+    try testing.expect(std.mem.find(u8, before.text, learned_line) == null);
+
+    // Feed a server reply to navigation without starting a language server.
+    var servers: Servers = undefined;
+    var client: Client = .init(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = system.clock(),
+        .servers = &servers,
+        .workspace = project,
+        .path_env = "",
+        .library_roots = &harness.library_roots,
+    });
+    defer client.deinit();
+    const reply = try parse(arena, try arena.print(
+        "[{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":0,\"character\":3}}}}}}]",
+        .{json_string(try uri_of(arena, target))},
+    ));
+    var rows: Rows = .{ .client = &client, .arena = arena };
+    const request: Request = .{ .kind = .references, .path = "" };
+    const answer = try rows.navigation(reply, request, "test server", 0, 0, std.math.maxInt(u64));
+    try testing.expectEqual(@as(usize, 1), answer.items.len);
+    try testing.expectEqualStrings(target, answer.items[0].path);
+
+    const after = harness.run(arena, .ls, list_request, false, &stop, .script);
+    try testing.expect(!after.failed);
+    try testing.expect(std.mem.find(u8, after.text, learned_line) != null);
 }

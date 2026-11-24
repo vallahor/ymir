@@ -35,6 +35,7 @@ const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
+const LibraryRoots = @import("../harness/library_roots.zig");
 const files = @import("../settings/files.zig");
 const trust = @import("../settings/trust.zig");
 const frame = @import("../wire/frame.zig");
@@ -45,6 +46,7 @@ const Loop = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const telemetry = @import("../telemetry.zig");
 const PolicyGate = @import("../policy/gate.zig");
+const policy_check = @import("../policy/check.zig");
 const settings_layers = @import("../settings/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const lifeline = @import("../platform/lifeline.zig");
@@ -1127,6 +1129,7 @@ pub fn run(
         .section_on = section_on,
         .grammars = &session_catalog.store,
         .catalog = &session_catalog,
+        .session_tools = &session_tools,
         .search = &session_tools.harness.search,
     };
     // A worker's session events go to its session.db only; its stdout has the end line.
@@ -2147,6 +2150,7 @@ const TrustFeed = struct {
         errdefer comptime unreachable;
         feed.skills.set_entries(entries);
         feed.harness.checks = checks;
+        feed.harness.library_roots.trust();
         feed.codemode.checks = checks;
         var parts = feed.models.base.parts;
         parts.instructions = loads.instructions;
@@ -2174,11 +2178,23 @@ const PolicyFeed = struct {
     grammars: ?*Store = null,
     /// The session's tools: they get the new `codemode_preferred`.
     catalog: ?*SessionCatalog = null,
+    /// The shells' startup protection: it decides which roots file may go live.
+    session_tools: ?*const SessionTools = null,
     /// grep's and find's backends: they get the new `search` order.
     search: ?*Searcher = null,
 
     fn sink(feed: *PolicyFeed) agent_module.PolicySink {
-        return .{ .context = feed, .swap_fn = swap };
+        return .{ .context = feed, .swap_fn = swap, .roots_file_fn = allows_roots_file };
+    }
+
+    fn allows_roots_file(
+        context: ?*anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+    ) error{OutOfMemory}!bool {
+        const feed: *PolicyFeed = @ptrCast(@alignCast(context.?));
+        const session_tools = feed.session_tools orelse return true;
+        return session_tools.allows_roots_file(arena, feed.gate.io, feed.gate.roots, path);
     }
 
     fn swap(
@@ -2193,6 +2209,12 @@ const PolicyFeed = struct {
         const preferred = try settings_layers.codemode_preferred(scratch.allocator(), stack);
         const effort = try settings_layers.effort_escalate(scratch.allocator(), stack);
         const search_order = try settings_layers.search_order(scratch.allocator(), stack);
+        const roots_setting = try settings_layers.library_roots_file(scratch.allocator(), stack);
+        // A hand-edited file that the shells did not protect at start stays out of use.
+        const roots_file = if (try allows_roots_file(context, scratch.allocator(), roots_setting))
+            roots_setting
+        else
+            "";
         const thinking = try settings_layers.thinking_level_with_parent(
             scratch.allocator(),
             stack,
@@ -2221,7 +2243,10 @@ const PolicyFeed = struct {
         feed.models.set_fold_keep(fold_keep);
         feed.models.put_tools_settings(tools_settings);
         if (feed.grammars) |grammars| grammars.set_auto_download(auto_download);
-        if (feed.catalog) |catalog| catalog.set_preferred(preferred);
+        if (feed.catalog) |catalog| {
+            catalog.set_preferred(preferred);
+            catalog.harness.library_roots.set_file(roots_file);
+        }
         if (feed.search) |searcher| searcher.set_order(search_order);
         if (feed.claude) |claude| {
             claude.set_settings(settings.?);
@@ -2930,6 +2955,9 @@ fn env_of(
     var entries = map.iterator();
     while (entries.next()) |entry| {
         if (list.items.len == ENV_MAX) break;
+        // The runner's own owner is not the shell's: a ymir process in the shell must not
+        // take the host for its owner. The test harness marker stays (lifeline, safe_root).
+        if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
         try list.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
     return list.items;
@@ -2947,6 +2975,9 @@ const SessionTools = struct {
     proxy: Proxy,
     proxy_on: bool,
     profiles: [1]?Profile,
+    /// The roots files and folder that `profiles[0]` protects from shell start, as named.
+    /// `read_only_targets` of the profile holds their final paths.
+    protected_roots: ProtectedRoots,
     /// The user's `sandbox` switch; the shells ask it at each command.
     sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
@@ -3016,8 +3047,22 @@ const SessionTools = struct {
             } else |_| {}
         }
         errdefer if (session_tools.proxy_on) session_tools.proxy.deinit(io);
+        const roots_paths = try policy_check.library_roots_paths(arena, inputs.policy);
+        const base = inputs.policy.roots.workspace;
+        const roots_folder = try std.fs.path.join(arena, &.{ base, ".ymir", "roots.d" });
+        // A project-local clear brings back the global file: protect it from the start too.
+        var global = settings_layers.empty_stack();
+        global.set(.global, inputs.stack.get(.global));
+        const global_file = try settings_layers.library_roots_file(arena, &global);
+        const fallback = if (global_file.len == 0)
+            ""
+        else
+            try paths.tool_path(arena, base, inputs.policy.roots.home, global_file);
+        session_tools.protected_roots = roots_paths ++ [2][]const u8{ roots_folder, fallback };
+        const protected = &session_tools.protected_roots;
         const profile = try Profile.build(arena, io, .{
             .write = &.{inputs.root},
+            .read_only_files = protected,
             .home = inputs.home,
             .temp = inputs.temp,
             .deny = try deny_of(arena, inputs.policy),
@@ -3043,6 +3088,8 @@ const SessionTools = struct {
             .read_trusted = inputs.tree_trusted,
         };
         session_tools.guard = inputs.guard;
+        const roots_file = inputs.policy.library_roots_file;
+        const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
         try session_tools.harness.init(.{
             .gpa = gpa,
             .io = io,
@@ -3060,8 +3107,75 @@ const SessionTools = struct {
             .bash = inputs.bash,
             .sandbox = session_tools.sandbox.procs_switch(),
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
-                inputs.policy.mode != .read_only and !has_file_deny(inputs.policy),
+                inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
+                roots_file.len == 0 and !has_roots_file(io, protected),
         });
+        const roots = &session_tools.harness.library_roots;
+        roots.options.command_file = command_file;
+        roots.options.roots_folder = protected[ROOTS_FOLDER_INDEX];
+        roots.options.roots_folder_target = profile.read_only_targets[ROOTS_FOLDER_INDEX];
+        // Load the project roots file only when the sandbox protected it from the start.
+        const project_file = try std.fs.path.resolveAlloc(
+            arena,
+            &.{ inputs.root, ".ymir/roots.json" },
+        );
+        roots.options.project_file_at_start = false;
+        for (protected, profile.read_only_targets) |file, target| {
+            if (target.len == 0 or !paths.equal(.native, file, project_file)) continue;
+            roots.options.project_file_at_start = true;
+        }
+        roots.configure(roots_file, inputs.tree_trusted);
+    }
+
+    const ProtectedRoots = [7][]const u8;
+    const ROOTS_FOLDER_INDEX = 5;
+
+    /// True when every shell protects the roots file at `setting` from its start: a startup
+    /// roots file with the same name and target, or a regular file in `.ymir/roots.d` with
+    /// one link. Then no shell started before a settings switch can change it. A roots file
+    /// or a `.ymir/roots.d` that did not exist at the start is not protected: false.
+    fn allows_roots_file(
+        session_tools: *const SessionTools,
+        arena: std.mem.Allocator,
+        io: std.Io,
+        roots: PolicyGate.Roots,
+        setting: []const u8,
+    ) error{OutOfMemory}!bool {
+        if (setting.len == 0) return true;
+        const profile = session_tools.profiles[0] orelse return true;
+        const targets = profile.read_only_targets;
+        std.debug.assert(targets.len == session_tools.protected_roots.len);
+        const named = try paths.tool_path(arena, roots.workspace, roots.home, setting);
+        const real: []const u8 = paths.real_path(arena, io, named) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+        for (session_tools.protected_roots, targets) |file, target| {
+            if (file.len == 0 or !paths.equal(.native, file, named)) continue;
+            if (target.len != 0 and paths.equal(.native, target, real)) return true;
+        }
+        const folder = session_tools.protected_roots[ROOTS_FOLDER_INDEX];
+        const target = targets[ROOTS_FOLDER_INDEX];
+        const opened = LibraryRoots.open_folder_file(arena, io, folder, target, named) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Missing, error.Refused => return false,
+            };
+        opened.close(io);
+        return true;
+    }
+
+    fn has_roots_file(io: std.Io, files_to_protect: []const []const u8) bool {
+        for (files_to_protect) |path| {
+            if (path.len == 0) continue;
+            _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+                switch (err) {
+                    error.FileNotFound => continue,
+                    else => return true,
+                };
+            return true;
+        }
+        return false;
     }
 
     /// Do not substitute the unknown outer profile for a file rule the policy added.
@@ -4006,6 +4120,26 @@ test "runner process: arguments" {
     try testing.expect(parse_args(&.{ "--root", "/r", "--session", "s", "--what", "x" }) == null);
 }
 
+test "runner process: the shell environment drops the owner and keeps the harness marker" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var map: std.process.Environ.Map = .init(arena);
+    try map.put("PATH", "/bin");
+    try map.put(lifeline.OWNER_ENV, "1:2");
+    try map.put(lifeline.HARNESS_ENV, "3");
+    const env = try env_of(arena, &map);
+    try std.testing.expectEqual(2, env.len);
+    for (env) |entry| {
+        try std.testing.expect(!std.mem.startsWith(u8, entry, lifeline.OWNER_ENV ++ "="));
+    }
+    var harness_kept = false;
+    for (env) |entry| {
+        if (std.mem.eql(u8, entry, lifeline.HARNESS_ENV ++ "=3")) harness_kept = true;
+    }
+    try std.testing.expect(harness_kept);
+}
+
 test "runner process: the policy feed puts a new policy in the gate and in the live agent" {
     const testing = std.testing;
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -4045,6 +4179,272 @@ test "runner process: the policy feed puts a new policy in the gate and in the l
     stack = settings_layers.empty_stack();
     try feed.sink().swap(&stack, false);
     try testing.expectEqual(@as(usize, 0), models.native.policy_now.len);
+}
+
+test "runner process: settings write and clear switch the live roots file" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "project" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    try tmp.dir.createDirPath(io, "project/default");
+    try tmp.dir.createDirPath(io, "project/alternate");
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    try tmp.dir.createDirPath(io, "project/.ymir/roots.d");
+    const default_bytes = "from the default roots file\n";
+    const alternate_bytes = "from the configured roots file\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/default/data.txt", .data = default_bytes });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/alternate/data.txt",
+        .data = alternate_bytes,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/default-roots.json",
+        .data = "{\"roots\":{\"fixture\":\"default\"}}",
+    });
+    try tmp.dir.symLink(io, "../default-roots.json", "home/.ymir/roots.json", .{});
+    const configured_name = ".ymir/roots.d/alternate.json";
+    const configured_file = try std.fs.path.join(arena, &.{ root, configured_name });
+    const original_config = "{\"roots\":{\"fixture\":\"alternate\"}}";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/" ++ configured_name,
+        .data = original_config,
+    });
+    // The shells did not protect this file at start: a live switch to it is refused.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/alternate-roots.json",
+        .data = original_config,
+    });
+
+    var clock: SystemClock = .init(io);
+    const guard = guard_module.detect(gpa, io, .seatbelt);
+    const shell_effect = builtin.os.tag == .macos and guard.available;
+    const roots: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
+    var stack = settings_layers.empty_stack();
+    stack.set(.global, .{ .members = &.{.{ .key = "sandbox_net", .value = "\"off\"" }} });
+    const policy = try PolicyGate.load_settings(gpa, &stack, roots, .full, .main, null);
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    gate.roots = roots;
+    gate.mode_override = .full;
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, clock.clock(), arena, .{
+        .tree_trusted = true,
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{ "PATH=/usr/bin:/bin", try arena.print("HOME={s}", .{home}) },
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = base,
+        .spill_run = 1,
+        .guard = guard,
+        .bash = if (shell_effect) "/bin/bash" else "",
+    });
+    defer session_tools.deinit(gpa, io);
+    const harness = &session_tools.harness;
+    const startup_file = try std.fs.path.join(arena, &.{ home, "default-roots.json" });
+    try testing.expectEqualStrings(startup_file, harness.library_roots.options.command_file.?);
+    try testing.expectEqualStrings(
+        session_tools.profiles[0].?.read_only_targets[0],
+        harness.library_roots.options.command_file.?,
+    );
+    var mcp_set: mcp.tools.Set = try .build(arena, agent_tools.of(harness), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, ".ymir", GRAMMARS_FOLDER }),
+        .env = &.{},
+        .path_env = "",
+        .guard = guard,
+        .profile = null,
+        .session = "s_1",
+        .policy = &gate,
+    });
+    defer catalog.deinit();
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var models: Models = .init(gpa, io, clock.clock(), &env, true, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = root, .date = "2026-01-01" },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    var feed: PolicyFeed = .{
+        .gate = &gate,
+        .models = &models,
+        .section_on = false,
+        .catalog = &catalog,
+        .session_tools = &session_tools,
+    };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_1",
+        .launch_folder = root,
+        .settings_files = .{ .local = try std.fs.path.join(arena, &.{ root, "local.json" }) },
+        .agent = models.agent(),
+        .clock = clock.clock(),
+        .policy = feed.sink(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+
+    // The same live harness reads the default, then the override, then the default again.
+    const configured_json = try arena.print("{f}", .{std.json.fmt(configured_file, .{})});
+    const values = [_]?[]const u8{ null, configured_json, "null" };
+    const expected_bytes = [_][]const u8{ default_bytes, alternate_bytes, default_bytes };
+    const expected_writes = [_]std.meta.Tag(agent_module.GateResult){ .allow, .deny, .allow };
+    const write_call: agent_module.ToolCall = .{
+        .id = "write-roots",
+        .name = "write",
+        .args = try arena.print(
+            "{{\"path\":{s},\"content\":\"replacement\"}}",
+            .{configured_json},
+        ),
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const bash_args =
+        \\{"command":"file=.ymir/roots.d/alternate.json; printf ' ' >> \"$file\"","timeout":5}
+    ;
+    const unprotected_file = try std.fs.path.join(arena, &.{ root, "alternate-roots.json" });
+    const refused_offset = out.written().len;
+    try runner.handle_line(try arena.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"settings/write\",\"params\":" ++
+            "{{\"session\":\"s_1\",\"scope\":\"project\",\"key\":\"roots_file\"," ++
+            "\"value\":{f}}}}}",
+        .{std.json.fmt(unprotected_file, .{})},
+    ));
+    const refused = out.written()[refused_offset..];
+    errdefer std.debug.print("refused write: {s}\n", .{refused});
+    try testing.expect(std.mem.find(u8, refused, "\"error\":") != null);
+    try testing.expect(std.mem.find(u8, refused, ".ymir/roots.d") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "project/local.json", .{}));
+    for (values, expected_bytes, expected_writes, 0..) |value, expected, expected_write, index| {
+        if (index == 1 and shell_effect) {
+            // `set -m` puts the loop in its own process group: it outlives the job's shell.
+            const command = "set -m; (for ((i=0;i<200;i++)); do " ++
+                "if [ -e release ]; then file=.ymir/roots.d/alternate.json; " ++
+                "printf 'old shell' >> \"$file\"; touch attempted; break; fi; " ++
+                "sleep .05; done) & touch ready";
+            const args = try std.json.Stringify.valueAlloc(arena, .{
+                .background = true,
+                .command = command,
+            }, .{});
+            const job = harness.run(arena, .bash, args, false, &stop, .script);
+            try testing.expect(!job.failed);
+            const ready = for (0..500) |_| {
+                tmp.dir.access(io, "project/ready", .{}) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        try io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break true;
+            } else false;
+            try testing.expect(ready);
+        }
+        if (value) |json| {
+            const offset = out.written().len;
+            const request = try arena.print(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"settings/write\",\"params\":" ++
+                    "{{\"session\":\"s_1\",\"scope\":\"project\",\"key\":\"roots_file\"," ++
+                    "\"value\":{s}}}}}",
+                .{json},
+            );
+            try runner.handle_line(request);
+            try testing.expect(std.mem.find(u8, out.written()[offset..], "\"result\":") != null);
+        }
+        if (index == 1 and shell_effect) {
+            try tmp.dir.writeFile(io, .{ .sub_path = "project/release", .data = "" });
+            const attempted = for (0..500) |_| {
+                tmp.dir.access(io, "project/attempted", .{}) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        try io.sleep(.fromMilliseconds(10), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break true;
+            } else false;
+            try testing.expect(attempted);
+            const after_switch = try tmp.dir.readFileAlloc(
+                io,
+                "project/" ++ configured_name,
+                arena,
+                .limited(128),
+            );
+            try testing.expectEqualStrings(original_config, after_switch);
+        }
+        const read = harness.run(
+            arena,
+            .read,
+            "{\"path\":\"fixture:data.txt\",\"raw\":true}",
+            true,
+            &stop,
+            .script,
+        );
+        try testing.expectEqualStrings(expected, read.text);
+        try testing.expect(!read.failed);
+        const verdict = try gate.decide(write_call, .model);
+        try testing.expectEqual(expected_write, std.meta.activeTag(verdict));
+        if (shell_effect) {
+            // An indirect redirect reaches the kernel, not the native write lock.
+            const result = harness.run(arena, .bash, bash_args, false, &stop, .script);
+            errdefer std.debug.print(
+                "Bash after settings step {d}: {s}\n",
+                .{ index, result.text },
+            );
+            try testing.expect(result.failed);
+            const bytes = try tmp.dir.readFileAlloc(
+                io,
+                "project/" ++ configured_name,
+                arena,
+                .limited(128),
+            );
+            try testing.expectEqualStrings(original_config, bytes);
+        }
+    }
+
+    // A hand edit that names an unprotected file keeps the defaults and warns once.
+    const unprotected_json = std.json.fmt(unprotected_file, .{});
+    const edited = try arena.print("{{\"roots_file\":{f}}}", .{unprotected_json});
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/local.json", .data = edited });
+    const notice_offset = out.written().len;
+    try runner.handle_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"x-ymir/settings/reload\"," ++
+            "\"params\":{\"session\":\"s_1\"}}",
+    );
+    const notice = out.written()[notice_offset..];
+    errdefer std.debug.print("hand edit: {s}\n", .{notice});
+    try testing.expect(std.mem.find(u8, notice, "\"result\":") != null);
+    const key = "\"x-ymir/status_key\":\"roots_file\",\"x-ymir/level\":\"warning\"";
+    try testing.expect(std.mem.find(u8, notice, key) != null);
+    const named = try arena.print("{f}", .{unprotected_json});
+    try testing.expect(std.mem.find(u8, notice, named[1 .. named.len - 1]) != null);
+    try testing.expect(std.mem.find(u8, notice, ".ymir/roots.d/") != null);
+    const read_args = "{\"path\":\"fixture:data.txt\",\"raw\":true}";
+    const kept = harness.run(arena, .read, read_args, true, &stop, .script);
+    try testing.expectEqualStrings(default_bytes, kept.text);
+    // The sandboxed shell part above ran only with Seatbelt: report a skip without it.
+    if (!shell_effect) return error.SkipZigTest;
 }
 
 test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, then tools_mode; each select and each settings change" {
@@ -7462,6 +7862,7 @@ const PolicyCall = struct {
     mode: ?policy_layers.Mode = null,
     sandbox_guard: ?guard_module.Guard = null,
     sandbox_net: ?[]const u8 = null,
+    roots_file: []const u8 = "",
     /// Dispatch a complete call with the stop flag already set, without a model thread.
     stopped: bool = false,
 };
@@ -7497,6 +7898,8 @@ fn run_policy_call(
         .{ .key = "sandbox_net", .value = call.sandbox_net orelse "" },
     };
     stack.set(.session, .{ .members = settings[0..if (call.sandbox_net == null) 2 else 3] });
+    const global = [_]settings_layers.Member{.{ .key = "roots_file", .value = call.roots_file }};
+    if (call.roots_file.len != 0) stack.set(.global, .{ .members = &global });
     const roots: PolicyGate.Roots = .{
         .home = home,
         .project = root,
@@ -8094,6 +8497,67 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, worktrees ++ "/root/.env", .{}));
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("mode=auto", try tmp.dir.readFile(io, state, &buffer));
+}
+
+test "runner process: library roots protection refuses write, edit and Bash" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/.ymir");
+    try tmp.dir.createDirPath(io, "root/config");
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const protected_paths = [_][]const u8{
+        "root/project-roots", "root/config/user-roots", "home/.ymir/roots.json",
+    };
+    for (protected_paths) |path| {
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "original" });
+    }
+    try tmp.dir.symLink(io, "../project-roots", "root/.ymir/roots.json", .{});
+    try tmp.dir.symLink(io, "config/user-roots", "root/user-alias", .{});
+    const cases = [_]PolicyCall{
+        .{
+            .name = "write",
+            .args_json =
+            \\{"path":".ymir/roots.json","content":"changed"}
+            ,
+        },
+        .{
+            .name = "edit",
+            .args_json =
+            \\{"path":"user-alias","oldText":"original","newText":"changed"}
+            ,
+        },
+        .{ .name = "bash", .arg = "command", .value = "echo changed > project-roots" },
+        .{ .name = "bash", .arg = "command", .value = "echo changed > ~/.ymir/roots.json" },
+        .{ .name = "bash", .arg = "command", .value = "mv .ymir moved" },
+        .{ .name = "bash", .arg = "command", .value = "mv config moved" },
+    };
+    for (cases) |case| {
+        var call = case;
+        call.mode = .full;
+        const custom = try std.fs.path.join(arena, &.{ base, "root/config/user-roots" });
+        call.roots_file = try std.json.Stringify.valueAlloc(arena, custom, .{});
+        const result = try run_policy_call(arena, base, "{}", call);
+        errdefer std.debug.print("{s}: {s}\n", .{ call.name, result.output });
+        try testing.expect(result.is_error);
+        const lock = "writes to a library roots file";
+        try testing.expect(std.mem.find(u8, result.output, lock) != null);
+        for (protected_paths) |path| {
+            const bytes = try tmp.dir.readFileAlloc(io, path, arena, .limited(32));
+            try testing.expectEqualStrings("original", bytes);
+        }
+        const alias = try tmp.dir.statFile(io, "root/.ymir/roots.json", .{
+            .follow_symlinks = false,
+        });
+        try testing.expectEqual(.sym_link, alias.kind);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/moved", .{}));
+    }
 }
 
 test "runner process: read-only mode refuses direct and computed bash at dispatch" {
