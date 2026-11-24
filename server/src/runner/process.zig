@@ -882,12 +882,16 @@ pub fn run(
     }
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
+    // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
+    // description and the guide.
+    const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));
     var session_catalog: SessionCatalog = undefined;
     session_catalog.start(.{
         .gpa = gpa,
         .io = io,
         .clock = system_clock.clock(),
         .harness = &session_tools.harness,
+        .outcome = outcome,
         .mcp_set = &mcp_set,
         .gate = gate.agent_gate(),
         // A worker's source and scout recalls describe its checkout, not the project root.
@@ -923,9 +927,6 @@ pub fn run(
     defer highlighter.deinit();
     const explore_env = init.environ_map.get(explore_module.ENV);
     session_catalog.codemode.explore.pieces = explore_module.pieces_of(explore_env);
-    // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
-    // description and the guide.
-    const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));
     session_catalog.codemode.outcome = outcome;
     session_tools.harness.context.outcome = outcome;
     {

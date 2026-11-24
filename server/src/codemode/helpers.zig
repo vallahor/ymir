@@ -3195,13 +3195,13 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
         try report.append(arena, '}');
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");
-    // Read and grep forms describe the call without the provider summary.
-    const ToolInfo = enum { read, grep, scout, plan };
-    const info = std.meta.stringToEnum(ToolInfo, tool.name);
-    if (info == .scout or (tool.strict and info != .read and info != .grep)) {
+    // Only scout and the coordination tools add their description; a native tool's form is
+    // the call alone.
+    const ToolInfo = enum { scout, worker, msg, plan, claim, read_link, decisions };
+    if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
         try report.print(arena, "\n{s}", .{tool.description});
+        if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
     }
-    if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
 }
 
 fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {

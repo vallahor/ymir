@@ -7,6 +7,46 @@ pub fn harness(kind: Kind) ToolSchema {
     return HARNESS.get(kind);
 }
 
+/// The edit tool as the outcome pieces give it: `near` adds the near=LINE line and field,
+/// `staged` the line about an edits item written against the original file.
+pub fn edit(near: bool, staged: bool) ToolSchema {
+    return EDIT[@intFromBool(near)][@intFromBool(staged)];
+}
+
+const EDIT_TEXT = "Edit exact text; each oldText must match once. Batch edits[].";
+const EDIT_NEAR = " near=LINE picks the match closest to that line.";
+const EDIT_STAGED = " An edits item written against the original file applies there when it " ++
+    "overlaps no earlier item.";
+const NEAR_FIELD = "\"near\":{\"type\":\"integer\",\"description\":\"line of the wanted match " ++
+    "when oldText repeats\"},";
+
+fn edit_schema(comptime near: []const u8) []const u8 {
+    const texts = "\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}}";
+    return "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}," ++
+        "\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{" ++
+        near ++ texts ++ ",\"required\":[\"oldText\",\"newText\"]}}," ++
+        near ++ texts ++ ",\"required\":[\"path\"]}";
+}
+
+const EDIT = [2][2]ToolSchema{
+    .{
+        .{ .name = "edit", .description = EDIT_TEXT, .schema = edit_schema("") },
+        .{ .name = "edit", .description = EDIT_TEXT ++ EDIT_STAGED, .schema = edit_schema("") },
+    },
+    .{
+        .{
+            .name = "edit",
+            .description = EDIT_TEXT ++ EDIT_NEAR,
+            .schema = edit_schema(NEAR_FIELD),
+        },
+        .{
+            .name = "edit",
+            .description = EDIT_TEXT ++ EDIT_NEAR ++ EDIT_STAGED,
+            .schema = edit_schema(NEAR_FIELD),
+        },
+    },
+};
+
 pub const Extra = enum { scout, check, lsp };
 
 pub fn extra(kind: Extra) ToolSchema {
@@ -47,24 +87,8 @@ const HARNESS = std.EnumArray(Kind, ToolSchema).init(.{
             "ing\"},\"content\":{\"type\":\"string\"}},\"required\":[\"pa" ++
             "th\",\"content\"]}",
     },
-    .edit = .{
-        .name = "edit",
-        .description = "Edit exact text; each oldText must match once. Bat" ++
-            "ch edits[]. near=LINE picks the match closest to t" ++
-            "hat line. An edits item written against the origin" ++
-            "al file applies there when it overlaps no earlier " ++
-            "item.",
-        .schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"str" ++
-            "ing\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"obj" ++
-            "ect\",\"properties\":{\"near\":{\"type\":\"integer\",\"descr" ++
-            "iption\":\"line of the wanted match when oldText rep" ++
-            "eats\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"typ" ++
-            "e\":\"string\"}},\"required\":[\"oldText\",\"newText\"]}},\"" ++
-            "near\":{\"type\":\"integer\",\"description\":\"line of the" ++
-            " wanted match when oldText repeats\"},\"oldText\":{\"t" ++
-            "ype\":\"string\"},\"newText\":{\"type\":\"string\"}},\"requi" ++
-            "red\":[\"path\"]}",
-    },
+    // The default outcome pieces have near and staged.
+    .edit = EDIT[1][1],
     .bash = .{
         .name = "bash",
         .description = "Run bash -c in the project; capped output, timeout" ++
