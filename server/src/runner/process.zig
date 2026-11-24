@@ -8624,6 +8624,19 @@ test "runner process: the trust feed loads the tree's instructions, project chec
 
     var skills: SkillSession = .init(gpa, io, &.{});
     defer skills.deinit();
+    var parts_feed: PartsFeed = .{
+        .io = io,
+        .clock = clock.clock(),
+        .launch = root,
+        .home = "",
+        .answer = .{ .trusted = false, .root = root },
+    };
+    const parts_source = parts_feed.source();
+    var before = models.base.parts;
+    try parts_source.fresh_fn(parts_source.context, arena, &before);
+    // The test folder is in this repository: its own instruction files are above the tree.
+    for (before.instructions) |instruction|
+        try testing.expect(std.mem.find(u8, instruction.text, "TRUSTED-RULES-517") == null);
     var feed: TrustFeed = .{
         .arena = arena,
         .io = io,
@@ -8633,6 +8646,7 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .home = "",
         .skills = &skills,
         .models = &models,
+        .parts = &parts_feed,
         .harness = &harness,
         .codemode = &codemode,
         .note_sources = &note_sources,
@@ -8653,6 +8667,12 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try prompt.write_tail(&tail.writer, models.base.parts);
     try testing.expect(std.mem.find(u8, tail.written(), "TRUSTED-RULES-517") != null);
     try testing.expect(std.mem.find(u8, tail.written(), "<workspace_trust>") == null);
+    // Each later request reads the tree's instructions too.
+    var after = models.base.parts;
+    try parts_source.fresh_fn(parts_source.context, arena, &after);
+    try testing.expectEqual(before.instructions.len + 1, after.instructions.len);
+    const last = after.instructions[after.instructions.len - 1];
+    try testing.expectEqualStrings("TRUSTED-RULES-517", last.text);
     // The tree's notes give codemode lines and project hints.
     try testing.expect(codemode.notes);
     try testing.expectEqualStrings(root, note_sources.project_hints.root);
