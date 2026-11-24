@@ -132,9 +132,10 @@ pub const DiskTree = struct {
         return .{ .context = disk, .vtable = &VTABLE };
     }
 
-    const Location = struct { dir: std.Io.Dir, path: []const u8 };
+    pub const Location = struct { dir: std.Io.Dir, path: []const u8 };
 
-    fn locate(disk: *const DiskTree, path: []const u8) ?Location {
+    /// The handle and sub path that hold Scout path `path`; null: no handle holds it.
+    pub fn locate(disk: *const DiskTree, path: []const u8) ?Location {
         for (disk.pins) |pin| {
             const tail = if (std.mem.eql(u8, pin.prefix, "."))
                 if (std.fs.path.isAbsolute(path)) null else path

@@ -1318,6 +1318,27 @@ test "session catalog: rooted Scout handles use the receiver's current read poli
     try testing.expect(std.mem.find(u8, discovered.text, "private marker") == null);
     try testing.expect(std.mem.find(u8, discovered.text, "private.zig") == null);
     try testing.expect(std.mem.find(u8, discovered.text, "public:") == null);
+    // Other spellings of the library: `../` from the checkout and, on a case-insensitive file
+    // system, a case variant. The policy must see the stored name of each file.
+    const variant = try std.fs.path.join(arena, &.{ home, "LIB" });
+    var variant_exists = true;
+    Io.Dir.cwd().access(io, variant, .{}) catch |err| switch (err) {
+        error.FileNotFound => variant_exists = false,
+        else => |other| return other,
+    };
+    for ([_][]const u8{ "../home/lib", variant }, 0..) |spelling, index| {
+        if (index == 1 and !variant_exists) continue;
+        const spelled = try std.json.Stringify.valueAlloc(arena, .{
+            .paths = .{spelling},
+            .view = "full",
+            .queries = .{.{ .id = "hits", .op = "occurrences", .pattern = "marker" }},
+        }, .{});
+        const found = try receiver.call(arena, spelled, false);
+        try testing.expect(!found.failed);
+        try testing.expect(std.mem.find(u8, found.text, "public marker") != null);
+        try testing.expect(std.mem.find(u8, found.text, "private marker") == null);
+        try testing.expect(std.mem.find(u8, found.text, "private.zig") == null);
+    }
 
     const blocked_expansion = try receiver.call(arena, native_expand, false);
     try testing.expect(blocked_expansion.failed);
@@ -1482,6 +1503,7 @@ test "session catalog: rooted Scout reads a Windows UNC library root" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try put_scout_root(tmp.dir, "lib", "fn library_value() u32 { return 912; }\n");
+    try put_scout_root(tmp.dir, "lib/hidden", "fn library_value() u32 { return 945; }\n");
     const io = testing.io;
     const paths = @import("../platform/paths.zig");
     const real = try tmp.dir.realPathFileAlloc(io, "lib", arena);
@@ -1497,12 +1519,30 @@ test "session catalog: rooted Scout reads a Windows UNC library root" {
     var fixture: RootedScoutReceiver = undefined;
     try fixture.init(arena, tmp.dir, config);
     defer fixture.deinit();
+    // A deny rule below the UNC root: the policy must see the share's stored name.
+    const rule = try arena.print("file.read {s}/hidden/**", .{unc});
+    const layer = try std.json.Stringify.valueAlloc(arena, .{ .rules = .{.{ .deny = rule }} }, .{});
+    const checkout = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(testing.allocator, &.{ null, layer }, .{
+        .workspace = checkout,
+        .project = checkout,
+        .home = checkout,
+    });
+    var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    const hidden_file = try std.fs.path.join(arena, &.{ unc, "hidden", "value.zig" });
+    try testing.expect(!try gate.allows_read(arena, hidden_file));
+    fixture.roots.scope = .{ .context = &gate, .check = library_read_refusal };
     var receiver = fixture.scout();
+    receiver.read_scope = .{ .context = &gate, .check = scout_read_refusal };
     const answer = try receiver.call(arena, SCOUT_ROOT_REQUEST, false);
     errdefer std.debug.print("UNC Scout: {s}\n", .{answer.text});
     try testing.expect(!answer.failed);
     try testing.expect(std.mem.find(u8, answer.text, "public:value.zig") != null);
     try testing.expect(std.mem.find(u8, answer.text, "return 912;") != null);
+    try testing.expect(std.mem.find(u8, answer.text, "return 945;") == null);
+    try testing.expect(std.mem.find(u8, answer.text, "hidden") == null);
     try testing.expect(std.mem.find(u8, answer.text, "localhost") == null);
 }
 

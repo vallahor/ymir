@@ -17,6 +17,7 @@ const retention = @import("retention.zig");
 const packet_module = @import("packet.zig");
 const LibraryRoots = @import("../harness/library_roots.zig");
 const confine = @import("../search/confine.zig");
+const platform_paths = @import("../platform/paths.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -110,18 +111,22 @@ pub const Scout = struct {
         if (retained.len > 0) {
             const roots = scout.library_roots orelse
                 return dispatch_failure(arena, &dispatch, LIBRARY_RECALL_NEEDS_SCOPE);
-            access.base.read_scope = roots.scope orelse
-                return dispatch_failure(arena, &dispatch, LIBRARY_RECALL_NEEDS_SCOPE);
+            access.use_full_policy(roots.scope orelse
+                return dispatch_failure(arena, &dispatch, LIBRARY_RECALL_NEEDS_SCOPE));
             for (retained) |root| try add_library_root(arena, &dispatch, root);
-        } else if (dispatch.used.items.len > 0 or dispatch.native_library) {
-            access.base.read_scope = dispatch.scope orelse access.base.read_scope;
+        }
+        // Scope follows the cleaned paths, not their spelling: `../`, case and drive forms.
+        const parsed = try query.parse_roots(arena, request, access.base.checkout);
+        const cleaned: []const []const u8 = if (parsed == .request) parsed.request.roots else &.{};
+        const full_policy = dispatch.used.items.len > 0 or has_external(cleaned);
+        if (full_policy and access.full_scope == null) {
+            access.use_full_policy(scout.full_read_scope());
         }
         if (!try access.pin_libraries(arena, dispatch.used.items)) {
             return dispatch_failure(arena, &dispatch, "scout library root unavailable");
         }
-        try access.pin_request(arena, request);
-        var context = scout.followup_context(access.view(), dispatch.used.items);
-        if (dispatch.native_library) context.semantic = null;
+        if (access.base.read_scope != null) try access.pin_external(arena, cleaned);
+        const context = scout.followup_context(access.view(), dispatch.used.items, full_policy);
         const outcome = if (query.get(request, "investigation_id") != null or
             query.get(request, "run") != null)
             try followup.investigate(&context, arena, request)
@@ -152,10 +157,20 @@ pub const Scout = struct {
         return store.handle_roots(arena, scout.session, id orelse return &.{}, scout.now_ms());
     }
 
+    /// The whole read policy for a path outside the checkout; Scout's own scope holds only
+    /// the hard locks.
+    fn full_read_scope(scout: *const Scout) ?tree_module.ReadScope {
+        if (scout.library_roots) |roots| {
+            if (roots.scope) |scope| return scope;
+        }
+        return scout.access_tree().read_scope;
+    }
+
     fn followup_context(
         scout: *const Scout,
         tree: tree_module.Tree,
         library_roots: []const LibraryRoots.Root,
+        full_policy: bool,
     ) followup.Context {
         return .{
             .io = scout.io,
@@ -163,7 +178,7 @@ pub const Scout = struct {
             .finder = scout.finder,
             .bounds = scout.bounds,
             // A language server opens by pathname, outside the operation's pinned handles.
-            .semantic = if (library_roots.len == 0) scout.semantic else null,
+            .semantic = if (full_policy) null else scout.semantic,
             .library_roots = library_roots,
             .store = scout.store,
             .session = scout.session,
@@ -358,7 +373,9 @@ pub const Scout = struct {
         // A logical root is not a grant. Recheck the whole record under the current policy.
         if (r.library_rooted) {
             const roots = scout.library_roots orelse return failure(LIBRARY_RECALL_NEEDS_SCOPE);
-            access.base.read_scope = roots.scope orelse return failure(LIBRARY_RECALL_NEEDS_SCOPE);
+            access.use_full_policy(roots.scope orelse return failure(LIBRARY_RECALL_NEEDS_SCOPE));
+        } else if (has_external(r.roots)) {
+            access.use_full_policy(scout.full_read_scope());
         }
         if (!try access.pin_libraries(arena, r.library_roots)) {
             return failure("scout library root unavailable");
@@ -504,6 +521,10 @@ const CallTree = struct {
     base: tree_module.Tree,
     disk: ?tree_module.DiskTree,
     pins: std.ArrayList(tree_module.Pin) = .empty,
+    /// The policy that `checked_read` applies to stored spellings; null: the base scope.
+    full_scope: ?tree_module.ReadScope = null,
+
+    const STORED_PATH_UNKNOWN = "the read policy cannot see this path's stored name";
 
     fn init(base: tree_module.Tree) CallTree {
         return .{ .base = base, .disk = base.disk_copy() };
@@ -544,10 +565,63 @@ const CallTree = struct {
         return true;
     }
 
-    fn pin_request(access: *CallTree, arena: Allocator, request: JsonValue) Allocator.Error!void {
-        if (access.disk == null or access.base.read_scope == null) return;
-        const parsed = try query.parse_roots(arena, request, access.base.checkout);
-        if (parsed == .request) try access.pin_external(arena, parsed.request.roots);
+    /// The tree checks reads through `checked_read`. The call tree must not move after this.
+    fn use_full_policy(access: *CallTree, scope: ?tree_module.ReadScope) void {
+        access.full_scope = scope;
+        access.base.read_scope = if (scope != null)
+            .{ .context = access, .check = checked_read }
+        else
+            null;
+    }
+
+    /// The full policy sees the name the file system stores, read from an opened handle:
+    /// a case variant of a denied path or a replaced root then gets the stored path's verdict.
+    fn checked_read(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+    ) Allocator.Error![]const u8 {
+        const access: *const CallTree = @ptrCast(@alignCast(context));
+        const scope = access.full_scope.?;
+        const target = try access.stored_path(arena, path) orelse return STORED_PATH_UNKNOWN;
+        return scope.check(scope.context, arena, target);
+    }
+
+    /// The final path of `path` (canonical, native) through the operation's handles. A missing
+    /// entry keeps its lexical path: there are no bytes to read. Null: it opens but its final
+    /// path is unknown.
+    fn stored_path(
+        access: *const CallTree,
+        arena: Allocator,
+        path: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        var disk = access.disk orelse return path;
+        disk.pins = access.pins.items;
+        const slash = try tree_module.slash_path(arena, path);
+        const checkout = try tree_module.slash_path(arena, access.base.checkout);
+        const inner = if (checkout.len > 0) tree_module.relative(checkout, slash) else null;
+        const location = disk.locate(inner orelse slash) orelse return path;
+        const opened = confine.open_entry(disk.io, location.dir, location.path) catch |err|
+            switch (err) {
+                error.Missing => return path,
+                else => return null,
+            };
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const size = switch (opened) {
+            .file => |file| real: {
+                defer file.close(disk.io);
+                break :real file.realPath(disk.io, &buffer) catch return null;
+            },
+            .folder => |dir| real: {
+                defer dir.close(disk.io);
+                break :real dir.realPath(disk.io, &buffer) catch return null;
+            },
+        };
+        return platform_paths.display_path(arena, .native, buffer[0..size]) catch |err|
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => null,
+            };
     }
 
     fn pin_external(
@@ -573,6 +647,13 @@ const CallTree = struct {
         }
     }
 };
+
+fn has_external(roots: []const []const u8) bool {
+    for (roots) |root| {
+        if (std.fs.path.isAbsolute(root)) return true;
+    }
+    return false;
+}
 
 fn add_library_root(
     arena: Allocator,
