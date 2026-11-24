@@ -342,7 +342,7 @@ fn decide_locked(
         .id = tool_call.id,
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
-    const outcome = try check_module.check_call(
+    var outcome = try check_module.check_call(
         arena,
         gate.io,
         &gate.policy,
@@ -351,6 +351,12 @@ fn decide_locked(
         gate.resolver,
         list.grants(),
     );
+    if (tool_call.ask_denied and outcome.decision == .ask) {
+        // Record a closed denial, not an ask that will never receive an answer.
+        outcome.decision = .deny;
+        _ = try gate.write_audit(arena, call, &outcome);
+        return .{ .result = .{ .deny = agent_module.FakeAgent.USER_DENIED } };
+    }
     if (outcome.decision == .allow) return .{ .result = .allow };
     if (outcome.verdict.layer == .inline_code) {
         // Its own text names what to use instead: no guide line, the same for the user.

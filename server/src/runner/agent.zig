@@ -173,6 +173,8 @@ pub const Approval = struct {
     policy: []const u8 = "",
     /// The audit row of the ask (0: none): the runner records the answer there.
     audit_id: i64 = 0,
+    /// The identity of the live agent wait, even when no audit row exists.
+    nonce: ApprovalNonce = .none,
     /// The asked actions as `<kind> <target>`, each ended by a 0 byte: what a session or
     /// project answer grants.
     asked: []const u8 = "",
@@ -271,6 +273,8 @@ pub const ToolCall = struct {
     /// The stop of the turn that makes the call, valid for the check; null: none. A stop ends
     /// a check that waits for an answer.
     stop: ?*const std.atomic.Value(bool) = null,
+    /// A previous ask in this script was denied. Allows and policy denies still apply.
+    ask_denied: bool = false,
 };
 
 /// The agent's checkpoint/rewind engine. A script only schedules the history change.
@@ -398,7 +402,16 @@ pub const RewindCatalog = struct {
 /// Sends a nested ask to the owner of the turn, then waits for the answer as for a direct call.
 pub const ApprovalWait = struct {
     context: *anyopaque,
-    wait: *const fn (context: *anyopaque, approval: Approval) std.mem.Allocator.Error![]const u8,
+    wait: *const fn (context: *anyopaque, approval: Approval) std.mem.Allocator.Error!Outcome,
+
+    pub const Outcome = enum { allow, deny, stopped, unavailable };
+};
+
+pub const ApprovalNonce = enum(u64) { none = 0, _ };
+
+pub const ApprovalKey = struct {
+    call_id: []const u8,
+    nonce: ApprovalNonce = .none,
 };
 
 /// The policy's answer to a tool call. The texts are valid until the next check.
@@ -430,17 +443,32 @@ pub const Gate = struct {
     pub fn nested_refusal(
         gate: Gate,
         arena: std.mem.Allocator,
-        call: ToolCall,
+        original: ToolCall,
         waiter: ?ApprovalWait,
+        denied: *bool,
     ) std.mem.Allocator.Error![]const u8 {
+        var call = original;
+        call.ask_denied = denied.*;
         return switch (gate.check(call)) {
             .allow => "",
             .deny => |text| try arena.dupe(u8, text),
-            .ask => |approval| if (waiter) |owner| owner.wait(owner.context, approval) else try arena.print(
-                "Blocked: the policy asks before {s} {s}, and a script cannot ask; " ++
-                    "make this call directly.",
-                .{ call.name, approval.what },
-            ),
+            .ask => |approval| ask: {
+                if (denied.*) break :ask FakeAgent.USER_DENIED;
+                const owner = waiter orelse break :ask try arena.print(
+                    "Blocked: the policy asks before {s} {s}, and a script cannot ask; " ++
+                        "make this call directly.",
+                    .{ call.name, approval.what },
+                );
+                break :ask switch (try owner.wait(owner.context, approval)) {
+                    .allow => "",
+                    .deny => refused: {
+                        denied.* = true;
+                        break :refused FakeAgent.USER_DENIED;
+                    },
+                    .stopped => "interrupted",
+                    .unavailable => "the approval request could not be shown",
+                };
+            },
         };
     }
 
@@ -484,7 +512,7 @@ pub const Agent = struct {
         /// The next output of the running turn; null: no turn runs.
         next: *const fn (context: *anyopaque) ?Output,
         /// The user's answer to the open approval of `call_id`. The turn goes on.
-        answer: *const fn (context: *anyopaque, call_id: []const u8, allow: bool) void,
+        answer: *const fn (context: *anyopaque, key: ApprovalKey, allow: bool) void,
         /// The model, the window and the token counts so far.
         stats: *const fn (context: *anyopaque) Stats,
         /// The model of the next turn: the `model` setting in force as `provider/id`, empty
@@ -549,8 +577,8 @@ pub const Agent = struct {
         return agent.vtable.next(agent.context);
     }
 
-    pub fn answer(agent: Agent, call_id: []const u8, allow: bool) void {
-        agent.vtable.answer(agent.context, call_id, allow);
+    pub fn answer(agent: Agent, key: ApprovalKey, allow: bool) void {
+        agent.vtable.answer(agent.context, key, allow);
     }
 
     pub fn compact(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}!Compact {
@@ -763,10 +791,10 @@ pub const FakeAgent = struct {
         fake.state = if (fake.tool != null) .tool else .start;
     }
 
-    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+    fn answer(context: *anyopaque, key: ApprovalKey, allow: bool) void {
         const fake = from(context);
         assert(fake.state == .waiting);
-        assert(std.mem.eql(u8, call_id, fake.tool.?.id));
+        assert(std.mem.eql(u8, key.call_id, fake.tool.?.id));
         // Out of memory ends the turn without the reply.
         if (allow) {
             fake.set_text(RAN_PREFIX, fake.tool.?.name) catch return fake.fail_answer();
@@ -915,6 +943,30 @@ const TestGate = struct {
     }
 };
 
+test "gate: a denied nested ask refuses later asks without a wait" {
+    var gate: TestGate = .{ .result = .{ .ask = .{ .call_id = "c1", .what = "out.txt" } } };
+    const Waiter = struct {
+        waits: u32 = 0,
+
+        fn wait(context: *anyopaque, _: Approval) std.mem.Allocator.Error!ApprovalWait.Outcome {
+            const waiter: *@This() = @ptrCast(@alignCast(context));
+            waiter.waits += 1;
+            return .deny;
+        }
+    };
+    var waiter: Waiter = .{};
+    var denied = false;
+    const owner: ApprovalWait = .{ .context = &waiter, .wait = Waiter.wait };
+    const call: ToolCall = .{ .id = "c1", .name = "write", .args = "{}" };
+    for (0..3) |_| {
+        const refused = try gate.of().nested_refusal(testing.allocator, call, owner, &denied);
+        try testing.expectEqualStrings(FakeAgent.USER_DENIED, refused);
+    }
+    try testing.expectEqual(1, waiter.waits);
+    try testing.expectEqual(3, gate.calls);
+    try testing.expect(denied);
+}
+
 test "fake agent: the scripted tool call meets the gate" {
     var fake = FakeAgent.init(testing.allocator);
     defer fake.deinit();
@@ -937,7 +989,7 @@ test "fake agent: the scripted tool call meets the gate" {
     try testing.expectEqualStrings("c1", approval.call_id);
     try testing.expectEqual(@as(i64, 3), approval.audit_id);
     try testing.expect(agent.next() == null);
-    agent.answer("c1", true);
+    agent.answer(.{ .call_id = "c1" }, true);
     try testing.expect(agent.next().? == .message_start);
     try testing.expectEqualStrings("fake tool ran: write", agent.next().?.delta);
     _ = agent.next();
@@ -945,7 +997,7 @@ test "fake agent: the scripted tool call meets the gate" {
 
     try agent.prompt(.{ .text = "go" });
     _ = agent.next().?.approval;
-    agent.answer("c1", false);
+    agent.answer(.{ .call_id = "c1" }, false);
     _ = agent.next();
     try testing.expectEqualStrings("fake tool refused: the user denied it", agent.next().?.delta);
     try testing.expect(agent.abort());

@@ -223,6 +223,8 @@ const Clock = struct {
     limit: i64 = 0,
     /// What the untimed calls added to the deadline, at most UNTIMED_MAX_MS.
     extended: i64 = 0,
+    /// Full gate time, even if the deadline can no longer move.
+    gate_ms: i64 = 0,
 
     fn start(options: Options) Clock {
         const io = options.io orelse return .{};
@@ -289,7 +291,18 @@ const Clock = struct {
         clock.deadline += added;
     }
 
-    /// The time since `from`, for an untimed call; 0 without a clock.
+    fn add_gate_wait(clock: *Clock, from: i64) void {
+        const ms = clock.since(from);
+        clock.gate_ms += ms;
+        clock.add_untimed(ms);
+    }
+
+    /// The untimed call interval excludes gate waits, which already moved the deadline.
+    fn untimed_mark(clock: *const Clock) i64 {
+        return clock.mark() - clock.gate_ms;
+    }
+
+    /// The time since `from`; 0 without a clock.
     fn since(clock: *const Clock, from: i64) i64 {
         const io = clock.io orelse return 0;
         return now_ms(io) - from;
@@ -1771,7 +1784,7 @@ fn begin_nested(
         traced = try t.call_start(runner.arena, at_of(ev), target, path, effect == .read);
     }
     runner.gate_refused = false;
-    const untimed_from = runner.clock.mark();
+    const untimed_from = runner.clock.untimed_mark();
     const path = try call_path(runner.arena, args_json);
     const change = try runner.revert.before(runner.arena, target, path, effect == .read);
     const number = runner.observed + 1;
@@ -1995,7 +2008,9 @@ fn record_nested(
     );
     try runner.revert.after(runner.arena, call.change);
     runner.last_change = call.change;
-    if (UNTIMED.has(name)) runner.clock.add_untimed(runner.clock.since(call.untimed_from));
+    if (UNTIMED.has(name)) {
+        runner.clock.add_untimed(runner.clock.untimed_mark() - call.untimed_from);
+    }
     if (call.traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
@@ -2671,7 +2686,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         }
         call_json = try wait_within(ev.arena, args_json, cap_ms - runner.waited_ms);
     }
-    const untimed_from = runner.clock.mark();
+    const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
     const result = if (runner.options.coordination) |link|
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
@@ -2682,7 +2697,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ev,
             try ev.arena.print("{s}: not available in this server yet", .{name}),
         );
-    const took_ms = runner.clock.since(untimed_from);
+    const took_ms = runner.clock.untimed_mark() - untimed_from;
     if (UNTIMED.has(name)) runner.clock.add_untimed(took_ms);
     if (helper == .wait) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
@@ -2990,7 +3005,7 @@ fn start_catalog(
         // Time spent waiting for permission is not script execution time.
         const before = runner.clock.mark();
         const refused = try gate.check(gate.context, arena, name, args_json);
-        runner.clock.add_untimed(runner.clock.since(before));
+        runner.clock.add_gate_wait(before);
         if (refused.len > 0) {
             runner.gate_refused = true;
             return .{ .refused = .{ .text = refused, .failed = true } };

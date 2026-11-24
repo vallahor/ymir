@@ -444,13 +444,23 @@ fn send_request(
     method: []const u8,
     params: []const u8,
 ) ![]const u8 {
+    try write_request(client, buffer, id, method, params);
+    var needle: [32]u8 = undefined;
+    return client.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}));
+}
+
+fn write_request(
+    client: *LineIn,
+    buffer: []u8,
+    id: u32,
+    method: []const u8,
+    params: []const u8,
+) !void {
     try client.send(try std.mem.print(
         buffer,
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n",
         .{ id, method, params },
     ));
-    var needle: [32]u8 = undefined;
-    return client.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}));
 }
 
 test "host context/compact saves a completed fold before the reply" {
@@ -567,15 +577,21 @@ test "host context/compact saves a completed fold before the reply" {
     try testing.expect(std.mem.find(u8, next, "OLD-CONTEXT") == null);
 }
 
-test "host codemode approval: streamed write runs once and denied edit leaves it unchanged" {
-    try codemode_approval(null);
+test "host codemode approval: streamed write runs once and denial suppresses later cards" {
+    try codemode_approval(null, .deny);
 }
 
 test "host codemode approval: write and edit ask when only reads start early" {
-    try codemode_approval("reads");
+    try codemode_approval("reads", .deny);
 }
 
-fn codemode_approval(stream_mode: ?[]const u8) !void {
+test "host codemode approval: Stop ends the script and closes the open card" {
+    try codemode_approval(null, .stop);
+}
+
+const ApprovalScenario = enum { deny, stop };
+
+fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
     if (exe.len == 0) return error.SkipZigTest;
@@ -606,7 +622,14 @@ fn codemode_approval(stream_mode: ?[]const u8) !void {
     const script =
         \\tools.write{path='out.txt', content='written'}
         \\text('AFTER-WRITE')
-        \\tools.edit{path='out.txt', oldText='written', newText='changed'}
+        \\text(tools.write({path='.git/approval-test', content='blocked'}, {expect='any'}))
+        \\local function edit() tools.edit{path='out.txt', oldText='written', newText='changed'} end
+        \\assert(not pcall(edit))
+        \\for i = 1, 2 do
+        \\  text(tools.edit({path='out.txt', oldText='written', newText='changed'}, {expect='any'}))
+        \\end
+        \\text('AFTER-RETRIES')
+        \\edit()
         \\text('AFTER-EDIT')
     ;
     const fake = @import("../providers/fake.zig");
@@ -641,7 +664,15 @@ fn codemode_approval(stream_mode: ?[]const u8) !void {
             "PATH=/usr/bin:/bin",
         },
     };
-    try receive_codemode_approval(arena, root, listen_dir, &resolved.id, &starter);
+    try receive_codemode_approval(arena, root, listen_dir, &resolved.id, &starter, scenario);
+    if (scenario == .stop) {
+        serving.cancel(io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => return err,
+        };
+        try testing.expectEqual(1, provider.bodies.items.len);
+        return;
+    }
     try serving.await(io);
     try testing.expectEqual(2, provider.bodies.items.len);
     const next = try std.json.parseFromSliceLeaky(
@@ -653,6 +684,8 @@ fn codemode_approval(stream_mode: ?[]const u8) !void {
     const messages = next.object.get("messages").?.array.items;
     const result = messages[messages.len - 1].object.get("content").?.string;
     try testing.expect(std.mem.find(u8, result, "AFTER-WRITE") != null);
+    try testing.expect(std.mem.find(u8, result, "Blocked by a hard lock: writes to .git/") != null);
+    try testing.expect(std.mem.find(u8, result, "AFTER-RETRIES") != null);
     try testing.expect(std.mem.find(u8, result, "the user denied it") != null);
     try testing.expect(std.mem.find(u8, result, "AFTER-EDIT") == null);
 }
@@ -663,6 +696,7 @@ fn receive_codemode_approval(
     listen_dir: []const u8,
     id: *const [project.ID_LEN]u8,
     starter: *@import("runners.zig").ProcessStarter,
+    scenario: ApprovalScenario,
 ) !void {
     var ready: Ready = .{};
     var clock: SystemClock = .init(testing.io);
@@ -700,43 +734,125 @@ fn receive_codemode_approval(
     _ = try result_of(try send_request(&client, &buffer, 3, "turn/start", input));
     const path = try arena.print("{s}/out.txt", .{root});
     const cwd = std.Io.Dir.cwd();
-    const write = try approval_card(&client, arena, "Allow write?");
+    var receiver: ApprovalReceiver = .{ .client = &client };
+    const write = try receiver.card(arena, "Allow write?");
     try testing.expectError(error.FileNotFound, cwd.access(testing.io, path, .{}));
-    try answer_card(&client, &buffer, 4, write, .once);
-    const edit = try approval_card(&client, arena, "Allow edit?");
-    try testing.expect(!std.mem.eql(u8, write, edit));
+    if (scenario == .stop) {
+        try receiver.interrupt(arena, &buffer, write.request);
+        const stale = try receiver.answer(&buffer, 5, write.request, .once, false);
+        try testing.expect(std.mem.find(u8, stale, "the request is resolved") != null);
+        try testing.expectEqual(0, receiver.writes);
+        try testing.expectError(error.FileNotFound, cwd.access(testing.io, path, .{}));
+        return;
+    }
+    _ = try result_of(try receiver.answer(&buffer, 4, write.request, .once, true));
+    const edit = try receiver.card(arena, "Allow edit?");
+    try testing.expect(!std.mem.eql(u8, write.request, edit.request));
+    const stale = try receiver.answer(&buffer, 5, write.request, .once, false);
+    try testing.expect(std.mem.find(u8, stale, "the request is resolved") != null);
     const before = try cwd.readFileAlloc(testing.io, path, arena, .limited(64));
     try testing.expectEqualStrings("written", before);
-    try answer_card(&client, &buffer, 5, edit, .deny);
-    _ = try client.expect("\"type\":\"turn.completed\"");
+    _ = try result_of(try receiver.answer(&buffer, 6, edit.request, .deny, false));
+    _ = try receiver.expect("\"type\":\"turn.completed\"", false);
+    try testing.expectEqual(1, receiver.writes);
     const after = try cwd.readFileAlloc(testing.io, path, arena, .limited(64));
     try testing.expectEqualStrings(before, after);
+    const locked_path = try arena.print("{s}/.git/approval-test", .{root});
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, locked_path, .{}));
 }
 
-fn approval_card(client: *LineIn, arena: std.mem.Allocator, title: []const u8) ![]const u8 {
-    const line = try client.expect("\"method\":\"request/approval\"");
-    const card = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
-    const params = card.object.get("params").?.object;
-    try testing.expectEqualStrings(title, params.get("title").?.string);
-    try testing.expectEqualStrings("tool", params.get("kind").?.string);
-    return params.get("request").?.string;
-}
-
-fn answer_card(
+/// The client side of the approval tests: every line passes `next`, which counts the completed
+/// writes and fails on a card where none may come.
+const ApprovalReceiver = struct {
     client: *LineIn,
-    buffer: []u8,
-    id: u32,
-    request: []const u8,
-    decision: protocol.ApprovalDecision,
-) !void {
-    var params: [256]u8 = undefined;
-    const json = try std.mem.print(
-        &params,
-        "{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{t}\"}}",
-        .{ request, decision },
-    );
-    _ = try result_of(try send_request(client, buffer, id, "request/respond", json));
-}
+    writes: u32 = 0,
+
+    const Card = struct { request: []const u8 };
+    const APPROVAL = "\"method\":\"request/approval\"";
+    const LINES_MAX_RECEIVER = 256;
+
+    fn next(receiver: *ApprovalReceiver, allow_card: bool) ![]const u8 {
+        const line = try receiver.client.next();
+        if (!allow_card) try testing.expect(std.mem.find(u8, line, APPROVAL) == null);
+        if (std.mem.find(u8, line, "\"type\":\"item.completed\"") != null and
+            std.mem.find(u8, line, "\"kind\":\"tool_call\"") != null and
+            std.mem.find(u8, line, "\"tool\":\"write\"") != null and
+            std.mem.find(u8, line, "\"status\":\"completed\"") != null)
+        {
+            receiver.writes += 1;
+        }
+        return line;
+    }
+
+    fn expect(receiver: *ApprovalReceiver, needle: []const u8, allow_card: bool) ![]const u8 {
+        for (0..LINES_MAX_RECEIVER) |_| {
+            const line = try receiver.next(allow_card);
+            if (std.mem.find(u8, line, needle) != null) return line;
+        }
+        return error.NotFound;
+    }
+
+    fn card(receiver: *ApprovalReceiver, arena: std.mem.Allocator, title: []const u8) !Card {
+        const line = try receiver.expect(APPROVAL, true);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params").?.object;
+        try testing.expectEqualStrings(title, params.get("title").?.string);
+        try testing.expectEqualStrings("tool", params.get("kind").?.string);
+        const message = params.get("message") orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, message.string, "out.txt") != null);
+        return .{ .request = try arena.dupe(u8, params.get("request").?.string) };
+    }
+
+    fn answer(
+        receiver: *ApprovalReceiver,
+        buffer: []u8,
+        id: u32,
+        request: []const u8,
+        decision: protocol.ApprovalDecision,
+        allow_card: bool,
+    ) ![]const u8 {
+        var params: [256]u8 = undefined;
+        const json = try std.mem.print(
+            &params,
+            "{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{t}\"}}",
+            .{ request, decision },
+        );
+        try write_request(receiver.client, buffer, id, "request/respond", json);
+        var needle: [32]u8 = undefined;
+        return receiver.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}), allow_card);
+    }
+
+    /// Stop while the card is open: the card resolves as cancelled and the turn ends interrupted.
+    fn interrupt(
+        receiver: *ApprovalReceiver,
+        arena: std.mem.Allocator,
+        buffer: []u8,
+        request: []const u8,
+    ) !void {
+        try write_request(receiver.client, buffer, 4, "turn/interrupt", "{\"session\":\"s_1\"}");
+        var resolved = false;
+        var completed = false;
+        var replied = false;
+        for (0..LINES_MAX_RECEIVER) |_| {
+            const line = try receiver.next(false);
+            if (std.mem.find(u8, line, "\"type\":\"request.resolved\"") != null) {
+                const event = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+                const data = event.object.get("params").?.object.get("data").?.object;
+                try testing.expectEqualStrings(request, data.get("request").?.string);
+                try testing.expectEqualStrings("cancel", data.get("decision").?.string);
+                resolved = true;
+            } else if (std.mem.find(u8, line, "\"type\":\"turn.completed\"") != null) {
+                try testing.expect(std.mem.find(u8, line, "\"status\":\"interrupted\"") != null);
+                completed = true;
+            } else if (std.mem.find(u8, line, "\"id\":4,") != null) {
+                _ = try result_of(line);
+                replied = true;
+            }
+            if (resolved and completed and replied) return;
+        }
+        return error.NotFound;
+    }
+};
 
 test "host workers: an omitted model uses the parent's model at the provider and in stats" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
