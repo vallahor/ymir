@@ -213,6 +213,39 @@ test "sandbox bwrap: library roots protection pins parents before read-only file
         " --unshare-net --unshare-pid --die-with-parent -- /bin/true", joined);
 }
 
+test "sandbox bwrap: missing roots entries leave the project .ymir folder writable" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "project/.ymir/local");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    const ymir = try std.fs.path.join(arena, &.{ project, ".ymir" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{project},
+        .read_only_files = &.{
+            try std.fs.path.join(arena, &.{ ymir, "roots.json" }),
+            try std.fs.path.join(arena, &.{ ymir, "roots.d" }),
+        },
+    });
+    var system: SystemProbe = .{ .io = io };
+    const argv = try wrap(arena, system.probe(), &profile, &.{"/bin/true"}, "");
+    var project_bound = false;
+    for (argv[0 .. argv.len - 1], argv[1..]) |flag, path| {
+        if (std.mem.eql(u8, flag, "--ro-bind")) {
+            try testing.expect(!std.mem.eql(u8, path, ymir));
+            try testing.expect(!std.mem.eql(u8, path, project));
+        }
+        if (std.mem.eql(u8, flag, "--bind") and std.mem.eql(u8, path, project))
+            project_bound = true;
+    }
+    try testing.expect(project_bound);
+}
+
 test "sandbox bwrap: library roots protection leaves files readable and unchanged" {
     if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
     const guard = @import("guard.zig");

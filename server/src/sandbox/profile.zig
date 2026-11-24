@@ -494,9 +494,10 @@ fn protect_file_entries(
             const link = is_link(io, entry);
             if (profile.writable(real_parent)) {
                 try append_unique(arena, &guarded, real_parent);
-                // bwrap cannot mount a symlink or a missing leaf. If its directory
-                // exists, seal that directory without creating anything in the host.
-                const seal = link or (depth == 0 and missing and is_folder(io, real_parent));
+                // bwrap cannot mount a symlink: seal the folder that holds it. A missing
+                // entry seals nothing (its folder stays writable): no caller accepts an
+                // entry that did not exist at the start.
+                const seal = link;
                 if (pin_parents or seal) {
                     try append_mount(arena, &mounts, .{
                         .path = real_parent,
