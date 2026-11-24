@@ -271,8 +271,10 @@ fn lib_load(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
 fn lib_store(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
     _ = f;
     const v = lib.arg(args, 1);
-    if (v.kind == .function) return eval.throw_at_caller(
+    // The JSON encoder reports its caller, which is the prelude's store wrapper.
+    if (v.kind == .function) return eval.prelude_error(
         ev,
+        878,
         "json.encode: function is not a JSON value",
     );
     const text = try ev.arena.dupe(u8, try json.encode(ev, &.{v}));

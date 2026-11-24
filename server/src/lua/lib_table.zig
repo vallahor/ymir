@@ -250,7 +250,7 @@ fn lib_concat(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
                     "invalid value ({s}) at index {d} in table for 'concat'",
                     .{ value.type_name(v), k },
                 );
-                return eval.throw_at_caller(ev, msg);
+                return eval.prelude_error(ev, 2326, msg);
             },
         };
         size += s.len + sep_len;

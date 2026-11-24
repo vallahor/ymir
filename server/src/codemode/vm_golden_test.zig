@@ -269,7 +269,12 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .failed = true,
         },
         .search => if (has(args, "\"query\":\"q\"")) no_hits("q") else no_hits("x"),
-        .lessons => if (has(args, "\"id\":7"))
+        .lessons => if (has(args, "\"since\":\"1.5d\""))
+            .{
+                .text = "lessons: since \"1.5d\": a day (2026-11-01) or an age (7d)",
+                .failed = true,
+            }
+        else if (has(args, "\"id\":7"))
             missing_lesson("7")
         else if (has(args, "\"id\":2"))
             missing_lesson("2")
@@ -277,6 +282,8 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .{ .text = "no lesson about about" }
         else if (has(args, "\"about\":\"w\""))
             .{ .text = "no lesson about w" }
+        else if (std.mem.eql(u8, args, "{}"))
+            .{ .text = "no lesson about this project" }
         else
             .{
                 .text = "lesson 7 [t] x",
@@ -285,6 +292,10 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .lesson => if (std.mem.eql(u8, args, "{}")) .{
             .text = "lesson: topic, title, symptom, cause, fix and cites are the fields " ++
                 "(id=N updates one)",
+            .failed = true,
+        } else if (has(args, "\"verified\":true") and !has(args, "\"symptom\":")) .{
+            .text = "lesson: symptom is required (a new lesson: topic, title, symptom, " ++
+                "cause, fix, cites)",
             .failed = true,
         } else .{
             .text = "lesson 3 saved: docs/lessons/t/x.md",
@@ -913,7 +924,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             for ([_][]const u8{
                 "o2 true string read result",
                 "g2 false string git status failed in ROOT/d (exit 128): not a git repository?",
-                "g4 true string (took bse as base)\nmain @ abc1234, base main (fork " ++
+                "g4 true string main @ abc1234, base main (fork " ++
                     "abc1234): 0 ahead, 0 behind",
                 "d1 false string unknown commit \"r\"",
                 "l5 true table table | [1,2]",

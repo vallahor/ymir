@@ -680,6 +680,9 @@ pub const Amend = *const fn (
 pub const ToolErrorSource = enum { read, test_run };
 pub const ToolError = *const fn (ev: *Eval, source: ToolErrorSource, text: []const u8) LuaFailure;
 
+/// Reads the runner configuration and counts the lookup in the failure summary.
+const StepRunners = *const fn (ev: *Eval, config: *const checks_config.Config) LuaFailure!checks_config.Config;
+
 /// Runs a helper's shell command with its origin, not as a direct shell call.
 const HelperBash = *const fn (
     ev: *Eval,
@@ -697,6 +700,7 @@ const Context = struct {
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
+    step_runners: StepRunners,
     helper_bash: HelperBash,
     re_find: Value,
     /// The checks config of the last tests{}, headless{}, steps{} or gate{} call: each one reads
@@ -790,6 +794,7 @@ pub fn setup(
     read_file: ReadFile,
     read_page: ReadPage,
     tool_error: ToolError,
+    step_runners: StepRunners,
     helper_bash: HelperBash,
     amend: ?Amend,
     with_catalog: bool,
@@ -807,6 +812,7 @@ pub fn setup(
         .read_file = read_file,
         .read_page = read_page,
         .tool_error = tool_error,
+        .step_runners = step_runners,
         .helper_bash = helper_bash,
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
@@ -909,6 +915,14 @@ fn check_named_noted(ev: *Eval, helper: Helper, t: Value, from_lua: bool) LuaFai
     });
 }
 
+/// These helpers send only known fields and report dropped fields.
+pub fn ignores_unknown(helper: Helper) bool {
+    return switch (helper) {
+        .search, .lessons, .lesson => true,
+        else => false,
+    };
+}
+
 const NamedForm = struct {
     fields: []const []const u8,
     field_text: []const u8,
@@ -970,8 +984,10 @@ fn check_named_form(
     var taken: [FIELDS_MAX]struct { key: []const u8, field: []const u8 } = undefined;
     var taken_count: usize = 0;
     var problems: std.ArrayList([]const u8) = .empty;
+    var ignored: std.ArrayList([]const u8) = .empty;
+    const lenient = ignores_unknown(helper);
     for (unknown[0..unknown_count]) |k| {
-        const field = tool_fields.typo_of(k, fields, &.{}, true);
+        const field = tool_fields.typo_of(k, fields, &.{}, !lenient);
         const given = field.len > 0 and (get(ev, t.u.t, field).kind != .nil or for (
             taken[0..taken_count],
         ) |x| {
@@ -980,6 +996,8 @@ fn check_named_form(
         if (field.len > 0 and !given) {
             taken[taken_count] = .{ .key = k, .field = field };
             taken_count += 1;
+        } else if (lenient and field.len == 0) {
+            try ignored.append(ev.arena, k);
         } else if (field.len > 0) {
             try problems.append(
                 ev.arena,
@@ -1005,9 +1023,6 @@ fn check_named_form(
             try ev.arena.print("{s} is required", .{required.field}));
     }
     if (problems.items.len > 0) {
-        if (helper == .search and taken_count == 0 and !search_has_query(ev, t.u.t)) {
-            return fail_at(ev, helper, from_lua, SEARCH_NEEDS_QUERY, .{});
-        }
         const joined = try std.mem.join(ev.arena, "; ", problems.items);
         return fail_at(
             ev,
@@ -1017,26 +1032,41 @@ fn check_named_form(
             .{ @tagName(helper), joined, form.field_text },
         );
     }
-    if (taken_count == 0) return .{ .table = t.u.t };
+    if (taken_count == 0 and ignored.items.len == 0) return .{ .table = t.u.t };
     const copy = try new_table(ev);
     key = NIL;
     while (value.table_next(&ev.o, t.u.t, key)) |next| {
         if (next.k.kind == .nil) break;
         key = next.k;
         const k = value.as_str(&ev.o, next.k);
-        const name_of = for (taken[0..taken_count]) |x| {
-            if (std.mem.eql(u8, x.key, k)) break x.field;
-        } else k;
-        try put(ev, copy, name_of, next.v);
+        for (ignored.items) |field| {
+            if (std.mem.eql(u8, k, field)) break;
+        } else {
+            const name_of = for (taken[0..taken_count]) |x| {
+                if (std.mem.eql(u8, x.key, k)) break x.field;
+            } else k;
+            try put(ev, copy, name_of, next.v);
+        }
     }
     var took: std.ArrayList([]const u8) = .empty;
     for (taken[0..taken_count]) |x| try took.append(
         ev.arena,
         try ev.arena.print("{s} as {s}", .{ x.key, x.field }),
     );
+    const taken_note = if (took.items.len > 0)
+        try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)})
+    else
+        "";
+    if (ignored.items.len == 0) return .{ .table = copy, .note = taken_note };
     return .{
         .table = copy,
-        .note = try ev.arena.print("(took {s})", .{try std.mem.join(ev.arena, ", ", took.items)}),
+        .note = try ev.arena.print("{s}{s}(ignored unknown field{s} {s}; fields: {s})", .{
+            taken_note,
+            if (taken_note.len > 0) "\n" else "",
+            if (ignored.items.len > 1) "s" else "",
+            try std.mem.join(ev.arena, ", ", ignored.items),
+            form.field_text,
+        }),
     };
 }
 
@@ -4440,7 +4470,6 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const usage = comptime SPECS.get(.steps).usage ++ ": name and command per step";
     const list = lib.arg(args, 0);
     if (!is_table(ev, list) or at(ev, list.u.t, 1).kind == .nil) return c.fail(usage);
-    c.context.checks = try c.context.checks.reread(ev.arena);
     var key = NIL;
     // A table has fewer than 2^32 keys: the loop ends at its last one.
     while (value.table_next(&ev.o, list.u.t, key)) |next| {
@@ -4469,6 +4498,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         step.seconds = either(step.seconds, default_seconds);
         try plan.append(ev.arena, step);
     }
+    c.context.checks = try c.context.step_runners(ev, &c.context.checks);
     const results = try new_list(ev);
     const not_run = try new_list(ev);
     var failed: ?[]const u8 = null;
@@ -6134,8 +6164,7 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         value.table_value(try git_aliases(ev, given.u.t))
     else
         given;
-    const named = try c.named_noted(input);
-    const t = named.table;
+    const t = try c.named(input);
     var names: std.ArrayList([]const u8) = .empty;
     try strings_into(ev, &names, get(ev, t, "names"));
     var name_count: usize = 0;
@@ -6186,10 +6215,9 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     if (out) |table| {
         try put_text(ev, table, "text", report);
         try put_text(ev, table, "command", command);
-        return lib.ret1(ev, try with_note(ev, text_result(ev, table), named.note));
+        return lib.ret1(ev, text_result(ev, table));
     }
-    const result = try value.str_copy(&ev.o, ev.arena, report);
-    return lib.ret1(ev, try with_note(ev, result, named.note));
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, report));
 }
 
 fn git_data_show(c: Call, out: TableId, spec: []const u8, raw: []const u8) LuaFailure![]const u8 {
