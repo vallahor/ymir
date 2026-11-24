@@ -2234,12 +2234,17 @@ pub fn grep(
     if (run.total == 0) {
         const literal_hint = args.boolean("literal") and
             std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
-        const text = if (literal_hint)
+        var text: []const u8 = if (literal_hint)
             NO_MATCHES ++ ". " ++ LITERAL_HINT
         else if (kind == .directory)
             try empty_glob_hint(arena, context, search, full, glob)
         else
             NO_MATCHES;
+        if (text.ptr == NO_MATCHES.ptr and !matcher.ignore_case) {
+            if (try case_hint(arena, context, args, pattern, search)) |hint| {
+                text = try arena.print(NO_MATCHES ++ ". {s}", .{hint});
+            }
+        }
         const details = if (structured)
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
@@ -2311,6 +2316,50 @@ pub fn grep(
         .details_json = details,
         .outline_read = structured and form != .body and run.items.items.len > 0,
     };
+}
+
+/// For a grep with no match: the count and the first of the lines that the same grep with
+/// ignoreCase=true finds, as "With ignoreCase=true: N lines, the first LINE"; null when the
+/// pattern has no ASCII letter or still finds nothing.
+fn case_hint(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    args: Args,
+    pattern: []const u8,
+    search: Search,
+) error{OutOfMemory}!?[]const u8 {
+    const letters = for (pattern) |byte| {
+        if (std.ascii.isAlphabetic(byte)) break true;
+    } else false;
+    if (!letters) return null;
+    const request = std.json.Stringify.valueAlloc(arena, .{
+        .pattern = pattern,
+        .path = args.string("path"),
+        .glob = args.string("glob"),
+        .literal = args.boolean("literal"),
+        .ignoreCase = true,
+        .limit = 1,
+        .expand = "none",
+    }, .{ .emit_null_optional_fields = false }) catch return error.OutOfMemory;
+    const again = try grep(arena, context, Args.parse(arena, request), false, search);
+    if (again.failed or std.mem.startsWith(u8, again.text, NO_MATCHES)) return null;
+    var lines = std.mem.splitScalar(u8, again.text, '\n');
+    var first = lines.first();
+    var count: u64 = 1;
+    if (std.mem.startsWith(u8, first, "[cut:")) {
+        first = lines.next() orelse "";
+        const of = std.mem.find(u8, again.text, " of ") orelse return null;
+        count = 0;
+        for (again.text[of + 4 ..]) |byte| {
+            if (!std.ascii.isDigit(byte)) break;
+            count = count *| 10 +| (byte - '0');
+        }
+    }
+    return try arena.print("With ignoreCase=true: {d} line{s}, the first {s}", .{
+        count,
+        if (count == 1) "" else "s",
+        first,
+    });
 }
 
 /// A grep backend can return only files that contain the needle. Use the file list to tell
@@ -4198,4 +4247,43 @@ test "harness files: a wide grep prints a hit map and spills its list" {
         .{ .pattern = "word", .count = 1 },
     };
     for (cases) |case| try testing.expectEqual(case.count, grep_alternatives(case.pattern));
+}
+
+test "harness files: a grep with no match names the lines ignoreCase=true finds" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/a.odin", "Parse_Args :: struct {}\nparse_Args :: 1\nx := 12\n");
+    try fixture.put("src/b.txt", "PARSE_ARGS\n");
+    const cases = [_]struct { args: []const u8, text: []const u8 }{
+        .{
+            .args = "{\"pattern\":\"parse_args\",\"path\":\"src/a.odin\"}",
+            .text = "No matches. With ignoreCase=true: 2 lines, the first " ++
+                "1:Parse_Args :: struct {}",
+        },
+        .{
+            .args = "{\"pattern\":\"parse_args\",\"path\":\"src\",\"glob\":\"*.txt\"}",
+            .text = "No matches. With ignoreCase=true: 1 line, the first src/b.txt:1:PARSE_ARGS",
+        },
+        .{
+            .args = "{\"pattern\":\"Parse_ArgsX\",\"path\":\"src\",\"ignoreCase\":true}",
+            .text = "No matches",
+        },
+        .{ .args = "{\"pattern\":\"13\",\"path\":\"src\"}", .text = "No matches" },
+        .{ .args = "{\"pattern\":\"nothing_here\",\"path\":\"src\"}", .text = "No matches" },
+        .{
+            .args = "{\"pattern\":\"a|b\",\"path\":\"src\",\"literal\":true}",
+            .text = "No matches. " ++ LITERAL_HINT,
+        },
+        .{
+            .args = "{\"pattern\":\"x\",\"path\":\"src\",\"glob\":\"*.py\"}",
+            .text = "No matches. No file under src matches glob \"*.py\": widen the glob or " ++
+                "drop it.",
+        },
+    };
+    for (cases) |case| {
+        const result = try fixture.search(grep, case.args, false);
+        try testing.expectEqualStrings(case.text, result.text);
+        try testing.expect(!result.failed);
+    }
 }
