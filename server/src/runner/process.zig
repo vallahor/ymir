@@ -45,6 +45,7 @@ const Loop = @import("../loop/loop.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const telemetry = @import("../telemetry.zig");
 const PolicyGate = @import("../policy/gate.zig");
+const policy_check = @import("../policy/check.zig");
 const settings_layers = @import("../settings/layers.zig");
 const Clock = @import("../clock.zig").Clock;
 const lifeline = @import("../platform/lifeline.zig");
@@ -2822,8 +2823,10 @@ const SessionTools = struct {
             } else |_| {}
         }
         errdefer if (session_tools.proxy_on) session_tools.proxy.deinit(io);
+        const roots_paths = try policy_check.library_roots_paths(arena, inputs.policy);
         const profile = try Profile.build(arena, io, .{
             .write = &.{inputs.root},
+            .read_only_files = &roots_paths,
             .home = inputs.home,
             .temp = inputs.temp,
             .deny = try deny_of(arena, inputs.policy),
@@ -2849,7 +2852,12 @@ const SessionTools = struct {
             .read_trusted = inputs.tree_trusted,
         };
         session_tools.guard = inputs.guard;
-        const roots_file = try settings_layers.library_roots_file(arena, inputs.stack);
+        const roots_file = inputs.policy.library_roots_file;
+        const selected = if (roots_file.len == 0) roots_paths[0] else roots_paths[4];
+        const command_file = if (selected.len == 0) "" else paths.real_path(arena, io, selected) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
         try session_tools.harness.init(.{
             .gpa = gpa,
             .io = io,
@@ -2867,9 +2875,25 @@ const SessionTools = struct {
             .bash = inputs.bash,
             .sandbox = session_tools.sandbox.procs_switch(),
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
-                inputs.policy.mode != .read_only and !has_file_deny(inputs.policy),
+                inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
+                roots_file.len == 0 and !has_roots_file(io, &roots_paths),
         });
-        session_tools.harness.library_roots.configure(roots_file, inputs.tree_trusted);
+        const roots = &session_tools.harness.library_roots;
+        roots.options.command_file = command_file;
+        roots.configure(roots_file, inputs.tree_trusted);
+    }
+
+    fn has_roots_file(io: std.Io, files_to_protect: []const []const u8) bool {
+        for (files_to_protect) |path| {
+            if (path.len == 0) continue;
+            _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+                switch (err) {
+                    error.FileNotFound => continue,
+                    else => return true,
+                };
+            return true;
+        }
+        return false;
     }
 
     /// Do not substitute the unknown outer profile for a file rule the policy added.
@@ -6692,6 +6716,7 @@ const PolicyCall = struct {
     mode: ?policy_layers.Mode = null,
     sandbox_guard: ?guard_module.Guard = null,
     sandbox_net: ?[]const u8 = null,
+    roots_file: []const u8 = "",
     /// Dispatch a complete call with the stop flag already set, without a model thread.
     stopped: bool = false,
 };
@@ -6727,6 +6752,8 @@ fn run_policy_call(
         .{ .key = "sandbox_net", .value = call.sandbox_net orelse "" },
     };
     stack.set(.session, .{ .members = settings[0..if (call.sandbox_net == null) 2 else 3] });
+    const global = [_]settings_layers.Member{.{ .key = "roots_file", .value = call.roots_file }};
+    if (call.roots_file.len != 0) stack.set(.global, .{ .members = &global });
     const roots: PolicyGate.Roots = .{
         .home = home,
         .project = root,
@@ -7322,6 +7349,65 @@ test "runner process: a hard lock refuses the call in full mode, direct and nest
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, worktrees ++ "/root/.env", .{}));
     var buffer: [64]u8 = undefined;
     try testing.expectEqualStrings("mode=auto", try tmp.dir.readFile(io, state, &buffer));
+}
+
+test "runner process: library roots protection refuses write, edit and Bash" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/.ymir");
+    try tmp.dir.createDirPath(io, "root/config");
+    try tmp.dir.createDirPath(io, "home/.ymir");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const protected_paths = [_][]const u8{
+        "root/project-roots", "root/config/user-roots", "home/.ymir/roots.json",
+    };
+    for (protected_paths) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "original" });
+    try tmp.dir.symLink(io, "../project-roots", "root/.ymir/roots.json", .{});
+    try tmp.dir.symLink(io, "config/user-roots", "root/user-alias", .{});
+    const cases = [_]PolicyCall{
+        .{
+            .name = "write",
+            .args_json =
+            \\{"path":".ymir/roots.json","content":"changed"}
+            ,
+        },
+        .{
+            .name = "edit",
+            .args_json =
+            \\{"path":"user-alias","oldText":"original","newText":"changed"}
+            ,
+        },
+        .{ .name = "bash", .arg = "command", .value = "echo changed > project-roots" },
+        .{ .name = "bash", .arg = "command", .value = "echo changed > ~/.ymir/roots.json" },
+        .{ .name = "bash", .arg = "command", .value = "mv .ymir moved" },
+        .{ .name = "bash", .arg = "command", .value = "mv config moved" },
+    };
+    for (cases) |case| {
+        var call = case;
+        call.mode = .full;
+        const custom = try std.fs.path.join(arena, &.{ base, "root/config/user-roots" });
+        call.roots_file = try std.json.Stringify.valueAlloc(arena, custom, .{});
+        const result = try run_policy_call(arena, base, "{}", call);
+        errdefer std.debug.print("{s}: {s}\n", .{ call.name, result.output });
+        try testing.expect(result.is_error);
+        const lock = "writes to a library roots file";
+        try testing.expect(std.mem.find(u8, result.output, lock) != null);
+        for (protected_paths) |path| {
+            const bytes = try tmp.dir.readFileAlloc(io, path, arena, .limited(32));
+            try testing.expectEqualStrings("original", bytes);
+        }
+        const alias = try tmp.dir.statFile(io, "root/.ymir/roots.json", .{
+            .follow_symlinks = false,
+        });
+        try testing.expectEqual(.sym_link, alias.kind);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/moved", .{}));
+    }
 }
 
 test "runner process: read-only mode refuses direct and computed bash at dispatch" {

@@ -26,6 +26,8 @@ pub const DEPTH_MAX: u32 = 5;
 
 pub const Parsed = struct {
     actions: []const Action,
+    /// The lexical spelling of each file-write action, in action order.
+    write_paths: []const []const u8 = &.{},
     /// Why no policy may allow the command (`curl | sh`, `rm -r` on the project); null: none.
     hard_lock: ?[]const u8 = null,
 };
@@ -47,6 +49,8 @@ const Source = struct { text: []const u8, depth: u32 };
 const Parser = struct {
     arena: std.mem.Allocator,
     context: Context,
+    lexical_context: Context,
+    write_paths: std.ArrayList([]const u8) = .empty,
     actions: std.ArrayList(Action) = .empty,
     sources: std.ArrayList(Source) = .empty,
     hard_lock: ?[]const u8 = null,
@@ -61,6 +65,16 @@ const Parser = struct {
             return;
         }
         try parser.sources.append(parser.arena, .{ .text = text, .depth = depth });
+    }
+
+    fn add_write(parser: *Parser, word: []const u8) Error!void {
+        if (parser.actions.items.len >= ACTIONS_MAX) {
+            parser.lock("command too long to check");
+            return;
+        }
+        const lexical = try resolve_path(parser.arena, parser.lexical_context, word);
+        try parser.write_paths.append(parser.arena, lexical);
+        try parser.add(.file_write, try resolve(parser, word));
     }
 
     fn add(parser: *Parser, kind: action.Kind, target: []const u8) Error!void {
@@ -79,7 +93,7 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
         real.cwd = try real_path(arena, io, context.cwd);
         real.home = try real_path(arena, io, context.home);
     }
-    var parser: Parser = .{ .arena = arena, .context = real };
+    var parser: Parser = .{ .arena = arena, .context = real, .lexical_context = context };
     if (command.len > COMMAND_BYTES_MAX) {
         return .{ .actions = &.{}, .hard_lock = "command too long to check" };
     }
@@ -95,7 +109,11 @@ pub fn parse(arena: std.mem.Allocator, command: []const u8, context: Context) Er
         const source = parser.sources.pop().?;
         try parse_source(&parser, source);
     }
-    return .{ .actions = parser.actions.items, .hard_lock = parser.hard_lock };
+    return .{
+        .actions = parser.actions.items,
+        .write_paths = parser.write_paths.items,
+        .hard_lock = parser.hard_lock,
+    };
 }
 
 const Separator = enum { sequence, pipe, newline };
@@ -518,7 +536,7 @@ fn redirect_action(
                 enum { @"/dev/null", @"/dev/stdout", @"/dev/stderr" },
                 target,
             ) != null) return;
-            try parser.add(.file_write, try resolve(parser, target));
+            try parser.add_write(target);
         },
         .read => try parser.add(.file_read, try resolve(parser, target)),
         .heredoc => {
@@ -1290,7 +1308,7 @@ fn file_actions(
         .sqlite3, .sqlite => if (items.len > 0) try writes.append(parser.arena, items[0]),
         else => {},
     };
-    for (writes.items) |path| try parser.add(.file_write, try resolve(parser, path));
+    for (writes.items) |path| try parser.add_write(path);
     const reader = if (program) |known| known.is_reader() else false;
     for (items) |item| {
         if (item.len == 0) continue;

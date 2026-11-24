@@ -60,6 +60,11 @@ pub fn write_profile(w: *Writer, profile: *const Profile) Writer.Error!void {
         for (profile.guarded) |folder| try write_filter(w, "literal", folder);
         try w.writeAll(")\n");
     }
+    if (profile.protected_entries.len > 0) {
+        try w.writeAll("(deny file-write-unlink file-write-create");
+        for (profile.protected_entries) |entry| try write_filter(w, "literal", entry);
+        try w.writeAll(")\n");
+    }
     for (profile.sockets_deny) |socket| {
         try w.writeAll("(deny network-outbound");
         try write_filter(w, "literal", socket);

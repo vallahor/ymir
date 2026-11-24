@@ -1241,8 +1241,9 @@ test "session catalog: rooted Scout recall checks the receiver's current read po
     try testing.expect(!recalled.failed);
     try testing.expect(std.mem.find(u8, recalled.text, "scope: public:") != null);
     try testing.expect(std.mem.find(u8, recalled.text, "Source: unchanged since") != null);
-    const _, const rows = std.mem.cutScalar(u8, initial.text, '\n') orelse
+    const cut = std.mem.cutScalar(u8, initial.text, '\n') orelse
         return error.TestUnexpectedResult;
+    const rows = cut[1];
     try testing.expect(std.mem.endsWith(u8, recalled.text, rows));
     try testing.expect(std.mem.find(u8, recalled.text, library) == null);
 

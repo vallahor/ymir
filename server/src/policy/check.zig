@@ -9,6 +9,7 @@ const assert = std.debug.assert;
 const action = @import("action.zig");
 const layers = @import("layers.zig");
 const bash = @import("bash.zig");
+const platform_paths = @import("../platform/paths.zig");
 const inline_code = @import("inline_code.zig");
 const audit = @import("audit.zig");
 const rules = @import("rules.zig");
@@ -248,20 +249,8 @@ fn string_member(document: *const Document, name: []const u8) ?[]const u8 {
 
 /// A path tool's path as the tools take it: the spaces around it trimmed, `~` the home, and
 /// `$HOME` or `$PWD` a folder of that name (only bash expands them).
-fn path_target(
-    arena: std.mem.Allocator,
-    policy: *const Policy,
-    resolver: Resolver,
-    path: []const u8,
-) Error![]const u8 {
-    const roots = policy.roots;
-    const lexical = try @import("../platform/paths.zig").tool_path(
-        arena,
-        roots.workspace,
-        roots.home,
-        path,
-    );
-    return resolver.resolve(arena, lexical);
+fn path_target(arena: std.mem.Allocator, policy: *const Policy, path: []const u8) Error![]const u8 {
+    return platform_paths.tool_path(arena, policy.roots.workspace, policy.roots.home, path);
 }
 
 pub fn actions_of(
@@ -302,14 +291,18 @@ pub fn actions_of(
         .read, .write => {
             const kind: action.Kind = if (known == .write) .file_write else .file_read;
             const path = string_member(&document, "path") orelse ".";
-            const target = try path_target(arena, policy, resolver, path);
+            const lexical = try path_target(arena, policy, path);
+            const target = try resolver.resolve(arena, lexical);
             const item: Action = .{ .kind = kind, .target = target };
             try out.append(arena, item);
             if (kind == .file_write and in_git(target)) {
                 return .{ .actions = out.items, .refusal = GIT_LOCK };
             }
-            if (kind == .file_write and try writes_roots(arena, policy, resolver, target))
-                return .{ .actions = out.items, .refusal = ROOTS_LOCK };
+            if (kind == .file_write) {
+                const protected = try RootsProtection.init(arena, policy, resolver);
+                if (try protected.matches(arena, lexical, target))
+                    return .{ .actions = out.items, .refusal = ROOTS_LOCK };
+            }
             const refusal = try path_refusal(arena, home, tool, known, item) orelse
                 if (other_home) try path_refusal(arena, account, tool, known, item) else null;
             return .{ .actions = out.items, .refusal = refusal };
@@ -338,9 +331,17 @@ pub fn actions_of(
                 if (item.kind == .file_write and in_git(target)) git_write = true;
             }
             if (git_write) return .{ .actions = out.items, .refusal = GIT_LOCK };
+            const protected = if (parsed.write_paths.len != 0)
+                try RootsProtection.init(arena, policy, resolver)
+            else
+                null;
+            var write_index: usize = 0;
             for (out.items) |item| {
                 if (item.kind == .file_write) {
-                    if (try writes_roots(arena, policy, resolver, item.target))
+                    assert(write_index < parsed.write_paths.len);
+                    const lexical = parsed.write_paths[write_index];
+                    write_index += 1;
+                    if (try protected.?.matches(arena, lexical, item.target))
                         return .{ .actions = out.items, .refusal = ROOTS_LOCK };
                 }
                 const lock = try path_lock(arena, home, .bash, item) orelse
@@ -606,18 +607,69 @@ const ROOTS_LOCK: Refusal = .{
     .lock = true,
 };
 
-fn writes_roots(
-    arena: std.mem.Allocator,
-    policy: *const Policy,
-    resolver: Resolver,
-    target: []const u8,
-) Error!bool {
-    const normalized = try bash.lock_path(arena, target);
-    if (std.mem.endsWith(u8, normalized, "/.ymir/roots.json")) return true;
-    if (policy.library_roots_file.len == 0) return false;
-    const configured = try path_target(arena, policy, resolver, policy.library_roots_file);
-    return std.mem.eql(u8, target, configured);
+const ROOTS_FILE = ".ymir/roots.json";
+const RootsPaths = [5][]const u8;
+
+/// The lexical names of the roots files, including the project and the worker's worktree.
+/// An empty entry has no path. Keep the default home file locked even with an override.
+pub fn library_roots_paths(arena: std.mem.Allocator, policy: *const Policy) Error!RootsPaths {
+    const roots = policy.roots;
+    var files: RootsPaths = @splat("");
+    const directories = [_][]const u8{
+        roots.home, roots.account_home, roots.project, roots.workspace,
+    };
+    for (directories, files[0..directories.len]) |directory, *file| {
+        if (directory.len != 0) file.* = try std.fs.path.resolveAlloc(
+            arena,
+            &.{ directory, ROOTS_FILE },
+        );
+    }
+    if (policy.library_roots_file.len != 0)
+        files[4] = try path_target(arena, policy, policy.library_roots_file);
+    return files;
 }
+
+const RootsProtection = struct {
+    lexical: RootsPaths,
+    canonical: RootsPaths,
+
+    fn init(
+        arena: std.mem.Allocator,
+        policy: *const Policy,
+        resolver: Resolver,
+    ) Error!RootsProtection {
+        const lexical = try library_roots_paths(arena, policy);
+        var canonical = lexical;
+        for (lexical, &canonical) |path, *real| {
+            if (path.len != 0) real.* = try resolver.resolve(arena, path);
+        }
+        return .{ .lexical = lexical, .canonical = canonical };
+    }
+
+    fn matches(
+        protection: *const RootsProtection,
+        arena: std.mem.Allocator,
+        lexical: []const u8,
+        canonical: []const u8,
+    ) Error!bool {
+        for ([_][]const u8{ lexical, canonical }) |target| {
+            for (protection.lexical, protection.canonical) |name, real| {
+                if (overlaps(target, name) or overlaps(target, real)) return true;
+            }
+            // Keep the lock for other checkouts named explicitly by a tool call.
+            const normalized = try bash.lock_path(arena, target);
+            if (std.mem.endsWith(u8, normalized, "/" ++ ROOTS_FILE)) return true;
+        }
+        return false;
+    }
+
+    fn overlaps(target: []const u8, protected: []const u8) bool {
+        if (target.len == 0 or protected.len == 0) return false;
+        // A rename or removal of a parent changes which file the loader reads.
+        return platform_paths.is_inside(.native, protected, target) or
+            platform_paths.is_inside(.native, target, protected);
+    }
+};
 
 /// Does `path` pass through a folder named `.git` (any case)?
 fn in_git(path: []const u8) bool {
@@ -1803,7 +1855,7 @@ test "one check: a path tool's path is the path the tools open" {
     };
     for (paths) |path| {
         const tool = try files.resolve(a, &context, path);
-        try testing.expectEqualStrings(tool, try path_target(a, &policy, .{}, path));
+        try testing.expectEqualStrings(tool, try path_target(a, &policy, path));
     }
 }
 

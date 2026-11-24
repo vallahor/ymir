@@ -70,6 +70,8 @@ pub fn wrap(
     );
     for (profile.write_roots) |root| try bind(arena, &out, probe, "--bind", root);
     for (profile.own) |tree| try bind(arena, &out, probe, "--bind", tree);
+    for (profile.mount_guards) |rule|
+        try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
     for (profile.write_rules) |rule|
         try bind(arena, &out, probe, if (rule.write) "--bind" else "--ro-bind", rule.path);
     for (profile.deny) |deny| {
@@ -190,6 +192,23 @@ test "sandbox bwrap: binds in order, hidden paths, sockets and the network" {
     const open_argv = try wrap(arena, list.probe(), &open, &.{"/bin/true"}, "/srv/ymir-server");
     const open_joined = try std.mem.join(arena, " ", open_argv);
     try testing.expect(std.mem.find(u8, open_joined, "--unshare-net") == null);
+}
+
+test "sandbox bwrap: library roots protection pins parents before read-only files" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var list: ListProbe = .{ .entries = &.{ "/w/", "/w/.ymir/", "/w/config.json" } };
+    const profile: Profile = .{
+        .write_roots = &.{"/w"},
+        .mount_guards = &.{.{ .path = "/w/.ymir", .write = false }},
+        .write_rules = &.{.{ .path = "/w/config.json", .write = false }},
+        .net = .{ .mode = .off },
+    };
+    const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
+    try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc" ++
+        " --bind /w /w --ro-bind /w/.ymir /w/.ymir --ro-bind /w/config.json /w/config.json" ++
+        " --unshare-net --die-with-parent -- /bin/true", try std.mem.join(arena, " ", argv));
 }
 
 test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell under net-relay" {

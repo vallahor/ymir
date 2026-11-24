@@ -148,6 +148,30 @@ pub fn open_dir(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.Dir {
     return open_folders(io, root, parts);
 }
 
+/// Open a canonical absolute folder from its volume, with no linked component.
+pub fn open_absolute_dir(io: Io, path: []const u8) OpenError!Io.Dir {
+    if (path.len == 0 or path.len > PATH_BYTES_MAX) return error.Refused;
+    const volume = switch (NATIVE) {
+        .posix => std.fs.path.parsePathPosix(path).root,
+        .windows => blk: {
+            const parsed = std.fs.path.parsePathWindows(u8, path);
+            switch (parsed.kind) {
+                .drive_absolute, .unc_absolute => break :blk parsed.root,
+                else => return error.Refused,
+            }
+        },
+    };
+    if (volume.len == 0) return error.Refused;
+    const root = Io.Dir.openDirAbsolute(io, volume, .{ .follow_symlinks = false }) catch |err|
+        return switch (err) {
+            error.Canceled => error.Canceled,
+            error.FileNotFound => error.Missing,
+            else => error.Refused,
+        };
+    defer root.close(io);
+    return open_dir(io, root, path[volume.len..]);
+}
+
 /// The folder `name` (one part) in `dir`, not followed when it is a link. The caller closes it.
 pub fn open_folder(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.Dir {
     assert(name.len > 0);

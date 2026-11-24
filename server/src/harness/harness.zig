@@ -8,12 +8,14 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
+const confine = @import("../search/confine.zig");
 const LibraryRoots = @import("library_roots.zig");
 const bash = @import("bash.zig");
 const outcome = @import("outcome.zig");
 const Procs = @import("procs.zig");
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
+const root_bash_hint = @import("root_bash_hint.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const Searcher = @import("../search/backends.zig");
 
@@ -140,10 +142,28 @@ fn run_prepared(
         args.object = dispatch.request.object;
     };
     var scoped = harness.context;
+    defer if (scoped.library_handle) |handle| handle.close(scoped.io);
     if (dispatch.used.items.len > 0) {
-        scoped.library_root = dispatch.used.items[0].path;
-        scoped.library_name = dispatch.used.items[0].name;
+        const root = dispatch.used.items[0];
+        scoped.library_root = root.path;
+        scoped.library_name = root.name;
         scoped.library_scope = dispatch.scope;
+        scoped.library_handle = confine.open_absolute_dir(scoped.io, root.path) catch |err| {
+            const path = try arena.print("{s}:", .{root.name});
+            return dispatch.with_problems(arena, try files.file_error(arena, path, switch (err) {
+                error.Missing => error.FileNotFound,
+                error.Canceled => error.Canceled,
+                else => error.AccessDenied,
+            }));
+        };
+        const full = args.string("path") orelse unreachable;
+        if (dispatch.scope) |scope| {
+            const reason = try scope.check(scope.context, arena, full);
+            if (reason.len > 0) return dispatch.with_problems(arena, .{
+                .text = try arena.print("Blocked by a hard lock: {s}", .{reason}),
+                .failed = true,
+            });
+        }
     }
     const context = &scoped;
     const search: files.Search = .{
@@ -194,8 +214,30 @@ fn bash_hint(harness: *Harness, arena: std.mem.Allocator, args: files.Args, fail
         command,
         harness.spill.dir,
     ) != null) return "";
+    var scope: BashScope = .{ .roots = &harness.library_roots };
+    const rooted = try root_bash_hint.hint(arena, command, .{
+        .context = &scope,
+        .resolve = BashScope.resolve,
+    });
+    if (rooted.len != 0) return rooted;
     return harness.shell.hint(harness.context.io, arena, command, failed, harness.checks);
 }
+
+const BashScope = struct {
+    roots: *LibraryRoots,
+    state: ?LibraryRoots.Snapshot = null,
+
+    fn resolve(
+        context: *const anyopaque,
+        arena: std.mem.Allocator,
+        word: []const u8,
+    ) std.mem.Allocator.Error![]const u8 {
+        // The parser invokes this callback in the same call and never retains the pointer.
+        const scope: *BashScope = @ptrCast(@alignCast(@constCast(context)));
+        if (scope.state == null) scope.state = try scope.roots.snapshot(arena);
+        return scope.state.?.bash_path(arena, word);
+    }
+};
 
 /// Runs one check, test or gate command (07: in the sandbox, like every shell).
 pub fn check(

@@ -18,7 +18,10 @@ const Fixture = struct {
     harness: Harness,
     stop: std.atomic.Value(bool) = .init(false),
 
-    fn init(fixture: *Fixture, bash: bool) !void {
+    const InitError = Allocator.Error || Io.Dir.RealPathFileAllocError ||
+        Io.Dir.CreateDirPathError || error{SystemResources};
+
+    fn init(fixture: *Fixture, bash: bool) InitError!void {
         const io = testing.io;
         fixture.tmp = testing.tmpDir(.{});
         errdefer fixture.tmp.cleanup();
@@ -82,6 +85,65 @@ fn allow(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 
 
 fn deny(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
     return "reads it (test lock)";
+}
+
+const MoveRoot = struct {
+    dir: Io.Dir,
+    swapped: bool = false,
+
+    fn check(context: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+        const state: *MoveRoot = @ptrCast(@alignCast(context));
+        if (state.swapped) return "";
+        state.dir.rename("lib", state.dir, "old", testing.io) catch return "cannot move root";
+        state.dir.rename("other", state.dir, "lib", testing.io) catch return "cannot replace root";
+        state.swapped = true;
+        return "";
+    }
+};
+
+test "library roots: a replacement during admission cannot supply returned bytes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"lib\":\"../lib\"}}");
+    try fixture.put("lib/a.txt", "original\n");
+    try fixture.put("other/a.txt", "replacement\n");
+    var state: MoveRoot = .{ .dir = fixture.tmp.dir };
+    fixture.harness.library_roots.scope = .{ .context = &state, .check = MoveRoot.check };
+    const result = fixture.call(.read, "{\"path\":\"lib:a.txt\",\"raw\":true}");
+    try testing.expect(state.swapped);
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("cannot read lib:a.txt: Permission_Denied", result.text);
+}
+
+test "library roots: only the outside user file can run a command" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("lib/a.txt", "root bytes\n");
+    const data = try std.json.Stringify.valueAlloc(fixture.arena(), .{ .roots = .{
+        .mine = .{ .command = .{ "/usr/bin/printf", "%s\n", try fixture.path("lib") } },
+    } }, .{});
+    try fixture.put("settings/roots.json", data);
+    try fixture.put("project/roots.json", data);
+    const roots = &fixture.harness.library_roots;
+    roots.set_file(try fixture.path("settings/roots.json"));
+    const admitted = fixture.call(.read, "{\"path\":\"mine:a.txt\",\"raw\":true}");
+    try testing.expect(!admitted.failed);
+    try testing.expectEqualStrings("root bytes\n", admitted.text);
+    roots.set_file(try fixture.path("project/roots.json"));
+    const refused = fixture.call(.read, "{\"path\":\"mine:a.txt\",\"raw\":true}");
+    try testing.expect(refused.failed);
+    try has(refused.text, "a file in the project may not run commands");
+    try testing.expect(std.mem.find(u8, refused.text, "root bytes") == null);
+
+    try fixture.tmp.dir.hardLink("settings/roots.json", fixture.tmp.dir, "project/linked.json", testing.io, .{});
+    roots.set_file(try fixture.path("settings/roots.json"));
+    const linked = fixture.call(.read, "{\"path\":\"mine:a.txt\",\"raw\":true}");
+    try testing.expect(linked.failed);
+    try testing.expect(std.mem.find(u8, linked.text, "root bytes") == null);
 }
 
 test "library roots: a build collection supplies logical paths to the path tools" {
@@ -203,6 +265,31 @@ test "library roots: site packages, dependencies, settings and bash supply roots
     const learned = fixture.call(.grep, "{\"pattern\":\"ell\",\"path\":\"deep:\"}");
     try testing.expect(!learned.failed);
     try has(learned.text, "deep:l.zig");
+    try testing.expectEqualStrings(
+        "If the shell command failed or you look into this library folder again: " ++
+            "this call does the same by its root path NAME:REL and needs no shell or " ++
+            "absolute path. It only reads.\ntext(tools.grep{pattern=[=[ell]=], path=\"deep:\"})",
+        bash.nav,
+    );
+}
+
+test "library roots: a built-in root and the current folder have exact list bytes" {
+    var fixture: Fixture = undefined;
+    try fixture.init(false);
+    defer fixture.deinit();
+    try fixture.put("project/package.json", "{}");
+    try fixture.put("project/node_modules/item.js", "export const item = 1;\n");
+    const read = fixture.call(.read, "{\"path\":\"node:item.js\",\"raw\":true}");
+    try testing.expect(!read.failed);
+    try testing.expectEqualStrings("export const item = 1;\n", read.text);
+    try fixture.put("project/.ymir/roots.json", "{\"roots\":{\"here\":\".\"}}");
+    const list = fixture.call(.ls, "{\"path\":\":\"}");
+    try testing.expect(!list.failed);
+    try testing.expectEqualStrings(
+        "roots[1] (read-only; NAME:path in read, grep, find, ls and scout):\n" ++
+            "here: . (config: .ymir/roots.json)\n",
+        list.text,
+    );
 }
 
 test "library roots: refusals name the rule and a file problem shows once" {
@@ -214,8 +301,14 @@ test "library roots: refusals name the rule and a file problem shows once" {
     try fixture.put("project/main.txt", "main\n");
     const unknown = fixture.call(.read, "{\"path\":\"nope:a.txt\"}");
     try testing.expect(unknown.failed);
-    try has(unknown.text, "no library root \"nope\" here");
-    try has(unknown.text, "lib: ");
+    const lib_path = try fixture.path("lib");
+    const missing = try fixture.arena().print(
+        "nope:a.txt: no library root \"nope\" here. " ++
+            "roots[1] (read-only; NAME:path in read, grep, find, ls and scout):\n" ++
+            "lib: {s} (config: .ymir/roots.json)\n",
+        .{lib_path},
+    );
+    try testing.expectEqualStrings(missing, unknown.text);
     const write = fixture.call(.write, "{\"path\":\"lib:b.txt\",\"content\":\"x\"}");
     try testing.expect(write.failed);
     try has(write.text, "read-only");
@@ -227,9 +320,15 @@ test "library roots: refusals name the rule and a file problem shows once" {
         "\"newText\":\"beta\"}");
     try testing.expect(edit.failed);
     try has(edit.text, "read-only");
+    const kept = try fixture.tmp.dir.readFileAlloc(testing.io, "lib/a.txt", fixture.arena(), .limited(16));
+    try testing.expectEqualStrings("alpha\n", kept);
     const lexical = fixture.call(.read, "{\"path\":\"lib:../project/main.txt\"}");
     try testing.expect(lexical.failed);
-    try has(lexical.text, "leaves the library root lib:");
+    try testing.expectEqualStrings(
+        "lib:../project/main.txt leaves the library root lib: " ++
+            "(.. or a symlink); a path under a root stays inside it",
+        lexical.text,
+    );
     if (@import("builtin").os.tag != .windows) {
         try fixture.tmp.dir.symLink(testing.io, "../project", "lib/out", .{ .is_directory = true });
         const escaped = fixture.call(.read, "{\"path\":\"lib:out/main.txt\"}");
@@ -242,8 +341,12 @@ test "library roots: refusals name the rule and a file problem shows once" {
     fixture.harness.library_roots.scope = .{ .context = &fixture, .check = deny };
     const list = fixture.call(.ls, "{\"path\":\":\"}");
     try testing.expect(!list.failed);
-    try has(list.text, "lib: ");
-    try has(list.text, "unavailable: reads it (test lock)");
+    const unavailable = try fixture.arena().print(
+        "roots[1] (read-only; NAME:path in read, grep, find, ls and scout):\n" ++
+            "lib: {s} (config: .ymir/roots.json) unavailable: reads it (test lock)\n",
+        .{lib_path},
+    );
+    try testing.expectEqualStrings(unavailable, list.text);
     const denied = fixture.call(.read, "{\"path\":\"lib:a.txt\"}");
     try testing.expect(denied.failed);
     try has(denied.text, "Blocked by a hard lock: reads it (test lock)");
@@ -252,6 +355,15 @@ test "library roots: refusals name the rule and a file problem shows once" {
         "project/.ymir/roots.json",
         "{\"roots\":{\"lib\":\"../lib\",\"xx\":{\"sub\":1}}}",
     );
+    if (@import("builtin").os.tag != .windows) {
+        try fixture.put("project/lib:literal.txt", "literal\n");
+        const literal = fixture.call(.read, "{\"path\":\"lib:literal.txt\",\"raw\":true}");
+        try testing.expect(!literal.failed);
+        try testing.expectEqualStrings("literal\n", literal.text);
+    }
+    const escape = fixture.call(.read, "{\"path\":\"lib:../project/main.txt\"}");
+    try testing.expect(escape.failed);
+    try testing.expectEqualStrings(lexical.text, escape.text);
     const problem = fixture.call(.read, "{\"path\":\"lib:a.txt\"}");
     try testing.expect(!problem.failed);
     try has(problem.text, "roots file problem: .ymir/roots.json: field roots.xx.sub");

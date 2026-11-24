@@ -261,6 +261,63 @@ test "sandbox macos: hidden paths, deny rules and git hooks" {
     try testing.expect(git_file.end.success());
 }
 
+test "sandbox macos: library roots protection keeps files readable but unchanged" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const dir = fixture.tmp.dir;
+    try dir.createDirPath(io, "root/.ymir");
+    try dir.createDirPath(io, "root/config");
+    try dir.createDirPath(io, "home/.ymir");
+    const files = [_][]const u8{
+        "root/config/project", "root/config/user", "home/.ymir/roots.json",
+    };
+    for (files) |file| try dir.writeFile(io, .{ .sub_path = file, .data = "original" });
+    try dir.symLink(io, "../relay", "root/.ymir/roots.json", .{});
+    try dir.symLink(io, "config/project", "root/relay", .{});
+    const profile = try profile_module.build(arena, io, .{
+        .write = &.{fixture.base},
+        .home = fixture.home,
+        .read_only_files = &.{
+            try std.fs.path.join(arena, &.{ fixture.root, ".ymir/roots.json" }),
+            try std.fs.path.join(arena, &.{ fixture.root, "config/user" }),
+            try std.fs.path.join(arena, &.{ fixture.home, ".ymir/roots.json" }),
+            try std.fs.path.join(arena, &.{ fixture.root, "not-yet/roots.json" }),
+        },
+        .net = .{ .mode = .off },
+    });
+    const writes = [_][]const u8{
+        "printf changed > .ymir/roots.json",
+        "printf changed > config/project",
+        "printf changed > config/user",
+        "printf changed > \"$HOME/.ymir/roots.json\"",
+        "rm .ymir/roots.json",
+        "rm relay",
+        "mv .ymir moved",
+        "mv config moved",
+        "mv \"$HOME\" moved",
+        "ln -s config not-yet",
+    };
+    for (writes) |command| {
+        var output = try fixture.bash(&profile, command);
+        defer output.deinit(testing.allocator);
+        try testing.expect(!output.end.success());
+        for (files) |file| {
+            const bytes = try dir.readFileAlloc(io, file, arena, .limited(32));
+            try testing.expectEqualStrings("original", bytes);
+        }
+        try testing.expect(!fixture.exists("root/moved"));
+        try testing.expect(!fixture.exists("root/not-yet"));
+    }
+    var read = try fixture.bash(&profile, "cat .ymir/roots.json; touch ordinary.txt");
+    defer read.deinit(testing.allocator);
+    try testing.expect(read.end.success());
+    try testing.expectEqualStrings("original", read.stdout);
+    try testing.expect(fixture.exists("root/ordinary.txt"));
+}
+
 /// Serves `count` HTTP requests with `ok`.
 fn http_serve(server: *Io.net.Server, io: Io, count: u32) void {
     for (0..count) |_| {

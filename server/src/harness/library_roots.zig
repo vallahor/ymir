@@ -31,6 +31,9 @@ pub const Root = struct {
     path: []const u8,
     source: Source,
     from: []const u8 = "",
+    env: []const u8 = "",
+    command: []const u8 = "",
+    sub: []const u8 = "",
 };
 
 pub const Options = struct {
@@ -38,6 +41,8 @@ pub const Options = struct {
     cwd: []const u8,
     home: []const u8 = "",
     env: []const []const u8 = &.{},
+    /// The canonical user file protected by the session sandbox. Null for standalone tools.
+    command_file: ?[]const u8 = null,
 };
 
 const Stamp = struct { path: []const u8 = "", size: u64 = 0, mtime: i96 = 0 };
@@ -55,6 +60,7 @@ trusted: bool = true,
 stamps: ?[2]Stamp = null,
 data: Data = .{},
 reported: bool = false,
+revision: u64 = 0,
 learned: [ROOTS_MAX]struct { data: [PATH_BYTES_MAX]u8, len: u16 } = undefined,
 learned_count: u8 = 0,
 scope: ?ReadScope = null,
@@ -133,6 +139,7 @@ pub const Snapshot = struct {
     list: []const Root,
     scope: ?ReadScope,
     problems: []const u8,
+    revision: u64,
 
     pub const Found = union(enum) {
         plain,
@@ -175,6 +182,63 @@ pub const Snapshot = struct {
         return .{ .unknown = parts.name };
     }
 
+    pub fn bash_path(
+        state: Snapshot,
+        arena: Allocator,
+        word: []const u8,
+    ) Allocator.Error![]const u8 {
+        if (word.len == 0 or word.len > PATH_BYTES_MAX) return "";
+        if (word[0] == '$' or word[0] == '`') {
+            for (state.list) |root| {
+                if (try expansion_tail(arena, root, word)) |tail| {
+                    return state.hint_path(arena, root, tail);
+                }
+            }
+            return "";
+        }
+        if (!std.fs.path.isAbsolute(word) and !std.mem.startsWith(u8, word, "~/")) return "";
+        const options = state.options;
+        const full = try paths.tool_path(arena, options.cwd, options.home, word);
+        if (try state.absolute_hint(arena, full)) |logical| return logical;
+        const canonical = paths.real_path(arena, options.io, full) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+        return (try state.absolute_hint(arena, canonical)) orelse "";
+    }
+
+    fn absolute_hint(
+        state: Snapshot,
+        arena: Allocator,
+        full: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        var best: ?Root = null;
+        for (state.list) |root| {
+            if (relative(root.path, full) == null) continue;
+            if (best == null or root.path.len > best.?.path.len) best = root;
+        }
+        const root = best orelse return null;
+        return try state.hint_path(arena, root, relative(root.path, full).?);
+    }
+
+    fn hint_path(
+        state: Snapshot,
+        arena: Allocator,
+        root: Root,
+        suffix: []const u8,
+    ) Allocator.Error![]const u8 {
+        const tail = std.mem.trimEnd(u8, suffix, "/\\");
+        const normalized = try std.mem.replaceOwned(u8, arena, tail, "\\", "/");
+        const logical = try arena.print("{s}:{s}", .{ root.name, normalized });
+        const answer = try state.resolve(arena, logical);
+        if (answer != .path) return "";
+        if (state.scope) |scope| {
+            const reason = try scope.check(scope.context, arena, answer.path.full);
+            if (reason.len > 0) return "";
+        }
+        return logical;
+    }
+
     pub fn listing(state: Snapshot, arena: Allocator) Allocator.Error![]const u8 {
         return std.mem.concat(arena, u8, &.{ state.problems, try state.list_roots(arena) });
     }
@@ -187,7 +251,8 @@ pub const Snapshot = struct {
             state.list.len,
         }) catch return error.OutOfMemory;
         for (state.list) |root| {
-            const shown = relative(state.options.cwd, root.path) orelse root.path;
+            const path = relative(state.options.cwd, root.path) orelse root.path;
+            const shown = if (path.len == 0) "." else path;
             const source = switch (root.source) {
                 .config => "config",
                 .builtin => "built-in",
@@ -209,6 +274,22 @@ pub const Snapshot = struct {
         return out.written();
     }
 };
+
+fn expansion_tail(arena: Allocator, root: Root, word: []const u8) Allocator.Error!?[]const u8 {
+    const prefixes = [_][]const u8{
+        if (root.env.len == 0) "" else try arena.print("${{{s}}}", .{root.env}),
+        if (root.env.len == 0) "" else try arena.print("${s}", .{root.env}),
+        if (root.command.len == 0) "" else try arena.print("$({s})", .{root.command}),
+        if (root.command.len == 0) "" else try arena.print("`{s}`", .{root.command}),
+    };
+    for (prefixes) |prefix| {
+        if (prefix.len == 0) continue;
+        const rest = relative(prefix, word) orelse continue;
+        if (root.sub.len == 0) return rest;
+        if (relative(root.sub, rest)) |tail| return tail;
+    }
+    return null;
+}
 
 pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot {
     const io = roots.options.io;
@@ -240,6 +321,7 @@ pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot
         roots.stamps = stored;
         roots.data = data;
         roots.reported = false;
+        roots.revision +%= 1;
     }
     var data: Data = .{};
     for (roots.data.roots.items) |root| try data.roots.append(arena, .{
@@ -247,6 +329,9 @@ pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot
         .path = try arena.dupe(u8, root.path),
         .source = root.source,
         .from = try arena.dupe(u8, root.from),
+        .env = try arena.dupe(u8, root.env),
+        .command = try arena.dupe(u8, root.command),
+        .sub = try arena.dupe(u8, root.sub),
     });
     for (roots.learned[0..roots.learned_count]) |*item| {
         const path = try arena.dupe(u8, item.data[0..item.len]);
@@ -257,13 +342,22 @@ pub fn snapshot(roots: *LibraryRoots, arena: Allocator) Allocator.Error!Snapshot
         u8,
         roots.data.problems.items,
     );
-    roots.reported = true;
     return .{
+        .revision = roots.revision,
         .options = options,
         .list = data.roots.items,
         .scope = roots.scope,
         .problems = problems,
     };
+}
+
+fn take_problems(roots: *LibraryRoots, state: Snapshot) []const u8 {
+    const io = roots.options.io;
+    roots.mutex.lockUncancelable(io);
+    defer roots.mutex.unlock(io);
+    if (roots.reported or roots.revision != state.revision) return "";
+    roots.reported = true;
+    return state.problems;
 }
 
 fn stamp(io: Io, path: []const u8) Stamp {
@@ -297,6 +391,48 @@ const Entry = struct {
     }
 };
 
+const PYTHON_MARKERS: []const []const u8 = &.{
+    "pyproject.toml", "setup.py", "requirements.txt", "*.py",
+};
+const BUILTINS: []const struct { name: []const u8, entry: Entry } = &.{
+    .{ .name = "go", .entry = .{
+        .markers = &.{"go.mod"},
+        .command = &.{ "go", "env", "GOROOT" },
+        .sub = "src",
+    } },
+    .{ .name = "gomod", .entry = .{
+        .markers = &.{"go.mod"},
+        .env = "GOMODCACHE",
+        .command = &.{ "go", "env", "GOMODCACHE" },
+    } },
+    .{ .name = "rust", .entry = .{
+        .markers = &.{"Cargo.toml"},
+        .command = &.{ "rustc", "--print", "sysroot" },
+        .sub = "lib/rustlib/src/rust/library",
+    } },
+    .{ .name = "cargo", .entry = .{
+        .markers = &.{"Cargo.toml"},
+        .path = "~/.cargo/registry/src",
+    } },
+    .{
+        .name = "python",
+        .entry = .{
+            .markers = PYTHON_MARKERS,
+            .command = &.{
+                // Do not import Python modules from the workspace or user environment.
+                "python3", "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['stdlib'])",
+            },
+        },
+    },
+    .{ .name = "site", .entry = .{
+        .markers = PYTHON_MARKERS,
+        .glob = &.{
+            ".venv/lib/*/site-packages", ".venv/Lib/site-packages", "venv/lib/*/site-packages",
+        },
+    } },
+    .{ .name = "node", .entry = .{ .markers = &.{"package.json"}, .path = "node_modules" } },
+};
+
 fn discover(
     arena: Allocator,
     options: Options,
@@ -304,21 +440,14 @@ fn discover(
     data: *Data,
 ) Allocator.Error!void {
     var entries: Entries = .empty;
-    try entries.put(arena, "site", .{
-        .markers = &.{ "pyproject.toml", "setup.py", "requirements.txt", "*.py" },
-        .glob = &.{
-            ".venv/lib/*/site-packages",
-            ".venv/Lib/site-packages",
-            "venv/lib/*/site-packages",
-        },
-    });
+    for (BUILTINS) |item| try entries.put(arena, item.name, item.entry);
     for (stamps, 0..) |item, index| {
         if (item.path.len == 0) continue;
-        const bytes = read_small(arena, options.io, item.path) catch |err| switch (err) {
+        const config = read_config(arena, options, item.path, index == 0) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Unreadable => continue,
         };
-        try load(arena, options, data, &entries, item.path, bytes, index == 0);
+        try load(arena, options, data, &entries, item.path, config.bytes, config.commands);
     }
     const names = try arena.dupe([]const u8, entries.keys());
     std.mem.sort([]const u8, names, {}, less);
@@ -328,7 +457,14 @@ fn discover(
             if ((entry.from.len == 0) != (source == .builtin)) continue;
             if (entry.enabled == false or !try marked(arena, options, entry.markers)) continue;
             const dir = try entry_dir(arena, options, entry) orelse continue;
+            const before = data.roots.items.len;
             try add(arena, data, name, dir, source, entry.from);
+            if (data.roots.items.len > before) {
+                const root = &data.roots.items[before];
+                root.env = entry.env;
+                root.command = try std.mem.join(arena, " ", entry.command);
+                root.sub = entry.sub;
+            }
         }
     }
     try build_files(arena, options, data);
@@ -343,6 +479,90 @@ fn read_small(arena: Allocator, io: Io, path: []const u8) ReadError![]const u8 {
             error.OutOfMemory => error.OutOfMemory,
             else => error.Unreadable,
         };
+}
+
+const Config = struct { bytes: []const u8, commands: bool };
+
+fn read_config(
+    arena: Allocator,
+    options: Options,
+    path: []const u8,
+    user: bool,
+) ReadError!Config {
+    const io = options.io;
+    const target = paths.real_path(arena, io, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Unreadable,
+    };
+    const parent = std.fs.path.dirname(target) orelse return error.Unreadable;
+    const dir = confine.open_absolute_dir(io, parent) catch return error.Unreadable;
+    defer dir.close(io);
+    const file = confine.open_regular(io, dir, std.fs.path.basename(target)) catch
+        return error.Unreadable;
+    defer file.close(io);
+    return read_open_config(arena, options, file, path, target, user);
+}
+
+fn read_open_config(
+    arena: Allocator,
+    options: Options,
+    file: Io.File,
+    path: []const u8,
+    target: []const u8,
+    user: bool,
+) ReadError!Config {
+    const io = options.io;
+    const stat = file.stat(io) catch return error.Unreadable;
+    if (stat.size > FILE_BYTES_MAX) return error.Unreadable;
+    var reader_buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &reader_buffer);
+    const bytes = reader.interface.allocRemaining(arena, .limited(FILE_BYTES_MAX)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unreadable,
+        };
+    const after = file.stat(io) catch return error.Unreadable;
+    // The file handle fixes the volume. Compare its inode and metadata before and after read.
+    const stable = after.inode == stat.inode and after.nlink == 1 and stat.nlink == 1 and
+        after.ctime.nanoseconds == stat.ctime.nanoseconds and
+        after.mtime.nanoseconds == stat.mtime.nanoseconds and after.size == stat.size;
+    return .{
+        .bytes = bytes,
+        .commands = user and stable and try command_file_at(arena, options, file, path, target),
+    };
+}
+
+fn command_file_at(
+    arena: Allocator,
+    options: Options,
+    file: Io.File,
+    path: []const u8,
+    target: []const u8,
+) Allocator.Error!bool {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const size = file.realPath(options.io, &buffer) catch return false;
+    const actual = paths.display_path(arena, paths.Os.native, buffer[0..size]) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+    if (!paths.equal(.native, actual, target)) return false;
+    if (!paths.equal(.native, path, target)) {
+        const current = paths.real_path(arena, options.io, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return false,
+        };
+        if (!paths.equal(.native, actual, current)) return false;
+    }
+    if (paths.is_inside(.native, actual, options.cwd)) return false;
+    if (options.command_file) |protected| {
+        if (!paths.equal(.native, actual, protected)) return false;
+    }
+    const cwd = paths.real_path(arena, options.io, options.cwd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return !paths.is_inside(.native, actual, cwd);
 }
 
 fn less(_: void, a: []const u8, b: []const u8) bool {
@@ -368,7 +588,7 @@ fn load(
     entries: *Entries,
     file: []const u8,
     bytes: []const u8,
-    user: bool,
+    commands: bool,
 ) Allocator.Error!void {
     const shown = relative(options.cwd, file) orelse file;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{
@@ -395,15 +615,6 @@ fn load(
         return problem(arena, data, shown, "field roots: not an object of NAME: entry");
     const names = try arena.dupe([]const u8, object.object.keys());
     std.mem.sort([]const u8, names, {}, less);
-    const real = paths.real_path(arena, options.io, file) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => "",
-    };
-    const cwd = paths.real_path(arena, options.io, options.cwd) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => "",
-    };
-    const commands = user and real.len != 0 and cwd.len != 0 and relative(cwd, real) == null;
     for (names[0..@min(names.len, ENTRIES_MAX)]) |name| {
         const decoded = try decode(arena, data, shown, name, object.object.get(name).?, commands);
         const next = decoded orelse continue;
@@ -645,12 +856,13 @@ fn directory_entries(
     arena: Allocator,
     io: Io,
     path: []const u8,
+    limit: usize,
 ) Allocator.Error![]const DirectoryEntry {
     var folder = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return &.{};
     defer folder.close(io);
     var iterator = folder.iterate();
     var list: std.ArrayList(DirectoryEntry) = .empty;
-    for (0..DIRECTORY_ENTRIES_MAX) |_| {
+    for (0..@min(limit, DIRECTORY_ENTRIES_MAX)) |_| {
         const entry = (iterator.next(io) catch break) orelse break;
         try list.append(arena, .{ .name = try arena.dupe(u8, entry.name), .kind = entry.kind });
     }
@@ -664,7 +876,7 @@ fn directory_entries(
 
 fn marked(arena: Allocator, options: Options, markers: []const []const u8) Allocator.Error!bool {
     if (markers.len == 0) return true;
-    const top = try directory_entries(arena, options.io, options.cwd);
+    const top = try directory_entries(arena, options.io, options.cwd, DIRECTORY_ENTRIES_MAX);
     var checked: usize = top.len;
     for (top) |entry| {
         for (markers) |pattern| if (glob_match(pattern, entry.name)) return true;
@@ -675,10 +887,14 @@ fn marked(arena: Allocator, options: Options, markers: []const []const u8) Alloc
         const path = try std.fs.path.join(arena, &.{ options.cwd, entry.name });
         var scratch: std.heap.ArenaAllocator = .init(arena);
         defer scratch.deinit();
-        const children = try directory_entries(scratch.allocator(), options.io, path);
-        const count = @min(children.len, DIRECTORY_ENTRIES_MAX - checked);
-        checked += count;
-        for (children[0..count]) |child| {
+        const children = try directory_entries(
+            scratch.allocator(),
+            options.io,
+            path,
+            DIRECTORY_ENTRIES_MAX - checked,
+        );
+        checked += children.len;
+        for (children) |child| {
             for (markers) |pattern| if (glob_match(pattern, child.name)) return true;
         }
     }
@@ -695,6 +911,7 @@ fn glob_directory(
     const full = try paths.tool_path(arena, options.cwd, options.home, glob);
     var current = GlobStep{ .path = "", .at = 0 };
     var pending: std.ArrayList(GlobStep) = .empty;
+    var budget: usize = DIRECTORY_ENTRIES_MAX;
     for (0..DIRECTORY_ENTRIES_MAX) |_| {
         const meta = std.mem.findAny(u8, full[current.at..], "*?[") orelse {
             const path = try std.mem.concat(arena, u8, &.{ current.path, full[current.at..] });
@@ -709,7 +926,11 @@ fn glob_directory(
             current.at;
         const end = std.mem.findScalarPos(u8, full, at, std.fs.path.sep) orelse full.len;
         const parent = try std.mem.concat(arena, u8, &.{ current.path, full[current.at..start] });
-        const children = try directory_entries(arena, options.io, parent);
+        if (budget == 0) break;
+        var scratch: std.heap.ArenaAllocator = .init(arena);
+        defer scratch.deinit();
+        const children = try directory_entries(scratch.allocator(), options.io, parent, budget);
+        budget -= children.len;
         var index = children.len;
         while (index > 0 and pending.items.len < DIRECTORY_ENTRIES_MAX) {
             index -= 1;
@@ -798,7 +1019,7 @@ fn external(options: Options, path: []const u8) bool {
 }
 
 fn build_files(arena: Allocator, options: Options, data: *Data) Allocator.Error!void {
-    const files = try directory_entries(arena, options.io, options.cwd);
+    const files = try directory_entries(arena, options.io, options.cwd, DIRECTORY_ENTRIES_MAX);
     var count: u32 = 0;
     for (files) |file| {
         if (file.kind != .file) continue;
@@ -930,11 +1151,17 @@ pub const Dispatch = struct {
         result: catalog.Result,
     ) Allocator.Error!catalog.Result {
         if (dispatch.used.items.len == 0) return result;
+        const overflow: catalog.Result = .{
+            .text = "scout packet exceeds output bound; narrow queries",
+            .failed = true,
+        };
         var shaped = result;
-        shaped.text = try shape(arena, cwd, result.text, dispatch.used.items);
-
-        shaped.details_json = try shape(arena, cwd, result.details_json, dispatch.used.items);
-        shaped.nav = try shape(arena, cwd, result.nav, dispatch.used.items);
+        shaped.text = (try shape(arena, cwd, result.text, dispatch.used.items)) orelse
+            return dispatch.with_problems(arena, overflow);
+        shaped.details_json = (try shape(arena, cwd, result.details_json, dispatch.used.items)) orelse
+            return dispatch.with_problems(arena, overflow);
+        shaped.nav = (try shape(arena, cwd, result.nav, dispatch.used.items)) orelse
+            return dispatch.with_problems(arena, overflow);
         return dispatch.with_problems(arena, shaped);
     }
 
@@ -964,7 +1191,8 @@ pub fn prepare(
     const many = object.getPtr("paths");
     if (use == .list) if (path) |value| {
         if (value.* == .string and eql(std.mem.trim(u8, value.string, " \t\r\n"), ":")) {
-            const state = try roots.snapshot(arena);
+            var state = try roots.snapshot(arena);
+            state.problems = roots.take_problems(state);
             dispatch.result = .{ .text = try state.listing(arena) };
             return dispatch;
         }
@@ -984,9 +1212,12 @@ pub fn prepare(
     if (values.items.len == 0) return dispatch;
     const state = try roots.snapshot(arena);
     dispatch.scope = state.scope;
-    dispatch.problems = state.problems;
     for (values.items) |value| {
-        if (try translate(arena, state, &dispatch.used, value, use)) |reason| {
+        const resolved = try state.resolve(arena, value.string);
+        if (resolved == .unknown or (resolved == .path and use != .write)) {
+            if (dispatch.problems.len == 0) dispatch.problems = roots.take_problems(state);
+        }
+        if (try translate(arena, state, &dispatch.used, value, use, resolved)) |reason| {
             dispatch.result = try dispatch.with_problems(arena, .{
                 .text = reason,
                 .failed = true,
@@ -1008,9 +1239,10 @@ fn translate(
     used: *std.ArrayList(Root),
     value: *std.json.Value,
     use: Use,
+    resolved: Snapshot.Found,
 ) Allocator.Error!?[]const u8 {
     const raw = value.string;
-    switch (try state.resolve(arena, raw)) {
+    switch (resolved) {
         .plain => {},
         .unknown => |name| return try arena.print("{s}: no library root {q} here. {s}", .{
             raw, name, try state.list_roots(arena),
@@ -1022,11 +1254,11 @@ fn translate(
                 "which is read-only: write and edit change project files only", .{
                 raw, found.root.name,
             });
-            if (state.scope) |scope| {
+            if (use == .scout) if (state.scope) |scope| {
                 const reason = try scope.check(scope.context, arena, found.full);
                 if (reason.len > 0)
                     return try arena.print("Blocked by a hard lock: {s}", .{reason});
-            }
+            };
             value.* = .{ .string = found.full };
             for (used.items) |root| if (eql(root.name, found.root.name)) return null;
             try used.append(arena, found.root);
@@ -1040,8 +1272,9 @@ fn shape(
     cwd: []const u8,
     text: []const u8,
     used: []const Root,
-) Allocator.Error![]const u8 {
-    if (text.len == 0 or text.len > TEXT_BYTES_MAX) return text;
+) Allocator.Error!?[]const u8 {
+    if (text.len > TEXT_BYTES_MAX) return null;
+    if (text.len == 0) return text;
     var result = text;
     for (used) |root| {
         const alias = try std.mem.concat(arena, u8, &.{ root.name, ":" });
@@ -1054,16 +1287,74 @@ fn shape(
             }
             for ([_][]const u8{ "/", "\\", "\"" }) |suffix| {
                 const from = try std.mem.concat(arena, u8, &.{ prefix, suffix });
-                if (std.mem.find(u8, result, from) == null) continue;
+                const matches = std.mem.count(u8, result, from);
+                if (matches == 0) continue;
                 const to = if (suffix[0] == '"') try std.mem.concat(
                     arena,
                     u8,
                     &.{ alias, suffix },
                 ) else alias;
-                if (result.len > TEXT_BYTES_MAX) break;
+                const growth = to.len -| from.len;
+                if (growth != 0 and matches > @divFloor(TEXT_BYTES_MAX - result.len, growth))
+                    return null;
                 result = try std.mem.replaceOwned(u8, arena, result, from, to);
             }
         }
     }
     return result;
+}
+
+test "library roots: a changed configuration link cannot authorize the opened bytes" {
+    if (confine.NATIVE == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    try tmp.dir.createDirPath(io, "project");
+    const payload = "{\"roots\":{\"mine\":{\"command\":[\"/usr/bin/touch\",\"effect\"]}}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/untrusted", .data = payload });
+    try tmp.dir.writeFile(io, .{ .sub_path = "user", .data = "{}" });
+    try tmp.dir.symLink(io, "project/untrusted", "roots", .{});
+    const path = try std.fs.path.join(arena, &.{ base, "roots" });
+    const target = try paths.real_path(arena, io, path);
+    const file = try confine.open_file(io, tmp.dir, "project/untrusted");
+    defer file.close(io);
+    // The alias now names a trusted file, but the opened bytes still belong to the project.
+    try tmp.dir.deleteFile(io, "roots");
+    try tmp.dir.symLink(io, "user", "roots", .{});
+    const options: Options = .{ .io = io, .cwd = project };
+    const config = try read_open_config(arena, options, file, path, target, true);
+    try testing.expectEqualStrings(payload, config.bytes);
+    try testing.expect(!config.commands);
+    var data: Data = .{};
+    var entries: Entries = .empty;
+    try load(arena, options, &data, &entries, path, config.bytes, config.commands);
+    try testing.expect(entries.get("mine") == null);
+    try testing.expectEqual(@as(usize, 1), data.problems.items.len);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "project/effect", .{}));
+}
+
+test "library roots: Scout refuses a packet that would grow past its output bound" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var dispatch: Dispatch = .{ .request = .null };
+    try dispatch.used.append(arena, .{
+        .name = "long_name",
+        .path = "/x",
+        .source = .config,
+    });
+    const input = try arena.alloc(u8, TEXT_BYTES_MAX - 2);
+    @memset(input, 'z');
+    @memcpy(input[0..3], "/x/");
+    const result = try dispatch.show(arena, "/project", .{ .text = input });
+    try testing.expect(result.failed);
+    try testing.expectEqualStrings("scout packet exceeds output bound; narrow queries", result.text);
+    try testing.expectEqualStrings("", result.details_json);
 }

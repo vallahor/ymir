@@ -23,6 +23,7 @@ const Ignore = @import("../search/ignore.zig");
 const fff = @import("../search/fff.zig");
 const rank = @import("../search/rank.zig");
 const confine = @import("../search/confine.zig");
+const platform_paths = @import("../platform/paths.zig");
 const LibraryRoots = @import("library_roots.zig");
 pub const Stop = @import("../search/stop.zig");
 
@@ -91,6 +92,7 @@ pub const Context = struct {
     /// finder's guesses. It must be safe to call from several threads.
     finder: ?Finder = null,
     library_root: ?[]const u8 = null,
+    library_handle: ?Io.Dir = null,
     library_name: []const u8 = "",
     library_scope: ?LibraryRoots.ReadScope = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
@@ -435,14 +437,18 @@ fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8)
         return error.AccessDenied;
 }
 
-fn open_base(io: Io, path: []const u8) LoadError!Io.Dir {
-    if (@import("builtin").os.tag == .windows) {
-        return Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
-    }
-    var top = try Io.Dir.cwd().openDir(io, "/", .{});
-    defer top.close(io);
-    return confine.open_dir(io, top, std.mem.trimStart(u8, path, "/")) catch |err|
-        return confine_error(err);
+fn checked_path(
+    arena: std.mem.Allocator,
+    actual: []const u8,
+    expected: []const u8,
+) LoadError!void {
+    const normalized = platform_paths.display_path(arena, .native, actual) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.AccessDenied,
+        };
+    defer arena.free(normalized);
+    if (!std.mem.eql(u8, expected, normalized)) return error.AccessDenied;
 }
 
 fn confine_error(err: confine.OpenError) LoadError {
@@ -461,11 +467,16 @@ fn open_read(
     const root = context.library_root orelse return Io.Dir.cwd().openFile(context.io, full, .{});
     const rel = LibraryRoots.relative(root, full) orelse return error.AccessDenied;
     try admitted(arena, context, full);
-    var base = try open_base(context.io, root);
-    defer base.close(context.io);
+    const base = context.library_handle orelse return error.AccessDenied;
     const opened = confine.open_entry(context.io, base, rel) catch |err| return confine_error(err);
     return switch (opened) {
-        .file => |file| file,
+        .file => |file| blk: {
+            errdefer file.close(context.io);
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const size = file.realPath(context.io, &buffer) catch return error.AccessDenied;
+            try checked_path(arena, buffer[0..size], full);
+            break :blk file;
+        },
         .folder => |folder| blk: {
             folder.close(context.io);
             break :blk error.IsDir;
@@ -484,9 +495,13 @@ pub fn open_folder(
     });
     const rel = LibraryRoots.relative(root, full) orelse return error.AccessDenied;
     try admitted(arena, context, full);
-    var base = try open_base(io, root);
-    defer base.close(io);
-    return confine.open_dir(io, base, rel) catch |err| return confine_error(err);
+    const base = context.library_handle orelse return error.AccessDenied;
+    const dir = confine.open_dir(io, base, rel) catch |err| return confine_error(err);
+    errdefer dir.close(io);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const size = dir.realPath(io, &buffer) catch return error.AccessDenied;
+    try checked_path(arena, buffer[0..size], full);
+    return dir;
 }
 
 /// A NUL in the first bytes.
@@ -2071,7 +2086,12 @@ pub fn ls(
     var entries: std.ArrayList(model_text.Entry) = .empty;
     var total: u64 = 0;
     var iterator = dir.iterate();
-    while (iterator.next(context.io) catch |err| walk_end(err)) |entry| {
+    const scan_limit: u64 = if (context.library_root != null)
+        WALK_FILES_MAX
+    else
+        std.math.maxInt(u64);
+    while (total < scan_limit) {
+        const entry = (iterator.next(context.io) catch |err| walk_end(err)) orelse break;
         total += 1;
         if (entries.items.len >= WALK_FILES_MAX) continue;
         if (context.library_root != null) {
