@@ -3055,9 +3055,11 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
             return false;
         },
         .ask => |approval| {
+            // The gate's texts last only until its next check: keep the refusal.
+            const refused = try arena.dupe(u8, approval.refused);
             if (try native.wait_approval(approval)) return true;
             if (native.stopped()) return false;
-            slot.result = .{ .text = try arena.dupe(u8, approval.refused), .is_error = true };
+            slot.result = .{ .text = refused, .is_error = true };
             slot.refused = true;
             return false;
         },

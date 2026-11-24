@@ -1190,6 +1190,64 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.finish();
 }
 
+test "agent core: a denied ask gives the gate's mode or rule text, else the default text" {
+    const Gate = struct {
+        refused: ?[]const u8,
+        fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const refused = gate.refused orelse
+                return .{ .ask = .{ .call_id = call.id, .what = "ls" } };
+            return .{ .ask = .{ .call_id = call.id, .what = "ls", .refused = refused } };
+        }
+    };
+    const mode_text = "Blocked by ymir's ask mode (the user did not allow it).";
+    const rule_text = "Blocked: the user did not allow it (the project policy rule " ++
+        "\"ask exec ls\").";
+    // The script's tool call comes only before any tool result: the later ones are recorded.
+    const bash_ls = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+        "\"tool_calls\":[{\"index\":0,\"id\":\"c9\",\"type\":\"function\",\"function\":{\"name" ++
+        "\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null" ++
+        "}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\nda" ++
+        "ta: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "a" } },
+        .{ .recorded = bash_ls },
+        .{ .script = .{ .text = "b" } },
+        .{ .recorded = bash_ls },
+        .{ .script = .{ .text = "c" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{ .refused = mode_text };
+    h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for ([_]?[]const u8{ mode_text, rule_text, null }, [_][]const u8{ "one", "two", "three" }) |
+        refused,
+        prompt_text,
+    | {
+        gate.refused = refused;
+        try h.native.agent().prompt(.{ .text = prompt_text });
+        try pull(&h.native, &out, false);
+    }
+    const asked = "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\napproval ls\n";
+    try testing.expectEqualStrings(
+        asked ++ "result " ++ mode_text ++ "\n" ++ NO_CHANGE_GUIDE ++
+            " (error)\nstart\ndelta a\nend a\ndone\n" ++
+            asked ++ "result " ++ rule_text ++ " (error)\nstart\ndelta b\nend b\ndone\n" ++
+            asked ++ "result the user denied it (error)\nstart\ndelta c\nend c\ndone\n",
+        out.written(),
+    );
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: a direct special tool meets the gate; a refused one never runs" {
     const Gate = struct {
         count: usize = 0,
