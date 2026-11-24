@@ -151,6 +151,7 @@ pub const Instruction = struct {
 /// The per-session parts of the system text.
 pub const Parts = struct {
     cwd: []const u8,
+    project_root: []const u8 = "",
     /// YYYY-MM-DD.
     date: []const u8,
     instructions: []const Instruction = &.{},
@@ -171,8 +172,13 @@ pub const UNTRUSTED_NOTICE = "\n<workspace_trust>\nThe working tree {s} is not t
 /// instruction file once.
 pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
     assert(parts.instructions.len <= INSTRUCTIONS_MAX);
-    try w.print("\n\nWorking directory: {s}\nDate: {s}\n", .{ parts.cwd, parts.date });
-    if (parts.untrusted_root.len > 0) try w.print(UNTRUSTED_NOTICE, .{parts.untrusted_root});
+    try w.print("\n\nWorking directory: {s}", .{parts.cwd});
+    if (parts.project_root.len > 0 and !std.mem.eql(u8, parts.cwd, parts.project_root)) {
+        try w.print("\nProject root: {s} (relative paths start at the working directory)", .{
+            parts.project_root,
+        });
+    }
+    try w.print("\nDate: {s}\n", .{parts.date});
     for (parts.instructions, 0..) |instruction, index| {
         var seen = false;
         for (parts.instructions[0..index]) |earlier|
@@ -183,6 +189,7 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
             .{ instruction.path, instruction.text },
         );
     }
+    if (parts.untrusted_root.len > 0) try w.print(UNTRUSTED_NOTICE, .{parts.untrusted_root});
     try w.writeAll(parts.skills);
 }
 
@@ -191,6 +198,8 @@ pub fn write_tail(w: *Writer, parts: Parts) Writer.Error!void {
 pub fn user_digest(parts: Parts) [Sha256.digest_length]u8 {
     var hash: Sha256 = .init(.{});
     frame(&hash, parts.cwd);
+    if (parts.project_root.len > 0 and !std.mem.eql(u8, parts.cwd, parts.project_root))
+        frame(&hash, parts.project_root);
     // Framed only when set, so the digest of a trusted tree stays as it was.
     if (parts.untrusted_root.len > 0) frame(&hash, parts.untrusted_root);
     for (parts.instructions) |instruction| {

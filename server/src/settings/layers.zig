@@ -1381,7 +1381,7 @@ test "settings merge: codemode preferred" {
 test "settings merge: tools mode" {
     const gpa = testing.allocator;
     var stack = empty_stack();
-    try testing.expectEqual(ToolsMode.all, try tools_mode_of(gpa, &stack, "p/m", null));
+    try testing.expectEqual(ToolsMode.codemode, try tools_mode_of(gpa, &stack, "p/m", null));
     stack.set(.global, .{ .members = &.{
         .{ .key = "tools_mode", .value = "\"codemode\"" },
         .{ .key = "tools_mode_models", .value = "{\"zai/glm-5.3\":\"all\"}" },

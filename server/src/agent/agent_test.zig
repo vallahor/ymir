@@ -2807,8 +2807,9 @@ test "agent core: rewind: the messages since the checkpoint leave the context an
     try h.finish();
     const bodies = h.server.bodies.items;
     try testing.expectEqual(@as(usize, 4), bodies.len);
-    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") != null);
-    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") != null);
+    // Rewind still runs, but the direct calls are not in the model tool list.
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"checkpoint\"") == null);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"name\":\"rewind\"") == null);
     try testing.expect(std.mem.find(u8, bodies[2], "explore-cmd") != null);
     try testing.expect(std.mem.find(u8, bodies[3], "explore-cmd") == null);
     try testing.expect(std.mem.find(u8, bodies[3], "Checkpoint set (find the bug).") != null);

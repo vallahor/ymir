@@ -45,8 +45,22 @@ pub fn open_consent(
 /// Checks `path` and its folder, and makes `path` private (mode 0600, or the user's DACL entry
 /// only) when it is missing.
 pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
+    return check_private(path, .create);
+}
+
+const Check = enum { create, existing };
+
+/// Check a consent file without creating it.
+pub fn check_existing(path: [:0]const u8) error{Unsafe}!void {
+    return check_private(path, .existing);
+}
+
+fn check_private(path: [:0]const u8, mode: Check) error{Unsafe}!void {
     const folder = std.fs.path.dirname(path) orelse ".";
-    if (IS_WINDOWS) return private_windows.check_or_create(folder, path) catch error.Unsafe;
+    if (IS_WINDOWS) {
+        if (mode == .existing) return error.Unsafe;
+        return private_windows.check_or_create(folder, path) catch error.Unsafe;
+    }
     const c = std.c;
     const uid = c.getuid();
     var folder_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -63,6 +77,7 @@ pub fn ensure_private(path: [:0]const u8) error{Unsafe}!void {
         if (file.mode & c.S.IFMT != c.S.IFREG or file.uid != uid or
             file.mode & 0o077 != 0) return error.Unsafe;
     } else {
+        if (mode == .existing) return error.Unsafe;
         const fd = c.open(
             path,
             .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },

@@ -9,6 +9,10 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 
 ## Shipped in the binaries or beside them
 
+The server builds the pinned JavaScript and TypeScript parsers and embeds their highlight
+queries. See `server/vendor/tree_sitter/` for the source pins, digests and MIT licences.
+The release includes both licences.
+
 | Package | Version or source | Where it goes | Licence | Licence file |
 | --- | --- | --- | --- | --- |
 | tree-sitter runtime | crate 0.27.1 | ymir-server | MIT | `LICENSE` of the package |
@@ -26,7 +30,7 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 | tree-sitter-d2ca8efb | tree-sitter-grammars, revision `d2ca8efb4487e156a60d5bd6db2598b872629403` in `build.zig.zon` | ymir-server | MIT | `LICENSE` of the package (Amaan Qureshi) |
 | zed-queries-d2ca8efb (highlights and outline for that grammar) | Zed extension v0.3.16 | ymir-server, embedded | MIT | `LICENSE-zed` beside the query files (Mo Nematzadeh) |
 | highlights.scm of the other built-in grammars | `queries/highlights.scm` of the grammar's package above, at its pinned version | ymir-server, embedded (server/src/syntax/grammars.zig) | the licence of its grammar package (MIT) | the licence file of the grammar package, as above |
-| highlights.scm of the downloadable grammars (tree-sitter-c, -python, -javascript, -json) | the pinned commit and sha256 of each file in `DOWNLOADS` of server/src/syntax/grammars.zig | not shipped: ymir-server downloads it into `~/.ymir/grammars/<id>/<version>/queries/` with its grammar | MIT | `LICENSE` of each tree-sitter repository |
+| Downloaded highlights (C, Python, JSON) | `DOWNLOADS` pins | Not shipped | MIT | `LICENSE` |
 | SQLite | amalgamation 3.51.0 | ymir-server on Linux and Windows (macOS uses the system library) | public domain | none: the source says the author disclaims copyright |
 | clay | pinned commit | ymir-tui, ymir (the GUI) | zlib | `LICENSE.md` of the package |
 | ghostty (the `ghostty-vt` module) | 1.4.1-dev, pinned commit | ymir-tui; ymir-server on macOS and Linux (the script library's `pty.spawn`) | MIT | `LICENSE` of the package |

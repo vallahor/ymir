@@ -1609,7 +1609,7 @@ fn close_calls(native: *Native) TurnError!void {
 
 // Requests
 
-/// The system tail after the pin: the pinned tail, then the policy and tooling blocks of
+/// The system tail after the pin: the pinned tail, then the tooling and policy blocks of
 /// the pin.
 fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
     OutOfMemory,
@@ -1621,7 +1621,7 @@ fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
     return .{ .head = pin.head, .tail = try std.mem.concat(
         arena,
         u8,
-        &.{ pin.tail, native.policy_sent.items, native.tooling.sent.items },
+        &.{ pin.tail, native.tooling.sent.items, native.policy_sent.items },
     ) };
 }
 
@@ -1644,7 +1644,6 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
     }
     var tail: Writer.Allocating = .init(arena);
     prompt.write_tail(&tail.writer, native.config.parts) catch return error.OutOfMemory;
-    // In codemode-only mode, checkpoint and rewind are only callable from the script.
     const offered = native.tools.schemas();
     const mode = native.tools_mode.load(.acquire);
     const own = schemas_for(offered, mode);
@@ -1654,11 +1653,7 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         own[0].name,
         CODEMODE_NAME,
     )) mode else .all;
-    const direct: []const types.ToolSchema = if (native.sent_tools_mode == .codemode)
-        &.{}
-    else
-        &rewind_module.SCHEMAS;
-    const schemas = try std.mem.concat(arena, types.ToolSchema, &.{ own, direct });
+    const schemas = own;
     const fresh: prompt.Prefix = .{
         .model = native.config.model,
         .user = prompt.user_digest(native.config.parts),
