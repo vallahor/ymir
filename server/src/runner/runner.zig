@@ -2874,12 +2874,14 @@ fn audit_answer(decision: protocol.ApprovalDecision) audit.Answer {
 }
 
 /// The host's reply to `request/approval`: the first client answer, with its author. An
-/// error reply cancels the request.
+/// error reply is a client that cannot answer: the request stays open, and
+/// `request/respond` or a stop still ends it.
 fn approval_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     if (runner.approval_request.items.len == 0) return;
     const id = std.fmt.parseInt(u64, message.id.json, 10) catch return;
     if (id != runner.approval_rpc) return;
-    if (message.@"error" != null or message.result.json.len == 0) {
+    if (message.@"error" != null) return;
+    if (message.result.json.len == 0) {
         _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
         return;
     }
@@ -2976,10 +2978,11 @@ fn is_ask_reply(runner: *const Runner, message: envelope.Message) bool {
     return id == runner.ask_rpc;
 }
 
-/// The host's reply to the card's `request/dialog`; an error reply cancels it.
+/// The host's reply to the card's `request/dialog`. An error reply leaves the card open,
+/// as for `request/approval`.
 fn ask_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const failed = message.@"error" != null or message.result.json.len == 0;
-    const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(
+    if (message.@"error" != null) return;
+    const answer = if (message.result.json.len == 0) AskAnswer{ .value = null } else ask_answer_of(
         arena,
         message.result.json,
     ) orelse AskAnswer{ .value = null };

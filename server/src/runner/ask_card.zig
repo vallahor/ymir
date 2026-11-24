@@ -1214,3 +1214,25 @@ test "ask card: a question that names an answered backlog item gets its answer a
     other.backlog = .{ .db = planner_db, .project = "p2" };
     try testing.expectEqualStrings(NO_CARD, (try ask_user(arena, other, args, &stop)).text);
 }
+test "secret_grant_scopes: a worker gets no card and the note to ask its supervisor" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var grant: GrantCard = .{ .gpa = testing.allocator, .io = testing.io, .card = null };
+    defer grant.deinit();
+    const note = "a worker cannot allow it: ask your supervisor (msg); its own call on the path " ++
+        "asks the user, and an Allow for this project reaches you";
+    const seam = grant.seam();
+    for (0..2) |_| {
+        const offered = try seam.offer_fn(seam.context, arena, "/h/.w", "read", "/h/.w");
+        try testing.expect(!offered.granted);
+        try testing.expectEqualStrings(note, offered.note);
+    }
+    const stop: std.atomic.Value(bool) = .init(false);
+    try testing.expectEqualStrings(
+        "ymir: /h/.w is hidden by the sandbox (only its owner can read it); " ++ note ++ ".\n",
+        try grant.line(arena, "/h/.w", "cat /h/.w", &stop),
+    );
+    // No denial is kept: the user may still allow the path through the supervisor.
+    try testing.expectEqual(0, grant.denied.items.len);
+}

@@ -320,7 +320,7 @@ test "harness bash: a known check or test command gets its block in place of the
                 try testing.expect(std.mem.find(u8, piped.text, "[exit 0") != null);
                 try testing.expect(block != null);
             },
-            .script => try testing.expect(block == null),
+            .script, .user => try testing.expect(block == null),
         }
         const other = fixture.bash_as(
             \\{"command":"PATH=$PWD:$PATH odin version; echo fine"}

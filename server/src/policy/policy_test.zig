@@ -873,3 +873,43 @@ test "policy_parse_bad_json: a text that is not JSON or not an object gives an e
         try testing.expect(policy.errors[0].len > 0);
     }
 }
+test "test_sh_split: each reference command comes first, its words in order" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const check = policy_module.check;
+    var empty = try load(&.{});
+    defer empty.deinit();
+    // The outer commands in order; the commands inside a substitution or `sh -c` follow them.
+    const Case = struct { command: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        .{
+            .command = "{\"command\":\"echo $(sudo x) && rm -rf / 2>/dev/null\"}",
+            .want = &.{ "echo $(sudo x)", "rm -rf /" },
+        },
+        .{
+            .command = "{\"command\":\"sh -c \\\"sudo x\\\"; eval 'a b'\"}",
+            .want = &.{ "sh -c sudo x", "eval a b" },
+        },
+        .{ .command = "{\"command\":\"(cd x; y) | z > out\"}", .want = &.{ "cd x", "y", "z" } },
+        .{ .command = "{\"command\":\"cat <<EOF\"}", .want = &.{"cat"} },
+        .{
+            .command = "{\"command\":\"a `b c` \\\"d $(e \\\"f\\\")\\\"\"}",
+            .want = &.{"a `b c` d $(e \"f\")"},
+        },
+    };
+    for (cases) |case| {
+        const found = try check.actions_of(arena, &empty, .{
+            .tool = "bash",
+            .args = case.command,
+        }, .{});
+        var execs: std.ArrayList([]const u8) = .empty;
+        for (found.actions) |item| {
+            if (item.kind == .exec) try execs.append(arena, item.target);
+        }
+        try testing.expect(execs.items.len >= case.want.len);
+        for (case.want, execs.items[0..case.want.len]) |want, got| {
+            try testing.expectEqualStrings(want, got);
+        }
+    }
+}

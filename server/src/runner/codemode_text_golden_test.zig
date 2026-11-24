@@ -718,6 +718,49 @@ test "codemode receiver: a script reads a job's id, state, exit and tail, a fail
     }
 }
 
+test "write_edit_string_validation: a wrong write or edit argument names its field" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"victim.txt":"preserve sentinel"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\local function e(f, a) local ok, err = pcall(f, a); assert(not ok); text(err) end
+        \\e(tools.write, {path='victim.txt', content=17})
+        \\e(tools.write, {path='new.txt', content=false})
+        \\e(tools.edit, {path='victim.txt', oldText='preserve sentinel', newText=json.null})
+        \\e(tools.edit, {path='victim.txt', edits={{oldText='preserve', newText='changed'},
+        \\  {oldText='sentinel', newText={}}}})
+        \\e(tools.edit, {path='victim.txt', edits={}})
+        \\e(tools.edit, {path='victim.txt', edits='x'})
+        \\e(tools.edit, {path='victim.txt', edits={'x'}})
+        \\e(tools.write, {path='a\0b', content='x'})
+        \\tools.edit{path='victim.txt', edits={{oldText='preserve', newText='kept'}},
+        \\  oldText='sentinel', newText='lost'}
+        \\text(read_all('victim.txt'))
+        \\tools.edit{path='victim.txt', oldText='kept sentinel', newText=''}
+        \\tools.write{path='empty.txt', content=''}
+        \\text('[' .. read_all('victim.txt') .. read_all('empty.txt') .. ']')
+    , "/usr/bin:/bin");
+    errdefer std.debug.print("{s}\n", .{got.text});
+    const nothing = " Nothing from this call was written to the target file.\n";
+    const expected = "invalid write arguments: content must be a string\n" ++
+        "invalid write arguments: content must be a string\n" ++
+        "invalid edit arguments: newText must be a string" ++ nothing ++
+        "invalid edit arguments: edit 2: newText must be a string" ++ nothing ++
+        "invalid edit arguments: no edits" ++ nothing ++
+        "invalid edit arguments: edits must be an array" ++ nothing ++
+        "invalid edit arguments: edit 1 must be an object" ++ nothing ++
+        "invalid write arguments: path must not contain NUL bytes\n" ++
+        // edits wins over a top-level oldText.
+        "kept sentinel\n" ++
+        // Empty strings are valid: both files end empty.
+        "[]\n";
+    try testing.expect(std.mem.startsWith(u8, got.text, expected));
+}
+
 test "codemode text golden: each case gives the recorded provider text and is_error" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var lines = std.mem.splitScalar(u8, GOLDEN, '\n');

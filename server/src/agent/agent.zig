@@ -3342,6 +3342,15 @@ fn result_notes(
 /// for it later. False: the call does not run yet and its result says why.
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
+    // An old ymir_* name runs nothing: the result names the tool to call.
+    if (catalog.new_name(slot.call.name)) |name| {
+        slot.result = .{ .text = try arena.print(
+            catalog.RENAMED_REFUSAL,
+            .{ slot.call.name, name, name },
+        ), .is_error = true };
+        slot.refused = true;
+        return false;
+    }
     if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
         slot.result = .{ .text = try arena.print(
             CODEMODE_ONLY_REFUSAL,

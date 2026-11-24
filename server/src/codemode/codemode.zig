@@ -27,6 +27,7 @@ const support_json = @import("../lua/support/json.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
+const harness_catalog = @import("../harness/catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
@@ -436,6 +437,9 @@ const Runner = struct {
     filed: []const u8 = "",
     /// The time the run's waits took so far (Options.script_wait_cap_ms).
     waited_ms: i64 = 0,
+    /// A wait for workers ended for mail: the script's later waits raise, so the mail is not
+    /// delayed by a wait loop.
+    wait_interrupted: bool = false,
     /// The file changes the script can undo (mark, revert).
     revert: Revert,
     /// The change of the last call when it was an edit or write; null: another call.
@@ -1581,6 +1585,15 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
     assert(t.kind == .table);
     if (k.kind != .string) return lib.ret1(ev, NIL);
     const name = value.as_str(&ev.o, k);
+    // tools.ymir_plan: a function that raises the refusal with the new name.
+    const old = name_check.unprefixed(name) orelse name;
+    if (harness_catalog.new_name(old) != null) {
+        const f = try lib.builtin(ev, "renamed", tools_renamed);
+        const vals = try ev.arena.alloc(Value, 1);
+        vals[0] = try value.str_copy(&ev.o, ev.arena, old);
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+        return lib.ret1(ev, f);
+    }
     const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
     for (runner_of(ev).tools) |tool| {
         if (std.mem.eql(u8, tool.name, base)) return lib.ret1(
@@ -1589,6 +1602,14 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
         );
     }
     return lib.ret1(ev, NIL);
+}
+
+/// tools.X for an old tool name: raises the one-line refusal that names the new one.
+fn tools_renamed(ev: *Eval, _: []const Value, f: FuncId) LuaFailure![]const Value {
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const old = value.as_str(&ev.o, vals[0]);
+    const now = harness_catalog.new_name(old).?;
+    return eval.throw(ev, try ev.arena.print(harness_catalog.RENAMED_REFUSAL, .{ old, now, now }));
 }
 
 /// Wrap helpers for outcomes without adding read-only helpers to the effect trace.
@@ -3126,6 +3147,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     var call_json = args_json;
     const waits = helper == .wait or helper == .wait_workers;
     if (waits) {
+        if (runner.wait_interrupted and !mail_poll(ev, helper, fields)) {
+            return eval.throw(ev, WAIT_INTERRUPTED);
+        }
         const cap_ms = runner.options.script_wait_cap_ms;
         if (runner.waited_ms >= cap_ms) {
             const cap_text = try duration_text(ev.arena, cap_ms);
@@ -3158,6 +3182,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         runner.clock.add_untimed(took_ms);
     }
     if (waits) runner.waited_ms += took_ms;
+    if (waits and !result.failed and try has_notice(ev.arena, result.details_json)) {
+        runner.wait_interrupted = true;
+    }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
@@ -3273,6 +3300,43 @@ fn textual(helper: helpers.Helper) bool {
         .plan, .start, .close, .review, .msg, .worker, .db, .query, .transcript => true,
         else => false,
     };
+}
+
+const WAIT_INTERRUPTED = "a wait in this script already ended for mail: end the script to " ++
+    "read it, then wait again";
+
+/// A wait{} for mail with seconds <= 0 and no call=: it takes mail that came and does not wait,
+/// so a wait that ended for mail does not refuse it (the reference waits only a positive time).
+fn mail_poll(ev: *Eval, helper: helpers.Helper, fields: Value) bool {
+    if (helper != .wait) return false;
+    if (fields.kind != .table) return false;
+    const mail = value.raw_get_str(&ev.o, fields.u.t, "mail");
+    const ids = value.raw_get_str(&ev.o, fields.u.t, "ids");
+    if (!value.truthy(mail) and value.truthy(ids)) return false;
+    if (value.truthy(value.raw_get_str(&ev.o, fields.u.t, "call"))) return false;
+    const seconds = value.raw_get_str(&ev.o, fields.u.t, "seconds");
+    return switch (seconds.kind) {
+        .int => seconds.u.i <= 0,
+        .float => seconds.u.f <= 0,
+        else => false,
+    };
+}
+
+/// The details of a wait hold a nonempty `notice`: mail ended the wait.
+fn has_notice(arena: Allocator, details_json: []const u8) Allocator.Error!bool {
+    if (details_json.len == 0) return false;
+    const parsed = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        details_json,
+        .{},
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    if (parsed != .object) return false;
+    const notice = parsed.object.get("notice") orelse return false;
+    return notice == .string and notice.string.len > 0;
 }
 
 /// REPORT_FILED and the line of a filed report's result; empty when the details have none.
@@ -3580,6 +3644,11 @@ fn start_catalog(
     args_json: []const u8,
     structured: bool,
 ) Allocator.Error!CatalogJob {
+    // tools.ymir_plan and the other old names: refused with the new name, before the gate.
+    if (harness_catalog.new_name(name)) |now| return .{ .refused = .{
+        .text = try arena.print(harness_catalog.RENAMED_REFUSAL, .{ name, now, now }),
+        .failed = true,
+    } };
     if (runner.options.gate) |gate| {
         // Time spent waiting for permission is not script execution time.
         const before = runner.clock.mark();
@@ -3601,7 +3670,7 @@ fn start_catalog(
     const id = runner.catalog.start_with(
         name,
         args_json,
-        .{ .structured = structured, .bash_purpose = runner.bash_purpose },
+        .{ .structured = structured, .bash_purpose = runner.bash_purpose, .script = true },
         runner.options.stop,
     ) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
