@@ -4991,7 +4991,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
             .tool_end => |end| {
-                result_text = try arena.dupe(u8, end.output);
+                result_text = try own_result(arena, end.output);
                 result_error = end.is_error;
             },
             .done, .failure => break,
@@ -5127,7 +5127,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
             .tool_end => |end| {
-                result_text = try arena.dupe(u8, end.output);
+                result_text = try own_result(arena, end.output);
                 result_error = end.is_error;
             },
             .done, .failure => break,
@@ -5326,7 +5326,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
                 waited += 1;
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
-            .tool_end => |end| result_text = try arena.dupe(u8, end.output),
+            .tool_end => |end| result_text = try own_result(arena, end.output),
             .done, .failure => break,
             else => {},
         }
@@ -6056,6 +6056,14 @@ fn read_worker_output(file: std.Io.File, needle: []const u8) ![]const u8 {
 /// A runner's codemode call through the production path: the session catalog gets the
 /// coordination that `open_coordination` opens for the run, and a fake provider asks for one
 /// codemode call. Must not move after `init`.
+/// A call's end text without the guide line of its batch: these tests check the call's own
+/// result, and the guide's text has tests of its own.
+fn own_result(arena: std.mem.Allocator, output: []const u8) error{OutOfMemory}![]const u8 {
+    const guide_head = "\n" ++ @import("../agent/guide.zig").PREFIX;
+    const end = std.mem.find(u8, output, guide_head) orelse output.len;
+    return arena.dupe(u8, output[0..end]);
+}
+
 const CoordinationRig = struct {
     tmp: std.testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
@@ -6232,7 +6240,7 @@ const CoordinationRig = struct {
                     if (std.mem.findScalar(u8, end.call_id, '/') != null) continue;
                     if (ended == output.len) return error.UnexpectedToolEnd;
                     output[ended] = .{
-                        .text = try arena.dupe(u8, end.output),
+                        .text = try own_result(arena, end.output),
                         .failed = end.is_error,
                     };
                     ended += 1;
@@ -7623,7 +7631,7 @@ fn run_policy_call(
                     });
                 } else {
                     result_details = try arena.dupe(u8, end.details);
-                    result_text = try arena.dupe(u8, end.output);
+                    result_text = try own_result(arena, end.output);
                     result_error = end.is_error;
                 }
             },
