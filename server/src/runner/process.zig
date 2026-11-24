@@ -6117,6 +6117,15 @@ const CoordinationRig = struct {
     }
 
     fn run_scripts(rig: *CoordinationRig, scripts: []const []const u8, output: []Output) !void {
+        try rig.run_scripts_capture(scripts, output, null);
+    }
+
+    fn run_scripts_capture(
+        rig: *CoordinationRig,
+        scripts: []const []const u8,
+        output: []Output,
+        bodies: ?*[]const []const u8,
+    ) !void {
         const testing = std.testing;
         std.debug.assert(scripts.len == output.len);
         const io = testing.io;
@@ -6144,9 +6153,21 @@ const CoordinationRig = struct {
             .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
             .spill_run = 1,
             .guard = .{ .kind = .passthrough, .available = false },
-            .bash = "",
+            .bash = if (bodies != null) "/bin/bash" else "",
         });
         defer session_tools.deinit(gpa, io);
+        var checks = checks_config.Config{};
+        if (bodies != null) {
+            // This fixture executes only stock commands in its private tree.
+            session_tools.sandbox.on_now = false;
+            const path = try std.fs.path.join(arena, &.{ rig.root, ".ymir", "checks.json" });
+            const check_files = try arena.dupe([]const u8, &.{path});
+            checks = (try checks_config.load(arena, io, check_files)).config;
+            checks.io = io;
+            checks.files = check_files;
+            checks.launch = rig.root;
+            session_tools.harness.checks = checks;
+        }
         var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
         var session_catalog: SessionCatalog = undefined;
         try session_catalog.start(.{
@@ -6164,6 +6185,7 @@ const CoordinationRig = struct {
             .profile = null,
             .session = rig.session_id,
             .coordination = &rig.coordination,
+            .checks = checks,
         });
         defer session_catalog.deinit();
 
@@ -6230,8 +6252,60 @@ const CoordinationRig = struct {
             }
         }
         if (ended != output.len) return error.NoToolEnd;
+        if (bodies) |capture| {
+            const copies = try arena.alloc([]const u8, provider.bodies.items.len);
+            for (copies, provider.bodies.items) |*copy, body| copy.* = try arena.dupe(u8, body);
+            capture.* = copies;
+        }
     }
 };
+
+// Match only the guide suffix of the tool message in the loopback provider request.
+test "runner process: guide bytes match the receiver captures" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const Case = struct { code: []const u8, guide: []const u8, checks: []const u8 };
+    const fixture = @embedFile("testdata/model_request/chat_guide.json.txt");
+    const raw = try std.mem.replaceOwned(u8, arena, fixture, "\n", "");
+    const cases = try std.json.parseFromSliceLeaky([]const Case, arena, raw, .{});
+    const Message = struct {
+        role: enum { system, user, assistant, tool },
+        content: ?[]const u8 = null,
+    };
+    const Body = struct { messages: []const Message };
+    for (cases) |case| {
+        var rig: CoordinationRig = undefined;
+        try rig.init(.{ .id = "s_guide", .agent = .worker });
+        defer rig.deinit();
+        rig.coordination.coordinator.caller.role = .main;
+        if (case.checks.len > 0) try rig.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "root/.ymir/checks.json",
+            .data = case.checks,
+        });
+        var results: [1]CoordinationRig.Output = undefined;
+        var bodies: []const []const u8 = undefined;
+        try rig.run_scripts_capture(&.{case.code}, &results, &bodies);
+        try testing.expectEqual(2, bodies.len);
+        const body = try std.json.parseFromSliceLeaky(Body, arena, bodies[1], .{
+            .ignore_unknown_fields = true,
+        });
+        const message = body.messages[body.messages.len - 1];
+        try testing.expectEqual(.tool, message.role);
+        const result = message.content orelse return error.TestUnexpectedResult;
+        const marker = "\n[ymir guide]";
+        const at = std.mem.find(u8, result, marker) orelse {
+            std.debug.print("guide missing for {s}:\n{s}\n", .{ case.code, result });
+            return error.TestUnexpectedResult;
+        };
+        if (!std.mem.eql(u8, case.guide, result[at + 1 ..])) {
+            std.debug.print("guide differs for {s}:\n{s}\n", .{ case.code, result[0..at] });
+        }
+        try testing.expectEqualStrings(case.guide, result[at + 1 ..]);
+    }
+}
 
 test "runner process: store and load share values across scripts in only one session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
