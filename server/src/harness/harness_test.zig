@@ -1421,8 +1421,7 @@ test "harness: grep with no expand names each hit's definition; expand turns it 
         },
         .{
             .args = "{\"pattern\":\"return a\",\"path\":\"py\"}",
-            // Python is a downloaded grammar: with none, no where hint.
-            .want = &.{"\n  6,ref,top,return a\n"},
+            .want = &.{ "\n  6,ref,top,return a\n", where },
             .not = &.{},
         },
         .{
