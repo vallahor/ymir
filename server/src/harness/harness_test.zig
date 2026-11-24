@@ -2247,3 +2247,111 @@ test "harness: a grep past the cap names its spill file; a read stops at the rea
         return error.TestUnexpectedResult;
     }
 }
+
+/// Lines 1 to `count` of nine digits each: "000000001\n" and on.
+fn numbered(arena: std.mem.Allocator, count: u32) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    for (1..count + 1) |line| try text.writer.print("{d:0>9}\n", .{line});
+    return text.written();
+}
+
+test "harness bash: past the cap a direct call names a spill file that read and grep open" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const result = fixture.bash_as(
+        "{\"command\":\"seq -f '%09g' 1 2000; " ++
+            "echo 'src/mid.odin:5:1: error: in the middle'; seq -f '%09g' 1 2000; " ++
+            "echo 'src/x.odin:12:3: error: boom'; echo 'FAILED 1 test'; " ++
+            "yes 'warning line' | head -2000 >&2; exit 1\"}",
+        .direct,
+    );
+    try testing.expect(result.failed);
+    try testing.expect(result.text.len < cap_module.CAP + 1000);
+    const facts = std.mem.find(u8, result.text, "[exit 1 · ").?;
+    // The tail's error lines stay in the text, before the facts line.
+    const tail = std.mem.find(u8, result.text, "src/x.odin:12:3: error: boom\nFAILED 1 test\n").?;
+    try testing.expect(tail < facts);
+    // stderr keeps 125 head lines: line 4004 of the spill file is [stderr].
+    try testing.expect(std.mem.find(u8, result.text, "bytes cut (lines 4130–") != null);
+    const marker_at = std.mem.find(u8, result.text, "; whole output: ").?;
+    const spill_start = marker_at + "; whole output: ".len;
+    const spill_end = std.mem.find(u8, result.text[spill_start..], " — read/grep it]").?;
+    const spill = result.text[spill_start..][0..spill_end];
+    const marker = try arena.print("; whole output: {s} — read/grep it]", .{spill});
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.text, marker));
+    try testing.expect(std.mem.find(u8, result.text[facts..], "\n[errors: 2]\n" ++
+        "  src/mid.odin:5:1 error: in the middle\n  src/x.odin:12:3 error: boom\n") != null);
+    const out = try arena.print(
+        "{s}src/mid.odin:5:1: error: in the middle\n{s}src/x.odin:12:3: error: boom\n" ++
+            "FAILED 1 test\n",
+        .{ try numbered(arena, 2000), try numbered(arena, 2000) },
+    );
+    var errs: std.Io.Writer.Allocating = .init(arena);
+    for (0..2000) |_| try errs.writer.writeAll("warning line\n");
+    const whole = try Io.Dir.cwd().readFileAlloc(testing.io, spill, arena, .unlimited);
+    const want = try arena.print("{s}[stderr]\n{s}", .{ out, errs.written() });
+    try testing.expectEqualStrings(want, whole);
+    // The spill file is a file the tools open.
+    const read = fixture.harness.run(
+        arena,
+        .read,
+        try arena.print("{{\"path\":\"{s}\",\"offset\":4001,\"limit\":3}}", .{spill}),
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(!read.failed);
+    try testing.expect(std.mem.find(u8, read.text, "src/x.odin:12:3: error: boom") != null);
+    const grep = fixture.harness.run(
+        arena,
+        .grep,
+        try arena.print("{{\"pattern\":\"error: boom\",\"path\":\"{s}\"}}", .{spill}),
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(!grep.failed);
+    try testing.expect(std.mem.find(u8, grep.text, "4002") != null);
+}
+
+test "harness bash: stdout and stderr share one cap; a stream's unused share goes to the other" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // 4,200 bytes on stderr only.
+    var errs: std.Io.Writer.Allocating = .init(arena);
+    for (0..200) |_| try errs.writer.writeAll("k.c:2:1: error: boom\n");
+    const only_err = fixture.bash_as(
+        \\{"command":"for i in $(seq 1 200); do echo 'k.c:2:1: error: boom'; done >&2; exit 1"}
+    , .direct);
+    const err_head = try arena.print("[stderr]\n{s}[exit 1", .{errs.written()});
+    try testing.expect(std.mem.startsWith(u8, only_err.text, err_head));
+    // 11,000 bytes in all: nothing is cut.
+    const both = fixture.bash_as(
+        "{\"command\":\"head -c 10000 /dev/zero | tr '\\\\0' o; " ++
+            "head -c 1000 /dev/zero | tr '\\\\0' e >&2\"}",
+        .direct,
+    );
+    const out: [10_000]u8 = @splat('o');
+    const small: [1_000]u8 = @splat('e');
+    try expect_facts(both.text, &out ++ "\n[stderr]\n" ++ &small ++ "\n[exit 0 · ", "]\n");
+    // 61,500 bytes on stderr, nothing on stdout: stderr gets the whole cap.
+    const big = fixture.bash_as(
+        "{\"command\":\"for i in $(seq 1 1500); " ++
+            "do echo e234567890123456789012345678901234567890; done >&2; exit 1\"}",
+        .direct,
+    );
+    try testing.expect(big.text.len > cap_module.CAP - 100);
+    try testing.expect(big.text.len < cap_module.CAP + 300);
+    // 4,400 lines on stderr: stderr gets all 2,000 lines.
+    const lines = fixture.bash_as(
+        \\{"command":"seq -f '%09g' 1 4400 >&2; exit 1"}
+    , .direct);
+    try testing.expect(std.mem.find(u8, lines.text, "000004400\n") != null);
+    try testing.expect(std.mem.count(u8, lines.text, "\n") < 2010);
+}
