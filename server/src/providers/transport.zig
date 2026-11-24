@@ -364,6 +364,15 @@ pub const Sink = struct {
     function: *const fn (context: *anyopaque, event: Event) void,
     /// False after the recipient has started work from this answer.
     can_retry: ?*const fn (context: *anyopaque) bool = null,
+    /// A failed attempt that is sent again: called before its `retry_start` and its wait, with
+    /// the attempt's spans in `outcome`.
+    attempt_failed: ?*const fn (
+        context: *anyopaque,
+        outcome: *const Outcome,
+        failure: types.Failure,
+    ) void = null,
+    /// The next attempt starts, after the wait.
+    attempt_again: ?*const fn (context: *anyopaque) void = null,
 
     fn send(sink: Sink, event: Event) void {
         sink.function(sink.context, event);
@@ -432,7 +441,8 @@ pub const Outcome = struct {
     cancelled: bool = false,
     /// The last event was an error.
     failed: bool = false,
-    /// Nanoseconds from the send to the response head, the first content event and the end.
+    /// Nanoseconds from the last attempt's send to the response head, the first content event
+    /// and the end.
     head_ns: u64 = 0,
     first_delta_ns: u64 = 0,
     total_ns: u64 = 0,
@@ -443,8 +453,8 @@ pub const Outcome = struct {
     body_ns: u64 = 0,
     /// How a failed call ended; null: it was answered or cancelled.
     end: ?Ended = null,
-    /// Nanoseconds from the send to the first body bytes, and to the first delta of text,
-    /// thinking, a signature or tool arguments.
+    /// Nanoseconds from the last attempt's send to the first body bytes, and to the first
+    /// delta of text, thinking, a signature or tool arguments.
     first_frame_ns: u64 = 0,
     first_data_ns: u64 = 0,
 };
@@ -571,13 +581,24 @@ pub fn call(
     var series: recover.Series = .{};
     const start = std.Io.Timestamp.now(io, .awake);
     outcome.body_ns = @intCast(@max(0, entered.durationTo(start).toNanoseconds()));
-    // Each pass is one attempt; the series ends before ATTEMPTS_MAX.
+    // Each pass is one attempt; the series ends before ATTEMPTS_MAX. The spans of the outcome
+    // are the attempt's own, from its send.
+    var attempt_start = start;
     while (outcome.attempts < ATTEMPTS_MAX) {
         if (abort.is_set()) {
             _ = cancel_early(sink, &outcome);
             break;
         }
         outcome.attempts += 1;
+        if (outcome.attempts > 1) {
+            attempt_start = std.Io.Timestamp.now(io, .awake);
+            if (sink.attempt_again) |again| again(sink.context);
+        }
+        outcome.status = 0;
+        outcome.head_ns = 0;
+        outcome.first_frame_ns = 0;
+        outcome.first_delta_ns = 0;
+        outcome.first_data_ns = 0;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const result = try attempt(
@@ -597,7 +618,7 @@ pub fn call(
             mapped_headers,
             abort,
             sink,
-            start,
+            attempt_start,
             wall_ms(io, options),
             &outcome,
         );
@@ -633,6 +654,8 @@ pub fn call(
                 );
                 switch (step) {
                     .retry => |retry| {
+                        outcome.total_ns = elapsed(io, attempt_start);
+                        if (sink.attempt_failed) |failed| failed(sink.context, &outcome, failure);
                         sink.send(.{ .retry_start = .{
                             .attempt = retry.attempt,
                             .max = retry.max,
@@ -663,7 +686,7 @@ pub fn call(
             },
         }
     }
-    outcome.total_ns = elapsed(io, start);
+    outcome.total_ns = elapsed(io, attempt_start);
     return outcome;
 }
 

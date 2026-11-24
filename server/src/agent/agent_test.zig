@@ -6037,3 +6037,94 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
     }
     try testing.expectEqual(@as(i64, 1), http[0].get("new_conns").?.integer);
 }
+
+/// The real time of a retry wait in the per-attempt test: longer than a local answer's spans.
+const RETRY_REAL_WAIT_MS = 400;
+
+/// A retry wait that moves the agent's clock by the wait and lets real time pass too, so a span
+/// measured from the first attempt's send would hold the wait.
+fn wait_agent_clock(context: ?*anyopaque, ms: u32) void {
+    const clock: *FakeClock = @ptrCast(@alignCast(context.?));
+    clock.advance_ns(@as(u64, ms) * std.time.ns_per_ms);
+    testing.io.sleep(.fromMilliseconds(RETRY_REAL_WAIT_MS), .awake) catch |err| switch (err) {
+        error.Canceled => {},
+    };
+}
+
+test "agent core: bench telemetry: a call_stats line per attempt; the wait is in the next line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = try arena.print(".zig-cache/tmp/{s}", .{tmp.sub_path});
+    const replies = [_]fake.Reply{
+        .{ .status = .{
+            .code = 503,
+            .body = "{\"error\":{\"message\":\"busy\"}}",
+            .headers = &.{.{ .name = "retry-after", .value = "2" }},
+        } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.run_stats = try arena.print("{s}/run_stats.jsonl", .{folder});
+    h.native.config.transport.wait = .{ .context = &h.clock, .wait_fn = wait_agent_clock };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "done\n"));
+    try h.finish();
+    try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
+
+    // One line per attempt, then the run.
+    const stats = try json_lines(arena, tmp.dir, "run_stats.jsonl");
+    try testing.expectEqual(@as(usize, 3), stats.len);
+    const failed = stats[0];
+    const again = stats[1];
+    try testing.expectEqualStrings("call_stats", failed.get("type").?.string);
+    try testing.expectEqualStrings("call_stats", again.get("type").?.string);
+    try testing.expectEqual(@as(i64, 0), failed.get("n").?.integer);
+    try testing.expectEqual(@as(i64, 1), again.get("n").?.integer);
+    // The failed attempt: its status and the provider's text, no answer.
+    try testing.expectEqual(@as(i64, 503), failed.get("status").?.integer);
+    try testing.expect(std.mem.find(u8, failed.get("error").?.string, "busy") != null);
+    try testing.expectEqual(@as(i64, 0), failed.get("textChars").?.integer);
+    try testing.expectEqual(@as(f64, -1), failed.get("after_ms").?.float);
+    try testing.expect(failed.get("cacheWhy").?.string.len > 0);
+    // The answered attempt.
+    try testing.expectEqual(@as(i64, 200), again.get("status").?.integer);
+    try testing.expectEqualStrings("", again.get("error").?.string);
+    try testing.expectEqual(@as(i64, 4), again.get("textChars").?.integer);
+    try testing.expectEqual(@as(i64, 100), again.get("input").?.integer);
+    // The retry wait (2 s on the agent's clock) is the next line's after and ymir time.
+    try testing.expectEqual(@as(f64, 2000), again.get("after_ms").?.float);
+    try testing.expectEqual(@as(f64, 0), again.get("tool_ms").?.float);
+    try testing.expectEqual(@as(f64, 2000), again.get("ymir_ms").?.float);
+    // The same body goes again: the next attempt builds nothing.
+    for ([_][]const u8{ "build_ms", "pre_ms", "prepare_ms", "body_ms" }) |name| {
+        try testing.expectEqual(@as(f64, 0), again.get(name).?.float);
+    }
+    // Its spans start at its own send: the real wait is not in them.
+    for ([_][]const u8{ "ttfb_ms", "ttft_ms", "first_delta_ms" }) |name| {
+        const ms = again.get(name).?.float;
+        try testing.expect(ms >= 0);
+        try testing.expect(ms < RETRY_REAL_WAIT_MS);
+    }
+    // The same request again: its cached prefix did not change.
+    try testing.expectEqualStrings("", again.get("cacheWhy").?.string);
+
+    // Each attempt is a request of the run; one retry.
+    const run = stats[2];
+    try testing.expectEqualStrings("run_stats", run.get("type").?.string);
+    try testing.expectEqual(@as(i64, 2), run.get("requests").?.integer);
+    try testing.expectEqual(@as(i64, 1), run.get("retries").?.integer);
+    const cache = run.get("cacheDiagnostics").?.object;
+    try testing.expectEqual(@as(i64, 1), cache.get("unknown").?.integer);
+    try testing.expectEqual(@as(i64, 1), cache.get("stable").?.integer);
+    const usage_rows = cache.get("usage").?.array.items;
+    try testing.expectEqual(@as(usize, 1), usage_rows.len);
+    try testing.expectEqual(@as(i64, 2), usage_rows[0].object.get("attempts").?.integer);
+}

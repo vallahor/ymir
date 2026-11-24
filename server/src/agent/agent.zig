@@ -1702,14 +1702,10 @@ fn prefix(native: *Native, arena: Allocator) error{OutOfMemory}!*const prompt.Pi
         .tools = schemas,
         .preferred = prompt.preferred_of(schemas),
     };
-    const life_ms = if (native.cache_ttl_ms > 0)
-        native.cache_ttl_ms
-    else
-        cache_watch.cache_life_ms(native.config.descriptor.wire);
     const facts: prompt.Facts = .{
         .rewrite = native.rewrite,
         .fold_bytes = native.fold_bytes,
-        .cold = cache_watch.pin_cold(native.clock.wall_ms(), native.cache_used_ms, life_ms),
+        .cold = native.pin_cold_now(),
     };
     const held: ?*const prompt.Pin = if (native.pin) |*pin| pin else null;
     native.pin_why = prompt.decide(held, fresh, facts);
@@ -1870,7 +1866,12 @@ fn thinking_now(native: *const Native) thinking_module.Level {
 
 /// Digests `sent` for the run's cache diagnostics and names why its cached prefix changed.
 /// `reminder`: the last message is the request-only continuation reminder.
-fn observe_cache(native: *Native, sent: *const types.Request, reminder: bool) cache_watch.Why {
+fn observe_cache(
+    native: *Native,
+    sent: *const types.Request,
+    reminder: bool,
+    pin: cache_watch.PinFacts,
+) cache_watch.Why {
     const known = native.cache_seen.ready;
     const stats = &native.run_stats;
     assert(sent.messages.len >= @intFromBool(reminder));
@@ -1882,13 +1883,23 @@ fn observe_cache(native: *Native, sent: *const types.Request, reminder: bool) ca
         .messages = sent.messages[0 .. sent.messages.len - @intFromBool(reminder)],
         .generation = .{ stats.folds, stats.rewinds },
     }, &native.cache_seen);
-    const why = cache_watch.cause_of(.{
-        .adopted = native.pin_why,
-        .cold = native.pin_cold,
-        .cause = native.pin_cause,
-    }, stats.cache.delta, known, sent);
+    const why = cache_watch.cause_of(pin, stats.cache.delta, known, sent);
     stats.cache.causes.getPtr(why.cause).* += 1;
     return why;
+}
+
+/// The pin sees the cache as cold: its life ran out since its last use.
+fn pin_cold_now(native: *const Native) bool {
+    const life_ms = if (native.cache_ttl_ms > 0)
+        native.cache_ttl_ms
+    else
+        cache_watch.cache_life_ms(native.config.descriptor.wire);
+    return cache_watch.pin_cold(native.clock.wall_ms(), native.cache_used_ms, life_ms);
+}
+
+/// A write now is a gap write: the cache life ran out since the cache's last use.
+fn gap_cold_now(native: *const Native) bool {
+    return cache_watch.gap_cold(native.clock.wall_ms(), native.cache_used_ms, native.cache_ttl_ms);
 }
 
 /// The provider's cache was used now: its life follows the request's cache length.
@@ -2024,18 +2035,70 @@ fn call_once(
 /// One model request of the turn, and its `call_stats` line.
 fn request(native: *Native, reminder: ?Continuation) TurnError!Answer {
     var call: telemetry.Call = .{ .build_ns = native.clock.monotonic_ns() };
-    const result = native.request_answer(&call, reminder);
+    var lines: CallLines = .{ .call = &call };
+    const result = native.request_answer(&lines, reminder);
+    // A cancel in a retry wait sends no other attempt: its line was the last.
+    if (lines.open) native.write_call(&call);
+    return result;
+}
+
+/// The `call_stats` lines of one model request. Each attempt of the transport is a request of
+/// its own for the stats: its line, its count and its cache facts.
+const CallLines = struct {
+    call: *telemetry.Call,
+    /// The request the attempts send; null: not built yet.
+    sent: ?*const types.Request = null,
+    /// The last message is the request-only continuation reminder.
+    reminder: bool = false,
+    /// Why the current attempt's cached prefix changed.
+    why: cache_watch.Why = .{},
+    /// The cache life ran out before the attempt.
+    gap_cold: bool = false,
+    /// The first attempt's call into the transport, before its body is built.
+    called_ns: u64 = 0,
+    /// An attempt after the first started: its line's send is its start.
+    resent: bool = false,
+    /// The line of the current attempt is not written yet.
+    open: bool = true,
+};
+
+/// Appends the line of `call` at its end; the next line measures from here.
+fn write_call(native: *Native, call: *telemetry.Call) void {
     call.end_ns = native.clock.monotonic_ns();
     call.emit_at_done = native.emit_ns.load(.monotonic);
     telemetry.append_call(
         native.io,
         native.config.run_stats,
         &native.run_stats.call,
-        &call,
+        call,
         native.telemetry_meta(),
     );
-    native.run_stats.call.done(&call);
-    return result;
+    native.run_stats.call.done(call);
+}
+
+/// One attempt's usage: the totals, the run's request and its cost, the cache diagnostics and
+/// a write after the cache life ran out.
+fn account(
+    native: *Native,
+    call: *telemetry.Call,
+    usage: ?types.Usage,
+    gap_cold: bool,
+) ?telemetry.Cost {
+    const cost = native.count(usage);
+    if (usage) |got| call.usage = .{
+        .input = got.input,
+        .output = got.output,
+        .cache_read = got.cache_read,
+        .cache_write = got.cache_write,
+    };
+    native.run_stats.request(call.usage, cost);
+    const descriptor = native.config.descriptor;
+    native.run_stats.cache.report(descriptor.id, descriptor.wire, usage orelse .{});
+    if (gap_cold and call.usage.cache_write > 0) {
+        native.run_stats.gap_writes += 1;
+        native.run_stats.gap_write_tokens += call.usage.cache_write;
+    }
+    return cost;
 }
 
 fn telemetry_meta(native: *const Native) telemetry.Meta {
@@ -2051,9 +2114,10 @@ fn telemetry_meta(native: *const Native) telemetry.Meta {
 /// Streams text to the runner. Only a complete answer can add tool calls to the history.
 fn request_answer(
     native: *Native,
-    call: *telemetry.Call,
+    lines: *CallLines,
     reminder: ?Continuation,
 ) TurnError!Answer {
+    const call = lines.call;
     // The request stays in its arena until the next one: a tool round may ping with it.
     assert(native.ping_thread == null);
     native.keepwarm.forget();
@@ -2072,60 +2136,43 @@ fn request_answer(
     const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
     call.prepare_end_ns = native.clock.monotonic_ns();
-    const why = native.observe_cache(&sent, reminder != null);
+    const why = native.observe_cache(&sent, reminder != null, .{
+        .adopted = native.pin_why,
+        .cold = native.pin_cold,
+        .cause = native.pin_cause,
+    });
     call.cache_why = why.cause.name();
     call.cache_why_bytes = why.bytes;
     call.effort = if (sent.effort) |effort| @tagName(effort) else "";
-    const gap_cold = cache_watch.gap_cold(
-        native.clock.wall_ms(),
-        native.cache_used_ms,
-        native.cache_ttl_ms,
-    );
-    var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
+    lines.sent = &sent;
+    lines.reminder = reminder != null;
+    lines.why = why;
+    lines.gap_cold = native.gap_cold_now();
+    var collect: Collect = .{ .native = native, .arena = arena, .stream = true, .lines = lines };
     var appended_answer = false;
     errdefer collect.recover_stream(appended_answer);
     call.emit_at_send = native.emit_ns.load(.monotonic);
-    const called_ns = native.clock.monotonic_ns();
+    lines.called_ns = native.clock.monotonic_ns();
     const outcome = native.call_with_login(&sent, &collect, .normal, &native.abort_call);
     call.emit_at_end = native.emit_ns.load(.monotonic);
     if (outcome) |result| {
-        call.send_ns = called_ns + result.body_ns;
+        if (!lines.resent) call.send_ns = lines.called_ns + result.body_ns;
         call.first_frame_ns = result.first_frame_ns;
         call.first_block_ns = result.first_delta_ns;
         call.first_delta_ns = result.first_data_ns;
         call.total_ns = result.total_ns;
         call.status = result.status;
         call.body_bytes = result.body_bytes;
-        native.run_stats.retries += result.attempts -| 1;
     } else |_| {}
     const answered = if (outcome) |result| !result.failed and !result.cancelled else |_| false;
     if (answered or collect.usage != null) native.cache_touched(sent.cache_long);
     if (collect.oom) return error.OutOfMemory;
     if (collect.queue_full) return error.QueueFull;
     for (collect.partial_text.items) |text| try native.history.append_text(.assistant, text);
-    const cost = native.count(collect.usage);
-    if (collect.usage) |usage| call.usage = .{
-        .input = usage.input,
-        .output = usage.output,
-        .cache_read = usage.cache_read,
-        .cache_write = usage.cache_write,
-    };
     call.text_chars = collect.text.items.len;
     call.thinking_chars = collect.thinking_bytes;
-    native.run_stats.request(call.usage, cost);
-    const descriptor = native.config.descriptor;
-    native.run_stats.cache.report(descriptor.id, descriptor.wire, collect.usage orelse .{});
-    if (outcome) |result| {
-        // The transport's earlier attempts of this request: counted, with no usage.
-        var earlier = result.attempts -| 1;
-        while (earlier > 0) : (earlier -= 1) {
-            native.run_stats.cache.report(descriptor.id, descriptor.wire, .{});
-        }
-    } else |_| {}
-    if (gap_cold and call.usage.cache_write > 0) {
-        native.run_stats.gap_writes += 1;
-        native.run_stats.gap_write_tokens += call.usage.cache_write;
-    }
+    // A cancel in a retry wait sent no other attempt: nothing more to count.
+    const cost = if (lines.open) native.account(call, collect.usage, lines.gap_cold) else null;
     if (native.stopped()) {
         // The text that came stays in the history; calls without their end go.
         if (collect.text.items.len > 0) try native.history.append_text(
@@ -2224,7 +2271,7 @@ fn request_answer(
             .usage = collect.usage orelse .{},
             .cost = cost orelse .unknown,
             .stop = collect.stop,
-            .cache_why = why,
+            .cache_why = lines.why,
         },
     });
     if (collect.started) {
@@ -3528,6 +3575,8 @@ const Collect = struct {
     queue_full: bool = false,
     /// A ping's cut: set at its first usage. A ping is never sent again.
     cut: ?*transport.Abort = null,
+    /// The `call_stats` lines of a model request; null: a ping or a summary call.
+    lines: ?*CallLines = null,
 
     const Pending = struct {
         index: u32,
@@ -3574,7 +3623,70 @@ const Collect = struct {
     }
 
     fn sink(collect: *Collect) transport.Sink {
-        return .{ .context = collect, .function = receive, .can_retry = can_retry };
+        return .{
+            .context = collect,
+            .function = receive,
+            .can_retry = can_retry,
+            .attempt_failed = attempt_failed,
+            .attempt_again = attempt_again,
+        };
+    }
+
+    /// A failed attempt that the transport sends again: its own line and request count, before
+    /// the retry's event and its wait, as a request of the reference's retry loop ends.
+    fn attempt_failed(
+        context: *anyopaque,
+        outcome: *const transport.Outcome,
+        failure: types.Failure,
+    ) void {
+        const collect: *Collect = @ptrCast(@alignCast(context));
+        const lines = collect.lines orelse return;
+        const native = collect.native;
+        const call = lines.call;
+        if (!lines.resent) call.send_ns = lines.called_ns + outcome.body_ns;
+        call.emit_at_end = native.emit_ns.load(.monotonic);
+        call.first_frame_ns = outcome.first_frame_ns;
+        call.first_block_ns = outcome.first_delta_ns;
+        call.first_delta_ns = outcome.first_data_ns;
+        call.total_ns = outcome.total_ns;
+        call.status = outcome.status;
+        call.body_bytes = outcome.body_bytes;
+        call.set_error(failure.message);
+        call.text_chars = collect.text.items.len;
+        call.thinking_chars = collect.thinking_bytes;
+        collect.thinking_bytes = 0;
+        if (collect.usage != null) native.cache_touched(lines.sent.?.cache_long);
+        _ = native.account(call, collect.usage, lines.gap_cold);
+        native.run_stats.retries += 1;
+        native.write_call(call);
+        lines.open = false;
+    }
+
+    /// The next attempt starts after the wait: a new line from here. The same body goes
+    /// again, so nothing is built, and its prefix is observed again as a new request's.
+    fn attempt_again(context: *anyopaque) void {
+        const collect: *Collect = @ptrCast(@alignCast(context));
+        const lines = collect.lines orelse return;
+        const native = collect.native;
+        const now = native.clock.monotonic_ns();
+        const effort = lines.call.effort;
+        const why = native.observe_cache(lines.sent.?, lines.reminder, .{
+            .cold = native.pin_cold_now(),
+        });
+        lines.call.* = .{
+            .build_ns = now,
+            .pre_end_ns = now,
+            .prepare_end_ns = now,
+            .send_ns = now,
+            .emit_at_send = native.emit_ns.load(.monotonic),
+            .cache_why = why.cause.name(),
+            .cache_why_bytes = why.bytes,
+            .effort = effort,
+        };
+        lines.why = why;
+        lines.gap_cold = native.gap_cold_now();
+        lines.resent = true;
+        lines.open = true;
     }
 
     fn can_retry(context: *anyopaque) bool {
