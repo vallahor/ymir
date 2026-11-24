@@ -703,9 +703,11 @@ fn call_error(ev: *Eval, id: NodeId, fv: Value) Error {
     const line = c.nodes.items(.line)[id];
     if (c.nodes.items(.kind)[id] == .method_call) {
         const name = eval_ast.name_text(c, eval_ast.field(c, id, .name));
-        return rt_errorf(
+        return origin.method_errorf(
             ev,
             line,
+            id,
+            fv,
             "attempt to call a {s} value (method '{s}')",
             .{ value.type_name(fv), name },
         );

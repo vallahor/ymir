@@ -376,6 +376,22 @@ test "codemode: a type error that ends the run gets its note; a caught one gets 
                 "a nil value (global 'x')\nx is nil: never set in this script\n>    1 | return " ++
                 "x + 1\n       |        ^",
         },
+        // A string method that does not exist: the string library has no such function.
+        .{
+            .source = "local s = \" a \"\ntext(s:strip())",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
+                "(method 'strip')\ns is a string: string.strip does not exist\ns is a " ++
+                "string: set at line 1 to \" a \"\n>    2 | text(s:strip())\n       |      " ++
+                "^^^^^^^\nhint: Lua strings have string.trim(s) (both ends); one end: " ++
+                "s:match('^%s*(.-)$') or s:match('^(.-)%s*$').",
+        },
+        // A table method that does not exist: the near field and the table's fields.
+        .{
+            .source = "local m = {run = 1}\nm:runn()",
+            .text = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
+                "(method 'runn')\nm has no method 'runn' (did you mean 'run'?); m has fields " ++
+                "run\nm is a table: set at line 1\n>    2 | m:runn()\n       | ^^^^^^",
+        },
         // Inside pcall: no note; the error that ends the run is error()'s own, with the excerpt.
         .{
             .source = "local ok, e = pcall(function() local t = nil return t.x end)\nerror(e, 0)",
