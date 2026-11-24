@@ -137,7 +137,8 @@ pub const Msg = union(enum) {
     /// The runner went away before its turn ended. Code -1 means the status is unknown.
     /// The end cause comes from the raw reason, before the exit code goes into the notice.
     exited: Exit,
-    cancel: struct { run: u32 },
+    /// `reason`: the run's error (who cancelled it); empty: none.
+    cancel: struct { run: u32, reason: []const u8 = "" },
     /// A person pauses a live run: its process ends and it sleeps until a resume.
     pause: struct { run: u32 },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
@@ -340,7 +341,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             const run = actor.get(c.run);
             if (run.state.terminal() and run.retry_at == 0) return;
             if (run.state == .running) try out.add(.{ .kill = c.run });
-            try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
+            try actor.end(c.run, .cancelled, .cancelled, c.reason, now_ms, out);
         },
         .pause => |p| {
             const run = actor.get(p.run);
