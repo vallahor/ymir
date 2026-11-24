@@ -295,6 +295,16 @@ pub const Abort = struct {
         if (abort.wake) |wake| wake.set(io);
     }
 
+    /// Clears a cut that the caller made itself (a stream rule) before its next call. No
+    /// request is in flight.
+    pub fn rearm(abort: *Abort, io: std.Io) void {
+        abort.mutex.lockUncancelable(io);
+        defer abort.mutex.unlock(io);
+        assert(abort.stream == null);
+        assert(abort.wake == null);
+        abort.event.reset();
+    }
+
     pub fn is_set(abort: *const Abort) bool {
         return abort.event.isSet();
     }

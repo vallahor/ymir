@@ -1041,6 +1041,12 @@ pub fn run(
             run_thinking,
         ),
         .outcome = outcome,
+        .rules_dirs = try rules_dirs(
+            arena,
+            folders.home,
+            launch,
+            init.environ_map.get("YMIR_RULES_DIR") orelse "",
+        ),
         .rewind_plan = if (coordinated and !std.mem.eql(u8, init.environ_map.get("YMIR_CP_PLAN") orelse "1", "0"))
             switch (coordination.coordinator.caller.role) {
                 .main => .{ .db = coordination.planner_db, .target = .{ .main = .{
@@ -1547,6 +1553,22 @@ const CTX_AT_ENV = "CTX_AT";
 fn env_fold_at(env: *const std.process.Environ.Map) u64 {
     const text = env.get(CTX_AT_ENV) orelse return 0;
     return std.fmt.parseInt(u64, std.mem.trim(u8, text, " \t"), 10) catch 0;
+}
+
+/// The stream rule folders: the user's, the project's, then `YMIR_RULES_DIR` (`agent/rules.zig`).
+fn rules_dirs(
+    arena: std.mem.Allocator,
+    home: []const u8,
+    cwd: []const u8,
+    extra: []const u8,
+) error{OutOfMemory}![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = try .initCapacity(arena, 3);
+    dirs.appendAssumeCapacity(try std.fs.path.join(arena, &.{ home, ".ymir", "rules" }));
+    if (cwd.len > 0) {
+        dirs.appendAssumeCapacity(try std.fs.path.join(arena, &.{ cwd, ".ymir", "rules" }));
+    }
+    if (extra.len > 0) dirs.appendAssumeCapacity(extra);
+    return dirs.items;
 }
 
 /// The words of an on/off environment switch (`YMIR_KEEPWARM`); another word is on.

@@ -6191,3 +6191,106 @@ test "agent core: bench telemetry: a call_stats line per attempt; the wait is in
     try testing.expectEqual(@as(usize, 1), usage_rows.len);
     try testing.expectEqual(@as(i64, 2), usage_rows[0].object.get("attempts").?.integer);
 }
+
+/// A folder with one rule file in it; the agent of `h` reads it at its first run.
+const RuleFolder = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    dirs: [1][]const u8 = undefined,
+
+    fn init(rule: *RuleFolder, text: []const u8) !void {
+        rule.tmp = testing.tmpDir(.{});
+        errdefer rule.tmp.cleanup();
+        rule.arena = .init(testing.allocator);
+        errdefer rule.arena.deinit();
+        try rule.tmp.dir.writeFile(testing.io, .{ .sub_path = "rule.md", .data = text });
+        rule.dirs[0] = try rule.tmp.dir.realPathFileAlloc(testing.io, ".", rule.arena.allocator());
+    }
+
+    fn deinit(rule: *RuleFolder) void {
+        rule.arena.deinit();
+        rule.tmp.cleanup();
+    }
+};
+
+test "agent core: stream rules: a text match cuts the answer and asks again with the reminder" {
+    var rule: RuleFolder = undefined;
+    try rule.init("---\nname: no-bad\nttsr: \\bbad\\b\nscope: text\n---\nNever say it.");
+    defer rule.deinit();
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "this is bad" } },
+        .{ .script = .{ .text = "still bad" } },
+        .{ .script = .{ .text = "bad again" } },
+        .{ .script = .{ .text = "fine" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.rules_dirs = &rule.dirs;
+    const agent = h.native.agent();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try agent.prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    const note = "note warning Rule no-bad stopped the answer: asked again with it\n";
+    // The cut answer ends empty; the rule fires once per run: its second match stays.
+    try testing.expectEqualStrings("start\ndelta this is bad\nend \n" ++ note ++
+        "start\ndelta still bad\nend still bad\ndone\n", out.written());
+    // A new run: the rule can fire again.
+    out.clearRetainingCapacity();
+    try agent.prompt(.{ .text = "more" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("start\ndelta bad again\nend \n" ++ note ++
+        "start\ndelta fine\nend fine\ndone\n", out.written());
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(4, bodies.len);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const reminder = "<system-reminder>Rule no-bad (your answer was stopped and is asked " ++
+        "again):\nNever say it.</system-reminder>";
+    try testing.expectEqualStrings("go", try last_user_text(arena.allocator(), bodies[0]));
+    try testing.expectEqualStrings(reminder, try last_user_text(arena.allocator(), bodies[1]));
+    // What streamed before the cut is not in the request that comes again.
+    try testing.expect(std.mem.find(u8, bodies[1], "this is bad") == null);
+    // The reminder stays in the context; the cut answer is gone from it.
+    try testing.expectEqual(1, std.mem.count(u8, bodies[3], "Never say it.") - 1);
+    try testing.expect(std.mem.find(u8, bodies[3], "this is bad") == null);
+    try testing.expect(std.mem.find(u8, bodies[3], "still bad") != null);
+    try testing.expectEqualStrings(reminder, try last_user_text(arena.allocator(), bodies[3]));
+}
+
+test "agent core: stream rules: a tool rule cuts on the call's arguments, not on text" {
+    var rule: RuleFolder = undefined;
+    try rule.init("---\nname: danger\nttsr: rm -rf\nscope: tool\n---\nNo deletes.");
+    defer rule.deinit();
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .text = "", .tool = "rm -rf /" } },
+        .{ .script = .{ .text = "rm -rf is out" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.config.rules_dirs = &rule.dirs;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    // The call never runs: no tool item; the text of the next answer matches no tool rule.
+    try testing.expectEqualStrings(
+        "note warning Rule danger stopped the answer: asked again with it\n" ++
+            "start\ndelta rm -rf is out\nend rm -rf is out\ndone\n",
+        out.written(),
+    );
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings(
+        "<system-reminder>Rule danger (your answer was stopped and is asked again):\n" ++
+            "No deletes.</system-reminder>",
+        try last_user_text(arena.allocator(), bodies[1]),
+    );
+    try testing.expect(std.mem.find(u8, bodies[1], "rm -rf /") == null);
+}
