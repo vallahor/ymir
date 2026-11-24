@@ -1218,6 +1218,8 @@ pub const Palette = struct {
         const end = @min(listed.len, first + rows_shown);
         const grouped = palette.level == .models;
         const access = palette.level == .access;
+        const command = palette.level == .command;
+        const row_height = if (command) ctx.metrics.control_height(.medium) else line;
         if (access) {
             palette.access_targets = .initFill(.none);
             palette.access_layer = ctx.layer;
@@ -1241,8 +1243,14 @@ pub const Palette = struct {
                 .key = .{ .number = @intCast(index) },
                 .tag = if (selected) "palette_selected" else "",
                 .width = .grow,
-                .height = .{ .fixed = line },
+                .height = .{ .fixed = row_height },
                 .gap = .sm,
+                // Give the rounded label ink room above the cap band.
+                .padding_top = if (command and ctx.metrics.unit == .pixel)
+                    .label_overhang
+                else
+                    null,
+                .align_y = if (command) .center else .start,
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
@@ -1268,7 +1276,8 @@ pub const Palette = struct {
                 _ = try ymui.label(ctx, @src(), head, .{ .color = color, .wrap = .none });
                 _ = try ymui.label(ctx, @src(), tail, .{ .color = color, .wrap = .none });
             } else {
-                try draw_matched(ctx, row.label, palette.filter(), color, .ui);
+                const style: MatchStyle = if (command) .center else .line;
+                try draw_match(ctx, row.label, palette.filter(), color, .ui, style);
                 _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
             }
             ymui.row_end(ctx);
@@ -1395,6 +1404,19 @@ pub fn draw_matched(
     color: ymui.command.ColorToken,
     role: ymui.metrics.TextRole,
 ) Error!void {
+    try draw_match(ctx, label, typed_filter, color, role, .line);
+}
+
+const MatchStyle = enum { line, center };
+
+fn draw_match(
+    ctx: *Context,
+    label: []const u8,
+    typed_filter: []const u8,
+    color: ymui.command.ColorToken,
+    role: ymui.metrics.TextRole,
+    style: MatchStyle,
+) Error!void {
     var runs_buffer: [FILTER_BYTES_MAX]Span = undefined;
     const found = fuzzy_match(label, typed_filter, &runs_buffer);
     const runs = if (found) |matched| matched.runs else &.{};
@@ -1402,7 +1424,10 @@ pub fn draw_matched(
         _ = try ymui.label(ctx, @src(), label, .{ .role = role, .color = color, .wrap = .none });
         return;
     }
-    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = ctx.metrics.line } });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .height = if (style == .center) .grow else .{ .fixed = ctx.metrics.line },
+        .align_y = if (style == .center) .center else .start,
+    });
     var at: u32 = 0;
     var segment: u64 = 0;
     for (runs) |run| {
