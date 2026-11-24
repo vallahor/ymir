@@ -238,31 +238,26 @@ fn end_text_write(
         try w.writeByte('\n');
         try git_facts.write_line(w, &facts);
     }
+    // Unless the run simply ended well: its status and what the parent can do, before the
+    // result and the answer.
+    const status = Status.status_of(run, .{});
+    const has_status = status.phase != .done;
+    if (has_status) {
+        try w.writeAll("\n\nStatus: ");
+        try Status.write_text(w, run, status);
+        const next = Status.next(status.reason);
+        if (next.len != 0) try w.print("\nNext: {s}", .{next});
+    }
     if (evidence) |report| try red_green.write_notice(w, report);
     if (review.len != 0) try w.print("\n\n{s}", .{review});
-    if (run.state == .died) {
-        try write_exit_status(w, run);
-        try w.print("\n\n{s}", .{answer});
-    } else if (answer.len != 0) {
-        try w.print("\n\n{s}", .{answer});
-    }
+    if (has_status or answer.len != 0) try w.print("\n\n{s}", .{answer});
 }
 
-fn write_exit_status(w: *std.Io.Writer, run: *const Run) std.Io.Writer.Error!void {
+/// The parent must act on this end: the run did not end well, ended without its report, or
+/// is blocked.
+fn end_urgent(run: *const Run) bool {
     const status = Status.status_of(run, .{});
-    try w.print("\n\nStatus: {t}: {t}", .{ status.phase, status.reason });
-    const next = switch (status.reason) {
-        .provider => next: {
-            try w.print(" ({t})", .{run.cause});
-            break :next "fix the provider (login, quota, network), then worker resume";
-        },
-        .context_limit => "start a fresh worker from brief_of{id}",
-        .needs_user => "the user ends its cleanup (cleanup_resolve keep, retry or discard)",
-        .limit => "read the historical error; resume it if the task still applies",
-        .crash, .start, .tool, .host_restart, .other => "read its error; resume it once the cause is fixed, or do the task another way",
-        else => return,
-    };
-    try w.print("\nNext: {s}", .{next});
+    return run.state != .done or status.reason == .no_report or status.phase == .blocked;
 }
 
 pub fn cost_text(w: *std.Io.Writer, cost: f64) std.Io.Writer.Error!void {
@@ -839,6 +834,7 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
             .recipient = recipient,
             .text = text,
             .read = read,
+            .urgent = !read and end_urgent(run),
         };
         _ = try db_module.mail_send(scheduler.db, notice, now);
         for (watchers) |watcher| {
@@ -1380,11 +1376,13 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expect(std.mem.startsWith(
-        u8,
-        mails[0].text,
-        "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa",
-    ));
+    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa" ++
+        " · attempt 2\nUsage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
+        "subtree: cost unknown (excludes summaries and keepwarm)\n\nStatus: idle: no_report " ++
+        "(nudged once)\nNext: read its answer; resume it with text that asks for report{}, or " ++
+        "accept the answer\n\nok", mails[0].text);
+    // The parent must act on it.
+    try testing.expect(mails[0].urgent);
 }
 
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {
