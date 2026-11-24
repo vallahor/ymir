@@ -212,6 +212,7 @@ pub fn prerun(
         gate.resolver,
         list.grants(),
         call_id,
+        .{ .guide = &gate.guide, .worker = gate.session != .main, .on = gate.guide_on },
     );
     if (gate.db) |db| _ = prerun_module.write_audit(
         db,
@@ -952,6 +953,86 @@ test "policy gate: the pre-run check refuses a literal denied call and audits it
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+}
+
+fn prerun_text(
+    pol: []const u8,
+    calls: []const prerun_module.LiteralCall,
+    arena: std.mem.Allocator,
+    clock: *FakeClock,
+    gate_out: *?PolicyGate,
+) ![]const u8 {
+    if (gate_out.* == null) {
+        const policy = try Policy.load(
+            testing.allocator,
+            &.{ null, null, pol },
+            .{ .workspace = "/p", .project = "/p" },
+        );
+        gate_out.* = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    }
+    return gate_out.*.?.prerun(arena, calls, "script-1");
+}
+
+test "policy_prerun_chain_once: each rule once for both call orders and both rule orders" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const chain: prerun_module.LiteralCall = .{
+        .name = "bash",
+        .native = true,
+        .args = "{\"command\":\"git push x && sh publish.sh\"}",
+        .line = 1,
+    };
+    const publish: prerun_module.LiteralCall = .{
+        .name = "bash",
+        .native = true,
+        .args = "{\"command\":\"sh publish.sh\"}",
+        .line = 2,
+    };
+    const push: prerun_module.LiteralCall = .{
+        .name = "bash",
+        .native = true,
+        .args = "{\"command\":\"git push y\"}",
+        .line = 2,
+    };
+    const push_rule = "Blocked by the project policy rule \"deny exec git push *\".";
+    const publish_rule = "Blocked by the project policy rule \"deny exec sh publish.sh\".";
+    const shown = "tools.bash{...} (bash git push x && sh publish.sh), " ++
+        "tools.bash{...} (bash sh publish.sh).";
+    const shown_reversed = "tools.bash{...} (bash sh publish.sh), " ++
+        "tools.bash{...} (bash git push x && sh publish.sh).";
+    for ([_][]const u8{
+        "{\"rules\":[{\"deny\":\"exec git push *\"},{\"deny\":\"exec sh publish.sh\"}]}",
+        "{\"rules\":[{\"deny\":\"exec sh publish.sh\"},{\"deny\":\"exec git push *\"}]}",
+    }) |pol| {
+        var gate: ?PolicyGate = null;
+        defer if (gate) |*open| open.deinit();
+        // [A, B]: the chain's call names its own rule (the longer pattern), then the other
+        // rule of its chain; the second call's rule is already named. One guide line.
+        const text = try prerun_text(pol, &.{ chain, publish }, arena, &clock, &gate);
+        try testing.expectEqualStrings(
+            prerun_module.REFUSED ++ " its 2 refused calls: " ++ shown ++ " " ++
+                publish_rule ++ " " ++ push_rule ++ "\n" ++ section.GUIDE,
+            text,
+        );
+        try testing.expectEqual(1, std.mem.count(u8, text, "deny exec git push *"));
+        try testing.expectEqual(1, std.mem.count(u8, text, "deny exec sh publish.sh"));
+        // [B, A]: the chain's call names only the rule the first call did not.
+        const reversed = try prerun_text(pol, &.{ publish, chain }, arena, &clock, &gate);
+        try testing.expectEqualStrings(
+            prerun_module.REFUSED ++ " its 2 refused calls: " ++ shown_reversed ++ " " ++
+                publish_rule ++ " " ++ push_rule,
+            reversed,
+        );
+        try testing.expectEqual(1, std.mem.count(u8, reversed, "deny exec git push *"));
+        try testing.expectEqual(1, std.mem.count(u8, reversed, "deny exec sh publish.sh"));
+        // [A, git push y]: the push rule the chain named is not named again for its own call.
+        const own = try prerun_text(pol, &.{ chain, push }, arena, &clock, &gate);
+        try testing.expectEqual(1, std.mem.count(u8, own, "deny exec git push *"));
+        try testing.expectEqual(1, std.mem.count(u8, own, "deny exec sh publish.sh"));
+        try testing.expect(std.mem.find(u8, own, "its 2 refused calls:") != null);
+    }
 }
 
 test "policy gate: the mode's ask has no rule line; what is command, else path, else the arguments" {
