@@ -317,6 +317,72 @@ test "policy that does not parse fails closed" {
     );
 }
 
+/// The global layer `text` loads with no error and denies `exec ls` itself.
+fn expect_open_deny(text: []const u8) !void {
+    var policy = try load(&.{text});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 0), policy.errors.len);
+    const verdict = decide(&policy, .exec, "ls");
+    try testing.expectEqual(policy_module.Decision.deny, verdict.decision);
+    try testing.expectEqual(policy_module.Layer.global, verdict.layer);
+    try testing.expectEqualStrings("deny exec ls", verdict.rule);
+    try testing.expect(decide(&policy, .file_read, "/p/a").layer != .global);
+}
+
+test "policy_parse: a rules value that is not an array gives no rules and no error" {
+    var policy = try load(&.{"{\"rules\":{\"deny\":\"exec ls\"}}"});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 0), policy.errors.len);
+    try testing.expect(decide(&policy, .exec, "ls").layer != .global);
+    try testing.expect(decide(&policy, .file_read, "/p/a").layer != .global);
+}
+
+test "policy_parse: a decision that is not a string is not read; none left: the layer closes" {
+    try expect_open_deny("{\"rules\":[{\"ask\":5,\"deny\":\"exec ls\"}]}");
+    var policy = try load(&.{"{\"rules\":[{\"deny\":5}]}"});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 1), policy.errors.len);
+    try testing.expectEqualStrings(
+        "global : rule without deny, ask or allow",
+        policy.errors[0],
+    );
+}
+
+test "policy_parse: a long policy text parses whole" {
+    const head = "{\"rules\":[{\"deny\":\"exec ls\",\"why\":\"";
+    const tail = "\"}]}";
+    const text = try testing.allocator.alloc(u8, head.len + 300 * 1024 + tail.len);
+    defer testing.allocator.free(text);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len .. text.len - tail.len], 'x');
+    @memcpy(text[text.len - tail.len ..], tail);
+    try expect_open_deny(text);
+}
+
+test "policy_parse: a layer with many rules keeps them all" {
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try text.writer.writeAll("{\"rules\":[");
+    for (0..600) |index| try text.writer.print("{{\"ask\":\"exec tool{d}\"}},", .{index});
+    try text.writer.writeAll("{\"deny\":\"exec ls\"}]}");
+    try expect_open_deny(text.written());
+    var policy = try load(&.{text.written()});
+    defer policy.deinit();
+    try testing.expectEqualStrings("ask exec tool599", decide(&policy, .exec, "tool599").rule);
+}
+
+test "policy_parse: a bad escalate list or entry is skipped; the layer keeps its rules" {
+    try expect_open_deny("{\"rules\":[{\"deny\":\"exec ls\"}],\"escalate\":5}");
+    const entries = "{\"rules\":[{\"deny\":\"exec ls\"}],\"escalate\":[5," ++
+        "{\"match\":\"exec x\",\"to\":\"nobody\"},{\"match\":\"Bash(x)\",\"to\":\"user\"}," ++
+        "{\"to\":\"user\"},{\"match\":\"exec make *\",\"to\":\"user\"}]}";
+    try expect_open_deny(entries);
+    var policy = try load(&.{entries});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 1), policy.escalations.len);
+    try testing.expectEqualStrings("make *", policy.escalations[0].rule.pattern);
+}
+
 test "no rule: the mode decides and the verdict names the mode" {
     var policy = try load(&.{});
     defer policy.deinit();

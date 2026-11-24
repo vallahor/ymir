@@ -945,11 +945,6 @@ fn start_with_options(
                 "worker start: policy: {s}",
                 .{chain_diagnostics.why},
             ),
-            error.TooManyRules => return coordinator.refuse(
-                arena,
-                "worker start: policy: the worker chain has more than {d} rules",
-                .{policy_layers.LAYER_RULES_MAX},
-            ),
         };
     var buffer: [19]u8 = undefined;
     const id = coordinator.new_id(&buffer);
