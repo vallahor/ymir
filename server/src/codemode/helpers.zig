@@ -5726,8 +5726,8 @@ fn git_worktree(
         const q = try quote(arena, name);
         try cmd.print(
             arena,
-            " && fork=$({s} merge-base {s} HEAD) && printf '%s\\n' \"$fork\"" ++
-                " && {s} rev-list --left-right --count {s}...HEAD",
+            " && {{ fork=$({s} merge-base -- {s} HEAD 2>/dev/null) || exit 123; }}" ++
+                " && printf '%s\\n' \"$fork\" && {s} rev-list --left-right --count {s}...HEAD",
             .{ g, q, g, q },
         );
     }
@@ -6144,6 +6144,12 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
             value.truthy(try get_field(ev, r, "truncated")))
         {
             return c.fail(try text_of(ev, try get_field(ev, r, "text")));
+        }
+        const base = get(ev, t, "base");
+        if (exit.u.i == 123 and base.kind == .string) {
+            return c.failf("no fork point of {s} and HEAD (unknown ref?)", .{
+                try json.encode(ev, &.{base}),
+            });
         }
         if (get(ev, t, "rev").kind == .string) switch (exit.u.i) {
             121 => if (std.mem.startsWith(u8, output, "git status failed in ")) {

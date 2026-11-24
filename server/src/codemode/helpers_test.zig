@@ -2298,6 +2298,14 @@ test "codemode helpers: git case 43 reads one private repository through public 
     for ([_]Case{
         .{ .source = "return git()", .text = clean },
         .{ .source = "return git(false)", .text = clean },
+        .{
+            .source = "return select(2, pcall(git, {base='x'}))",
+            .text = "no fork point of \"x\" and HEAD (unknown ref?)",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {base='x'}))",
+            .text = "no fork point of \"x\" and HEAD (unknown ref?)",
+        },
         .{ .source = "return git{symbols='x'}", .text = clean },
         .{ .source = "return git_data{hunks='x'}.text", .text = clean },
         .{ .source = "return git_data{log='x'}.text", .text = clean },
@@ -2695,7 +2703,8 @@ test "codemode helpers: git and git_data run git through bash" {
             .text = "main @ abc1234, base main (fork abc1234): 0 ahead, 0 behind\nstatus: " ++
                 "0\ndiff (vs fork point): 0 files, +0 -0\ncheck: clean",
             .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
-                "--short HEAD && fork=$(git merge-base 'main' HEAD) && printf " ++
+                "--short HEAD && { fork=$(git merge-base -- 'main' HEAD 2>/dev/null) " ++
+                "|| exit 123; } && printf " ++
                 "'%s\\\\n' \\\"$fork\\\" && git rev-list --left-right --count " ++
                 "'main'...HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git " ++
                 "status --porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && " ++
