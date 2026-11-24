@@ -1393,3 +1393,689 @@ fn cell(
         else => try text.writeByte(byte),
     };
 }
+
+const testing = std.testing;
+
+/// A test value of one bound argument.
+const Arg = union(enum) { int: i64, text: []const u8, boolean: bool };
+
+const Built = struct {
+    sql: []const u8 = "",
+    /// The bound values after the two of the session-tree root (the caller id and session).
+    args: []const Value = &.{},
+    scope_text: []const u8 = "",
+    problem: []const u8 = "",
+};
+
+const MAIN_CALLER: Caller = .{ .id = "sup:s1", .session = "s1", .cwd = "/p" };
+const WORKER_CALLER: Caller = .{
+    .id = "yw_w",
+    .session = "s_m",
+    .cwd = "/p",
+    .role = .worker,
+    .plan = 7,
+};
+const PLAN_CALLER: Caller = .{ .id = "sup:s_m", .session = "s_m", .cwd = "/p", .plan = 7 };
+
+fn parse_args(arena: Allocator, request: []const u8) !Args {
+    return std.json.parseFromSliceLeaky(Args, arena, request, .{ .allocate = .alloc_always });
+}
+
+/// Builds the SQL of `request` as `run` does after its checks of from, limit and of.
+fn build_text(arena: Allocator, request: []const u8, caller: Caller, step: i64) !Built {
+    const args = try parse_args(arena, request);
+    const from = std.meta.stringToEnum(From, args.from.?.string).?;
+    var builder: Builder = .{ .arena = arena, .from = from, .caller = caller, .step = step };
+    const limit: u32 = if (args.limit) |value| @intCast(value.integer) else 20;
+    const sql = build(&builder, args, limit) catch |err| switch (err) {
+        error.InvalidQuery => return .{ .problem = builder.problem },
+        else => |rest| return rest,
+    };
+    try testing.expect(builder.args.items.len >= 3);
+    try testing.expectEqualStrings(caller.id, builder.args.items[0].string);
+    try testing.expectEqualStrings(caller.session, builder.args.items[1].string);
+    return .{ .sql = sql, .args = builder.args.items[2..], .scope_text = builder.scope_text };
+}
+
+/// The SQL after the session-tree root, with the entity's scope as <scope> and the scope
+/// guards of the joins removed; the scope test checks them.
+fn unscoped(arena: Allocator, from: From, sql: []const u8) ![]const u8 {
+    const root_end = "?2) SELECT ";
+    const start = std.mem.find(u8, sql, root_end) orelse return error.TestUnexpectedResult;
+    var out = sql[start + root_end.len - "SELECT ".len ..];
+    if (try scope(from, "t", arena)) |on| {
+        out = try std.mem.replaceOwned(u8, arena, out, on, "<scope>");
+    }
+    for (entities.get(from).relations) |relation| {
+        const alias = try arena.print("r_{t}", .{relation.name});
+        const guard = try scope(relation.target, alias, arena) orelse continue;
+        out = try std.mem.replaceOwned(u8, arena, out, try arena.print(" AND {s}", .{guard}), "");
+    }
+    return out;
+}
+
+fn expect_args(expected: []const Arg, actual: []const Value) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| switch (want) {
+        .int => |v| {
+            try testing.expect(got == .integer);
+            try testing.expectEqual(v, got.integer);
+        },
+        .text => |v| {
+            try testing.expect(got == .string);
+            try testing.expectEqualStrings(v, got.string);
+        },
+        .boolean => |v| {
+            try testing.expect(got == .bool);
+            try testing.expectEqual(v, got.bool);
+        },
+    };
+}
+
+const Good = struct { request: []const u8, sql: []const u8, args: []const Arg };
+
+const STEP_STATE_CASE = "CASE t.\"state\" WHEN 0 THEN 'todo' WHEN 1 THEN 'active' " ++
+    "WHEN 2 THEN 'done' WHEN 3 THEN 'skipped' WHEN 4 THEN 'blocked' ELSE t.\"state\" END";
+
+const GOOD = [_]Good{
+    // 1. Defaults: the shown fields, the default order, LIMIT 20 (+1 to see more).
+    .{
+        .request = "{\"from\":\"kv\"}",
+        .sql = "SELECT t.\"key\" AS \"key\", t.\"value\" AS \"value\" FROM main.\"kv\" AS t " ++
+            "WHERE <scope> ORDER BY t.\"key\" LIMIT ?",
+        .args = &.{.{ .int = 21 }},
+    },
+    // 2. Equality; a JSON path field; order descending; limit.
+    .{
+        .request = "{\"from\":\"runs\",\"where\":{\"state\":\"done\",\"plan\":896}," ++
+            "\"select\":[\"id\",\"cost\"],\"order\":\"-created\",\"limit\":2}",
+        .sql = "SELECT t.\"id\" AS \"id\", json_extract(t.\"data\", '$.cost') AS \"cost\" " ++
+            "FROM main.\"run\" AS t WHERE <scope> AND CAST(t.\"plan\" AS INTEGER) = ? " ++
+            "AND t.\"state\" = ? ORDER BY t.\"created\" DESC LIMIT ?",
+        .args = &.{ .{ .int = 896 }, .{ .text = "done" }, .{ .int = 3 } },
+    },
+    // 3. Select as one name.
+    .{
+        .request = "{\"from\":\"kv\",\"select\":\"key\",\"order\":\"key\"}",
+        .sql = "SELECT t.\"key\" AS \"key\" FROM main.\"kv\" AS t WHERE <scope> " ++
+            "ORDER BY t.\"key\" LIMIT ?",
+        .args = &.{.{ .int = 21 }},
+    },
+    // 4. gt, lt, ge, le (each ANDed, in name order).
+    .{
+        .request = "{\"from\":\"events\",\"select\":\"seq\",\"where\":{\"seq\":{\"gt\":1," ++
+            "\"lt\":9},\"at\":{\"ge\":2,\"le\":8}}}",
+        .sql = "SELECT t.\"seq\" AS \"seq\" FROM main.\"event\" AS t WHERE <scope> " ++
+            "AND t.\"at\" >= ? AND t.\"at\" <= ? AND t.\"seq\" > ? AND t.\"seq\" < ? " ++
+            "ORDER BY t.\"seq\" DESC LIMIT ?",
+        .args = &.{ .{ .int = 2 }, .{ .int = 8 }, .{ .int = 1 }, .{ .int = 9 }, .{ .int = 21 } },
+    },
+    // 5. like, in.
+    .{
+        .request = "{\"from\":\"kv\",\"select\":\"key\",\"where\":{\"key\":{\"like\":\"bus%\"}," ++
+            "\"value\":{\"in\":[\"a\",\"b\"]}}}",
+        .sql = "SELECT t.\"key\" AS \"key\" FROM main.\"kv\" AS t WHERE <scope> " ++
+            "AND t.\"key\" LIKE ? AND t.\"value\" IN (?, ?) ORDER BY t.\"key\" LIMIT ?",
+        .args = &.{ .{ .text = "bus%" }, .{ .text = "a" }, .{ .text = "b" }, .{ .int = 21 } },
+    },
+    // 6. null.
+    .{
+        .request = "{\"from\":\"criteria\",\"select\":\"k\",\"where\":{\"pass\":{\"null\":true}," ++
+            "\"note\":{\"null\":false}}}",
+        .sql = "SELECT t.\"k\" AS \"k\" FROM planner.\"criterion\" AS t WHERE <scope> " ++
+            "AND t.\"note\" IS NOT NULL AND t.\"pass\" IS NULL ORDER BY t.\"k\" LIMIT ?",
+        .args = &.{.{ .int = 21 }},
+    },
+    // 7. A boolean; an integer field takes a whole float. Mail keeps its caller default.
+    .{
+        .request = "{\"from\":\"mail\",\"select\":\"id\",\"where\":{\"urgent\":true,\"id\":3.0}," ++
+            "\"order\":\"id\"}",
+        .sql = "SELECT t.\"id\" AS \"id\" FROM main.\"mail\" AS t WHERE <scope> " ++
+            "AND t.\"id\" = ? AND t.\"urgent\" = ? AND (t.sender = ? OR t.recipient = ?) " ++
+            "ORDER BY t.\"id\" LIMIT ?",
+        .args = &.{
+            .{ .int = 3 },         .{ .boolean = true }, .{ .text = "sup:s1" },
+            .{ .text = "sup:s1" }, .{ .int = 21 },
+        },
+    },
+    // 8. A number field takes an integer.
+    .{
+        .request = "{\"from\":\"runs\",\"select\":\"id\",\"where\":{\"cost\":{\"gt\":1}}," ++
+            "\"order\":\"id\"}",
+        .sql = "SELECT t.\"id\" AS \"id\" FROM main.\"run\" AS t WHERE <scope> " ++
+            "AND json_extract(t.\"data\", '$.cost') > ? ORDER BY t.\"id\" LIMIT ?",
+        .args = &.{ .{ .int = 1 }, .{ .int = 21 } },
+    },
+    // 9. An integer-coded field: its names in and out.
+    .{
+        .request = "{\"from\":\"steps\",\"select\":[\"n\",\"state\"],\"where\":{\"state\":" ++
+            "{\"in\":[\"done\",\"blocked\"]},\"plan\":900}}",
+        .sql = "SELECT t.\"n\" AS \"n\", " ++ STEP_STATE_CASE ++ " AS \"state\" " ++
+            "FROM planner.\"step\" AS t WHERE <scope> AND t.\"plan\" = ? " ++
+            "AND t.\"state\" IN (?, ?) ORDER BY t.\"n\" LIMIT ?",
+        .args = &.{ .{ .int = 900 }, .{ .int = 2 }, .{ .int = 4 }, .{ .int = 21 } },
+    },
+    // 10. An integer-coded field: equality with its name.
+    .{
+        .request = "{\"from\":\"plans\",\"select\":\"id\",\"where\":{\"state\":\"open\"}}",
+        .sql = "SELECT t.\"id\" AS \"id\" FROM planner.\"plan\" AS t WHERE <scope> " ++
+            "AND t.\"state\" = ? ORDER BY t.\"id\" DESC LIMIT ?",
+        .args = &.{ .{ .int = 0 }, .{ .int = 21 } },
+    },
+    // 11. A relation in the same database.
+    .{
+        .request = "{\"from\":\"events\",\"select\":[\"run\",\"run.name\"]," ++
+            "\"where\":{\"run.state\":\"done\"}}",
+        .sql = "SELECT t.\"run\" AS \"run\", r_run.\"name\" AS \"run.name\" " ++
+            "FROM main.\"event\" AS t LEFT JOIN main.\"run\" AS r_run ON r_run.id = t.\"run\" " ++
+            "WHERE <scope> AND r_run.\"state\" = ? ORDER BY t.\"seq\" DESC LIMIT ?",
+        .args = &.{ .{ .text = "done" }, .{ .int = 21 } },
+    },
+    // 12. A relation to another database (planner.db is attached as planner).
+    .{
+        .request = "{\"from\":\"runs\",\"select\":[\"id\",\"plan.title\"]," ++
+            "\"where\":{\"plan.state\":\"open\"},\"order\":\"id\"}",
+        .sql = "SELECT t.\"id\" AS \"id\", r_plan.\"title\" AS \"plan.title\" " ++
+            "FROM main.\"run\" AS t LEFT JOIN planner.\"plan\" AS r_plan " ++
+            "ON r_plan.id = CAST(t.\"plan\" AS INTEGER) WHERE <scope> " ++
+            "AND r_plan.\"state\" = ? ORDER BY t.\"id\" LIMIT ?",
+        .args = &.{ .{ .int = 0 }, .{ .int = 21 } },
+    },
+    // 13. count.
+    .{
+        .request = "{\"from\":\"runs\",\"count\":true,\"where\":{\"state\":\"done\"}}",
+        .sql = "SELECT count(*) AS \"count\" FROM main.\"run\" AS t WHERE <scope> " ++
+            "AND t.\"state\" = ? LIMIT ?",
+        .args = &.{ .{ .text = "done" }, .{ .int = 21 } },
+    },
+    // 14. group (ordered by count, most first).
+    .{
+        .request = "{\"from\":\"runs\",\"group\":\"state\"}",
+        .sql = "SELECT t.\"state\" AS \"state\", count(*) AS \"count\" FROM main.\"run\" AS t " ++
+            "WHERE <scope> GROUP BY \"state\" ORDER BY \"count\" DESC LIMIT ?",
+        .args = &.{.{ .int = 21 }},
+    },
+    // 15. group by two fields, ordered by a group field.
+    .{
+        .request = "{\"from\":\"steps\",\"group\":[\"plan\",\"state\"],\"order\":\"plan\"," ++
+            "\"limit\":5}",
+        .sql = "SELECT t.\"plan\" AS \"plan\", " ++ STEP_STATE_CASE ++ " AS \"state\", " ++
+            "count(*) AS \"count\" FROM planner.\"step\" AS t WHERE <scope> " ++
+            "GROUP BY \"plan\", \"state\" ORDER BY t.\"plan\" LIMIT ?",
+        .args = &.{.{ .int = 6 }},
+    },
+    // 16. A value never goes into the SQL.
+    .{
+        .request = "{\"from\":\"kv\",\"select\":\"key\",\"where\":{\"key\":\"x' OR 1=1 --\"}}",
+        .sql = "SELECT t.\"key\" AS \"key\" FROM main.\"kv\" AS t WHERE <scope> " ++
+            "AND t.\"key\" = ? ORDER BY t.\"key\" LIMIT ?",
+        .args = &.{ .{ .text = "x' OR 1=1 --" }, .{ .int = 21 } },
+    },
+    // 17. limit at its max.
+    .{
+        .request = "{\"from\":\"kv\",\"select\":\"key\",\"limit\":200}",
+        .sql = "SELECT t.\"key\" AS \"key\" FROM main.\"kv\" AS t WHERE <scope> " ++
+            "ORDER BY t.\"key\" LIMIT ?",
+        .args = &.{.{ .int = 201 }},
+    },
+};
+
+fn expect_good(good: Good) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const built = try build_text(arena, good.request, MAIN_CALLER, 0);
+    try testing.expectEqualStrings("", built.problem);
+    const args = try parse_args(arena, good.request);
+    const from = std.meta.stringToEnum(From, args.from.?.string).?;
+    try testing.expectEqualStrings(good.sql, try unscoped(arena, from, built.sql));
+    try expect_args(good.args, built.args);
+}
+
+test "query map: rules 1: defaults: the shown fields, the default order, LIMIT 20 (+1)" {
+    try expect_good(GOOD[0]);
+}
+
+test "query map: rules 2: equality, a JSON path field, order descending, limit" {
+    try expect_good(GOOD[1]);
+}
+
+test "query map: rules 3: select as one name" {
+    try expect_good(GOOD[2]);
+}
+
+test "query map: rules 4: gt, lt, ge, le, each ANDed in name order" {
+    try expect_good(GOOD[3]);
+}
+
+test "query map: rules 5: like and in" {
+    try expect_good(GOOD[4]);
+}
+
+test "query map: rules 6: null true and false" {
+    try expect_good(GOOD[5]);
+}
+
+test "query map: rules 7: a boolean; an integer field takes a whole float" {
+    try expect_good(GOOD[6]);
+}
+
+test "query map: rules 8: a number field takes an integer" {
+    try expect_good(GOOD[7]);
+}
+
+test "query map: rules 9: an integer-coded field: its names in and out" {
+    try expect_good(GOOD[8]);
+}
+
+test "query map: rules 10: an integer-coded field: equality with its name" {
+    try expect_good(GOOD[9]);
+}
+
+test "query map: rules 11: a relation in the same database" {
+    try expect_good(GOOD[10]);
+}
+
+test "query map: rules 12: a relation to another database is attached" {
+    try expect_good(GOOD[11]);
+}
+
+test "query map: rules 13: count" {
+    try expect_good(GOOD[12]);
+}
+
+test "query map: rules 14: group, ordered by count, most first" {
+    try expect_good(GOOD[13]);
+}
+
+test "query map: rules 15: group by two fields, order by a group field, limit" {
+    try expect_good(GOOD[14]);
+}
+
+test "query map: rules 16: a value never goes into the SQL" {
+    try expect_good(GOOD[15]);
+}
+
+test "query map: rules 17: limit at its max" {
+    try expect_good(GOOD[16]);
+}
+
+/// project.db and planner.db files with the run and step columns that `run` reads for the
+/// caller's step; the session database is in memory.
+const TestPlace = struct {
+    tmp: testing.TmpDir,
+    project: sqlite.Db,
+    planner: sqlite.Db,
+
+    fn init(fixture: *TestPlace) !void {
+        fixture.tmp = testing.tmpDir(.{});
+        errdefer fixture.tmp.cleanup();
+        var buffer: [256]u8 = undefined;
+        fixture.project = try sqlite.Db.open(try std.mem.printSentinel(
+            &buffer,
+            ".zig-cache/tmp/{s}/project.db",
+            .{&fixture.tmp.sub_path},
+            0,
+        ), .read_write_create);
+        errdefer fixture.project.close();
+        try fixture.project.exec("CREATE TABLE run (id TEXT, plan, step, supervisor)");
+        fixture.planner = try sqlite.Db.open(try std.mem.printSentinel(
+            &buffer,
+            ".zig-cache/tmp/{s}/planner.db",
+            .{&fixture.tmp.sub_path},
+            0,
+        ), .read_write_create);
+        errdefer fixture.planner.close();
+        try fixture.planner.exec("CREATE TABLE step (plan, n, who, state)");
+    }
+
+    fn deinit(fixture: *TestPlace) void {
+        fixture.planner.close();
+        fixture.project.close();
+        fixture.tmp.cleanup();
+    }
+
+    fn place(fixture: *TestPlace, caller: Caller) Place {
+        return .{
+            .project = fixture.project,
+            .planner = fixture.planner,
+            .session = ":memory:",
+            .caller = caller,
+        };
+    }
+};
+
+const BAD = [_][2][]const u8{
+    .{ "{}", "query: from names the entity; entities: runs, events, mail, messages, " ++
+        "settings, session_settings, kv, lessons, plans, steps, criteria, entries" },
+    .{ "{\"from\":\"run\"}", "query: unknown entity run; entities: runs, events," },
+    .{ "{\"from\":\"runs\",\"select\":[\"id\",\"cots\"]}", "query: unknown field cots in runs; " ++
+        "fields: id, name, state, parent, supervisor, created, ended, plan, step, task, model, " ++
+        "agent, cost, input, output, error, branch, worktree, answer; " ++
+        "relations: plan.<field of plans>, parent.<field of runs>" },
+    .{ "{\"from\":\"kv\",\"where\":{\"nope\":1}}", "query: unknown field nope in kv; " ++
+        "fields: key, value" },
+    .{ "{\"from\":\"kv\",\"order\":\"-nope\"}", "query: unknown field nope in kv" },
+    .{ "{\"from\":\"kv\",\"group\":\"nope\"}", "query: unknown field nope in kv" },
+    .{ "{\"from\":\"runs\",\"select\":\"plan.nope\"}", "query: unknown field nope in plans " ++
+        "(runs.plan -> plans); fields: id, title, summary, state, session, cwd, created, updated" },
+    .{ "{\"from\":\"runs\",\"select\":\"model.id\"}", "query: unknown relation model in runs; " ++
+        "relations: plan.<field of plans>, parent.<field of runs>" },
+    .{ "{\"from\":\"kv\",\"select\":\"key.x\"}", "query: unknown relation key in kv; " ++
+        "relations: none" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":{\"eq\":1}}}", "query: unknown operator eq on " ++
+        "runs.plan; operators: gt, lt, ge, le, like, in, null (or a value for equality)" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":\"900\"}}", "query: runs.plan takes an integer; " ++
+        "got text \"900\"" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":1.5}}", "query: runs.plan takes an integer; " ++
+        "got the number 1.5" },
+    .{ "{\"from\":\"runs\",\"where\":{\"state\":1}}", "query: runs.state takes text; " ++
+        "got the integer 1" },
+    .{ "{\"from\":\"runs\",\"where\":{\"cost\":\"1\"}}", "query: runs.cost takes a number; " ++
+        "got text \"1\"" },
+    .{ "{\"from\":\"mail\",\"where\":{\"urgent\":1}}", "query: mail.urgent takes a boolean; " ++
+        "got the integer 1" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan.title\":7}}", "query: plans.title takes text; " ++
+        "got the integer 7" },
+    .{ "{\"from\":\"steps\",\"where\":{\"state\":\"finished\"}}", "query: steps.state is one " ++
+        "of todo, active, done, skipped, blocked; got text \"finished\"" },
+    .{ "{\"from\":\"steps\",\"where\":{\"state\":{\"gt\":\"todo\"}}}", "query: steps.state " ++
+        "does not compare with gt; use a value or in" },
+    .{ "{\"from\":\"mail\",\"where\":{\"urgent\":{\"lt\":true}}}", "query: mail.urgent does " ++
+        "not compare with lt" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":{\"like\":\"9%\"}}}", "query: like is for text; " ++
+        "runs.plan is an integer" },
+    .{ "{\"from\":\"runs\",\"where\":{\"id\":{\"in\":[]}}}", "query: in takes a list of 1 to " ++
+        "100 values" },
+    .{ "{\"from\":\"runs\",\"where\":{\"id\":{\"in\":\"yw_a\"}}}", "query: in takes a list of " ++
+        "1 to 100 values" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":{\"in\":[1,\"2\"]}}}", "query: runs.plan takes " ++
+        "an integer; got text \"2\"" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":{\"null\":1}}}", "query: null takes true " ++
+        "(no value) or false (a value)" },
+    .{ "{\"from\":\"runs\",\"where\":{\"plan\":{}}}", "query: where plan: an empty table; " ++
+        "give a value or one of gt, lt, ge, le, like, in, null" },
+    .{ "{\"from\":\"runs\",\"where\":{\"id\":[\"a\",\"b\"]}}", "query: where id takes a value " ++
+        "or an operator table; a list goes in {[\"in\"]={...}}" },
+    .{ "{\"from\":\"runs\",\"where\":{\"id\":null}}", "query: where id: use {null=true} for " ++
+        "no value" },
+    .{ "{\"from\":\"runs\",\"where\":[\"id\"]}", "query: where is a table of field = value or " ++
+        "operators" },
+    .{ "{\"from\":\"runs\",\"select\":[]}", "query: select is empty" },
+    .{ "{\"from\":\"runs\",\"select\":[1]}", "query: select is a list of field names" },
+    .{ "{\"from\":\"runs\",\"select\":7}", "query: select is a field name or a list of them" },
+    .{ "{\"from\":\"runs\",\"count\":true,\"select\":\"id\"}", "query: select does not go " ++
+        "with count or group" },
+    .{ "{\"from\":\"runs\",\"count\":1}", "query: count is true or false" },
+    .{ "{\"from\":\"runs\",\"group\":\"state\",\"order\":\"id\"}", "query: order with group " ++
+        "is by count or a group field (state)" },
+    .{ "{\"from\":\"runs\",\"limit\":0}", "query: limit is an integer from 1 to 200" },
+    .{ "{\"from\":\"runs\",\"limit\":201}", "query: limit is an integer from 1 to 200" },
+    .{ "{\"from\":\"runs\",\"limit\":\"5\"}", "query: limit is an integer from 1 to 200" },
+    .{ "{\"from\":\"runs\",\"of\":\"s_one\"}", "query: of is for messages and " ++
+        "session_settings; runs is in the project database" },
+    .{ "{\"from\":\"messages\",\"of\":\"../x\"}", "query: of is a session or run id" },
+};
+
+test "query map: rules: each good request makes its SQL; each bad request is refused with the valid names" {
+    for (GOOD) |good| try expect_good(good);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for (BAD) |bad| {
+        const result = try run(fixture.place(MAIN_CALLER), arena, try parse_args(arena, bad[0]));
+        try testing.expect(result.failed);
+        if (!std.mem.startsWith(u8, result.text, bad[1])) {
+            std.debug.print("{s}:\n got {s}\nwant {s}\n", .{ bad[0], result.text, bad[1] });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "query map: scope: each scoped entity's condition comes first in WHERE; a joined row outside the tree is not joined" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (std.enums.values(From)) |from| {
+        const built = try build_text(arena, try arena.print("{{\"from\":\"{t}\"}}", .{from}), .{
+            .id = "sup:s1",
+            .session = "s1",
+            .cwd = "/p",
+        }, 0);
+        switch (from) {
+            .settings, .lessons, .messages, .session_settings => {
+                try testing.expect(try scope(from, "t", arena) == null);
+                try testing.expect(std.mem.find(u8, built.sql, " WHERE 1 ORDER BY") != null);
+            },
+            else => {
+                const on = (try scope(from, "t", arena)).?;
+                const where = try arena.print(" AS t WHERE {s}", .{on});
+                try testing.expect(std.mem.find(u8, built.sql, where) != null);
+            },
+        }
+    }
+    const joined = try build_text(
+        arena,
+        "{\"from\":\"runs\",\"select\":[\"id\",\"plan.title\",\"parent.name\"]}",
+        MAIN_CALLER,
+        0,
+    );
+    const plan_join = try arena.print("ON r_plan.id = CAST(t.\"plan\" AS INTEGER) AND {s}", .{
+        (try scope(.plans, "r_plan", arena)).?,
+    });
+    try testing.expect(std.mem.find(u8, joined.sql, plan_join) != null);
+    const parent_join = try arena.print("ON r_parent.id = t.\"parent\" AND {s}", .{
+        (try scope(.runs, "r_parent", arena)).?,
+    });
+    try testing.expect(std.mem.find(u8, joined.sql, parent_join) != null);
+    // A where cannot replace the scope.
+    const other = try build_text(
+        arena,
+        "{\"from\":\"runs\",\"where\":{\"supervisor\":\"s_other\"}}",
+        MAIN_CALLER,
+        0,
+    );
+    const kept = try arena.print(" WHERE {s} AND t.\"supervisor\" = ?", .{
+        (try scope(.runs, "t", arena)).?,
+    });
+    try testing.expect(std.mem.find(u8, other.sql, kept) != null);
+}
+
+const Case = struct {
+    request: []const u8,
+    caller: Caller,
+    step: i64,
+    /// In the SQL ("": none) and not in it ("": none).
+    has: []const u8,
+    not: []const u8,
+    scope_text: []const u8,
+};
+
+const NO_PLAN_CALLER: Caller = .{ .id = "sup:s_m", .session = "s_m", .cwd = "/p" };
+
+const CASES = [_]Case{
+    .{ .request = "{\"from\":\"steps\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"entries\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
+    .{ .request = "{\"from\":\"criteria\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ? AND t.n = ?", .not = "", .scope_text = "your session tree; plan 7 step 2 (yours)" },
+    .{ .request = "{\"from\":\"entries\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"entries\",\"where\":{\"plan\":8}}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.\"plan\" = ?", .not = "t.n = ?", .scope_text = "your session tree" },
+    .{ .request = "{\"from\":\"entries\",\"where\":{\"n\":1}}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.\"n\" = ? AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"decisions\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "t.n = ?", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"plan_runs\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.plan = ?", .not = "", .scope_text = "your session tree; plan 7 (yours)" },
+    .{ .request = "{\"from\":\"plan_runs\",\"where\":{\"run\":\"yw_a\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"run\" = ?", .not = "t.plan = ?", .scope_text = "your session tree" },
+    .{ .request = "{\"from\":\"plan_sessions\",\"where\":{\"session\":\"s_m\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"session\" = ?", .not = "t.plan = ?", .scope_text = "your session tree" },
+    .{ .request = "{\"from\":\"mail\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND (t.sender = ? OR t.recipient = ?)", .not = "", .scope_text = "your session tree; to or from yw_w (yours)" },
+    .{ .request = "{\"from\":\"mail\"}", .caller = PLAN_CALLER, .step = 2, .has = " AND (t.sender = ? OR t.recipient = ?)", .not = "", .scope_text = "to or from sup:s_m (yours)" },
+    .{ .request = "{\"from\":\"mail\",\"where\":{\"sender\":\"me\"}}", .caller = PLAN_CALLER, .step = 2, .has = " AND t.\"sender\" = ?", .not = "t.recipient = ?", .scope_text = "your session tree" },
+    .{ .request = "{\"from\":\"events\"}", .caller = WORKER_CALLER, .step = 2, .has = " AND t.run = ?", .not = "", .scope_text = "your session tree; run yw_w (yours)" },
+    .{ .request = "{\"from\":\"events\"}", .caller = PLAN_CALLER, .step = 2, .has = "", .not = "t.run = ?", .scope_text = "your session tree" },
+    .{ .request = "{\"from\":\"runs\"}", .caller = PLAN_CALLER, .step = 2, .has = "", .not = "t.id = ?", .scope_text = "your session tree" },
+    .{ .request = "{\"from\":\"settings\"}", .caller = WORKER_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "project-wide" },
+    // Messages: `run` names the session scope; the test below reads it through `run`.
+    .{ .request = "{\"from\":\"messages\"}", .caller = WORKER_CALLER, .step = 2, .has = " WHERE 1 ORDER BY", .not = "", .scope_text = "" },
+    .{ .request = "{\"from\":\"steps\"}", .caller = NO_PLAN_CALLER, .step = 0, .has = "", .not = "t.plan = ?", .scope_text = "your session tree" },
+};
+
+fn expect_case(case: Case) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const built = try build_text(arena, case.request, case.caller, case.step);
+    if (built.problem.len != 0) {
+        std.debug.print("{s}: {s}\n", .{ case.request, built.problem });
+        return error.TestUnexpectedResult;
+    }
+    if (case.has.len > 0) try testing.expect(std.mem.find(u8, built.sql, case.has) != null);
+    if (case.not.len > 0) try testing.expect(std.mem.find(u8, built.sql, case.not) == null);
+    if (std.mem.find(u8, built.scope_text, case.scope_text) == null) {
+        std.debug.print("{s}: scope {s}, want {s}\n", .{
+            case.request, built.scope_text, case.scope_text,
+        });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "query map: defaults 1: a worker's steps: its plan, not its step" {
+    try expect_case(CASES[0]);
+}
+
+test "query map: defaults 2: a worker's entries: its plan and step" {
+    try expect_case(CASES[1]);
+}
+
+test "query map: defaults 3: a worker's criteria: its plan and step" {
+    try expect_case(CASES[2]);
+}
+
+test "query map: defaults 4: a main's entries: its plan, not its step" {
+    try expect_case(CASES[3]);
+}
+
+test "query map: defaults 5: an explicit plan replaces the defaults" {
+    try expect_case(CASES[4]);
+}
+
+test "query map: defaults 6: an explicit n keeps the plan default" {
+    try expect_case(CASES[5]);
+}
+
+test "query map: defaults 7: a worker's decisions: its plan, not its step" {
+    try expect_case(CASES[6]);
+}
+
+test "query map: defaults 8: a main's plan_runs: its plan" {
+    try expect_case(CASES[7]);
+}
+
+test "query map: defaults 9: plan_runs with run keeps every plan" {
+    try expect_case(CASES[8]);
+}
+
+test "query map: defaults 10: plan_sessions with session keeps every plan" {
+    try expect_case(CASES[9]);
+}
+
+test "query map: defaults 11: a worker's mail: to or from it" {
+    try expect_case(CASES[10]);
+}
+
+test "query map: defaults 12: a main's mail: to or from its address" {
+    try expect_case(CASES[11]);
+}
+
+test "query map: defaults 13: mail with sender me replaces the default" {
+    try expect_case(CASES[12]);
+}
+
+test "query map: defaults 14: a worker's events: its run" {
+    try expect_case(CASES[13]);
+}
+
+test "query map: defaults 15: a main's events: no run default" {
+    try expect_case(CASES[14]);
+}
+
+test "query map: defaults 16: a main's runs: no id default" {
+    try expect_case(CASES[15]);
+}
+
+test "query map: defaults 17: settings are project-wide with no default" {
+    try expect_case(CASES[16]);
+}
+
+test "query map: defaults 18: messages read your session" {
+    try expect_case(CASES[17]);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: TestPlace = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = try run(
+        fixture.place(WORKER_CALLER),
+        arena,
+        try parse_args(arena, "{\"from\":\"messages\"}"),
+    );
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.startsWith(u8, result.text, "scope: your session\n"));
+}
+
+test "query map: defaults 19: a caller with no plan gets no plan default" {
+    try expect_case(CASES[18]);
+}
+
+test "query map: defaults: each case; me and mine are the caller's values; plan_runs reads project.db" {
+    for (CASES) |case| try expect_case(case);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const mail = try build_text(arena, "{\"from\":\"mail\",\"where\":{\"sender\":\"me\"}}", PLAN_CALLER, 2);
+    try expect_args(&.{ .{ .text = "sup:s_m" }, .{ .int = 21 } }, mail.args);
+    const runs = try build_text(arena, "{\"from\":\"runs\",\"where\":{\"id\":\"me\"}}", WORKER_CALLER, 2);
+    try expect_args(&.{ .{ .text = "yw_w" }, .{ .int = 21 } }, runs.args);
+    const mine = try build_text(
+        arena,
+        "{\"from\":\"steps\",\"where\":{\"plan\":\"mine\",\"n\":\"mine\"}}",
+        WORKER_CALLER,
+        2,
+    );
+    try expect_args(&.{ .{ .int = 2 }, .{ .int = 7 }, .{ .int = 21 } }, mine.args);
+    const no_plan = try build_text(
+        arena,
+        "{\"from\":\"steps\",\"where\":{\"plan\":\"mine\"}}",
+        NO_PLAN_CALLER,
+        0,
+    );
+    try testing.expectEqualStrings("query: plan=\"mine\": you work on no plan", no_plan.problem);
+    // A relation entity reads its derived rows from main.run and the planner tables.
+    const plan_runs = try build_text(arena, "{\"from\":\"plan_runs\"}", NO_PLAN_CALLER, 0);
+    try testing.expect(std.mem.find(u8, plan_runs.sql, "FROM (SELECT x.plan,x.step,x.run") != null);
+    try testing.expect(std.mem.find(u8, plan_runs.sql, "FROM main.run r") != null);
+}
+
+test "query map: consistent: each entity has fields; each shown, order and relation field exists; a relation's entity and key exist" {
+    for (std.enums.values(From)) |from| {
+        const entity = entities.get(from);
+        try testing.expect(entity.fields.len > 0);
+        try testing.expect(entity.table.len > 0);
+        try testing.expect(entity.shown.len <= FIELDS_MAX);
+        for (entity.fields, 0..) |field, index| {
+            // A field name is the entity's one column of that name.
+            for (entity.fields[0..index]) |before| try testing.expect(before.name != field.name);
+            if (field.path != null) try testing.expect(field.column != null);
+        }
+        for (entity.shown) |name| try testing.expect(entity.column(name) != null);
+        try testing.expect(entity.column(entity.order.field) != null);
+        for (entity.relations) |relation| {
+            try testing.expect(entity.column(relation.name) != null);
+            const target = entities.get(relation.target);
+            // A join reads the target's id.
+            try testing.expect(target.column(.id) != null);
+            // A relation into a session database cannot be attached.
+            try testing.expect(target.database != .session);
+        }
+    }
+}
