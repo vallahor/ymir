@@ -768,14 +768,61 @@ fn store(context: *const Context, full: []const u8, data: []const u8) StoreError
     try Io.Dir.cwd().writeFile(context.io, .{ .sub_path = full, .data = data });
 }
 
+const WriteOrEdit = enum { write, edit };
+
+/// The first wrong argument of a write or edit call, before any read or write: the type of
+/// each string field and the shape of `edits`. Null: the arguments are fine.
+fn invalid_write_edit(
+    arena: std.mem.Allocator,
+    args: Args,
+    tool: WriteOrEdit,
+) error{OutOfMemory}!?[]const u8 {
+    const object = args.object orelse return "arguments must be an object";
+    const path = args.string("path") orelse return "path must be a string";
+    // OS paths are C strings; content and replacement strings stay byte data.
+    if (std.mem.findScalar(u8, path, 0) != null) return "path must not contain NUL bytes";
+    switch (tool) {
+        .write => {
+            if (args.string("content") == null) return "content must be a string";
+            return null;
+        },
+        .edit => {},
+    }
+    const pair = [_][]const u8{ "oldText", "newText" };
+    if (object.get("edits")) |edits| {
+        const items = switch (edits) {
+            .array => |array| array.items,
+            else => return "edits must be an array",
+        };
+        if (items.len == 0) return "no edits";
+        for (items, 1..) |item, number| {
+            if (item != .object) return try arena.print("edit {d} must be an object", .{number});
+            const one: Args = .{ .object = item.object };
+            for (pair) |key| {
+                if (one.string(key) == null) {
+                    return try arena.print("edit {d}: {s} must be a string", .{ number, key });
+                }
+            }
+        }
+        return null;
+    }
+    for (pair) |key| {
+        if (args.string(key) == null) return try arena.print("{s} must be a string", .{key});
+    }
+    return null;
+}
+
 pub fn write(
     arena: std.mem.Allocator,
     context: *const Context,
     args: Args,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    const path = args.string("path") orelse return fail(arena, "write needs path", .{});
-    const content = args.string("content") orelse return fail(arena, "write needs content", .{});
+    if (try invalid_write_edit(arena, args, .write)) |problem| {
+        return fail(arena, "invalid write arguments: {s}", .{problem});
+    }
+    const path = args.string("path").?;
+    const content = args.string("content").?;
     if (content.len > FILE_BYTES_MAX)
         return fail(arena, "content is larger than {d} MiB", .{FILE_BYTES_MAX >> 20});
     const full = try resolve(arena, context, path);
@@ -835,40 +882,32 @@ fn edit_batch(
     args: Args,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    const path = args.string("path") orelse return fail(arena, "edit needs path", .{});
+    if (try invalid_write_edit(arena, args, .edit)) |problem| {
+        return fail(arena, "invalid edit arguments: {s}", .{problem});
+    }
+    const path = args.string("path").?;
     var replacements: std.ArrayList(Replacement) = .empty;
+    // `edits` wins: a top-level oldText beside it is not applied.
     if (args.get("edits")) |edits| {
-        const items = switch (edits) {
-            .array => |array| array.items,
-            else => return fail(arena, "edits must be a list of {{oldText, newText}}", .{}),
-        };
+        const items = edits.array.items;
         if (items.len > EDITS_MAX)
             return fail(arena, "at most {d} edits in one call", .{EDITS_MAX});
-        for (items, 1..) |item, number| {
-            const object = switch (item) {
-                .object => |object| object,
-                else => return fail(arena, "edit {d}: needs oldText and newText", .{number}),
-            };
-            const one: Args = .{ .object = object };
-            const old = one.string("oldText") orelse return fail(
-                arena,
-                "edit {d}: needs oldText",
-                .{number},
-            );
-            const new = one.string("newText") orelse return fail(
-                arena,
-                "edit {d}: needs newText",
-                .{number},
-            );
-            try replacements.append(arena, .{ .old = old, .new = new, .near = near_of(one) });
+        for (items) |item| {
+            const one: Args = .{ .object = item.object };
+            try replacements.append(arena, .{
+                .old = one.string("oldText").?,
+                .new = one.string("newText").?,
+                .near = near_of(one),
+            });
         }
+    } else {
+        try replacements.append(arena, .{
+            .old = args.string("oldText").?,
+            .new = args.string("newText").?,
+            .near = near_of(args),
+        });
     }
-    if (args.string("oldText")) |old| {
-        const new = args.string("newText") orelse return fail(arena, "edit needs newText", .{});
-        try replacements.append(arena, .{ .old = old, .new = new, .near = near_of(args) });
-    }
-    if (replacements.items.len == 0)
-        return fail(arena, "edit needs oldText and newText, or edits", .{});
+    assert(replacements.items.len > 0);
     if (!context.outcome.contains(.near)) for (replacements.items) |*replacement| {
         replacement.near = 0;
     };
