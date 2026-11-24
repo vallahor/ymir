@@ -1364,9 +1364,22 @@ fn bind_entry(ev: *Eval, table: TableId, name: []const u8) LuaFailure!void {
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, name, f);
     const listed = value.raw_get_str(&ev.o, table, name);
-    if (listed.kind == .function and listed.u.func == global.u.func) {
+    if (listed.kind != .function or listed.u.func != global.u.func) return;
+    const catalog_wait = for (runner_of(ev).tools) |tool| {
+        if (std.mem.eql(u8, tool.name, "wait")) break true;
+    } else false;
+    if (helpers.helper_of(name) != .wait or !catalog_wait) {
         try value.raw_set_str(&ev.o, ev.arena, table, name, f);
+        return;
     }
+    // With a catalog wait tool, tools.wait is its own function: its call adds no effect row,
+    // as the reference's catalog route; the wait global keeps its row.
+    const routed = try lib.builtin(ev, name, lua_entry);
+    const routed_vals = try ev.arena.alloc(Value, 3);
+    @memcpy(routed_vals[0..2], vals);
+    routed_vals[2] = value.TRUE;
+    ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(routed.u.func))] = routed_vals;
+    try value.raw_set_str(&ev.o, ev.arena, table, name, routed);
 }
 
 /// Report the helper's own outcome, not those of the calls it uses to make its result.
@@ -1405,10 +1418,7 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             if (index) |i| {
                 if (result) |out| {
                     t.entry_end(i, entry_failed(ev, helper, out));
-                    // An empty mail wait returns nil and a message, but changes nothing.
-                    if (helper == .wait and out.len == 2 and out[0].kind == .nil) {
-                        t.hide_unchanged(i);
-                    }
+                    if (vals.len > 2) t.hide_unchanged(i);
                 } else |_| {
                     t.entry_end(i, true);
                 }

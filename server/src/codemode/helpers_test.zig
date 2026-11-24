@@ -45,6 +45,11 @@ const TOOLS = [_]Tool{
     },
 };
 
+/// A catalog with a wait tool, as a session's: tools.wait is then its own route.
+const WAIT_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
+};
+
 /// A strict tool: mode is required and has choices; path and limit are behavior fields; offset
 /// is not.
 const PROBE_SCHEMA =
@@ -475,13 +480,15 @@ const Fake = struct {
     git_root: ?[]const u8 = null,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
+    tools: []const Tool = &TOOLS,
 
     fn catalog(fake: *Fake) catalog_module.Catalog {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
     }
 
-    fn list(_: *anyopaque) []const Tool {
-        return &TOOLS;
+    fn list(context: *anyopaque) []const Tool {
+        const fake: *Fake = @ptrCast(@alignCast(context));
+        return fake.tools;
     }
 
     fn start(
@@ -2272,7 +2279,7 @@ test "codemode helpers: an empty mail wait adds no effect row" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena, .tools = &WAIT_TOOLS };
     var desk: Desk = .{ .arena = arena, .wait_timeout = true };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2290,6 +2297,30 @@ test "codemode helpers: an empty mail wait adds no effect row" {
     );
     try testing.expectEqualStrings("true\ntable", result.text);
     try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
+}
+
+test "codemode helpers: the wait global keeps its effect row; tools.wait adds none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena, .tools = &WAIT_TOOLS };
+    var desk: Desk = .{ .arena = arena, .wait_timeout = true };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var workspace: @import("trace.zig").Workspace = .{
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(wait{seconds=2}) text(tools.wait{seconds=1}) text(tostring(tools.wait == wait))",
+        .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
+    );
+    try testing.expectEqualStrings("nil\nnil\nfalse\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+        "  1,wait,ok,-\nnet: no file changed\nverified: none in this run", result.text);
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
