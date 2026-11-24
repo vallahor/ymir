@@ -2876,7 +2876,18 @@ fn run_batch(native: *Native) TurnError!bool {
     defer native.ping_round_end();
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
+    // The state after the last writing step is taken once the ends went out: the results
+    // do not wait for it. A next step starts after the state of the step before it.
+    var after_calls: []const tools_module.Call = &.{};
+    errdefer if (after_calls.len > 0) native.hooks.vtable.after_writes(
+        native.hooks.context,
+        after_calls,
+    );
     for (plan.items()) |step| {
+        if (after_calls.len > 0) {
+            native.hooks.vtable.after_writes(native.hooks.context, after_calls);
+            after_calls = &.{};
+        }
         const order = plan.calls_of(step);
         if (native.stopped() and !native.stream_ready) break;
         switch (step.kind) {
@@ -2884,7 +2895,7 @@ fn run_batch(native: *Native) TurnError!bool {
                 for (order, 0..) |index, k| calls_buffer[k] = slots[index].call;
                 native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..order.len]);
                 for (order) |index| try native.run_one(&slots[index]);
-                native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..order.len]);
+                after_calls = calls_buffer[0..order.len];
             },
             .bash => {
                 // A shell command, codemode or an MCP tool may change files too: the hooks
@@ -2892,7 +2903,7 @@ fn run_batch(native: *Native) TurnError!bool {
                 calls_buffer[0] = slots[order[0]].call;
                 if (!native.stream_ready) native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
                 const ran = native.run_one(&slots[order[0]]);
-                native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
+                after_calls = calls_buffer[0..1];
                 native.stream_ready = false;
                 try ran;
                 if (first_batch and order[0] == 0 and slots[0].result.streamed) {
@@ -3010,6 +3021,10 @@ fn run_batch(native: *Native) TurnError!bool {
     // The ends go in call order with the text the model gets, after every call of the batch.
     for (slots[0..count_calls], blocks) |*slot, block| {
         try native.push_tool_end(slot, block.tool_result.parts[0].text);
+    }
+    if (after_calls.len > 0) {
+        native.hooks.vtable.after_writes(native.hooks.context, after_calls);
+        after_calls = &.{};
     }
     try native.history.append(.{ .role = .user, .blocks = blocks });
     saved_results = true;
