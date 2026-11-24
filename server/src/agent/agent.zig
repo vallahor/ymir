@@ -1599,7 +1599,7 @@ fn close_calls(native: *Native) TurnError!void {
 
 // Requests
 
-/// The system tail after the pin: the pinned tail, then the policy and tooling blocks of
+/// The system tail after the pin: the pinned tail, then the tooling and policy blocks of
 /// the pin.
 fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
     OutOfMemory,
@@ -1611,7 +1611,7 @@ fn system_of(native: *Native, arena: Allocator, pin: *const prompt.Pin) error{
     return .{ .head = pin.head, .tail = try std.mem.concat(
         arena,
         u8,
-        &.{ pin.tail, native.policy_sent.items, native.tooling.sent.items },
+        &.{ pin.tail, native.tooling.sent.items, native.policy_sent.items },
     ) };
 }
 

@@ -570,13 +570,18 @@ pub fn run(
         io,
         &layout,
         init.environ_map,
+        folders.home,
         trust_folder(worker_run != null, root, launch),
     );
     const user_checks = if (init.environ_map.get("YMIR_CHECKS_FILE")) |file|
         if (file.len > 0) try paths.absolute(arena, os, current, file) else try layout.file(arena, os, "checks.json")
     else
         try layout.file(arena, os, "checks.json");
-    const loads = try tree_loads(arena, io, user_checks, root, launch, workspace_trust);
+    const loads = try tree_loads(arena, io, user_checks, root, launch, folders.home, workspace_trust);
+    const launch_root = trust.tree_root(arena, io, launch) catch |err| switch (err) {
+        error.NoTreeRoot => launch,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
 
     var system_clock: SystemClock = .init(io);
     // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
@@ -993,6 +998,7 @@ pub fn run(
         .head = prompt.head_of(prompt_role, outcome),
         .parts = .{
             .cwd = launch,
+            .project_root = launch_root,
             .skills = try skill_catalog.prompt(arena, installed_skills),
             .date = (try arena.dupe(u8, session.rfc3339_ms(
                 &date_buffer,
@@ -2008,6 +2014,7 @@ const TrustFeed = struct {
             feed.user_checks,
             feed.root,
             feed.launch,
+            feed.home,
             .{ .trusted = true, .root = "" },
         );
         var checks = feed.harness.checks;
@@ -3125,9 +3132,14 @@ fn workspace_trust_of(
     io: std.Io,
     layout: *const paths.StateLayout,
     environ_map: *const std.process.Environ.Map,
+    home: []const u8,
     folder: []const u8,
-) !trust.Answer {
-    const store_path = try layout.file(arena, paths.Os.native, trust.STORE_FILE);
+) std.mem.Allocator.Error!trust.Answer {
+    const store_path = layout.file(arena, paths.Os.native, trust.STORE_FILE) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .trusted = false, .root = "", .failure = .store_unreadable },
+        };
     const answer = try trust.check(
         arena,
         io,
@@ -3135,6 +3147,12 @@ fn workspace_trust_of(
         folder,
         environ_map.get(trust.ENV) orelse "",
     );
+    if (!answer.trusted and (answer.failure == null or
+        answer.failure == .store_unreadable) and
+        try trust.reference_consent(arena, home, answer.root))
+    {
+        return .{ .trusted = true, .root = answer.root };
+    }
     if (answer.failure) |failure| std.log.warn(
         "workspace trust: {s}: the working tree is not trusted",
         .{failure.text()},
@@ -3167,13 +3185,15 @@ fn tree_loads(
     user_checks: []const u8,
     root: []const u8,
     launch: []const u8,
+    home: []const u8,
     answer: trust.Answer,
-) !TreeLoads {
+) std.mem.Allocator.Error!TreeLoads {
+    const instructions = try instructions_of(arena, io, launch, home, answer);
     if (!answer.trusted) {
         const user_only = try arena.dupe([]const u8, &.{user_checks});
         const tree = if (answer.root.len > 0) answer.root else launch;
         return .{
-            .instructions = &.{},
+            .instructions = instructions,
             .checks_files = user_only,
             .notes = false,
             .untrusted_root = tree,
@@ -3184,31 +3204,100 @@ fn tree_loads(
         &.{ user_checks, try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" }) },
     );
     return .{
-        .instructions = try instructions_of(arena, io, launch),
+        .instructions = instructions,
         .checks_files = both,
         .notes = true,
         .untrusted_root = "",
     };
 }
 
-/// The instruction files of the launch folder, in `INSTRUCTION_FILES` order.
+/// Read one instruction file per folder, from the top down, after the user's own file.
 fn instructions_of(
     arena: std.mem.Allocator,
     io: std.Io,
-    folder: []const u8,
-) ![]const prompt.Instruction {
+    launch: []const u8,
+    home: []const u8,
+    answer: trust.Answer,
+) std.mem.Allocator.Error![]const prompt.Instruction {
+    var dirs: [prompt.INSTRUCTIONS_MAX - 1][]const u8 = undefined;
+    var count: u32 = 0;
+    var current = launch;
+    var skip: []const u8 = "";
+    for (&dirs) |*dir| {
+        const parent = std.fs.path.dirname(current) orelse break;
+        if (std.mem.eql(u8, parent, current)) break;
+        if (skip.len == 0) skip = try worktree_main(arena, io, current);
+        dir.* = current;
+        count += 1;
+        if (std.mem.eql(u8, current, home)) break;
+        current = parent;
+    }
     var list: std.ArrayList(prompt.Instruction) = .empty;
-    for (INSTRUCTION_FILES) |name| {
-        const path = try std.fs.path.join(arena, &.{ folder, name });
-        const text = std.Io.Dir.cwd().readFileAlloc(
-            io,
-            path,
-            arena,
-            .limited(prompt.INSTRUCTION_BYTES_MAX),
-        ) catch continue;
-        try list.append(arena, .{ .path = path, .text = text });
+    if (home.len > 0) {
+        const path = try std.fs.path.join(arena, &.{ home, ".ymir", "AGENTS.md" });
+        if (try instruction_of(arena, io, path, "")) |item| try list.append(arena, item);
+    }
+    const blocked = if (answer.trusted) "" else if (answer.root.len > 0) answer.root else launch;
+    for (0..count) |index| {
+        const dir = dirs[count - index - 1];
+        if (std.mem.eql(u8, dir, skip) or path_under(dir, blocked)) continue;
+        for (INSTRUCTION_FILES) |name| {
+            const path = try std.fs.path.join(arena, &.{ dir, name });
+            if (try instruction_of(arena, io, path, blocked)) |item| {
+                try list.append(arena, item);
+                break;
+            }
+        }
     }
     return list.items;
+}
+
+fn instruction_of(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    blocked: []const u8,
+) std.mem.Allocator.Error!?prompt.Instruction {
+    const real = paths.real_path(arena, io, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (path_under(real, blocked)) return null;
+    const text = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        real,
+        arena,
+        .limited(prompt.INSTRUCTION_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return .{ .path = path, .text = text };
+}
+
+fn path_under(path: []const u8, root: []const u8) bool {
+    if (root.len == 0 or !std.mem.startsWith(u8, path, root)) return false;
+    return path.len == root.len or std.fs.path.isSep(path[root.len]);
+}
+
+/// An inner linked tree must not read the main checkout's instructions.
+fn worktree_main(arena: std.mem.Allocator, io: std.Io, dir: []const u8) std.mem.Allocator.Error![]const u8 {
+    const path = try std.fs.path.join(arena, &.{ dir, ".git" });
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096)) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "",
+        };
+    const prefix = "gitdir:";
+    if (!std.mem.startsWith(u8, text, prefix)) return "";
+    const target = std.mem.trim(u8, text[prefix.len..], " \t\r\n");
+    const folder = try std.fs.path.resolve(arena, &.{ dir, target });
+    const marker = if (@import("builtin").os.tag == .windows)
+        "\\.git\\worktrees\\"
+    else
+        "/.git/worktrees/";
+    const end = std.mem.find(u8, folder, marker) orelse return "";
+    return folder[0..end];
 }
 
 /// Claude Code's session id in the session's settings rows.
@@ -7328,6 +7417,7 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         user_checks,
         root,
         launch,
+        base,
         try trust.check(arena, testing.io, store_path, launch, ""),
     );
     var tail: std.Io.Writer.Allocating = .init(arena);
@@ -7355,6 +7445,7 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         user_checks,
         root,
         launch,
+        base,
         try trust.check(arena, testing.io, store_path, launch, ""),
     );
     tail.clearRetainingCapacity();
@@ -7364,8 +7455,10 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         .instructions = trusted.instructions,
         .untrusted_root = trusted.untrusted_root,
     });
-    // The launch folder's own file: the instructions of today.
-    try testing.expect(std.mem.find(u8, tail.written(), "NESTED-RULES-926") != null);
+    // The root file precedes the launch folder's own file.
+    const outer = std.mem.find(u8, tail.written(), "REPO-RULES-926").?;
+    const inner = std.mem.find(u8, tail.written(), "NESTED-RULES-926").?;
+    try testing.expect(outer < inner);
     try testing.expect(std.mem.find(u8, tail.written(), "<workspace_trust>") == null);
     try testing.expectEqual(@as(usize, 2), trusted.checks_files.len);
     try testing.expectEqualStrings(

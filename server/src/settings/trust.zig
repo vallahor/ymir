@@ -217,6 +217,28 @@ fn stored(
     return .{ .trusted = true, .root = root, .hosts = hosts.items };
 }
 
+/// Read only explicit consent in the older HOME store. Its implicit migration never grants
+/// trust here, and a legacy record grants no shared network hosts.
+pub fn reference_consent(
+    arena: std.mem.Allocator,
+    home: []const u8,
+    root: []const u8,
+) error{OutOfMemory}!bool {
+    if (root.len == 0 or !std.fs.path.isAbsolute(home)) return false;
+    const dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const path = try std.fs.path.joinZ(arena, &.{ dir, STORE_FILE });
+    private.check_existing(path) catch return false;
+    const sqlite = @import("../store/sqlite.zig");
+    var db = sqlite.Db.open(path, .read_only) catch return false;
+    defer db.close();
+    if ((db.user_version() catch return false) != 0) return false;
+    var row = db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1 AND how = 'user'") catch
+        return false;
+    defer row.finalize();
+    row.bind_text(1, root) catch return false;
+    return row.step() catch false;
+}
+
 /// `root` is one of the roots of `list` (an `ENV` value), at most `ENV_ROOTS_MAX` read.
 pub fn listed(list: []const u8, root: []const u8) bool {
     if (root.len == 0) return false;
