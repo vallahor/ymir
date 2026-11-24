@@ -147,30 +147,24 @@ pub const SystemProbe = struct {
             },
             .lsp => {
                 defer _ = system.scratch.reset(.retain_capacity);
-                const arena = system.scratch.allocator();
                 // No memory for the probe: the tool counts as missing.
-                const resolved = lsp_config.of_path(
-                    arena,
-                    system.table,
-                    sample,
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return false,
+                return system.server_installed(sample) catch |err| switch (err) {
+                    error.OutOfMemory => false,
                 };
-                const config = switch (resolved) {
-                    .config => |config| config,
-                    .missing => return false,
-                };
-                const found = lsp_config.find_program(
-                    arena,
-                    system.io,
-                    system.path_env,
-                    config.command[0],
-                ) catch |err| switch (err) {
-                    error.OutOfMemory => return false,
-                };
-                return found != null;
             },
         };
+    }
+
+    /// Any server that reads `sample` is installed: a tie between servers still covers the
+    /// type, since lsp{server=...} picks one.
+    fn server_installed(system: *SystemProbe, sample: []const u8) Allocator.Error!bool {
+        const arena = system.scratch.allocator();
+        for (try lsp_config.candidates(arena, system.table, sample)) |candidate| {
+            const program = candidate.config.command[0];
+            if (try lsp_config.find_program(arena, system.io, system.path_env, program) != null)
+                return true;
+        }
+        return false;
     }
 };
 
@@ -450,6 +444,35 @@ test "tooling: the system probe fills the block when a grammar or a server cover
         "files.\n" ++
         "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
         CLOSE, try section(arena, &types, system.probe()));
+}
+
+test "tooling: a missing server gives no LSP line; another installed server of the type does" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const types = [_]FileType{.{ .extension = ".zig", .language = .zig }};
+    const tree_sitter = "Tree-sitter covers .zig: outline, symbols, callers, refs and " ++
+        "region work on these files.\n";
+    const missing = try languages.merge(arena, &.{
+        \\[{"id":"zig","lsp":{"id":"zls","command":["ymir-no-such-language-server"]}}]
+    });
+    var without: SystemProbe = .init(testing.allocator, testing.io, &missing, "/usr/bin:/bin");
+    defer without.deinit();
+    try testing.expectEqualStrings(
+        OPEN ++ tree_sitter ++ CLOSE,
+        try section(arena, &types, without.probe()),
+    );
+    // The first server of .zig is missing; a second one is installed.
+    const program = try std.process.executablePathAlloc(testing.io, arena);
+    const second = try languages.merge(arena, &.{try arena.print(
+        \\[{{"id":"zig","lsp":{{"id":"zls","command":["ymir-no-such-language-server"]}}}},
+        \\ {{"id":"zig-other","extensions":[".zig"],"lsp":{{"id":"other","command":[{f}]}}}}]
+    , .{std.json.fmt(program, .{})})});
+    var with: SystemProbe = .init(testing.allocator, testing.io, &second, "/usr/bin:/bin");
+    defer with.deinit();
+    try testing.expectEqualStrings(OPEN ++ tree_sitter ++
+        "LSP covers .zig: use lsp definitions/references/symbols to navigate these files.\n" ++
+        CLOSE, try section(arena, &types, with.probe()));
 }
 
 test "tooling: the system probe gives no block when no grammar and no server covers a type" {
