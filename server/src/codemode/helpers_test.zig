@@ -1326,8 +1326,7 @@ test "codemode helpers: LSP discovery gives the model the complete signature" {
             "metadata?:{outcome?:string, count?:integer, task_id?:string|integer, " ++
             "mail_id?:string|integer, reply_to?:string|integer, plan?:integer}, " ++
             "navigation?:{items:{path:string, line:integer, column?:integer, name?:string," ++
-            " stale?:boolean}[], truncated:boolean}} (structured=true); errors raise.As " ++
-            "data (fields, required ones, return modes): contract(\"lsp\").",
+            " stale?:boolean}[], truncated:boolean}} (structured=true); errors raise.",
     }});
 }
 
