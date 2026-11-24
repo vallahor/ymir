@@ -2182,6 +2182,7 @@ test "codemode helpers: the coordination helpers bind through the interface pass
             .plan_create => "{title='parity',steps={'one'}}",
             .decision => "{what='x',why='x',evidence='x'}",
             .step_done => "{step=1}",
+            .done => "{status='pass'}",
             else => "{}",
         };
         const source = try arena.print("return select(2, pcall({s}, {s}))", .{ name, args });
