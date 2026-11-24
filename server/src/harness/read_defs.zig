@@ -494,14 +494,27 @@ fn read_form(
     const shape = shape_of(args, structured, bare);
     const body = args.boolean("body");
     const bodies: KindSelection = if (body) selection else .{};
-    if (kind == .directory) {
-        if (names.len > 0 or bodies.set.count() > 0) return name_search(
+    if (bodies.count > 0 and (source_left != null or names.len > 0 or kind == .directory)) {
+        return kind_union(
             arena,
             context,
             finder,
             full,
             names,
             bodies,
+            structured,
+            bare,
+            source_left,
+            kind == .directory,
+        );
+    }
+    if (kind == .directory) {
+        if (names.len > 0) return name_search(
+            arena,
+            context,
+            finder,
+            full,
+            names,
             shape,
             source_left,
         );
@@ -511,10 +524,7 @@ fn read_form(
     }
     const data = if (source_left) |left| switch (try read_source(arena, context, full, left)) {
         .bytes => |bytes| bytes,
-        .failure => |failure| return if (bodies.set.count() > 0)
-            files.fail(arena, "incomplete kind scope: {s}", .{failure.text})
-        else
-            failure,
+        .failure => |failure| return failure,
     } else files.load(arena, context, full, files.FILE_BYTES_MAX) catch |err|
         return files.file_error(arena, shown, err);
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
@@ -535,7 +545,7 @@ fn read_form(
             source.entries,
             shown,
             shape,
-            if (source_left != null) shown else null,
+            false,
         );
     }
     if (region) |line| return region_answer(arena, source, line, structured, bare);
@@ -919,7 +929,6 @@ fn name_search(
     finder: Finder,
     full: []const u8,
     names: []const []const u8,
-    bodies: KindSelection,
     shape: Shape,
     source_left: ?*u32,
 ) Allocator.Error!Result {
@@ -931,7 +940,6 @@ fn name_search(
         finder,
         full,
         names,
-        bodies,
         shape,
         source_left,
         &sources,
@@ -951,24 +959,275 @@ fn name_search(
         context,
         finder,
         names,
-        bodies,
+        .{},
         sources.items,
         all.items,
         where.written(),
         shape,
-        if (source_left != null) scope else null,
+        false,
     );
 }
 
-/// The files under `full` that hold one of `names` (every code file with kinds), appended to
-/// `sources` and their definitions to `all`. A result: the search is incomplete.
-fn collect(
+/// Files one kind union lists in a folder; a longer listing fails as truncated.
+const UNION_LISTING_MAX: u32 = 1000;
+
+const UNION_SCOPE_NOTE = "Installed structural definitions only; unrecognized/non-code files " ++
+    "omitted. Directory listing respects normal ignore rules.";
+
+/// body=true with kinds on a folder, with names or in an eager mention: one snapshot per file,
+/// and the named definitions and the definitions of the kinds as one union in file order. Only
+/// grammar definitions count: a scope that is not complete fails whole and supplies no source.
+fn kind_union(
     arena: Allocator,
     context: *const files.Context,
     finder: Finder,
     full: []const u8,
     names: []const []const u8,
     bodies: KindSelection,
+    structured: bool,
+    bare: bool,
+    source_left: ?*u32,
+    folder: bool,
+) Allocator.Error!Result {
+    assert(bodies.count > 0);
+    const scope = try files.display_read(arena, context, full);
+    var paths: std.ArrayList([]const u8) = .empty;
+    var omitted: u32 = 0;
+    if (folder) {
+        const walked = try files.walk_for(arena, context, full);
+        if (walked.truncated or walked.files.items.len > UNION_LISTING_MAX) return files.fail(
+            arena,
+            "incomplete kind scope: file listing was truncated; narrow the directory; " ++
+                "source not supplied",
+            .{},
+        );
+        for (walked.files.items) |relative| {
+            const file_full = try std.fs.path.join(arena, &.{ full, relative });
+            if (finder.language(file_full) == null and hint_language(relative) == null) {
+                omitted += 1;
+                continue;
+            }
+            if (paths.items.len == OUTLINE_FILES_MAX) return files.fail(
+                arena,
+                "incomplete kind scope: more than {d} code files; narrow the directory; " ++
+                    "source not supplied",
+                .{OUTLINE_FILES_MAX},
+            );
+            try paths.append(arena, file_full);
+        }
+        std.mem.sort([]const u8, paths.items, {}, less_path);
+    } else try paths.append(arena, full);
+    assert(paths.items.len <= OUTLINE_FILES_MAX);
+
+    // A read that is not an eager mention reads each file whole, with no shared budget.
+    var unlimited: u32 = std.math.maxInt(u32);
+    const left = source_left orelse &unlimited;
+    var sources: std.ArrayList(Source) = .empty;
+    var all: std.ArrayList(Entry) = .empty;
+    for (paths.items) |file_full| {
+        const shown = try files.display_read(arena, context, file_full);
+        if (finder.language(file_full) == null) return files.fail(
+            arena,
+            "unavailable structural kind scope at {s}: {s}; source not supplied",
+            .{ shown, try kind_scope_hint(arena, file_full) },
+        );
+        const data = switch (try read_source(arena, context, file_full, left)) {
+            .bytes => |bytes| bytes,
+            .failure => |failure| return files.fail(
+                arena,
+                "incomplete kind scope: {s}",
+                .{failure.text},
+            ),
+        };
+        if (files.has_nul(data))
+            return files.fail(arena, "binary candidate {s}; source not supplied", .{shown});
+        const defs = try finder.defs_with_metadata(arena, file_full, data) orelse
+            return files.fail(
+                arena,
+                "unavailable structural definitions at {s}; line-based guesses are not kind " ++
+                    "results; source not supplied",
+                .{file_full},
+            );
+        const index: u32 = @intCast(sources.items.len);
+        const source: Source = .{
+            .full = file_full,
+            .shown = shown,
+            .data = data,
+            .lines = try line_finder.split_lines(arena, data),
+            .entries = try entries_of(arena, shown, defs, index),
+            .language = finder.language(file_full),
+        };
+        try sources.append(arena, source);
+        try all.appendSlice(arena, source.entries);
+    }
+
+    const selected = try arena.alloc(bool, all.items.len);
+    @memset(selected, false);
+    for (names) |name| {
+        const found = try find(arena, all.items, name);
+        if (found.at.len != 1 or found.partial) return files.fail(
+            arena,
+            "missing or ambiguous exact declaration \"{s}\" in kind union; source not supplied",
+            .{name},
+        );
+        selected[found.at[0]] = true;
+    }
+    for (bodies.order[0..bodies.count]) |wanted_kind| {
+        var one: KindSet = .empty;
+        one.insert(wanted_kind);
+        var present = false;
+        for (all.items, selected) |entry, *pick| {
+            if (kind_wanted(one, entry.kind)) {
+                pick.* = true;
+                present = true;
+            }
+        }
+        if (!present) return files.fail(
+            arena,
+            "no structural definitions of kind \"{t}\" in bounded scope {s}; source not supplied",
+            .{ wanted_kind, scope },
+        );
+    }
+    var kept: std.ArrayList(Entry) = .empty;
+    for (all.items, selected) |entry, pick| {
+        if (pick) try kept.append(arena, entry);
+    }
+    const shape: Shape = .{
+        .callers = false,
+        .callees = false,
+        .skeleton = false,
+        .structured = structured or bare,
+    };
+    var result = try answer(
+        arena,
+        context,
+        finder,
+        &.{},
+        .{ .set = .full },
+        sources.items,
+        kept.items,
+        scope,
+        shape,
+        true,
+    );
+    if (bare and !result.failed and result.details_json.len > 0) {
+        const object = result.details_json;
+        assert(object[object.len - 1] == '}');
+        const scope_json = std.json.Stringify.valueAlloc(arena, .{
+            .code_files = paths.items.len,
+            .omitted_unrecognized_files = omitted,
+            .note = UNION_SCOPE_NOTE,
+        }, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        result.details_json = try std.mem.concat(
+            arena,
+            u8,
+            &.{ object[0 .. object.len - 1], ",\"scope\":", scope_json, "}" },
+        );
+    }
+    return result;
+}
+
+fn less_path(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// A language with no built-in grammar that the kind-scope hint names: its grammar id, whether
+/// its pinned grammar comes with an outline query, and the extensions and file names it reads.
+const HintLanguage = struct {
+    id: []const u8,
+    outline: bool,
+    extensions: []const []const u8 = &.{},
+    names: []const []const u8 = &.{},
+};
+
+const HINT_LANGUAGES = [_]HintLanguage{
+    .{ .id = "toml", .outline = false, .extensions = &.{"toml"}, .names = &.{
+        "Cargo.lock", "Pipfile", "uv.lock", "poetry.lock",
+    } },
+    .{ .id = "perl", .outline = false, .extensions = &.{ "pl", "pm", "t" } },
+    .{ .id = "gitignore", .outline = false, .names = &.{
+        ".gitignore", ".dockerignore",   ".containerignore", ".cursorignore",
+        ".npmignore", ".prettierignore", ".eslintignore",
+    } },
+    .{ .id = "gitattributes", .outline = false, .names = &.{".gitattributes"} },
+    .{ .id = "gitconfig", .outline = false, .names = &.{
+        ".gitconfig", ".gitmodules", "config.worktree",
+    } },
+    .{ .id = "html", .outline = true, .extensions = &.{ "html", "htm", "shtml" } },
+    .{ .id = "java", .outline = true, .extensions = &.{"java"} },
+    .{ .id = "php", .outline = true, .extensions = &.{ "php", "phtml", "phpt" } },
+    .{ .id = "ruby", .outline = true, .extensions = &.{
+        "rb", "rbi", "rake", "ru", "thor", "gemspec", "jbuilder", "rabl", "rxml", "builder",
+    }, .names = &.{
+        "Gemfile",   "Guardfile",   "Rakefile",   "Capfile",  "Steepfile", "Podfile",
+        "Brewfile",  "Vagrantfile", "Puppetfile", "Fastfile", "Appfile",   "Matchfile",
+        "Berksfile", "Thorfile",    "Dangerfile", ".irbrc",   ".pryrc",    ".simplecov",
+    } },
+    .{ .id = "csharp", .outline = true, .extensions = &.{"cs"} },
+    .{ .id = "kotlin", .outline = true, .extensions = &.{ "kt", "kts" } },
+    .{ .id = "swift", .outline = true, .extensions = &.{ "swift", "swiftinterface" } },
+    .{ .id = "zig", .outline = true, .extensions = &.{ "zig", "zon" } },
+    .{ .id = "go", .outline = true, .extensions = &.{"go"} },
+    .{ .id = "rust", .outline = true, .extensions = &.{"rs"} },
+    .{ .id = "cpp", .outline = true, .extensions = &.{
+        "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "tpp", "inl",
+    } },
+    .{ .id = "css", .outline = true, .extensions = &.{"css"} },
+    .{ .id = "yaml", .outline = true, .extensions = &.{ "yml", "yaml" } },
+    .{ .id = "dockerfile", .outline = false, .names = &.{ "Dockerfile", "Containerfile" } },
+    .{ .id = "make", .outline = false, .extensions = &.{ "mk", "mak" }, .names = &.{
+        "Makefile", "makefile", "GNUmakefile",
+    } },
+    .{ .id = "sql", .outline = false, .extensions = &.{"sql"} },
+    .{ .id = "nix", .outline = false, .extensions = &.{"nix"} },
+    .{ .id = "elixir", .outline = false, .extensions = &.{ "ex", "exs" } },
+    .{ .id = "haskell", .outline = false, .extensions = &.{ "hs", "lhs" } },
+    .{ .id = "scala", .outline = false, .extensions = &.{ "scala", "sbt", "sc" } },
+};
+
+/// The hint language of a path: by its file name, or by its extension in any case.
+fn hint_language(path: []const u8) ?HintLanguage {
+    const base = std.fs.path.basename(path);
+    const dot = std.mem.findScalarLast(u8, base, '.');
+    const extension = if (dot) |at| base[at + 1 ..] else "";
+    for (HINT_LANGUAGES) |language| {
+        for (language.names) |name| {
+            if (std.mem.eql(u8, name, base)) return language;
+        }
+        if (extension.len == 0) continue;
+        for (language.extensions) |known| {
+            if (std.ascii.eqlIgnoreCase(known, extension)) return language;
+        }
+    }
+    return null;
+}
+
+/// Why no grammar gives the definitions of a file.
+fn kind_scope_hint(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    const language = hint_language(path) orelse return "no usable outline for this file; " ++
+        "use LSP or text search; line-based guesses do not establish symbol absence";
+    if (language.outline) return arena.print(
+        "{s} grammar is not installed; fix: ask the user to press Install for {s} on the " ++
+            "grammar notice above the composer; line-based guesses do not establish symbol absence",
+        .{ language.id, language.id },
+    );
+    return arena.print(
+        "{s} has no pinned upstream outline; use LSP or text search; line-based guesses do not " ++
+            "establish symbol absence",
+        .{language.id},
+    );
+}
+
+/// The files under `full` that hold one of `names`, appended to `sources` and their definitions
+/// to `all`. A result: the search is incomplete.
+fn collect(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    full: []const u8,
+    names: []const []const u8,
     shape: Shape,
     source_left: ?*u32,
     sources: *std.ArrayList(Source),
@@ -977,31 +1236,17 @@ fn collect(
     const walked = try files.walk_for(arena, context, full);
     const prefix = try files.walk_prefix(arena, context, full);
     const sources_start = sources.items.len;
-    const has_kinds = bodies.count > 0;
     for (walked.files.items) |relative| {
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(arena, &.{ full, relative });
-        const probe = if (source_left == null or !has_kinds) probe: {
-            // Discovery nominates paths only. The bounded read supplies the eager snapshot.
-            const bytes = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
-            if (source_left == null and
-                (bytes.len > files.GREP_FILE_BYTES_MAX or files.has_nul(bytes)))
-            {
-                if (has_kinds) return try files.fail(
-                    arena,
-                    "incomplete search: {s} is binary or over {d} bytes; narrow the path",
-                    .{ relative, files.GREP_FILE_BYTES_MAX },
-                );
-                continue;
-            }
-            if (!has_kinds and !holds_any(bytes, names)) continue;
-            break :probe bytes;
-        } else probe: {
-            if (finder.language(file_full) == null) continue;
-            break :probe &.{};
-        };
+        // Discovery nominates paths only. The bounded read supplies the eager snapshot.
+        const probe = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch
+            continue;
+        if (source_left == null and
+            (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe))) continue;
+        if (!holds_any(probe, names)) continue;
         if (sources.items.len - sources_start >= CANDIDATES_MAX) {
             return try files.fail(
                 arena,
@@ -1014,14 +1259,11 @@ fn collect(
             .bytes => |bytes| data: {
                 if (files.has_nul(bytes)) {
                     const why = try arena.print("binary candidate {s}; source not supplied", .{shown});
-                    if (has_kinds) return .{ .text = why, .failed = true };
                     return try eager_search_failure(arena, why);
                 }
                 break :data bytes;
             },
             .failure => |failure| {
-                if (has_kinds)
-                    return try files.fail(arena, "incomplete kind scope: {s}", .{failure.text});
                 const why = try arena.print("cannot read candidate {s}: {s}", .{ shown, failure.text });
                 return try eager_search_failure(arena, why);
             },
@@ -1088,7 +1330,6 @@ fn recover(
             finder,
             dir,
             pending,
-            .{},
             shape,
             null,
             &sources,
@@ -1147,7 +1388,7 @@ fn recover(
             source.entries,
             source.shown,
             shape,
-            null,
+            false,
         );
     } else try recovered_answer(
         arena,
@@ -1321,21 +1562,14 @@ fn answer(
     all: []const Entry,
     where: []const u8,
     shape: Shape,
-    eager_scope: ?[]const u8,
+    /// A body inside another picked body is listed too (a kind union).
+    keep_nested: bool,
 ) Allocator.Error!Result {
     var picks: std.ArrayList(Pick) = .empty;
     var many: std.ArrayList(Miss) = .empty;
     var missing: std.ArrayList(Miss) = .empty;
-    const exact_union = eager_scope != null and bodies.count > 0;
     for (names) |name| {
         const found = try find(arena, all, name);
-        if (exact_union) {
-            if (found.at.len != 1 or found.partial) return files.fail(
-                arena,
-                "missing or ambiguous exact declaration \"{s}\" in kind union; source not supplied",
-                .{name},
-            );
-        }
         switch (found.at.len) {
             0 => try missing.append(arena, .{ .name = name, .near = try nearest(
                 arena,
@@ -1357,14 +1591,11 @@ fn answer(
         }
     }
     const named = picks.items.len;
-    var present: KindSet = .empty;
     var last_body: ?Entry = null;
     for (all) |entry| {
         if (!kind_wanted(bodies.set, entry.kind)) continue;
-        present.insert(entry.kind);
-        if (entry.kind == .procedure) present.insert(.function);
         if (has_pick(picks.items, entry)) continue;
-        if (eager_scope == null and names.len == 0) {
+        if (!keep_nested and names.len == 0) {
             if (last_body) |parent| {
                 if (entry.source == parent.source and entry.first >= parent.first and
                     entry.last <= parent.last) continue;
@@ -1373,17 +1604,7 @@ fn answer(
         try picks.append(arena, .{ .entry = entry, .asked = "" });
         last_body = entry;
     }
-    if (eager_scope != null and bodies.count > 0) {
-        for (sources) |source| {
-            if (source.language == null) return files.fail(
-                arena,
-                "unavailable structural definitions at {s}; line-based guesses are not kind " ++
-                    "results; source not supplied",
-                .{source.full},
-            );
-        }
-    }
-    const kinds_only = eager_scope == null and names.len == 0 and bodies.count > 0;
+    const kinds_only = !keep_nested and names.len == 0 and bodies.count > 0;
     if (kinds_only and picks.items.len == 0 and !shape.structured and sources.len == 1) {
         var kinds: Io.Writer.Allocating = .init(arena);
         for (bodies.order[0..bodies.count], 0..) |kind, index| {
@@ -1398,15 +1619,6 @@ fn answer(
             "{s}: no definition of kind {s} ({d} definitions; outline=true lists them)",
             .{ where, kinds.written(), all.len },
         ) };
-    }
-    if (eager_scope) |scope| {
-        for (bodies.order[0..bodies.count]) |kind| {
-            if (!present.contains(kind)) return files.fail(
-                arena,
-                "no structural definitions of kind \"{t}\" in bounded scope {s}; source not supplied",
-                .{ kind, scope },
-            );
-        }
     }
     const caller_list: ?Callers = if (shape.callers and picks.items.len == 1)
         try find_callers(arena, context, finder, picks.items[0].entry.name)
@@ -2452,11 +2664,11 @@ test "read defs: body=true with kinds takes every definition of those kinds with
     const body = items[0].object.get("text").?.string;
     try testing.expect(std.mem.startsWith(u8, body, "const S = struct {"));
     try testing.expect(std.mem.find(u8, body, "return run(1);") != null);
-    // A kind search fails whole when a file in the path cannot be searched.
+    // A kind union fails whole when a file in the path is binary.
     try fixture.put("src/c.zig", "\x00binary");
     const binary = try fixture.call(files.read, args, false);
     try testing.expect(binary.failed);
-    try testing.expect(std.mem.find(u8, binary.text, "incomplete search: ") != null);
+    try testing.expectEqualStrings("binary candidate src/c.zig; source not supplied", binary.text);
 }
 
 test "read defs: a missing symbol fails with the nearest names" {
@@ -3013,17 +3225,74 @@ test "read defs: kinds with no match in a file, and a kind union over line-based
         "lib/m.swift: no line-based guess of kind class; absence is not established",
         guessed.text,
     );
-    // An eager mention is a kind union: line-based guesses are not kind results.
+    // An eager mention is a kind union: a file with no grammar fails it with the hint.
     var left: u32 = 1 << 20;
     const arena = fixture.arena_state.allocator();
     const kind_args = "{\"path\":\"lib/m.swift\",\"kinds\":[\"function\"],\"body\":true}";
     const args = Args.parse(arena, kind_args);
     const union_result = try read_mention(arena, &fixture.context, args, &left);
     try testing.expect(union_result.failed);
-    const full = try std.fs.path.join(arena, &.{ fixture.context.root, "lib/m.swift" });
-    const want = try std.fmt.allocPrint(arena, "unavailable structural definitions at {s}; " ++
-        "line-based guesses are not kind results; source not supplied", .{full});
-    try testing.expectEqualStrings(want, union_result.text);
+    try testing.expectEqualStrings("unavailable structural kind scope at lib/m.swift: swift " ++
+        "grammar is not installed; fix: ask the user to press Install for swift on the grammar " ++
+        "notice above the composer; line-based guesses do not establish symbol absence; source " ++
+        "not supplied", union_result.text);
+}
+
+test "read defs: kind union bounds: one copy, a file with no grammar, the code-file limit" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("union/a.lua", "function first() -- UNION_SOURCE\n return 1\nend\n");
+    try fixture.put("union/notes.txt", "not structurally indexed");
+    // A name and a kind that select the same definition give it once; the text file is omitted.
+    var budget: u32 = 4 * EAGER_FILE_BYTES_MAX;
+    const both = try read_mention(arena, &fixture.context, Args.parse(
+        arena,
+        "{\"path\":\"union/\",\"symbols\":[\"first\"],\"kinds\":[\"functions\"],\"body\":true," ++
+            "\"json\":true}",
+    ), &budget);
+    try testing.expect(!both.failed);
+    try testing.expectEqual(1, std.mem.count(u8, both.text, "\"name\":\"first\""));
+    try testing.expect(std.mem.find(u8, both.text, "UNION_SOURCE") != null);
+    try testing.expect(std.mem.endsWith(u8, both.text, ",\"scope\":{\"code_files\":1," ++
+        "\"omitted_unrecognized_files\":1,\"note\":\"Installed structural definitions only; " ++
+        "unrecognized/non-code files omitted. Directory listing respects normal ignore " ++
+        "rules.\"}}"));
+    // A file of a known language with no grammar fails the union; no source is supplied.
+    try fixture.put("union/missing.kt", "class Missing {}\n");
+    var unlimited: u32 = std.math.maxInt(u32);
+    const kotlin = try read_mention(arena, &fixture.context, Args.parse(
+        arena,
+        "{\"path\":\"union/\",\"kinds\":[\"function\"],\"body\":true,\"json\":true}",
+    ), &unlimited);
+    try testing.expect(kotlin.failed);
+    try testing.expect(std.mem.find(u8, kotlin.text, "UNION_SOURCE") == null);
+    try testing.expectEqualStrings("unavailable structural kind scope at union/missing.kt: " ++
+        "kotlin grammar is not installed; fix: ask the user to press Install for kotlin on the " ++
+        "grammar notice above the composer; line-based guesses do not establish symbol absence; " ++
+        "source not supplied", kotlin.text);
+    // More code files than a folder outline shows: the scope is incomplete.
+    var name_buffer: [32]u8 = undefined;
+    for (0..OUTLINE_FILES_MAX + 1) |index| {
+        const name = try std.mem.print(&name_buffer, "many/f{d}.lua", .{index});
+        try fixture.put(name, "function helper() end\n");
+    }
+    unlimited = std.math.maxInt(u32);
+    const many = try read_mention(arena, &fixture.context, Args.parse(
+        arena,
+        "{\"path\":\"many/\",\"kinds\":[\"function\"],\"body\":true,\"json\":true}",
+    ), &unlimited);
+    try testing.expect(many.failed);
+    try testing.expectEqualStrings("incomplete kind scope: more than 20 code files; narrow the " ++
+        "directory; source not supplied", many.text);
+    // A read that is not a mention takes the same union on a folder.
+    const folder = try fixture.call(
+        files.read,
+        "{\"path\":\"many\",\"kinds\":[\"function\"],\"body\":true}",
+        false,
+    );
+    try testing.expectEqualStrings(many.text, folder.text);
 }
 
 test "read defs: a missing file's recovery search over the candidate limit is incomplete" {
