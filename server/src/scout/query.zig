@@ -242,7 +242,7 @@ pub fn parse_request(arena: Allocator, v: JsonValue, checkout: ?[]const u8) Allo
             .watch, .json => {
                 if (x != .bool) return .{ .failure = "watch/json must be boolean" };
                 if (control == .watch and x.bool) return .{
-                    .failure = "scout watch=true is unsupported",
+                    .failure = "composed scout watch=true is unsupported",
                 };
                 if (control == .json) request.json = x.bool;
             },

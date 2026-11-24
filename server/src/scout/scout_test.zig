@@ -900,6 +900,33 @@ test "scout tool: expansion validates controls before source reads" {
     try expect_text("scout watch stopped", stopped.text);
 }
 
+test "scout tool: watch=false on a plain scout stops the watch; watch=true on a composed one fails" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    for ([_][]const u8{
+        "{\"watch\":false}",
+        "{\"path\":\"src\",\"watch\":false}",
+        "{\"paths\":[\"src\"],\"watch\":false}",
+    }) |request| {
+        const stopped = try fixture.scout.call(arena, request, false);
+        try testing.expect(!stopped.failed);
+        try expect_text("Explore watch stopped.", stopped.text);
+    }
+    // Bad roots are no plain scout: the stop does not apply.
+    const bad = try fixture.scout.call(arena, "{\"path\":1,\"watch\":false}", false);
+    try testing.expect(bad.failed);
+    try check_refusals(&fixture, arena, &.{
+        .{
+            .request = "{\"path\":\"src\",\"watch\":true,\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
+            .text = "composed scout watch=true is unsupported",
+        },
+    });
+}
+
 test "scout tool: expansion checks ownership, roots, target access and version" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
