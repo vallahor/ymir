@@ -416,6 +416,72 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
     try testing.expectEqualStrings("a\nb\n", small.text);
 }
 
+test "harness bash: a direct call shows paths under its folder relative, a script's call not" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const command =
+        \\{"command":"printf '%s/src/a.zig:3:1: error: x\\n' \"$PWD\"; exit 1","structured":true}
+    ;
+    const direct = fixture.bash_as(command, .direct);
+    try testing.expect(direct.failed);
+    try testing.expect(std.mem.startsWith(u8, direct.text, "src/a.zig:3:1: error: x\n[exit 1 · "));
+    try testing.expect(std.mem.find(u8, direct.text, fixture.root) == null);
+    // The details keep the absolute path.
+    const absolute = try std.fs.path.join(
+        fixture.arena_state.allocator(),
+        &.{ fixture.root, "src/a.zig" },
+    );
+    const details = try std.json.parseFromSlice(
+        std.json.Value,
+        testing.allocator,
+        direct.details_json,
+        .{},
+    );
+    defer details.deinit();
+    const errors = details.value.object.get("errors").?.array.items;
+    try testing.expectEqual(@as(usize, 1), errors.len);
+    try testing.expectEqualStrings(absolute, errors[0].object.get("file").?.string);
+
+    const script = fixture.bash_as(command, .script);
+    try testing.expect(std.mem.startsWith(u8, script.text, absolute));
+}
+
+test "harness bash: binary output is a note with its size; the spill file keeps the bytes" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const command = "{\"command\":\"printf '\\\\000\\\\377\\\\376\\\\001binary\\\\000\\\\002" ++
+        "\\\\003'; printf 'warn \\\\033[1mbold\\\\033[0m\\\\n' >&2\",\"structured\":true}";
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const result = fixture.bash_as(command, presentation);
+        try testing.expect(!result.failed);
+        const note = "[binary output: 13 bytes; whole output: ";
+        const at = std.mem.find(u8, result.text, note) orelse {
+            std.debug.print("got: {s}\n", .{result.text});
+            return error.TestUnexpectedResult;
+        };
+        try testing.expectEqual(@as(usize, 0), at);
+        const path_end = std.mem.findScalarPos(u8, result.text, at, ']').?;
+        const spill_path = result.text[at + note.len .. path_end];
+        try testing.expect(std.mem.startsWith(u8, result.text[path_end..], "]\n[stderr]\n" ++
+            "warn bold\n"));
+        try testing.expect(std.unicode.utf8ValidateSlice(result.text));
+        const spilled = try Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            spill_path,
+            testing.allocator,
+            .limited(1 << 16),
+        );
+        defer testing.allocator.free(spilled);
+        try testing.expectEqualStrings("\x00\xff\xfe\x01binary\x00\x02\x03\n[stderr]\n" ++
+            "warn \x1b[1mbold\x1b[0m\n", spilled);
+        try testing.expect(std.mem.find(u8, result.details_json, spill_path) != null);
+    }
+}
+
 /// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.
 fn expect_facts(text: []const u8, before: []const u8, after: []const u8) !void {
     if (!std.mem.startsWith(u8, text, before) or !std.mem.endsWith(u8, text, after)) {
@@ -796,7 +862,9 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
         \\{"command":"echo hi"}
     }, &fixture.no_stop);
     try testing.expect(!echo.is_error);
-    try testing.expectEqualStrings("hi\n", echo.text);
+    // A direct call ends with the exit trailer.
+    try testing.expectStringStartsWith(echo.text, "hi\n[exit 0 · ");
+    try testing.expectStringEndsWith(echo.text, " ms]\n");
     // A direct write and edit give their details with the patch; a read gives none.
     const wrote = tools.run(arena, .{ .id = "4", .name = "write", .args_json =
         \\{"path":"p.txt","content":"a\nb\n"}
@@ -970,7 +1038,8 @@ test "harness agent tools: a refused bash shows the sandbox hint and the path li
     const passed = tools.run(arena, .{ .id = "3", .name = "bash", .args_json =
         \\{"command":"echo ok"}
     }, &no_stop);
-    try testing.expectEqualStrings("ok\n", passed.text);
+    try testing.expectStringStartsWith(passed.text, "ok\n[exit 0 · ");
+    try testing.expect(std.mem.find(u8, passed.text, guard.HINT) == null);
 }
 
 test "harness check: each state that is not a normal end has its exact report" {

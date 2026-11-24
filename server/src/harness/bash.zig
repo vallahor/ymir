@@ -82,47 +82,115 @@ const Preview = struct {
     text: []const u8,
     /// The text is not the whole output.
     cut: bool,
-    /// When `cut`: the file with the whole output; "" none.
+    /// When `cut`, or for binary output: the file with the whole output; "" none.
     spill: []const u8 = "",
 };
 
+/// The line that stands for a binary stream: its size and the file with its bytes.
+fn binary_note(arena: std.mem.Allocator, bytes: u64, path: []const u8) error{
+    OutOfMemory,
+}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writer.writeAll("[binary output: ") catch return error.OutOfMemory;
+    cap.write_thousands(writer, bytes) catch return error.OutOfMemory;
+    if (path.len > 0) {
+        writer.print(" bytes; whole output: {s}]\n", .{path}) catch return error.OutOfMemory;
+    } else {
+        writer.writeAll(" bytes; not shown]\n") catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+/// A byte that can be in a path token of a command's output.
+fn in_path(byte: u8) bool {
+    return switch (byte) {
+        '/', '.', '_', '-', '~', '+', '@', '0'...'9', 'a'...'z', 'A'...'Z', 0x80...0xFF => true,
+        else => false,
+    };
+}
+
+/// A direct call's text with each whole-token absolute path strictly under the session's
+/// folder (`base`) shown relative: "base/x" as "x". `base` itself ("base", "base/": pwd) stays
+/// absolute, so the model always reads the root. A token starts after a byte that cannot be in
+/// a path; "base2", "base//x" and "a/base/x" stay. `base` "": the text as it is.
+fn cwd_relative(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    base: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const root = std.mem.trimEnd(u8, base, "/");
+    if (root.len < 2 or root[0] != '/' or std.mem.find(u8, text, root) == null) return text;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    var at: usize = 0;
+    // Each turn moves `at` past one match of `root`.
+    while (std.mem.findPos(u8, text, at, root)) |start| {
+        const end = start + root.len;
+        const under = end + 1 < text.len and text[end] == '/' and text[end + 1] != '/' and
+            in_path(text[end + 1]);
+        if ((start > 0 and in_path(text[start - 1])) or !under) {
+            writer.writeAll(text[at..end]) catch return error.OutOfMemory;
+            at = end;
+            continue;
+        }
+        writer.writeAll(text[at..start]) catch return error.OutOfMemory;
+        at = end + 1;
+    }
+    if (at == 0) return text;
+    writer.writeAll(text[at..]) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// The file with the whole output of one stream: the one the process thread wrote, else one
+/// written here when memory kept the whole stream; "" when there is none.
+fn spill_of(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    parts: cap.Parts,
+    spill_path: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (spill_path.len > 0) return spill_path;
+    if (parts.head.len != parts.total) return "";
+    return (try spill.write(arena, kind, parts.head)) orelse "";
+}
+
 /// The whole output when it fits the tool cap; else its head and its end around the cut
 /// line, which names the spill file with the whole output. A spill file the process thread
-/// did not write (an output under HEAD_MAX with too many lines) is written here.
+/// did not write (an output under HEAD_MAX with too many lines) is written here. Binary output
+/// is a note with its size and its spill file. `base`: the folder whose paths show relative
+/// (`cwd_relative`); "" keeps them.
 fn preview_of(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
     parts: cap.Parts,
     spill_path: []const u8,
+    base: []const u8,
 ) error{OutOfMemory}!Preview {
     if (!cap.over(parts, cap.CAP, cap.OUT_LINES)) {
         const cleaned = try model_text.clean(arena, parts.head);
-        if (cleaned.binary)
-            return .{ .text = try arena.print(
-                "(binary output: {d} bytes)",
-                .{parts.total},
-            ), .cut = false };
-        return .{ .text = cleaned.text, .cut = false };
+        if (cleaned.binary) {
+            const path = try spill_of(arena, spill, kind, parts, spill_path);
+            const note = try binary_note(arena, parts.total, path);
+            return .{ .text = try cwd_relative(arena, note, base), .cut = false, .spill = path };
+        }
+        return .{ .text = try cwd_relative(arena, cleaned.text, base), .cut = false };
     }
-    const whole_here = parts.head.len == parts.total;
-    const path = if (spill_path.len > 0) spill_path else if (whole_here)
-        (try spill.write(arena, kind, parts.head)) orelse ""
-    else
-        "";
+    const path = try spill_of(arena, spill, kind, parts, spill_path);
     const kept = (try cap.cut(arena, parts, cap.CAP, cap.CAP_HEAD, cap.OUT_LINES, path, 0)).?;
     const head = try model_text.clean(arena, kept.head);
     const tail = try model_text.clean(arena, kept.tail);
-    if (head.binary or tail.binary)
-        return .{ .text = try arena.print(
-            "(binary output: {d} bytes)",
-            .{parts.total},
-        ), .cut = true, .spill = path };
-    return .{ .text = try std.mem.concat(
-        arena,
-        u8,
-        &.{ head.text, kept.note, tail.text },
-    ), .cut = true, .spill = path };
+    if (head.binary or tail.binary) {
+        const note = try binary_note(arena, parts.total, path);
+        return .{ .text = try cwd_relative(arena, note, base), .cut = true, .spill = path };
+    }
+    return .{ .text = try std.mem.concat(arena, u8, &.{
+        try cwd_relative(arena, head.text, base),
+        kept.note,
+        try cwd_relative(arena, tail.text, base),
+    }), .cut = true, .spill = path };
 }
 
 fn parts_of(finished: Procs.Finished) cap.Parts {
@@ -168,8 +236,8 @@ fn stderr_sep(out: cap.Parts) []const u8 {
     return if (out.tail[out.tail.len - 1] == '\n') "" else "\n";
 }
 
-/// One stream cut to its share: a quarter head, the rest from its end. `line0`: the lines of the
-/// spill file before this stream.
+/// One stream cut to its share: a quarter head, the rest from its end; null for binary data.
+/// `line0`: the lines of the spill file before this stream. `base`: as `preview_of`.
 fn stream_text(
     arena: std.mem.Allocator,
     parts: cap.Parts,
@@ -177,6 +245,7 @@ fn stream_text(
     lines_max: u64,
     path: []const u8,
     line0: u64,
+    base: []const u8,
 ) error{OutOfMemory}!?[]const u8 {
     const bytes_max: u32 = @intCast(@min(max, cap.CAP));
     const kept = (try cap.cut(
@@ -190,50 +259,69 @@ fn stream_text(
     )) orelse {
         const cleaned = try model_text.clean(arena, parts.head);
         if (cleaned.binary) return null;
-        return cleaned.text;
+        return try cwd_relative(arena, cleaned.text, base);
     };
     const head = try model_text.clean(arena, kept.head);
     const tail = try model_text.clean(arena, kept.tail);
     if (head.binary or tail.binary) return null;
-    return try std.mem.concat(arena, u8, &.{ head.text, kept.note, tail.text });
+    return try std.mem.concat(arena, u8, &.{
+        try cwd_relative(arena, head.text, base),
+        kept.note,
+        try cwd_relative(arena, tail.text, base),
+    });
+}
+
+/// The file with the whole raw output (stdout, `[stderr]`, stderr): the one the process thread
+/// wrote, else one written here when memory kept both streams whole; "" when there is none.
+fn whole_spill(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    finished: Procs.Finished,
+) error{OutOfMemory}![]const u8 {
+    if (finished.spill.len > 0) return finished.spill;
+    if (finished.cut or finished.err.cut) return "";
+    const out = parts_of(finished);
+    const err = stream_parts(finished.err);
+    const raw = if (err.total == 0)
+        out.head
+    else
+        try std.mem.concat(arena, u8, &.{ out.head, stderr_sep(out), "[stderr]\n", err.head });
+    return (try spill.write(arena, kind, raw)) orelse "";
 }
 
 /// The output of a command with stderr apart: stdout, then `[stderr]` and stderr. Only both
 /// over the tool cap are cut: each stream keeps its share (`share`) of the bytes and of the
 /// lines, and the cut notes name the spill file with both streams. A spill file the process
-/// thread did not write (both under HEAD_MAX, too many lines) is written here.
+/// thread did not write (both under HEAD_MAX, too many lines) is written here. A binary stream
+/// is a note with its size and the spill file. `base`: as `preview_of`.
 fn preview_split(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
     finished: Procs.Finished,
+    base: []const u8,
 ) error{OutOfMemory}!Preview {
     const out = parts_of(finished);
     const err = stream_parts(finished.err);
-    if (err.total == 0) return preview_of(arena, spill, kind, out, finished.spill);
+    if (err.total == 0) return preview_of(arena, spill, kind, out, finished.spill, base);
     const sep = stderr_sep(out);
     const over = out.total + err.total > cap.CAP or line_count(
         out,
     ) + line_count(err) > cap.OUT_LINES;
     var path: []const u8 = "";
-    if (over) {
-        path = finished.spill;
-        if (path.len == 0 and !finished.cut and !finished.err.cut) {
-            path = (try spill.write(
-                arena,
-                kind,
-                try std.mem.concat(arena, u8, &.{ out.head, sep, "[stderr]\n", err.head }),
-            )) orelse "";
-        }
-    }
+    if (over) path = try whole_spill(arena, spill, kind, finished);
     const bytes = share(out.total, err.total, cap.CAP);
     const lines = share(line_count(out), line_count(err), cap.OUT_LINES);
     const err_line0 = out.newlines + sep.len + 1;
-    const out_text = try stream_text(arena, out, bytes.out, lines.out, path, 0);
-    const err_text = try stream_text(arena, err, bytes.err, lines.err, path, err_line0);
-    const binary = "(binary output: {d} bytes)\n";
-    const out_shown = out_text orelse try arena.print(binary, .{out.total});
-    const err_shown = err_text orelse try arena.print(binary, .{err.total});
+    const out_text = try stream_text(arena, out, bytes.out, lines.out, path, 0, base);
+    const err_text = try stream_text(arena, err, bytes.err, lines.err, path, err_line0, base);
+    if (path.len == 0 and (out_text == null or err_text == null))
+        path = try whole_spill(arena, spill, kind, finished);
+    const out_shown = out_text orelse
+        try cwd_relative(arena, try binary_note(arena, out.total, path), base);
+    const err_shown = err_text orelse
+        try cwd_relative(arena, try binary_note(arena, err.total, path), base);
     const shown_sep = if (out_text == null) "" else sep;
     return .{
         .text = try std.mem.concat(arena, u8, &.{ out_shown, shown_sep, "[stderr]\n", err_shown }),
@@ -242,94 +330,57 @@ fn preview_split(
     };
 }
 
-/// The first words of the end marker of a script's cut text: json.decode and a script's line
-/// loop look for them.
-const SCRIPT_CUT = "[ymir: output cut here;";
-
 /// A script's output and the end marker of its cut ("" when it is whole).
-const ScriptCut = struct { preview: Preview, mark: []const u8 };
+const ScriptOutput = struct { preview: Preview, mark: []const u8 };
 
-/// The output of a script's call. Past the tool cap: its head (at a line end when one is near)
-/// and a marker that ends the whole text. A middle cut would hide lines while the text still
-/// reads whole, so only the head is kept. The marker names the spill file with the whole
-/// output. A stream that memory did not keep whole counts its bytes and lines as written.
-fn script_cut(
+/// The output of a script's call: whole, or past the tool cap its head and the marker of
+/// `cap.script_cut`. The spill file gets the whole output first, so the marker can name it.
+/// A binary stream is a note with its size and the spill file. Paths stay absolute. A stream
+/// that memory did not keep whole counts its bytes and lines as written.
+fn script_output(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
     finished: Procs.Finished,
-) error{OutOfMemory}!ScriptCut {
+) error{OutOfMemory}!ScriptOutput {
     const out = parts_of(finished);
     const err = stream_parts(finished.err);
-    const has_err = err.total > 0;
-    const sep = if (has_err) stderr_sep(out) else "";
-    const err_head = if (has_err) "[stderr]\n" else "";
     const whole_here = !finished.cut and !finished.err.cut;
-    const out_text = try whole_text(arena, out.head);
-    const text = if (finished.cut) out_text else try std.mem.concat(arena, u8, &.{
-        out_text, sep, err_head, try whole_text(arena, err.head),
-    });
-    const total: u64 = if (whole_here) text.len else out.total + sep.len + err_head.len +
-        err.total;
-    const lines: u64 = if (whole_here)
-        line_count(.of_text(text))
+    const out_clean = try model_text.clean(arena, out.head);
+    const err_clean = try model_text.clean(arena, err.head);
+    var path: []const u8 = "";
+    if (out_clean.binary or err_clean.binary) path = try whole_spill(arena, spill, kind, finished);
+    const out_text = if (out_clean.binary)
+        try binary_note(arena, out.total, path)
     else
-        line_count(out) + line_count(err) + @intFromBool(has_err);
-    if (total <= cap.OUT_MAX and lines <= cap.OUT_LINES) return .{
-        .preview = try preview_split(arena, spill, kind, finished),
+        out_clean.text;
+    const err_text = if (err_clean.binary)
+        try binary_note(arena, err.total, path)
+    else
+        err_clean.text;
+    // The line between stdout and `[stderr]`, as the model reads them.
+    const has_err = err_text.len > 0;
+    const sep = if (has_err and out_text.len > 0 and out_text[out_text.len - 1] != '\n')
+        "\n"
+    else
+        "";
+    const err_head = if (has_err) "[stderr]\n" else "";
+    const text = if (finished.cut) out_text else try std.mem.concat(arena, u8, &.{
+        out_text, sep, err_head, err_text,
+    });
+    const raw_err = err.total > 0;
+    const size: cap.Size = if (whole_here) .of_text(text) else .{
+        .bytes = out.total + (if (raw_err) stderr_sep(out).len + "[stderr]\n".len else 0) +
+            err.total,
+        .lines = line_count(out) + line_count(err) + @intFromBool(raw_err),
+    };
+    if (!size.over()) return .{
+        .preview = .{ .text = text, .cut = false, .spill = path },
         .mark = "",
     };
-    var head: usize = @intCast(@min(cap.OUT_MAX, cap.line_end(text, cap.OUT_LINES), text.len));
-    if (head == cap.OUT_MAX) {
-        if (std.mem.findScalarLast(u8, text[0..head], '\n')) |newline| {
-            if (newline >= head / 2) head = newline + 1;
-        }
-    }
-    while (head > 0 and head < text.len and (text[head] & 0xC0) == 0x80) head -= 1;
-    const ends_line = head > 0 and text[head - 1] == '\n';
-    var path = finished.spill;
-    if (path.len == 0 and whole_here) {
-        const raw = if (has_err)
-            try std.mem.concat(arena, u8, &.{ out.head, sep, err_head, err.head })
-        else
-            out.head;
-        path = (try spill.write(arena, kind, raw)) orelse "";
-    }
-    var mark: std.Io.Writer.Allocating = .init(arena);
-    write_script_mark(&mark.writer, .{
-        .kept = head,
-        .total = total,
-        .lines_kept = std.mem.count(u8, text[0..head], "\n") + @intFromBool(!ends_line),
-        .lines = lines,
-        .spill = path,
-    }) catch return error.OutOfMemory;
-    const kept = if (head == 0 or ends_line)
-        text[0..head]
-    else
-        try std.mem.concat(arena, u8, &.{ text[0..head], "\n" });
-    return .{ .preview = .{ .text = kept, .cut = true, .spill = path }, .mark = mark.written() };
-}
-
-const ScriptMark = struct {
-    kept: u64,
-    total: u64,
-    lines_kept: u64,
-    lines: u64,
-    /// The file with the whole output; "": none was kept.
-    spill: []const u8,
-};
-
-fn write_script_mark(writer: *std.Io.Writer, mark: ScriptMark) std.Io.Writer.Error!void {
-    try writer.writeAll(SCRIPT_CUT ++ " this text is incomplete: ");
-    try cap.write_thousands(writer, mark.kept);
-    try writer.writeAll(" of ");
-    try cap.write_thousands(writer, mark.total);
-    try writer.print(" bytes, lines 1–{d} of {d}; ", .{ mark.lines_kept, mark.lines });
-    if (mark.spill.len > 0) {
-        try writer.print("whole output: {s}; read that file, not this text]\n", .{mark.spill});
-    } else {
-        try writer.writeAll("the whole output was not saved]\n");
-    }
+    if (path.len == 0) path = try whole_spill(arena, spill, kind, finished);
+    const cut = (try cap.script_cut(arena, text, size, path)).?;
+    return .{ .preview = .{ .text = cut.kept, .cut = true, .spill = path }, .mark = cut.mark };
 }
 
 /// The folder a command ended in as its exit line shows it: null when it is unknown or the
@@ -493,18 +544,20 @@ fn command_end(
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
     const script = if (presentation == .script)
-        try script_cut(arena, spill, kind, finished)
+        try script_output(arena, spill, kind, finished)
     else
         null;
+    // A direct call shows the paths under the session's folder relative.
+    const relative_base = if (presentation == .direct) base else "";
     const preview = if (script) |cut| cut.preview else try preview_split(
         arena,
         spill,
         kind,
         finished,
+        relative_base,
     );
     const shown = try with_notice(arena, preview, finished, notice);
-    const no_output = finished.total == 0 and finished.err.total == 0 and
-        !finished.inherited_sandbox;
+    const no_output = preview.text.len == 0 and !finished.inherited_sandbox;
     var facts = facts_of(finished, limit, base, no_output);
     // The notice about the outer sandbox is a part of stderr.
     const stderr = if (finished.inherited_sandbox)
@@ -528,16 +581,22 @@ fn command_end(
         try whole_text(arena, finished.output),
         try whole_text(arena, stderr),
     });
-    if (facts.code != 0) facts.errors = try bash_known.error_lines(arena, both);
+    // The text's error lines and known block show paths as the text does; the details keep
+    // them absolute.
+    const both_shown = try cwd_relative(arena, both, relative_base);
+    if (facts.code != 0) facts.errors = try bash_known.error_lines(arena, both_shown);
     if (known) |context| facts.known = try bash_known.known_block(
         arena,
         context,
         command,
         finished.cwd,
         base,
-        both,
+        both_shown,
         facts.code,
     );
+    var details_facts = facts;
+    if (facts.code != 0 and both_shown.ptr != both.ptr)
+        details_facts.errors = try bash_known.error_lines(arena, both);
     const plain = presentation == .script and !facts.failed();
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
@@ -550,7 +609,7 @@ fn command_end(
     // The marker of a script's cut ends the text, after the trailer.
     if (script) |cut| writer.writeAll(cut.mark) catch return error.OutOfMemory;
     const details = if (structured)
-        try details_of(arena, finished, facts, preview, presentation)
+        try details_of(arena, finished, details_facts, preview, presentation)
     else
         "";
     return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
@@ -604,7 +663,7 @@ fn details_of(
         // Every POSIX command runs in a shell of the pool: a warm one, or one started for it.
         .warm = builtin.os.tag != .windows,
         .lines = newlines + @intFromBool(last != null and last.? != '\n'),
-        .spill = if (preview.cut) preview.spill else "",
+        .spill = preview.spill,
         .tail = tail,
         .cwd = finished.cwd,
     }, "") catch return error.OutOfMemory;
@@ -630,7 +689,7 @@ fn job_end(
         .output = finished.output,
     };
     const result = try outcome.of(arena, how, NO_COUNTS);
-    const preview = try preview_split(arena, spill, "out", finished);
+    const preview = try preview_split(arena, spill, "out", finished, "");
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
@@ -901,7 +960,7 @@ fn run_job(
         .total = peek.total,
         .newlines = peek.newlines,
     };
-    const preview = try preview_of(arena, spill, "out", parts, peek.spill);
+    const preview = try preview_of(arena, spill, "out", parts, peek.spill, "");
     var out: std.Io.Writer.Allocating = .init(arena);
     out.writer.print(
         "job {d} running for {d} s\n{s}",
@@ -1116,6 +1175,57 @@ test "harness bash: stderr keeps up to a quarter of the cap; a stream's unused s
     try testing.expectEqual(Share{ .out = 0, .err = 1000 }, share(0, 2000, 1000));
 }
 
+test "harness bash: a direct call's paths under the folder show relative; the folder stays" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cwd = "/w/proj";
+    const Case = struct { text: []const u8, base: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{
+            .text = "/w/proj/src/a.zig:3:1: error\n",
+            .base = cwd,
+            .want = "src/a.zig:3:1: error\n",
+        },
+        .{
+            .text = "worktree /w/proj (main)\n'/w/proj/' x=/w/proj/b",
+            .base = cwd,
+            .want = "worktree /w/proj (main)\n'/w/proj/' x=b",
+        },
+        // pwd
+        .{ .text = "/w/proj\n", .base = cwd, .want = "/w/proj\n" },
+        .{ .text = "/w/proj", .base = cwd ++ "/", .want = "/w/proj" },
+        .{ .text = "/w/proj/a", .base = cwd ++ "/", .want = "a" },
+        .{
+            .text = "/w/projx/a /x/w/proj/a /w/proj//a a/w/proj/b",
+            .base = cwd,
+            .want = "/w/projx/a /x/w/proj/a /w/proj//a a/w/proj/b",
+        },
+        .{ .text = "/etc/hosts", .base = cwd, .want = "/etc/hosts" },
+        .{ .text = "/w/proj/a", .base = "/", .want = "/w/proj/a" },
+        .{ .text = "/w/proj/a", .base = "", .want = "/w/proj/a" },
+    };
+    for (cases) |case| {
+        try testing.expectEqualStrings(case.want, try cwd_relative(arena, case.text, case.base));
+    }
+}
+
+test "harness bash: a binary stream's note has its size and the file with its bytes" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "[binary output: 13 bytes; whole output: /s/x.txt]\n",
+        try binary_note(arena, 13, "/s/x.txt"),
+    );
+    try testing.expectEqualStrings(
+        "[binary output: 41,234 bytes; not shown]\n",
+        try binary_note(arena, 41234, ""),
+    );
+}
+
 fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) Procs.Finished {
     return .{
         .end = .{ .exited = 1 },
@@ -1141,10 +1251,10 @@ test "harness bash: stdout, then [stderr] and stderr; both streams over the cap 
     const arena = arena_state.allocator();
     var spill: Spill = .{ .io = testing.io, .dir = "", .run = 1 };
 
-    const small = try preview_split(arena, &spill, "out", split_finished("out", "err\n", ""));
+    const small = try preview_split(arena, &spill, "out", split_finished("out", "err\n", ""), "");
     try testing.expectEqualStrings("out\n[stderr]\nerr\n", small.text);
     try testing.expect(!small.cut);
-    const no_err = try preview_split(arena, &spill, "out", split_finished("out\n", "", ""));
+    const no_err = try preview_split(arena, &spill, "out", split_finished("out\n", "", ""), "");
     try testing.expectEqualStrings("out\n", no_err.text);
 
     var out_text: std.ArrayList(u8) = .empty;
@@ -1159,6 +1269,7 @@ test "harness bash: stdout, then [stderr] and stderr; both streams over the cap 
         &spill,
         "out",
         split_finished(out_text.items, err_text.items, "/s/bash.log"),
+        "",
     );
     try testing.expect(big.cut);
     const at = std.mem.find(u8, big.text, "[stderr]\n").?;
