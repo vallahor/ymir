@@ -800,6 +800,8 @@ pub fn run(
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
+    // A refused bash command names ask_user{} only when the run has it.
+    session_tools.harness.sandbox_lines.ask_user = coordinated and worker_run == null;
     if (coordinated and worker_run != null) {
         const risk = try settings_layers.risk_review(arena, &loaded.stack);
         coordination.risk = .{
