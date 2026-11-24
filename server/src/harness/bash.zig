@@ -379,20 +379,19 @@ fn command_end(
         bash_facts.write_trailer(writer, facts) catch return error.OutOfMemory;
     }
     const details = if (structured)
-        try details_of(arena, finished, facts, preview, limit, presentation)
+        try details_of(arena, finished, facts, preview, presentation)
     else
         "";
     return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
 }
 
-/// The details JSON of a foreground command. After the fields of the reference shape come
-/// `state`, `output` and `truncated`, which the codemode helpers still read.
+/// The details JSON of a foreground command: the facts of its end, the size of its whole
+/// output and, for a script's call, the output's tail.
 fn details_of(
     arena: std.mem.Allocator,
     finished: Procs.Finished,
     facts: bash_facts.Facts,
     preview: Preview,
-    limit: Limit,
     presentation: Presentation,
 ) error{OutOfMemory}![]const u8 {
     // The notice about the outer sandbox is the end of stderr.
@@ -420,19 +419,6 @@ fn details_of(
             bash_facts.TAIL_BYTES,
         );
     }
-    const state = (try outcome.of(arena, .{
-        .end = finished.end,
-        .stop = finished.stop,
-        .timeout_s = @intFromFloat(@ceil(limit.seconds)),
-        .machine = finished.machine,
-        .output = finished.output,
-    }, NO_COUNTS)).state;
-    var extra: std.Io.Writer.Allocating = .init(arena);
-    const extra_writer = &extra.writer;
-    extra_writer.print(",\"state\":\"{t}\",\"output\":", .{state}) catch
-        return error.OutOfMemory;
-    bash_facts.write_string(extra_writer, preview.text) catch return error.OutOfMemory;
-    extra_writer.print(",\"truncated\":{}", .{preview.cut}) catch return error.OutOfMemory;
     var out: std.Io.Writer.Allocating = .init(arena);
     bash_facts.write_details(&out.writer, .{
         .facts = facts,
@@ -444,7 +430,7 @@ fn details_of(
         .spill = if (preview.cut) preview.spill else "",
         .tail = tail,
         .cwd = finished.cwd,
-    }, extra.written()) catch return error.OutOfMemory;
+    }, "") catch return error.OutOfMemory;
     return out.written();
 }
 

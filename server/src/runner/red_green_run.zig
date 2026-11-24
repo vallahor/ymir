@@ -186,7 +186,6 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
     const Details = struct {
         exit: ?i64 = null,
         killed: ?[]const u8 = null,
-        output: []const u8 = "",
         spill: ?[]const u8 = null,
     };
     const detail = std.json.parseFromSliceLeaky(Details, arena, result.details_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -198,7 +197,11 @@ fn one(arena: Allocator, io: Io, runtime: Runtime, input: Input, dir: []const u8
     if (detail.killed != null) return no_exit;
     const exit = detail.exit orelse return no_exit;
     if (exit < 0) return no_exit;
-    const output = if (detail.spill) |file| Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(OUTPUT_BYTES_MAX)) catch detail.output else detail.output;
+    // A cut text names its spill file, which holds the whole output.
+    const output = if (detail.spill) |file|
+        Io.Dir.cwd().readFileAlloc(io, file, arena, .limited(OUTPUT_BYTES_MAX)) catch result.text
+    else
+        result.text;
     const format = if (runner.format.len > 0) runner.format else "lines";
     const report = try parsers.parse(arena, config.parsers, format, output, .{ .io = io });
     if (exit == 0 and report.failed == 0 and report.failures.len == 0)

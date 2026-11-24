@@ -124,8 +124,11 @@ test "harness bash: output, exit, time limit and structured details" {
     );
     defer details.deinit();
     try testing.expectEqual(@as(i64, 0), details.value.object.get("exit").?.integer);
-    try testing.expectEqualStrings("passed", details.value.object.get("state").?.string);
-    try testing.expect(!details.value.object.get("truncated").?.bool);
+    try testing.expectEqual(@as(i64, 1), details.value.object.get("lines").?.integer);
+    // Only the fields of the reference shape: the text is the output.
+    for ([_][]const u8{ "state", "output", "truncated" }) |name| {
+        try testing.expect(details.value.object.get(name) == null);
+    }
 
     const failed = fixture.bash(
         \\{"command":"echo no; exit 2"}
@@ -208,10 +211,18 @@ test "harness bash: the changed files line and the details of a command in a rep
     defer details.deinit();
     const fields = details.value.object;
     try expect_keys(&.{
-        "exit",   "ms",        "stdout_bytes", "stderr_bytes", "warm",   "lines",
-        "bytes",  "tail",      "cwd",          "files",        "errors", "state",
-        "output", "truncated",
+        "exit",  "ms",   "stdout_bytes", "stderr_bytes", "warm",   "lines",
+        "bytes", "tail", "cwd",          "files",        "errors",
     }, fields);
+    // The details bytes in the reference shape and order: no other field.
+    const cwd = fields.get("cwd").?.string;
+    const ms = fields.get("ms").?.integer;
+    try testing.expectEqualStrings(try fixture.arena_state.allocator().print(
+        "{{\"exit\":2,\"ms\":{d},\"stdout_bytes\":0,\"stderr_bytes\":21,\"warm\":true," ++
+            "\"lines\":2,\"bytes\":21,\"tail\":\"[stderr]\\nk.c:2:1: error: boom\"," ++
+            "\"cwd\":\"{s}\",\"files\":[\"made.txt\"],\"errors\":[]}}",
+        .{ ms, cwd },
+    ), made.details_json);
     try testing.expectEqual(@as(i64, 2), fields.get("exit").?.integer);
     try testing.expectEqual(@as(i64, 0), fields.get("stdout_bytes").?.integer);
     try testing.expectEqual(@as(i64, 21), fields.get("stderr_bytes").?.integer);

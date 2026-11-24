@@ -3697,12 +3697,11 @@ fn runner_report(
     const ev = c.ev;
     const arena = ev.arena;
     const exit_value = try get_field(ev, b, "exit");
-    const state = try text_of(ev, try get_field(ev, b, "state"));
     const out = try new_table(ev);
     try put_text(ev, out, "kind", @tagName(kind));
     const spill = try text_of(ev, try get_field(ev, b, "spill"));
     if (kind == .tests or spill.len > 0) try put_text(ev, out, "log", spill);
-    if (!value.truthy(try get_field(ev, b, "ok")) and exit_value.kind != .int and state.len == 0) {
+    if (!value.truthy(try get_field(ev, b, "ok")) and exit_value.kind != .int) {
         // bash did not run it (a refusal, a busy shell): its text says why.
         const why = try text_of(ev, try get_field(ev, b, "text"));
         try put(ev, out, "ok", value.FALSE);
@@ -3721,21 +3720,18 @@ fn runner_report(
         try put_text(ev, out, "text", try std.mem.concat(arena, u8, &.{ "FAIL: ", why }));
         return .{ .table = out, .ok = false, .parsed = false };
     }
-    var output = try text_of(
-        ev,
-        either(try get_field(ev, b, "output"), try get_field(ev, b, "text")),
-    );
+    var output = try text_of(ev, try get_field(ev, b, "text"));
     if (spill.len > 0) {
         const whole = try c.context.read_file(ev, spill);
         if (whole.err.len == 0 and !whole.binary) output = whole.content;
     }
-    if (kind == .tests and spill.len == 0 and
-        !value.truthy(try get_field(ev, b, "truncated")))
-    {
+    // A cut output names its spill file: with none, the text is the whole output.
+    if (kind == .tests and spill.len == 0) {
         try put_text(ev, out, "log", try save_test_log(c, output));
     }
     // A stopped command has the exit of its kill, not its own.
-    const timed_out = exit_value.kind != .int or value.truthy(try get_field(ev, b, "killed"));
+    const killed = try text_of(ev, try get_field(ev, b, "killed"));
+    const timed_out = exit_value.kind != .int or killed.len > 0;
     const exit_code: i64 = if (!timed_out) exit_value.u.i else -1;
     const format_name = runner_format(kind, r);
     if (std.mem.eql(u8, format_name, "junit") and r.report.len > 0) {
@@ -3751,9 +3747,9 @@ fn runner_report(
     );
     if (timed_out) report.timed_out = true;
     if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
-        const cause: []const u8 = if (!timed_out) "" else if (run_state(state) == .timed_out)
+        const cause: []const u8 = if (!timed_out) "" else if (std.mem.eql(u8, killed, "timeout"))
             test_report.TIMED_OUT
-        else if (run_state(state) == .interrupted)
+        else if (std.mem.eql(u8, killed, "cancelled"))
             test_report.INTERRUPTED
         else
             last_line_of(try text_of(ev, try get_field(ev, b, "text")));
@@ -4504,9 +4500,8 @@ fn gate_row(
     const b = try new_table(ev);
     try put(ev, b, "ok", bool_value(e.rc == 0));
     try put(ev, b, "exit", value.int_value(e.rc));
-    try put_text(ev, b, "state", if (e.rc == 0) "passed" else "failed");
     try put(ev, b, "ms", value.int_value(e.seconds * std.time.ms_per_s));
-    try put_text(ev, b, "output", text);
+    try put_text(ev, b, "text", text);
     const t = (try runner_report(
         c,
         kind,
@@ -4715,10 +4710,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             try put(ev, bash_args, "timeout", step.seconds);
             const r = try c.call_tool("bash", value.table_value(bash_args), true);
             const exit = try get_field(ev, r, "exit");
-            const state = try text_of(ev, try get_field(ev, r, "state"));
-            if (!value.truthy(
-                try get_field(ev, r, "ok"),
-            ) and exit.kind == .nil and state.len == 0) {
+            if (!value.truthy(try get_field(ev, r, "ok")) and exit.kind == .nil) {
                 // bash did not run it (a refusal, a busy shell): its text says why.
                 const why = try text_of(ev, try get_field(ev, r, "text"));
                 try put(ev, row, "ok", value.FALSE);
@@ -4727,9 +4719,10 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 try put_text(ev, row, "error", why);
                 try put_text(ev, row, "tail", why);
             } else {
-                const timed_out = run_state(state) == .timed_out;
+                const killed = try text_of(ev, try get_field(ev, r, "killed"));
+                const timed_out = std.mem.eql(u8, killed, "timeout");
                 try put(ev, row, "ok", try get_field(ev, r, "ok"));
-                const stopped = value.truthy(try get_field(ev, r, "killed"));
+                const stopped = killed.len > 0;
                 try put(ev, row, "exit", if (stopped) value.int_value(-1) else either(
                     exit,
                     value.int_value(-1),
@@ -4738,10 +4731,7 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 try put(ev, row, "timed_out", bool_value(timed_out));
                 try put(ev, row, "spill", try get_field(ev, r, "spill"));
                 try put(ev, row, "lines", try get_field(ev, r, "lines"));
-                const output = either(try get_field(ev, r, "tail"), either(
-                    try get_field(ev, r, "output"),
-                    try get_field(ev, r, "text"),
-                ));
+                const output = either(try get_field(ev, r, "tail"), try get_field(ev, r, "text"));
                 try put_text(
                     ev,
                     row,
@@ -6359,11 +6349,10 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
     if (!value.truthy(try get_field(ev, r, "ok"))) {
         const exit = try get_field(ev, r, "exit");
-        const state = try get_field(ev, r, "state");
-        const State = @import("../harness/outcome.zig").State;
-        if (exit.kind != .int or (state.kind == .string and
-            std.meta.stringToEnum(State, value.as_str(&ev.o, state)) != .failed) or
-            value.truthy(try get_field(ev, r, "truncated")))
+        // Not an exit of git's own (a stop, a shell that ended) or a cut report: its text.
+        if (exit.kind != .int or value.truthy(try get_field(ev, r, "killed")) or
+            value.truthy(try get_field(ev, r, "shell_ended")) or
+            (try get_field(ev, r, "spill")).kind == .string)
         {
             return c.fail(try text_of(ev, try get_field(ev, r, "text")));
         }
@@ -6384,7 +6373,7 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         }
         return c.failf("{s}: {s}", .{ c.name(), output });
     }
-    if (value.truthy(try get_field(ev, r, "truncated"))) {
+    if ((try get_field(ev, r, "spill")).kind == .string) {
         return c.failf("{s}: incomplete git report", .{c.name()});
     }
     const out = if (c.helper == .git_data) try new_table(ev) else null;
