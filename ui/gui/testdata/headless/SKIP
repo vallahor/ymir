@@ -86,7 +86,7 @@ mention_chips: composer: the composer sent no prompt (line 4: slash command, men
 mention_kinds: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 2)
 mention_nav: timeline: no mention navigation: does not draw "Deferred" (line 6)
 mention_paths: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)
-mention_symbols: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
+mention_symbols: the scripted host finds no files (headless_run.zig find_files): does not draw "=src/agent/ask.od" (line 6)
 mic: voice input: does not draw "<Mic>" (line 8)
 mic_field: timeline: no ask_user card (Other row, line 15)
 mic_spacing: voice input: does not draw "<Mic>" (line 6)
