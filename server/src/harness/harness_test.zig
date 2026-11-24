@@ -1992,3 +1992,180 @@ test "harness: grep expand=definition names the definition of a match; body=true
     );
     try testing.expectEqual(1, std.mem.count(u8, once.text, "add · lib/m.ts:2-4"));
 }
+
+test "harness: a missing path names the nearest folder and its close names" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    const names =
+        [_][]const u8{ "app_tools.odin", "app_plan_popup.odin", "main.odin", "zz_other.odin" };
+    for (names) |name| {
+        try put_file(root, try arena.print("src/gui/{s}", .{name}), "x\n");
+    }
+    try Io.Dir.cwd().createDirPath(testing.io, try arena.print("{s}/src/project_db", .{root}));
+    const Case = struct {
+        tool: catalog.Kind,
+        args: []const u8,
+        want: []const []const u8,
+        not: []const u8 = "",
+    };
+    var failed: u32 = 0;
+    for ([_]Case{
+        .{
+            .tool = .read,
+            .args = "{\"path\":\"src/gui/app_tool.odin\"}",
+            .want = &.{"Close names there: app_tools.odin"},
+        },
+        .{
+            .tool = .read,
+            .args = "{\"path\":\"src/gui/app_planner.odin\"}",
+            .want = &.{"app_plan_popup.odin"},
+            .not = "zz_other",
+        },
+        .{
+            .tool = .ls,
+            .args = "{\"path\":\"src/guii/widgets\"}",
+            .want = &.{"Close names there: gui/"},
+        },
+        .{
+            .tool = .grep,
+            .args = "{\"pattern\":\"x\",\"path\":\"src/gui/qqqq\"}",
+            .want = &.{ "verify the path", "It has: app_plan_popup.odin, app_tools.odin" },
+        },
+        .{
+            .tool = .ls,
+            .args = "{\"path\":\"src/projectdb\"}",
+            .want = &.{"Close names there: project_db/"},
+        },
+    }) |case| {
+        const got = fixture.harness.run(
+            arena,
+            case.tool,
+            case.args,
+            false,
+            &fixture.no_stop,
+            .direct,
+        );
+        var bad = !got.failed;
+        for (case.want) |want| if (std.mem.find(u8, got.text, want) == null) {
+            bad = true;
+        };
+        if (case.not.len > 0 and std.mem.find(u8, got.text, case.not) != null) bad = true;
+        if (bad) {
+            failed += 1;
+            std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{ case.tool, case.args, got.text });
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
+
+test "harness: a missing read shows the path relative in each read mode" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    try put_file(root, "src/gui/app_md_view.odin", "package gui\n");
+    const Case = struct { path: []const u8, shown: []const u8, near: []const u8, has: []const u8 };
+    const read_modes = [_][]const u8{ "", ",\"raw\":true", ",\"outline\":true", ",\"region\":1" };
+    var failed: u32 = 0;
+    for ([_]Case{
+        .{
+            .path = "src/gui/app_md_source.odin",
+            .shown = "src/gui/app_md_source.odin",
+            .near = "src/gui",
+            .has = "Close names there: app_md_view.odin",
+        },
+        .{
+            .path = "./src//gui/app_md_source.odin",
+            .shown = "src/gui/app_md_source.odin",
+            .near = "src/gui",
+            .has = "Close names there: app_md_view.odin",
+        },
+        .{
+            .path = "src/guii/widgets/a.odin",
+            .shown = "src/guii/widgets/a.odin",
+            .near = "src",
+            .has = "Close names there: gui/",
+        },
+        .{
+            .path = "src/gui/zzzz",
+            .shown = "src/gui/zzzz",
+            .near = "src/gui",
+            .has = "It has: app_md_view.odin",
+        },
+        .{ .path = "absent/a.odin", .shown = "absent/a.odin", .near = ".", .has = "It has: src/" },
+    }) |case| {
+        for ([_]bool{ false, true }) |absolute| {
+            const path = if (absolute)
+                try arena.print("{s}/{s}", .{ root, case.path })
+            else
+                case.path;
+            for (read_modes) |mode| {
+                const args = try arena.print("{{\"path\":\"{s}\"{s}}}", .{ path, mode });
+                const got =
+                    fixture.harness.run(arena, .read, args, false, &fixture.no_stop, .direct);
+                const head = try arena.print("cannot read {s}: Not_Exist", .{case.shown});
+                const near = try arena.print("Nearest folder that exists: {s}.", .{case.near});
+                if (!got.failed or !std.mem.startsWith(u8, got.text, head) or
+                    std.mem.find(u8, got.text, near) == null or
+                    std.mem.find(u8, got.text, case.has) == null or
+                    std.mem.find(u8, got.text, root) != null)
+                {
+                    failed += 1;
+                    std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ args, got.text });
+                }
+            }
+        }
+    }
+    try put_file(root, "binary.dat", "a\x00b");
+    const whole_modes =
+        [_][]const u8{ ",\"whole\":true", ",\"whole\":true,\"byte\":0", ",\"outline\":true" };
+    for ([_]bool{ false, true }) |absolute| {
+        const binary = if (absolute) try arena.print("{s}/binary.dat", .{root}) else "./binary.dat";
+        for (whole_modes) |mode| {
+            const args = try arena.print("{{\"path\":\"{s}\"{s}}}", .{ binary, mode });
+            const got = fixture.harness.run(arena, .read, args, false, &fixture.no_stop, .direct);
+            const want = "binary.dat is a binary file (3 bytes)";
+            if (!got.failed or !std.mem.eql(u8, got.text, want)) {
+                failed += 1;
+                std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ args, got.text });
+            }
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
+
+test "harness: the scratch folder and ymir's state stay out of find and grep" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.root;
+    try put_file(root, ".ymir/local/.gitignore", "*\n");
+    try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
+    try put_file(root, "src/a.odin", "package a\n");
+    try put_file(root, ".ymir/local/project.json", "{}");
+    const Case = struct { tool: catalog.Kind, args: []const u8 };
+    var failed: u32 = 0;
+    for ([_]Case{
+        .{ .tool = .find, .args = "{\"pattern\":\"*.odin\"}" },
+        .{ .tool = .find, .args = "{\"pattern\":\"*\"}" },
+        .{ .tool = .grep, .args = "{\"pattern\":\"scratch_needle\"}" },
+    }) |case| {
+        const got =
+            fixture.harness.run(arena, case.tool, case.args, false, &fixture.no_stop, .direct);
+        var bad = false;
+        for ([_][]const u8{ "copy/a.odin", "scratch_needle", "tmp/w1", "project.json" }) |not| {
+            if (std.mem.find(u8, got.text, not) != null) bad = true;
+        }
+        if (case.tool == .find and std.mem.find(u8, got.text, "a.odin") == null) bad = true;
+        if (bad) {
+            failed += 1;
+            std.debug.print("CASE {t} {s}\n---\n{s}\n===\n", .{ case.tool, case.args, got.text });
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
