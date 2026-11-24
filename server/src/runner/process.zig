@@ -3349,8 +3349,8 @@ const SessionTools = struct {
                     .pattern = denied.glob,
                     .read = kind == .file_read,
                     .why = try arena.print(
-                        "the {t} policy rule \"deny {s} {s}\"",
-                        .{ denied.layer, policy_action.KIND_WORDS.get(kind), denied.glob },
+                        "the {t} policy rule \"{s}\"",
+                        .{ denied.layer, denied.rule },
                     ),
                 });
             }
@@ -8535,6 +8535,47 @@ test "runner process: bash inherits Seatbelt only for default policy settings" {
         try testing.expect(std.mem.find(u8, denied.output, case.message) != null);
         try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/started.txt", .{}));
     }
+}
+
+test "sandbox_policy_denies_bash: a nested shell and python meet the deny rule; the result names it" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const sandbox_guard = guard_module.detect(testing.allocator, io, .seatbelt);
+    if (!sandbox_guard.available) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/locked");
+    try tmp.dir.createDirPath(io, "home");
+    // A project script: inline Python meets the inline-code gate before the sandbox.
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/w.py", .data = "open(\"locked/a\", \"w\")\n" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const policy = "{\"rules\":[{\"deny\":\"file.write locked/**\"}]}";
+    const rule = "the session policy rule \"deny file.write locked/**\"";
+    const commands = [_][]const u8{
+        "{\"command\":\"bash -c \\\"echo x > locked/a\\\"\"}",
+        "{\"command\":\"python3 w.py\"}",
+    };
+    for (commands) |args| {
+        const result = try run_policy_call(arena, base, policy, .{
+            .name = "bash",
+            .args_json = args,
+            .sandbox_guard = sandbox_guard,
+        });
+        errdefer std.debug.print("{s}: {s}\n", .{ args, result.output });
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/locked/a", .{}));
+        try testing.expect(std.mem.find(u8, result.output, rule) != null);
+    }
+    const free = try run_policy_call(arena, base, policy, .{
+        .name = "bash",
+        .args_json = "{\"command\":\"echo x > free.txt && echo made\"}",
+        .sandbox_guard = sandbox_guard,
+    });
+    errdefer std.debug.print("free: {s}\n", .{free.output});
+    try testing.expect(std.mem.find(u8, free.output, "made") != null);
 }
 
 test "runner process: a literal denied call refuses the script before it runs; one audit row" {

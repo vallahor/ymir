@@ -91,6 +91,8 @@ pub const Verdict = struct {
 pub const DenyPath = struct {
     glob: []const u8,
     layer: Layer,
+    /// The rule text as the user wrote it, `deny file.write locked/**`: refusals name it.
+    rule: []const u8,
 };
 
 /// The named sets of the floor.
@@ -358,7 +360,7 @@ pub const Policy = struct {
         for (policy.rules) |*rule| {
             if (rule.kind != kind or rule.decision != .deny) continue;
             for (policy.globs[rule.glob_start..][0..rule.glob_count]) |glob| {
-                try out.append(gpa, .{ .glob = glob.text, .layer = rule.layer });
+                try out.append(gpa, .{ .glob = glob.text, .layer = rule.layer, .rule = rule.text });
             }
         }
     }
