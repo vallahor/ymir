@@ -471,35 +471,27 @@ fn read_form(
 ) Allocator.Error!Result {
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
-    const names = (try names_of(arena, args)) orelse return files.fail(
+    const asked = try names_of(arena, args);
+    const full = try files.resolve(arena, context, args.string("path") orelse ".");
+    const shown = try files.display_read(arena, context, full);
+    const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch |err| {
+        // An eager mention reads exact paths: it never widens a missing one.
+        if (source_left == null) {
+            const shape = shape_of(args, structured, false);
+            if (try recover(arena, context, finder, args, full, asked, shape)) |found| return found;
+        }
+        return files.open_error(arena, context, "read", full, err);
+    };
+    const names = asked orelse return files.fail(
         arena,
         "read takes at most {d} symbols",
         .{NAMES_MAX},
     );
-    const full = try files.resolve(arena, context, args.string("path") orelse ".");
-    const shown = try files.display_read(arena, context, full);
-    const stat = Io.Dir.cwd().statFile(context.io, full, .{}) catch |err|
-        return files.open_error(arena, context, "read", full, err);
     const kind = stat.kind;
     const region = args.int("region");
     var unknown: ?[]const u8 = null;
-    const selection = outline_kinds(args, &unknown) orelse return if (unknown) |word| files.fail(
-        arena,
-        "unknown kind \"{s}\"; kinds: " ++ KIND_NAMES,
-        .{word},
-    ) else files.fail(
-        arena,
-        "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]",
-        .{},
-    );
-    const single_symbol = args.string("symbol") != null and args.get("symbols") == null;
-    const shape: Shape = .{
-        .callers = args.boolean("callers"),
-        .callees = single_symbol and args.boolean("callees"),
-        .skeleton = single_symbol and args.boolean("skeleton"),
-        .structured = structured,
-        .bare_symbol = bare and single_symbol and !args.boolean("body"),
-    };
+    const selection = outline_kinds(args, &unknown) orelse return kinds_failure(arena, unknown);
+    const shape = shape_of(args, structured, bare);
     const body = args.boolean("body");
     const bodies: KindSelection = if (body) selection else .{};
     if (kind == .directory) {
@@ -550,6 +542,27 @@ fn read_form(
     var outline = source;
     outline.entries = try keep_kinds(arena, source.entries, selection.set);
     return outline_file(arena, outline, structured, bare);
+}
+
+fn kinds_failure(arena: Allocator, unknown: ?[]const u8) Allocator.Error!Result {
+    if (unknown) |word|
+        return files.fail(arena, "unknown kind \"{s}\"; kinds: " ++ KIND_NAMES, .{word});
+    return files.fail(
+        arena,
+        "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]",
+        .{},
+    );
+}
+
+fn shape_of(args: Args, structured: bool, bare: bool) Shape {
+    const single_symbol = args.string("symbol") != null and args.get("symbols") == null;
+    return .{
+        .callers = args.boolean("callers"),
+        .callees = single_symbol and args.boolean("callees"),
+        .skeleton = single_symbol and args.boolean("skeleton"),
+        .structured = structured,
+        .bare_symbol = bare and single_symbol and !args.boolean("body"),
+    };
 }
 
 const EagerSource = union(enum) { bytes: []const u8, failure: Result };
@@ -910,71 +923,21 @@ fn name_search(
     shape: Shape,
     source_left: ?*u32,
 ) Allocator.Error!Result {
-    const walked = try files.walk_for(arena, context, full);
-    const prefix = try files.walk_prefix(arena, context, full);
     var sources: std.ArrayList(Source) = .empty;
     var all: std.ArrayList(Entry) = .empty;
-    const has_kinds = bodies.count > 0;
-    for (walked.files.items) |relative| {
-        var scratch_state: std.heap.ArenaAllocator = .init(arena);
-        defer scratch_state.deinit();
-        const scratch = scratch_state.allocator();
-        const file_full = try std.fs.path.join(arena, &.{ full, relative });
-        const probe = if (source_left == null or !has_kinds) probe: {
-            // Discovery nominates paths only. The bounded read supplies the eager snapshot.
-            const bytes = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
-            if (source_left == null and
-                (bytes.len > files.GREP_FILE_BYTES_MAX or files.has_nul(bytes)))
-            {
-                if (has_kinds) return files.fail(
-                    arena,
-                    "incomplete search: {s} is binary or over {d} bytes; narrow the path",
-                    .{ relative, files.GREP_FILE_BYTES_MAX },
-                );
-                continue;
-            }
-            if (!has_kinds and !holds_any(bytes, names)) continue;
-            break :probe bytes;
-        } else probe: {
-            if (finder.language(file_full) == null) continue;
-            break :probe &.{};
-        };
-        if (sources.items.len >= CANDIDATES_MAX) {
-            return files.fail(
-                arena,
-                "incomplete search: more than {d} candidate files; narrow the path or symbols",
-                .{CANDIDATES_MAX},
-            );
-        }
-        const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
-        const data = if (source_left) |left| switch (try read_source(arena, context, file_full, left)) {
-            .bytes => |bytes| data: {
-                if (files.has_nul(bytes)) {
-                    const why = try arena.print("binary candidate {s}; source not supplied", .{shown});
-                    if (has_kinds) return .{ .text = why, .failed = true };
-                    return eager_search_failure(arena, why);
-                }
-                break :data bytes;
-            },
-            .failure => |failure| {
-                if (has_kinds)
-                    return files.fail(arena, "incomplete kind scope: {s}", .{failure.text});
-                const why = try arena.print("cannot read candidate {s}: {s}", .{ shown, failure.text });
-                return eager_search_failure(arena, why);
-            },
-        } else try arena.dupe(u8, probe);
-        const source = try source_of(
-            arena,
-            finder,
-            file_full,
-            shown,
-            data,
-            @intCast(sources.items.len),
-            source_left != null or shape.structured,
-        );
-        try sources.append(arena, source);
-        try all.appendSlice(arena, source.entries);
-    }
+    const failure = try collect(
+        arena,
+        context,
+        finder,
+        full,
+        names,
+        bodies,
+        shape,
+        source_left,
+        &sources,
+        &all,
+    );
+    if (failure) |result| return result;
     const scope = try files.display_read(arena, context, full);
     var where: Io.Writer.Allocating = .init(arena);
     write_where(
@@ -995,6 +958,303 @@ fn name_search(
         shape,
         if (source_left != null) scope else null,
     );
+}
+
+/// The files under `full` that hold one of `names` (every code file with kinds), appended to
+/// `sources` and their definitions to `all`. A result: the search is incomplete.
+fn collect(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    full: []const u8,
+    names: []const []const u8,
+    bodies: KindSelection,
+    shape: Shape,
+    source_left: ?*u32,
+    sources: *std.ArrayList(Source),
+    all: *std.ArrayList(Entry),
+) Allocator.Error!?Result {
+    const walked = try files.walk_for(arena, context, full);
+    const prefix = try files.walk_prefix(arena, context, full);
+    const sources_start = sources.items.len;
+    const has_kinds = bodies.count > 0;
+    for (walked.files.items) |relative| {
+        var scratch_state: std.heap.ArenaAllocator = .init(arena);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const file_full = try std.fs.path.join(arena, &.{ full, relative });
+        const probe = if (source_left == null or !has_kinds) probe: {
+            // Discovery nominates paths only. The bounded read supplies the eager snapshot.
+            const bytes = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
+            if (source_left == null and
+                (bytes.len > files.GREP_FILE_BYTES_MAX or files.has_nul(bytes)))
+            {
+                if (has_kinds) return try files.fail(
+                    arena,
+                    "incomplete search: {s} is binary or over {d} bytes; narrow the path",
+                    .{ relative, files.GREP_FILE_BYTES_MAX },
+                );
+                continue;
+            }
+            if (!has_kinds and !holds_any(bytes, names)) continue;
+            break :probe bytes;
+        } else probe: {
+            if (finder.language(file_full) == null) continue;
+            break :probe &.{};
+        };
+        if (sources.items.len - sources_start >= CANDIDATES_MAX) {
+            return try files.fail(
+                arena,
+                "incomplete search: more than {d} candidate files; narrow the path or symbols",
+                .{CANDIDATES_MAX},
+            );
+        }
+        const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
+        const data = if (source_left) |left| switch (try read_source(arena, context, file_full, left)) {
+            .bytes => |bytes| data: {
+                if (files.has_nul(bytes)) {
+                    const why = try arena.print("binary candidate {s}; source not supplied", .{shown});
+                    if (has_kinds) return .{ .text = why, .failed = true };
+                    return try eager_search_failure(arena, why);
+                }
+                break :data bytes;
+            },
+            .failure => |failure| {
+                if (has_kinds)
+                    return try files.fail(arena, "incomplete kind scope: {s}", .{failure.text});
+                const why = try arena.print("cannot read candidate {s}: {s}", .{ shown, failure.text });
+                return try eager_search_failure(arena, why);
+            },
+        } else try arena.dupe(u8, probe);
+        const source = try source_of(
+            arena,
+            finder,
+            file_full,
+            shown,
+            data,
+            @intCast(sources.items.len),
+            source_left != null or shape.structured,
+        );
+        try sources.append(arena, source);
+        try all.appendSlice(arena, source.entries);
+    }
+    return null;
+}
+
+// missing-file recovery -----------------------------------------------------------------------
+
+/// The parents a missing path climbs to find a folder that exists.
+const PATH_DEPTH_MAX = 256;
+
+/// A missing file with symbols names what to find, not a file to open. Search the nearest
+/// folder that exists, then the project, each only for the names not found yet; the answer
+/// names the real files. Null: no recovery (no names, or the path leaves the project).
+fn recover(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    args: Args,
+    full: []const u8,
+    asked: ?[]const []const u8,
+    shape: Shape,
+) Allocator.Error!?Result {
+    if (asked) |names| {
+        if (names.len == 0) return null;
+    }
+    const dirs = (try missing_dirs(arena, context, full)) orelse return null;
+    assert(dirs.len >= 1 and dirs.len <= 2);
+    const path = args.string("path") orelse "";
+    const names = asked orelse &.{};
+    if (asked == null or names.len > LIST_MAX) return try files.fail(
+        arena,
+        "{s} does not exist; recovery accepts at most {d} symbols per call",
+        .{ path, LIST_MAX },
+    );
+    var unknown: ?[]const u8 = null;
+    if (outline_kinds(args, &unknown) == null) return try kinds_failure(arena, unknown);
+
+    var sources: std.ArrayList(Source) = .empty;
+    var all: std.ArrayList(Entry) = .empty;
+    var picks: std.ArrayList(Pick) = .empty;
+    var many: std.ArrayList(Miss) = .empty;
+    var searched: std.ArrayList([]const u8) = .empty;
+    var pending = names;
+    for (dirs) |dir| {
+        try searched.append(arena, try files.display_read(arena, context, dir));
+        const start = all.items.len;
+        const failure = try collect(
+            arena,
+            context,
+            finder,
+            dir,
+            pending,
+            .{},
+            shape,
+            null,
+            &sources,
+            &all,
+        );
+        if (failure) |result| return try files.fail(
+            arena,
+            "{s} does not exist; recovery search failed: {s}",
+            .{ path, result.text },
+        );
+        const scope = all.items[start..];
+        var next: std.ArrayList([]const u8) = .empty;
+        for (pending) |name| {
+            const found = try find(arena, scope, name);
+            if (found.partial or found.at.len == 0) {
+                try next.append(arena, name);
+            } else if (found.at.len == 1) {
+                const entry = scope[found.at[0]];
+                if (!has_pick(picks.items, entry))
+                    try picks.append(arena, .{ .entry = entry, .asked = "" });
+            } else {
+                const near = try arena.alloc(u32, @min(found.at.len, LIST_MAX));
+                for (near, found.at[0..near.len]) |*at, index| at.* = @intCast(start + index);
+                try many.append(arena, .{
+                    .name = name,
+                    .near = near,
+                    .total = found.at.len,
+                    .partial = false,
+                });
+            }
+        }
+        pending = next.items;
+        if (pending.len == 0) break;
+    }
+    const joined = try std.mem.join(arena, " then ", searched.items);
+    const missing = try arena.alloc(Miss, pending.len);
+    for (pending, missing) |name, *miss|
+        miss.* = .{ .name = name, .near = &.{}, .total = 0, .partial = false };
+    const shaped = args.boolean("skeleton") or args.boolean("callees") or args.boolean("callers");
+    const one = names.len == 1 and picks.items.len == 1;
+    var result = if (one and !args.boolean("json") and shaped) shaped: {
+        // The shapes read the one file that holds the definition, as a read of that file does.
+        const entry = picks.items[0].entry;
+        const source = sources.items[entry.source];
+        const qualified = if (entry.parent.len > 0)
+            try std.mem.concat(arena, u8, &.{ entry.parent, ".", entry.name })
+        else
+            entry.name;
+        break :shaped try answer(
+            arena,
+            context,
+            finder,
+            &.{qualified},
+            .{},
+            sources.items,
+            source.entries,
+            source.shown,
+            shape,
+            null,
+        );
+    } else try recovered_answer(
+        arena,
+        sources.items,
+        all.items,
+        picks.items,
+        many.items,
+        missing,
+        try arena.print("recovery search under {s}", .{joined}),
+        shape.structured,
+    );
+    if (result.details_json.len > 0) {
+        const recovery = std.json.Stringify.valueAlloc(arena, .{
+            .missing_path = path,
+            .searched = searched.items,
+            .file_limit = CANDIDATES_MAX,
+        }, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        const object = result.details_json;
+        assert(object[object.len - 1] == '}');
+        result.details_json = try std.mem.concat(
+            arena,
+            u8,
+            &.{ object[0 .. object.len - 1], ",\"recovery\":", recovery, "}" },
+        );
+    }
+    if (!args.boolean("json")) result.text = try arena.print(
+        "Requested file {s} does not exist; searched {s} for its symbols (up to {d} candidate " ++
+            "files per scope).\n{s}",
+        .{ path, joined, CANDIDATES_MAX, result.text },
+    );
+    return result;
+}
+
+fn recovered_answer(
+    arena: Allocator,
+    sources: []const Source,
+    all: []const Entry,
+    picks: []const Pick,
+    many: []const Miss,
+    missing: []const Miss,
+    where: []const u8,
+    structured: bool,
+) Allocator.Error!Result {
+    if (structured) return answer_json(arena, sources, all, picks, many, missing, null);
+    var out: Io.Writer.Allocating = .init(arena);
+    write_answer(&out.writer, sources, all, picks, many, missing, where) catch
+        return error.OutOfMemory;
+    const failed = picks.len == 0 and many.len == 0;
+    const text = out.written();
+    return .{ .text = if (failed) std.mem.trimEnd(u8, text, "\n") else text, .failed = failed };
+}
+
+/// The folders a missing path's symbols are searched in: its nearest folder that exists, then
+/// the project root (the git root above the working folder, else that folder). Null: the path
+/// exists or cannot be checked, or that folder is not a folder or lies outside the project.
+fn missing_dirs(
+    arena: Allocator,
+    context: *const files.Context,
+    full: []const u8,
+) Allocator.Error!?[]const []const u8 {
+    if (context.library_root != null) return null;
+    if (!std.fs.path.isAbsolute(full)) return null;
+    const io = context.io;
+    const cwd = Io.Dir.cwd();
+    if (cwd.statFile(io, full, .{})) |_| return null else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return null,
+    }
+    const real_root = cwd.realPathFileAlloc(io, context.root, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const root = try project_root(arena, io, real_root);
+    var dir = full;
+    const kind = for (0..PATH_DEPTH_MAX) |_| {
+        dir = std.fs.path.dirname(dir) orelse return null;
+        if (cwd.statFile(io, dir, .{})) |stat| break stat.kind else |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return null,
+        }
+    } else return null;
+    if (kind != .directory) return null;
+    const real_dir = cwd.realPathFileAlloc(io, dir, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (std.mem.eql(u8, real_dir, root)) return try arena.dupe([]const u8, &.{root});
+    const inside = real_dir.len > root.len and std.mem.startsWith(u8, real_dir, root) and
+        std.fs.path.isSep(real_dir[root.len]);
+    if (!inside) return null;
+    return try arena.dupe([]const u8, &.{ real_dir, root });
+}
+
+/// The folder above `dir` (or `dir`) that holds `.git`; `dir` when none does.
+fn project_root(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]const u8 {
+    var at = dir;
+    for (0..PATH_DEPTH_MAX) |_| {
+        const git = try std.fs.path.join(arena, &.{ at, ".git" });
+        // Any entry named .git marks the root: a folder, or the file of a worktree.
+        if (Io.Dir.cwd().statFile(io, git, .{})) |_| return at else |err| switch (err) {
+            else => {},
+        }
+        at = std.fs.path.dirname(at) orelse break;
+    }
+    return dir;
 }
 
 fn eager_search_failure(arena: Allocator, why: []const u8) Allocator.Error!Result {
@@ -2557,6 +2817,166 @@ test "read defs: refs_skip is null for a file a grammar parses" {
     late[files.BINARY_PROBE] = 0;
     try fixture.put("late.zig", late);
     try testing.expectEqual(null, try skip_of(&fixture, fixture.context.finder.?, "late.zig"));
+}
+
+test "read defs: a missing file with symbols searches its folder, then the project" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try fixture.put("src/local/real.odin", "package p\nLocal :: proc() -> int { return 11 }\n" ++
+        "Shared :: proc() -> int { return 12 }\nRemote_helper :: proc() {}\n");
+    try fixture.put("src/other/real.odin", "package p\nRemote :: proc() -> int { return 22 }\n" ++
+        "Shared :: proc() -> int { return 23 }\n");
+    try fixture.put(
+        "src/other/duplicate.odin",
+        "package p\nRemote :: proc() -> int { return 33 }\n",
+    );
+    try fixture.put("src/local/a.odin", "package p\nA :: proc() {\n\tFoo :: proc() {}\n}\n");
+    try fixture.put("src/other/b.odin", "package p\nB :: proc() {\n\tFoo :: proc() {}\n}\n");
+    // The search reads .gitignore files only (search/backends.zig); the rule is the same.
+    try fixture.put(".gitignore", "ignored/\n");
+    try fixture.put("ignored/secret.odin", "package p\nHidden :: proc() -> int { return 44 }\n");
+    try fixture.put(".hidden/secret.odin", "package p\nHidden :: proc() -> int { return 55 }\n");
+    const Case = struct { args: []const u8, want: []const u8, absent: []const u8, failed: bool };
+    const local = "{\"path\":\"src/local/guess.odin\",";
+    const cases = [_]Case{
+        .{
+            .args = local ++ "\"symbol\":\"Local\"}",
+            .want = "Local · src/local/real.odin:2",
+            .absent = "then .",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbol\":\"Shared\"}",
+            .want = "return 12",
+            .absent = "return 23",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbol\":\"Remote\"}",
+            .want = "2 definitions of \"Remote\"",
+            .absent = "return 22",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbols\":[\"Local\",\"Remote\",\"Absent\"]}",
+            .want = "no definition \"Absent\"",
+            .absent = "return 33",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbol\":\"Absent\"}",
+            .want = "no definition \"Absent\"",
+            .absent = "resolved from",
+            .failed = true,
+        },
+        .{
+            .args = local ++ "\"symbols\":[\"Remote_helper\",\"Remote_missing\"]}",
+            .want = "no definition \"Remote_missing\"",
+            .absent = "no exact",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbols\":[\"Remote_helper\",\"Rem\"]}",
+            .want = "no definition \"Rem\"",
+            .absent = "no exact",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbols\":[\"Foo\",\"B.Foo\"]}",
+            .want = "B.Foo · src/other/b.odin",
+            .absent = "definitions of \"Foo\"",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbol\":\"Hidden\"}",
+            .want = "no definition \"Hidden\"",
+            .absent = "return 44",
+            .failed = true,
+        },
+        .{
+            .args = "{\"path\":\"src/wrong/guess.odin\",\"symbol\":\"Local\"}",
+            .want = "Local · src/local/real.odin:2",
+            .absent = "resolved from",
+            .failed = false,
+        },
+        .{
+            .args = local ++ "\"symbol\":\"Local\",\"skeleton\":true}",
+            .want = "[skeleton:",
+            .absent = "then .",
+            .failed = false,
+        },
+    };
+    for (cases) |case| {
+        const result = try fixture.call(files.read, case.args, false);
+        errdefer std.debug.print("{s}\n{s}\n", .{ case.args, result.text });
+        try testing.expectEqual(case.failed, result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "does not exist") != null);
+        try testing.expect(std.mem.find(u8, result.text, case.want) != null);
+        try testing.expect(std.mem.find(u8, result.text, case.absent) == null);
+    }
+    // The text names the scopes searched and the file limit.
+    const note = try fixture.call(files.read, local ++ "\"symbol\":\"Remote\"}", false);
+    try testing.expect(std.mem.startsWith(u8, note.text, "Requested file src/local/guess.odin " ++
+        "does not exist; searched src/local then . for its symbols (up to 200 candidate files " ++
+        "per scope).\n"));
+    // Structured recovery keeps the body and the real path, with the missing path and scopes.
+    const structured_args = local ++ "\"symbol\":\"Local\",\"json\":true}";
+    const structured = try fixture.call(files.read, structured_args, false);
+    try testing.expect(!structured.failed);
+    const head = "{\"items\":[{\"path\":\"src/local/real.odin\"";
+    try testing.expect(std.mem.startsWith(u8, structured.text, head));
+    try testing.expect(std.mem.find(u8, structured.text, "return 11") != null);
+    try testing.expect(std.mem.endsWith(u8, structured.text, ",\"recovery\":{\"missing_path\":" ++
+        "\"src/local/guess.odin\",\"searched\":[\"src/local\"],\"file_limit\":200}}"));
+    // No symbols: a missing file is not searched for. An existing file stays its own scope.
+    const plain = try fixture.call(files.read, "{\"path\":\"src/wrong/real.odin\"}", false);
+    try testing.expect(plain.failed);
+    try testing.expect(std.mem.find(u8, plain.text, "return 22") == null);
+    const existing_args = "{\"path\":\"src/local/real.odin\",\"symbol\":\"Remote\"}";
+    const existing = try fixture.call(files.read, existing_args, false);
+    try testing.expect(std.mem.find(u8, existing.text, "searched") == null);
+    try testing.expect(std.mem.find(u8, existing.text, "return 22") == null);
+    // An eager mention reads exact paths: it never widens a missing one.
+    var left: u32 = 1 << 20;
+    const arena = fixture.arena_state.allocator();
+    const mention = try read_mention(arena, &fixture.context, Args.parse(arena, local ++
+        "\"symbols\":[\"Local\"]}"), &left);
+    try testing.expect(mention.failed);
+    try testing.expect(std.mem.find(u8, mention.text, "return 11") == null);
+    try testing.expect(std.mem.find(u8, mention.text, "searched") == null);
+    // A path outside the project is never widened.
+    try fixture.tmp.dir.createDirPath(testing.io, "project/.git");
+    try fixture.tmp.dir.createDirPath(testing.io, "outside");
+    const outer_root = fixture.context.root;
+    fixture.context.root = try std.fs.path.join(arena, &.{ outer_root, "project" });
+    defer fixture.context.root = outer_root;
+    const absolute = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}/outside/missing.odin\"," ++
+        "\"symbol\":\"Local\"}}", .{outer_root});
+    const relative = "{\"path\":\"../outside/missing.odin\",\"symbol\":\"Local\"}";
+    for ([_][]const u8{ absolute, relative }) |args| {
+        const outside = try fixture.call(files.read, args, false);
+        try testing.expect(outside.failed);
+        try testing.expect(std.mem.find(u8, outside.text, "searched") == null);
+    }
+}
+
+test "read defs: a missing file's recovery search over the candidate limit is incomplete" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var name_buffer: [32]u8 = undefined;
+    for (0..CANDIDATES_MAX + 1) |index| {
+        const name = try std.mem.print(&name_buffer, "many/{d:0>4}.odin", .{index});
+        try fixture.put(name, "package p\nTarget :: proc() {}\n");
+    }
+    const args = "{\"path\":\"many/guess.odin\",\"symbol\":\"Target\"}";
+    const result = try fixture.call(files.read, args, false);
+    try testing.expect(result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "does not exist; recovery search failed: " ++
+        "incomplete search") != null);
+    try testing.expect(std.mem.find(u8, result.text, "Target ·") == null);
 }
 
 test "read defs: refs_skip of a file with no grammar" {
