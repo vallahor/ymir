@@ -7926,7 +7926,12 @@ test "bench request: chat bytes with a plugin system contribution" {
     try expect_model_request(.all, .chat, capture, .context);
 }
 
-const RequestPlugin = enum { none, context };
+test "bench request: chat bytes with a plugin tool" {
+    const capture = @embedFile("testdata/model_request/chat_plugin.json.txt");
+    try expect_model_request(.all, .chat, capture, .tool);
+}
+
+const RequestPlugin = enum { none, context, tool };
 
 fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     try expect_model_request(mode, .responses, capture, .none);
@@ -8012,6 +8017,14 @@ fn expect_model_request(
         .bash = "/bin/bash",
     });
     defer harness.deinit(gpa, io);
+    var host: ?plugin.Host = if (extension == .none) null else try .init(gpa, io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .root = root,
+    });
+    defer if (host) |*active| active.deinit();
+    if (host) |*active| try setup_request_plugin(arena, io, tmp.dir, base, active, extension);
+
     var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), &.{});
     var catalog: SessionCatalog = undefined;
     try catalog.start(.{
@@ -8028,18 +8041,11 @@ fn expect_model_request(
         .guard = guard,
         .profile = null,
         .session = "s_request",
+        .plugins = if (host) |*active| active else null,
     });
     defer catalog.deinit();
     const code_tooling = try catalog.tooling_block(arena, launch);
     try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
-
-    var host: ?plugin.Host = if (extension == .none) null else try .init(gpa, io, .{
-        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
-        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
-        .root = root,
-    });
-    defer if (host) |*active| active.deinit();
-    if (host) |*active| try setup_request_plugin(arena, io, tmp.dir, base, active);
 
     const fake = @import("../providers/fake.zig");
     const response = "event: response.output_text.delta\ndata: " ++
@@ -8115,13 +8121,23 @@ fn setup_request_plugin(
     dir: std.Io.Dir,
     base: []const u8,
     host: *plugin.Host,
+    extension: RequestPlugin,
 ) !void {
     try dir.createDirPath(io, "source");
     try dir.writeFile(io, .{ .sub_path = "source/plugin.json", .data =
         \\{"id":"probe","version":"1","contract":1,"experimental":true,
         \\"runtime":"lua","entry":"plugin.lua","roles":"server"}
     });
-    try dir.writeFile(io, .{ .sub_path = "source/plugin.lua", .data =
+    const tool =
+        \\return function(operation)
+        \\  assert(operation == "register")
+        \\  return ymir.json.encode(ymir.json.array({{
+        \\    kind = "tool", id = "read_note", description = "Read a note.",
+        \\    input_schema = '{"type":"object","properties":{}}'
+        \\  }}))
+        \\end
+    ;
+    const context =
         \\return function(operation, input)
         \\  if operation == "register" then return '[{"kind":"context","id":"before_request"}]' end
         \\  assert(operation == "context.before_request")
@@ -8131,6 +8147,14 @@ fn setup_request_plugin(
         \\  assert(#req.system > 1000 and req.messages[1].content[1].text == 'PARITY-GO')
         \\  return ymir.json.encode({append_system = "\nFixture context.\n"})
         \\end
+    ;
+    try dir.writeFile(io, .{
+        .sub_path = "source/plugin.lua",
+        .data = switch (extension) {
+            .none => unreachable,
+            .context => context,
+            .tool => tool,
+        },
     });
     try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
     try host.set(arena, "probe", .trust, null);
