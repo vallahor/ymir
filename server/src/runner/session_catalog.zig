@@ -1343,12 +1343,14 @@ const RootedScoutReceiver = struct {
     disk: DiskTree,
     lines: @import("../scout/line_finder.zig").LineFinder = .{},
 
+    const InitError = PutScoutRootError || Io.Dir.RealPathFileAllocError;
+
     fn init(
         fixture: *RootedScoutReceiver,
         arena: Allocator,
         dir: Io.Dir,
         config: []const u8,
-    ) !void {
+    ) InitError!void {
         const io = testing.io;
         try dir.createDirPath(io, "repo/.ymir");
         try dir.writeFile(io, .{ .sub_path = "repo/.ymir/roots.json", .data = config });
@@ -1398,7 +1400,9 @@ const ReplaceScoutRoot = struct {
 const SCOUT_ROOT_REQUEST = "{\"path\":\"public:\",\"view\":\"full\"," ++
     "\"queries\":[{\"id\":\"body\",\"op\":\"body\",\"symbol\":\"library_value\"}]}";
 
-fn put_scout_root(dir: Io.Dir, name: []const u8, source: []const u8) !void {
+const PutScoutRootError = Io.Dir.CreateDirPathError || Io.Dir.OpenError || Io.Dir.WriteFileError;
+
+fn put_scout_root(dir: Io.Dir, name: []const u8, source: []const u8) PutScoutRootError!void {
     const io = testing.io;
     try dir.createDirPath(io, name);
     const child = try dir.openDir(io, name, .{});
@@ -1468,6 +1472,38 @@ test "session catalog: rooted Scout will not traverse a Windows junction" {
         "\"queries\":[{\"id\":\"body\",\"op\":\"body\",\"symbol\":\"library_value\"}]}";
     const direct = try receiver.call(arena, args, false);
     try testing.expect(std.mem.find(u8, direct.text, "return 923;") == null);
+}
+
+test "session catalog: rooted Scout reads a Windows UNC library root" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try put_scout_root(tmp.dir, "lib", "fn library_value() u32 { return 912; }\n");
+    const io = testing.io;
+    const paths = @import("../platform/paths.zig");
+    const real = try tmp.dir.realPathFileAlloc(io, "lib", arena);
+    const drive_path = try paths.display_path(arena, .windows, real);
+    const parsed = std.fs.path.parsePathWindows(u8, drive_path);
+    if (parsed.kind != .drive_absolute) return error.SkipZigTest;
+    // A Windows host can disable its drive shares or deny the test account access.
+    const unc = try arena.print("\\\\localhost\\{c}${s}", .{ drive_path[0], drive_path[2..] });
+    const unc_file = try std.fs.path.join(arena, &.{ unc, "value.zig" });
+    Io.Dir.cwd().access(io, unc_file, .{}) catch return error.SkipZigTest;
+
+    const config = try std.json.Stringify.valueAlloc(arena, .{ .roots = .{ .public = unc } }, .{});
+    var fixture: RootedScoutReceiver = undefined;
+    try fixture.init(arena, tmp.dir, config);
+    defer fixture.deinit();
+    var receiver = fixture.scout();
+    const answer = try receiver.call(arena, SCOUT_ROOT_REQUEST, false);
+    errdefer std.debug.print("UNC Scout: {s}\n", .{answer.text});
+    try testing.expect(!answer.failed);
+    try testing.expect(std.mem.find(u8, answer.text, "public:value.zig") != null);
+    try testing.expect(std.mem.find(u8, answer.text, "return 912;") != null);
+    try testing.expect(std.mem.find(u8, answer.text, "localhost") == null);
 }
 
 test "session catalog: rooted Scout reports root diagnostics on query failure once" {
