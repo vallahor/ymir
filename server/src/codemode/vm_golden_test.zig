@@ -11,6 +11,7 @@ const codemode = @import("codemode.zig");
 const catalog_module = @import("catalog.zig");
 const metric = @import("../metric.zig");
 const helpers = @import("helpers.zig");
+const help = @import("help.zig");
 const checks_config = @import("checks_config.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const root_signature = @import("root_signature.zig");

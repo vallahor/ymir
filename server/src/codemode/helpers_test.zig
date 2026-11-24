@@ -540,9 +540,10 @@ const Desk = struct {
     arena: Allocator,
     seen: []const u8 = "",
     wait_timeout: bool = false,
+    native_wait: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
-        return .{ .context = desk, .call = call };
+        return .{ .context = desk, .call = call, .native_wait = desk.native_wait };
     }
 
     fn call(
@@ -1486,6 +1487,17 @@ test "codemode helpers: fmt, signature and contract" {
             .source = "return signature('async.read') == signature('tools.read')",
             .text = "true",
         },
+        // The tools whose path takes a library root end with that line, as the reference's
+        // lib_signature (root_signature.zig); the others do not.
+        .{
+            .source = "return signature('read'):match('\\n[^\\n]+$')",
+            .text = "\npath also takes a library root NAME:REL (read-only, e.g. " ++
+                "\"lib:pkg/file\"); results show that form; ls{path=\":\"} lists the roots.",
+        },
+        .{
+            .source = "return tostring(signature('bash'):find('library root', 1, true))",
+            .text = "nil",
+        },
         .{
             .source = "return tostring(contract('fmt'))",
             .text =
@@ -2315,11 +2327,12 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
     }
 }
 
-test "codemode helpers: an empty mail wait adds no effect row" {
+test "codemode helpers: an empty mail wait keeps its effect row" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena, .tools = &WAIT_TOOLS };
+    // No catalog wait tool: tools.wait is the wait global (with one, see the next test).
+    var fake: Fake = .{ .arena = arena };
     var desk: Desk = .{ .arena = arena, .wait_timeout = true };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2335,7 +2348,8 @@ test "codemode helpers: an empty mail wait adds no effect row" {
         "text(pcall(tools.wait, {timeout = 1})) text(type(TOOL_CATALOG))",
         .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
     );
-    try testing.expectEqualStrings("true\ntable", result.text);
+    try testing.expectEqualStrings("true\ntable\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+        "  1,wait,ok,-\nnet: no file changed\nverified: none in this run", result.text);
     try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
 }
 
@@ -2361,6 +2375,33 @@ test "codemode helpers: the wait global keeps its effect row; tools.wait adds no
     );
     try testing.expectEqualStrings("nil\nnil\nfalse\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
         "  1,wait,ok,-\nnet: no file changed\nverified: none in this run", result.text);
+}
+
+test "codemode helpers: a native wait_workers{} without ids gives an empty table" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    for ([_][]const u8{
+        "local a, b, c = pcall(wait_workers, {seconds = 1}) " ++
+            "text(tostring(a)) text(b) text(tostring(c))",
+        "local a, b, c = pcall(wait_workers, {zz = 1}) " ++
+            "text(tostring(a)) text(b) text(tostring(c))",
+    }) |source| {
+        var desk: Desk = .{ .arena = arena, .native_wait = true };
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            source,
+            .{ .stop = &stop, .coordination = desk.coordination() },
+        );
+        try testing.expectEqualStrings("true\n{}\nnil", result.text);
+        // No mail read and no coordination call.
+        try testing.expectEqualStrings("", desk.seen);
+        try testing.expectEqual(0, fake.calls.items.len);
+    }
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
