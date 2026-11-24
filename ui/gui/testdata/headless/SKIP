@@ -5,7 +5,6 @@ real_reconnect: right pane: no host strip and no Restart host flow
 a11y_keys_commits: right pane: no git branches view: does not draw "=main" (line 4)
 a11y_keys_diff: git branches (the work folder is no git repo): does not draw "=feat" (line 30)
 a11y_keys_menus: needs host state: workers
-a11y_keys_skills: menus: the Actions menu: does not draw "Actions" (line 11)
 a11y_keys_tips: sidebar: the session … menu: does not draw "<Ellipsis>" (line 10)
 a11y_status: sidebar: no project groups: does not draw "No Project" (line 17)
 ask: timeline: no ask_user card (Other row, line 19)

@@ -425,7 +425,12 @@ test "headless run: a get_available_models response lists its models; other data
 /// The commands and skills of a `get_commands` response's data (`{"commands":[...]}`): a
 /// command whose source is `skill` is a skill, named without its `skill:` prefix. Data that is
 /// not that shape lists none.
-fn commands_of(arena: Allocator, data: []const u8) Allocator.Error!wire.CommandsListResult {
+const CollectedCommands = struct {
+    commands: []const wire.CommandInfo = &.{},
+    skills: []wire.SkillInfo = &.{},
+};
+
+fn commands_of(arena: Allocator, data: []const u8) Allocator.Error!CollectedCommands {
     const Listed = struct {
         commands: []const struct {
             name: []const u8,
@@ -1510,11 +1515,15 @@ const Runner = struct {
                 }
                 try runner.fill_palette();
             },
+            .message_start => |item| {
+                if (runner.scripted_current() == index and item.loaded_skill.len > 0) {
+                    try runner.fill_palette();
+                }
+            },
             else => {},
         }
     }
 
-    /// Settings carried by a scripted state response.
     fn agent_state(runner: *Runner, index: u32, data: []const u8) !void {
         const State = struct {
             model: ?wire.ModelInfo = null,
@@ -1571,12 +1580,19 @@ const Runner = struct {
         } else if (runner.scripted_current() != null) {
             models.models = SCRIPTED_MODELS;
         }
-        var commands: wire.CommandsListResult = .{};
-        if (runner.commands_event) |event| {
-            commands = try commands_of(arena, list.text(list.get(event).response.data));
+        const commands = if (runner.commands_event) |event|
+            try commands_of(arena, list.text(list.get(event).response.data))
+        else
+            CollectedCommands{};
+        if (runner.scripted_current()) |index| {
+            const session = &runner.scripted.items(.translator)[index];
+            for (commands.skills) |*skill| skill.on = session.skill_loaded(list, skill.name);
         }
         const context = runner.app.palette.schema.context;
-        try runner.app.palette.fill(runner.gpa, commands, models, &SCRIPTED_SETTINGS);
+        try runner.app.palette.fill(runner.gpa, .{
+            .commands = commands.commands,
+            .skills = commands.skills,
+        }, models, &SCRIPTED_SETTINGS);
         if (context) |settings| runner.app.palette.schema.context = settings;
         runner.app.palette.model_tools.ready = true;
     }
