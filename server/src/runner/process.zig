@@ -35,6 +35,7 @@ const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
 const paths = @import("../platform/paths.zig");
+const home_secrets = @import("../platform/secrets.zig");
 const LibraryRoots = @import("../harness/library_roots.zig");
 const files = @import("../settings/files.zig");
 const trust = @import("../settings/trust.zig");
@@ -90,6 +91,7 @@ const Status = @import("../workers/status.zig");
 const description = @import("../codemode/description.zig");
 const Coordination = @import("coordination.zig");
 const AskCard = @import("ask_card.zig").Card;
+const GrantCard = @import("ask_card.zig").GrantCard;
 const oracle_seed = @import("oracle_seed.zig");
 const Coordinator = @import("../workers/tools.zig");
 const planner = @import("../workers/planner.zig");
@@ -727,12 +729,14 @@ pub fn run(
         .settings_files = settings_files,
         .stamps = loaded.stamps,
         .tree_trusted = workspace_trust.trusted,
+        .walk_home = true,
     }) catch return fail.send(
         out,
         session_id,
         "the session runner did not open: the tools did not start",
     );
     defer session_tools.deinit(gpa, io);
+    gate.secret_set = &session_tools.secret_set;
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
     // their tools (the defer of `models` runs first).
     var mcp_stop: std.atomic.Value(bool) = .init(false);
@@ -804,6 +808,21 @@ pub fn run(
     defer gate.runs = .{};
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
+    // A refused bash command names ask_user{} only when the run has it.
+    session_tools.harness.sandbox_lines.ask_user = coordinated and worker_run == null;
+    // A hidden path that a refused bash command names gets the user's grant card; a worker
+    // gets none and is told to ask its supervisor, when it has msg{}.
+    var grant_card: GrantCard = .{
+        .gpa = gpa,
+        .io = io,
+        .card = if (worker_run == null) &question_card else null,
+        .procs = &session_tools.harness.procs,
+    };
+    defer grant_card.deinit();
+    // A tool call on a hidden path asks the same way; a worker gets the note.
+    if (worker_run == null or coordinated) gate.secret_offer = grant_card.seam();
+    if (worker_run == null or coordinated)
+        session_tools.harness.sandbox_lines.grant = grant_card.hook();
     if (coordinated and worker_run != null) {
         const risk = try settings_layers.risk_review(arena, &loaded.stack);
         coordination.risk = .{
@@ -3107,6 +3126,8 @@ const SessionTools = struct {
     sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
+    /// The home's secrets that the shells hide and the hard locks refuse, with the grants.
+    secret_set: home_secrets.Set,
     harness: Harness,
 
     const Inputs = struct {
@@ -3130,6 +3151,8 @@ const SessionTools = struct {
         stamps: files.Stamps = .initFill(.{}),
         /// The working tree was trusted when `stack` was read.
         tree_trusted: bool,
+        /// Walk the home for its secrets in the background (a session's tools).
+        walk_home: bool = false,
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
@@ -3215,6 +3238,18 @@ const SessionTools = struct {
         session_tools.guard = inputs.guard;
         const roots_file = inputs.policy.library_roots_file;
         const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
+        // The project is never a secret to its own session, as named and as it resolves.
+        const real_root = paths.real_path(arena, io, inputs.root) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => inputs.root,
+        };
+        const keep = try arena.dupe([]const u8, &.{ inputs.root, real_root });
+        session_tools.secret_set = .init(gpa, io, inputs.home, keep);
+        errdefer session_tools.secret_set.deinit();
+        try session_tools.secret_set.set_allow(
+            try settings_layers.secret_grants_of(arena, inputs.stack, inputs.home),
+        );
+        if (inputs.walk_home) session_tools.secret_set.start();
         try session_tools.harness.init(.{
             .gpa = gpa,
             .io = io,
@@ -3230,6 +3265,7 @@ const SessionTools = struct {
             .secrets = inputs.secrets,
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,
+            .secret_set = &session_tools.secret_set,
             .sandbox = session_tools.sandbox.procs_switch(),
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
@@ -3320,6 +3356,7 @@ const SessionTools = struct {
 
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
         session_tools.harness.deinit();
+        session_tools.secret_set.deinit();
         if (session_tools.proxy_on) session_tools.proxy.deinit(io);
         session_tools.allowlist.deinit(gpa);
         session_tools.* = undefined;

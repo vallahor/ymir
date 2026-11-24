@@ -14,6 +14,7 @@ const bash_module = @import("bash.zig");
 const agent_tools = @import("agent_tools.zig");
 const tools_module = @import("../agent/tools.zig");
 const guard = @import("../sandbox/guard.zig");
+const Profile = @import("../sandbox/profile.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 const paths = @import("../platform/paths.zig");
 
@@ -449,6 +450,105 @@ test "harness agent tools: schemas, lanes and calls through the seam" {
     const stopped = tools.run(arena, .{ .id = "3", .name = "ls", .args_json = "{}" }, &stop);
     try testing.expect(stopped.is_error);
     try testing.expectEqualStrings(tools_module.INTERRUPTED, stopped.text);
+}
+
+/// The user's answer to a hidden path's grant: allowed, as the runner's card line says it.
+const Granted = struct {
+    asked: []const u8 = "",
+    fn line(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+        _: []const u8,
+        _: *const std.atomic.Value(bool),
+    ) error{OutOfMemory}![]const u8 {
+        const granted: *Granted = @ptrCast(@alignCast(context));
+        granted.asked = try arena.dupe(u8, path);
+        return arena.print(
+            "ymir: the user allowed {s}; the next bash command can read it: run the " ++
+                "command again.\n",
+            .{path},
+        );
+    }
+};
+
+test "harness agent tools: a refused bash shows the sandbox hint and the path lines" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const seatbelt = guard.detect(testing.allocator, io, .seatbelt);
+    if (!seatbelt.available) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "s3cret" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const secret = try std.fs.path.join(arena, &.{ base, "secret.txt" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{root},
+        .home = home,
+        .hide = &.{.{ .path = secret, .tree = false }},
+        .net = .{ .mode = .off },
+    });
+    var system: SystemClock = .init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = system.clock(),
+        .guard = seatbelt,
+        .profiles = try arena.dupe(?Profile, &.{profile}),
+        .root = root,
+        .env = try arena.dupe([]const u8, &.{
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+            try arena.print("HOME={s}", .{home}),
+        }),
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var granted: Granted = .{};
+    harness.sandbox_lines = .{
+        .grant = .{ .context = &granted, .line_fn = Granted.line },
+        .ask_user = true,
+    };
+    const tools = agent_tools.of(&harness);
+    var no_stop: std.atomic.Value(bool) = .init(false);
+    // A write outside the writable trees: the hint, then the line that names the trees.
+    const outside = tools.run(arena, .{ .id = "1", .name = "bash", .args_json =
+        \\{"command":"touch ../out.txt"}
+    }, &no_stop);
+    try testing.expect(outside.is_error);
+    const outside_lines = try std.mem.concat(arena, u8, &.{
+        guard.HINT,
+        try arena.print("ymir: the sandbox refused a write to {s}/out.txt: it is outside the " ++
+            "writable trees ({s}, the temp dir and tool caches).\n", .{ base, root }),
+    });
+    try testing.expect(std.mem.find(u8, outside.text, outside_lines) != null);
+    // A hidden file: the hint, then the grant's answer for that exact path.
+    const hidden = tools.run(arena, .{
+        .id = "2",
+        .name = "bash",
+        .args_json = try arena.print("{{\"command\":\"cat {s}\"}}", .{secret}),
+    }, &no_stop);
+    try testing.expect(hidden.is_error);
+    try testing.expectEqualStrings(secret, granted.asked);
+    const hidden_lines = try std.mem.concat(arena, u8, &.{
+        guard.HINT,
+        try arena.print("ymir: the user allowed {s}; the next bash command can read it: run " ++
+            "the command again.\n", .{secret}),
+    });
+    try testing.expect(std.mem.find(u8, hidden.text, hidden_lines) != null);
+    // A passing command gets no hint.
+    const passed = tools.run(arena, .{ .id = "3", .name = "bash", .args_json =
+        \\{"command":"echo ok"}
+    }, &no_stop);
+    try testing.expectEqualStrings("ok\n", passed.text);
 }
 
 test "harness check: each state that is not a normal end has its exact report" {

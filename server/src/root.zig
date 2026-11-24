@@ -51,6 +51,7 @@ pub const lifeline = @import("platform/lifeline.zig");
 /// Process hardening: no core files, no loader injection variables, no debugger in release.
 pub const harden = @import("platform/harden.zig");
 pub const file_lock = @import("platform/file_lock.zig");
+pub const home_secrets = @import("platform/secrets.zig");
 pub const settings = struct {
     pub const table = @import("settings/table.zig");
     pub const layers = @import("settings/layers.zig");
@@ -157,6 +158,7 @@ pub const host = struct {
 
 test {
     _ = sqlite;
+    _ = home_secrets;
     _ = store;
     _ = search.index;
     _ = search.sources;

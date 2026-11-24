@@ -574,112 +574,207 @@ fn contains_key(keys: []const []const u8, key: []const u8) bool {
     return false;
 }
 
-/// The line a failed command gets when the sandbox refused it: it names the path and what
-/// refused it (the rule and its layer, a read-only tree, or no writable tree). A hidden path
-/// gets no line (its name stays private), and so does a path the profile allows.
-pub const HINT_GENERIC = "ymir sandbox: the OS sandbox refused an operation of this command " ++
-    "(writes go only to the workspace, its temp folder and tool caches; the network goes " ++
-    "through the allowlist).\n";
+/// The line a failed bash command gets when the sandbox may have refused it, so the model does
+/// not retry blindly. The model reads these words: keep them as they are.
+pub const HINT = "ymir: the OS sandbox refused an operation (Operation not permitted). bash may " ++
+    "write only to the project, its worktrees, the temp dir and tool caches, and cannot read " ++
+    "~/.ssh or ymir's credentials. Do not retry the same way: work inside the project, or ask " ++
+    "the user to turn the sandbox off (Settings → Security → OS sandbox).\n";
 
-/// The most bytes of a path the hint names.
-const HINT_PATH_MAX = 1024;
-/// The most output lines the hint reads.
+/// The line a refused command gets when its output names no hidden path. It names ask_user{}:
+/// only a run with a user card gets it.
+pub const ASK_PATH = "ymir: no hidden path shows in the output. If the command needs a file " ++
+    "the sandbox hides because only its owner can read it, ask the user for the exact file " ++
+    "(ask_user), then read it with the read tool: the user gets a card to allow it.\n";
+
+/// The most output lines the refusal lines read.
 const HINT_LINES_MAX = 4096;
+/// The most `: ` parts of one refusal line that are tried as paths.
+const HINT_PARTS_MAX = 64;
+/// The bytes a quote around a path in a refusal line can be.
+const QUOTES = "'\"`";
+const SPACES = " \t\r\n\x0b\x0c";
 
-/// The hint for a finished command: null when the command passed, ran outside the sandbox or
-/// shows no refusal; else one line in `buffer`.
-pub fn explain(
-    profile: ?*const Profile,
+/// The text shows a refusal of the sandbox (Seatbelt's words, or bwrap's read-only bind).
+pub fn refusal_in(text: []const u8) bool {
+    return std.mem.find(u8, text, seatbelt.REFUSED) != null or
+        std.mem.find(u8, text, bwrap.REFUSED) != null;
+}
+
+/// The hint for a finished command: null when it ran outside the sandbox, passed or shows no
+/// refusal.
+pub fn hint(sandboxed: bool, exit_ok: bool, stdout: []const u8, stderr: []const u8) ?[]const u8 {
+    if (!sandboxed or exit_ok) return null;
+    if (!refusal_in(stdout) and !refusal_in(stderr)) return null;
+    return HINT;
+}
+
+/// The line a bash result gets when the sandbox state changed since the last bash command:
+/// the new state, and how many commands and background jobs still run under the old one.
+pub fn change_line(
+    arena: std.mem.Allocator,
+    on: bool,
+    net: Profile.NetMode,
+    old: u32,
+) error{OutOfMemory}![]const u8 {
+    const now = if (on) try arena.print("on, network {t}", .{net}) else "off";
+    if (old == 0)
+        return arena.print("ymir: the OS sandbox changed: {s} for new commands.\n", .{now});
+    return arena.print(
+        "ymir: the OS sandbox changed: {s} for new commands; {d} command(s) or background " ++
+            "job(s) started before keep the old profile until they end.\n",
+        .{ now, old },
+    );
+}
+
+/// The line a refused command gets naming the path its output names and the part of the
+/// profile that refused it: a denial of the user's policy, a read-only tree, or no writable
+/// tree. "": no such path (a hidden one gets `secret_line`). The words of each refusal line
+/// are tried, paths first, the nearest to the end first (`touch: x: Operation not permitted`:
+/// x, not touch).
+pub fn refused_line(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    profile: *const Profile,
     cwd: []const u8,
-    exit_ok: bool,
     stdout: []const u8,
     stderr: []const u8,
-    buffer: []u8,
-) ?[]const u8 {
-    const p = profile orelse return null;
-    if (exit_ok) return null;
-    var found = false;
-    for ([_][]const u8{ stderr, stdout }) |text| {
-        var lines = std.mem.splitScalar(u8, text, '\n');
-        var count: u32 = 0;
-        while (lines.next()) |line| : (count += 1) {
-            if (count >= HINT_LINES_MAX) break;
-            const marker = refusal_marker(line) orelse continue;
-            found = true;
-            const path = refused_path(line, marker) orelse continue;
-            var joined_buffer: [HINT_PATH_MAX]u8 = undefined;
-            const absolute = absolute_path(&joined_buffer, cwd, path) orelse continue;
-            if (line_for(p, absolute, buffer)) |hint| return hint;
-            return null;
+) error{OutOfMemory}![]const u8 {
+    const text = try std.mem.concat(arena, u8, &.{ stderr, "\n", stdout });
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var count: u32 = 0;
+    while (lines.next()) |line| : (count += 1) {
+        if (count >= HINT_LINES_MAX) break;
+        if (!refusal_in(line)) continue;
+        var parts: [HINT_PARTS_MAX][]const u8 = undefined;
+        var parts_count: u32 = 0;
+        var split = std.mem.splitSequence(u8, line, ": ");
+        while (split.next()) |part| {
+            if (parts_count >= HINT_PARTS_MAX) break;
+            parts[parts_count] = part;
+            parts_count += 1;
+        }
+        for ([_]bool{ true, false }) |paths_pass| {
+            var index = parts_count;
+            while (index > 0) {
+                index -= 1;
+                const word = path_word(parts[index], paths_pass) orelse continue;
+                const found = try refused_word(arena, io, profile, cwd, word);
+                if (found.len > 0) return found;
+            }
         }
     }
-    if (!found) return null;
-    if (buffer.len < HINT_GENERIC.len) return null;
-    @memcpy(buffer[0..HINT_GENERIC.len], HINT_GENERIC);
-    return buffer[0..HINT_GENERIC.len];
+    return "";
 }
 
-fn refusal_marker(line: []const u8) ?usize {
-    if (std.mem.find(u8, line, seatbelt.REFUSED)) |at| return at;
-    if (std.mem.find(u8, line, bwrap.REFUSED)) |at| return at;
-    return null;
+/// The part of a refusal line as a path to try: trimmed and unquoted. Null: empty, the refusal
+/// itself, words with a space that are not quoted, or not of this pass (paths with a `/`
+/// first).
+fn path_word(part: []const u8, paths_pass: bool) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, part, SPACES);
+    const quoted = trimmed.len >= 2 and std.mem.findScalar(u8, QUOTES, trimmed[0]) != null;
+    const word = std.mem.trim(u8, trimmed, QUOTES);
+    if (word.len == 0 or refusal_in(word)) return null;
+    if (!quoted and std.mem.findScalar(u8, word, ' ') != null) return null;
+    if (paths_pass != (std.mem.findScalar(u8, word, '/') != null)) return null;
+    return word;
 }
 
-/// The path a refusal line names: python's quoted form after the text
-/// (`Operation not permitted: '/p/x'`), else the part before `: <text>` after the last `: `
-/// (`touch: /p/x: Operation not permitted`, `bash: line 1: x: Operation not permitted`).
-fn refused_path(line: []const u8, marker: usize) ?[]const u8 {
-    const after = line[marker..];
-    if (std.mem.find(u8, after, ": '")) |quote| {
-        const start = quote + 3;
-        const end = std.mem.findScalarPos(u8, after, start, '\'') orelse return null;
-        return after[start..end];
-    }
-    if (marker < 2 or !std.mem.eql(u8, line[marker - 2 .. marker], ": ")) return null;
-    const head = line[0 .. marker - 2];
-    const start = if (std.mem.findLast(u8, head, ": ")) |at| at + 2 else 0;
-    const path = std.mem.trim(u8, head[start..], " '\"");
-    if (path.len == 0) return null;
-    return path;
-}
-
-/// The path joined to `cwd`, with `.` and `..` resolved (`../out/a` must not match the root).
-fn absolute_path(buffer: *[HINT_PATH_MAX]u8, cwd: []const u8, path: []const u8) ?[]const u8 {
-    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    return std.fs.path.resolve(fixed.allocator(), &.{ cwd, path }) catch null;
-}
-
-fn line_for(profile: *const Profile, path: []const u8, buffer: []u8) ?[]const u8 {
+fn refused_word(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    profile: *const Profile,
+    cwd: []const u8,
+    word: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const absolute = try std.fs.path.resolve(arena, &.{ cwd, word });
+    const real = profile_module.real_path_lenient(arena, io, absolute) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotAbsolute => absolute,
+    };
     for (profile.hide) |item| {
-        if (profile_module.in_tree(path, item.path)) return null;
+        if (profile_module.in_tree(real, item.path)) return "";
     }
-    // The last matching denial, read-only rule or root decides, as in the profile.
-    var deny_why: ?[]const u8 = null;
-    for (profile.deny) |deny| {
-        if (profile_module.in_tree(path, deny.path)) deny_why = deny.why;
+    // The profile's order: a later denial or rule wins.
+    var deny_index = profile.deny.len;
+    while (deny_index > 0) {
+        deny_index -= 1;
+        const deny = profile.deny[deny_index];
+        if (!profile_module.in_tree(real, deny.path)) continue;
+        return arena.print(
+            "ymir: the sandbox refused {s} {s}: {s} denies it. Do not retry another way; " ++
+                "ask the user to change that rule.\n",
+            .{ if (deny.read) "access to" else "a write to", real, deny.why },
+        );
     }
-    if (deny_why) |why| return std.mem.print(
-        buffer,
-        "ymir sandbox: {s}: refused by {s}.\n",
-        .{ path, why },
-    ) catch null;
-    var read_only: ?[]const u8 = null;
-    for (profile.write_rules) |rule| {
-        if (profile_module.in_tree(path, rule.path))
-            read_only = if (rule.write) null else rule.path;
+    var rule_index = profile.write_rules.len;
+    while (rule_index > 0) {
+        rule_index -= 1;
+        const rule = profile.write_rules[rule_index];
+        if (!profile_module.in_tree(real, rule.path)) continue;
+        if (rule.write) return "";
+        return arena.print(
+            "ymir: the sandbox refused a write to {s}: the profile keeps {s} read-only " ++
+                "(ymir's state, git's hooks and config).\n",
+            .{ real, rule.path },
+        );
     }
-    if (read_only) |tree| return std.mem.print(
-        buffer,
-        "ymir sandbox: {s}: in the read-only tree {s}.\n",
-        .{ path, tree },
-    ) catch null;
-    if (!profile.writable(path)) {
-        return std.mem.print(
-            buffer,
-            "ymir sandbox: {s}: outside the writable trees (the workspace, its temp folder and " ++
-                "tool caches).\n",
-            .{path},
-        ) catch null;
+    if (profile.writable(real)) return "";
+    const named = if (profile.write_named.len > 0) profile.write_named else profile.write_roots;
+    return arena.print(
+        "ymir: the sandbox refused a write to {s}: it is outside the writable trees ({s}, the " ++
+            "temp dir and tool caches).\n",
+        .{ real, try std.mem.join(arena, ", ", named) },
+    );
+}
+
+/// The user's answer for a hidden path a refused command's output names: the grant card's
+/// line (the path is allowed now, or why not). A `stop` that turns true ends the wait for the
+/// user as a denial.
+pub const SecretGrant = struct {
+    context: *anyopaque,
+    line_fn: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        path: []const u8,
+        command: []const u8,
+        stop: *const std.atomic.Value(bool),
+    ) error{OutOfMemory}![]const u8,
+};
+
+/// The line a refused command gets about the hidden paths: the grant's answer for the hidden
+/// path its output names ("" with no grant), else ASK_PATH when the run has ask_user{} ("" when
+/// it does not: the line names it).
+pub fn secret_line(
+    arena: std.mem.Allocator,
+    profile: *const Profile,
+    grant: ?SecretGrant,
+    ask_user: bool,
+    command: []const u8,
+    stdout: []const u8,
+    stderr: []const u8,
+    stop: *const std.atomic.Value(bool),
+) error{OutOfMemory}![]const u8 {
+    const text = try std.mem.concat(arena, u8, &.{ stderr, "\n", stdout });
+    const path = secret_named(text, profile.hide) orelse return if (ask_user) ASK_PATH else "";
+    const answer = grant orelse return "";
+    return answer.line_fn(answer.context, arena, path, command, stop);
+}
+
+/// The hidden path a word of `text` names (a path at or under a hidden tree, or a hidden
+/// file); null: none. The words end at spaces, quotes and colons, so
+/// `cat: /x/y: Operation not permitted` gives /x/y.
+fn secret_named(text: []const u8, hide: []const Profile.Hide) ?[]const u8 {
+    var rest = text;
+    while (std.mem.findScalar(u8, rest, '/')) |slash| {
+        rest = rest[slash..];
+        const end = std.mem.findAny(u8, rest, " \t\r\n\"'`:,()<>");
+        const word = std.mem.trimEnd(u8, if (end) |at| rest[0..at] else rest, ".;");
+        rest = if (end) |at| rest[at..] else "";
+        for (hide) |item| {
+            if (std.mem.eql(u8, word, item.path)) return item.path;
+            if (item.tree and profile_module.in_tree(word, item.path)) return item.path;
+        }
     }
     return null;
 }
@@ -1015,7 +1110,36 @@ test "sandbox guard: bwrap with the relay routes an allowlist to the proxy; with
     try testing.expect(std.mem.find(u8, open_argv, "net-relay") == null);
 }
 
+test "sandbox guard: the change line names the new state and the commands on the old one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "ymir: the OS sandbox changed: on, network off for new commands.\n",
+        try change_line(arena, true, .off, 0),
+    );
+    try testing.expectEqualStrings(
+        "ymir: the OS sandbox changed: off for new commands; 2 command(s) or background " ++
+            "job(s) started before keep the old profile until they end.\n",
+        try change_line(arena, false, .on, 2),
+    );
+}
+
+test "sandbox guard: the hint goes only on a failed sandboxed command that shows a refusal" {
+    const refused = "touch: x: Operation not permitted\n";
+    try testing.expectEqualStrings(HINT, hint(true, false, "", refused).?);
+    try testing.expectEqualStrings(HINT, hint(true, false, "cp: Operation not permitted", "").?);
+    try testing.expectEqual(@as(?[]const u8, null), hint(false, false, "", refused));
+    try testing.expectEqual(@as(?[]const u8, null), hint(true, true, "", refused));
+    try testing.expectEqual(@as(?[]const u8, null), hint(true, false, "", "No such file"));
+    try testing.expectEqualStrings(HINT, hint(true, false, "", "x: Read-only file system").?);
+}
+
 test "sandbox guard: the hint names the path and what refused it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
     const rule = "the project policy rule \"deny file.write locked/**\"";
     const profile: Profile = .{
         .write_roots = &.{"/p"},
@@ -1023,85 +1147,107 @@ test "sandbox guard: the hint names the path and what refused it" {
         .deny = &.{.{ .path = "/p/locked", .read = false, .why = rule }},
         .hide = &.{.{ .path = "/h/.tok", .tree = false }},
     };
-    var buffer: [512]u8 = undefined;
-    const redirect = explain(
-        &profile,
-        "/p",
-        false,
-        "",
-        "bash: line 1: locked/a: Operation not permitted\n",
-        &buffer,
-    ).?;
-    try testing.expect(std.mem.find(u8, redirect, rule) != null);
-    try testing.expect(std.mem.find(u8, redirect, "/p/locked/a") != null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, redirect, "\n"));
-    const python = explain(
-        &profile,
-        "/p",
-        false,
-        "PermissionError: [Errno 1] Operation not permitted: '/p/locked/b'\n",
-        "",
-        &buffer,
-    ).?;
-    try testing.expect(std.mem.find(u8, python, "/p/locked/b") != null);
-    try testing.expect(std.mem.find(u8, python, rule) != null);
-    const read_only_fs = explain(
-        &profile,
-        "/p",
-        false,
-        "",
-        "bash: locked/c: Read-only file system\n",
-        &buffer,
-    ).?;
-    try testing.expect(std.mem.find(u8, read_only_fs, rule) != null);
-    const tree = explain(
-        &profile,
-        "/p",
-        false,
-        "",
-        "touch: /p/.ymir/local/x: Operation not permitted\n",
-        &buffer,
-    ).?;
-    try testing.expect(std.mem.find(u8, tree, "read-only tree /p/.ymir/local") != null);
-    const up = explain(
-        &profile,
-        "/p",
-        false,
-        "",
-        "touch: ../q/y: Operation not permitted\n",
-        &buffer,
-    ).?;
-    try testing.expect(std.mem.find(u8, up, "/q/y: outside the writable trees") != null);
-    const outside = explain(
-        &profile,
-        "/p",
-        false,
-        "",
-        "touch: /q/x: Operation not permitted\n",
-        &buffer,
-    ).?;
-    try testing.expect(std.mem.find(u8, outside, "outside the writable trees") != null);
-    try testing.expect(std.mem.find(u8, outside, "/q/x") != null);
-    // A hidden path gets no line; a passed command, no refusal or no sandbox: none.
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        explain(&profile, "/p", false, "", "cat: /h/.tok: Operation not permitted\n", &buffer),
-    );
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        explain(&profile, "/p", true, "", "x: Operation not permitted\n", &buffer),
-    );
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        explain(&profile, "/p", false, "", "No such file\n", &buffer),
-    );
-    try testing.expectEqual(
-        @as(?[]const u8, null),
-        explain(null, "/p", false, "", "x: Operation not permitted\n", &buffer),
-    );
-    // A refusal without a path gets the generic line.
+    const deny_tail = ": " ++ rule ++ " denies it. Do not retry another way; ask the user to " ++
+        "change that rule.\n";
+    const redirect = "bash: line 1: locked/a: Operation not permitted\n";
     try testing.expectEqualStrings(
-        HINT_GENERIC,
-        explain(&profile, "/p", false, "", "Operation not permitted\n", &buffer).?,
+        "ymir: the sandbox refused a write to /p/locked/a" ++ deny_tail,
+        try refused_line(arena, io, &profile, "/p", "", redirect),
     );
+    const python = "PermissionError: [Errno 1] Operation not permitted: '/p/locked/b'\n";
+    try testing.expectEqualStrings(
+        "ymir: the sandbox refused a write to /p/locked/b" ++ deny_tail,
+        try refused_line(arena, io, &profile, "/p", python, ""),
+    );
+    const bwrap_refusal = "bash: locked/c: Read-only file system\n";
+    try testing.expectEqualStrings(
+        "ymir: the sandbox refused a write to /p/locked/c" ++ deny_tail,
+        try refused_line(arena, io, &profile, "/p", "", bwrap_refusal),
+    );
+    try testing.expectEqualStrings(
+        "ymir: the sandbox refused a write to /p/.ymir/local/x: the profile keeps " ++
+            "/p/.ymir/local read-only (ymir's state, git's hooks and config).\n",
+        try refused_line(arena, io, &profile, "/p", "", "touch: /p/.ymir/local/x: " ++
+            "Operation not permitted\n"),
+    );
+    try testing.expectEqualStrings(
+        "ymir: the sandbox refused a write to /q/x: it is outside the writable trees (/p, the " ++
+            "temp dir and tool caches).\n",
+        try refused_line(arena, io, &profile, "/p", "", "touch: /q/x: Operation not permitted\n"),
+    );
+    // A path outside by `..` is resolved first.
+    try testing.expect(std.mem.find(u8, try refused_line(arena, io, &profile, "/p", "", "touch: " ++
+        "../q/y: Operation not permitted\n"), "refused a write to /q/y: it is outside") != null);
+    // A hidden path and a writable one get none.
+    try testing.expectEqualStrings("", try refused_line(arena, io, &profile, "/p", "", "cat: " ++
+        "/h/.tok: Operation not permitted\n"));
+    try testing.expectEqualStrings("", try refused_line(arena, io, &profile, "/p", "", "touch: " ++
+        "x: Operation not permitted\n"));
+    // A denial of reads names access, not a write.
+    const read_rule: Profile = .{
+        .write_roots = &.{"/p"},
+        .deny = &.{.{ .path = "/p/keys", .read = true, .why = rule }},
+    };
+    try testing.expectEqualStrings(
+        "ymir: the sandbox refused access to /p/keys/a" ++ deny_tail,
+        try refused_line(arena, io, &read_rule, "/p", "", "cat: keys/a: Operation not permitted\n"),
+    );
+}
+
+test "sandbox guard: the secret line offers the grant of a hidden path, else asks for the path" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Grant = struct {
+        asked: []const u8 = "",
+        command: []const u8 = "",
+        fn line(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            path: []const u8,
+            command: []const u8,
+            _: *const std.atomic.Value(bool),
+        ) error{OutOfMemory}![]const u8 {
+            const grant: *@This() = @ptrCast(@alignCast(context));
+            grant.asked = path;
+            grant.command = command;
+            return "granted\n";
+        }
+    };
+    var answer: Grant = .{};
+    const no_stop: std.atomic.Value(bool) = .init(false);
+    const grant: SecretGrant = .{ .context = &answer, .line_fn = Grant.line };
+    const profile: Profile = .{ .hide = &.{
+        .{ .path = "/h/.cfg/app", .tree = true },
+        .{ .path = "/h/.tok", .tree = false },
+    } };
+    const key = "tool: '/h/.cfg/app/key.json': Operation not permitted\n";
+    try testing.expectEqualStrings(
+        "granted\n",
+        try secret_line(arena, &profile, grant, true, "tool run", "", key, &no_stop),
+    );
+    try testing.expectEqualStrings("/h/.cfg/app", answer.asked);
+    try testing.expectEqualStrings("tool run", answer.command);
+    const token = "open /h/.tok: Operation not permitted";
+    try testing.expectEqualStrings(
+        "granted\n",
+        try secret_line(arena, &profile, grant, true, "cat x", token, "", &no_stop),
+    );
+    try testing.expectEqualStrings("/h/.tok", answer.asked);
+    const no_path = "x: Operation not permitted\n";
+    try testing.expectEqualStrings(
+        ASK_PATH,
+        try secret_line(arena, &profile, grant, true, "x", "", no_path, &no_stop),
+    );
+    // A name prefix is not the path.
+    const prefix = "/h/.tokens: Operation not permitted\n";
+    try testing.expectEqualStrings(
+        ASK_PATH,
+        try secret_line(arena, &profile, grant, true, "x", "", prefix, &no_stop),
+    );
+    // No grant: a hidden path gets no line; a run without ask_user{} is not told to call it.
+    const ungranted = try secret_line(arena, &profile, null, true, "x", token, "", &no_stop);
+    try testing.expectEqualStrings("", ungranted);
+    const no_card = try secret_line(arena, &profile, grant, false, "x", "", no_path, &no_stop);
+    try testing.expectEqualStrings("", no_card);
 }

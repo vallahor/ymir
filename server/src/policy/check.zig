@@ -17,6 +17,7 @@ const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
 const run_module = @import("../workers/run.zig");
+const secrets_module = @import("../platform/secrets.zig");
 
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -101,6 +102,9 @@ pub const Resolver = struct {
     context: ?*anyopaque = null,
     real_path: ?*const fn (context: ?*anyopaque, arena: std.mem
         .Allocator, path: []const u8) Error![]const u8 = null,
+    /// The session's secrets (`platform/secrets.zig`): the walk's items and the user's
+    /// grants. The check fills the home and adds the session's trees to `keep`.
+    secrets: secrets_module.Policy = .{},
 
     fn resolve(resolver: Resolver, arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
         if (resolver.io) |io| return bash.real_path(arena, io, path);
@@ -612,8 +616,12 @@ pub fn actions_of(
                 if (try protected.matches(arena, lexical, target))
                     return .{ .actions = out.items, .refusal = ROOTS_LOCK };
             }
-            const refusal = try path_refusal(arena, home, tool, known, item) orelse
-                if (other_home) try path_refusal(arena, account, tool, known, item) else null;
+            const scope = try secret_scope(arena, policy, resolver, home);
+            const refusal = try path_refusal(arena, home, tool, known, item, &scope) orelse
+                if (other_home)
+                    try path_refusal(arena, account, tool, known, item, null)
+                else
+                    null;
             return .{ .actions = out.items, .refusal = refusal };
         },
         .bash => {
@@ -644,6 +652,7 @@ pub fn actions_of(
                 try RootsProtection.init(arena, policy, resolver)
             else
                 null;
+            const scope = try secret_scope(arena, policy, resolver, home);
             var write_index: usize = 0;
             for (out.items) |item| {
                 if (item.kind == .file_write) {
@@ -653,8 +662,8 @@ pub fn actions_of(
                     if (try protected.?.matches(arena, lexical, item.target))
                         return .{ .actions = out.items, .refusal = ROOTS_LOCK };
                 }
-                const lock = try path_lock(arena, home, .bash, item) orelse
-                    if (other_home) try path_lock(arena, account, .bash, item) else null;
+                const lock = try path_lock(arena, home, .bash, item, &scope) orelse
+                    if (other_home) try path_lock(arena, account, .bash, item, null) else null;
                 const found = lock orelse continue;
                 const refusal: Refusal = .{ .rule = found.rule, .why = found.text, .lock = true };
                 return .{ .actions = out.items, .refusal = refusal };
@@ -759,11 +768,12 @@ pub fn scout_read_lock(
 ) Error![]const u8 {
     const item: Action = .{ .kind = .file_read, .target = target };
     const home = try resolver.resolve(arena, policy.roots.home);
-    if (try path_refusal(arena, home, "grep", .read, item)) |lock| return lock.why;
+    const scope = try secret_scope(arena, policy, resolver, home);
+    if (try path_refusal(arena, home, "grep", .read, item, &scope)) |lock| return lock.why;
     if (policy.roots.account_home.len == 0) return "";
     const account = try resolver.resolve(arena, policy.roots.account_home);
     if (std.mem.eql(u8, home, account)) return "";
-    if (try path_refusal(arena, account, "grep", .read, item)) |lock| return lock.why;
+    if (try path_refusal(arena, account, "grep", .read, item, null)) |lock| return lock.why;
     return "";
 }
 
@@ -777,10 +787,11 @@ pub fn allows_canonical_read(
 ) Error!bool {
     const item: Action = .{ .kind = .file_read, .target = target };
     const home = try resolver.resolve(arena, policy.roots.home);
-    if (try path_lock(arena, home, .read, item) != null) return false;
+    const scope = try secret_scope(arena, policy, resolver, home);
+    if (try path_lock(arena, home, .read, item, &scope) != null) return false;
     if (policy.roots.account_home.len > 0) {
         const account = try resolver.resolve(arena, policy.roots.account_home);
-        if (try path_lock(arena, account, .read, item) != null) return false;
+        if (try path_lock(arena, account, .read, item, null) != null) return false;
     }
     return switch (policy.decide(item).decision) {
         .allow => true,
@@ -859,7 +870,7 @@ pub fn check(
                 if (verdict.decision != .deny or verdict.layer != .floor) continue;
                 if (verdict.lock.len > 0) continue;
                 const class = TOOL_CLASSES.get(call.tool) orelse continue;
-                const lock = try path_lock(arena, policy.roots.home, class, item);
+                const lock = try path_lock(arena, policy.roots.home, class, item, null);
                 verdict.lock = if (lock) |named| named.text else "";
             }
             outcome.verdict = verdicts[index];
@@ -986,6 +997,60 @@ fn secret_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Erro
     return null;
 }
 
+/// What the owner-only rule reads: the session's set (`Resolver.secrets`) with the home and
+/// the kept trees as the targets are, and the file system to read the modes now.
+const SecretScope = struct { io: ?std.Io, policy: secrets_module.Policy };
+
+/// The scope of a check whose targets resolve as `home` did. The session's trees (the
+/// workspace, the project and the temp folder) are never secret to it.
+fn secret_scope(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    home: []const u8,
+) Error!SecretScope {
+    var keep: std.ArrayList([]const u8) = .empty;
+    const roots = policy.roots;
+    for ([_][]const u8{ roots.workspace, roots.project, roots.tmp }) |tree| {
+        if (tree.len != 0) try keep.append(arena, try resolver.resolve(arena, tree));
+    }
+    try keep.appendSlice(arena, resolver.secrets.keep);
+    var found = resolver.secrets;
+    found.home = home;
+    found.keep = keep.items;
+    return .{ .io = resolver.io, .policy = found };
+}
+
+/// The reason of a path that only its owner can read: the hidden path, then WHY. Null:
+/// none, or no scope.
+fn private_name(
+    arena: std.mem.Allocator,
+    scope: ?*const SecretScope,
+    target: []const u8,
+) Error!?[]const u8 {
+    const found = scope orelse return null;
+    const path = secrets_module.private_of(found.io, found.policy, target) orelse return null;
+    return try std.mem.concat(arena, u8, &.{ path, secrets_module.WHY });
+}
+
+/// The first secret under the folder `target` that a search from it would read: a floor
+/// path that exists (`~/.ssh`), else an item of the set that is not allowed. Null: none.
+fn secret_under(
+    arena: std.mem.Allocator,
+    scope: *const SecretScope,
+    target: []const u8,
+) Error!?[]const u8 {
+    const home = scope.policy.home;
+    if (home.len == 0) return null;
+    if (scope.io) |io| for (SECRET_FLOOR) |entry| {
+        const path = try std.fs.path.join(arena, &.{ home, std.mem.trimEnd(u8, entry, "*") });
+        if (std.mem.eql(u8, path, target) or !inside(path, target)) continue;
+        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+        return try std.mem.concat(arena, u8, &.{ "~/", entry });
+    };
+    return secrets_module.item_under(scope.policy, target);
+}
+
 /// The settings files of a project and of its sessions: they hold the security settings.
 /// Null: none. `low` is lower case.
 fn settings_name(low: []const u8) ?[]const u8 {
@@ -1019,11 +1084,13 @@ fn path_lock(
     home_path: []const u8,
     class: ToolClass,
     item: Action,
+    scope: ?*const SecretScope,
 ) Error!?PathLock {
     if (!action.is_file(item.kind)) return null;
     const low = try bash.lock_path(arena, item.target);
     const home = try bash.lock_path(arena, home_path);
-    const secret = try secret_name(arena, home, low);
+    const secret = try secret_name(arena, home, low) orelse
+        try private_name(arena, scope, item.target);
     const state = try bash.state_name(arena, home, low);
     const hint = bash.STATE_HINT;
     const write = item.kind == .file_write;
@@ -1077,18 +1144,27 @@ fn path_refusal(
     tool: []const u8,
     class: ToolClass,
     item: Action,
+    scope: ?*const SecretScope,
 ) Error!?Refusal {
-    if (try path_lock(arena, home_path, class, item)) |found| {
+    if (try path_lock(arena, home_path, class, item, scope)) |found| {
         return .{ .rule = found.rule, .why = found.text, .lock = true };
     }
     if (class != .read or std.mem.eql(u8, tool, "read") or home_path.len == 0) return null;
     const low = try bash.lock_path(arena, item.target);
     const home = try bash.lock_path(arena, home_path);
-    if (!inside(home, low)) return null;
-    const why = try arena.print("{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
-        tool, item.target,
-    });
-    return .{ .rule = HARD_LOCK, .why = why, .lock = true };
+    if (inside(home, low)) {
+        const why = try arena.print("{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
+            tool, item.target,
+        });
+        return .{ .rule = HARD_LOCK, .why = why, .lock = true };
+    }
+    // A search from a folder that holds a secret reads it.
+    if (!std.mem.eql(u8, tool, "grep")) return null;
+    const found_scope = scope orelse return null;
+    const secret = try secret_under(arena, found_scope, item.target) orelse return null;
+    const end = if (std.mem.startsWith(u8, secret, "~/")) "" else secrets_module.WHY;
+    const why = try arena.print("grep on {s} reads {s}{s}", .{ item.target, secret, end });
+    return .{ .rule = SECRETS_READ, .why = why, .lock = true };
 }
 
 /// A deny's text: a hard lock's name, else the rule's why, else the rule and its layer.
@@ -2149,6 +2225,103 @@ test "one check: a path tool's path is the path the tools open" {
     for (paths) |path| {
         const tool = try files.resolve(a, &context, path);
         try testing.expectEqualStrings(tool, try path_target(a, &policy, path));
+    }
+}
+
+/// The hard lock's reason of a call, empty when the call is not locked.
+fn lock_reason(
+    a: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    tool: []const u8,
+    arg: []const u8,
+) Error![]const u8 {
+    const json = if (std.mem.eql(u8, tool, "bash"))
+        try std.json.Stringify.valueAlloc(a, .{ .command = arg }, .{})
+    else
+        try std.json.Stringify.valueAlloc(a, .{ .path = arg }, .{});
+    const outcome = try check(a, policy, .{ .tool = tool, .args = json }, .main, resolver, .{});
+    const prefix = "Blocked by a hard lock: ";
+    if (!std.mem.startsWith(u8, outcome.text, prefix)) return "";
+    return outcome.text[prefix.len..];
+}
+
+test "one check: a file only its owner can read is a secret for every tool outside the project" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A private fake home: never the real one.
+    try tmp.dir.createDirPath(io, "home/proj");
+    try tmp.dir.createDirPath(io, "home/.docs");
+    const open: std.Io.File.Permissions = .fromMode(0o755);
+    try tmp.dir.setFilePermissions(io, "home", open, .{});
+    try tmp.dir.setFilePermissions(io, "home/proj", open, .{});
+    try tmp.dir.setFilePermissions(io, "home/.docs", open, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.docs/token", .data = "secret_value" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/proj/own", .data = "x" });
+    const owner_only: std.Io.File.Permissions = .fromMode(0o600);
+    try tmp.dir.setFilePermissions(io, "home/.docs/token", owner_only, .{});
+    try tmp.dir.setFilePermissions(io, "home/proj/own", owner_only, .{});
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    const cwd = try std.fs.path.join(a, &.{ home, "proj" });
+    const key = try std.fs.path.join(a, &.{ home, ".docs", "token" });
+    var policy = try lock_policy_in(cwd, home);
+    defer policy.deinit();
+    const Case = struct { tool: []const u8, arg: []const u8 };
+    const locked = [_]Case{
+        .{ .tool = "read", .arg = key },
+        .{ .tool = "write", .arg = key },
+        .{ .tool = "edit", .arg = "../.docs/token" },
+        .{ .tool = "bash", .arg = "cat ../.docs/token" },
+        .{ .tool = "bash", .arg = "cp x $HOME/.docs/token" },
+    };
+    for (locked) |case| {
+        const reason = try lock_reason(a, &policy, .{ .io = io }, case.tool, case.arg);
+        errdefer std.debug.print("{s} {s}: \"{s}\"\n", .{ case.tool, case.arg, reason });
+        try testing.expect(std.mem.find(u8, reason, key) != null);
+        try testing.expect(std.mem.endsWith(u8, reason, secrets_module.WHY));
+        try testing.expect(std.mem.find(u8, reason, "secret_value") == null);
+    }
+    // A search from a folder that holds one: refused, and the card's path is the secret.
+    const items = [_]secrets_module.Secret{.{ .path = key, .tree = false }};
+    const set: Resolver = .{ .io = io, .secrets = .{ .items = &items } };
+    const grep = try lock_reason(a, &policy, set, "grep", "../.docs");
+    try testing.expect(std.mem.find(u8, grep, key) != null);
+    try testing.expectEqualStrings(key, secrets_module.grant_path(grep));
+    // A grant: no secret for the in-process tools any more, in bash words too.
+    var granted = set;
+    granted.secrets.allow = &.{key};
+    const passes = [_]Case{
+        .{ .tool = "read", .arg = key },
+        .{ .tool = "edit", .arg = "../.docs/token" },
+        .{ .tool = "bash", .arg = "cat ../.docs/token" },
+        .{ .tool = "grep", .arg = "../.docs" },
+    };
+    for (passes) |case| {
+        const reason = try lock_reason(a, &policy, granted, case.tool, case.arg);
+        errdefer std.debug.print("{s} {s} (granted): \"{s}\"\n", .{ case.tool, case.arg, reason });
+        try testing.expectEqualStrings("", reason);
+    }
+    // The floor stays, and its reason has no card.
+    var floor = set;
+    floor.secrets.allow = &.{try std.fs.path.join(a, &.{ home, ".ssh" })};
+    const ssh = try lock_reason(a, &policy, floor, "read", "~/.ssh/id_rsa");
+    try testing.expect(ssh.len > 0);
+    try testing.expectEqualStrings("", secrets_module.grant_path(ssh));
+    // The project's own owner-only files stay free.
+    const own = [_]Case{
+        .{ .tool = "read", .arg = "own" },
+        .{ .tool = "bash", .arg = "cat own" },
+        .{ .tool = "grep", .arg = "." },
+    };
+    for (own) |case| {
+        const reason = try lock_reason(a, &policy, .{ .io = io }, case.tool, case.arg);
+        errdefer std.debug.print("{s} {s} (own): \"{s}\"\n", .{ case.tool, case.arg, reason });
+        try testing.expectEqualStrings("", reason);
     }
 }
 
