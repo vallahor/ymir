@@ -4163,24 +4163,22 @@ test "runner mail: an idle main takes its mail into a turn; a busy main's watch 
         @as(?u32, 0),
         try worker_db.oracle_set(main.project_db, "sup:s_1", "", "o_1"),
     );
-    // Idle: one turn with both rows, in id order; the call says how to answer.
+    // Idle: one turn with both rows, in id order. As in the reference, ymir's notice is its
+    // own text with no mail head; the call says how to answer.
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(main.busy());
     try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
-    var buffer: [128]u8 = undefined;
-    const notice_head = try std.mem.print(
+    try testing.expect(notice < call);
+    var buffer: [160]u8 = undefined;
+    const turn_text = try std.mem.print(
         &buffer,
-        "#{d} from ymir:\\n[ymir_worker completed] wa",
-        .{notice},
-    );
-    try testing.expect(count(fixture.out.written(), notice_head) > 0);
-    const call_head = try std.mem.print(
-        &buffer,
-        "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?",
+        "\"[ymir_worker completed] wa\\n\\n#{d} from yw_a (a call: answer with msg reply id {d})" ++
+            ":\\nwhich db?\"",
         .{ call, call },
     );
-    try testing.expect(count(fixture.out.written(), call_head) > 0);
+    try testing.expect(count(fixture.out.written(), turn_text) > 0);
+    try testing.expectEqual(0, count(fixture.out.written(), "from ymir"));
     try run_turn(&main);
     // Taken mail is not taken twice.
     fixture.clock.advance_ns(std.time.ns_per_s);

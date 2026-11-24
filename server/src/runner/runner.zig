@@ -1253,7 +1253,8 @@ fn oracle_answer(runner: *Runner) !void {
 }
 
 /// Main's mail watch, at most once per `ORACLE_CHECK_MS`: an idle main takes the mail for
-/// `sup:<session>` into a new turn. Busy, its mail waits (a call may go to an oracle);
+/// `sup:<session>` into a new turn, each row as `Mail.write_notice` (ymir's own as its text).
+/// Busy, its mail waits (a call may go to an oracle);
 /// while an oracle cycle is open (an ask or a handler row), the calls wait for its end:
 /// the oracle check ends it first. A failed read changes nothing.
 pub fn mail_watch(runner: *Runner) !void {
@@ -1288,7 +1289,7 @@ pub fn mail_watch(runner: *Runner) !void {
     defer text.deinit();
     for (mails, 0..) |*mail, index| {
         if (index > 0) text.writer.writeAll("\n\n") catch return error.OutOfMemory;
-        mail.write_prompt(&text.writer) catch return error.OutOfMemory;
+        mail.write_notice(&text.writer) catch return error.OutOfMemory;
     }
     var id_buffer: [ID_BYTES]u8 = undefined;
     const user_id = runner.new_id(&id_buffer, "u");
