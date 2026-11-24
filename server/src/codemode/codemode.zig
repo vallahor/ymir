@@ -1271,6 +1271,7 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.catalog_global,
         runner.options.checks,
         runner.options.log_dir,
+        runner.options.root,
         runner.options.coordination,
         if (runner.options.explore) |state| state.finder else null,
         runner.options.stop,

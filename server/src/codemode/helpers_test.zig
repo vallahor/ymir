@@ -396,6 +396,15 @@ const RULES = [_]Rule{
             "test.check errors (test)\\n\"}",
         .failed = true,
     },
+    .{
+        .name = "bash",
+        .has = "go-runner",
+        .text = "1 failed",
+        .details = "{\"exit\":1,\"state\":\"failed\",\"ms\":5,\"output\":\"=== RUN   " ++
+            "TestCheck\\n    a_test.go:7: mismatch\\n    code.go:2:check()\\n    " ++
+            "code.go:40:far()\\n    gone.go:3:x()\\n--- FAIL: TestCheck (0.00s)\\nFAIL\\n\"}",
+        .failed = true,
+    },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -738,6 +747,52 @@ test "codemode helpers: a tests{} run that passed after an edit or write ends wi
     off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
     const quiet = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", off);
     try testing.expectEqualStrings("ok 0 tests", quiet.text);
+}
+
+test "codemode helpers: a failure without frames gets the frames of its log in the project" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['go-runner'], format: 'gotest'}]}",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a_test.go",
+        .data = "package main\n\n\n\n\n\n\n\n\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "code.go",
+        .data = "package main\nfunc check() {}\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .root = root,
+        .checks = .{
+            .io = testing.io,
+            .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+        },
+    };
+    const source = "return json.encode(tests{}.failures[1].frames)";
+    const r = try codemode.run(testing.allocator, arena, fake.catalog(), source, options);
+    // The assertion, then the code under test with its printed function; a line past the end
+    // of its file and a file not in the project are no frames.
+    try testing.expectEqualStrings(
+        "[{\"line\":7,\"path\":\"a_test.go\"}," ++
+            "{\"line\":2,\"path\":\"code.go\",\"symbol\":\"check\"}]",
+        r.text,
+    );
+    // Without a root: no frames.
+    var no_root = options;
+    no_root.root = "";
+    const bare = try codemode.run(testing.allocator, arena, fake.catalog(), source, no_root);
+    try testing.expectEqualStrings("[]", bare.text);
 }
 
 test "codemode helpers: the bash call of a tests{} run gives no hint line" {

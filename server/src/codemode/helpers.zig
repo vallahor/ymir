@@ -644,6 +644,8 @@ const Context = struct {
     checks: checks_config.Config,
     /// Where a gate runner step writes its log; "": nowhere (codemode.Options.log_dir).
     log_dir: []const u8,
+    /// The project folder of the frames of a failure's log; "": the frames stay out.
+    root: []const u8,
     /// Null: the guide has no record of the calls.
     amend: ?Amend,
     /// Null: the reports of tests{} and headless{} get no outcome note.
@@ -730,6 +732,7 @@ pub fn setup(
     with_catalog: bool,
     checks: checks_config.Config,
     log_dir: []const u8,
+    root: []const u8,
     coordination: ?Coordination,
     git_finder: ?GitFinder,
     stop: *const std.atomic.Value(bool),
@@ -745,6 +748,7 @@ pub fn setup(
         .re_find = if (re.kind == .table) value.raw_get_str(&ev.o, re.u.t, "find") else NIL,
         .checks = checks,
         .log_dir = log_dir,
+        .root = root,
         .amend = amend,
         .outcome_note = outcome_note,
         .coordination = coordination,
@@ -3241,7 +3245,14 @@ fn runner_report(
     if (report.not_ran.len > 0) try put_text(ev, out, "not_ran", report.not_ran);
     try put(ev, out, "ran", value.int_value(@as(i64, report.passed) + report.failed));
     const failures = try new_list(ev);
-    const listed = report.failures[0..@min(report.failures.len, test_report.FAILURES_SHOWN_MAX)];
+    const all = try arena.dupe(test_report.Failure, report.failures);
+    const listed = all[0..@min(all.len, test_report.FAILURES_SHOWN_MAX)];
+    var line_counts: std.StringHashMapUnmanaged(u32) = .empty;
+    for (listed) |*failure| {
+        if (failure.frames.len > 0) continue;
+        failure.frames = try project_frames(c, r.dirs, failure.*, &line_counts);
+    }
+    report.failures = all;
     for (listed, 1..) |failure, i| {
         const row = try new_table(ev);
         try put_text(ev, row, "name", failure.name);
@@ -3311,6 +3322,93 @@ fn runner_report(
     );
     return .{ .table = out, .ok = ok, .failures = report.failures };
 }
+
+/// The frames of a failure's log inside the project, for a parser that gave none: each path
+/// relative to the root (a bare file name in one of the runner's `dirs`), kept when its file
+/// has that line.
+fn project_frames(
+    c: Call,
+    dirs: []const []const u8,
+    failure: test_report.Failure,
+    line_counts: *std.StringHashMapUnmanaged(u32),
+) Allocator.Error![]const test_report.Frame {
+    const arena = c.ev.arena;
+    const io = c.context.checks.io orelse return &.{};
+    const root = std.mem.trimEnd(u8, c.context.root, "/");
+    if (root.len == 0) return &.{};
+    var out: std.ArrayList(test_report.Frame) = .empty;
+    next: for (try test_report.log_frames(arena, failure.log_excerpt)) |frame| {
+        const path = try project_path(arena, io, root, frame.path, failure.pkg, dirs);
+        if (frame.line > try line_count(arena, io, root, path, line_counts)) continue;
+        for (out.items) |x| {
+            if (x.line == frame.line and std.mem.eql(u8, x.path, path)) continue :next;
+        }
+        try out.append(arena, .{ .path = path, .line = frame.line, .symbol = frame.symbol });
+    }
+    return out.items;
+}
+
+/// A printed path as the project names it: an absolute one under the root without the root,
+/// a bare file name found in one of the runner's dirs ({arg}: the failure's package) with
+/// that dir; else as printed.
+fn project_path(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    file: []const u8,
+    pkg: []const u8,
+    dirs: []const []const u8,
+) Allocator.Error![]const u8 {
+    if (std.fs.path.isAbsolute(file)) {
+        const under = file.len > root.len + 1 and std.mem.startsWith(u8, file, root) and
+            file[root.len] == '/';
+        return if (under) file[root.len + 1 ..] else file;
+    }
+    if (file.len == 0 or std.mem.findScalar(u8, file, '/') != null) return file;
+    for (dirs) |dir| {
+        const with_arg = std.mem.find(u8, dir, "{arg}") != null;
+        if (with_arg and pkg.len == 0) continue;
+        const folder = std.mem.trimEnd(u8, if (with_arg)
+            try std.mem.replaceOwned(u8, arena, dir, "{arg}", pkg)
+        else
+            dir, "/");
+        const rel = try std.mem.concat(arena, u8, &.{ folder, "/", file });
+        const full = try std.mem.concat(arena, u8, &.{ root, "/", rel });
+        if (std.Io.Dir.cwd().statFile(io, full, .{})) |_| return rel else |_| {}
+    }
+    return file;
+}
+
+/// The lines of a project file (its newlines + 1); 0: outside the project, unreadable or
+/// bigger than FRAME_FILE_BYTES_MAX.
+fn line_count(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    path: []const u8,
+    line_counts: *std.StringHashMapUnmanaged(u32),
+) Allocator.Error!u32 {
+    if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.find(u8, path, "..") != null) {
+        return 0;
+    }
+    if (line_counts.get(path)) |count| return count;
+    const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
+    const data = std.Io.Dir.cwd().readFileAlloc(
+        io,
+        full,
+        arena,
+        .limited(FRAME_FILE_BYTES_MAX),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+    const count: u32 = if (data) |bytes| @intCast(std.mem.countScalar(u8, bytes, '\n') + 1) else 0;
+    try line_counts.put(arena, path, count);
+    return count;
+}
+
+/// The bytes of a file whose lines a frame may name at most.
+const FRAME_FILE_BYTES_MAX = 8 << 20;
 
 /// The rows of a headless run's scripts. A failed one with a line also gets that line of the
 /// script (`expected`) and the last `shot FILE` at or before it (`screenshot`).
