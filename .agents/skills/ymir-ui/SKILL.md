@@ -32,8 +32,9 @@ description: Load only for changes to drawn GUI pixels or TUI cells, including c
 ## 3. Measure before asking for review
 
 - Use Targino. Match scene, content, state, viewport and density to the reference. Capture GUI
-  at s1 and s2 (1400 x 900 and 2800 x 1800) and narrow (820 x 700); use normal and narrow cell
-  grids for TUI. Check rest, hover, press, keyboard focus, disabled, loading and selected where
+  at s1 and s2. Use the viewport sizes of the approved goldens and the capture tool for the scene.
+  Add a narrow viewport when the change affects wrapping or clipping. For TUI, use cell grids.
+  Check rest, hover, press, keyboard focus, disabled, loading and selected where
   applicable. Put both whole views and matching crops side by side; zoom without smoothing.
 - Measure left, right, top and bottom from the drawn edge to ink for every changed box. Report
   expected and actual in physical pixels at each scale, or cells. For label height use cap top
