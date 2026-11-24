@@ -499,6 +499,16 @@ test "workers tools: start, worker_start and plan steps pass the same policy; th
     try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(2).step);
 }
 
+test "workers tools: decisions is a tool, not a global helper" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const output = try rig.go("return type(decisions)..' '..type(tools.decisions)");
+    try testing.expectEqualStrings("nil function", output.text);
+    const failed = try rig.go("return select(2, pcall(tools.decisions, {}))");
+    try testing.expectEqualStrings("Decision records unavailable.", failed.text);
+}
+
 test "workers tools: plan with a create action shows the outline" {
     var rig: Rig = undefined;
     try rig.init();

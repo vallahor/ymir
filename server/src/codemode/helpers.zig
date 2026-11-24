@@ -126,7 +126,6 @@ pub const COORDINATION = [_]Helper{
     .wait_workers,
     .done,
     .decide,
-    .decisions,
     .ask_user,
     .consult,
     .backlog,

@@ -65,6 +65,7 @@ const TOOL_NAMES = [_][]const u8{
     "claim",
     "check",
     "lsp",
+    "decisions",
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
@@ -261,7 +262,6 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .text = "w1 · cancelled",
             .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\",\"text\":\"w1 · cancelled\"}",
         },
-        .decisions => .{ .text = "No earlier answers match." },
         .consult => .{ .text = "Use the bell." },
         .ask_user => .{
             .text = "ask_user: the user's question card is not built in this server yet; ask in " ++

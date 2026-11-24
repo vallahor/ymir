@@ -49,8 +49,19 @@ workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
 
-pub const Name =
-    enum { start, worker_start, plan, close, review, msg, wait, consult, query, approval };
+pub const Name = enum {
+    start,
+    worker_start,
+    plan,
+    close,
+    review,
+    msg,
+    wait,
+    consult,
+    query,
+    approval,
+    decisions,
+};
 
 const START_FIELDS = [_][]const u8{
     "task",
@@ -145,6 +156,15 @@ pub const TOOLS = [_]Tool{
         .strict = true,
     },
     .{
+        .name = "decisions",
+        .description = "Search prior user answers before asking again; may be stale. " ++
+            "Page with id/offset.",
+        .schema_json = schema_of(DecisionsArgs),
+        .effect = .read,
+        .fields = &.{ "query", "limit", "id", "offset" },
+        .strict = true,
+    },
+    .{
         .name = "approval",
         .description = "Answer a worker's ask that ymir handed to you ([ymir approval item] " ++
             "#id): allow or deny, with a note.",
@@ -217,6 +237,12 @@ pub const Control = struct {
     seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) SeedError!void =
         null,
 
+    decisions_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
+
     fn request(
         control: Control,
         arena: Allocator,
@@ -282,7 +308,7 @@ pub fn call(
     const form: ?start_fields.Form = switch (name) {
         .start => .start,
         .worker_start => .worker_start,
-        .plan, .close, .review, .msg, .wait, .query, .consult, .approval => null,
+        .plan, .close, .review, .msg, .wait, .query, .consult, .approval, .decisions => null,
     };
     if (form) |start_form| {
         if (try start_fields.unknown(arena, start_form, args_json)) |refusal| {
@@ -348,6 +374,10 @@ fn dispatch(
         ),
         .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
+        .decisions => if (coordinator.control.decisions_fn) |read|
+            read(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "Decision records unavailable.", .failed = true },
     };
 }
 
@@ -368,6 +398,13 @@ fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfM
         .main, .worker, .reviewer => {},
     }
 }
+
+pub const DecisionsArgs = struct {
+    query: []const u8 = "",
+    limit: i64 = 0,
+    id: []const u8 = "",
+    offset: i64 = 0,
+};
 
 const ConsultArgs = struct {
     question: []const u8,
