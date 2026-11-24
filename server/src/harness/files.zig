@@ -4430,3 +4430,33 @@ test "harness files: an empty find names the hidden and ignored folders it skipp
         try testing.expect(!result.failed);
     }
 }
+
+test "harness files: a grep on a path that moved names the same name elsewhere in the checkout" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put(".git/HEAD", "ref: refs/heads/main\n");
+    try fixture.put("src/gui/projects/app_projects.zig", "const a = 1;\n");
+    try fixture.put("src/git/vcs/a.zig", "const b = 1;\n");
+    try fixture.put("build/vcs/x", "\n");
+    const root = fixture.context.root;
+    const moved = try fixture.search(
+        grep,
+        "{\"pattern\":\"a\",\"path\":\"src/gui/app_projects.zig\"}",
+        false,
+    );
+    try testing.expect(moved.failed);
+    try testing.expectStringEndsWith(moved.text, try arena.print(
+        "\nNearest folder that exists: src/gui. Close names there: projects/. Same name " ++
+            "elsewhere: {s}/src/gui/projects/app_projects.zig.",
+        .{root},
+    ));
+    const folder = try fixture.search(grep, "{\"pattern\":\"a\",\"path\":\"src/vcs\"}", false);
+    try testing.expect(folder.failed);
+    try testing.expectStringEndsWith(folder.text, try arena.print(
+        "\nNearest folder that exists: src. It has: git/, gui/. Same name elsewhere: " ++
+            "{s}/src/git/vcs/.",
+        .{root},
+    ));
+}
