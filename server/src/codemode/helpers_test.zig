@@ -294,6 +294,14 @@ const RULES = [_]Rule{
         .text = "__TIMEOUT__ 1\nlog a",
         .details = "{\"exit\":0}",
     },
+    // The last commit of a failure's file: the fake's root is no repository.
+    .{
+        .name = "bash",
+        .has = "git log -1 --format=",
+        .text = "fatal: not a git repository",
+        .details = "{\"exit\":128}",
+        .failed = true,
+    },
     // wait_for{pid=7, seconds=4}: ps of an ended pid exits 1; seconds=6: the loop ends with no
     // marker.
     .{
@@ -837,7 +845,8 @@ test "codemode helpers: a failure without frames gets the frames of its log in t
     // of its file and a file not in the project are no frames.
     try testing.expectEqualStrings(
         "[{\"line\":7,\"path\":\"a_test.go\"}," ++
-            "{\"line\":2,\"path\":\"code.go\",\"symbol\":\"check\"}]",
+            "{\"line\":2,\"path\":\"code.go\",\"signature\":\"func check() {}\"," ++
+            "\"symbol\":\"check\",\"text\":\"func check() {}\"}]",
         r.text,
     );
     // Without a root: no frames.

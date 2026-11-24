@@ -972,6 +972,63 @@ test "codemode description examples: each published chain runs on the real tools
     try testing.expectEqual(0, failed);
 }
 
+/// A project with a tests runner `run.sh`: it prints `out.txt` and exits with `rc.txt`.
+fn runner_tree(arena: Allocator, files: []const [2][]const u8) !std.json.ObjectMap {
+    var tree: std.json.ObjectMap = .empty;
+    try tree.put(arena, "run.sh", .{ .string = "cat out.txt; echo \"names=$NAMES args=$*\"; " ++
+        "exit $(cat rc.txt)\n" });
+    for (files) |file| try tree.put(arena, file[0], .{ .string = file[1] });
+    return tree;
+}
+
+const RUNNER_CHECKS = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"sh\",\"run.sh\",\"{args}\"]," ++
+    "\"env\":{\"NAMES\":\"{names}\"},\"format\":\"odin\",\"dirs\":[\"src/{arg}\"]}]";
+
+test "tests helper: a failure has its body, the last commit and the code of its top frame" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try runner_tree(arena, &.{
+        .{ ".ymir/checks.json", RUNNER_CHECKS ++ "}" },
+        .{ "src/pk/p_test.odin", "package pk\n\nimport \"core:testing\"\n\n@(test)\n" ++
+            "test_one :: proc(t: ^testing.T) {\n\tx := 1\n\ttesting.expect_value(t, x, 2)\n}\n" },
+        .{ "out.txt", "FAIL pk (1s)\n[ERROR] --- [d] [p_test.odin:8:test_one()] want 2, got 1" ++
+            "\n\nFinished 2 tests in 1ms. 1 test failed.\n - pk.test_one\twant 2, got 1\n" },
+        .{ "rc.txt", "1\n" },
+    });
+    const got = try run_configured_case(arena, tree,
+        \\local t=tests{packages={'pk'},names={'pk.test_one','pk.b'}}
+        \\local f=t.failures[1] or {}
+        \\local fr=(f.frames or {})[1] or {}
+        \\local want='FAIL 1 of 2 tests\n"src/pk/p_test.odin"[1]'..
+        \\  '{line,test,message,last_change,code:raw}:\n  8,pk.test_one,"want 2, got 1",'..
+        \\  tostring(f.commit)..',testing.expect_value(t, x, 2)'
+        \\local rows={'ok='..tostring(t.ok),'exit='..tostring(t.exit_code),
+        \\  'passed='..tostring(t.passed),'failed='..tostring(t.failed),'ran='..tostring(t.ran),
+        \\  'failures='..#t.failures,'path='..tostring(f.path),'line='..tostring(f.line),
+        \\  'message='..tostring(f.message),'frame='..tostring(fr.path)..':'..tostring(fr.line)..
+        \\  ' '..tostring(fr.symbol)..' | '..tostring(fr.text)..' | '..tostring(fr.signature),
+        \\  'commit_init='..tostring(type(f.commit)=='string' and #f.commit>8
+        \\    and f.commit:sub(-5)==' init'),
+        \\  'text_equal='..tostring((t.text:match('^(.-)\n\nSource at the failures:\n')
+        \\    or t.text)==want),
+        \\  'log='..tostring(read_all(t.log):find('names=pk.test_one,pk.b args=pk',1,true)~=nil),
+        \\  'body=['..tostring(f.body)..']'}
+        \\text(table.concat(rows,'\n')..'\n--\n'..t.text)
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    errdefer std.debug.print("got: {s}\n", .{got.text});
+    const want = "ok=false\nexit=1\npassed=1\nfailed=1\nran=2\nfailures=1\n" ++
+        "path=src/pk/p_test.odin\nline=8\nmessage=want 2, got 1\n" ++
+        "frame=src/pk/p_test.odin:8 test_one | testing.expect_value(t, x, 2) | " ++
+        "@(test) test_one :: proc(t: ^testing.T)\n" ++
+        "commit_init=true\ntext_equal=true\nlog=true\n" ++
+        "body=[test_one :: proc(t: ^testing.T) {\n\tx := 1\n" ++
+        "\ttesting.expect_value(t, x, 2)\n}]\n--\n";
+    try testing.expect(!got.is_error);
+    try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
+}
+
 test "write_edit_string_validation: a wrong write or edit argument names its field" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
