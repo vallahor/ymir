@@ -38,6 +38,9 @@ shell: shell_hints.Shell = .{},
 checks: checks_config.Config = .{},
 /// The backends of grep and find: the walk alone until `search.configure`.
 search: Searcher,
+/// The hidden-path grant and the ask_user{} state for a refused bash command's lines. Set
+/// after `init`.
+sandbox_lines: bash.SandboxLines = .{},
 
 /// The most catalog calls open at once.
 pub const CALLS_MAX: u32 = 32;
@@ -220,6 +223,7 @@ fn run_prepared(
             structured,
             stop,
             presentation,
+            if (options.bash_purpose == .tool) harness.sandbox_lines else null,
         ),
     };
     // The call was open at the interrupt (01 section 6.9).

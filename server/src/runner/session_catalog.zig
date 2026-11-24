@@ -2455,6 +2455,46 @@ test "session catalog: tests do not consume the runner hint for direct bash" {
     try testing.expect(std.mem.find(u8, next.text, hint) == null);
 }
 
+test "session catalog: a refused tools.bash shows the sandbox hint in codemode" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const seatbelt = guard_module.detect(gpa, io, .seatbelt);
+    if (!seatbelt.available) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const profile = try Profile.build(arena, io, .{ .write = &.{root}, .net = .{ .mode = .off } });
+    var clock: FakeClock = .{ .wall = 1 };
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = seatbelt,
+        .profiles = try arena.dupe(?Profile, &.{profile}),
+        .root = root,
+        .home = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const code = "local ok, e = pcall(tools.bash, {command=\"touch ../out.txt\"}) text(e)";
+    const ran = try codemode_module.run(gpa, arena, view.catalog(), code, .{ .stop = &stop });
+    try testing.expect(std.mem.find(u8, ran.text, guard_module.HINT) != null);
+    try testing.expect(std.mem.find(u8, ran.text, "out.txt: it is outside the writable trees (") !=
+        null);
+}
+
 test "session catalog: every native tool is a fields tool; another tool is not" {
     const Native = struct {
         const LISTED = harness_catalog.TOOLS ++ [_]harness_catalog.Tool{.{
