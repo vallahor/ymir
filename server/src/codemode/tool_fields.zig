@@ -162,6 +162,17 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     const original = fields;
     var problems: std.ArrayList([]const u8) = try .initCapacity(ev.arena, PROBLEMS_MAX);
     if (intent_tool) |tool| try intent(ev, tool, &fields, &problems);
+    // The native plan tool also accepts the older forms without action.
+    if (intent_tool == .plan and contains(schema.required, "action") and
+        !fields.present("action") and !fields.present("acton"))
+    {
+        const Action = enum { create, step, show };
+        const default: Action = if (fields.present("steps")) .create else if (fields.present("step"))
+            .step
+        else
+            .show;
+        fields.set("action", try text_value(ev, @tagName(default)), "");
+    }
     var taken: std.ArrayList([]const u8) = .empty;
     var ignored: std.ArrayList([]const u8) = .empty;
     const StartTool = enum { start, worker_start };

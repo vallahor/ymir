@@ -509,6 +509,75 @@ test "workers tools: decisions is a tool, not a global helper" {
     try testing.expectEqualStrings("Decision records unavailable.", failed.text);
 }
 
+test "workers tools: plan native signature gives the verbs and argument types" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const result = try rig.go("return signature('tools.plan')");
+    const expected =
+        "tools.plan(args:{accept?:(string)[], action:\"create\" | \"step\" | \"entry" ++
+        "\" | \"decide\" | \"show\" | \"list\" | \"drop\" | \"continuation\", after?:integ" ++
+        "er (show step=N: entries after this id (next: N)), all?:boolean (show " ++
+        "step=N: every entry), brief?:string (at most 3 lines / 500 chars), che" ++
+        "cks?:({n:integer, note?:string, pass:boolean})[], decision?:integer, e" ++
+        "vidence?:string, kind?:\"task\" | \"report\" | \"review\" | \"fix\", needs?:(i" ++
+        "nteger)[], notes?:string (step: the step's notes), plan?:integer (its " ++
+        "number (default: the current plan)), result?:string, skills?:(string)[" ++
+        "] (installed skill names (at most 4): loaded for the step's owner whil" ++
+        "e it is active), state?:\"todo\" | \"active\" | \"done\" | \"skipped\" | \"bloc" ++
+        "ked\", step?:integer (1-based; append: default the next), steps?:(strin" ++
+        "g | {accept?:(string)[], design?:boolean, needs?:(integer)[], skills?:" ++
+        "(string)[], summary?:string, title:string, uses?:(integer)[], who?:str" ++
+        "ing})[], summary?:string, text?:string (entry body), title?:string, us" ++
+        "es?:(integer)[], verdict?:\"approve\" | \"changes\" (required for review e" ++
+        "ntries only), what?:string, who?:string, why?:string}, options?:{struc" ++
+        "tured?:boolean}) -> string (default) | {text:string, metadata?:{outcom" ++
+        "e?:string, count?:integer, task_id?:string|integer, mail_id?:string|in" ++
+        "teger, reply_to?:string|integer, plan?:integer}} (structured=true); er" ++
+        "rors raise.\nTrack one multi-step delivery (at most 8 steps). create: t" ++
+        "itle, steps (the first is active). step: set state/brief/who, or appen" ++
+        "d a todo step with title (never combine title with state/brief/who/not" ++
+        "es/checks). show: outline (step=N: detail; plan=N: another plan). entr" ++
+        "y: task/report/review/fix (review needs verdict). decide: what, why, e" ++
+        "vidence (sha, file:line, doc, URL), result?; later decision=N result=." ++
+        " drop: end what you cannot finish. accept/checks: criteria; another ag" ++
+        "ent checks a worker's step. continuation: only on an explicit user req" ++
+        "uest, with native approval; text JSON {action: arm|pause|resume|status" ++
+        "|cancel, generation, plan, first, last, budget 1-32}.\nActions: create{" ++
+        "title,steps,summary?}; step append{plan?,title,summary?,needs?,uses?,a" ++
+        "ccept?,skills?}, update{plan?,step,state?,brief?,who?,needs?,uses?,acc" ++
+        "ept?,skills?,notes?,checks?={{n=1 (criterion number),pass=true,note?}}" ++
+        "} (no title); entry{plan?,step,kind,text,verdict?} (no state; review v" ++
+        "erdict=approve|changes); show{plan?,step?,all?,after?}; list{}; contin" ++
+        "uation{text}; decide{plan?,step?,what?,why?,evidence?,result?,decision" ++
+        "?}. A create step is {title (required), summary?, accept?={...} (a lis" ++
+        "t)}, not description/acceptance/check/verify; updates use brief, not s" ++
+        "ummary. No owner field: use who where supported. Use step_done for com" ++
+        "pletion. Skills metadata does not authorize skill selection.";
+    try testing.expectEqualStrings(expected, result.text);
+}
+
+test "workers tools: claim discovery uses the native schema and return modes" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const result = try rig.go("local r=contract('claim'); return r.text..' | '..json.encode(r)");
+    const expected =
+        "claim args (native schema): {action:\"claim\" | \"release\", paths?:(strin" ++
+        "g)[], priority?:integer}\nclaim returns text (default): string\nclaim re" ++
+        "turns data (structured=true): {text, metadata?, navigation?} | {\"args\"" ++
+        ":{\"source\":\"native schema\",\"strict\":true,\"types\":{\"action\":\"\\\"claim\\\" " ++
+        "| \\\"release\\\"\",\"paths\":\"(string)[]\",\"priority\":\"integer\"},\"variants\":[" ++
+        "{\"fields\":[\"action\",\"paths\",\"priority\"],\"required\":[\"action\"]}]},\"kind" ++
+        "\":\"tool\",\"name\":\"claim\",\"returns\":[{\"mode\":\"text\",\"shape\":\"string\",\"wh" ++
+        "en\":\"default\"},{\"mode\":\"data\",\"optional\":[\"metadata\",\"navigation\"],\"re" ++
+        "quired\":[\"text\"],\"shape\":\"table\",\"when\":\"structured=true\"}],\"text\":\"cl" ++
+        "aim args (native schema): {action:\\\"claim\\\" | \\\"release\\\", paths?:(str" ++
+        "ing)[], priority?:integer}\\nclaim returns text (default): string\\nclai" ++
+        "m returns data (structured=true): {text, metadata?, navigation?}\"}";
+    try testing.expectEqualStrings(expected, result.text);
+}
+
 test "workers tools: plan with a create action shows the outline" {
     var rig: Rig = undefined;
     try rig.init();

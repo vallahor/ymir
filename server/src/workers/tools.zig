@@ -60,6 +60,7 @@ pub const Name = enum {
     consult,
     query,
     approval,
+    claim,
     decisions,
 };
 
@@ -78,8 +79,98 @@ const START_FIELDS = [_][]const u8{
     "lessons",
 };
 
-/// Each schema comes from the struct that the call parses, so the two stay in step; strict:
-/// codemode takes a typo of a field, drops an unknown field and fails a missing required one
+const PLAN_DESCRIPTION =
+    "Track one multi-step delivery (at most 8 steps). create: title, steps " ++
+    "(the first is active). step: set state/brief/who, or append a todo step " ++
+    "with title (never combine title with state/brief/who/notes/checks). " ++
+    "show: outline (step=N: detail; plan=N: another plan). entry: " ++
+    "task/report/review/fix (review needs verdict). decide: what, why, " ++
+    "evidence (sha, file:line, doc, URL), result?; later decision=N result=. " ++
+    "drop: end what you cannot finish. accept/checks: criteria; another agent " ++
+    "checks a worker's step. continuation: only on an explicit user request, " ++
+    "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
+    "generation, plan, first, last, budget 1-32}.";
+
+const PLAN_SCHEMA =
+    \\{
+    \\  "properties": {
+    \\    "accept": {"items":{"type":"string"},"type":"array"},
+    \\    "action": {
+    \\      "enum": ["create","step","entry","decide","show","list","drop","continuation"],
+    \\      "type": "string"
+    \\    },
+    \\    "after": {"description":"show step=N: entries after this id (next: N)","type":"integer"},
+    \\    "all": {"description":"show step=N: every entry","type":"boolean"},
+    \\    "brief": {"description":"at most 3 lines / 500 chars","type":"string"},
+    \\    "checks": {
+    \\      "items": {
+    \\        "properties": {
+    \\          "n": {"description":"criterion number, not text","type":"integer"},
+    \\          "note": {"type":"string"},
+    \\          "pass": {"type":"boolean"}
+    \\        },
+    \\        "required": ["n","pass"],
+    \\        "type": "object"
+    \\      },
+    \\      "type": "array"
+    \\    },
+    \\    "decision": {"type":"integer"},
+    \\    "evidence": {"type":"string"},
+    \\    "kind": {"enum":["task","report","review","fix"],"type":"string"},
+    \\    "needs": {"items":{"type":"integer"},"type":"array"},
+    \\    "notes": {"description":"step: the step's notes","type":"string"},
+    \\    "plan": {"description":"its number (default: the current plan)","type":"integer"},
+    \\    "result": {"type":"string"},
+    \\    "skills": {
+    \\      "description":
+    \\        "installed skill names (at most 4): loaded for the step's owner while it is active",
+    \\      "items": {"type":"string"},
+    \\      "type": "array"
+    \\    },
+    \\    "state": {"enum":["todo","active","done","skipped","blocked"],"type":"string"},
+    \\    "step": {"description":"1-based; append: default the next","type":"integer"},
+    \\    "steps": {
+    \\      "items": {
+    \\        "anyOf": [
+    \\          {"type":"string"},
+    \\          {
+    \\            "properties": {
+    \\              "accept": {"items":{"type":"string"},"type":"array"},
+    \\              "design": {"type":"boolean"},
+    \\              "needs": {"items":{"type":"integer"},"type":"array"},
+    \\              "skills": {"items":{"type":"string"},"type":"array"},
+    \\              "summary": {"type":"string"},
+    \\              "title": {"type":"string"},
+    \\              "uses": {"items":{"type":"integer"},"type":"array"},
+    \\              "who": {"type":"string"}
+    \\            },
+    \\            "required": ["title"],
+    \\            "type": "object"
+    \\          }
+    \\        ]
+    \\      },
+    \\      "type": "array"
+    \\    },
+    \\    "summary": {"type":"string"},
+    \\    "text": {"description":"entry body","type":"string"},
+    \\    "title": {"type":"string"},
+    \\    "uses": {"items":{"type":"integer"},"type":"array"},
+    \\    "verdict": {
+    \\      "description": "required for review entries only",
+    \\      "enum": ["approve","changes"],
+    \\      "type": "string"
+    \\    },
+    \\    "what": {"type":"string"},
+    \\    "who": {"type":"string"},
+    \\    "why": {"type":"string"}
+    \\  },
+    \\  "required": ["action"],
+    \\  "type": "object"
+    \\}
+;
+
+/// With a strict schema, codemode takes a typo of a field, drops an unknown field and
+/// refuses a missing required field
 /// before the call (codemode/tool_fields.zig).
 pub const TOOLS = [_]Tool{
     .{
@@ -100,10 +191,15 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "plan",
-        .description = "Create a plan, change a step, or show the plan.",
-        .schema_json = schema_of(Coordinator.PlanArgs),
+        .description = PLAN_DESCRIPTION,
+        .schema_json = PLAN_SCHEMA,
         .effect = .agents,
-        .fields = &.{ "action", "title", "summary", "steps", "step", "state", "brief" },
+        .fields = &.{
+            "accept", "action",  "after", "all",   "brief",  "checks",  "decision", "evidence",
+            "kind",   "needs",   "notes", "plan",  "result", "skills",  "state",    "step",
+            "steps",  "summary", "text",  "title", "uses",   "verdict", "what",     "who",
+            "why",
+        },
         .strict = true,
     },
     .{
@@ -153,6 +249,16 @@ pub const TOOLS = [_]Tool{
         .schema_json = schema_of(query_module.Args),
         .effect = .read,
         .fields = &.{ "from", "where", "select", "order", "limit", "count", "group", "of" },
+        .strict = true,
+    },
+    .{
+        .name = "claim",
+        .description = "Claim shared writes in this checkout (paths, folders ending /, globs). " ++
+            "Busy claims notify when granted. Release when done; no paths releases all; " ++
+            "run end releases claims.",
+        .schema_json = schema_of(ClaimArgs),
+        .effect = .write,
+        .fields = &.{ "action", "paths", "priority" },
         .strict = true,
     },
     .{
@@ -206,6 +312,14 @@ fn value_schema(comptime T: type) []const u8 {
         else
             "{\"type\":\"array\",\"items\":" ++ value_schema(pointer.child) ++ "}",
         .@"struct" => schema_of(T),
+        .@"enum" => |info| blk: {
+            var choices: []const u8 = "";
+            for (info.field_names) |name| {
+                if (choices.len != 0) choices = choices ++ ",";
+                choices = choices ++ "\"" ++ name ++ "\"";
+            }
+            break :blk "{\"type\":\"string\",\"enum\":[" ++ choices ++ "]}";
+        },
         else => @compileError("no schema for the field type " ++ @typeName(T)),
     };
 }
@@ -236,6 +350,12 @@ pub const Control = struct {
     /// `context=full`). Null: the caller's context is not here.
     seed_fn: ?*const fn (context: *anyopaque, arena: Allocator, id: []const u8) SeedError!void =
         null,
+
+    claim_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!Result = null,
 
     decisions_fn: ?*const fn (
         context: *anyopaque,
@@ -308,7 +428,7 @@ pub fn call(
     const form: ?start_fields.Form = switch (name) {
         .start => .start,
         .worker_start => .worker_start,
-        .plan, .close, .review, .msg, .wait, .query, .consult, .approval, .decisions => null,
+        .plan, .close, .review, .msg, .wait, .query, .consult, .approval, .claim, .decisions => null,
     };
     if (form) |start_form| {
         if (try start_fields.unknown(arena, start_form, args_json)) |refusal| {
@@ -374,6 +494,10 @@ fn dispatch(
         ),
         .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
+        .claim => if (coordinator.control.claim_fn) |claim|
+            claim(coordinator.control.context, arena, args_json)
+        else
+            .{ .text = "claim: not available in this server yet", .failed = true },
         .decisions => if (coordinator.control.decisions_fn) |read|
             read(coordinator.control.context, arena, args_json)
         else
@@ -398,6 +522,12 @@ fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfM
         .main, .worker, .reviewer => {},
     }
 }
+
+pub const ClaimArgs = struct {
+    action: enum { claim, release },
+    paths: []const []const u8 = &.{},
+    priority: i64 = 0,
+};
 
 pub const DecisionsArgs = struct {
     query: []const u8 = "",
@@ -778,15 +908,20 @@ pub const PlanStart = struct {
 };
 
 const PlanArgs = struct {
-    const Action = enum { create };
+    const Action = enum { create, step, entry, decide, show, list, drop, continuation };
 
     action: ?Action = null,
     title: []const u8 = "",
     summary: []const u8 = "",
-    steps: []const StepArg = &.{},
+    steps: []const std.json.Value = &.{},
     step: u32 = 0,
     state: []const u8 = "",
     brief: []const u8 = "",
+    plan: i64 = 0,
+    kind: ?planner.EntryKind = null,
+    verdict: planner.Verdict = .none,
+    text: []const u8 = "",
+    who: []const u8 = "",
 };
 
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
@@ -804,12 +939,22 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             return coordinator.refuse(arena, "plan refused: too_many_steps", .{});
         }
         const steps = try arena.alloc(planner.StepIn, args.steps.len);
-        for (args.steps, steps) |in, *out| out.* = .{
-            .title = in.title,
-            .summary = in.summary,
-            .accept = in.accept,
-            .needs = in.needs,
-        };
+        const inputs = try arena.alloc(StepArg, args.steps.len);
+        for (args.steps, inputs, steps) |input, *in, *out| {
+            in.* = switch (input) {
+                .string => |title| .{ .title = title },
+                .object => try std.json.parseFromValueLeaky(StepArg, arena, input, .{
+                    .ignore_unknown_fields = true,
+                }),
+                else => return coordinator.refuse(arena, "plan: give a string or step object", .{}),
+            };
+            out.* = .{
+                .title = in.title,
+                .summary = in.summary,
+                .accept = in.accept,
+                .needs = in.needs,
+            };
+        }
         const id = switch (try planner.create(
             coordinator.planner_db,
             coordinator.caller.cwd,
@@ -823,9 +968,44 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
         };
         coordinator.caller.plan = id;
-        return coordinator.start_steps(arena, id, args.summary, args.steps);
+        return coordinator.start_steps(arena, id, args.summary, inputs);
     }
-    const id = coordinator.caller.plan;
+    const id = if (args.plan > 0) args.plan else coordinator.caller.plan;
+    switch (args.action orelse .show) {
+        .entry => {
+            const kind = args.kind orelse return coordinator.refuse(
+                arena,
+                "plan: entry needs kind and text",
+                .{},
+            );
+            return switch (try planner.add_entry(
+                coordinator.planner_db,
+                id,
+                args.step,
+                kind,
+                args.verdict,
+                args.text,
+                coordinator.caller.id,
+                now,
+            )) {
+                .ok => |entry| .{ .text = try arena.print("P{d} step {d}: entry {d}", .{
+                    id, args.step, entry,
+                }) },
+                .refused => |why| coordinator.refuse(arena, "plan: entry refused: {t}", .{why}),
+            };
+        },
+        .create, .step, .show => {},
+        .decide, .list, .drop, .continuation => return coordinator.refuse(
+            arena,
+            "plan: {t} is not available through this tool",
+            .{args.action.?},
+        ),
+    }
+    if (args.action == .show and id == 0) return coordinator.refuse(
+        arena,
+        "plan: no readable current planner database (not created or migrated)",
+        .{},
+    );
     if (id == 0) return coordinator.refuse(
         arena,
         "no plan: plan{{title=..., steps={{...}}}} creates one",
@@ -844,6 +1024,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{
             .state = state,
             .brief = args.brief,
+            .who = args.who,
             .checker = coordinator.caller.id,
             .owner = true,
         }, now)) {
@@ -864,7 +1045,14 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         coordinator.planner_db,
         arena,
         id,
-    )) orelse return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
+    )) orelse {
+        if (coordinator.caller.plan == 0 and args.action == .show) return coordinator.refuse(
+            arena,
+            "plan: no readable current planner database (not created or migrated)",
+            .{},
+        );
+        return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
+    };
     var out: std.Io.Writer.Allocating = .init(arena);
     try out.writer.print("P{d} \"{s}\" ({t})\n", .{ id, loaded.title, loaded.state });
     for (loaded.steps) |step| {
