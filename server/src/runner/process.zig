@@ -9442,8 +9442,8 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
         try testing.expectEqual(@as(usize, 1), result.audit.len);
         try testing.expect(std.mem.endsWith(u8, result.audit[0], "|bash|deny|mode"));
     }
-    // The nested call's row has the script's call id: the gate checks it before it has a number.
-    try testing.expectEqualStrings("call_fake_1|bash|deny|mode", nested.audit[0]);
+    // The nested call's row names it as the client sees it: <script call>/<number>.
+    try testing.expectEqualStrings("call_fake_1/1|bash|deny|mode", nested.audit[0]);
 }
 
 test "inline_code_dispatch: each refusal category is an error with the gate's text, no details" {

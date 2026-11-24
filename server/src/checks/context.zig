@@ -24,6 +24,7 @@ pub const ScriptGate = struct {
         arena: Allocator,
         name: []const u8,
         args_json: []const u8,
+        number: u32,
     ) Allocator.Error![]const u8,
 };
 
@@ -178,7 +179,7 @@ fn window_of(
     if (try report.read_refusal(scratch, gate, real) != null) return null;
     if (script_gate) |script| {
         const args = try std.json.Stringify.valueAlloc(scratch, .{ .path = real }, .{});
-        if ((try script.check(script.context, scratch, "read", args)).len > 0) return null;
+        if ((try script.check(script.context, scratch, "read", args, 0)).len > 0) return null;
     }
     var known_source: ?[]const u8 = null;
     for (known) |previous| {

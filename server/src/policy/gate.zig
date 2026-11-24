@@ -560,10 +560,14 @@ fn decide_locked(
 ) std.mem.Allocator.Error!Decided {
     _ = gate.arena.reset(.retain_capacity);
     const arena = gate.arena.allocator();
+    // The audit row names a script's call as the client sees it: <script call>/<number>.
     const call: check_module.Call = .{
         .tool = tool_call.name,
         .args = tool_call.args,
-        .id = tool_call.id,
+        .id = if (tool_call.number > 0)
+            try arena.print("{s}/{d}", .{ tool_call.id, tool_call.number })
+        else
+            tool_call.id,
         .runs = gate.runs,
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
@@ -1274,6 +1278,13 @@ test "policy gate: a deny row has the call, the rule and the action; a preview w
         .name = "bash",
         .args = "{\"command\":\"curl -H 'Authorization: Bearer " ++ "abcdefghijklmnop1234' x\"}",
     }).deny;
+    // A script's third call: its row names it <script call>/3.
+    _ = seam.check(.{
+        .id = "c5",
+        .name = "bash",
+        .args = "{\"command\":\"rm -f z.txt\"}",
+        .number = 3,
+    }).deny;
     var rows = try db.prepare("SELECT at, run, call_id, tool, action, decision, rule, layer, " ++
         "answer, answered_by, answered_at FROM policy_event ORDER BY id");
     defer rows.finalize();
@@ -1289,6 +1300,9 @@ test "policy gate: a deny row has the call, the rule and the action; a preview w
     try testing.expectEqualStrings("c4", rows.column_text(2));
     try testing.expect(std.mem.find(u8, rows.column_text(4), "[redacted]") != null);
     try testing.expect(std.mem.find(u8, rows.column_text(4), "abcdefghijklmnop1234") == null);
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("c5/3", rows.column_text(2));
+    try testing.expectEqualStrings("exec rm -f z.txt", rows.column_text(4));
     try testing.expect(!try rows.step());
 }
 

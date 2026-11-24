@@ -569,6 +569,7 @@ const NestedPolicy = struct {
         arena: Allocator,
         name: []const u8,
         args_json: []const u8,
+        number: u32,
     ) Allocator.Error![]const u8 {
         const policy: *NestedPolicy = @ptrCast(@alignCast(context));
         return policy.gate.nested_refusal(arena, .{
@@ -576,6 +577,7 @@ const NestedPolicy = struct {
             .name = name,
             .args = args_json,
             .stop = policy.stop,
+            .number = number,
         }, policy.approval, &policy.approval_denied);
     }
 };

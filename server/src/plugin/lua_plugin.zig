@@ -522,7 +522,7 @@ fn lua_call(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         if (!std.mem.eql(u8, encoded, "[]")) args_json = try ev.arena.dupe(u8, encoded);
     }
     const result = try value.new_table(&ev.o, ev.arena, 0, .object);
-    const refused = try harness.gate.check(harness.gate.context, ev.arena, name, args_json);
+    const refused = try harness.gate.check(harness.gate.context, ev.arena, name, args_json, 0);
     if (refused.len > 0) {
         try value.raw_set_str(&ev.o, ev.arena, result, "ok", value.bool_value(false));
         try value.raw_set_str(&ev.o, ev.arena, result, "refused", value.bool_value(true));
@@ -778,6 +778,7 @@ const FakeHarness = struct {
         arena: Allocator,
         name: []const u8,
         args_json: []const u8,
+        _: u32,
     ) Allocator.Error![]const u8 {
         _ = arena;
         _ = name;

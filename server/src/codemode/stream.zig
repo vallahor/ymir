@@ -490,6 +490,7 @@ fn check_gate(
     arena: Allocator,
     name: []const u8,
     args_json: []const u8,
+    number: u32,
 ) Allocator.Error![]const u8 {
     const stream: *Stream = @ptrCast(@alignCast(context));
     const call: seam.ToolCall = .{
@@ -497,6 +498,7 @@ fn check_gate(
         .name = name,
         .args = args_json,
         .stop = &stream.stop,
+        .number = number,
     };
     if (stream.config.gate.allows_early(call)) return "";
     // A check that can ask must not block or publish an approval during the answer.

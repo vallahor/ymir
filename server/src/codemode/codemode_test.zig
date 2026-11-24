@@ -849,6 +849,7 @@ fn gate_bash(
     _: std.mem.Allocator,
     name: []const u8,
     _: []const u8,
+    _: u32,
 ) std.mem.Allocator.Error![]const u8 {
     return if (std.mem.eql(u8, name, "bash")) "refused by rule \"deny exec *\"" else "";
 }
@@ -910,6 +911,7 @@ test "codemode: a refused nested test runner never reaches its handler" {
             _: std.mem.Allocator,
             name: []const u8,
             _: []const u8,
+            _: u32,
         ) std.mem.Allocator.Error![]const u8 {
             return if (std.mem.eql(u8, name, "test_run")) "Blocked by the test probe." else "";
         }
@@ -2579,6 +2581,7 @@ test "codemode: a stop during the gate's approval wait leaves the call unfinishe
             _: std.mem.Allocator,
             _: []const u8,
             _: []const u8,
+            _: u32,
         ) std.mem.Allocator.Error![]const u8 {
             const stopper: *@This() = @ptrCast(@alignCast(context));
             stopper.stop.store(true, .release);

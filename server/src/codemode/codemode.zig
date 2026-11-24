@@ -124,6 +124,7 @@ pub const Prerun = struct {
 };
 
 /// The check of one call before it starts: its refusal text, or "" when it may run.
+/// `number`: the call's number in the script, as its observer gets it; 0: not numbered.
 pub const Gate = struct {
     context: *anyopaque,
     check: *const fn (
@@ -131,6 +132,7 @@ pub const Gate = struct {
         arena: Allocator,
         name: []const u8,
         args_json: []const u8,
+        number: u32,
     ) Allocator.Error![]const u8,
 };
 
@@ -2222,7 +2224,14 @@ fn begin_nested(
         args_json,
     );
     // A write and an edit always make their details: the record keeps their patch.
-    const job = try start_catalog(runner, ev.arena, name, args_json, structured or target.is_patch());
+    const job = try start_catalog(
+        runner,
+        ev.arena,
+        name,
+        args_json,
+        structured or target.is_patch(),
+        number,
+    );
     // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
     if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
     runner.observed = number;
@@ -3673,7 +3682,7 @@ fn call_catalog(
     structured: bool,
 ) LuaFailure!Result {
     try drain_handles(runner, runner.handles.len);
-    const job = try start_catalog(runner, ev.arena, name, args_json, structured);
+    const job = try start_catalog(runner, ev.arena, name, args_json, structured, 0);
     runner.job_arg_peak = @max(runner.job_arg_peak, name.len + args_json.len);
     const result = try wait_catalog(runner, ev.arena, job);
     runner.job_result_peak = @max(
@@ -3689,6 +3698,7 @@ fn start_catalog(
     name: []const u8,
     args_json: []const u8,
     structured: bool,
+    number: u32,
 ) Allocator.Error!CatalogJob {
     // tools.ymir_plan and the other old names: refused with the new name, before the gate.
     if (harness_catalog.new_name(name)) |now| return .{ .refused = .{
@@ -3698,7 +3708,7 @@ fn start_catalog(
     if (runner.options.gate) |gate| {
         // Time spent waiting for permission is not script execution time.
         const before = runner.clock.mark();
-        const refused = try gate.check(gate.context, arena, name, args_json);
+        const refused = try gate.check(gate.context, arena, name, args_json, number);
         runner.clock.add_gate_wait(before);
         if (refused.len > 0) {
             runner.gate_refused = true;
