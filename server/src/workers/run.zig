@@ -9,6 +9,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const provider_types = @import("../providers/types.zig");
 const Mode = @import("../policy/layers.zig").Mode;
+const Status = @import("status.zig");
 
 pub const State = enum {
     /// Waits for a slot.
@@ -683,6 +684,12 @@ pub const Run = struct {
     wt_admin_identity: []const u8 = "",
     wt_restoring: bool = false,
     state: State = .queued,
+    /// The status the host saved at its last row write, from the row and the facts only the
+    /// host has (`Status.read`); null: none saved yet.
+    phase: ?Status.Phase = null,
+    reason: Status.Reason = .new,
+    /// When `phase` and `reason` became what they are (ms); 0: unknown.
+    phase_ms: i64 = 0,
     activity: Activity = .unknown,
     /// Running, it waits for a claim another run holds.
     lock_wait: bool = false,

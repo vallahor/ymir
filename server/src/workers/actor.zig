@@ -956,6 +956,8 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         if (run.worktree and !retained and run.wt_path.len == 0) {
             entry.preparing = true;
             try out.add(.{ .prepare = index });
+            // The row shows the git work to its readers.
+            try out.add(.{ .persist = index });
             continue;
         }
         const session = actor.session_of(index);
@@ -979,6 +981,7 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         if (retained and !entry.retained_ready) {
             entry.preparing = true;
             try out.add(.{ .prepare = index });
+            try out.add(.{ .persist = index });
             continue;
         }
         entry.retained_ready = false;

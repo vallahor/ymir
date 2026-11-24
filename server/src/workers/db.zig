@@ -146,7 +146,7 @@ fn runs_read(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error![]Run {
 }
 
 /// The `kind` of the rows in project.db's `event` table.
-pub const EventKind = enum { limit, adopted, cleanup };
+pub const EventKind = enum { limit, adopted, cleanup, status };
 
 /// Writes one `event` row of run `run`.
 pub fn event_add(
@@ -165,6 +165,15 @@ pub fn event_add(
     try statement.bind_text(3, @tagName(kind));
     try statement.bind_text(4, text);
     _ = try statement.step();
+}
+
+/// Whether mail `id` went to `recipient`.
+pub fn mail_went_to(db: Db, id: i64, recipient: []const u8) Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM mail WHERE id = ?1 AND recipient = ?2");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_text(2, recipient);
+    return statement.step();
 }
 
 /// Keeps `answer` as the run's full last answer; the row must exist.

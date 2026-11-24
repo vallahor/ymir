@@ -766,6 +766,7 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
     assert(index < scheduler.actor.entries.items.len);
     const entry = &scheduler.actor.entries.items[index];
     if (entry.answer_unsaved) |answer| assert(answer.len <= ANSWER_KEPT_BYTES_MAX);
+    scheduler.status_refresh(index);
     db_module.run_put(
         scheduler.db,
         scheduler.gpa,
@@ -785,6 +786,43 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
     if (entry.answer_unsaved) |answer| scheduler.actor.gpa.free(answer);
     entry.answer_unsaved = null;
 }
+
+/// Sets the status of `index` from its row and the facts only the host has: its start's git
+/// work, a planned retry, a call to its parent. A change is saved with its time and recorded
+/// as a `status` event.
+fn status_refresh(scheduler: *Scheduler, index: u32) void {
+    const entry = &scheduler.actor.entries.items[index];
+    const run = &entry.run;
+    var facts: Status.Facts = .{ .preparing = entry.preparing, .retrying = run.retry_at != 0 };
+    if (run.state == .sleeping and run.wait_kind == .reply) {
+        const call = std.fmt.parseInt(i64, run.wait_arg, 10) catch 0;
+        if (call > 0) facts.asks_parent = db_module.mail_went_to(
+            scheduler.db,
+            call,
+            run.parent,
+        ) catch |err| asks: {
+            std.log.warn("workers: the call {d} of {s} was not read: {t}", .{ call, run.id, err });
+            break :asks false;
+        };
+    }
+    const status = Status.status_of(run, facts);
+    if (run.phase == status.phase and run.reason == status.reason) return;
+    const now = scheduler.clock.wall_ms();
+    run.phase = status.phase;
+    run.reason = status.reason;
+    run.phase_ms = now;
+    var buffer: [STATUS_EVENT_BYTES_MAX]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    // A text past the buffer is cut: the event is a note, the row keeps the status.
+    Status.write_text(&w, run, status) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    db_module.event_add(scheduler.db, now, run.id, .status, w.buffered()) catch |err| {
+        std.log.warn("workers: the status event of {s} was not written: {t}", .{ run.id, err });
+    };
+}
+
+const STATUS_EVENT_BYTES_MAX = 256;
 
 /// The plan progress of `run`'s end notice, in `arena`; empty: none, or planner.db does not
 /// read (the notice goes without it).
@@ -1615,6 +1653,55 @@ test "workers scheduler: a provider 429 ends the run with an error the parent se
         testing.allocator.free(rows);
     }
     try testing.expectEqualStrings("HTTP 429: usage limit reached", rows[0].@"error");
+}
+
+test "workers scheduler: the row keeps the host's status: a planned retry, a call to the parent" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .connection,
+        .@"error" = "connection reset",
+    } } } });
+    try testing.expect(s.actor.get(w).retry_at != 0);
+    _ = try s.start(try new_run("yw_p", "sup:s1", false));
+    const c = try s.start(try new_run("yw_c", "yw_p", false));
+    const call = try db_module.mail_send(rig.t.db, .{
+        .sender = "yw_c",
+        .recipient = "yw_p",
+        .text = "which file?",
+        .call = true,
+    }, 1_000);
+    var buffer: [20]u8 = undefined;
+    const arg = try std.mem.print(&buffer, "{d}", .{call});
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .wait = .{ .kind = .reply, .arg = arg } } } });
+    const rows = try db_module.run_load(rig.t.db, testing.allocator, false);
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    var seen: u32 = 0;
+    for (rows) |row| {
+        const read = Status.read(&row, .{}).status;
+        if (std.mem.eql(u8, row.id, "yw_w")) {
+            try testing.expectEqual(Status.Reason.retry_wait, read.reason);
+            try testing.expectEqual(Status.Phase.queued, read.phase);
+            seen += 1;
+        }
+        if (std.mem.eql(u8, row.id, "yw_c")) {
+            try testing.expectEqual(Status.Reason.needs_answer, read.reason);
+            try testing.expectEqual(Status.Phase.blocked, read.phase);
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(@as(u32, 2), seen);
+    var events = try rig.t.db.prepare("SELECT text FROM event WHERE run = 'yw_w' AND " ++
+        "kind = 'status' ORDER BY seq DESC LIMIT 1");
+    defer events.finalize();
+    try testing.expect(try events.step());
+    try testing.expectEqualStrings("queued: retry_wait (connection)", events.column_text(0));
 }
 
 test "workers scheduler: a turn end whose row writes fail still ends the run and tells the parent" {

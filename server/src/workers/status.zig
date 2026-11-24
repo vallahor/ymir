@@ -146,6 +146,39 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
     };
 }
 
+/// Whether a saved phase can belong to execution state `state`: a row that another writer
+/// changed keeps an old phase.
+pub fn fits(state: run_module.State, phase: Phase) bool {
+    return switch (state) {
+        .queued => phase == .queued,
+        .running => phase == .running,
+        .sleeping => phase == .idle or phase == .blocked,
+        .done => phase == .done or phase == .idle or phase == .blocked,
+        .failed, .died, .cancelled => phase == .failed or phase == .queued or phase == .blocked,
+    };
+}
+
+/// A reader's status of a run and when it began (ms).
+pub const Read = struct { status: Status, since: i64 };
+
+/// The status the host saved when it fits the run's state, else the one derived from the
+/// row and `facts`. Since: when it began; a row with no time: its end, start or creation.
+pub fn read(run: *const Run, facts: Facts) Read {
+    const saved: ?Status = if (run.phase) |phase|
+        (if (fits(run.state, phase)) .{ .phase = phase, .reason = run.reason } else null)
+    else
+        null;
+    const since = if (run.phase_ms > 0)
+        run.phase_ms
+    else if (run.ended_ms > 0)
+        run.ended_ms
+    else if (run.started_ms > 0)
+        run.started_ms
+    else
+        run.created_ms;
+    return .{ .status = saved orelse status_of(run, facts), .since = since };
+}
+
 /// Writes "phase: reason", then in parentheses what makes it precise: the limit, the cause,
 /// the provider retry, the nudge.
 pub fn write_text(
@@ -225,6 +258,24 @@ pub fn failed_reason(run: *const Run) Reason {
 }
 
 const testing = std.testing;
+
+test "workers status: a reader takes the saved status when it fits the run's state" {
+    const saved: Run = .{
+        .state = .failed,
+        .phase = .queued,
+        .reason = .retry_wait,
+        .phase_ms = 7,
+        .ended_ms = 5,
+    };
+    const fit = read(&saved, .{});
+    try testing.expectEqual(Reason.retry_wait, fit.status.reason);
+    try testing.expectEqual(@as(i64, 7), fit.since);
+    // A row another writer changed keeps an old phase: the reader derives its own.
+    const changed: Run = .{ .state = .running, .phase = .queued, .reason = .preparing };
+    try testing.expectEqual(Reason.working, read(&changed, .{}).status.reason);
+    const old: Run = .{ .state = .done, .ended_ms = 5, .started_ms = 3 };
+    try testing.expectEqual(@as(i64, 5), read(&old, .{}).since);
+}
 
 test "workers status: the status table" {
     const Row = struct { run: Run, facts: Facts = .{}, phase: Phase, reason: Reason };

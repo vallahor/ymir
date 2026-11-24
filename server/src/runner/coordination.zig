@@ -3210,7 +3210,9 @@ fn worker_text(
     const run = &found.run.?;
     // A wait does not end while the review of a done run holds its end notice.
     const end = run.state.terminal() and !(found.held and view == .wait);
-    const status = Status.status_of(run, .{});
+    // The host saved the status with the facts only it has: a retry, git work, a call.
+    const read = Status.read(run, .{});
+    const status = read.status;
     const next = Status.next(status.reason);
     const tree = try tree_usage(coordination.db, run.id);
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -3255,12 +3257,6 @@ fn worker_text(
         w.print("\n\nNo end after {d} s: you get a message when it ends.", .{wait_s}) catch
             return error.OutOfMemory;
     }
-    const since = if (run.ended_ms > 0)
-        run.ended_ms
-    else if (run.started_ms > 0)
-        run.started_ms
-    else
-        run.created_ms;
     const state: []const u8 = if (end)
         "ended"
     else if (view == .wait and notice.len == 0)
@@ -3273,7 +3269,7 @@ fn worker_text(
         .text = out.written(),
         .status = status,
         .next = next,
-        .since = since,
+        .since = read.since,
         .state = state,
         .ended = end,
     };
