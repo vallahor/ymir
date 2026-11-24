@@ -108,6 +108,7 @@ const RULES = [_]Rule{
     },
     .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
+    .{ .name = "grep", .has = "\\\\bfoo\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
     .{
         .name = "read",
         .has = "\"region\":6",
@@ -515,6 +516,7 @@ const Fake = struct {
 const Desk = struct {
     arena: Allocator,
     seen: []const u8 = "",
+    wait_timeout: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
         return .{ .context = desk, .call = call };
@@ -546,6 +548,10 @@ const Desk = struct {
                 .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
             };
         }
+        if (helper == .wait and desk.wait_timeout) return .{
+            .text = "No mail after 1 s.",
+            .details_json = "{\"outcome\":\"timeout\"}",
+        };
         if (helper == .worker_activity) return .{
             .text = "No running or sleeping workers.",
             .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
@@ -1043,6 +1049,19 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
             .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
                 "{\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bg" ++
                 "o\\\\b\"}\n",
+        },
+        .{
+            .source = "local r = refs('foo') return r.summary..' | '..json.encode(r)",
+            .text = "0 references of foo in 0 files (tree-sitter) | " ++
+                "{\"by_file\":[],\"files\":0,\"items\":[],\"partial\":false,\"skipped\":[]," ++
+                "\"source\":\"tree-sitter\",\"summary\":\"0 references of foo in 0 files (tree-sitter)\"," ++
+                "\"text\":\"refs of foo (tree-sitter, by name): 0 in 0 of 0 files\"}",
+            .calls = "grep {\"limit\":5000,\"path\":\".\",\"pattern\":\"\\\\bfoo\\\\b\"}\n",
+        },
+        .{
+            .source = "return select(2, pcall(refs, 5))",
+            .text = "refs{...}: give a table with fields name, path",
+            .calls = "",
         },
         // The summary: per file, most first; the source is tree-sitter with no language server.
         .{
@@ -1842,7 +1861,6 @@ test "codemode helpers: the coordination helpers bind through the interface pass
         "wait_workers",
         "done",
         "decide",
-        "decisions",
         "ask_user",
         "consult",
         "backlog",
@@ -2011,6 +2029,30 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
         try testing.expectEqualStrings(case.text, body);
         try testing.expectEqualStrings(case.seen, desk.seen);
     }
+}
+
+test "codemode helpers: an empty mail wait adds no effect row" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var desk: Desk = .{ .arena = arena, .wait_timeout = true };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var workspace: @import("trace.zig").Workspace = .{
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(pcall(tools.wait, {timeout = 1})) text(type(TOOL_CATALOG))",
+        .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
+    );
+    try testing.expectEqualStrings("true\ntable", result.text);
+    try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {

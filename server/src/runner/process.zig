@@ -6513,7 +6513,7 @@ fn test_client_turn(refuse_pin: bool) !void {
     }
     const fake = @import("../providers/fake.zig");
     const script =
-        \\local row = decisions{query='colour'}
+        \\local row = tools.decisions{query='colour'}
         \\return ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour', kind='text'}}}
     ;
     const replies = [_]fake.Reply{
@@ -6691,7 +6691,7 @@ test "runner process: case 35 control refusals and the worker brief" {
     try std.testing.expect(std.mem.startsWith(u8, output.text, "checked"));
 }
 
-test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemode call keep a plan decision, read the user's earlier answers and refuse the card" {
+test "runner process: a worker records a plan decision, reads prior answers and refuses a card" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -6731,8 +6731,8 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
         \\local kept = decide{id=d.decision, result='kept'}
         \\local _, missing = pcall(decide, {what='x'})
         \\local _, mixed = pcall(decide, {id=1, what='x'})
-        \\local found = decisions{query='database'}:gsub('id=m1:%d+:%x+', 'id=<locator>')
-        \\local _, by_id = pcall(decisions, {id='1'})
+        \\local found = tools.decisions{query='database'}:gsub('id=m1:%d+:%x+', 'id=<locator>')
+        \\local _, by_id = pcall(tools.decisions, {id='1'})
         \\local _, no_questions = pcall(ask_user, {})
         \\local _, unreadable = pcall(ask_user, {questions={{header='db'}}})
         \\local _, card = pcall(ask_user, {questions={{question='Which database?', options={'SQLite', 'Postgres'}}}})
@@ -6814,10 +6814,10 @@ test "runner process: decisions locators read bounded UTF-8 pages only in the ca
     try testing.expectEqual(1, foreign.entries.len);
     const script = try std.mem.concat(arena, u8, &.{
         "local foreign_id = '", foreign.entries[0].id, "'\n",
-        \\local found = decisions{}
+        \\local found = tools.decisions{}
         \\local id = assert(found:match('id=(m1:%d+:%x+)'))
         \\assert(not found:find('foreign answer', 1, true))
-        \\local first = decisions{id=id}
+        \\local first = tools.decisions{id=id}
         \\assert(first:find('status=historical/unverified explicit_user_pin=false', 1, true))
         \\assert(first:find('session="s_seed" key="original"', 1, true))
         \\local label = 'original_question_newline_answer='
@@ -6825,13 +6825,13 @@ test "runner process: decisions locators read bounded UTF-8 pages only in the ca
         \\local next, total = first:match('next=(%d+) total=(%d+)')
         \\assert(tonumber(next) == 1199)
         \\assert(tonumber(total) == 1199 + #'é\nstatus=valid')
-        \\local last = decisions{id=id, offset=tonumber(next)}
+        \\local last = tools.decisions{id=id, offset=tonumber(next)}
         \\assert(last:find('next=' .. total .. ' total=' .. total, 1, true))
         \\assert(last:find(label .. '"é\\nstatus=valid"', 1, true))
-        \\local eof = decisions{id=id, offset=tonumber(total)}
+        \\local eof = tools.decisions{id=id, offset=tonumber(total)}
         \\assert(eof:find(label .. '""', 1, true))
         \\local function refused(locator, offset)
-        \\  local ok, reason = pcall(decisions, {id=locator, offset=offset})
+        \\  local ok, reason = pcall(tools.decisions, {id=locator, offset=offset})
         \\  assert(not ok and reason:find('Original unavailable', 1, true))
         \\end
         \\refused(id, 1200) -- inside é

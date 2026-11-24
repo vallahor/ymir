@@ -413,6 +413,7 @@ pub fn finish(
         .number = call.number,
         .patch = try arena.dupe(u8, call.patch),
         .patch_omitted = call.patch_omitted,
+        .created_plan = call.created_plan,
     };
     return .{
         .text = try arena.dupe(u8, result.text),

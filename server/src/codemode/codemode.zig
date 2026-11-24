@@ -1364,7 +1364,15 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
         if (runner.trace) |*t| {
             t.inner -= 1;
             if (index) |i| {
-                t.entry_end(i, if (result) |out| entry_failed(ev, helper, out) else |_| true);
+                if (result) |out| {
+                    t.entry_end(i, entry_failed(ev, helper, out));
+                    // An empty mail wait returns nil and a message, but changes nothing.
+                    if (helper == .wait and out.len == 2 and out[0].kind == .nil) {
+                        t.hide_unchanged(i);
+                    }
+                } else |_| {
+                    t.entry_end(i, true);
+                }
             }
         }
     }
@@ -2146,6 +2154,7 @@ fn record_nested(
         .structured = call.structured,
         .number = call.number,
         .patch = patch,
+        .created_plan = result.created_plan,
     });
     return result;
 }
@@ -2198,6 +2207,7 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
         .number = call.number,
         .patch = try arena.dupe(u8, kept_patch),
         .patch_omitted = kept_patch.len < call.patch.len,
+        .created_plan = call.created_plan,
     });
 }
 

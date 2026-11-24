@@ -126,7 +126,6 @@ pub const COORDINATION = [_]Helper{
     .wait_workers,
     .done,
     .decide,
-    .decisions,
     .ask_user,
     .consult,
     .backlog,
@@ -2443,7 +2442,9 @@ fn refs_file_less(_: void, a: RefsFile, b: RefsFile) bool {
 /// word grep answers alone: the head and the source name grep, and every row is a use.
 fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try structure_args(c, lib.arg(args, 0));
+    const given = try wrapped(ev, lib.arg(args, 0), "name", null);
+    if (!is_table(ev, given)) return c.fail("refs{...}: give a table with fields name, path");
+    const t = try c.named(given);
     const name_value = try c.required(t, "name");
     if (name_value.kind != .string or name_value.n == 0) return c.fail(REFS_NAME_ERROR);
     const name = try text_of(ev, name_value);
