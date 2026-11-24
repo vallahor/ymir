@@ -1,0 +1,30 @@
+[{"messages":["PARITY-GO"],"policy":"\n<security_policy>\nThis session has a security policy: th
+ese rules hold for every route (direct calls, codemode scripts, helpers, MCP tools). A deny refu
+ses the call, and the refusal is final for that call: the same action in another form is refused
+ too. An ask waits for the user's approval on a card. Limit: this is the policy when the session
+ started; a change arrives as a notice.\ndeny file.write private.txt  (Private notes)\nask exec
+ touch *\n</security_policy>\n"},{"messages":["PARITY-GO","PARITY-POLICY","[ymir policy] The sec
+urity policy changed; this list replaces the one in the system prompt.\n<security_policy>\nThis
+ session has a security policy: these rules hold for every route (direct calls, codemode scripts
+, helpers, MCP tools). A deny refuses the call, and the refusal is final for that call: the same
+ action in another form is refused too. An ask waits for the user's approval on a card. Limit: t
+his is the policy when the session started; a change arrives as a notice.\ndeny exec printf *  (
+Use a read tool)\n</security_policy>\n"],"policy":"\n<security_policy>\nThis session has a secur
+ity policy: these rules hold for every route (direct calls, codemode scripts, helpers, MCP tools
+). A deny refuses the call, and the refusal is final for that call: the same action in another f
+orm is refused too. An ask waits for the user's approval on a card. Limit: this is the policy wh
+en the session started; a change arrives as a notice.\ndeny file.write private.txt  (Private not
+es)\nask exec touch *\n</security_policy>\n"},{"messages":["PARITY-GO","PARITY-POLICY","[ymir po
+licy] The security policy changed; this list replaces the one in the system prompt.\n<security_p
+olicy>\nThis session has a security policy: these rules hold for every route (direct calls, code
+mode scripts, helpers, MCP tools). A deny refuses the call, and the refusal is final for that ca
+ll: the same action in another form is refused too. An ask waits for the user's approval on a ca
+rd. Limit: this is the policy when the session started; a change arrives as a notice.\ndeny exec
+ printf *  (Use a read tool)\n</security_policy>\n","PARITY-CLEAR","[ymir policy] The security p
+olicy changed: no deny or ask rules apply now; the list in the system prompt no longer holds."],
+"policy":"\n<security_policy>\nThis session has a security policy: these rules hold for every ro
+ute (direct calls, codemode scripts, helpers, MCP tools). A deny refuses the call, and the refus
+al is final for that call: the same action in another form is refused too. An ask waits for the
+ user's approval on a card. Limit: this is the policy when the session started; a change arrives
+ as a notice.\ndeny file.write private.txt  (Private notes)\nask exec touch *\n</security_policy
+>\n"}]

@@ -4295,6 +4295,64 @@ test "agent core: a policy change sends one notice and keeps the prefix; a model
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bodies[3], notice));
 }
 
+// Three requests recorded by the loopback provider: first policy, replacement, clear.
+test "agent core: policy block and separate notices match the receiver capture" {
+    const Policy = @import("../policy/layers.zig").Policy;
+    const section = @import("../policy/section.zig");
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const configurations = [_][]const u8{
+        \\{"rules":[{"deny":"file.write private.txt","why":"Private notes"},
+        \\{"ask":"exec touch *"}]}
+        ,
+        \\{"rules":[{"deny":"exec printf *","why":"Use a read tool"}]}
+        ,
+        "{}",
+    };
+    const prompts = [_][]const u8{ "PARITY-GO", "PARITY-POLICY", "PARITY-CLEAR" };
+    const reply: fake.Reply = .{ .script = .{ .text = "Done." } };
+    const replies = [_]fake.Reply{ reply, reply, reply };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var events: std.Io.Writer.Allocating = .init(gpa);
+    defer events.deinit();
+    for (configurations, prompts) |config, text| {
+        var policy = try Policy.load(gpa, &.{config}, .{ .workspace = "/p", .project = "/p" });
+        defer policy.deinit();
+        h.native.set_policy_block(try section.text(arena, &policy, true));
+        try h.native.agent().prompt(.{ .text = text });
+        try pull(&h.native, &events, null);
+    }
+    try h.finish();
+    const Capture = struct { policy: []const u8, messages: []const []const u8 };
+    const fixture = @embedFile("testdata/chat_policy.json.txt");
+    const raw = try std.mem.replaceOwned(u8, arena, fixture, "\n", "");
+    const expected = try std.json.parseFromSliceLeaky([]const Capture, arena, raw, .{});
+    const Message = struct { role: enum { system, user, assistant }, content: []const u8 };
+    const Body = struct { messages: []const Message };
+    try testing.expectEqual(expected.len, h.server.bodies.items.len);
+    for (expected, h.server.bodies.items) |want, bytes| {
+        const body = try std.json.parseFromSliceLeaky(Body, arena, bytes, .{
+            .ignore_unknown_fields = true,
+        });
+        try testing.expectEqual(.system, body.messages[0].role);
+        const system = body.messages[0].content;
+        const at = std.mem.find(u8, system, section.OPEN) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(want.policy, system[at..]);
+        var index: usize = 0;
+        for (body.messages[1..]) |message| {
+            if (message.role != .user) continue;
+            try testing.expect(index < want.messages.len);
+            try testing.expectEqualStrings(want.messages[index], message.content);
+            index += 1;
+        }
+        try testing.expectEqual(want.messages.len, index);
+    }
+}
+
 test "agent core: a new agent after a policy change sends the block and no notice" {
     const replies = [_]fake.Reply{.{ .script = .{ .text = "a" } }};
     var h: Harness = undefined;

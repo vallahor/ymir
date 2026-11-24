@@ -966,14 +966,19 @@ pub fn call_tool(
 }
 
 pub const CONTEXT_BYTES_MAX = 64 * 1024;
+pub const ContextHook = descriptor_module.ContextHook;
 pub const FoldPhase = enum { before_fold, after_fold };
 
 /// Tests the published set under the same lock as the invocation.
 pub fn has_fold_hook(host: *Host, phase: FoldPhase) bool {
+    return host.has_context_hook(fold_hook(phase));
+}
+
+pub fn has_context_hook(host: *Host, hook: ContextHook) bool {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
     for (host.registry.entries) |entry| {
-        if (is_fold_hook(entry, phase)) return true;
+        if (is_context_hook(entry, hook)) return true;
     }
     return false;
 }
@@ -985,16 +990,31 @@ pub fn fold_context(
     phase: FoldPhase,
     snapshot: []const u8,
 ) Allocator.Error!Outcome {
+    return host.invoke_context(arena, fold_hook(phase), snapshot);
+}
+
+/// Invokes one kind of context hook in plugin ID order.
+pub fn invoke_context(
+    host: *Host,
+    arena: Allocator,
+    hook: ContextHook,
+    snapshot: []const u8,
+) Allocator.Error!Outcome {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
     var notes: std.ArrayList(u8) = .empty;
     var size: usize = 0;
-    const operation = switch (phase) {
+    const operation = switch (hook) {
+        .before_request => "context.before_request",
         .before_fold => "context.before_fold",
         .after_fold => "context.after_fold",
     };
+    const field = switch (hook) {
+        .before_request => "append_system",
+        .before_fold, .after_fold => "note",
+    };
     for (host.registry.entries) |entry| {
-        if (!is_fold_hook(entry, phase)) continue;
+        if (!is_context_hook(entry, hook)) continue;
         const outcome = try host.call(arena, entry.plugin, operation, snapshot);
         if (outcome.is_error) return outcome;
         const result = std.json.parseFromSliceLeaky(std.json.Value, arena, outcome.text, .{}) catch |err|
@@ -1002,10 +1022,10 @@ pub fn fold_context(
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .is_error = true, .text = "invalid plugin context JSON" },
             };
-        const note = if (result == .object) result.object.get("note") else null;
+        const note = if (result == .object) result.object.get(field) else null;
         if (note == null or note.? != .string) return .{
             .is_error = true,
-            .text = try arena.print("plugin context {t} requires note", .{phase}),
+            .text = try arena.print("plugin context {t} requires {s}", .{ hook, field }),
         };
         const text = note.?.string;
         size += text.len + 2;
@@ -1020,12 +1040,14 @@ pub fn fold_context(
     return .{ .is_error = false, .text = notes.items };
 }
 
-fn is_fold_hook(entry: Registry.Entry, phase: FoldPhase) bool {
-    if (entry.descriptor != .context) return false;
-    const hook = entry.descriptor.context.hook;
+fn is_context_hook(entry: Registry.Entry, hook: ContextHook) bool {
+    return entry.descriptor == .context and entry.descriptor.context.hook == hook;
+}
+
+fn fold_hook(phase: FoldPhase) ContextHook {
     return switch (phase) {
-        .before_fold => hook == .before_fold,
-        .after_fold => hook == .after_fold,
+        .before_fold => .before_fold,
+        .after_fold => .after_fold,
     };
 }
 

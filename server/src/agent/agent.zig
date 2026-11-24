@@ -28,6 +28,7 @@ const adapter = @import("../providers/adapter.zig");
 pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
 const protocol = @import("../wire/protocol.zig");
+const codec = @import("../wire/codec.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const Clock = @import("../clock.zig").Clock;
@@ -1020,7 +1021,7 @@ fn policy_notice(native: *Native, arena: Allocator) TurnError!void {
     native.policy_known.clearRetainingCapacity();
     try native.policy_known.appendSlice(native.gpa, now);
     try native.save(false);
-    try native.append_user_text(change);
+    try native.history.append_text(.user, change);
     // The stored notice comes back with the history; a reopened agent knows the block in
     // force from its first request, so the notice is never sent twice.
     try native.save(true);
@@ -1994,7 +1995,17 @@ fn request_answer(
     native.capture_row.store(native.last_row, .release);
     try native.policy_notice(arena);
     try native.tooling_notice(arena, pin);
-    const sent = try native.request_of(arena, pin, reminder);
+    var sent = try native.request_of(arena, pin, reminder);
+    const extra = try native.request_context(arena, &sent);
+    if (extra.is_error) {
+        call.set_error(extra.text);
+        try native.push_text(.failure, extra.text);
+        native.wake.call();
+        return .ended;
+    }
+    if (extra.text.len > 0) {
+        sent.system.tail = try std.mem.concat(arena, u8, &.{ sent.system.tail, "\n\n", extra.text });
+    }
     const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
     call.prepare_end_ns = native.clock.monotonic_ns();
@@ -2485,10 +2496,56 @@ fn fold_hook(
     return host.fold_context(arena, phase, input);
 }
 
+fn request_context(
+    native: *Native,
+    arena: Allocator,
+    sent: *const types.Request,
+) Allocator.Error!@import("../plugin/invoke.zig").Outcome {
+    const empty: @import("../plugin/invoke.zig").Outcome = .{ .is_error = false, .text = "" };
+    const host = native.fold_plugins orelse return empty;
+    if (!host.has_context_hook(.before_request)) return empty;
+    var out: Writer.Allocating = .init(arena);
+    native.write_request_context(arena, &out.writer, sent) catch return error.OutOfMemory;
+    return host.invoke_context(arena, .before_request, out.written());
+}
+
+fn write_request_context(
+    native: *Native,
+    arena: Allocator,
+    w: *Writer,
+    sent: *const types.Request,
+) (Allocator.Error || Writer.Error)!void {
+    const model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, native.config.model });
+    try w.writeAll("{\"hook\":\"before_request\",\"model\":");
+    try codec.write_string(w, model);
+    try w.writeAll(",\"system\":\"");
+    try codec.write_string_inner(w, sent.system.head);
+    try codec.write_string_inner(w, sent.system.tail);
+    try w.writeAll("\",\"messages\":[");
+    var first = true;
+    for (sent.messages, 0..) |message, index| {
+        const rows = try transcript.rows_of(arena, message, calls_before(sent.messages, index), .{}, 0);
+        for (rows) |row| {
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.writeAll(row);
+        }
+    }
+    try w.print("],\"message_count\":{d},\"fold_count\":{d}}}", .{ sent.messages.len, native.folds });
+}
+
 // Tool batches
+
+fn call_route(native: *const Native, name: []const u8) []const u8 {
+    if (native.pin) |*pin| for (pin.tools) |tool| {
+        if (tool.route_name.len > 0 and std.mem.eql(u8, tool.name, name)) return tool.route_name;
+    };
+    return name;
+}
 
 const Slot = struct {
     call: tools_module.Call,
+    route_name: ?[]const u8 = null,
     lane: tools_module.Lane = .read,
     result: tools_module.Result = .{ .text = History.NOT_STARTED, .is_error = true },
     allowed: bool = false,
@@ -2548,6 +2605,7 @@ fn run_batch(native: *Native) TurnError!bool {
             .lane = if (rewind_module.name_of(call.name) != null) .read else if (catalog.kind_of(
                 call.name,
             )) |kind| native.tools.lane(kind) else .bash,
+            .route_name = native.call_route(call.name),
             .first = count_calls == 0,
             .arena = .init(native.gpa),
         };
@@ -3035,7 +3093,7 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
     }
     switch (native.gate.check(.{
         .id = slot.call.id,
-        .name = slot.call.name,
+        .name = slot.route_name orelse slot.call.name,
         .args = slot.call.args_json,
         .stop = &native.stop,
     })) {
@@ -3116,6 +3174,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
     if (!streamed) try shown;
     if (streamed or try native.admit(slot)) {
         var call = slot.call;
+        call.name = slot.route_name orelse call.name;
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
@@ -3173,6 +3232,7 @@ fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void 
 
 fn run_read(native: *Native, slot: *Slot) void {
     var call = slot.call;
+    call.name = slot.route_name orelse call.name;
     var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
     call.observer = script_calls.observer();
     slot.result = native.run_tool(slot.arena.allocator(), call);

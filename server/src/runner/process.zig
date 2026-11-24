@@ -5963,8 +5963,19 @@ fn seed_consult_test_history(arena: std.mem.Allocator, target: sqlite.Db) !void 
     try target.commit();
 }
 
-// A crash that the scheduler can restart gives the next provider call the recovery notice.
 test "runner process: the next provider request gets the crash resume text" {
+    try expect_worker_resume_request(.crash, "You were interrupted (your process stopped). " ++
+        "Go on with the task from where you were; do not redo finished steps.");
+}
+
+test "runner process: the next provider request gets the report nudge" {
+    try expect_worker_resume_request(.report, "[ymir report] Your turn ended without report{}. " ++
+        "Call report{status, summary, checks} in codemode now (status \"pass\", \"issues\" or " ++
+        "\"blocked\"; a pass needs its checks with their exits, unless the run changed no " ++
+        "files). Do not redo the work. Then end your turn with a short final answer.");
+}
+
+fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const u8) !void {
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
@@ -5982,10 +5993,16 @@ test "runner process: the next provider request gets the crash resume text" {
     var effects: Actor.Effects = .{};
     var run_row: WorkerRun = .{};
     try run_row.set(arena, "id", "yw_1");
-    try run_row.set(arena, "task", "first brief");
+    try run_row.set(arena, "task", switch (kind) {
+        .crash => "first brief",
+        .report => "Inspect the file and use report{}.",
+    });
     try actor.receive(.{ .admit = run_row }, 1_000, &effects);
     effects = .{};
-    try actor.receive(.{ .exited = .{ .run = 0, .code = 7 } }, 1_001, &effects);
+    try actor.receive(switch (kind) {
+        .crash => .{ .exited = .{ .run = 0, .code = 7 } },
+        .report => .{ .turn_ended = .{ .run = 0, .end = .{ .done = "Done." } } },
+    }, 1_001, &effects);
     const resume_prompt = try worker_prompt(arena, root, actor.get(0).*);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
@@ -6028,11 +6045,7 @@ test "runner process: the next provider request gets the crash resume text" {
     const request = try codec.decode(Request, arena, provider.bodies.items[0], null);
     const message = request.messages[request.messages.len - 1];
     try testing.expectEqualStrings("user", message.role);
-    try testing.expectEqualStrings(
-        "You were interrupted (your process stopped). " ++
-            "Go on with the task from where you were; do not redo finished steps.",
-        message.content,
-    );
+    try testing.expectEqualStrings(expected, message.content);
 }
 
 test "runner process: first request gets receiver git; resumed request gets the interrupted command and its output" {
@@ -6525,6 +6538,15 @@ const CoordinationRig = struct {
     }
 
     fn run_scripts(rig: *CoordinationRig, scripts: []const []const u8, output: []Output) !void {
+        try rig.run_scripts_capture(scripts, output, null);
+    }
+
+    fn run_scripts_capture(
+        rig: *CoordinationRig,
+        scripts: []const []const u8,
+        output: []Output,
+        bodies: ?*[]const []const u8,
+    ) !void {
         const testing = std.testing;
         std.debug.assert(scripts.len == output.len);
         const io = testing.io;
@@ -6556,9 +6578,22 @@ const CoordinationRig = struct {
             .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
             .spill_run = 1,
             .guard = .{ .kind = .passthrough, .available = false },
-            .bash = rig.bash,
+            // A captured request lists bash as the model sees it; the shell test runs it.
+            .bash = if (rig.bash.len > 0) rig.bash else if (bodies != null) "/bin/bash" else "",
         });
         defer session_tools.deinit(gpa, io);
+        var checks = checks_config.Config{};
+        if (bodies != null) {
+            // This fixture executes only stock commands in its private tree.
+            session_tools.sandbox.on_now = false;
+            const path = try std.fs.path.join(arena, &.{ rig.root, ".ymir", "checks.json" });
+            const check_files = try arena.dupe([]const u8, &.{path});
+            checks = (try checks_config.load(arena, io, check_files)).config;
+            checks.io = io;
+            checks.files = check_files;
+            checks.launch = rig.root;
+            session_tools.harness.checks = checks;
+        }
         var mcp_set: mcp.tools.Set = try .build(arena, session_tools.tools(), &.{});
         var session_catalog: SessionCatalog = undefined;
         try session_catalog.start(.{
@@ -6576,6 +6611,7 @@ const CoordinationRig = struct {
             .profile = null,
             .session = rig.session_id,
             .coordination = &rig.coordination,
+            .checks = checks,
         });
         defer session_catalog.deinit();
 
@@ -6642,8 +6678,60 @@ const CoordinationRig = struct {
             }
         }
         if (ended != output.len) return error.NoToolEnd;
+        if (bodies) |capture| {
+            const copies = try arena.alloc([]const u8, provider.bodies.items.len);
+            for (copies, provider.bodies.items) |*copy, body| copy.* = try arena.dupe(u8, body);
+            capture.* = copies;
+        }
     }
 };
+
+// Match only the guide suffix of the tool message in the loopback provider request.
+test "runner process: guide bytes match the receiver captures" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const Case = struct { code: []const u8, guide: []const u8, checks: []const u8 };
+    const fixture = @embedFile("testdata/model_request/chat_guide.json.txt");
+    const raw = try std.mem.replaceOwned(u8, arena, fixture, "\n", "");
+    const cases = try std.json.parseFromSliceLeaky([]const Case, arena, raw, .{});
+    const Message = struct {
+        role: enum { system, user, assistant, tool },
+        content: ?[]const u8 = null,
+    };
+    const Body = struct { messages: []const Message };
+    for (cases) |case| {
+        var rig: CoordinationRig = undefined;
+        try rig.init(.{ .id = "s_guide", .agent = .worker });
+        defer rig.deinit();
+        rig.coordination.coordinator.caller.role = .main;
+        if (case.checks.len > 0) try rig.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "root/.ymir/checks.json",
+            .data = case.checks,
+        });
+        var results: [1]CoordinationRig.Output = undefined;
+        var bodies: []const []const u8 = undefined;
+        try rig.run_scripts_capture(&.{case.code}, &results, &bodies);
+        try testing.expectEqual(2, bodies.len);
+        const body = try std.json.parseFromSliceLeaky(Body, arena, bodies[1], .{
+            .ignore_unknown_fields = true,
+        });
+        const message = body.messages[body.messages.len - 1];
+        try testing.expectEqual(.tool, message.role);
+        const result = message.content orelse return error.TestUnexpectedResult;
+        const marker = "\n[ymir guide]";
+        const at = std.mem.find(u8, result, marker) orelse {
+            std.debug.print("guide missing for {s}:\n{s}\n", .{ case.code, result });
+            return error.TestUnexpectedResult;
+        };
+        if (!std.mem.eql(u8, case.guide, result[at + 1 ..])) {
+            std.debug.print("guide differs for {s}:\n{s}\n", .{ case.code, result[0..at] });
+        }
+        try testing.expectEqualStrings(case.guide, result[at + 1 ..]);
+    }
+}
 
 test "runner process: store and load share values across scripts in only one session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -8695,7 +8783,49 @@ test "bench request: all instructions and tools equal the capture" {
     try expect_bench_request(.all, @embedFile("testdata/model_request/all.json.txt"));
 }
 
+test "bench request: all chat bytes after instruction and skill discovery" {
+    const capture = @embedFile("testdata/model_request/chat_all.json.txt");
+    try expect_model_request(.all, .chat, capture, .none);
+}
+
+test "bench request: codemode chat bytes after instruction and skill discovery" {
+    const capture = @embedFile("testdata/model_request/chat_codemode.json.txt");
+    try expect_model_request(.codemode, .chat, capture, .none);
+}
+
+test "bench request: chat bytes with a plugin system contribution" {
+    const capture = @embedFile("testdata/model_request/chat_context.json.txt");
+    try expect_model_request(.all, .chat, capture, .context);
+}
+
+test "bench request: chat bytes with a plugin tool" {
+    const capture = @embedFile("testdata/model_request/chat_plugin.json.txt");
+    try expect_model_request(.all, .chat, capture, .tool);
+}
+
+test "bench request: chat bytes with a discovered MCP tool" {
+    const capture = @embedFile("testdata/model_request/chat_mcp.json.txt");
+    try expect_model_request(.all, .chat, capture, .mcp_tool);
+}
+
+test "bench request: chat bytes on a worker's first request" {
+    const capture = @embedFile("testdata/model_request/chat_worker.json.txt");
+    try expect_model_request(.all, .chat, capture, .worker);
+}
+
+const RequestExtension = enum { none, context, tool, mcp_tool, worker };
+const REQUEST_WORKER = "yw_0000000000000001";
+
 fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
+    try expect_model_request(mode, .responses, capture, .none);
+}
+
+fn expect_model_request(
+    mode: tools_module.Mode,
+    wire: descriptor_module.Wire,
+    capture: []const u8,
+    extension: RequestExtension,
+) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
@@ -8716,8 +8846,17 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .sub_path = "repo/main.lua",
         .data = "local function twice(n) return n + n end\nreturn twice(2)\n",
     });
-    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = if (wire == .chat) try std.fs.path.join(arena, &.{ base, "h" }) else base;
+    if (wire == .chat) try write_chat_request_tree(tmp.dir, io);
     const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const worker = extension == .worker;
+    const launch = if (worker)
+        try request_worker_checkout(arena, io, home, root)
+    else if (wire == .chat)
+        try std.fs.path.join(arena, &.{ root, "src" })
+    else
+        root;
     const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
     const store_path = try std.fs.path.join(arena, &.{ state, trust.STORE_FILE });
     const checks = try std.fs.path.join(arena, &.{ state, "checks.json" });
@@ -8729,13 +8868,15 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     const before = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(!before.trusted);
     const denied = try tree_loads(arena, io, checks, root, root, home, before);
-    try testing.expectEqual(1, denied.instructions.len);
+    try testing.expectEqual(if (wire == .chat) @as(usize, 2) else 1, denied.instructions.len);
     // The explicit grant that the private bench launcher records with --trust.
     _ = try trust.trust(arena, io, store_path, root, 1);
     const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(answer.trusted);
-    const loads = try tree_loads(arena, io, checks, root, root, home, answer);
-    try testing.expectEqual(2, loads.instructions.len);
+    const loads = try tree_loads(arena, io, checks, root, launch, home, answer);
+    const instruction_count: usize = if (worker) 3 else if (wire == .chat) 4 else 2;
+    try testing.expectEqual(instruction_count, loads.instructions.len);
+    const discovered = try skill_catalog.discover(arena, io, launch, home);
 
     var clock: SystemClock = .init(io);
     var stack = settings_layers.empty_stack();
@@ -8766,7 +8907,28 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .bash = "/bin/bash",
     });
     defer harness.deinit(gpa, io);
-    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), &.{});
+    const with_plugin = extension == .context or extension == .tool;
+    var host: ?plugin.Host = if (with_plugin) try .init(gpa, io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .root = root,
+    }) else null;
+    defer if (host) |*active| active.deinit();
+    if (host) |*active| try setup_request_plugin(arena, io, tmp.dir, base, active, extension);
+
+    var servers: mcp.Servers = undefined;
+    const with_mcp = extension == .mcp_tool;
+    const fake_mcp = @import("test_options").fake_mcp;
+    var stop: std.atomic.Value(bool) = .init(false);
+    if (with_mcp) try servers.start(gpa, io, clock.clock(), &.{.{
+        .id = "notes",
+        .transport = .stdio,
+        .argv = &.{ fake_mcp, "serve" },
+    }}, null, .{ .timeout_ms = 2_000 }, 5_000, &stop);
+    defer if (with_mcp) servers.deinit();
+    if (with_mcp) try testing.expect(servers.failure() == null);
+    const listed = if (with_mcp) try servers.listed(arena) else &.{};
+    var mcp_set: mcp.tools.Set = try .build(arena, harness.tools(), listed);
     var catalog: SessionCatalog = undefined;
     try catalog.start(.{
         .gpa = gpa,
@@ -8782,18 +8944,25 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .guard = guard,
         .profile = null,
         .session = "s_request",
+        .plugins = if (host) |*active| active else null,
     });
     defer catalog.deinit();
-    const code_tooling = try catalog.tooling_block(arena, root);
-    try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
+    const code_tooling = try catalog.tooling_block(arena, launch);
+    try catalog.describe(.{
+        .form = if (worker) .worker else .main,
+        .tools_only = tools_mode == .codemode,
+    });
 
     const fake = @import("../providers/fake.zig");
     const response = "event: response.output_text.delta\ndata: " ++
         "{\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n" ++
         "event: response.completed\ndata: " ++
         "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-    const replies: []const fake.Reply = &.{.{ .recorded = response }};
-    var provider = try fake.Server.init(io, 0, replies);
+    const reply: fake.Reply = if (wire == .chat)
+        .{ .script = .{ .text = "Done." } }
+    else
+        .{ .recorded = response };
+    var provider = try fake.Server.init(io, 0, &.{reply});
     defer provider.deinit(io, gpa);
     var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
@@ -8802,32 +8971,47 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
         .id = "fixture",
         .base_url = provider.url(&url),
         .auth = .bearer,
-        .wire = .responses,
+        .wire = wire,
     };
     {
         var native: Native = .init(gpa, io, clock.clock(), .{
             .descriptor = &descriptor,
             .credential = .{ .secret = "fixture-only" },
             .model = "m",
-            .session = "s_request",
+            .session = if (worker) REQUEST_WORKER else "s_request",
+            .head = if (worker) prompt.head_of(.worker, outcome_pieces.DEFAULT) else prompt.HEAD_MAIN,
             .parts = .{
-                .cwd = root,
-                .project_root = root,
+                .cwd = launch,
+                .project_root = if (worker) launch else root,
                 .date = "2026-11-24",
                 .instructions = loads.instructions,
+                .skills = try skill_catalog.prompt(arena, discovered),
             },
             .keepwarm = false,
             .tools_mode = tools_mode,
         });
         defer native.deinit();
         native.tools = catalog.tools();
+        native.fold_plugins = if (host) |*active| active else null;
         try native.set_tooling_block(code_tooling);
         const agent = native.agent();
-        try agent.prompt(.{ .text = "Reply with Done." });
+        if (worker) {
+            const row: WorkerRun = .{ .id = REQUEST_WORKER, .task = "Inspect the fixture file." };
+            const brief = try worker_prompt(arena, root, row);
+            const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
+            const notice = try worker_start_notice(arena, brief, row, &catalog.codemode, null, git);
+            try agent.send_notice(.{ .text = notice, .literal = true });
+            try agent.prompt(.{ .text = brief });
+        } else {
+            try agent.prompt(.{ .text = if (wire == .chat) "PARITY-GO" else "Reply with Done." });
+        }
         for (0..5000) |_| {
             switch (agent.next() orelse return error.TestUnexpectedResult) {
                 .done => break,
-                .failure => return error.TestUnexpectedResult,
+                .failure => |failure| {
+                    std.debug.print("request fixture failed: {s}\n", .{failure.text});
+                    return error.TestUnexpectedResult;
+                },
                 .pending => try io.sleep(.fromMilliseconds(1), .awake),
                 else => {},
             }
@@ -8837,13 +9021,133 @@ fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
     try testing.expectEqual(1, provider.bodies.items.len);
     const actual = provider.bodies.items[0];
     const unwrapped = try std.mem.replaceOwned(u8, arena, capture, "\n", "");
-    const expected = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", home);
+    const paths_restored = try std.mem.replaceOwned(u8, arena, unwrapped, "@FIXTURE@", base);
+    const expected = if (worker)
+        try std.mem.replaceOwned(u8, arena, paths_restored, "@WORKER@", REQUEST_WORKER)
+    else
+        paths_restored;
+    if (wire == .chat) return testing.expectEqualStrings(expected, actual);
     const Body = struct { instructions: []const u8 };
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const want = try std.json.parseFromSliceLeaky(Body, arena, expected, options);
     const got = try std.json.parseFromSliceLeaky(Body, arena, actual, options);
     try testing.expectEqualStrings(want.instructions, got.instructions);
     try testing.expectEqualStrings(try request_tools(expected), try request_tools(actual));
+}
+
+fn setup_request_plugin(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    base: []const u8,
+    host: *plugin.Host,
+    extension: RequestExtension,
+) !void {
+    try dir.createDirPath(io, "source");
+    try dir.writeFile(io, .{ .sub_path = "source/plugin.json", .data =
+        \\{"id":"probe","version":"1","contract":1,"experimental":true,
+        \\"runtime":"lua","entry":"plugin.lua","roles":"server"}
+    });
+    const tool =
+        \\return function(operation)
+        \\  assert(operation == "register")
+        \\  return ymir.json.encode(ymir.json.array({{
+        \\    kind = "tool", id = "read_note", description = "Read a note.",
+        \\    input_schema = '{"type":"object","properties":{}}'
+        \\  }}))
+        \\end
+    ;
+    const context =
+        \\return function(operation, input)
+        \\  if operation == "register" then return '[{"kind":"context","id":"before_request"}]' end
+        \\  assert(operation == "context.before_request")
+        \\  local req = ymir.json.decode(input)
+        \\  assert(req.hook == 'before_request' and req.model == 'fixture/m')
+        \\  assert(req.message_count == 1 and req.fold_count == 0)
+        \\  assert(#req.system > 1000 and req.messages[1].content[1].text == 'PARITY-GO')
+        \\  return ymir.json.encode({append_system = "\nFixture context.\n"})
+        \\end
+    ;
+    try dir.writeFile(io, .{
+        .sub_path = "source/plugin.lua",
+        .data = switch (extension) {
+            .none, .mcp_tool, .worker => unreachable,
+            .context => context,
+            .tool => tool,
+        },
+    });
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
+    try host.set(arena, "probe", .trust, null);
+    try host.set(arena, "probe", .enable, null);
+    try host.reload(arena, null);
+}
+
+const WriteRequestTreeError = std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError;
+
+fn write_chat_request_tree(dir: std.Io.Dir, io: std.Io) WriteRequestTreeError!void {
+    try dir.createDirPath(io, "h/.ymir");
+    try dir.createDirPath(io, "h/repo/.git");
+    try dir.createDirPath(io, "h/repo/src");
+    try dir.createDirPath(io, "h/repo/.agents/skills/probe");
+    try dir.writeFile(io, .{ .sub_path = "h/.ymir/AGENTS.md", .data = "User rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/CLAUDE.md", .data = "Parent rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/AGENTS.md", .data = "Project rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/CLAUDE.md", .data = "Shadowed rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/src/AGENTS.md", .data = "Project rule.\n" });
+    try dir.writeFile(io, .{ .sub_path = "h/repo/src/main.lua", .data = "return 1\n" });
+    try dir.writeFile(io, .{
+        .sub_path = "h/repo/.agents/skills/probe/SKILL.md",
+        .data = "---\nname: probe\ndescription: Check one file.\n---\nCheck the file once.\n",
+    });
+}
+
+/// Use the capture's commit metadata so the checked-out head has the same object name.
+fn request_worker_checkout(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    home: []const u8,
+    root: []const u8,
+) ![]const u8 {
+    const checkout = try std.fs.path.join(
+        arena,
+        &.{ root, ".ymir", "local", "worktrees", REQUEST_WORKER },
+    );
+    const commands: []const []const []const u8 = &.{
+        &.{ "init", "-q", "--template=", "-b", "main" },
+        &.{ "add", "-A" },
+        &.{ "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "Set up the fixture" },
+        &.{ "worktree", "add", "-q", "-b", "ymir/" ++ REQUEST_WORKER, checkout, "HEAD" },
+    };
+    const prefix = &.{
+        "/usr/bin/env",
+        "-i",
+        "PATH=/usr/bin:/bin",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_DATE=1795489699 -0300",
+        "GIT_COMMITTER_DATE=1795489699 -0300",
+        try arena.print("HOME={s}", .{home}),
+        try arena.print("TMPDIR={s}", .{home}),
+        try arena.print("YMIR_STATE_DIR={s}", .{home}),
+        "git",
+        "-C",
+        root,
+    };
+    for (commands) |command| {
+        const result = try std.process.run(arena, io, .{
+            .argv = try std.mem.concat(arena, []const u8, &.{ prefix, command }),
+            .stdout_limit = .limited(4096),
+            .stderr_limit = .limited(4096),
+            .timeout = .{ .deadline = .fromNow(io, .{
+                .raw = .fromSeconds(10),
+                .clock = .awake,
+            }) },
+        });
+        if (!result.term.success()) {
+            std.debug.print("fixture git: {s}{s}\n", .{ result.stdout, result.stderr });
+            return error.TestUnexpectedResult;
+        }
+    }
+    return checkout;
 }
 
 fn request_tools(body: []const u8) error{MissingTools}![]const u8 {

@@ -63,6 +63,8 @@ pub const Op = struct {
     failed: bool = false,
     /// A runner the project declares: its pass can cover the changed files.
     declared: bool = false,
+    /// A finished gate verifies the whole change.
+    gate: bool = false,
     /// A compile or type check: its pass is not the done check unless it is the done call.
     compile: bool = false,
     /// The verification's identity: its name and arguments.
@@ -249,7 +251,8 @@ pub const State = struct {
                 state.signal = if (op.compile) .compile_pass else .none;
                 const cleared = eql(state.fail_key, op.key);
                 if (cleared) try state.set(&state.fail_key, "");
-                const covered = state.declared and op.declared and state.covers(op.scope);
+                const covered = op.gate or (state.declared and op.declared and
+                    state.covers(op.scope));
                 if (covered) state.all_verified = true;
                 // A wider pass after done stays done.
                 if (state.phase == .done) return;
@@ -475,6 +478,7 @@ pub fn op_of(
                 .kind = .verify,
                 .failed = failed,
                 .declared = true,
+                .gate = true,
                 .key = "gate",
                 .text = args_json,
                 .shell = true,

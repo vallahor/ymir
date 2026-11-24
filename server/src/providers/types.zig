@@ -94,6 +94,8 @@ pub const ToolSchema = struct {
     schema: []const u8,
     /// The tool may go strict where the wire supports it and the schema allows it.
     strict: bool = false,
+    /// Local dispatch identity when the offered name is an alias. Never sent on the wire.
+    route_name: []const u8 = "",
 };
 
 /// The system text in two parts: the head is the same in every session (the cache
