@@ -231,10 +231,10 @@ test "syntax finder: JavaScript and TypeScript outlines use the built-in parsers
     try testing.expectEqual(1, js_defs.len);
     try testing.expectEqualStrings("jsName", js_defs[0].name);
     try testing.expectEqual(.function, js_defs[0].kind);
-    try testing.expectEqual(2, ts_defs.len);
+    // The outline query lists the interface, not its property signatures.
+    try testing.expectEqual(1, ts_defs.len);
     try testing.expectEqualStrings("TsName", ts_defs[0].name);
     try testing.expectEqual(.interface, ts_defs[0].kind);
-    try testing.expectEqualStrings("value", ts_defs[1].name);
 }
 
 test "syntax finder: Markdown sections come from the built-in grammar; bash has no outline" {
