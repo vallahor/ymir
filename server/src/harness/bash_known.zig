@@ -1550,6 +1550,10 @@ test "bash known: a project runner names tests{} with its packages" {
     try testing.expectStringStartsWith(b, "[tests · test.sh] FAIL 2 of 3 tests\n");
     try expect_contains(b, "opens the top frame; tests{packages={\"m\"}} gives every frame, " ++
         "the test body and the last commit.");
+    // A known test command that is not the runner: the hint names tests{} and the runner.
+    b = try fixture.block("odin test src/m", "", ODIN_TEST_OUT, 1);
+    try testing.expectStringEndsWith(b, "opens the top frame; tests{} runs the project's runner " ++
+        "and gives every frame, the test body and the last commit.\n");
     // Many packages through tail (exit 0): m printed its Finished line, so its error lines are
     // its tests' log; n has none, so its error is a compile error and keeps the block.
     const m_fail = "FAIL m (2s)\n" ++
