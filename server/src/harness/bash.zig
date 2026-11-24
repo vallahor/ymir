@@ -43,7 +43,10 @@ pub const Presentation = enum { direct, script, user };
 pub const USER_CUT = "[truncated]";
 
 /// What a call's details hold.
+const status = @import("status.zig");
+
 pub const DetailsWant = struct {
+    status: ?status.Observer = null,
     /// The details JSON; false: none.
     structured: bool,
     /// The details also keep `output`, the command's output with no trailer: a codemode
@@ -981,8 +984,21 @@ pub fn run(
         null
     else
         try ChangedFiles.git_root(arena, changed.io, shells.root);
+    var call: status.Call = if (background) .{} else try .open(
+        arena,
+        shells.io,
+        shells.status_owner,
+    );
+    defer call.close(shells.io);
+    const export_line = if (call.path.len != 0) try arena.print(
+        "export YMIR_TOOL_STATUS='{s}'; ",
+        .{
+            try std.mem.replaceOwned(u8, arena, call.path, "'", "'\\''"),
+        },
+    ) else "";
     const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
+        .status_export = export_line,
         .command = command,
         // A foreground command's limit is `wait_foreground`'s: it reads the stack first.
         .timeout_ns = @intFromFloat(job_limit_s * std.time.ns_per_s),
@@ -1005,7 +1021,16 @@ pub fn run(
         error.BadCommand => files.fail(arena, "the command has a NUL byte", .{}),
     };
     if (background) return job_started(arena, shells, id, job_limit_s, structured, stop);
-    const stack = try wait_foreground(arena, shells, id, stop, limit, changed.io) orelse
+    const stack = try wait_foreground(
+        arena,
+        shells,
+        id,
+        stop,
+        limit,
+        changed.io,
+        &call,
+        want.status,
+    ) orelse
         return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
     const notice = if (lines) |model|
@@ -1043,8 +1068,10 @@ fn wait_foreground(
     stop: *const std.atomic.Value(bool),
     limit: Limit,
     io: std.Io,
+    call: *status.Call,
+    observer: ?status.Observer,
 ) error{OutOfMemory}!?[]const u8 {
-    if (shells.wait(id, stop, limit.ns(), true)) return "";
+    if (shells.wait_status(id, stop, limit.ns(), true, call, observer)) return "";
     var stack: []const u8 = "";
     // A stop asked an interrupt already: the command ends by it, with no stack.
     if (!stop.load(.acquire)) {

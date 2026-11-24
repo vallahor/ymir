@@ -37,6 +37,7 @@ const fd_module = @import("../loop/fd.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const status = @import("status.zig");
 const home_secrets = @import("../platform/secrets.zig");
 
 gpa: std.mem.Allocator,
@@ -48,6 +49,7 @@ profiles: []const ?Profile,
 /// once) and outlives this thread.
 proxy: ?*Proxy,
 root: []const u8,
+status_owner: []const u8,
 /// Read by the process thread only; `set_env` hands a new one through `env_next`.
 env: []const []const u8,
 /// The environment of the next shells, set under `mutex`; null: no change waits.
@@ -181,6 +183,8 @@ const Channel = enum(u8) { socket, err, cwd };
 
 pub const Request = struct {
     command: []const u8,
+    /// A shell-quoted export before the command; not part of its size limit.
+    status_export: []const u8 = "",
     /// Index into the harness profiles.
     profile: u8 = 0,
     /// 0: no limit.
@@ -707,6 +711,10 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .proxy = options.proxy,
         .root = options.root,
         .env = options.env,
+        .status_owner = status.init(options.io, if (IS_WINDOWS)
+            env_value(options.env, "TEMP") orelse ""
+        else
+            env_value(options.env, "TMPDIR") orelse "/tmp"),
         .env_memory = .init(options.gpa),
         .spill_dir = options.spill_dir,
         .spill_run = options.spill_run,
@@ -851,6 +859,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     const index = chosen orelse return error.Busy;
     const slot = &procs.slots[index];
     slot.command.clearRetainingCapacity();
+    try slot.command.appendSlice(procs.gpa, request.status_export);
     try slot.command.appendSlice(procs.gpa, request.command);
     slot.profile = request.profile;
     slot.timeout_ns = request.timeout_ns;
@@ -908,6 +917,18 @@ pub fn wait(
     timeout_ns: ?u64,
     cancel_on_stop: bool,
 ) bool {
+    return procs.wait_status(id, stop, timeout_ns, cancel_on_stop, null, null);
+}
+
+pub fn wait_status(
+    procs: *Procs,
+    id: SlotId,
+    stop: *const std.atomic.Value(bool),
+    timeout_ns: ?u64,
+    cancel_on_stop: bool,
+    call: ?*status.Call,
+    observer: ?status.Observer,
+) bool {
     const slot = &procs.slots[@backingInt(id)];
     const deadline = procs.clock.monotonic_ns() +| @min(timeout_ns orelse WAIT_NS_MAX, WAIT_NS_MAX);
     var asked = false;
@@ -919,6 +940,7 @@ pub fn wait(
         ) catch |err| switch (err) {
             error.Timeout, error.Canceled => {},
         };
+        if (observer) |sink| if (call) |file| file.poll(procs.io, procs.clock.monotonic_ns(), sink);
         if (slot.done.isSet()) return true;
         if (!asked and stop.load(.acquire)) {
             if (!cancel_on_stop) return false;

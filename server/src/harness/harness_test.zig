@@ -108,6 +108,68 @@ fn skip_windows() !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 }
 
+test "harness bash tool status: private directories, file and late writer" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const format = if (builtin.os.tag == .macos) "stat -f %Lp" else "stat -c %a";
+    const script = try arena.print(
+        "s=$YMIR_TOOL_STATUS; d=${{s%/*}}; {s} \"${{d%/*}}\" \"$d\" \"$s\"; " ++
+            "touch \"$s.leftover\"; printf '%s' \"$s\"",
+        .{format},
+    );
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = script }, .{});
+    const checked = fixture.bash(args);
+    try testing.expect(!checked.failed);
+    const modes = "700\n700\n600\n";
+    try testing.expect(std.mem.startsWith(u8, checked.text, modes));
+    const path = checked.text[modes.len..];
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(path), "status-"));
+    const dir = std.fs.path.dirname(path).?;
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(dir), "call-"));
+    const owner = std.fs.path.basename(std.fs.path.dirname(dir).?);
+    const prefix = try arena.print("ymir-tool-status-{d}-", .{std.c.getpid()});
+    try testing.expect(std.mem.startsWith(u8, owner, prefix));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, dir, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, path, .{}));
+    const sibling = try arena.print("{s}.leftover", .{path});
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, sibling, .{}));
+}
+
+test "harness bash tool status: a writer that outlives its call cannot restore the file" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    // The writer has its own group. It waits until the receiver has the finished result.
+    const command = "set -m; (for ((i=0;i<500;i++)); do test -f go && break; sleep .01; done; " ++
+        "printf late >\"$YMIR_TOOL_STATUS\"; echo $? >done) >/dev/null 2>&1 & " ++
+        "printf '%s' \"$YMIR_TOOL_STATUS\"";
+    const args = try std.json.Stringify.valueAlloc(fixture.arena_state.allocator(), .{
+        .command = command,
+    }, .{});
+    const result = fixture.bash(args);
+    try testing.expect(!result.failed);
+    try testing.expect(std.fs.path.isAbsolute(result.text));
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/go", .data = "" });
+    var buffer: [16]u8 = undefined;
+    for (0..500) |_| {
+        if (fixture.tmp.dir.readFile(io, "root/done", &buffer)) |data| {
+            if (data.len > 0) {
+                try testing.expectEqualStrings("1\n", data);
+                break;
+            }
+        } else |err| if (err != error.FileNotFound) return err;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    const dir = std.fs.path.dirname(result.text).?;
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dir, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, result.text, .{}));
+}
+
 test "harness bash: output, exit, time limit and structured details" {
     try skip_windows();
     var fixture: Fixture = undefined;
