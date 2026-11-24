@@ -718,6 +718,260 @@ test "codemode receiver: a script reads a job's id, state, exit and tail, a fail
     }
 }
 
+/// One chained example of the codemode description, run on the real tools.
+const Example = struct {
+    /// The start of the description line whose rest is the script.
+    label: []const u8 = "",
+    /// A call of the description's shell table, as written there. With no `code` it runs, as
+    /// `text(desc)` when it is an expression.
+    desc: []const u8 = "",
+    /// The script: a former example of the text, kept as a test of the same chain.
+    code: []const u8 = "",
+    /// Lua that runs after the script: it prints the file the example changes.
+    after: []const u8 = "",
+    /// Each text the result holds.
+    want: []const []const u8,
+};
+
+/// The fixture of the description examples: a 40-line C file with main on line 2.
+fn example_tree(arena: Allocator) !std.json.ObjectMap {
+    var a_c: std.Io.Writer.Allocating = .init(arena);
+    try a_c.writer.writeAll("#include <stdio.h>\nint main(void)\n");
+    for (3..41) |i| try a_c.writer.print("line {d}\n", .{i});
+    const text = try std.json.Stringify.valueAlloc(arena, .{
+        .@"src/a.go" = "package a\n\nfunc old_name() {}\n\nfunc use() { old_name() }\n",
+        .@"src/b.go" = "package a\n\nfunc b() { old_name() }\n",
+        .@"src/pkg/name.go" = "package fixture\n\n" ++
+            "func Name() { /* retry SCOUT_BODY_ORACLE */ }\n\nfunc send() {}\n",
+        .@"bench.json" = "{\"runs\":[{\"model\":\"haiku\",\"seconds\":12.5,\"errors\":2}]}",
+        .@"f.jsonl" = "{\"a\":1}\n\n{\"a\":2}\n",
+        .Makefile = "all:\n\t@printf 'build evidence\\n'\n",
+        .@"src/a.c" = a_c.written(),
+        .@"src/r.c" = "#include <stdio.h>\n#include <stddef.h>\n// old_name stays in comments\n" ++
+            "int old_name(void);\nint use(void) { return old_name(); }\n",
+        .@"src/s.c" = "#include <stdio.h>\nint s(void) { return old_name(); }\n",
+    }, .{});
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{})).object;
+}
+
+test "codemode description examples: each published chain runs on the real tools" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const desc = @import("../codemode/description.zig").DESC_HEAD;
+    const path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
+    // The refusal of inline code names these helper forms: the policy example runs them.
+    const inline_code = @import("../policy/inline_code.zig");
+    const why = (try inline_code.refusal(
+        arena,
+        .{ .io = testing.io, .cwd = "/tmp" },
+        "python3 -c 'print(1)'",
+    )).?;
+    try testing.expect(std.mem.find(u8, why, "%!") == null);
+    for ([_][]const u8{
+        "local v=read_json(\"f.json\")",
+        "for v in jsonl(\"f.jsonl\") do ... end",
+        "re.gsub(s,[=[\\d+]=],\"N\")",
+        "fmt(\"%-8s %5.1f\",name,x)",
+    }) |form| try testing.expect(std.mem.find(u8, why, form) != null);
+    const examples = [_]Example{
+        .{
+            .code =
+            \\for _,i in ipairs(tools.grep({pattern=[=[old_name\(]=],path="src"},
+            \\  {structured=true}).items) do
+            \\  text(tools.read{path=i.path,offset=math.max(i.line-2,1),limit=5})
+            \\  tools.edit{path=i.path,oldText=i.text,
+            \\    newText=(i.text:gsub("old_name%(","new_name("))}
+            \\end
+            ,
+            .after = "text(read_all('src/b.go'))",
+            .want = &.{"package a\n\nfunc b() { new_name() }\n"},
+        },
+        .{
+            .code =
+            \\for _,r in ipairs(read_json("bench.json").runs) do
+            \\  text(fmt("%-10s %5.1f s %3d errors",r.model,r.seconds,r.errors))
+            \\end
+            ,
+            .want = &.{"haiku       12.5 s   2 errors"},
+        },
+        .{
+            .label = "Refactor: ",
+            .after = "text(read_all('src/r.c'))",
+            .want = &.{
+                "3 replacements, 2 inserts and 0 deleted lines in 2 files\n" ++
+                    "skipped by kind: 1 (comment 1)",
+                "#include <stdio.h>\n#include <stddef.h>\n#include <new.h>\n" ++
+                    "// old_name stays in comments\nint new_name(void);\n" ++
+                    "int use(void) { return new_name(); }\n",
+            },
+        },
+        .{
+            .code =
+            \\local v=read_json("bench.json"); local r=v.runs[1]; local n=0
+            \\for v in jsonl("f.jsonl") do n=n+1 end
+            \\local s="v12"; local name,x=r.model,r.seconds
+            \\text(r.model.." "..r.seconds.."|"..n.." lines|"..re.gsub(s,[=[\d+]=],"N").." "..
+            \\  select(2,re.gsub(s,[=[\d+]=],"N")).."|"..fmt("%-8s %5.1f",name,x))
+            ,
+            .want = &.{"haiku 12.5|2 lines|vN 1|haiku     12.5"},
+        },
+        .{
+            .desc = "tools.read{path=\"src/a.c\",offset=10,limit=31}",
+            .want = &.{"\n  10\tline 10\n"},
+        },
+        .{
+            .desc = "tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
+            .want = &.{"40"},
+        },
+        .{
+            .desc = "tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}",
+            // The C definition row names its function in the enclosing column.
+            .want = &.{"\n  2,def,main,int main(void)\n"},
+        },
+        .{
+            .code =
+            \\local r=tools.grep({pattern="main",path="src"},{structured=true})
+            \\for _,i in ipairs(r.items) do text(i.path..":"..i.line.." "..i.text) end
+            ,
+            .want = &.{"src/a.c:2 int main(void)"},
+        },
+        .{ .desc = "tools.ls{path=\"src\"}", .want = &.{"a.c"} },
+        .{ .desc = "tools.find{path=\"src\",pattern=\"*.c\"}", .want = &.{"a.c"} },
+        .{
+            .code =
+            \\local r=tools.find({path='src',pattern='*.c',limit=1},{structured=true})
+            \\assert(r.shown==1 and #r.items==1 and r.total==3 and r.truncated,json.encode(r))
+            \\local s=tools.find{path='src',pattern='*.c',limit=1}
+            \\assert(s.total==3 and s.shown==1 and s.truncated and #s.items==1); return 'ok'
+            ,
+            .want = &.{"ok"},
+        },
+        .{
+            .code =
+            \\local a=tools.read{path="src/a.c",offset=1,limit=20}
+            \\local b=tools.read{path="src/r.c",offset=1,limit=20}; text(a); text(b)
+            ,
+            .want = &.{ "int main(void)", "int old_name(void);" },
+        },
+        .{ .label = "Small projection: ", .want = &.{"a.c"} },
+        .{ .label = "  Scout: ", .want = &.{"SCOUT_BODY_ORACLE"} },
+        .{
+            .code =
+            \\local r=tools.read({path="src/a.go",symbol="old_name"},{structured=true})
+            \\assert(r.lines==nil and r.text==nil); local i=r.items[1]
+            \\text(i.path..":"..i.first.."-"..i.last)
+            ,
+            .want = &.{"src/a.go:3-3"},
+        },
+        .{
+            .code =
+            \\local s=[==[literal ]=] here]==]; assert(s=="literal ]=] here")
+            \\local a,b=1,2; assert(a+b==3); local n=0; for _,v in ipairs({1,2}) do n=n+v end
+            \\for k,v in pairs({a=1}) do assert(k=="a" and v==1) end
+            \\for line in string.lines("a\nb") do assert(type(line)=="string"); n=n+1 end
+            \\assert(n==5)
+            \\assert(re.match("v12",[=[\d+]=])=="12" and string.match("v12","%d+")=="12")
+            \\return "ok"
+            ,
+            .want = &.{"ok"},
+        },
+        .{
+            .code =
+            \\local r=tools.read({path="src/a.go",symbols={"old_name"}},{structured=true})
+            \\text(r.items[1].text)
+            ,
+            .want = &.{"func old_name() {}"},
+        },
+        .{
+            .code =
+            \\local ok,e=pcall(function() return ("plain text").items end)
+            \\assert(not ok and e:find("symbol/outline/region read: .items",1,true),e)
+            \\assert(e:find("bash: .exit, .text, .tail, .spill",1,true),e)
+            \\assert(not e:find(".out",1,true),e)
+            \\local r=tools.bash({command="printf actual"},{structured=true})
+            \\assert(r.exit==0 and type(r.text)=="string" and r.out==nil); return "ok"
+            ,
+            .want = &.{"ok"},
+        },
+        .{
+            .code =
+            \\local r=tools.bash({command="make"},{structured=true})
+            \\assert(r.ok and r.exit==0 and type(r.tail)=="string")
+            \\text({ok=r.ok,exit=r.exit,tail=r.tail,spill=r.spill})
+            ,
+            .want = &.{"build evidence"},
+        },
+        .{
+            .desc = "tail{path=\"run.log\",n=30,match=\"ERROR\"}",
+            .code =
+            \\local c="seq 1 40 > run.log; echo ERROR x >> run.log"
+            \\tools.bash{command=c.."; echo EXIT 0 >> run.log"}
+            \\text(tail{path="run.log",n=30,match="ERROR"})
+            \\text(wait_for{path="run.log",match="EXIT",seconds=120}.line)
+            ,
+            .want = &.{"EXIT 0"},
+        },
+        .{ .desc = "procs{match=\"X\"}", .code = "text(procs{match=\"X\"})", .want = &.{"pid"} },
+        .{
+            .code =
+            \\tools.write{path="src/a.c",content="int x = old_name(1);\n"}
+            \\local r=replace_all{paths={"src/a.c"},find=[=[old_name\(]=],with="new_name(",
+            \\  regex=true,expect=1}; text(r.text)
+            ,
+            .want = &.{"1 replacements in 1 files"},
+        },
+        .{
+            .desc = "local j=tools.bash({command=\"sleep 9; make\",background=true}," ++
+                "{structured=true}).job; ...; " ++
+                "local r=tools.bash({job=j,wait=120},{structured=true})",
+            .code =
+            \\local j=tools.bash({command="sleep 1; true",background=true},{structured=true}).job
+            \\local r=tools.bash({job=j,wait=120},{structured=true}); text(r.state.." "..r.exit)
+            ,
+            .want = &.{"ended 0"},
+        },
+    };
+    var failed: u32 = 0;
+    for (examples, 1..) |example, number| {
+        if (example.desc.len > 0 and std.mem.find(u8, desc, example.desc) == null) {
+            std.debug.print("example {d}: the description lacks {s}\n", .{ number, example.desc });
+            failed += 1;
+            continue;
+        }
+        var code = example.code;
+        if (code.len == 0 and example.desc.len > 0) {
+            const statement = std.mem.startsWith(u8, example.desc, "for ") or
+                std.mem.startsWith(u8, example.desc, "local ");
+            code = if (statement) example.desc else try arena.print("text({s})", .{example.desc});
+        }
+        if (code.len == 0) {
+            var lines = std.mem.splitScalar(u8, desc, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.startsWith(u8, line, example.label)) code = line[example.label.len..];
+            }
+        }
+        if (code.len == 0) {
+            std.debug.print("example {d}: no line {s}\n", .{ number, example.label });
+            failed += 1;
+            continue;
+        }
+        if (example.after.len > 0) code = try arena.print("{s}\n{s}", .{ code, example.after });
+        // A clean root: scout takes a doubled '/' for a folder outside the project.
+        const got = try run_configured_case(arena, try example_tree(arena), code, .{
+            .path_env = path_env,
+        });
+        var ok = !got.is_error;
+        for (example.want) |want| ok = ok and std.mem.find(u8, got.text, want) != null;
+        if (!ok) {
+            std.debug.print("example {d}: {s}\ngot: {s}\n", .{ number, code, got.text });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
+
 test "write_edit_string_validation: a wrong write or edit argument names its field" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
