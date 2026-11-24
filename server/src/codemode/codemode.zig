@@ -3201,7 +3201,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     try drain_handles(runner, runner.handles.len);
     const native_wait = waits and if (runner.options.coordination) |link| link.native_wait else false;
     const result = if (native_wait)
-        try call_wait_tools(ev, runner, helper, call_json)
+        try call_wait_tools(ev, runner, call_json)
     else if (runner.options.coordination) |link|
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
@@ -3421,12 +3421,11 @@ fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
 fn call_wait_tools(
     ev: *Eval,
     runner: *Runner,
-    helper: helpers.Helper,
     args_json: []const u8,
 ) LuaFailure!Result {
     const arena = ev.arena;
     const Args = struct {
-        ids: []const []const u8 = &.{},
+        ids: ?[]const []const u8 = null,
         mail: bool = false,
         call: ?i64 = null,
         seconds: f64 = 30,
@@ -3435,9 +3434,7 @@ fn call_wait_tools(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return eval.throw(ev, "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}");
     };
-    // wait_workers{} without ids waits for no run and reads no mail: an empty table.
-    if (helper == .wait_workers and args.ids.len == 0) return .{ .text = "{}", .details_json = "{}" };
-    if (args.mail or args.ids.len == 0) {
+    if (args.mail or args.ids == null) {
         const payload = try std.json.Stringify.valueAlloc(arena, .{
             .action = "read",
             .id = args.call,
@@ -3447,9 +3444,12 @@ fn call_wait_tools(
         if (result.failed) return tool_error(ev, "msg", result.text);
         return result;
     }
+    // Given ids, even none (wait{ids={}}, wait_workers{}), wait for runs, not mail.
+    const ids = args.ids.?;
+    if (ids.len == 0) return .{ .text = "{}", .details_json = "{}" };
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
-    for (args.ids) |id| {
+    for (ids) |id| {
         const payload = try std.json.Stringify.valueAlloc(arena, .{
             .action = "wait",
             .id = id,

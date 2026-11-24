@@ -7305,6 +7305,34 @@ fn trace_tail(comptime count: u32, comptime rows: []const u8) []const u8 {
         "file changed\nverified: none in this run", .{ count, rows });
 }
 
+test "runner process: an empty table in a coordination helper gives the reference texts" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const SCRIPT =
+        \\local function e(f, a) local _, err = pcall(f, a) return tostring(err) end
+        \\local r = {}
+        \\r[1] = e(plan, {title='t', steps={{title='s', accept={}}}})
+        \\r[2] = e(plan, {title='t', steps={{title='s', accept={'a', 2}}}})
+        \\r[3] = json.encode(wait{ids={}, seconds=0})
+        \\r[4] = e(tools.worker, {action='start', task='x', skills={}, scout_skip='p'})
+        \\r[5] = e(claim, {paths={}})
+        \\return table.concat(r, '\n')
+    ;
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    const form = "A step is a string or {title=\"...\" (required), summary?=\"...\", " ++
+        "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
+    // accept={} is an empty object: not an array. wait{ids={}} waits for no run and reads
+    // no mail. skills={} and paths={} are not lists of names.
+    try testing.expect(std.mem.startsWith(u8, output.text, "plan.steps[1].accept must be " ++
+        "an array. " ++ form ++ "\nplan.steps[1].accept[2] must be string. " ++ form ++
+        "\n{}\nworker start: skills must be an array of skill names\n" ++
+        "claim: the arguments are not JSON\n"));
+}
+
 test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

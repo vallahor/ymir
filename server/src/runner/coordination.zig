@@ -374,10 +374,7 @@ fn claim(
         .{ .allocate = .alloc_always },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .text = try arena.print(
-            "claim refused: bad arguments ({t}); {s}",
-            .{ err, helpers_module.CLAIM_USAGE },
-        ), .failed = true },
+        else => return .{ .text = "claim: the arguments are not JSON", .failed = true },
     };
     if (args.paths.len == 0) return .{ .text = helpers_module.CLAIM_USAGE, .failed = true };
     const now = coordination.clock.wall_ms();
@@ -1110,6 +1107,15 @@ fn worker_start(
     if (plan_id != 0 or object.contains("step")) {
         coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
     }
+    if (object.get("skills")) |skills| {
+        const names = skills == .array and for (skills.array.items) |item| {
+            if (item != .string) break false;
+        } else true;
+        if (!names) return .{
+            .text = "worker start: skills must be an array of skill names",
+            .failed = true,
+        };
+    }
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{ "task", "name", "step", "of", "model", "effort", "worktree", "group", "scout", "scout_skip", "lessons" }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
@@ -1203,6 +1209,10 @@ const PlanArgs = struct {
     skills: ?std.json.Value = null,
 };
 
+/// The step form after a step field's error, as the reference planner gives it.
+const STEP_FORM = "A step is a string or {title=\"...\" (required), summary?=\"...\", " ++
+    "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
+
 fn plan_update_problem(arena: Allocator, args: PlanArgs) Allocator.Error!?[]const u8 {
     const Field = enum { who, needs, uses, accept, notes, skills };
     inline for (std.enums.values(Field)) |field| {
@@ -1271,17 +1281,19 @@ fn plan(
                 .string => |one| try arena.dupe([]const u8, &.{one}),
                 .array => |list| texts: {
                     const texts = try arena.alloc([]const u8, list.items.len);
-                    for (list.items, texts) |item, *text| text.* = switch (item) {
+                    for (list.items, texts, 1..) |item, *text, index| text.* = switch (item) {
                         .string => |s| s,
-                        else => return .{ .text = "plan: each accept is a text: " ++
-                            "accept={\"it builds\", \"tests pass\"}", .failed = true },
+                        else => return .{ .text = try arena.print(
+                            "plan.steps[{d}].accept[{d}] must be string. {s}",
+                            .{ number, index, STEP_FORM },
+                        ), .failed = true },
                     };
                     break :texts texts;
                 },
-                else => return .{
-                    .text = "plan: each accept is a text: accept={\"it builds\", \"tests pass\"}",
-                    .failed = true,
-                },
+                else => return .{ .text = try arena.print(
+                    "plan.steps[{d}].accept must be an array. {s}",
+                    .{ number, STEP_FORM },
+                ), .failed = true },
             };
         }
         const result = try coordination.forward(arena, .{ .plan_create = .{
@@ -1681,12 +1693,17 @@ fn wait_helper(
     const ids: []const std.json.Value = if (args.ids) |given| switch (given) {
         .array => |list| list.items,
         .string => &.{given},
+        .object => |map| if (map.count() == 0) &.{} else return .{
+            .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
+            .failed = true,
+        },
         else => return .{
             .text = "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}",
             .failed = true,
         },
     } else &.{};
-    if (args.mail or ids.len == 0) return coordination.wait_mail(
+    // Given ids, even none, wait for runs: wait{ids={}} gives an empty table.
+    if (args.mail or args.ids == null) return coordination.wait_mail(
         arena,
         args.call,
         wait_ms,

@@ -2779,6 +2779,11 @@ test "codemode helpers: an empty list of a helper is [], a plain empty table is 
             .text = "{}",
             .calls = "read {\"path\":\"z\",\"symbols\":[]}\n",
         },
+        // read_lines with lines={} asks for no line: it reads nothing.
+        .{
+            .source = "return json.encode(read_lines{path='gone.lua', lines={}})",
+            .text = "{\"items\":[],\"missing\":[],\"path\":\"gone.lua\",\"text\":\"\"}",
+        },
     });
 }
 

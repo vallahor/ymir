@@ -2182,6 +2182,15 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
             try merged.append(ev.arena, r);
         }
     }
+    // lines={} asks for no line: no read, an empty result.
+    if (merged.items.len == 0) {
+        const result = try new_table(ev);
+        try put(ev, result, "path", path);
+        try put(ev, result, "items", value.table_value(try new_list(ev)));
+        try put(ev, result, "missing", value.table_value(try new_list(ev)));
+        try put_text(ev, result, "text", "");
+        return lib.ret1(ev, text_result(ev, result));
+    }
     var count: i64 = 0;
     for (merged.items) |r| count += r[1] - r[0] + 1;
     if (count > READ_LINES_MAX) return c.failf(
