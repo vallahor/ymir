@@ -561,8 +561,8 @@ const CallTree = struct {
                 if (tree_module.relative(pin.prefix, path) != null) continue :paths;
             }
             try access.pins.ensureUnusedCapacity(arena, 1);
-            const pinned = if (confine.open_absolute_dir(disk.io, path)) |dir|
-                tree_module.Pin{ .prefix = path, .dir = dir }
+            const pinned: tree_module.Pin = if (confine.open_absolute_dir(disk.io, path)) |dir|
+                .{ .prefix = path, .dir = dir }
             else |_| file: {
                 const parent = std.fs.path.dirname(path) orelse continue;
                 const dir = confine.open_absolute_dir(disk.io, parent) catch continue;
