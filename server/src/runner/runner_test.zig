@@ -1281,6 +1281,65 @@ fn start_turn(runner: *Runner, id: u32) !void {
     try run_turn(runner);
 }
 
+test "runner: a policy card's Deny asks for a note, and the refusal carries the note" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec npm publish *\"}]}"},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    fixture.fake.gate = gate.agent_gate();
+    fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"npm publish\"}" };
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    gate.db = runner.writer.db;
+
+    // The rule's card offers Deny; the Deny opens an input for the note, and the call waits.
+    try start_turn(&runner, 1);
+    try respond_json(&runner, 2, "{\"value\":\"Deny\"}");
+    const denied = try fixture.take();
+    defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"options\":[\"Allow once\",\"Allow" ++
+        " for this session\",\"Always in this project\",\"Deny\"]}}"));
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"decision\":{\"value\":\"Deny\"}"));
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"kind\":\"input\",\"title\":\"Why" ++
+        " not? (optional: the model sees this note)\""));
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 0), count(denied, "fake tool refused"));
+    try testing.expect(runner.open_request().len > 0);
+
+    // The client's note resolves the input; the model's refusal ends with the note.
+    try respond_json(&runner, 3, "{\"value\":\" use the staging registry \"}");
+    try run_turn(&runner);
+    const noted = try fixture.take();
+    defer testing.allocator.free(noted);
+    try testing.expectEqual(@as(usize, 1), count(
+        noted,
+        "\"decision\":{\"value\":\" use the staging registry \"}",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(noted, "\"id\":3,\"result\":{\"seq\":"));
+    try testing.expect(count(
+        noted,
+        "fake tool refused: the user denied it: use the staging registry\"",
+    ) >= 1);
+    try testing.expectEqual(@as(usize, 0), count(noted, "\"type\":\"request.opened\""));
+    try testing.expectEqualStrings("", runner.open_request());
+}
+
 test "runner: an allow_session answer leaves that action out of the next refusal and the next card" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1371,6 +1430,12 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}",
         .{runner.approval_rpc},
     ));
+    // The Deny's note input: the host cancels it, so the refusal has no note.
+    try runner.handle_line(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"cancelled\":true}}}}",
+        .{runner.approval_rpc},
+    ));
     try run_turn(&runner);
     const refused_card = try fixture.take();
     defer testing.allocator.free(refused_card);
@@ -1378,7 +1443,11 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         refused_card,
         "\"decision\":{\"value\":\"Deny\"}",
     ));
-    try testing.expect(count(refused_card, "fake tool refused: the user denied it") >= 1);
+    try testing.expectEqual(@as(usize, 1), count(
+        refused_card,
+        "\"decision\":{\"cancelled\":true}",
+    ));
+    try testing.expect(count(refused_card, "fake tool refused: the user denied it\"") >= 1);
 
     // The next refusal names the deny rule and leaves the granted action out.
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm a; git push\"}" };

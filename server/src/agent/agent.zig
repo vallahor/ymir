@@ -225,6 +225,9 @@ answer_event: std.Io.Event = .unset,
 /// Set when the runner asks for output after the message boundary.
 boundary_event: std.Io.Event = .unset,
 answer_allow: ?bool = null,
+/// The user's note on a deny, guarded by the lock: `answer_note[0..answer_note_len]`.
+answer_note: [seam.NOTE_BYTES_MAX]u8 = undefined,
+answer_note_len: u32 = 0,
 
 /// The most model requests of one turn.
 pub const STEPS_MAX: u32 = 256;
@@ -650,6 +653,7 @@ const vtable: seam.Agent.VTable = .{
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
+    .deny_note = vt_deny_note,
     .stats = vt_stats,
     .capture = vt_capture,
     .payload = vt_payload,
@@ -899,13 +903,25 @@ fn vt_next(context: *anyopaque) ?seam.Output {
 }
 
 fn vt_answer(context: *anyopaque, key: seam.ApprovalKey, allow: bool) void {
-    const native = from(context);
+    from(context).answer_with(key, allow, "");
+}
+
+fn vt_deny_note(context: *anyopaque, key: seam.ApprovalKey, note: []const u8) void {
+    from(context).answer_with(key, false, note);
+}
+
+/// The answer to the waiting approval of `key`; a deny may carry the user's note.
+fn answer_with(native: *Native, key: seam.ApprovalKey, allow: bool, note: []const u8) void {
+    assert(note.len <= seam.NOTE_BYTES_MAX);
+    if (allow) assert(note.len == 0);
     native.lock();
     defer native.unlock();
     if (!native.waiting_approval or native.answer_allow != null) return;
     if (key.nonce != native.approval_nonce) return;
     if (!std.mem.eql(u8, native.waiting_call, key.call_id)) return;
     native.answer_allow = allow;
+    @memcpy(native.answer_note[0..note.len], note);
+    native.answer_note_len = @intCast(note.len);
     native.answer_event.set(native.io);
 }
 
@@ -3389,11 +3405,31 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
             const refused = try arena.dupe(u8, approval.refused);
             // A stop during the wait refuses the call, as a deny: the user did not allow it.
             if (try native.wait_approval(approval)) return true;
-            slot.result = .{ .text = refused, .is_error = true };
+            const text = try native.refusal_with_note(arena, refused);
+            slot.result = .{ .text = text, .is_error = true };
             slot.refused = true;
             return false;
         },
     }
+}
+
+/// The refusal of a denied ask. The user's note, when one came, ends it in place of its
+/// last full stop: "Blocked: ... (the rule): note".
+fn refusal_with_note(
+    native: *Native,
+    arena: Allocator,
+    refused: []const u8,
+) Allocator.Error![]const u8 {
+    native.lock();
+    defer native.unlock();
+    if (native.answer_allow orelse true) return refused;
+    const note = native.answer_note[0..native.answer_note_len];
+    if (note.len == 0) return refused;
+    const head = if (std.mem.endsWith(u8, refused, "."))
+        refused[0 .. refused.len - 1]
+    else
+        refused;
+    return arena.print("{s}: {s}", .{ head, note });
 }
 
 fn wait_approval(
@@ -3405,6 +3441,7 @@ fn wait_approval(
     assert(!native.waiting_approval);
     native.answer_event.reset();
     native.answer_allow = null;
+    native.answer_note_len = 0;
     const nonce: seam.ApprovalNonce = @fromBackingInt(@backingInt(native.approval_nonce) + 1);
     native.approval_nonce = nonce;
     native.waiting_approval = true;

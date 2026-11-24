@@ -160,6 +160,8 @@ approval_asked: std.ArrayList(u8) = .empty,
 /// The open request is a policy rule's card (`request/dialog`, a select), not the mode's
 /// `request/approval`.
 approval_dialog: bool = false,
+/// The open request is the input of a deny's note: the tool call waits for the note.
+approval_note: bool = false,
 /// Serves the worker approvals this session holds; null: none.
 approvals: ?approval_module.Server = null,
 approval_checked_ms: i64 = 0,
@@ -2319,11 +2321,88 @@ fn resolve_approval(
             try runner.end_command(.failed, COMMAND_DENIED, null);
         return seq;
     };
+    // A policy card's Deny asks for the note that the model sees; the call waits for it.
+    if (answer_agent and runner.approval_dialog and decision == .deny and !runner.approval_note) {
+        runner.approval_nonce = nonce;
+        try runner.open_approval_note();
+        return seq;
+    }
+    runner.approval_note = false;
     if (answer_agent) runner.agent.answer(.{
         .call_id = runner.approval_call.items,
         .nonce = nonce,
     }, allow);
     return seq;
+}
+
+/// After a policy card's Deny: an input dialog asks for the note that the model sees.
+fn open_approval_note(runner: *Runner) !void {
+    assert(runner.approval_request.items.len == 0);
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    try runner.approval_request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
+    runner.approval_note = true;
+    runner.rpc_count += 1;
+    runner.approval_rpc = runner.rpc_count;
+    const item = runner.open_tool_item(runner.approval_call.items);
+    const request: protocol.Request = .{
+        .request = runner.approval_request.items,
+        .session = runner.session_id,
+        .item = item,
+        .kind = .input,
+        .title = approval_module.NOTE_TITLE,
+    };
+    _ = try runner.publish(.@"request.opened", runner.turn_or_null(), item, null, request, null);
+    try event.write_request(runner.out, runner.approval_rpc, "request/dialog", request);
+    try runner.out.writeByte('\n');
+}
+
+/// The answer to the deny's note input (null: cancelled, no note): `request.resolved`, then
+/// the waiting call is refused with the note. Returns the event's seq.
+fn resolve_approval_note(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    value: ?[]const u8,
+    author: protocol.Author,
+) !i64 {
+    assert(runner.approval_note);
+    assert(runner.approval_request.items.len > 0);
+    var decision: std.Io.Writer.Allocating = .init(arena);
+    if (value) |text| {
+        try decision.writer.writeAll("{\"value\":");
+        try codec.write_string(&decision.writer, text);
+        try decision.writer.writeByte('}');
+    } else try decision.writer.writeAll("{\"cancelled\":true}");
+    const seq = try runner.publish(.@"request.resolved", runner
+        .turn_or_null(), null, author, protocol.RequestResolvedData{
+        .request = runner.approval_request.items,
+        .decision = .{ .json = decision.written() },
+        .author = author,
+    }, null);
+    runner.resolved_request.clearRetainingCapacity();
+    try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
+    runner.approval_request.clearRetainingCapacity();
+    runner.approval_note = false;
+    const nonce = runner.approval_nonce;
+    runner.approval_nonce = .none;
+    runner.agent.deny(.{
+        .call_id = runner.approval_call.items,
+        .nonce = nonce,
+    }, note_of(value orelse ""));
+    return seq;
+}
+
+/// The note of a deny as the model gets it: trimmed, and cut at a character boundary to
+/// NOTE_BYTES_MAX bytes.
+fn note_of(value: []const u8) []const u8 {
+    const note = std.mem.trim(u8, value, &std.ascii.whitespace);
+    if (note.len <= agent_module.NOTE_BYTES_MAX) return note;
+    var end: usize = agent_module.NOTE_BYTES_MAX;
+    // A UTF-8 character has at most 3 continuation bytes.
+    for (0..3) |_| {
+        if (note[end] & 0xC0 != 0x80) break;
+        end -= 1;
+    }
+    return note[0..end];
 }
 
 /// A session or project answer: the asked actions (`asked_list`, each ended by a 0 byte) go
@@ -2885,6 +2964,15 @@ fn approval_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const id = std.fmt.parseInt(u64, message.id.json, 10) catch return;
     if (id != runner.approval_rpc) return;
     if (message.@"error" != null) return;
+    if (runner.approval_note) {
+        const answer = if (message.result.json.len == 0)
+            AskAnswer{ .value = null }
+        else
+            ask_answer_of(arena, message.result.json) orelse AskAnswer{ .value = null };
+        const author = answer.author orelse LOCAL_AUTHOR;
+        _ = try runner.resolve_approval_note(arena, answer.value, author);
+        return;
+    }
     if (message.result.json.len == 0) {
         _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
         return;
@@ -5314,6 +5402,17 @@ fn request_respond(
             return runner.reply_kind(message.id, .conflict, "the request is resolved");
         }
         return runner.reply_kind(message.id, .not_found, "no such open request");
+    }
+    if (runner.approval_note) {
+        const answer = ask_answer_of(arena, params.decision.json) orelse {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "decision: {\"value\": the note} or {\"cancelled\": true}",
+            );
+        };
+        const seq = try runner.resolve_approval_note(arena, answer.value, caller.author);
+        return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
     }
     if (runner.approval_dialog) {
         const decision = dialog_decision(arena, params.decision.json) orelse {
