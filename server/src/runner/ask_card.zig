@@ -19,6 +19,7 @@ const ymir_db = @import("../store/ymir_db.zig");
 const backlog = @import("../workers/backlog.zig");
 const guard = @import("../sandbox/guard.zig");
 const Procs = @import("../harness/procs.zig");
+const home_secrets = @import("../platform/secrets.zig");
 
 /// The title prefix that tells a client the select is ask_user's card.
 pub const ASK_TITLE = "ymir.ask_user ";
@@ -318,6 +319,27 @@ pub const GrantCard = struct {
         return grant.line(arena, path, command, stop);
     }
 
+    /// The seam of the in-process hard locks: a tool call on a hidden path.
+    pub fn seam(grant: *GrantCard) home_secrets.Offer {
+        return .{ .context = grant, .offer_fn = offer_entry };
+    }
+
+    fn offer_entry(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        tool: []const u8,
+        what: []const u8,
+    ) Allocator.Error!home_secrets.Offered {
+        const grant: *GrantCard = @ptrCast(@alignCast(context));
+        const note = try grant.offer(arena, path, tool, what, &never_stopped) orelse
+            return .{ .granted = true };
+        return .{ .granted = false, .note = note };
+    }
+
+    /// A tool call's card waits for the user, the session's end or WAIT_MS_MAX.
+    const never_stopped: std.atomic.Value(bool) = .init(false);
+
     /// The line the refused command gets: the path is allowed now, or why not.
     pub fn line(
         grant: *GrantCard,
@@ -327,7 +349,7 @@ pub const GrantCard = struct {
         stop: *const std.atomic.Value(bool),
     ) Allocator.Error![]const u8 {
         assert(path.len > 0);
-        const note = try grant.offer(arena, path, command, stop) orelse return arena.print(
+        const note = try grant.offer(arena, path, "bash", command, stop) orelse return arena.print(
             "ymir: the user allowed {s}; the next bash command can read it: run the " ++
                 "command again.\n",
             .{path},
@@ -343,16 +365,17 @@ pub const GrantCard = struct {
         grant: *GrantCard,
         arena: Allocator,
         path: []const u8,
-        command: []const u8,
+        tool: []const u8,
+        what: []const u8,
         stop: *const std.atomic.Value(bool),
     ) Allocator.Error!?[]const u8 {
         if (grant.was_denied(path)) return DENIED_BEFORE;
         const card = grant.card orelse return WORKER_NOTE;
-        const shown = command[0..@min(command.len, GRANT_COMMAND_BYTES_MAX)];
+        const shown = what[0..@min(what.len, GRANT_COMMAND_BYTES_MAX)];
         const title = try arena.print(
-            "Allow access to a hidden path?\n\n{s}\n\nbash: {s}\n\nThe sandbox hides it: " ++
+            "Allow access to a hidden path?\n\n{s}\n\n{s}: {s}\n\nThe sandbox hides it: " ++
                 "only its owner can read it.",
-            .{ path, shown },
+            .{ path, tool, shown },
         );
         if (title.len > QUESTIONS_BYTES_MAX) return NOT_SAVED;
         const outcome = try card.ask_grant(arena, path, title, stop, grant.wait_ms_max);

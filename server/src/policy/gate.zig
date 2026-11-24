@@ -19,6 +19,7 @@ const settings_layers = @import("../settings/layers.zig");
 const settings_languages = @import("../settings/languages.zig");
 const agent_module = @import("../runner/agent.zig");
 const Clock = @import("../clock.zig").Clock;
+const secrets_module = @import("../platform/secrets.zig");
 
 const Policy = layers.Policy;
 pub const Roots = action.Roots;
@@ -54,6 +55,15 @@ guide: section.Guide = .{},
 guide_on: bool = true,
 /// A worker's asks go up its chain; null: they are denies.
 asker: ?Asker = null,
+/// The secrets of the home and the grants of the settings in force; null: the resolver's.
+secret_set: ?*secrets_module.Set = null,
+/// The grant card of a hard lock on a hidden path; null: the lock refuses.
+secret_offer: ?secrets_module.Offer = null,
+/// The hidden paths the user allowed in this session's cards, in `grant_arena`, at most
+/// SECRET_GRANTED_MAX.
+secret_granted: std.ArrayList([]const u8) = .empty,
+
+const SECRET_GRANTED_MAX: u32 = 64;
 
 /// The refusal when the check itself fails: nothing runs without a decision.
 pub const OUT_OF_MEMORY_TEXT =
@@ -157,6 +167,31 @@ pub fn swap_settings(
     mode_written: bool,
 ) std.mem.Allocator.Error!void {
     gate.put(try gate.build(stack, mode_written), mode_written);
+    const set = gate.secret_set orelse return;
+    var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch.deinit();
+    try set.set_allow(try settings_layers.secret_grants_of(
+        scratch.allocator(),
+        stack,
+        gate.roots.home,
+    ));
+}
+
+/// The resolver of a check: the session's secrets with this session's grants. The gate's
+/// mutex is held.
+fn resolver_now(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+) std.mem.Allocator.Error!check_module.Resolver {
+    var resolver = gate.resolver;
+    if (gate.secret_set) |set| resolver.secrets = try set.policy(arena);
+    if (gate.secret_granted.items.len == 0) return resolver;
+    resolver.secrets.allow = try std.mem.concat(
+        arena,
+        []const u8,
+        &.{ resolver.secrets.allow, gate.secret_granted.items },
+    );
+    return resolver;
 }
 
 /// The policy of `stack` with the gate's roots, mode override and role; nothing in force
@@ -244,7 +279,7 @@ pub fn prerun(
         &gate.policy,
         calls,
         gate.session,
-        gate.resolver,
+        try gate.resolver_now(arena),
         list.grants(),
         call_id,
         .{ .guide = &gate.guide, .worker = gate.session != .main, .on = gate.guide_on },
@@ -272,7 +307,7 @@ pub fn allows_read(
         arena,
         &gate.policy,
         path,
-        gate.resolver,
+        try gate.resolver_now(arena),
         list.grants(),
     );
 }
@@ -291,7 +326,7 @@ pub fn scout_read_refusal(
     const reason = try check_module.scout_read_lock(
         memory.allocator(),
         &gate.policy,
-        gate.resolver,
+        try gate.resolver_now(memory.allocator()),
         path,
     );
     return if (reason.len == 0) "" else arena.dupe(u8, reason);
@@ -304,13 +339,14 @@ fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
     gate.mutex.lockUncancelable(gate.io);
     defer gate.mutex.unlock(gate.io);
     const list: check_module.GrantList = .{ .items = gate.granted.items };
+    const resolver = gate.resolver_now(scratch.allocator()) catch return false;
     const result = check_module.check_call(
         scratch.allocator(),
         gate.io,
         &gate.policy,
         .{ .tool = call.name, .args = call.args, .id = call.id },
         gate.session,
-        gate.resolver,
+        resolver,
         list.grants(),
     ) catch |err| switch (err) {
         error.OutOfMemory => return false,
@@ -384,16 +420,100 @@ pub fn decide(
 ) std.mem.Allocator.Error!agent_module.GateResult {
     var scratch_state: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch_state.deinit();
-    gate.mutex.lockUncancelable(gate.io);
-    const decided = gate.decide_locked(scratch_state.allocator(), tool_call, caller);
-    gate.mutex.unlock(gate.io);
-    return switch (try decided) {
-        .result => |result| result,
-        .up => |up| up: {
-            const scratch = scratch_state.allocator();
-            break :up gate.ask_settle(scratch, try gate.ask_post(scratch, up));
+    const scratch = scratch_state.allocator();
+    for (0..secrets_module.GRANT_ROUNDS) |round| {
+        var lock: []const u8 = "";
+        gate.mutex.lockUncancelable(gate.io);
+        const decided = gate.decide_locked(scratch, tool_call, caller, &lock);
+        gate.mutex.unlock(gate.io);
+        switch (try decided) {
+            .result => |result| {
+                const at: u32 = @intCast(round);
+                const next = try gate.secret_round(scratch, tool_call, result, lock, at);
+                switch (next) {
+                    .again => continue,
+                    .done => |done| return done,
+                }
+            },
+            .up => |up| return gate.ask_settle(scratch, try gate.ask_post(scratch, up)),
+        }
+    }
+    unreachable;
+}
+
+const Round = union(enum) { again, done: agent_module.GateResult };
+
+/// A hard lock on a hidden path asks the user once (`secret_offer`): a grant checks the call
+/// again; else the refusal names why. The floor's paths and the last round refuse as they
+/// are.
+fn secret_round(
+    gate: *PolicyGate,
+    scratch: std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+    result: agent_module.GateResult,
+    lock: []const u8,
+    round: u32,
+) std.mem.Allocator.Error!Round {
+    if (result != .deny) return .{ .done = result };
+    const what = try what_of(scratch, tool_call.args);
+    switch (try gate.offer_secret(scratch, lock, tool_call.name, what, round)) {
+        .none => return .{ .done = result },
+        .granted => return .again,
+        .denied => |note| {
+            gate.mutex.lockUncancelable(gate.io);
+            defer gate.mutex.unlock(gate.io);
+            return .{ .done = .{ .deny = try gate.arena.allocator().print(
+                "Blocked by a hard lock: {s} ({s})",
+                .{ lock, note },
+            ) } };
         },
-    };
+    }
+}
+
+const Offering = union(enum) { none, granted, denied: []const u8 };
+
+/// The grant card of a hard lock's reason `lock`: none for a reason with no hidden path (the
+/// floor's), for the last round or with no card; else the user's answer. A grant holds for
+/// the session's in-process checks. The gate's mutex is not held.
+fn offer_secret(
+    gate: *PolicyGate,
+    scratch: std.mem.Allocator,
+    lock: []const u8,
+    tool: []const u8,
+    what: []const u8,
+    round: u32,
+) std.mem.Allocator.Error!Offering {
+    const path = secrets_module.grant_path(lock);
+    if (path.len == 0 or round + 1 >= secrets_module.GRANT_ROUNDS) return .none;
+    const seam = gate.secret_offer orelse return .none;
+    const offered = try seam.offer(scratch, path, tool, what);
+    if (!offered.granted) return .{ .denied = offered.note };
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    if (gate.secret_granted.items.len >= SECRET_GRANTED_MAX) return .none;
+    const arena = gate.grant_arena.allocator();
+    try gate.secret_granted.append(arena, try arena.dupe(u8, path));
+    return .granted;
+}
+
+/// The hard lock on a path under a library root (`tool` reads it): a hidden path asks the
+/// user as a call does. Empty: the read may go on.
+pub fn library_read_refusal(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    tool: []const u8,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    for (0..secrets_module.GRANT_ROUNDS) |round| {
+        const reason = try gate.scout_read_refusal(arena, path);
+        if (reason.len == 0) return "";
+        switch (try gate.offer_secret(arena, reason, tool, path, @intCast(round))) {
+            .none => return reason,
+            .granted => continue,
+            .denied => |note| return arena.print("{s} ({s})", .{ reason, note }),
+        }
+    }
+    unreachable;
 }
 
 /// The decision on one call of a batch: a worker's ask is posted, and `ask_settle` waits
@@ -404,13 +524,23 @@ pub fn post(
     arena: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
 ) std.mem.Allocator.Error!agent_module.Posted {
-    gate.mutex.lockUncancelable(gate.io);
-    const decided = gate.decide_locked(arena, tool_call, .model);
-    gate.mutex.unlock(gate.io);
-    return switch (try decided) {
-        .result => |result| .{ .result = result },
-        .up => |up| .{ .pending = try gate.ask_post(arena, up) },
-    };
+    for (0..secrets_module.GRANT_ROUNDS) |round| {
+        var lock: []const u8 = "";
+        gate.mutex.lockUncancelable(gate.io);
+        const decided = gate.decide_locked(arena, tool_call, .model, &lock);
+        gate.mutex.unlock(gate.io);
+        switch (try decided) {
+            .result => |result| {
+                const next = try gate.secret_round(arena, tool_call, result, lock, @intCast(round));
+                switch (next) {
+                    .again => continue,
+                    .done => |done| return .{ .result = done },
+                }
+            },
+            .up => |up| return .{ .pending = try gate.ask_post(arena, up) },
+        }
+    }
+    unreachable;
 }
 
 fn decide_locked(
@@ -418,6 +548,8 @@ fn decide_locked(
     scratch: std.mem.Allocator,
     tool_call: agent_module.ToolCall,
     caller: Caller,
+    /// The hard lock of a refused call, in `scratch`; empty: none.
+    lock: *[]const u8,
 ) std.mem.Allocator.Error!Decided {
     _ = gate.arena.reset(.retain_capacity);
     const arena = gate.arena.allocator();
@@ -433,9 +565,11 @@ fn decide_locked(
         &gate.policy,
         call,
         gate.session,
-        gate.resolver,
+        try gate.resolver_now(arena),
         list.grants(),
     );
+    if (outcome.decision == .deny and outcome.verdict.lock.len > 0)
+        lock.* = try scratch.dupe(u8, outcome.verdict.lock);
     if (tool_call.ask_denied and outcome.decision == .ask) {
         // Record a closed denial, not an ask that will never receive an answer.
         outcome.decision = .deny;

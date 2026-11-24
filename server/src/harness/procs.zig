@@ -37,6 +37,7 @@ const fd_module = @import("../loop/fd.zig");
 const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
+const home_secrets = @import("../platform/secrets.zig");
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -58,6 +59,11 @@ env_memory: std.heap.ArenaAllocator,
 allowed_hidden: std.ArrayList([]const u8) = .empty,
 /// A grant came after the warm shells started: they still hide its path. Under `mutex`.
 allowed_next: bool = false,
+/// The secrets of the home that every sandboxed shell hides too; null: none. Must outlive
+/// the thread.
+secret_set: ?*home_secrets.Set = null,
+/// The set's generation that the warm shells hide; under `mutex`.
+secret_generation: u32 = 0,
 spill_dir: []const u8,
 spill_run: u64,
 spill_number: u64 = 0,
@@ -628,6 +634,8 @@ pub const Options = struct {
     sandbox: ?SandboxSwitch = null,
     /// Allow the default shell profile to run under a detected outer Seatbelt profile.
     allow_inherited_sandbox: bool = false,
+    /// The secrets of the home that every sandboxed shell hides; null: none.
+    secret_set: ?*home_secrets.Set = null,
 };
 
 /// The user's sandbox switch. Off: a command starts as a plain child, with no profile.
@@ -663,6 +671,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
         .warm = options.warm and !IS_WINDOWS,
         .sandbox = options.sandbox,
         .allow_inherited_sandbox = options.allow_inherited_sandbox,
+        .secret_set = options.secret_set,
     };
     procs.thread = std.Thread.spawn(.{}, thread_main, .{procs}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -744,8 +753,26 @@ pub fn allow_hidden(procs: *Procs, path: []const u8) error{OutOfMemory}!bool {
     return true;
 }
 
-/// The items of `hide` that stay hidden: those at or under an allowed path go. In `arena`.
+/// The paths a shell hides: `hide`, then the set's secrets that the user did not allow (up
+/// to the profile's list limit, the shallowest first); those at or under a path the user
+/// allowed go. In `arena`.
 pub fn hide_of(
+    procs: *Procs,
+    arena: std.mem.Allocator,
+    hide: []const Profile.Hide,
+) error{OutOfMemory}![]const Profile.Hide {
+    const set = procs.secret_set orelse return procs.drop_allowed(arena, hide);
+    const policy = try set.policy(arena);
+    const items = try home_secrets.items_allowed(arena, policy, Profile.LIST_MAX -| hide.len);
+    if (items.len == 0) return procs.drop_allowed(arena, hide);
+    const joined = try arena.alloc(Profile.Hide, hide.len + items.len);
+    @memcpy(joined[0..hide.len], hide);
+    for (joined[hide.len..], items) |*out, item| out.* = .{ .path = item.path, .tree = item.tree };
+    return procs.drop_allowed(arena, joined);
+}
+
+/// The items of `hide` that stay hidden: those at or under an allowed path go. In `arena`.
+fn drop_allowed(
     procs: *Procs,
     arena: std.mem.Allocator,
     hide: []const Profile.Hide,
@@ -761,6 +788,12 @@ pub fn hide_of(
         kept.appendAssumeCapacity(item);
     }
     return kept.items;
+}
+
+/// The warm shells hide the set's secrets and grants in force. Under `mutex`.
+fn secrets_seen(procs: *const Procs) bool {
+    const set = procs.secret_set orelse return true;
+    return set.generation.load(.acquire) == procs.secret_generation;
 }
 
 /// Hands a command to the thread. A warm shell of the request's profile takes it when one
@@ -784,8 +817,8 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     // A warm shell has the old environment while a new one waits.
     for (procs.slots, 0..) |slot, index| {
         if (plain) break;
-        if (procs.env_next == null and !procs.allowed_next and slot.phase == .warm and
-            slot.profile == request.profile)
+        if (procs.env_next == null and !procs.allowed_next and procs.secrets_seen() and
+            slot.phase == .warm and slot.profile == request.profile)
         {
             chosen = index;
             break;
@@ -1114,9 +1147,10 @@ fn service(procs: *Procs) void {
             if (slot.phase == .warm) slot.phase = .releasing;
         }
     }
-    if (procs.allowed_next) {
+    if (procs.allowed_next or !procs.secrets_seen()) {
         procs.allowed_next = false;
-        // The warm shells still hide an allowed path: they go too.
+        if (procs.secret_set) |set| procs.secret_generation = set.generation.load(.acquire);
+        // The warm shells hide an allowed path, or not the set's secrets now: they go too.
         for (&procs.slots) |*slot| {
             if (slot.phase == .warm) slot.phase = .releasing;
         }

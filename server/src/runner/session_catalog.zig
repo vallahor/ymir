@@ -1102,7 +1102,7 @@ fn library_read_refusal(
     path: []const u8,
 ) Allocator.Error![]const u8 {
     const gate: *PolicyGate = @ptrCast(@alignCast(context));
-    const lock = try gate.scout_read_refusal(arena, path);
+    const lock = try gate.library_read_refusal(arena, "read", path);
     if (lock.len > 0) return lock;
     if (try gate.allows_read(arena, path)) return "";
     return "the policy does not allow reads here";
@@ -1248,6 +1248,217 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
     const listing = try catalog.wait(listing_call, arena);
     try testing.expect(!listing.failed);
     try testing.expect(std.mem.find(u8, listing.text, "unavailable: reads ~/.ssh") != null);
+}
+
+/// A grant card that answers as told and counts its cards.
+const GrantProbe = struct {
+    answer: bool,
+    /// Holds the last path; it outlives the gate's scratch.
+    arena: Allocator,
+    cards: u32 = 0,
+    path: []const u8 = "",
+
+    fn seam(probe: *GrantProbe) @import("../platform/secrets.zig").Offer {
+        return .{ .context = probe, .offer_fn = offer };
+    }
+
+    fn offer(
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        tool: []const u8,
+        what: []const u8,
+    ) Allocator.Error!@import("../platform/secrets.zig").Offered {
+        _ = tool;
+        _ = what;
+        const probe: *GrantProbe = @ptrCast(@alignCast(context));
+        probe.cards += 1;
+        _ = arena;
+        probe.path = try probe.arena.dupe(u8, path);
+        if (probe.answer) return .{ .granted = true };
+        return .{ .granted = false, .note = "the user denied access to it" };
+    }
+};
+
+test "session catalog: a library root passes the locks of its real path, owner-only too" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A private fake home: never the real one.
+    const open: Io.File.Permissions = .fromMode(0o755);
+    const dirs = [_][]const u8{
+        "home",       "home/proj", "home/pub",
+        "home/.priv", "home/.dep", "home/.ssh",
+    };
+    for (dirs) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.setFilePermissions(io, dir, open, .{});
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/pub/a.txt", .data = "public_value" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.priv/b.txt", .data = "secret_value" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.dep/c.txt", .data = "dep_value" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.ssh/id_rsa", .data = "key_value" });
+    try tmp.dir.setFilePermissions(io, "home/.dep/c.txt", .fromMode(0o644), .{});
+    try tmp.dir.setFilePermissions(io, "home/.priv", .fromMode(0o700), .{});
+    try tmp.dir.setFilePermissions(io, "home/.ssh/id_rsa", .fromMode(0o600), .{});
+    try tmp.dir.createDirPath(io, "home/proj/.ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/proj/.ymir/roots.json",
+        .data = "{\"roots\":{\"pub\":\"../pub\",\"priv\":\"../.priv\",\"dep\":\"../.dep\"," ++
+            "\"keys\":\"../pub/keys\"}}",
+    });
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const ssh = try std.fs.path.join(arena, &.{ home, ".ssh" });
+    try tmp.dir.symLink(io, ssh, "home/pub/keys", .{ .is_directory = true });
+    const root = try std.fs.path.join(arena, &.{ home, "proj" });
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(gpa, &.{}, .{
+        .workspace = root,
+        .project = root,
+        .home = home,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = home,
+        .env = &.{},
+        .spill_dir = try std.fs.path.join(arena, &.{ home, "spill" }),
+        .bash = "",
+    });
+    defer harness.deinit();
+    var mcp_set: mcp.tools.Set = try .build(
+        arena,
+        @import("../harness/agent_tools.zig").of(&harness),
+        &.{},
+    );
+    var session: SessionCatalog = undefined;
+    try session.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
+        .env = &.{},
+        .path_env = "",
+        .guard = guard,
+        .profile = null,
+        .session = "s_roots",
+        .policy = &gate,
+    });
+    defer session.deinit();
+    const catalog = session.codemode.catalog;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const Case = struct { tool: []const u8, args: []const u8 };
+    const allowed = [_]Case{
+        .{ .tool = "read", .args = "{\"path\":\"pub:a.txt\"}" },
+        .{ .tool = "grep", .args = "{\"pattern\":\"value\",\"path\":\"pub:\"}" },
+        .{ .tool = "ls", .args = "{\"path\":\"pub:\"}" },
+        .{ .tool = "read", .args = "{\"path\":\"dep:c.txt\"}" },
+    };
+    for (allowed) |case| {
+        const started = try catalog.start(case.tool, case.args, false, &stop);
+        const result = try catalog.wait(started, arena);
+        errdefer std.debug.print("{s} {s}: {s}\n", .{ case.tool, case.args, result.text });
+        try testing.expect(!result.failed);
+    }
+    const Refused = struct { tool: []const u8, args: []const u8, names: []const u8 };
+    const priv = try std.fs.path.join(arena, &.{ home, ".priv" });
+    const dep = try std.fs.path.join(arena, &.{ home, ".dep" });
+    const refused = [_]Refused{
+        .{
+            .tool = "read",
+            .args = "{\"path\":\"priv:b.txt\"}",
+            .names = "only its owner can read it",
+        },
+        .{ .tool = "grep", .args = "{\"pattern\":\"value\",\"path\":\"priv:\"}", .names = priv },
+        // A root that is a symlink into ~/.ssh: its real path's lock.
+        .{ .tool = "read", .args = "{\"path\":\"keys:id_rsa\"}", .names = ".ssh" },
+    };
+    for (refused) |case| {
+        const started = try catalog.start(case.tool, case.args, false, &stop);
+        const result = try catalog.wait(started, arena);
+        errdefer std.debug.print("{s} {s}: {s}\n", .{ case.tool, case.args, result.text });
+        try testing.expect(result.failed);
+        try testing.expect(std.mem.startsWith(u8, result.text, "Blocked by a hard lock: "));
+        try testing.expect(std.mem.find(u8, result.text, case.names) != null);
+        // The tool result is the refusal; the file bytes are not returned.
+        try testing.expect(std.mem.find(u8, result.text, "_value") == null);
+    }
+    // A symlink under a root that leaves it is refused before the locks.
+    const escape = try catalog.wait(
+        try catalog.start("read", "{\"path\":\"pub:keys/id_rsa\"}", false, &stop),
+        arena,
+    );
+    try testing.expect(escape.failed);
+    try testing.expect(std.mem.find(u8, escape.text, "key_value") == null);
+    // A root in the session's secret set is refused, by its path.
+    gate.resolver.secrets = .{ .items = &.{.{ .path = dep, .tree = true }} };
+    const in_set = try catalog.wait(
+        try catalog.start("read", "{\"path\":\"dep:c.txt\"}", false, &stop),
+        arena,
+    );
+    errdefer std.debug.print("secret set: {s}\n", .{in_set.text});
+    try testing.expect(in_set.failed);
+    try testing.expect(std.mem.find(u8, in_set.text, dep) != null);
+    try testing.expect(std.mem.find(u8, in_set.text, "dep_value") == null);
+    // The user's Deny: the refusal says so, and no file bytes come back.
+    var probe: GrantProbe = .{ .answer = false, .arena = arena };
+    gate.secret_offer = probe.seam();
+    const denied = try catalog.wait(
+        try catalog.start("read", "{\"path\":\"priv:b.txt\"}", false, &stop),
+        arena,
+    );
+    errdefer std.debug.print("denied: {s}\n", .{denied.text});
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.endsWith(u8, denied.text, " (the user denied access to it)"));
+    try testing.expectEqual(1, probe.cards);
+    try testing.expectEqualStrings(priv, probe.path);
+    // A path tool's own call asks through the gate the same way.
+    const absolute = try std.json.Stringify.valueAlloc(arena, .{
+        .path = try std.fs.path.join(arena, &.{ priv, "b.txt" }),
+    }, .{});
+    const call: @import("agent.zig").ToolCall = .{ .id = "c1", .name = "read", .args = absolute };
+    const gate_denied = try gate.decide(call, .model);
+    try testing.expect(gate_denied == .deny);
+    errdefer std.debug.print("gate denied: {s}\n", .{gate_denied.deny});
+    try testing.expect(std.mem.endsWith(u8, gate_denied.deny, " (the user denied access to it)"));
+    try testing.expectEqual(2, probe.cards);
+    // A grant: the call passes, and the next one asks no more.
+    probe = .{ .answer = true, .arena = arena };
+    for (0..2) |_| {
+        const granted = try catalog.wait(
+            try catalog.start("read", "{\"path\":\"priv:b.txt\"}", false, &stop),
+            arena,
+        );
+        errdefer std.debug.print("granted: {s}\n", .{granted.text});
+        try testing.expect(!granted.failed);
+        try testing.expect(std.mem.find(u8, granted.text, "secret_value") != null);
+    }
+    try testing.expect(try gate.decide(call, .model) != .deny);
+    try testing.expectEqual(1, probe.cards);
+    // The floor is never offered.
+    const floor = try catalog.wait(
+        try catalog.start("read", "{\"path\":\"keys:id_rsa\"}", false, &stop),
+        arena,
+    );
+    try testing.expect(floor.failed);
+    try testing.expectEqual(1, probe.cards);
 }
 
 test "session catalog: rooted Scout handles use the receiver's current read policy" {
