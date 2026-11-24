@@ -1373,6 +1373,32 @@ fn answer(
         try picks.append(arena, .{ .entry = entry, .asked = "" });
         last_body = entry;
     }
+    if (eager_scope != null and bodies.count > 0) {
+        for (sources) |source| {
+            if (source.language == null) return files.fail(
+                arena,
+                "unavailable structural definitions at {s}; line-based guesses are not kind " ++
+                    "results; source not supplied",
+                .{source.full},
+            );
+        }
+    }
+    const kinds_only = eager_scope == null and names.len == 0 and bodies.count > 0;
+    if (kinds_only and picks.items.len == 0 and !shape.structured and sources.len == 1) {
+        var kinds: Io.Writer.Allocating = .init(arena);
+        for (bodies.order[0..bodies.count], 0..) |kind, index| {
+            if (index > 0) kinds.writer.writeAll(", ") catch return error.OutOfMemory;
+            kinds.writer.writeAll(@tagName(kind)) catch return error.OutOfMemory;
+        }
+        if (sources[0].language == null) return .{ .text = try arena.print(
+            "{s}: no line-based guess of kind {s}; absence is not established",
+            .{ where, kinds.written() },
+        ) };
+        return .{ .text = try arena.print(
+            "{s}: no definition of kind {s} ({d} definitions; outline=true lists them)",
+            .{ where, kinds.written(), all.len },
+        ) };
+    }
     if (eager_scope) |scope| {
         for (bodies.order[0..bodies.count]) |kind| {
             if (!present.contains(kind)) return files.fail(
@@ -2960,6 +2986,44 @@ test "read defs: a missing file with symbols searches its folder, then the proje
         try testing.expect(outside.failed);
         try testing.expect(std.mem.find(u8, outside.text, "searched") == null);
     }
+}
+
+test "read defs: kinds with no match in a file, and a kind union over line-based guesses" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("lib/m.swift", "func run() {\n    go()\n}\n");
+    const grammar = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"kinds\":[\"enum\",\"union\"],\"body\":true}",
+        false,
+    );
+    try testing.expect(!grammar.failed);
+    try testing.expectEqualStrings(
+        "src/a.zig: no definition of kind enum, union (4 definitions; outline=true lists them)",
+        grammar.text,
+    );
+    const guessed = try fixture.call(
+        files.read,
+        "{\"path\":\"lib/m.swift\",\"kinds\":[\"class\"],\"body\":true}",
+        false,
+    );
+    try testing.expect(!guessed.failed);
+    try testing.expectEqualStrings(
+        "lib/m.swift: no line-based guess of kind class; absence is not established",
+        guessed.text,
+    );
+    // An eager mention is a kind union: line-based guesses are not kind results.
+    var left: u32 = 1 << 20;
+    const arena = fixture.arena_state.allocator();
+    const kind_args = "{\"path\":\"lib/m.swift\",\"kinds\":[\"function\"],\"body\":true}";
+    const args = Args.parse(arena, kind_args);
+    const union_result = try read_mention(arena, &fixture.context, args, &left);
+    try testing.expect(union_result.failed);
+    const full = try std.fs.path.join(arena, &.{ fixture.context.root, "lib/m.swift" });
+    const want = try std.fmt.allocPrint(arena, "unavailable structural definitions at {s}; " ++
+        "line-based guesses are not kind results; source not supplied", .{full});
+    try testing.expectEqualStrings(want, union_result.text);
 }
 
 test "read defs: a missing file's recovery search over the candidate limit is incomplete" {
