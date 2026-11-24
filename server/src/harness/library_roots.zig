@@ -17,7 +17,6 @@ const FILE_BYTES_MAX = 64 * 1024;
 const LIST_MAX = 32;
 const LEARN_LINES_MAX = 200;
 const LEARN_BYTES_MAX = 64 * 1024;
-const TEXT_BYTES_MAX = 8 * 1024 * 1024;
 const PATH_BYTES_MAX = confine.PATH_BYTES_MAX;
 const CONFIG_FILE = ".ymir/roots.json";
 const NONE = "no library roots here. Add one in .ymir/roots.json or ~/.ymir/roots.json as " ++
@@ -1160,27 +1159,6 @@ pub const Dispatch = struct {
     problems: []const u8 = "",
     result: ?catalog.Result = null,
 
-    pub fn show(
-        dispatch: Dispatch,
-        arena: Allocator,
-        cwd: []const u8,
-        result: catalog.Result,
-    ) Allocator.Error!catalog.Result {
-        if (dispatch.used.items.len == 0) return result;
-        const overflow: catalog.Result = .{
-            .text = "scout packet exceeds output bound; narrow queries",
-            .failed = true,
-        };
-        var shaped = result;
-        shaped.text = (try shape(arena, cwd, result.text, dispatch.used.items)) orelse
-            return dispatch.with_problems(arena, overflow);
-        shaped.details_json = (try shape(arena, cwd, result.details_json, dispatch.used.items)) orelse
-            return dispatch.with_problems(arena, overflow);
-        shaped.nav = (try shape(arena, cwd, result.nav, dispatch.used.items)) orelse
-            return dispatch.with_problems(arena, overflow);
-        return dispatch.with_problems(arena, shaped);
-    }
-
     pub fn with_problems(
         dispatch: Dispatch,
         arena: Allocator,
@@ -1282,43 +1260,6 @@ fn translate(
     return null;
 }
 
-fn shape(
-    arena: Allocator,
-    cwd: []const u8,
-    text: []const u8,
-    used: []const Root,
-) Allocator.Error!?[]const u8 {
-    if (text.len > TEXT_BYTES_MAX) return null;
-    if (text.len == 0) return text;
-    var result = text;
-    for (used) |root| {
-        const alias = try std.mem.concat(arena, u8, &.{ root.name, ":" });
-        const shown = relative(cwd, root.path) orelse root.path;
-        for ([_][]const u8{ root.path, shown }) |prefix| {
-            if (prefix.len == 0) continue;
-            if (eql(result, prefix)) {
-                result = alias;
-                continue;
-            }
-            for ([_][]const u8{ "/", "\\", "\"" }) |suffix| {
-                const from = try std.mem.concat(arena, u8, &.{ prefix, suffix });
-                const matches = std.mem.count(u8, result, from);
-                if (matches == 0) continue;
-                const to = if (suffix[0] == '"') try std.mem.concat(
-                    arena,
-                    u8,
-                    &.{ alias, suffix },
-                ) else alias;
-                const growth = to.len -| from.len;
-                if (growth != 0 and matches > @divFloor(TEXT_BYTES_MAX - result.len, growth))
-                    return null;
-                result = try std.mem.replaceOwned(u8, arena, result, from, to);
-            }
-        }
-    }
-    return result;
-}
-
 test "library roots: a changed configuration link cannot authorize the opened bytes" {
     if (confine.NATIVE == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -1352,24 +1293,4 @@ test "library roots: a changed configuration link cannot authorize the opened by
     try testing.expect(entries.get("mine") == null);
     try testing.expectEqual(@as(usize, 1), data.problems.items.len);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "project/effect", .{}));
-}
-
-test "library roots: Scout refuses a packet that would grow past its output bound" {
-    const testing = std.testing;
-    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer memory.deinit();
-    const arena = memory.allocator();
-    var dispatch: Dispatch = .{ .request = .null };
-    try dispatch.used.append(arena, .{
-        .name = "long_name",
-        .path = "/x",
-        .source = .config,
-    });
-    const input = try arena.alloc(u8, TEXT_BYTES_MAX - 2);
-    @memset(input, 'z');
-    @memcpy(input[0..3], "/x/");
-    const result = try dispatch.show(arena, "/project", .{ .text = input });
-    try testing.expect(result.failed);
-    try testing.expectEqualStrings("scout packet exceeds output bound; narrow queries", result.text);
-    try testing.expectEqualStrings("", result.details_json);
 }
