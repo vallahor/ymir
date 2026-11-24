@@ -59,6 +59,35 @@ pub const Tool = struct {
     nested_refusal: ?[]const u8 = null,
 };
 
+/// A script's empty table comes as an empty object ({}), as json.encode writes it. A field
+/// of `T` that takes a list or a string reads `{}` as an empty list, as the helper's Lua
+/// table would.
+pub fn empty_lists(comptime T: type, arena: std.mem.Allocator, input: *std.json.Value) void {
+    if (input.* != .object) return;
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, Field| {
+        if (comptime @typeInfo(Field) == .pointer) {
+            if (input.object.getPtr(name)) |field| {
+                if (field.* == .object and field.object.count() == 0) {
+                    field.* = .{ .array = .init(arena) };
+                }
+            }
+        }
+    }
+}
+
+/// A helper's arguments as `T`, with empty_lists applied.
+pub fn parse_lists(
+    comptime T: type,
+    arena: std.mem.Allocator,
+    json: []const u8,
+    options: std.json.ParseOptions,
+) (std.json.ParseError(std.json.Scanner) || std.json.ParseFromValueError)!T {
+    var input = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, options);
+    empty_lists(T, arena, &input);
+    return std.json.parseFromValueLeaky(T, arena, input, options);
+}
+
 pub const Result = struct {
     text: []const u8,
     /// The structured fields as one JSON object ("": none).

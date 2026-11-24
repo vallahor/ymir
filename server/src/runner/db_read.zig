@@ -118,7 +118,7 @@ fn parse_args(comptime T: type, arena: Allocator, json: []const u8) Error!T {
             return if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
         return if (T == DbArgs) .{ .sql = shorthand } else .{ .id = shorthand };
     }
-    return std.json.parseFromSliceLeaky(T, arena, input, .{}) catch |err|
+    return @import("../codemode/catalog.zig").parse_lists(T, arena, input, .{}) catch |err|
         if (err == error.OutOfMemory) error.OutOfMemory else error.BadArguments;
 }
 

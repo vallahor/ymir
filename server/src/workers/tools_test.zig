@@ -754,7 +754,7 @@ test "workers tools: plan with a create action shows the outline" {
     try rig.init();
     defer rig.deinit();
     const created = try rig.go(
-        "text(tools.plan{action='create', title='t', steps={{title='s', accept={}}}})",
+        "text(tools.plan{action='create', title='t', steps={{title='s'}}})",
     );
     try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", created.text);
     try testing.expect(!created.failed);
@@ -797,7 +797,7 @@ test "workers tools: plan create keeps its guide data after streaming" {
         .{ .mode = .on },
     );
     defer stream.destroy();
-    const code = "text(tools.plan{action='create',title='t',steps={{title='s',accept={}}}})";
+    const code = "text(tools.plan{action='create',title='t',steps={{title='s'}}})";
     try stream.feed("{\"code\":\"" ++ code ++ "\"}");
     const result = (try stream.finish(rig.arena.allocator(), code, &rig.stop)).?;
     try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", result.text);
@@ -1086,6 +1086,11 @@ test "workers tools: the msg tool reads its arguments as the reference does" {
         .{ .code = "action=\"forward\", id=99", .text = "msg forward: no message #99 of yours" },
         .{ .code = "action=\"sent\", id=1.5", .text = "msg: the arguments are not JSON" },
         .{ .code = "action=\"send\", to=3, text=\"x\"", .text = "msg: the arguments are not JSON" },
+        // to={} is an empty object, not a list of ids.
+        .{
+            .code = "action=\"send\", to={}, text=\"x\"",
+            .text = "msg: the arguments are not JSON",
+        },
     };
     for (refusals) |case| {
         const got = try rig.go(try arena.print(

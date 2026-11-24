@@ -2684,7 +2684,7 @@ test "codemode helpers: gate, tests, headless and transcript take the reference 
         .{
             .source = "pcall(transcript, {limit=10.5, role={}, tool=false})",
             .text = "(no output)",
-            .seen = "transcript {\"limit\":10.5,\"role\":[]}",
+            .seen = "transcript {\"limit\":10.5,\"role\":{}}",
         },
     };
     for (transcript_cases) |c| {
@@ -2767,9 +2767,15 @@ test "codemode helpers: an empty list of a helper is [], a plain empty table is 
             .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode({})",
             .text = "[] {}",
         },
-        // in tool arguments an empty table is an empty list; the script's table does not change
+        // In tool arguments an empty table is an empty object, as json.encode writes it;
+        // json.array{} is an empty list. The script's table does not change.
         .{
             .source = "local a = {} tools.read{path='z', symbols=a} return json.encode(a)",
+            .text = "{}",
+            .calls = "read {\"path\":\"z\",\"symbols\":{}}\n",
+        },
+        .{
+            .source = "tools.read{path='z', symbols=json.array{}} return json.encode({})",
             .text = "{}",
             .calls = "read {\"path\":\"z\",\"symbols\":[]}\n",
         },

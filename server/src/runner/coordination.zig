@@ -473,7 +473,7 @@ fn msg(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    var args = std.json.parseFromSliceLeaky(
+    var args = catalog_module.parse_lists(
         MsgArgs,
         arena,
         args_json,

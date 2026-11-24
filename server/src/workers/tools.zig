@@ -1603,12 +1603,14 @@ const MAIL_APPROVAL_PREFIX = "[ymir approval] ";
 const MSG_SPACE = " \t\r\n\x0b\x0c";
 
 fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
-    const input = try parse(std.json.Value, arena, args_json);
+    var input = try parse(std.json.Value, arena, args_json);
     if (input != .object) return coordinator.msg_action(arena, input);
     // The msg{} helper of a script with no coordination has no action: the catalog's msg
     // serves it (codemode helpers).
-    const action = input.object.get("action") orelse
+    const action = input.object.get("action") orelse {
+        catalog_module.empty_lists(MsgArgs, arena, &input);
         return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+    };
     const to = input.object.get("to") orelse .null;
     const send = action == .string and std.mem.eql(u8, action.string, "send");
     if (send and to == .array and coordinator.in_script) {

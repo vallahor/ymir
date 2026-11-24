@@ -3632,8 +3632,9 @@ fn is_dropped(dropped: []const []const u8, key: []const u8) bool {
     return false;
 }
 
-/// The JSON form of an argument: an empty table with no JSON kind is an empty list ([]), as in
-/// steps={{title="s", accept={}}}. Tables are copied, so the script's tables do not change.
+/// The JSON form of an argument: an empty table with no JSON kind is an empty object ({}), as
+/// json.encode writes a plain Lua table; json.array{} is an empty list. Tables are copied, so
+/// the script's tables do not change.
 fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
     if (v.kind != .table or v.u.t == ev.json_null or depth >= ARGS_DEPTH_MAX) return v;
     const t = v.u.t;
@@ -3649,7 +3650,7 @@ fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, depth + 1));
         count += 1;
     }
-    if (count == 0 and kind == .none) ev.o.tables.items(.meta)[@backingInt(copy)] = .array;
+    if (count == 0 and kind == .none) ev.o.tables.items(.meta)[@backingInt(copy)] = .object;
     return value.table_value(copy);
 }
 
