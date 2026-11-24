@@ -559,7 +559,11 @@ pub fn loc_file(loc: []const u8) []const u8 {
 }
 
 /// `text` with each "CWD/" removed.
-fn without_cwd(arena: Allocator, cwd: []const u8, text: []const u8) error{OutOfMemory}![]const u8 {
+pub fn without_cwd(
+    arena: Allocator,
+    cwd: []const u8,
+    text: []const u8,
+) error{OutOfMemory}![]const u8 {
     if (cwd.len == 0) return text;
     const prefix = try arena.print("{s}/", .{cwd});
     return std.mem.replaceOwned(u8, arena, text, prefix, "");

@@ -890,6 +890,11 @@ fn ops_of(
                     eql(nested.name, "headless")))
                 {
                     op.report = nested.text;
+                    // The runner's command is the scope: a run covers a package only when its
+                    // command names it.
+                    const report = parse(arena, nested.text);
+                    const command = if (report) |value| text_of(value, "command") else "";
+                    op.scope = try phase_module.without_cwd(arena, context.cwd, command);
                     const at = if (op.failed)
                         try report_loc(arena, nested.text, context.cwd)
                     else
@@ -1863,6 +1868,42 @@ test "guide: a script's failed tests{} call is a declared verification placed at
     try testing.expect(std.mem.find(u8, line, "text(tools.read{path=\"src/a_test.zig\", " ++
         "offset=2, limit=11})\ntext(tools.read{path=\"src/a.zig\", symbol=\"check\"})") != null);
     try testing.expect(guide.failed);
+}
+
+test "guide: a passing tests{} run covers the changed files only when its command names them" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = ".ymir/checks.json", .data = "{}" });
+    const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena.allocator());
+    const context: Context = .{ .io = testing.io, .cwd = cwd };
+    const write = [_]Call{.{ .name = "write", .args = "{\"path\":\"file.txt\"}" }};
+    // The arguments name the package, but the runner's command does not: a pass, not done.
+    const bare = [_]Call{.{
+        .name = "tests",
+        .args = "{\"packages\":[\".\"]}",
+        .text = "{\"ok\":true,\"failures\":[],\"command\":\"/usr/bin/true\"}",
+    }};
+    const script = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"x\"}", .nested = &bare }};
+    _ = try guide.turn(arena.allocator(), context, &write, false);
+    const passed = try guide.turn(arena.allocator(), context, &script, false);
+    try testing.expectEqualStrings(PREFIX ++ "A verification passed after the last edit of " ++
+        "file.txt. If it covers the request, answer; else run the one that does, once.", passed);
+    try testing.expectEqual(phase_module.Phase.checked, guide.phase.phase);
+    // The command names the folder of file.txt: the pass covers the change.
+    const named = [_]Call{.{
+        .name = "tests",
+        .args = "{\"packages\":[\".\"]}",
+        .text = "{\"ok\":true,\"failures\":[],\"command\":\"go test .\"}",
+    }};
+    const run = [_]Call{.{ .name = "codemode", .args = "{\"code\":\"y\"}", .nested = &named }};
+    _ = try guide.turn(arena.allocator(), context, &write, false);
+    _ = try guide.turn(arena.allocator(), context, &run, false);
+    try testing.expectEqual(phase_module.Phase.done, guide.phase.phase);
 }
 
 test "guide: test_file knows test names and folders" {

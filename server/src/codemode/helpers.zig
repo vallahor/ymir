@@ -3084,7 +3084,7 @@ fn run_runner(
         const kept = ran.failures[0..@min(ran.failures.len, GUIDE_FAILURES_MAX)];
         const report_json = try std.json.Stringify.valueAlloc(
             arena,
-            .{ .ok = ran.ok, .failures = kept },
+            .{ .ok = ran.ok, .failures = kept, .command = command },
             .{},
         );
         try amend(ev, 1, @tagName(kind), args_json, report_json, !ran.ok);
