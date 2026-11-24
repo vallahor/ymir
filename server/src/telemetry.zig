@@ -266,6 +266,8 @@ pub const RunStats = struct {
     fallbacks: u32 = 0,
     /// Answers cut at the output limit or empty that the run asked again.
     stops: u32 = 0,
+    /// Stream rules that cut an answer (`agent/rules.zig`).
+    rules: u32 = 0,
     rewinds: u32 = 0,
     rewound_messages: u32 = 0,
     /// The cache diagnostics of the run's requests.
@@ -387,12 +389,13 @@ pub const RunStats = struct {
             stats.gap_writes,
             stats.gap_write_tokens,
         });
-        try w.print("\"retries\":{d},\"fallbacks\":{d},\"stops\":{d},\"rules\":0,\"rewinds\":{d}," ++
-            "\"rewoundMsgs\":{d},\"reviews\":0,\"reviewNotes\":0,\"reviewSkipped\":0," ++
-            "\"tools\":{{", .{
+        try w.print("\"retries\":{d},\"fallbacks\":{d},\"stops\":{d},\"rules\":{d}," ++
+            "\"rewinds\":{d},\"rewoundMsgs\":{d},\"reviews\":0,\"reviewNotes\":0," ++
+            "\"reviewSkipped\":0,\"tools\":{{", .{
             stats.retries,
             stats.fallbacks,
             stats.stops,
+            stats.rules,
             stats.rewinds,
             stats.rewound_messages,
         });

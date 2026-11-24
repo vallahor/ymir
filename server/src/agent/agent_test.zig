@@ -6272,6 +6272,10 @@ test "agent core: stream rules: a tool rule cuts on the call's arguments, not on
     try h.start(&replies, false);
     defer h.close();
     h.native.config.rules_dirs = &rule.dirs;
+    h.native.config.run_stats = try rule.arena.allocator().print(
+        ".zig-cache/tmp/{s}/run_stats.jsonl",
+        .{rule.tmp.sub_path},
+    );
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "go" });
@@ -6293,4 +6297,12 @@ test "agent core: stream rules: a tool rule cuts on the call's arguments, not on
         try last_user_text(arena.allocator(), bodies[1]),
     );
     try testing.expect(std.mem.find(u8, bodies[1], "rm -rf /") == null);
+    // Both requests count; the run line counts the rule.
+    const stats = try json_lines(arena.allocator(), rule.tmp.dir, "run_stats.jsonl");
+    try testing.expectEqual(3, stats.len);
+    const run = stats[2];
+    try testing.expectEqualStrings("run_stats", run.get("type").?.string);
+    try testing.expectEqual(2, run.get("requests").?.integer);
+    try testing.expectEqual(1, run.get("rules").?.integer);
+    try testing.expectEqual(0, run.get("retries").?.integer);
 }

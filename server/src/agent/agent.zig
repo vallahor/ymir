@@ -2342,6 +2342,7 @@ fn rule_cut(native: *Native, collect: *Collect, index: u8) TurnError!Answer {
     assert(!collect.early);
     if (collect.started) try native.push_text(.message_end, "");
     native.rules.fire(index);
+    native.run_stats.rules += 1;
     const rule = &native.rules.rules.items[index];
     try native.append_reminder(try rules_module.reminder(collect.arena, rule));
     try native.push_level_text(.warning, try rules_module.note(collect.arena, rule));
