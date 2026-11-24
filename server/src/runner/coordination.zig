@@ -3834,7 +3834,7 @@ fn status_head_write(
 
 /// `path` as a tool shows it: relative to `cwd` inside it ("." for `cwd` itself), else as
 /// it is.
-fn path_display(
+pub fn path_display(
     arena: Allocator,
     io: std.Io,
     cwd: []const u8,

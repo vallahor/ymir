@@ -24,6 +24,7 @@ const eval = @import("../lua/eval.zig");
 const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
 const support_json = @import("../lua/support/json.zig");
+const coordination_module = @import("../runner/coordination.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
@@ -598,7 +599,7 @@ pub fn run(
         }
     }
     const body = if (message.len > 0) message else "the script does not parse";
-    return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), options.prefetched);
+    return read_ahead(arena, try syntax_refusal(arena, source, body, catalog, null), &options);
 }
 
 /// The pre-run check of the literal calls that can run: a call of a tool the catalog does not
@@ -646,7 +647,7 @@ fn run_parsed(
         return read_ahead(
             arena,
             try refusal(arena, "script error: no code ran", problems, source.len),
-            options.prefetched,
+            &options,
         );
     }
     if (options.prerun) |check| {
@@ -655,7 +656,7 @@ fn run_parsed(
         if (refused.len > 0) return read_ahead(
             arena,
             try refusal(arena, "", refused, source.len),
-            options.prefetched,
+            &options,
         );
     }
     var runner: Runner = .{
@@ -1311,15 +1312,16 @@ fn open_line(source: []const u8, message: []const u8, line: u32) u32 {
 fn read_ahead(
     arena: Allocator,
     result: Result,
-    prefetched: []const Prefetched,
+    options: *const Options,
 ) Allocator.Error!Result {
+    const prefetched = options.prefetched;
     if (prefetched.len == 0) return result;
     var w: std.ArrayList(u8) = .empty;
     try w.appendSlice(arena, result.text);
     try w.appendSlice(arena, "\nRead while the arguments streamed (no effect ran): ");
     for (prefetched, 0..) |call, i| {
         if (i > 0) try w.appendSlice(arena, "; ");
-        const what = try call_what(arena, call.args_json);
+        const what = try call_what(arena, .of(options), call.args_json);
         try w.appendSlice(arena, call.name);
         if (what.len > 0) try w.print(arena, " {s}", .{what});
     }
@@ -2200,7 +2202,7 @@ fn begin_nested(
             .{runner.options.calls_max},
         );
         runner.stop = .run_limit;
-        runner.stop_at = try stop_position(runner.arena, runner.calls.items, name, args_json);
+        runner.stop_at = try stop_position(runner, name, args_json);
     }
     try eval.check_stop(ev, 0);
     const target = catalog_module.CallName.decode(name);
@@ -2286,7 +2288,7 @@ fn begin_handle(
         try drain_handles(runner, runner.handles.len);
         runner.limit_err = "Lua live argument budget exhausted";
         runner.stop = .run_limit;
-        runner.stop_at = try stop_position(runner.arena, runner.calls.items, tool.name, args_json);
+        runner.stop_at = try stop_position(runner, tool.name, args_json);
         try eval.check_stop(ev, 0);
         unreachable;
     }
@@ -2446,7 +2448,7 @@ fn record_nested(
     if (runner.stop == null and result_bytes > runner.options.job_bytes) {
         runner.limit_err = "Lua live result budget exhausted";
         runner.stop = .run_limit;
-        runner.stop_at = try stop_position(runner.arena, runner.calls.items, name, args_json);
+        runner.stop_at = try stop_position(runner, name, args_json);
         runner.refused_bytes = result_bytes;
         result = .{ .text = "", .failed = true };
     }
@@ -2488,7 +2490,7 @@ fn record_nested(
     const owned_name = try runner.arena.dupe(u8, name);
     try runner.calls.append(runner.arena, .{
         .name = owned_name,
-        .what = try call_what(runner.arena, args_json),
+        .what = try call_what(runner.arena, .of(&runner.options), args_json),
         .failed = result.failed,
         .read = read,
         .outline_read = result.outline_read,
@@ -4077,8 +4079,20 @@ fn miss_handled(runner: *const Runner, k: u32) bool {
 
 // ---- the report
 
-/// "path action step state" of a call's arguments, at most WHAT_MAX bytes ("" when none).
-fn call_what(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8 {
+/// Where a call's path shows from: the run's folder, and the I/O that resolves a linked
+/// spelling of it. No folder or no I/O: a path shows as the script gave it.
+const Place = struct {
+    root: []const u8 = "",
+    io: ?std.Io = null,
+
+    fn of(options: *const Options) Place {
+        return .{ .root = options.root, .io = options.io };
+    }
+};
+
+/// "path action step state" of a call's arguments, at most WHAT_MAX bytes ("" when none). The
+/// path shows as a tool shows it: relative to the run's folder inside it, else absolute.
+fn call_what(arena: Allocator, place: Place, args_json: []const u8) Allocator.Error![]const u8 {
     const parsed = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -4092,11 +4106,16 @@ fn call_what(arena: Allocator, args_json: []const u8) Allocator.Error![]const u8
     var parts: std.ArrayList(u8) = .empty;
     for ([_][]const u8{ "path", "action", "step", "state" }) |key| {
         const field = parsed.object.get(key) orelse continue;
-        const text = switch (field) {
+        var text = switch (field) {
             .string => |s| s,
             .integer => |i| try arena.print("{d}", .{i}),
             else => continue,
         };
+        if (std.mem.eql(u8, key, "path") and field == .string) {
+            if (place.io) |io| {
+                text = try coordination_module.path_display(arena, io, place.root, text);
+            }
+        }
         if (parts.items.len > 0) try parts.append(arena, ' ');
         try parts.appendSlice(arena, text);
     }
@@ -4290,16 +4309,17 @@ fn failure_of(runner: *Runner, tool_failed: bool) Allocator.Error!?failure_modul
 /// Where a run limit stopped the script, at the refused call `name`, and how to go on: the
 /// calls that ran, and how many of them were calls of the same tool.
 fn stop_position(
-    arena: Allocator,
-    calls: []const Call,
+    runner: *const Runner,
     name: []const u8,
     args_json: []const u8,
 ) Allocator.Error![]const u8 {
+    const arena = runner.arena;
+    const calls = runner.calls.items;
     var same: usize = 0;
     for (calls) |call| {
         if (std.mem.eql(u8, call.name, name)) same += 1;
     }
-    const what = try call_what(arena, args_json);
+    const what = try call_what(arena, .of(&runner.options), args_json);
     const call = if (what.len > 0) try arena.print("{s} {s}", .{ name, what }) else name;
     return arena.print(
         "stopped at call {d} ({s}): {d} calls ran, {d} of them {s}; the text above is kept. " ++
@@ -4585,4 +4605,38 @@ test "codemode limits: the values of the model-facing limits table" {
     try testing.expectEqual(@as(usize, 1 << 20), lua_host.VALUE_LIMIT);
     try testing.expectEqual(@as(usize, 1 << 20), file_helpers.READ_WHOLE_MAX);
     try testing.expectEqual(@as(usize, 8 << 20), @import("../harness/files.zig").RAW_BYTES_MAX);
+}
+
+test "codemode call_what: a call's path shows relative to the run's folder, as a tool shows it" {
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "root");
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const place: Place = .{ .root = root, .io = testing.io };
+    // A path outside the folder shows whole, cut at WHAT_MAX as every call's what.
+    const outside = try std.fs.path.join(arena, &.{ base, "out.txt" });
+    const outside_shown = if (outside.len <= WHAT_MAX) outside else try arena.print(
+        "{s}…",
+        .{outside[0 .. WHAT_MAX - "...".len]},
+    );
+    const Case = struct { path: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .path = "./foo.lua", .want = "foo.lua" },
+        .{ .path = "./foo/init.lua", .want = "foo/init.lua" },
+        .{ .path = try std.fs.path.join(arena, &.{ root, "a", "b.txt" }), .want = "a/b.txt" },
+        .{ .path = root, .want = "." },
+        .{ .path = "../out.txt", .want = outside_shown },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .path = case.path }, .{});
+        try testing.expectEqualStrings(case.want, try call_what(arena, place, args));
+    }
+    // No I/O: the path as the script gave it.
+    const args = "{\"path\":\"./foo.lua\",\"action\":\"x\"}";
+    try testing.expectEqualStrings("./foo.lua x", try call_what(arena, .{ .root = root }, args));
 }
