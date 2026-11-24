@@ -2842,7 +2842,11 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     const untimed_from = runner.clock.mark();
     try drain_handles(runner, runner.handles.len);
-    const result = if (runner.options.coordination) |link|
+    const native_wait = waits and runner.options.coordination != null and
+        runner.catalog.find("worker") != null;
+    const result = if (native_wait)
+        try call_wait_tools(ev, runner, call_json)
+    else if (runner.options.coordination) |link|
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
         try call_catalog(ev, runner, name, call_json, true)
@@ -2852,7 +2856,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try ev.arena.print("{s}: not available in this server yet", .{name}),
         );
     const took_ms = runner.clock.since(untimed_from);
-    if (UNTIMED.has(name) or helper == .wait_workers) runner.clock.add_untimed(took_ms);
+    if (!native_wait and (UNTIMED.has(name) or helper == .wait_workers)) {
+        runner.clock.add_untimed(took_ms);
+    }
     if (waits) runner.waited_ms += took_ms;
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
     // A coordination error has no position; a done{} that misses its form (the text ends with
@@ -2999,6 +3005,55 @@ fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
     if (empty) return runner.filed;
     if (std.mem.find(u8, text, runner.filed[REPORT_FILED.len..]) != null) return text;
     return std.mem.concat(runner.arena, u8, &.{ text, "\n", runner.filed });
+}
+
+/// Waits read mail or one worker at a time. Keep each tool result in the call summary.
+fn call_wait_tools(ev: *Eval, runner: *Runner, args_json: []const u8) LuaFailure!Result {
+    const arena = ev.arena;
+    const Args = struct {
+        ids: []const []const u8 = &.{},
+        mail: bool = false,
+        call: ?i64 = null,
+        seconds: f64 = 30,
+    };
+    const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{}) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return eval.throw(ev, "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}");
+    };
+    if (args.mail or args.ids.len == 0) {
+        const payload = try std.json.Stringify.valueAlloc(arena, .{
+            .action = "read",
+            .id = args.call,
+            .timeout = args.seconds,
+        }, .{ .emit_null_optional_fields = false });
+        const result = try nested_call(ev, runner, "msg", payload, false, .agents, .ok);
+        if (result.failed) return tool_error(ev, "msg", result.text);
+        return result;
+    }
+    var rows: std.json.ObjectMap = .empty;
+    var notice: ?std.json.Value = null;
+    for (args.ids) |id| {
+        const payload = try std.json.Stringify.valueAlloc(arena, .{
+            .action = "wait",
+            .id = id,
+            .timeout = if (notice == null) args.seconds else 0,
+        }, .{});
+        const result = try nested_call(ev, runner, "worker", payload, false, .agents, .ok);
+        if (result.failed) return tool_error(ev, "worker", result.text);
+        const got = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return eval.throw(ev, "wait: the worker result is not JSON");
+        };
+        if (got == .object) {
+            if (got.object.get(id)) |row| try rows.put(arena, id, row);
+            if (notice == null) notice = got.object.get("notice");
+        }
+    }
+    if (notice) |note| try rows.put(arena, "notice", note);
+    return .{
+        .text = "",
+        .details_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rows }, .{}),
+    };
 }
 
 /// The arguments of a wait{} that waits at most `left_ms`: a longer `seconds` (or `timeout`, or

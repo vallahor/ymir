@@ -6518,6 +6518,92 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     try testing.expectEqualStrings("project.db", reply.text);
 }
 
+test "runner process: native worker and msg report intent and field errors" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local out = {}
+        \\local function run(f, a)
+        \\  local ok, r = pcall(f, a)
+        \\  out[#out+1] = tostring(ok)..' '..tostring(r)..' | '..json.encode(a)
+        \\end
+        \\run(tools.worker, {action='start', task='x', taks='y'})
+        \\run(tools.worker, {action='start', taks='y'})
+        \\run(tools.worker, {action='start', task='x', zzz=1})
+        \\run(tools.worker, {action='steer', arg='w1', msg='go'})
+        \\run(tools.worker, {action='resume', id='w2'})
+        \\run(tools.msg, {to='x'})
+        \\run(tools.msg, {action='progress', text='x'})
+        \\run(tools.msg, {action='send', text='x'})
+        \\run(tools.msg, {acton='send', to='s', text='x'})
+        \\return table.concat(out, '\n')
+    );
+    const expected =
+        "false worker: unknown field taks (did you mean task? it is given too); fields" ++
+        ": action, agent, discard, display_description, display_title, dry, effort, ex" ++
+        "pect, group, has_branch, has_worktree, id, ids, leftovers, lessons, match, ma" ++
+        "x, merged, metadata, minutes, model, name, of, older_than, orphans, plan, pol" ++
+        "icy, priority, restart, scout, scout_skip, skills, state, step, strategy, tas" ++
+        "k, text, timeout, tree, worktree | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
+        "k\":\"x\"}\nfalse worker: start requires receiver-local scout recipes or a no" ++
+        "nempty scout_skip reason\n(took taks as task) | {\"action\":\"start\",\"task" ++
+        "\":\"y\"}\nfalse worker: start requires receiver-local scout recipes or a non" ++
+        "empty scout_skip reason\n(ignored unknown field zzz; fields: action, agent, d" ++
+        "iscard, display_description, display_title, dry, effort, expect, group, has_b" ++
+        "ranch, has_worktree, id, ids, leftovers, lessons, match, max, merged, metadat" ++
+        "a, minutes, model, name, of, older_than, orphans, plan, policy, priority, res" ++
+        "tart, scout, scout_skip, skills, state, step, strategy, task, text, timeout, " ++
+        "tree, worktree) | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
+        "orker \"w1\" | {\"action\":\"steer\",\"id\":\"w1\",\"text\":\"go\"}\nfalse wo" ++
+        "rker: resume needs text: tools.worker{action=\"resume\", id=w2, text=\"what t" ++
+        "o do now\"}; fields: action, agent, discard, display_description, display_tit" ++
+        "le, dry, effort, expect, group, has_branch, has_worktree, id, ids, leftovers," ++
+        " lessons, match, max, merged, metadata, minutes, model, name, of, older_than," ++
+        " orphans, plan, policy, priority, restart, scout, scout_skip, skills, state, " ++
+        "step, strategy, task, text, timeout, tree, worktree | {\"action\":\"resume\"," ++
+        "\"id\":\"w2\"}\nfalse msg: action is required (progress, send, call, reply, r" ++
+        "ead, forward, sent); fields: action, id, text, timeout, to, urgent | {\"to\":" ++
+        "\"x\"}\nfalse msg: progress goes to your supervisor: tools.msg{action=\"progr" ++
+        "ess\", to=\"supervisor\", text=\"...\"}; fields: action, id, text, timeout, t" ++
+        "o, urgent | {\"action\":\"progress\",\"text\":\"x\"}\n" ++
+        "false msg: to is required: \"supervisor\", parent().id, a worker id or name, " ++
+        "\"*\" (your tree) or an array of ids; fields: action, id, text, timeout, " ++
+        "to, urgent | {\"action\":\"send\",\"text\":\"x\"}\n" ++
+        "false msg: nobody to send as \"s\" (\"supervisor\", parent(), a live worker's id or name, " ++
+        "\"*\" or an array of these)\n" ++
+        "(took acton as action) | {\"action\":\"send\",\"text\":\"x\",\"to\":\"s\"}";
+    const shown = std.mem.cut(u8, output.text, "\n\ntrace[") orelse
+        return error.MissingTrace;
+    try testing.expectEqualStrings(expected, shown[0]);
+    try testing.expect(!output.failed);
+}
+
+test "runner process: native worker wait failures name the worker tool" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local first = tools.wait{mail=true, seconds=0}
+        \\local second = tools.wait{ids={'w1'}}
+        \\tools.wait{ids={'w2'}}
+    );
+    const expected =
+        "[tool error: worker]\nworker: no worker w1\n" ++
+        "summary: call 2 failed (line 2): worker wait; 1 ok; 1 not run\n" ++
+        "calls[1]{n,status,tool,arg:raw}:\n  1,ok,msg,read\n" ++
+        "not_run[1]{line,code:raw}:\n  3,tools.wait{ids={'w2'}}\n\n" ++
+        "trace: 1 statement without changes (in the summary above)\n" ++
+        "not run: 1 statement with effects (in the summary above)\n" ++
+        "net: no file changed\nverified: none in this run";
+    try testing.expectEqualStrings(expected, output.text);
+    try testing.expect(output.failed);
+}
+
 test "runner process: native msg reads only the caller's unread mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -6637,6 +6723,15 @@ test "runner process: plan helper names missing plans before it changes selectio
         \\  assert(not ok and text == want, text)
         \\end
         \\refuse(plan, {step=1}, 'plan: this project has no open plan (create one).')
+        \\local open = 'plan: this project has no open plan (create one).'
+        \\refuse(plan, {step=1, who='x'}, open)
+        \\refuse(plan, {step=1, needs={1}}, open)
+        \\refuse(plan, {step=1, accept={'x'}}, open)
+        \\refuse(plan, {step=1, notes='x'}, open)
+        \\refuse(plan, {step=1, uses='x'}, 'plan.uses must be an array')
+        \\refuse(plan, {step=1, skills='x'}, 'plan.skills must be an array')
+        \\refuse(plan, {zz='x'}, 'plan: unknown field zz; fields: title, summary, steps, step, '
+        \\  .. 'state, brief, who, needs, uses, accept, notes, skills, plan')
         \\refuse(plan, {plan=3}, 'plan: no plan P3.')
         \\refuse(close, {step=1}, 'plan: this project has no open plan (create one).')
         \\refuse(close, {step=1, plan=3}, 'plan: no plan P3.')
