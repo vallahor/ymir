@@ -5158,6 +5158,26 @@ test "agent history log: a reopened session's first request carries the earlier 
     try testing.expect(first < answer and answer < std.mem.find(u8, body, "second question").?);
 }
 
+test "agent history log: a call that did not finish gets its missing result in the next request" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    const before = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "first answer" } },
+    };
+    testing.allocator.free(try run_session(&log, &before, &.{.{ .prompt = "first question" }}));
+    // The process died while the call ran: its result and the answer are not in the log.
+    const cut = for (log.rows.items, 0..) |row, index| {
+        if (std.mem.find(u8, row, "\"role\":\"toolResult\"") != null) break index;
+    } else return error.TestUnexpectedResult;
+    for (log.rows.items[cut..]) |row| testing.allocator.free(row);
+    log.rows.shrinkRetainingCapacity(cut);
+    const after = [_]fake.Reply{.{ .script = .{ .text = "second answer" } }};
+    const body = try run_session(&log, &after, &.{.{ .prompt = "second question" }});
+    defer testing.allocator.free(body);
+    try testing.expectEqual(1, std.mem.count(u8, body, "(no result: the call did not finish)"));
+}
+
 test "agent history log: the stored policy notice is in the reopened request once" {
     var log: MemoryLog = .{};
     defer log.deinit();

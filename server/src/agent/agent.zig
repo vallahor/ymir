@@ -1797,7 +1797,8 @@ fn request_of(
     reminder: ?Continuation,
 ) error{OutOfMemory}!types.Request {
     const view = try native.context_view(arena, true);
-    const projected = if (native.history.has_fold) try fold.pair_calls(arena, view) else view;
+    // Every call gets its result: a run that stopped mid-call left one without.
+    const projected = try fold.pair_calls(arena, view);
     const messages = if (reminder) |reason| messages: {
         const with_reminder = try arena.alloc(types.Message, projected.len + 1);
         @memcpy(with_reminder[0..projected.len], projected);
