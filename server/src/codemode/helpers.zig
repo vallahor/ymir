@@ -3165,7 +3165,6 @@ fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_modu
     try report.appendSlice(ev.arena, "}\n");
     try put_text(ev, data, "source", source);
     // Read checks fields but ignores unrecognized optional fields with a note.
-    const target = catalog_module.CallName.decode(tool.name);
     const strict = tool.strict and !(target == .builtin and target.builtin == .read);
     try put(ev, data, "strict", bool_value(strict));
     try put(ev, data, "types", value.table_value(types));
@@ -5437,7 +5436,12 @@ fn git_aliases(ev: *Eval, t: TableId) LuaFailure!TableId {
     return copy;
 }
 
-/// A whole number field of git, or its default.
+fn git_flag(ev: *Eval, t: TableId, field: []const u8) bool {
+    const item = get(ev, t, field);
+    return item.kind == .bool and value.truthy(item);
+}
+
+/// A whole number field of git, or its default when the field is not numeric.
 fn git_count(c: Call, t: TableId, field: []const u8, default: i64) LuaFailure!i64 {
     const v = get(c.ev, t, field);
     return switch (v.kind) {
@@ -5446,7 +5450,11 @@ fn git_count(c: Call, t: TableId, field: []const u8, default: i64) LuaFailure!i6
             "{s}: {s} is a whole number",
             .{ c.name(), field },
         ),
-        else => c.failf("{s}: {s} is a whole number", .{ c.name(), field }),
+        .float => if (std.math.isFinite(v.u.f) and v.u.f >= 0 and v.u.f <= 100_000)
+            @intFromFloat(v.u.f)
+        else
+            c.failf("{s}: {s} is a whole number", .{ c.name(), field }),
+        else => default,
     };
 }
 
@@ -5780,11 +5788,11 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         &.{ "blame", "dir" },
         "blame takes no other field",
     );
-    if (value.truthy(get(ev, t, "audit")) and get(ev, t, "rev").kind != .nil) return c.failf(
+    if (git_flag(ev, t, "audit") and get(ev, t, "rev").kind != .nil) return c.failf(
         "{s}: audit takes base= or nothing (the worktree), not rev=",
         .{c.name()},
     );
-    const symbols = value.truthy(get(ev, t, "symbols"));
+    const symbols = git_flag(ev, t, "symbols");
     const dir = get(ev, t, "dir");
     const g = if (dir.kind == .string) try arena.print(
         "git -C {s}",
@@ -5804,12 +5812,12 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             );
         }
     }
-    if (value.truthy(get(ev, t, "audit"))) return git_audit_command(c, t, g, scope.items);
-    const files = value.truthy(get(ev, t, "files"));
+    if (git_flag(ev, t, "audit")) return git_audit_command(c, t, g, scope.items);
+    const files = git_flag(ev, t, "files");
     if ((files or symbols) and scope.items.len == 0) try scope.appendSlice(arena, " --");
     const log = try git_log_limit(c, t, files);
     const context = try git_count(c, t, "context", 3);
-    const hunks = value.truthy(get(ev, t, "hunks")) or filtered;
+    const hunks = git_flag(ev, t, "hunks") or filtered;
     const show = get(ev, t, "show");
     if (show.kind == .string) {
         if (symbols) return git_show_symbols_command(c, g, value.as_str(&ev.o, show));
@@ -6270,7 +6278,7 @@ fn git_answer(
     out: ?TableId,
 ) LuaFailure![]const u8 {
     const ev = c.ev;
-    const symbols = value.truthy(get(ev, t, "symbols"));
+    const symbols = git_flag(ev, t, "symbols");
     const show = get(ev, t, "show");
     if (show.kind == .string) {
         if (symbols) return git_show_symbols_answer(c, value.as_str(&ev.o, show), output, out);
@@ -6282,14 +6290,14 @@ fn git_answer(
         if (out) |table| return git_data_blame(c, table, blame.u.t, output);
         return output;
     }
-    if (value.truthy(get(ev, t, "audit"))) return git_audit_answer(c, output, out);
+    if (git_flag(ev, t, "audit")) return git_audit_answer(c, output, out);
     const rev = try text_of(ev, get(ev, t, "rev"));
     const range = try text_of(ev, get(ev, t, "range"));
     const base = try text_of(ev, get(ev, t, "base"));
     const worktree = get(ev, t, "rev").kind != .string and
         get(ev, t, "range").kind != .string;
-    const patch = value.truthy(get(ev, t, "hunks")) or names.len > 0;
-    const files = value.truthy(get(ev, t, "files"));
+    const patch = git_flag(ev, t, "hunks") or names.len > 0;
+    const files = git_flag(ev, t, "files");
     if (out == null and names.len == 0 and !files and !symbols) {
         if (!worktree) return output;
         return git_worktree_text(c, output, base, patch, null);

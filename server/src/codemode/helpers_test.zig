@@ -2298,6 +2298,13 @@ test "codemode helpers: git case 43 reads one private repository through public 
     for ([_]Case{
         .{ .source = "return git()", .text = clean },
         .{ .source = "return git(false)", .text = clean },
+        .{ .source = "return git{symbols='x'}", .text = clean },
+        .{ .source = "return git_data{hunks='x'}.text", .text = clean },
+        .{ .source = "return git_data{log='x'}.text", .text = clean },
+        .{ .source = "return git_data{files='x'}.text", .text = clean },
+        .{ .source = "return git_data{context='x'}.text", .text = clean },
+        .{ .source = "return git_data{audit='x'}.text", .text = clean },
+        .{ .source = "return git_data{symbols='x'}.text", .text = clean },
         .{ .source = "return git{hunks=true,bse='main'}", .text = g4 },
         .{
             .source = "return select(2,pcall(git,{cwd='d',show='HEAD'}))",
