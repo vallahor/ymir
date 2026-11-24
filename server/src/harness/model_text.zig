@@ -636,7 +636,8 @@ test "harness model text: split reads keep escape and UTF-8 state" {
         var scan: CleanScanner = .{};
         var buffer: [expected.len]u8 = undefined;
         var writer: Writer = .fixed(&buffer);
-        for ([_][]const u8{ input_bytes[0..split], input_bytes[split..] }, [_]bool{ false, true }) |part, final| {
+        const halves = [_][]const u8{ input_bytes[0..split], input_bytes[split..] };
+        for (halves, [_]bool{ false, true }) |part, final| {
             var input = part;
             while (scan.next(&input, final)) |cleaned| try writer.writeAll(cleaned);
         }

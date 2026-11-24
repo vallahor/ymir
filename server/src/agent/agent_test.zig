@@ -172,7 +172,9 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                     try w.print(" in {s} as {s}", .{ start.parent, start.call_id });
                 try w.writeAll("\n");
             },
-            .tool_status => |status| try w.print("status {s}: {s}\n", .{ status.call_id, status.text }),
+            .tool_status => |status| try w.print("status {s}: {s}\n", .{
+                status.call_id, status.text,
+            }),
             .tool_end => |end| try w.print("result {s}{s}{s}{s}\n", .{ end.output, if (end.is_error)
                 " (error)"
             else
@@ -5538,7 +5540,10 @@ test "runner: foreground bash publishes live status" {
         "for ((i=0;i<500;i++)); do test -f release && { echo released; exit 0; }; " ++
         "sleep 0.02; done; exit 1";
     var h: Harness = undefined;
-    try h.start(&.{ .{ .script = .{ .tool = command } }, .{ .script = .{ .text = "done" } } }, false);
+    try h.start(&.{
+        .{ .script = .{ .tool = command } },
+        .{ .script = .{ .text = "done" } },
+    }, false);
     defer h.close();
     h.native.tools = @import("../harness/agent_tools.zig").of(&tools);
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -5570,10 +5575,16 @@ test "runner: foreground bash publishes live status" {
             const tool = runner.open_tools.items[0];
             try testing.expectEqualStrings("bash", tool.name);
             try testing.expect(!tool.pending);
-            const envelope = try gpa.print("\"item\":\"{s}\",\"type\":\"item.updated\"", .{tool.item});
+            const envelope = try gpa.print(
+                "\"item\":\"{s}\",\"type\":\"item.updated\"",
+                .{tool.item},
+            );
             defer gpa.free(envelope);
             try testing.expect(std.mem.find(u8, event, envelope) != null);
-            const data = try gpa.print("\"data\":{{\"item\":\"{s}\",\"status_text\":", .{tool.item});
+            const data = try gpa.print(
+                "\"data\":{{\"item\":\"{s}\",\"status_text\":",
+                .{tool.item},
+            );
             defer gpa.free(data);
             try testing.expect(std.mem.find(u8, event, data) != null);
             try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
