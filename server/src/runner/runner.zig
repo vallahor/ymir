@@ -5874,6 +5874,7 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const shown: usize = if (trusted) commands.len - 1 else commands.len;
     const work = if (runner.untrusted_root == null) runner.work else "";
     const skills = try skills_module.list(arena, runner.io, work, runner.home);
+    if (runner.skills) |context| context.mark_loaded(skills);
     try runner.reply(
         message.id,
         protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills },

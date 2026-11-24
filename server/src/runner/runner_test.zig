@@ -3518,6 +3518,17 @@ test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trus
     try testing.expectEqual(@as(usize, 0), count(listed_after, "\"name\":\"ymir-trust\""));
 }
 
+fn expect_probe_skill(arena: std.mem.Allocator, reply: []const u8, on: bool) !void {
+    const Reply = struct { result: protocol.CommandsListResult };
+    const decoded = try std.json.parseFromSliceLeaky(Reply, arena, reply, .{
+        .ignore_unknown_fields = true,
+    });
+    for (decoded.result.skills) |info| {
+        if (std.mem.eql(u8, info.name, "probe-skill")) return testing.expectEqual(on, info.on);
+    }
+    return error.MissingProbeSkill;
+}
+
 test "runner: skill commands and skills/set share durable context without a turn" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -3542,6 +3553,11 @@ test "runner: skill commands and skills/set share durable context without a turn
     );
     defer runner.close();
     runner.skills = &skills;
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"commands/list\"," ++
+        "\"params\":{\"session\":\"s_1\"}}";
+    const before = try send(fixture, &runner, list);
+    defer testing.allocator.free(before);
+    try expect_probe_skill(arena, before, false);
 
     const load = try testing.allocator.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/" ++
         "start\",\"params\":{{\"session\":\"s_1\",\"input\":{{\"text\":\"/ymir-skill " ++
@@ -3561,10 +3577,18 @@ test "runner: skill commands and skills/set share durable context without a turn
     defer testing.allocator.free(off);
     try testing.expectEqual(1, count(off, "\"id\":2,\"result\":{\"seq\":"));
 
+    const after_remove = try send(fixture, &runner, list);
+    defer testing.allocator.free(after_remove);
+    try expect_probe_skill(arena, after_remove, false);
+
     const on = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"skills/set\"," ++
         "\"params\":{\"session\":\"s_1\",\"name\":\"probe-skill\",\"on\":true}}");
     defer testing.allocator.free(on);
     try testing.expectEqual(1, count(on, "\"id\":3,\"result\":{\"seq\":"));
+
+    const after_inject = try send(fixture, &runner, list);
+    defer testing.allocator.free(after_inject);
+    try expect_probe_skill(arena, after_inject, true);
 
     const missing = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"skills/set\"," ++
         "\"params\":{\"session\":\"s_1\",\"name\":\"gone\",\"on\":true}}");

@@ -598,16 +598,9 @@ pub const Status = struct {
             leading += widths[i];
         }
         try ymui.spacer(ctx, @src(), .none);
-        if (skills) |button| if (!pixels) {
-            var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
-            const skills_text =
-                std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills";
-            if (try ymui.button(ctx, @src(), skills_text, .{
-                .tag = "status_skills",
-                .style = .subtle,
-                .on = button.open,
-            })) action = .skills;
-        };
+        if (skills) |button| {
+            if (try draw_skills_chip(ctx, button)) action = .skills;
+        }
         try usage_view.draw(
             &status.usage_popover,
             &status.usage,
@@ -640,7 +633,14 @@ pub const Status = struct {
         const widths = measurements[0..line.count];
         status.measure_format(ctx, &line, widths, more_skills != null);
         line.collapse(widths);
-        line.fit(widths, width);
+        var buffer: [PART_BYTES_MAX]u8 = undefined;
+        const chip_width = if (skills) |button|
+            ctx.text_size(.small, skills_chip_label(&buffer, button)).width +
+                2 * ctx.metrics.gap(.lg)
+        else
+            0;
+        const content_width = @max(0, width - chip_width);
+        line.fit(widths, content_width);
         status.row_id = try ymui.row_begin(ctx, @src(), .{
             .tag = "status",
             .width = .{ .fixed = width },
@@ -649,7 +649,12 @@ pub const Status = struct {
             .clip_x = true,
         });
         defer ymui.row_end(ctx);
-        return status.draw_format_parts(ctx, &line, widths, width);
+        const action = try status.draw_format_parts(ctx, &line, widths, content_width);
+        if (skills) |button| {
+            try ymui.spacer(ctx, @src(), .none);
+            if (try draw_skills_chip(ctx, button)) return .skills;
+        }
+        return action;
     }
 
     fn measure_format(
@@ -764,6 +769,22 @@ pub const Status = struct {
         };
     }
 };
+
+fn skills_chip_label(buffer: *[PART_BYTES_MAX]u8, button: SkillsButton) []const u8 {
+    return std.mem.print(buffer, "Skills ({d})", .{button.loaded}) catch unreachable;
+}
+
+fn draw_skills_chip(ctx: *Context, button: SkillsButton) Error!bool {
+    var buffer: [PART_BYTES_MAX]u8 = undefined;
+    const pixels = ctx.metrics.unit == .pixel;
+    return ymui.button(ctx, @src(), skills_chip_label(&buffer, button), .{
+        .tag = "status_skills",
+        .role = if (pixels) .small else .ui,
+        .style = .subtle,
+        .size = .compact,
+        .on = button.open,
+    });
+}
 
 fn format_totals(buffer: *[PART_BYTES_MAX]u8, input: i64, output: i64) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buffer);

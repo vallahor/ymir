@@ -96,6 +96,8 @@ pub const Intent = union(enum) {
     respond: card_file.Answer,
     /// The loaded skill at this palette entry leaves the session: `skills/set` off.
     remove_skill: u32,
+    /// The available skill at this palette entry enters the session: `skills/set` on.
+    inject_skill: u32,
     /// Load the palette's lists: `commands/list` and `model/list`.
     palette_load,
     /// The palette's choice: `settings/write` at the scope of its key.
@@ -1381,9 +1383,9 @@ pub const App = struct {
     /// The "Skills (N)" button of a client that has no skill rows in its `/` menu, while the
     /// open session has a skill. It asks for the session's lists once, for N.
     fn skills_button(app: *App) ?status_file.SkillsButton {
-        if (app.palette.skill_rows or app.current() == null) return null;
+        if (app.palette.skill_rows) return null;
         if (!app.palette.loaded) {
-            app.ask(.palette_load);
+            if (app.current() != null) app.ask(.palette_load);
             return null;
         }
         const loaded = skills_menu_file.skill_count(&app.palette, true);
@@ -1418,7 +1420,12 @@ pub const App = struct {
     /// after a key waits until the list took its keys (`keys_taken`): a key can open a modal
     /// that takes the press.
     fn skills_dismiss(app: *App, ctx: *Context, keys_taken: bool) void {
-        const card = ctx.box_of(app.skills_card) orelse return;
+        const id = if (ctx.metrics.unit == .pixel and app.popup_style == .modal)
+            app.skills.card
+        else
+            app.skills_card;
+        const card = ctx.box_of(id) orelse return;
+        const sub = ctx.box_of(app.skills.sub_card);
         for (ctx.frame_events()) |event| {
             if (event.handled) continue;
             const mouse = switch (event.data) {
@@ -1427,6 +1434,7 @@ pub const App = struct {
                 else => continue,
             };
             if (mouse.action != .press or card.contains(mouse.position)) continue;
+            if (sub) |box| if (box.contains(mouse.position)) continue;
             ctx.drop_presses(@src());
             app.skills.close();
             ctx.refresh(@src());
@@ -1454,6 +1462,7 @@ pub const App = struct {
     ) Allocator.Error!void {
         ctx.refresh(@src());
         if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
+        if (choice == .inject) return app.ask(.{ .inject_skill = choice.inject });
         app.skills.close();
         app.status.more.close();
         switch (choice) {
@@ -1474,7 +1483,7 @@ pub const App = struct {
             .manage => if (app.install_skills.available and ctx.metrics.unit == .pixel) {
                 app.show_settings_window(ctx, .skills);
             } else app.palette.open_settings(),
-            .remove => unreachable,
+            .remove, .inject => unreachable,
         }
     }
 
@@ -1814,7 +1823,7 @@ pub const App = struct {
         const action = try app.status.draw_format(
             ctx,
             app.turn_running(),
-            button,
+            if (app.status.more.card == .none) button else null,
             width,
             availability,
             app.status_format.value(),
@@ -1961,6 +1970,21 @@ pub const App = struct {
         {
             if (try app.palette.draw_model_popup(ctx, &app.status)) |action| {
                 try app.palette_action(ctx, action);
+            }
+            return;
+        }
+        if (popup == .skills and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            const id = ctx.find_tag("status_skills") orelse {
+                app.skills.close();
+                return;
+            };
+            const chip = ctx.box_of(id) orelse {
+                ctx.refresh(@src());
+                return;
+            };
+            const status = ctx.box_of(app.status.row_id) orelse return;
+            if (try app.skills.draw_anchored(ctx, &app.palette, chip, status)) |choice| {
+                try app.skills_choice(ctx, choice);
             }
             return;
         }
