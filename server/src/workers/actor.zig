@@ -170,6 +170,9 @@ pub const Msg = union(enum) {
     /// its process and it sleeps until a resume or a `release`; `release` wakes a held run.
     /// `reason` goes in its `error`.
     limit: struct { run: u32, act: LimitAct, reason: []const u8 },
+    /// The runner's agent reported a focus signal at `level`, or none: back on its task.
+    /// `text` names the signal and the task.
+    drift: struct { run: u32, signal: run_module.Drift, level: u8, text: []const u8 = "" },
 };
 
 pub const Exit = struct {
@@ -206,6 +209,8 @@ pub const Effect = union(enum) {
     cleanup_ask: u32,
     /// Publish a usage event with the run's and its tree's totals (and its last call).
     usage: struct { run: u32, point: UsagePoint },
+    /// Tell the parent the run drifts past twice a focus limit; `text` is the message's.
+    drift_notice: struct { run: u32, text: []const u8 },
 };
 
 pub const Entry = struct {
@@ -326,6 +331,16 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             if (run.state.terminal()) return;
             if (run.state == .running) try out.add(.{ .kill = f.run });
             try actor.end(f.run, .failed, .start, f.@"error", now_ms, out);
+        },
+        .drift => |d| {
+            const run = actor.get(d.run);
+            if (run.drift == d.signal and run.drift_level == d.level) return;
+            run.drift = d.signal;
+            run.drift_level = if (d.signal == .none) 0 else d.level;
+            try out.add(.{ .persist = d.run });
+            if (d.signal != .none and d.level >= 2) {
+                try out.add(.{ .drift_notice = .{ .run = d.run, .text = d.text } });
+            }
         },
         .turn_ended => |t| {
             if (t.usage.calls > 0) try actor.add_call(t.run, t.usage, out);
@@ -969,6 +984,9 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         entry.retained_ready = false;
         run.held = .none;
         run.state = .running;
+        // A new process: its focus counters start again.
+        run.drift = .none;
+        run.drift_level = 0;
         run.started_ms = now_ms;
         run.attempts += 1;
         running += 1;

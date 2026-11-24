@@ -602,6 +602,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
         .nudge_notice => |index| try scheduler.tell_nudge(index),
         .cleanup_ask => |index| try scheduler.ask_cleanup(index),
         .usage => |u| try scheduler.usage(u.run, u.point),
+        .drift_notice => |d| try scheduler.tell_drift(d.run, d.text),
     }
 }
 
@@ -877,6 +878,25 @@ fn tell(scheduler: *Scheduler, index: u32) Error!void {
 fn told_mark(db: db_module.Db, id: []const u8) (db_module.Error || error{Injected})!void {
     try fail_points.check(.told_write);
     try db_module.run_told_mark(db, id);
+}
+
+/// Tells the parent of `index` that it drifts past twice a focus limit, as urgent mail from
+/// `ymir`, and rings it. `text` names the signal and the task.
+fn tell_drift(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
+    const gpa = scheduler.gpa;
+    const run = scheduler.actor.get(index);
+    const notice = try gpa.print("[ymir focus] worker {s} drifts ({t}, past its threshold " ++
+        "twice): {s} Read its activity (worker activity id={s}), then steer it back to one " ++
+        "concrete deliverable and check, or one bounded finding for read-only work. Do not " ++
+        "force edits or cancel solely on this heuristic.", .{ run.id, run.drift, text, run.id });
+    defer gpa.free(notice);
+    _ = try db_module.mail_send(scheduler.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = run.parent,
+        .text = notice,
+        .urgent = true,
+    }, scheduler.clock.wall_ms());
+    if (scheduler.options.ring) |r| r.ring(run.parent);
 }
 
 /// Sends the nudge notice of `index` to its parent as mail from `ymir` and rings it. Not
@@ -1404,6 +1424,42 @@ test "workers scheduler: the end notice: status, result and review come before t
     try testing.expect(try end_urgent(testing.allocator, &run));
     run.risk_review_state = .none;
     try testing.expect(!try end_urgent(testing.allocator, &run));
+}
+
+test "workers scheduler: a drift sets the status; its second level tells the parent once" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_d", "sup:s1", false));
+    try s.send(.{ .drift = .{ .run = w, .signal = .idle, .level = 1, .text = "t1." } });
+    try testing.expectEqual(run_module.Drift.idle, s.actor.get(w).drift);
+    const first = Status.status_of(s.actor.get(w), .{});
+    try testing.expectEqual(Status.Reason.drifting, first.reason);
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 0), mails.len);
+    }
+    const second: Msg = .{ .drift = .{ .run = w, .signal = .idle, .level = 2, .text = "t2." } };
+    try s.send(second);
+    // The same signal and level again tells nothing.
+    try s.send(second);
+    {
+        const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+        defer db_module.Mail.free_all(testing.allocator, mails);
+        try testing.expectEqual(@as(usize, 1), mails.len);
+        try testing.expectEqualStrings("[ymir focus] worker yw_d drifts (idle, past its " ++
+            "threshold twice): t2. Read its activity (worker activity id=yw_d), then steer it " ++
+            "back to one concrete deliverable and check, or one bounded finding for read-only " ++
+            "work. Do not force edits or cancel solely on this heuristic.", mails[0].text);
+        try testing.expect(mails[0].urgent);
+    }
+    // Back on task: the run works again.
+    try s.send(.{ .drift = .{ .run = w, .signal = .none, .level = 0 } });
+    try testing.expectEqual(run_module.Drift.none, s.actor.get(w).drift);
+    try testing.expectEqual(@as(u8, 0), s.actor.get(w).drift_level);
+    try testing.expectEqual(Status.Reason.working, Status.status_of(s.actor.get(w), .{}).reason);
 }
 
 test "workers scheduler: a turn without report tells the parent its last text, then its end" {

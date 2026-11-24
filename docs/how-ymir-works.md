@@ -794,7 +794,10 @@ line gets an urgent mail when the path is its own. A run's end lets its claims g
 (`server/src/workers/bus.zig:Bus.release`).
 
 **Status.** Clients see a phase (`queued`, `running`, `idle`, `blocked`, `done`, `failed`) and a reason in it,
-computed from the run row and the host's facts (`server/src/workers/status.zig:status_of`).
+computed from the run row and the host's facts (`server/src/workers/status.zig:status_of`). A worker's agent
+sends each focus level it crosses as a `drift` line (`server/src/agent/focus.zig`): the run shows
+`running: drifting (signal)` until a round with no signal past its level; at the second level the parent gets an
+urgent `[ymir focus]` mail.
 
 **Plans and acceptance.** Plans live in `STATE/planner.db` (`server/src/workers/planner.zig:set_step`). A plan has
 up to 8 steps; each step has acceptance criteria. The store enforces the rules, not the model:

@@ -482,6 +482,17 @@ pub const Activity = enum {
     pub const jsonParse = RowTagParser(Activity, .unknown).parse;
 };
 
+/// The focus signal a running worker's agent reported (`agent/focus.zig`); none: on its task.
+pub const Drift = enum {
+    none,
+    idle,
+    off_brief,
+    reread,
+    external,
+
+    pub const jsonParse = RowTagParser(Drift, .none).parse;
+};
+
 /// The agent kind of a run.
 pub const Agent = enum { worker, reviewer, consultant };
 
@@ -678,6 +689,10 @@ pub const Run = struct {
     /// Its turn ended without a report and the host asked once for it.
     nudged: bool = false,
     stalled: bool = false,
+    /// Running: the focus signal its agent reported. A new process starts with none.
+    drift: Drift = .none,
+    /// 1: the signal was noted to the agent; 2: its parent was told.
+    drift_level: u8 = 0,
     retry_n: u32 = 0,
     retry_of: u32 = 0,
     created_ms: i64 = 0,

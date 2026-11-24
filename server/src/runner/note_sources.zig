@@ -15,6 +15,7 @@ const sqlite = @import("../store/sqlite.zig");
 const worker_db = @import("../workers/db.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
+const worker_wire = @import("../workers/wire.zig");
 
 project_hints: project_notes.Source,
 lesson_hints: Hints,
@@ -32,6 +33,56 @@ pub const Focus = struct {
     /// The `focus` paths of `<cwd>/.ymir/notes.json` join the note; false: the working tree is
     /// not trusted, so none.
     notes: bool = true,
+    /// The drift lines for the host: the agent's thread writes them, the runner's loop sends.
+    drift: DriftLines = .{},
+};
+
+/// The bytes of drift lines that wait for the runner's loop; past them a line is dropped.
+const DRIFT_BYTES_MAX = 16 * 1024;
+
+/// The host's drift lines (`workers/wire.zig`) between the agent's thread and the runner's loop.
+pub const DriftLines = struct {
+    mutex: std.Io.Mutex = .init,
+    bytes: [DRIFT_BYTES_MAX]u8 = undefined,
+    len: u32 = 0,
+
+    fn put(lines: *DriftLines, io: std.Io, drifts: []const FocusState.Drift) void {
+        lines.mutex.lockUncancelable(io);
+        defer lines.mutex.unlock(io);
+        for (drifts) |drift| {
+            var w: std.Io.Writer = .fixed(lines.bytes[lines.len..]);
+            worker_wire.write_drift(&w, .{
+                .signal = if (drift.signal) |signal| switch (signal) {
+                    .idle => .idle,
+                    .off_brief => .off_brief,
+                    .reread => .reread,
+                    .external => .external,
+                } else .none,
+                .level = drift.level,
+                .text = drift.text,
+            }) catch |err| switch (err) {
+                error.WriteFailed => {
+                    std.log.warn("focus: a drift line was dropped: the lines are full", .{});
+                    return;
+                },
+            };
+            lines.len += @intCast(w.buffered().len);
+        }
+    }
+
+    /// Writes the waiting lines to `out` and flushes it.
+    pub fn send(
+        lines: *DriftLines,
+        io: std.Io,
+        out: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
+        lines.mutex.lockUncancelable(io);
+        defer lines.mutex.unlock(io);
+        if (lines.len == 0) return;
+        try out.writeAll(lines.bytes[0..lines.len]);
+        lines.len = 0;
+        try out.flush();
+    }
 };
 
 /// The workers' rows of an agent with coordination: project.db, planner.db and its push state.
@@ -150,7 +201,17 @@ fn focus_note(
         try project_notes.load_focus(arena, focus.io, focus.cwd)
     else
         &.{};
-    return focus.state.note(arena, focus.cwd, calls, always, focus.clock.wall_ms());
+    var drifts: std.ArrayList(FocusState.Drift) = .empty;
+    const line = try focus.state.note(
+        arena,
+        focus.cwd,
+        calls,
+        always,
+        focus.clock.wall_ms(),
+        &drifts,
+    );
+    if (drifts.items.len > 0) focus.drift.put(focus.io, drifts.items);
+    return line;
 }
 
 /// A failed read pushes no line; the next push compares with the last one that worked.
@@ -264,6 +325,16 @@ test "note sources: a worker's focus state gives the focus note of a batch; with
     for (0..24) |_| line = try agent_sources.vtable.focus(agent_sources.context, arena, &.{other});
     try testing.expectEqualStrings("[ymir focus] 24 reads outside the files your task names " ++
         "since your last edit, test or commit; task: Fix a.zig.", line);
+    // The crossed level waits as a drift line for the host, sent once.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try note_sources.focus.?.drift.send(testing.io, &out.writer);
+    try testing.expectEqualStrings("{\"type\":\"ymir_drift\",\"signal\":\"off_brief\",\"level\":1," ++
+        "\"text\":\"24 reads outside the files your task names since your last edit, test or " ++
+        "commit; task: Fix a.zig..\"}\n", out.written());
+    const sent = out.written().len;
+    try note_sources.focus.?.drift.send(testing.io, &out.writer);
+    try testing.expectEqual(sent, out.written().len);
 }
 
 test "note sources: without coordination no worker counts and no status line" {

@@ -35,6 +35,9 @@ pub const Reason = enum {
     retrying_provider,
     /// Nothing heard while no tool runs.
     stalled,
+    /// Its agent reports a focus signal (`Run.drift`): rounds without progress, reads off its
+    /// task, rereads or uses outside the project.
+    drifting,
     // idle: no process; it waits for something
     waiting_message,
     waiting_reply,
@@ -45,8 +48,6 @@ pub const Reason = enum {
     paused,
     /// Its turn ended without report{} after the one nudge: its parent decides.
     no_report,
-    /// A limit plugin holds it until a person resumes it; `error` holds the reason.
-    limit_hold,
     // blocked: someone must act
     /// Its cleanup waits for a person.
     needs_user,
@@ -91,9 +92,7 @@ pub fn report_expected(run: *const Run) bool {
 
 pub fn status_of(run: *const Run, facts: Facts) Status {
     return switch (run.state) {
-        .queued => if (run.wait_kind == .limit)
-            .{ .phase = .queued, .reason = .limit_hold }
-        else if (facts.preparing)
+        .queued => if (facts.preparing)
             .{ .phase = .queued, .reason = .preparing }
         else if (run.nudged)
             .{ .phase = .queued, .reason = .report_nudge }
@@ -111,6 +110,8 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .retrying_provider
         else if (run.nudged)
             .report_nudge
+        else if (run.drift != .none)
+            .drifting
         else
             .working },
         .sleeping => switch (run.wait_kind) {
@@ -122,8 +123,8 @@ pub fn status_of(run: *const Run, facts: Facts) Status {
             .worker => .{ .phase = .idle, .reason = .waiting_worker },
             .children => .{ .phase = .idle, .reason = .waiting_children },
             .timer => .{ .phase = .idle, .reason = .waiting_timer },
-            .none, .message => .{ .phase = .idle, .reason = .waiting_message },
-            .limit => .{ .phase = .blocked, .reason = .limit_hold },
+            // A limit hold waits for a resume or the limit's release: no reason of its own.
+            .none, .message, .limit => .{ .phase = .idle, .reason = .waiting_message },
         },
         .done => if (run.needs_you())
             .{ .phase = .blocked, .reason = .needs_user }
@@ -159,6 +160,7 @@ pub fn write_text(
         .retrying_provider => if (run.retry_of > 0)
             try w.print(" (attempt {d} of {d})", .{ run.retry_n, run.retry_of }),
         .no_report => if (run.nudged) try w.writeAll(" (nudged once)"),
+        .drifting => try w.print(" ({t})", .{run.drift}),
         else => {},
     }
 }
@@ -173,6 +175,7 @@ pub fn next(reason: Reason) []const u8 {
             "frees it",
         .retrying_provider => "its runner retries the provider; steer or cancel it if this lasts",
         .stalled => "steer it (worker steer) or cancel it",
+        .drifting => "read its activity; steer it back to its task (worker steer) or cancel it",
         .waiting_message => "a message wakes it (msg send)",
         .paused => "resume it (worker resume)",
         .no_report => "read its answer; resume it with text that asks for report{}, or accept " ++
@@ -194,7 +197,6 @@ pub fn next(reason: Reason) []const u8 {
         .waiting_worker,
         .waiting_children,
         .waiting_timer,
-        .limit_hold,
         .pass,
         .issues,
         .answered,
@@ -250,6 +252,16 @@ test "workers status: the status table" {
         },
         .{
             .run = .{ .state = .running, .nudged = true },
+            .phase = .running,
+            .reason = .report_nudge,
+        },
+        .{
+            .run = .{ .state = .running, .drift = .reread },
+            .phase = .running,
+            .reason = .drifting,
+        },
+        .{
+            .run = .{ .state = .running, .nudged = true, .drift = .reread },
             .phase = .running,
             .reason = .report_nudge,
         },
@@ -332,9 +344,10 @@ test "workers status: the status table" {
         .{ .run = .{ .state = .cancelled, .cause = .limit }, .phase = .failed, .reason = .limit },
         .{
             .run = .{ .state = .sleeping, .wait_kind = .limit },
-            .phase = .blocked,
-            .reason = .limit_hold,
+            .phase = .idle,
+            .reason = .waiting_message,
         },
+        .{ .run = .{ .wait_kind = .limit }, .phase = .queued, .reason = .new },
         .{
             .run = .{ .state = .failed, .cause = .connection },
             .facts = .{ .retrying = true },
@@ -374,6 +387,8 @@ test "workers status: the status text names the detail; next says what the paren
     );
     try expect_text(.{ .state = .running, .nudged = true }, .{}, "running: report_nudge", "it " ++
         "was asked once to call report{}; its end comes next");
+    try expect_text(.{ .state = .running, .drift = .idle }, .{}, "running: drifting (idle)", "" ++
+        "read its activity; steer it back to its task (worker steer) or cancel it");
     const no_report = "read its answer; resume it with text that asks for report{}, or " ++
         "accept the answer";
     try expect_text(

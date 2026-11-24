@@ -1315,7 +1315,8 @@ pub fn run(
             );
             if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
         }
-        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, out);
+        const drift = if (note_sources.focus) |*focus| &focus.drift else null;
+        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, drift, out);
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
     defer reader.deinit(gpa);
@@ -1400,13 +1401,15 @@ pub fn run(
 }
 
 /// A worker's one turn: `prompt` goes in as a turn of the session, the turn runs to its end,
-/// then the end line goes to `out`. Returns the exit code.
+/// then the end line goes to `out`. Returns the exit code. `drift`: the agent's focus
+/// signals, sent to the host as they come; null: none.
 fn worker_turn(
     gpa: std.mem.Allocator,
     runner: *Runner,
     loop: *Loop,
     session_id: []const u8,
     prompt_text: []const u8,
+    drift: ?*NoteSources.DriftLines,
     out: *std.Io.Writer,
 ) !u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
@@ -1434,6 +1437,7 @@ fn worker_turn(
             else => {},
         };
         try send_calls(runner, &sent, out);
+        if (drift) |lines| try lines.send(runner.io, out);
         if (runner.busy()) try tool_snapshot.send(runner, out);
         runner.approval_watch() catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return err,
@@ -1446,6 +1450,7 @@ fn worker_turn(
         else => {},
     };
     try send_calls(runner, &sent, out);
+    if (drift) |lines| try lines.send(runner.io, out);
     const end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
@@ -3799,7 +3804,7 @@ test "runner process: a worker turn writes one usage line per model call before 
     defer out.deinit();
     try std.testing.expectEqual(
         @as(u8, 0),
-        try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", &out.writer),
+        try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", null, &out.writer),
     );
     const usage = "{\"type\":\"usage\",\"usage\":" ++
         "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}" ++
@@ -3950,7 +3955,7 @@ fn test_worker_provider_turn(
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const start = clock.wall;
-    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", &out.writer));
+    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", null, &out.writer));
     try testing.expectEqual(if (case.cause == .quota) start else start + 30_000, clock.wall);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -4519,6 +4524,7 @@ fn subscription_receipt(package: SubscriptionReceipt.Package) !void {
         &loop,
         "s_1",
         SubscriptionReceipt.PROMPT,
+        null,
         &wire_out.writer,
     ));
     const end = worker_wire.find_end(arena, wire_out.written()) orelse return error.MissingTurn;
@@ -5508,7 +5514,15 @@ test "runner process: consult first input carries handoff and only full restores
         defer native.halt();
         var out: std.Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
-        const exit_code = try worker_turn(gpa, &runner, &loop, consultant.id, input, &out.writer);
+        const exit_code = try worker_turn(
+            gpa,
+            &runner,
+            &loop,
+            consultant.id,
+            input,
+            null,
+            &out.writer,
+        );
         try testing.expectEqual(@as(u8, 0), exit_code);
         const end = worker_wire.find_end(arena, out.written()) orelse return error.NoWorkerEnd;
         try testing.expectEqual(worker_wire.Status.completed, end.status);

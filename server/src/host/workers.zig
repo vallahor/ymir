@@ -1126,7 +1126,8 @@ fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
     };
 }
 
-/// Sends each usage line the runner wrote so far to the scheduler, as one model call: a limit
+/// Sends each usage line the runner wrote so far to the scheduler, as one model call, and each
+/// drift line as the run's focus signal: a limit
 /// then acts after that call. The other lines stay for `finish`.
 fn take_usage(h: *Host, proc: *Proc) void {
     const project = &h.workers[proc.project];
@@ -1144,6 +1145,19 @@ fn take_usage(h: *Host, proc: *Proc) void {
             } }) catch |err| {
                 std.log.warn(
                     "workers: a usage line of run {d} was not taken: {t}",
+                    .{ sink.run, err },
+                );
+            };
+        }
+        pub fn drift(sink: @This(), line: wire.Drift) void {
+            sink.project.scheduler.send(.{ .drift = .{
+                .run = sink.run,
+                .signal = line.signal,
+                .level = line.level,
+                .text = line.text,
+            } }) catch |err| {
+                std.log.warn(
+                    "workers: a drift line of run {d} was not taken: {t}",
                     .{ sink.run, err },
                 );
             };
