@@ -751,6 +751,8 @@ test "harness bash: a background job is started, read and killed" {
         &.{ "job", "state", "exit", "ms", "spill", "bytes", "tail", "lines", "killed" },
         killed_details.value.object,
     );
+    // A killed job's exit is the signal number of its shell's wait status: TERM ends it first.
+    try testing.expectEqual(@as(i64, 15), killed_details.value.object.get("exit").?.integer);
     // The ended job keeps its record: a later read gives the same end.
     const again = fixture.bash(
         \\{"job":"b1"}
@@ -793,6 +795,19 @@ test "harness bash: a background job is started, read and killed" {
         bad_end.text,
         "bad\n[job b3 · exit 3 · ",
         try arena.print(" · whole output: {s}]\n", .{try job_file(bad.text)}),
+    );
+    // A shell that a signal ends: its exit is the signal number, not 128 + N.
+    const signaled = fixture.bash(
+        \\{"command":"echo sig; kill -KILL $$","background":true}
+    );
+    const signaled_end = fixture.bash(
+        \\{"job":"b4","wait":10}
+    );
+    try testing.expect(signaled_end.failed);
+    try expect_facts(
+        signaled_end.text,
+        "sig\n[job b4 · exit 9 · ",
+        try arena.print(" · whole output: {s}]\n", .{try job_file(signaled.text)}),
     );
 }
 

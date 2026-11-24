@@ -1152,6 +1152,8 @@ fn job_result(
             .output = "",
         }, NO_COUNTS)).state;
         code = exit_code(end);
+        // Only ymir's own stop makes a job cancelled: a signal from elsewhere ends it as an exit.
+        if (peek.stop == .none and state.? == .killed) state = .failed;
     }
     const killed: []const u8 = if (state) |s| killed_of(s) orelse "" else "";
     var read: ?JobRead = null;
@@ -1188,11 +1190,12 @@ fn job_result(
     };
 }
 
-/// The exit code a job read gives: a signal's is 128 and the signal, as a shell gives it.
+/// The exit code a job read gives: a signal's is the signal number, as the wait status of
+/// the job's shell gives it (`si_status`), not the 128 + N of a shell's `$?`.
 fn exit_code(end: @FieldType(Procs.Finished, "end")) i64 {
     return switch (end) {
         .exited => |code| code,
-        .signaled => |signal| 128 + @as(i64, signal),
+        .signaled => |signal| signal,
         .crashed => |code| code,
         .failed_start => 127,
     };
@@ -1509,10 +1512,10 @@ test "harness bash: a job read's facts line: its state or exit, its time and its
         .{ .state = null, .code = -1, .ms = 850, .text = "[job b1 · running · 850 ms" },
         .{ .state = .passed, .code = 0, .ms = 2500, .text = "[job b1 · exit 0 · 2.5 s" },
         .{ .state = .failed, .code = 2, .ms = 187_000, .text = "[job b1 · exit 2 · 3m 7s" },
-        .{ .state = .killed, .code = 137, .ms = 9000, .text = "[job b1 · cancelled · 9.0 s" },
+        .{ .state = .killed, .code = 9, .ms = 9000, .text = "[job b1 · cancelled · 9.0 s" },
         .{
             .state = .timed_out,
-            .code = 137,
+            .code = 9,
             .ms = 9000,
             .limit_ns = 1500 * std.time.ns_per_ms,
             .text = "[job b1 · timed out after 1.5 s · 9.0 s",
