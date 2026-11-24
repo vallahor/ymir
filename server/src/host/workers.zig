@@ -106,6 +106,9 @@ pub const Project = struct {
     /// The pinned worker runner binary of this host's build; empty: the unpinned path.
     exe: [pin_module.PATH_MAX]u8 = undefined,
     exe_len: u32 = 0,
+    /// The pin ran for this open. It runs before the first worker start, not at the open: a
+    /// new link of the binary makes the next start of that file wait for its signature check.
+    pin_done: bool = false,
     /// The trusted and enabled plugins of the project root; their `limit` descriptors decide
     /// on the starts and usage of its runs. Open only with a state folder.
     plugins: plugin_host = undefined,
@@ -226,7 +229,6 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
     ) catch |err| {
         std.log.warn("workers: the host bell row was not written: {t}", .{err});
     };
-    pin_exe(h, project, root);
     // Keep all recorded roots until startup has tried each one.
     if (mode != .recover) record_open_roots(h);
     if (project.scheduler.recover()) |_| {} else |err| std.log.warn(
@@ -928,6 +930,10 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
         return;
     };
     const run = project.scheduler.actor.get(index);
+    if (!project.pin_done) {
+        project.pin_done = true;
+        pin_exe(h, project, h.projects.items[project.index].root);
+    }
     if (project.runner_exe().len == 0) {
         proc.start_failure = .no_binary;
         proc.state = .ended;
