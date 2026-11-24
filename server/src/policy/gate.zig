@@ -95,7 +95,14 @@ pub fn deinit(gate: *PolicyGate) void {
 
 pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
     // The outer codemode action is free; each nested action meets the policy.
-    return .{ .context = gate, .check_fn = check_call, .codemode_stream = true, .preview_fn = preview_call };
+    return .{
+        .context = gate,
+        .check_fn = check_call,
+        .post_fn = post_call,
+        .settle_fn = settle_call,
+        .codemode_stream = true,
+        .preview_fn = preview_call,
+    };
 }
 
 /// The gate of the user's own shell lines: a refusal has no guide line, which is for the
@@ -316,6 +323,25 @@ fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.Ga
     return gate.decide(call, .model) catch .{ .deny = OUT_OF_MEMORY_TEXT };
 }
 
+fn post_call(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    call: agent_module.ToolCall,
+) agent_module.Posted {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    return gate.post(arena, call) catch .{ .result = .{ .deny = OUT_OF_MEMORY_TEXT } };
+}
+
+fn settle_call(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    pending: *anyopaque,
+) agent_module.GateResult {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    const asked: *const Asked = @ptrCast(@alignCast(pending));
+    return gate.ask_settle(arena, asked) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+}
+
 fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
     return gate.decide(call, .user) catch .{ .deny = OUT_OF_MEMORY_TEXT };
@@ -342,6 +368,13 @@ const Decided = union(enum) {
     up: Up,
 };
 
+/// A worker's ask that went up: its row, or the answer that came at once.
+const Asked = struct {
+    up: Up,
+    nonce: [approval.NONCE_HEX_BYTES]u8,
+    begun: approval.Begin,
+};
+
 /// The decision on one call; the texts are valid until the next call. A worker's ask
 /// waits for its chain's answer without the gate's lock.
 pub fn decide(
@@ -356,7 +389,27 @@ pub fn decide(
     gate.mutex.unlock(gate.io);
     return switch (try decided) {
         .result => |result| result,
-        .up => |up| gate.ask_up(scratch_state.allocator(), up),
+        .up => |up| up: {
+            const scratch = scratch_state.allocator();
+            break :up gate.ask_settle(scratch, try gate.ask_post(scratch, up));
+        },
+    };
+}
+
+/// The decision on one call of a batch: a worker's ask is posted, and `ask_settle` waits
+/// for its answer. The pending ask lives in `arena`; the other texts are valid until the
+/// next call.
+pub fn post(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+) std.mem.Allocator.Error!agent_module.Posted {
+    gate.mutex.lockUncancelable(gate.io);
+    const decided = gate.decide_locked(arena, tool_call, .model);
+    gate.mutex.unlock(gate.io);
+    return switch (try decided) {
+        .result => |result| .{ .result = result },
+        .up => |up| .{ .pending = try gate.ask_post(arena, up) },
     };
 }
 
@@ -450,25 +503,55 @@ fn decide_locked(
     } } };
 }
 
-/// Posts the ask for the worker's parent and waits for the answer: allow runs the call,
-/// anything else is a deny that names who answered. The audit row gets the answer.
-fn ask_up(
+/// Posts the ask for the worker's parent and does not wait; nobody to ask is an answer at
+/// once.
+fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Allocator.Error!*Asked {
+    const asker = gate.asker.?;
+    const asked = try scratch.create(Asked);
+    asked.* = .{ .up = up, .nonce = undefined, .begun = undefined };
+    const nonce = approval.nonce_new(gate.io, &asked.nonce);
+    asked.begun = approval.begin(
+        asker.db,
+        scratch,
+        gate.clock.wall_ms(),
+        gate.run,
+        nonce,
+        up.body,
+        asker.unattended,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |rest| .{ .answered = table_failed(up, rest) },
+    };
+    return asked;
+}
+
+/// Waits for the answer to a posted ask: allow runs the call, anything else is a deny that
+/// names who answered. The audit row gets the answer.
+fn ask_settle(
     gate: *PolicyGate,
     scratch: std.mem.Allocator,
-    up: Up,
+    asked: *const Asked,
 ) std.mem.Allocator.Error!agent_module.GateResult {
     const asker = gate.asker.?;
-    var nonce_buffer: [approval.NONCE_HEX_BYTES]u8 = undefined;
-    const nonce = approval.nonce_new(gate.io, &nonce_buffer);
-    const got = gate.ask_wait(scratch, asker, up, nonce) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => |rest| failed: {
-            std.log.warn("policy: the approval of call {s} failed: {t}", .{ up.body.call, rest });
-            break :failed approval.Reply{
-                .answer = .deny,
-                .by = approval.BY_POLICY,
-                .note = "the approval table failed",
-            };
+    const up = asked.up;
+    const got = switch (asked.begun) {
+        .answered => |got| got,
+        .posted => |id| approval.settle(
+            asker.db,
+            scratch,
+            gate.io,
+            gate.clock,
+            id,
+            gate.run,
+            &asked.nonce,
+            .{
+                .unattended = asker.unattended,
+                .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
+            },
+            up.stop,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |rest| table_failed(up, rest),
         },
     };
     if (up.audit_id != 0) if (gate.db) |db| {
@@ -486,38 +569,10 @@ fn ask_up(
     return .{ .deny = try up_text(gate.arena.allocator(), up, got) };
 }
 
-fn ask_wait(
-    gate: *PolicyGate,
-    scratch: std.mem.Allocator,
-    asker: Asker,
-    up: Up,
-    nonce: []const u8,
-) approval.Error!approval.Reply {
-    return switch (try approval.begin(
-        asker.db,
-        scratch,
-        gate.clock.wall_ms(),
-        gate.run,
-        nonce,
-        up.body,
-        asker.unattended,
-    )) {
-        .answered => |got| got,
-        .posted => |id| approval.settle(
-            asker.db,
-            scratch,
-            gate.io,
-            gate.clock,
-            id,
-            gate.run,
-            nonce,
-            .{
-                .unattended = asker.unattended,
-                .timeout_ms = @as(u64, up.timeout_s) * std.time.ms_per_s,
-            },
-            up.stop,
-        ),
-    };
+/// The answer when the approval table fails: a deny.
+fn table_failed(up: Up, err: approval.Error) approval.Reply {
+    std.log.warn("policy: the approval of call {s} failed: {t}", .{ up.body.call, err });
+    return .{ .answer = .deny, .by = approval.BY_POLICY, .note = "the approval table failed" };
 }
 
 /// The seam a holder's runner serves its worker approvals through: this gate's policy
@@ -1660,6 +1715,66 @@ test "policy gate: a worker's ask goes up its chain; no user, or no answer in ti
         try testing.expectEqualStrings("policy", statement.column_text(2));
     }
     try testing.expect(!try statement.step());
+}
+
+test "policy_approval_batch: a worker's batch posts all its asks before it waits for any" {
+    const db_module = @import("../workers/db.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    // The tree: the top session listens; mid is its worker; builder and sib are mid's.
+    for ([_][2][]const u8{
+        .{ "mid", "sup:top" },
+        .{ "builder", "mid" },
+        .{ "sib", "mid" },
+    }) |pair| try db_module.run_put(
+        t.db,
+        testing.allocator,
+        &.{ .id = pair[0], .parent = pair[1], .state = .running },
+        "top",
+        null,
+    );
+    try db_module.bell_put(t.db, 40001, "sup:top", 1);
+    const project = "{\"rules\":[{\"allow\":\"exec make *\"},{\"ask\":\"exec npm publish *\"}," ++
+        "{\"deny\":\"exec npm pack *\",\"why\":\"no tarballs\"}]}";
+    const chain = "{\"rules\":[{\"ask\":\"exec make *\"},{\"ask\":\"exec npm *\"}]}";
+    var builder = try fixture_gate(&.{ null, null, project, null, chain }, .worker, &clock);
+    defer builder.deinit();
+    builder.run = "builder";
+    builder.asker = .{ .db = t.db };
+    var mid = try fixture_gate(&.{ null, null, project }, .worker, &clock);
+    defer mid.deinit();
+    mid.run = "mid";
+    // Both gates return without a wait: each ask is posted.
+    const seam = builder.agent_gate();
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    const make_a = "{\"command\":\"make a\"}";
+    const make_b = "{\"command\":\"make b\"}";
+    const first = seam.post(arena, .{ .id = "c1", .name = "bash", .args = make_a });
+    const second = seam.post(arena, .{ .id = "c2", .name = "bash", .args = make_b });
+    try testing.expect(start.untilNow(testing.io, .awake).toMilliseconds() < 1_000);
+    try testing.expect(first == .pending);
+    try testing.expect(second == .pending);
+    // Both rows are open and held by mid before any wait.
+    var rows = try t.db.prepare("SELECT id, origin, holder FROM approval ORDER BY id");
+    defer rows.finalize();
+    var ids: [2]i64 = undefined;
+    for (&ids) |*id| {
+        try testing.expect(try rows.step());
+        id.* = rows.column_int(0);
+        try testing.expectEqualStrings("builder", rows.column_text(1));
+        try testing.expectEqualStrings("mid", rows.column_text(2));
+    }
+    try testing.expect(!try rows.step());
+    try testing.expect(ids[0] != ids[1]);
+    // Mid's policy allows make: each ask settles with its answer.
+    const for_user = try mid.approval_server().serve_rows(t.db, arena, 6, "mid", "sup:top");
+    try testing.expectEqual(0, for_user.len);
+    try testing.expect(seam.settle(arena, first.pending) == .allow);
+    try testing.expect(seam.settle(arena, second.pending) == .allow);
 }
 
 fn stop_later(flag: *std.atomic.Value(bool)) void {

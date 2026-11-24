@@ -1190,6 +1190,75 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.finish();
 }
 
+test "agent core: a worker's batch posts every ask before it waits for any; the calls run after" {
+    const Gate = struct {
+        log: std.ArrayList(u8) = .empty,
+        runs: *const std.ArrayList(u8),
+        const Pending = struct { id: []const u8 };
+        fn check(_: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            return .{ .deny = "Blocked: the batch posts" };
+        }
+        fn post(context: ?*anyopaque, arena: std.mem.Allocator, call: seam.ToolCall) seam.Posted {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const id = arena.create(Pending) catch return .{ .result = .{ .deny = "memory" } };
+            id.id = arena.dupe(u8, call.id) catch return .{ .result = .{ .deny = "memory" } };
+            gate.log.print(testing.allocator, "post {s}\n", .{call.id}) catch
+                return .{ .result = .{ .deny = "memory" } };
+            return .{ .pending = id };
+        }
+        fn settle(
+            context: ?*anyopaque,
+            _: std.mem.Allocator,
+            pending: *anyopaque,
+        ) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const id: *const Pending = @ptrCast(@alignCast(pending));
+            gate.log.print(
+                testing.allocator,
+                "settle {s} after {d} runs\n",
+                .{ id.id, gate.runs.items.len },
+            ) catch return .{ .deny = "memory" };
+            return .allow;
+        }
+    };
+    const record = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+        "\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":" ++
+        "{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make a\\\"}\"}}," ++
+        "{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":" ++
+        "{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make b\\\"}\"}}]}," ++
+        "\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .recorded = record },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{ .runs = &t.runs };
+    defer gate.log.deinit(testing.allocator);
+    h.native.gate = .{
+        .context = &gate,
+        .check_fn = Gate.check,
+        .post_fn = Gate.post,
+        .settle_fn = Gate.settle,
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "post c1\npost c2\nsettle c1 after 0 runs\nsettle c2 after 0 runs\n",
+        gate.log.items,
+    );
+    try testing.expectEqualStrings("bash bash ", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: a direct special tool meets the gate; a refused one never runs" {
     const Gate = struct {
         count: usize = 0,

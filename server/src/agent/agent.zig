@@ -2483,6 +2483,9 @@ const Slot = struct {
     allowed: bool = false,
     /// The gate refused the call: for the guide it ran nothing.
     refused: bool = false,
+    /// A worker's ask that the gate posted; the batch waits for its answer after every
+    /// call met the gate. Null: none.
+    pending: ?*anyopaque = null,
     /// What `check_args` decided about the call's arguments; "" when nothing.
     args_note: []const u8 = "",
     /// The first call of its answer. Once admitted, its arguments go whole to the tool's
@@ -2567,6 +2570,14 @@ fn run_batch(native: *Native) TurnError!bool {
         try native.push_tool_start(slot, false);
         shown_calls += 1;
         if (!native.stopped()) slot.allowed = try native.admit(slot);
+    }
+    // A worker's asks are all posted: each waits for its answer, in call order. A stop ends
+    // each wait at once and closes its row.
+    for (slots[0..count_calls]) |*slot| {
+        const pending = slot.pending orelse continue;
+        slot.pending = null;
+        const arena = slot.arena.allocator();
+        slot.allowed = try native.admit_result(slot, native.gate.settle(arena, pending));
     }
     // The tree before the batch: a change no edit explains shows after it.
     const first_batch = native.guide.print == null;
@@ -3030,8 +3041,8 @@ fn result_notes(
     );
 }
 
-/// The gate's answer for one call; an ask waits for the user. False: the call does not run
-/// and its result says why.
+/// The gate's check of one call; a worker's ask is posted (`slot.pending`) and the batch waits
+/// for it later. False: the call does not run yet and its result says why.
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
     if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
@@ -3042,12 +3053,25 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
         slot.refused = true;
         return false;
     }
-    switch (native.gate.check(.{
+    switch (native.gate.post(arena, .{
         .id = slot.call.id,
         .name = slot.call.name,
         .args = slot.call.args_json,
         .stop = &native.stop,
     })) {
+        .result => |result| return native.admit_result(slot, result),
+        .pending => |pending| {
+            slot.pending = pending;
+            return false;
+        },
+    }
+}
+
+/// The gate's answer for one call: an ask waits for the user. False: the call does not
+/// run and its result says why.
+fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError!bool {
+    const arena = slot.arena.allocator();
+    switch (result) {
         .allow => return true,
         .deny => |why| {
             slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
