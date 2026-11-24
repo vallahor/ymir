@@ -191,6 +191,7 @@ pub const SessionCatalog = struct {
             .workspace = inputs.root,
             .path_env = inputs.path_env,
             .fallback = session.trees.finder(),
+            .library_roots = &inputs.harness.library_roots,
         });
         errdefer session.client.deinit();
         session.lsp = .{ .client = &session.client, .table = &EMPTY_TABLE };
