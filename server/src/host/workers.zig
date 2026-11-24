@@ -215,6 +215,7 @@ pub fn open(h: *Host, index: u32, mode: Open) bool {
         .limit = if (project.plugins_open) project.limit_route.hook() else null,
         .notice = risk_review.hook(),
         .cleaner = &project.cleaner,
+        .state_root = h.config.state_root,
     });
     // Without its bell row the runners are not rung: the slice still reads their rows.
     if (h.bell) |*bell| db_module.bell_put(
@@ -1099,7 +1100,8 @@ fn exit_why(arena: std.mem.Allocator, child: *const Child) []const u8 {
     };
 }
 
-/// Sends each usage line the runner wrote so far to the scheduler, as one model call: a limit
+/// Sends each usage line the runner wrote so far to the scheduler, as one model call, and each
+/// drift line as the run's focus signal: a limit
 /// then acts after that call. The other lines stay for `finish`.
 fn take_usage(h: *Host, proc: *Proc) void {
     const project = &h.workers[proc.project];
@@ -1117,6 +1119,19 @@ fn take_usage(h: *Host, proc: *Proc) void {
             } }) catch |err| {
                 std.log.warn(
                     "workers: a usage line of run {d} was not taken: {t}",
+                    .{ sink.run, err },
+                );
+            };
+        }
+        pub fn drift(sink: @This(), line: wire.Drift) void {
+            sink.project.scheduler.send(.{ .drift = .{
+                .run = sink.run,
+                .signal = line.signal,
+                .level = line.level,
+                .text = line.text,
+            } }) catch |err| {
+                std.log.warn(
+                    "workers: a drift line of run {d} was not taken: {t}",
                     .{ sink.run, err },
                 );
             };
@@ -1447,7 +1462,13 @@ test "worker delete receiver: database failure, reply failure and a committed de
 
     // Keep the request connection open but give the pool read a root without a DB.
     fixture.h.projects.items[0].root = tree;
-    try DeleteReceiver.outcome(try fixture.receive(arena, DeleteReceiver.ARGS, true), "the delete could not look at the runs (the workers' database does not open)", true);
+    // The pool read logs one warning (CantOpen) here; the outcome below asserts that failure.
+    // Errors still reach the test output.
+    const level = testing.log_level;
+    testing.log_level = .err;
+    const no_db = fixture.receive(arena, DeleteReceiver.ARGS, true);
+    testing.log_level = level;
+    try DeleteReceiver.outcome(try no_db, housekeeping.DB_FAILED, true);
     fixture.h.projects.items[0].root = root;
     try fixture.expect_run("yw_delete", "", tree, "ymir/w");
     try std.Io.Dir.cwd().access(io, tree, .{});
@@ -1457,7 +1478,12 @@ test "worker delete receiver: database failure, reply failure and a committed de
     try db.exec("CREATE TEMP TRIGGER reject_delete_answer BEFORE INSERT ON mail " ++
         "WHEN NEW.sender='host' AND json_type(NEW.text,'$.housekeep')='object' " ++
         "BEGIN SELECT RAISE(ABORT,'fixture cannot write the answer'); END");
-    try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true}", true), "the delete's answer could not be written", true);
+    // The rejected answer logs one warning (Constraint); the outcome asserts the plain failure.
+    testing.log_level = .err;
+    const no_answer = fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, " ++
+        "discard=true}", true);
+    testing.log_level = level;
+    try DeleteReceiver.outcome(try no_answer, housekeeping.ENCODE_FAILED, true);
     try db.exec("DROP TRIGGER reject_delete_answer");
     const dry_row = try DeleteReceiver.row(arena, tree, head, " · 0 min · \"two\" → delete");
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_delete', dry=true, discard=true, expect=1}", true), try arena.print("dry run: 1 would go.\n{s}", .{dry_row}), false);
@@ -1516,8 +1542,12 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
     try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
     try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · done\n" ++
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · worker · done · done: answered · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "worktree: none (worktree=false), works in \n" ++
+        "branch: ymir/branch-only · base main · merged into base: unknown\n" ++
         "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
     try tmp.dir.deleteFile(io, lock);
 
@@ -1542,7 +1572,11 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
 
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
     try fixture.expect_run("yw_missing", "deleted", "", "");
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · done\n" ++
+    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · worker · done · done: answered · " ++
+        "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
+        "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
+        "worktree: none (worktree=false), works in \n" ++
+        "branch: (deleted) · base main · merged into base: unknown\n" ++
         "event cleanup: deleted by sup:s_1: its worktree and branch were already gone", false);
 }

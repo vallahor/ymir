@@ -9,9 +9,15 @@
 ## Rules
 
 - Zig: load the `zig-lang` skill (`.agents/skills/zig-lang/SKILL.md`; the global skill folder links to it) before you write Zig.
-- UI: load `ymir-ui` (`.agents/skills/ymir-ui/SKILL.md`) only when a task changes GUI pixels or
-  TUI cells. This includes drawing in `ui/ymui`, `ui/gui`, `ui/app`, `ui/tui`, the gallery or
-  captures. Do not load it for server work or for wire or client logic without drawing changes.
+- Load `ymir-ui` only for changes to drawn GUI pixels or TUI cells, including captures.
+- Load `engineering-checks` for lane coordination, integration, extraction, tests and gates.
+- Use `openai-chatgpt/gpt-6.2-astra` at high effort for critical reviews, including supervision.
+- Use the main checkout's `docs/lessons/decisions/` and `lessons{}` for recorded user choices.
+- Save failed gate output under `.ymir/local/runs/` before scratch cleanup.
+- Ask the catalog owner to link a new skill and restart the server if load by name fails.
+- For app drawing, read `a0301b53d` by object ID; see `docs/parity/codemode-harness-policy.md:162`.
+- Kit states: `longbridge/gpui-kit@59d2accb`; `.ymir/local/runs/yw_88e22042139d1b59/kit-spec.md`.
+- Keep `docs/parity/visual` unchanged.
 - Names: `snake_case` for functions and variables, `PascalCase` for types, `SCREAMING_SNAKE_CASE` for constants;
   compound words take `_` (`host_conn`, `turn_loop`).
 - Write what the code does and why, in its own terms. Do not call code a port, a translation or a copy of another
@@ -42,11 +48,14 @@
   Debug is the default mode because it compiles fastest.
 - When a change is done: its tests once, `zig build test -Dfilter=NAME`.
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
-- Gate, once before a merge into main: `zig fmt --check --exclude zig-pkg . && zig build -Dgui test && zig build conformance && zig build doc_check && zig build check -Dtarget=x86_64-linux && zig build check -Dtarget=aarch64-linux && zig build codemode_parity -Dparity_reference=<reference ymir-server>`.
-  `zig build test` without `-Dgui` does not run the GUI tests (`ui/gui`).
-  The last step needs the built reference binary and its `fake_provider` next to it.
-  `zig-pkg/` holds the fetched packages (Ghostty and its dependencies): it is not our code, so `zig fmt` skips it.
-  Tests have zero leaks (`std.testing.allocator`).
+- Gate once before merging into main: `zig fmt --check --exclude zig-pkg .` (third-party packages).
+- Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
+- Also run `zig build conformance`, `zig build doc_check`, and the parity step below.
+- Run `zig build check -Dtarget=x86_64-linux` and `-Dtarget=aarch64-linux`; report a failure.
+- Hash both `a0301b53d` binaries; match the [pins](.ymir/local/runs/parity-run-recipe.md).
+- Run `zig build codemode_parity -Dparity_reference=BIN` with the recipe's adjacent `fake_provider`.
+- Give each archive gate lane private `.zig-cache`, `zig-out` and `TMPDIR` paths; compare paths.
+- In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
 
 ## Worktrees and the Zig cache
 

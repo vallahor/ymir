@@ -421,26 +421,26 @@ const HEADLESS_FAILED =
 
 /// The gate job's output: build passed, then tests failed and ended the job.
 const GATE_ENDED =
-    \\{"exit":1,"state":"ended","ms":7000,"job":"g1","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
+    \\{"exit":1,"state":"ended","ms":7000,"job":"g1","tail":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\nFAIL t1\nmore detail\n\n@@ymir-gate-end 2 1 4\n"}
 ;
 /// The gate job while it runs its third step.
 const GATE_RUNNING =
-    \\{"state":"running","ms":2500,"job":"g2","output":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
+    \\{"state":"running","ms":2500,"job":"g2","tail":"@@ymir-gate 1 command - build\nbuilding\n\n@@ymir-gate-end 1 0 3\n@@ymir-gate 2 tests - tests\n3 passed\n\n@@ymir-gate-end 2 0 4\n@@ymir-gate 3 command - names_check\nchecking\n"}
 ;
 
 /// The gate job whose runner step wrote its own log: the start line names it.
 const GATE_LOG =
-    \\{"exit":1,"state":"ended","ms":5000,"job":"g4","output":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
+    \\{"exit":1,"state":"ended","ms":5000,"job":"g4","tail":"@@ymir-gate 1 tests /tmp/g4.log tests\nFAIL t1\n\n@@ymir-gate-end 1 1 4\n"}
 ;
 
 /// The gate job whose script made no log: no step ran.
 const GATE_NO_LOG =
-    \\{"exit":1,"state":"ended","ms":10,"job":"g5","output":"test_run: no private folder for the log\n"}
+    \\{"exit":1,"state":"ended","ms":10,"job":"g5","tail":"test_run: no private folder for the log\n"}
 ;
 
 /// The gate job that hit its time limit in its first step.
 const GATE_TIMED_OUT =
-    \\{"state":"timeout","ms":9000,"job":"g3","output":"@@ymir-gate 1 command - build\nbuilding\n"}
+    \\{"state":"timeout","ms":9000,"job":"g3","tail":"@@ymir-gate 1 command - build\nbuilding\n"}
 ;
 
 fn has(args: []const u8, s: []const u8) bool {
@@ -1040,7 +1040,8 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     );
     const nested = result.nested;
     try testing.expectEqual(@as(usize, 3), nested.len);
-    // tests{} records its packages and names, its report and the runner's command.
+    // tests{} records its packages and names, its report, the runner's command and the text of
+    // its failed bash call.
     try testing.expectEqualStrings("tests", nested[0].name);
     try testing.expectEqualStrings(
         "{\"packages\":[\"src\"],\"names\":[\"t1\"]}",
@@ -1049,7 +1050,7 @@ test "codemode vm_golden: tests{} and gate{} give the guide's record their own c
     try testing.expectEqualStrings(
         "{\"ok\":false,\"failures\":[{\"name\":\"t1\",\"pkg\":\"\",\"path\":\"\",\"line\":0,\"me" ++
             "ssage\":\"FAIL t1\",\"log_excerpt\":\"FAIL t1\",\"finished\":false,\"frames\":[]}]," ++
-            "\"command\":\"./test.sh src\"}",
+            "\"command\":\"./test.sh src\",\"output\":\"FAIL t1\\nmore detail\"}",
         nested[0].text,
     );
     // A failed run is a failed call.

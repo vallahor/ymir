@@ -46,12 +46,11 @@ pub const Facts = struct {
     dirty: bool,
 };
 
-/// The next cleanup step of a run: its state, its `cleanup_why`, and whether the parent is
-/// asked now (the caller counts the ask in `cleanup_asks`).
+/// The next cleanup step of a run: its state and its `cleanup_why`. No mail goes to the
+/// parent: the why tells what waits, in the run's status.
 pub const Next = struct {
     cleanup: Cleanup,
     why: []const u8,
-    ask_parent: bool = false,
 };
 
 /// The next cleanup step of a run from its row and the facts (pure).
@@ -69,7 +68,7 @@ pub fn next(run: *const Run, facts: Facts) Next {
             .{ .cleanup = .approved, .why = Why.APPROVED }
         else if (run.cleanup_asks < run_module.CLEANUP_ASKS)
             .{ .cleanup = .waiting, .why = if (facts.dirty) Why.WAITS ++ "the worktree holds " ++
-                "files" else Why.WAITS ++ "the branch is not merged", .ask_parent = true }
+                "files" else Why.WAITS ++ "the branch is not merged" }
         else
             .{ .cleanup = .waiting, .why = if (facts.dirty) Why.NEEDS_YOU ++
                 "the worktree holds files" else Why.NEEDS_YOU ++ "the branch is not merged" },
@@ -238,7 +237,6 @@ const Job = struct {
     /// The result.
     cleanup: Cleanup = .none,
     why: []const u8 = "",
-    ask_parent: bool = false,
     /// The host's stop cancelled git: the job has no result.
     canceled: bool = false,
 };
@@ -419,7 +417,6 @@ pub const Cleaner = struct {
             .from = job.from,
             .cleanup = job.cleanup,
             .why = job.why,
-            .ask_parent = job.ask_parent,
         } });
     }
 
@@ -607,7 +604,6 @@ fn run_job(context: *anyopaque) void {
     const step = next(&run, facts);
     job.cleanup = step.cleanup;
     job.why = step.why;
-    job.ask_parent = step.ask_parent;
     if (step.cleanup != .approved or facts.dirty) return;
     const refused = retained.retain(job.io, job.memory, job.root, &job.before, &job.source) catch {
         job.canceled = true;
@@ -789,20 +785,18 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     cleaner.sweep(&s, 10);
     try testing.expectEqual(@as(usize, 1), inline_executor.count);
     try cleaner.finish(&s, inline_executor.tokens[0]);
-    // Not merged: the parent is asked once, by mail; the tree stays.
+    // Not merged: the why says it waits for approval; the tree stays. The parent gets no
+    // mail about it: its mail is the end notice only.
     try testing.expectEqual(Cleanup.waiting, s.actor.get(index).cleanup);
-    try testing.expectEqual(@as(u32, 1), s.actor.get(index).cleanup_asks);
+    try testing.expectEqual(@as(u32, 0), s.actor.get(index).cleanup_asks);
     try testing.expectEqualStrings(
         "cleanup waits for approval: the branch is not merged",
         s.actor.get(index).cleanup_why,
     );
     const mails = try db_module.mail_take(t.db, gpa, "sup:s1", 8);
     defer db_module.Mail.free_all(gpa, mails);
-    const asked = for (mails) |mail| {
-        if (std.mem.startsWith(u8, mail.text, scheduler_module.CLEANUP_ASK_PREFIX ++
-            "yw_c (1 of 2): cleanup waits for approval")) break true;
-    } else false;
-    try testing.expect(asked);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expect(std.mem.startsWith(u8, mails[0].text, "[ymir_worker completed]"));
     _ = try Io.Dir.cwd().statFile(io, tree, .{});
     // No second sweep before CHECK_MS.
     cleaner.sweep(&s, 11);
@@ -1015,17 +1009,15 @@ test "workers cleanup: the next step waits for the end and the merge; the parent
     run.state = .done;
     try testing.expectEqual(Cleanup.approved, next(&run, clean_merged).cleanup);
     try testing.expectEqualStrings("approved: cleaning up", next(&run, clean_merged).why);
-    // Not merged: the parent is asked, CLEANUP_ASKS times; then the why says a person decides.
+    // Not merged: it waits for approval; once a retry spent the asks, a person decides.
     const open = next(&run, clean_open);
     try testing.expectEqual(Cleanup.waiting, open.cleanup);
-    try testing.expect(open.ask_parent);
     try testing.expectEqualStrings(
         "cleanup waits for approval: the branch is not merged",
         open.why,
     );
     run.cleanup_asks = run_module.CLEANUP_ASKS;
     const after = next(&run, clean_open);
-    try testing.expect(!after.ask_parent);
     try testing.expectEqualStrings("needs you: the branch is not merged", after.why);
     try testing.expectEqualStrings("needs you: the worktree holds files", next(&run, dirty).why);
     // The legacy `asked` value is still read as a wait.
@@ -1121,7 +1113,10 @@ test "workers cleanup: a merged clean tree is removed and verified; a dirty one 
     const dirty_facts = try facts_of(io, memory, root, dirty_path, "ymir/b", "");
     try testing.expect(dirty_facts.dirty);
     const run: Run = .{ .state = .done, .wt_path = dirty_path, .cleanup = .waiting };
-    try testing.expect(next(&run, dirty_facts).ask_parent);
+    try testing.expectEqualStrings(
+        "cleanup waits for approval: the worktree holds files",
+        next(&run, dirty_facts).why,
+    );
     // Without --force git keeps the dirty tree.
     const outcome = try remove(io, memory, root, dirty_path, "ymir/b", false);
     try testing.expect(outcome == .refused);

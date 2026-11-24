@@ -1391,3 +1391,132 @@ test "secret mask: a swap puts the fresh values in force under the lock and free
     );
     try testing.expectEqualStrings("x [secret: new_key] y", written);
 }
+
+// The reference shape table (secret_mask_test.odin). Each secret is split in the source, so a
+// read of this file shows no secret to mask.
+test "secret mask: the reference shapes mask one secret and keep every other byte" {
+    const Case = struct { input: []const u8, want: []const u8 };
+    const dash5 = "-" ++ "----";
+    const cases = [_]Case{
+        .{
+            .input = "key sk-" ++ "proj-4fJ8kL2mN9pQ3rS7tU1vW5xY end",
+            .want = "key [secret: openai_key] end",
+        },
+        .{
+            .input = "sk-ant-" ++ "api03-Xy7Kp2Lm9Qr4St8Uv1Wx5Yz3Ab6Cd",
+            .want = "[secret: anthropic_key]",
+        },
+        .{ .input = "XAI=xai-" ++ "Q8w7E6r5T4y3U2i1O0pAsDfGhJk", .want = "XAI=[secret: xai_key]" },
+        .{ .input = "gsk_" ++ "a1B2c3D4e5F6g7H8i9J0kLmNoP", .want = "[secret: groq_key]" },
+        .{
+            .input = "\"AIza" ++ "SyD3x4mpl3K3y_f0r-T3st1ng0nlyAbCdE\"",
+            .want = "\"[secret: google_key]\"",
+        },
+        .{ .input = "id: AKIA" ++ "IOSFODNN7EXAMPLE.", .want = "id: [secret: aws_access_key]." },
+        .{
+            .input = "aws_secret_access_key = " ++ "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            .want = "aws_secret_access_key = [secret: aws_secret]",
+        },
+        .{
+            .input = "ghp_" ++ "1234567890abcdefghijABCDEFGHIJ123456",
+            .want = "[secret: github_token]",
+        },
+        .{
+            .input = "github_pat_" ++ "11ABCDEFG0123456789_abcdefghijklmnop",
+            .want = "[secret: github_token]",
+        },
+        .{ .input = "glpat-" ++ "x9Y8z7W6v5U4t3S2r1Q0", .want = "[secret: gitlab_token]" },
+        .{
+            .input = "xoxb-" ++ "123456789012-1234567890123-AbCdEfGhIjKlMnOp",
+            .want = "[secret: slack_token]",
+        },
+        .{
+            .input = "t=eyJ" ++ "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0." ++
+                "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U;",
+            .want = "t=[secret: jwt];",
+        },
+        .{
+            .input = "Authorization: Bearer " ++ "abc123DEF456ghi789JKL012",
+            .want = "Authorization: Bearer [secret: bearer_token]",
+        },
+        .{
+            .input = "a\n" ++ dash5 ++ "BEGIN RSA " ++ "PRIVATE KEY" ++ dash5 ++
+                "\nMIIEowIBAAKCAQEA\n" ++
+                dash5 ++ "END RSA " ++ "PRIVATE KEY" ++ dash5 ++ "\nb",
+            .want = "a\n[secret: private_key]\nb",
+        },
+        .{
+            .input = dash5 ++ "BEGIN " ++ "PRIVATE KEY" ++ dash5 ++ "\nMIIEvQIBADANBg",
+            .want = "[secret: private_key]",
+        },
+        .{
+            .input = "DB_PASSWORD=" ++ "hunter2hunter2X9",
+            .want = "DB_PASSWORD=[secret: password]",
+        },
+        .{
+            .input = "{\"api_key\": \"" ++ "Zx81kq02mm73Lp4\"}",
+            .want = "{\"api_key\": \"[secret: api_key]\"}",
+        },
+        .{
+            .input = "accessToken: " ++ "a8f9e7d6c5b4a3f2e1d0",
+            .want = "accessToken: [secret: token]",
+        },
+        .{
+            .input = "client_secret := '" ++ "s3cr3t-v4lue-123'",
+            .want = "client_secret := '[secret: secret]'",
+        },
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cases) |case| {
+        const got = try mask(arena, case.input, null);
+        try testing.expectEqual(1, got.count);
+        const want = try std.mem.concat(arena, u8, &.{ case.want, ONE });
+        try testing.expectEqualStrings(want, got.text);
+    }
+}
+
+test "secret mask: the reference hashes and ids stay the same bytes, not a copy" {
+    const keep = [_][]const u8{
+        "commit 706add62b4f1c3e9a8d7b6c5f4e3d2c1b0a9f8e7",
+        "id 123e4567-e89b-12d3-a456-426614174000",
+        "data = \"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9" ++
+            "awAAAABJRU5ErkJggg==\"",
+        "toolu_01A09q90qw90lq917835lq9 chatcmpl-8xYz123abc456def789 yw_37e965c0ec818f8d",
+        "task-1234567890abcdefghij desk-1234567890abcdefghijkl",
+        "max_tokens: 4096\ntoken := next_token(p)\npassword: string\ntoken = tokens[12345678901]",
+        "sk-learn-is-a-python-library-name and the secret_mask proc",
+        "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "AKIA is a prefix; AKIA" ++ "SHORT1",
+        "Bearer token",
+    };
+    for (keep) |text| {
+        const got = try mask(testing.allocator, text, null);
+        try testing.expectEqual(0, got.count);
+        try testing.expectEqual(text.ptr, got.text.ptr);
+        try testing.expectEqual(text.len, got.text.len);
+    }
+}
+
+test "secret mask: a result's text is masked once; the masked text has nothing left" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const plain = "plain output\nline 2";
+    const kept = try mask(arena, plain, null);
+    try testing.expectEqualStrings(plain, kept.text);
+    const masked = try mask(
+        arena,
+        "a=" ++ "ghp_1234567890abcdefghijABCDEFGHIJ123456 b=" ++ "AKIA" ++ "IOSFODNN7EXAMPLE",
+        null,
+    );
+    try testing.expectEqual(2, masked.count);
+    try testing.expectEqualStrings(
+        "a=[secret: github_token] b=[secret: aws_access_key]\n[ymir: 2 secrets masked]",
+        masked.text,
+    );
+    const again = try mask(arena, masked.text, null);
+    try testing.expectEqual(0, again.count);
+    try testing.expectEqual(masked.text.ptr, again.text.ptr);
+}

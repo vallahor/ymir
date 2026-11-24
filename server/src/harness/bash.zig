@@ -23,8 +23,8 @@ const Args = files.Args;
 
 pub const TIMEOUT_S_DEFAULT: u32 = bash_facts.TIMEOUT_S_DEFAULT;
 pub const TIMEOUT_S_MAX: u32 = 3600;
-/// The longest wait on a job in one call.
-pub const WAIT_S_MAX: u32 = 600;
+/// The longest wait on a job in one call: a longer wait is several calls.
+pub const WAIT_S_MAX: u32 = 120;
 comptime {
     // A command's own time limit ends it before a wait with no limit gives up.
     assert(@as(u64, TIMEOUT_S_MAX) * std.time.ns_per_s < Procs.WAIT_NS_MAX);
@@ -302,6 +302,8 @@ fn preview_split(
     finished: Procs.Finished,
     base: []const u8,
 ) error{OutOfMemory}!Preview {
+    if (!finished.cut and !finished.err.cut)
+        return preview_whole(arena, spill, kind, finished, base);
     const out = parts_of(finished);
     const err = stream_parts(finished.err);
     if (err.total == 0) return preview_of(arena, spill, kind, out, finished.spill, base);
@@ -328,6 +330,76 @@ fn preview_split(
         .cut = over,
         .spill = path,
     };
+}
+
+/// `preview_split` of two streams that memory kept whole: each is cleaned (a binary one is its
+/// note) and shows its paths relative first, so the cap decides on the text the model reads.
+fn preview_whole(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    finished: Procs.Finished,
+    base: []const u8,
+) error{OutOfMemory}!Preview {
+    assert(!finished.cut and !finished.err.cut);
+    const out_clean = try model_text.clean(arena, finished.output);
+    const err_clean = try model_text.clean(arena, finished.err.output);
+    var path: []const u8 = "";
+    if (out_clean.binary or err_clean.binary) path = try whole_spill(arena, spill, kind, finished);
+    const out_text = try cwd_relative(arena, if (out_clean.binary)
+        try binary_note(arena, finished.total, path)
+    else
+        out_clean.text, base);
+    const err_text = try cwd_relative(arena, if (err_clean.binary)
+        try binary_note(arena, finished.err.total, path)
+    else
+        err_clean.text, base);
+    const out_size: cap.Size = .of_text(out_text);
+    const err_size: cap.Size = .of_text(err_text);
+    const sep = if (out_text.len > 0 and err_text.len > 0 and out_text[out_text.len - 1] != '\n')
+        "\n"
+    else
+        "";
+    const err_head = if (err_text.len > 0) "[stderr]\n" else "";
+    const over = out_size.bytes + err_size.bytes > cap.CAP or
+        out_size.lines + err_size.lines > cap.OUT_LINES;
+    if (!over) return .{
+        .text = try std.mem.concat(arena, u8, &.{ out_text, sep, err_head, err_text }),
+        .cut = false,
+        .spill = path,
+    };
+    if (path.len == 0) path = try whole_spill(arena, spill, kind, finished);
+    const bytes = share(out_size.bytes, err_size.bytes, cap.CAP);
+    const lines = share(out_size.lines, err_size.lines, cap.OUT_LINES);
+    const err_line0 = std.mem.count(u8, out_text, "\n") + sep.len + 1;
+    return .{ .text = try std.mem.concat(arena, u8, &.{
+        try cut_text(arena, out_text, bytes.out, lines.out, path, 0),
+        sep,
+        err_head,
+        try cut_text(arena, err_text, bytes.err, lines.err, path, err_line0),
+    }), .cut = true, .spill = path };
+}
+
+/// `text` cut to `max` bytes and `lines_max` lines, a quarter from its head; `text` when it fits.
+fn cut_text(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    max: u64,
+    lines_max: u64,
+    path: []const u8,
+    line0: u64,
+) error{OutOfMemory}![]const u8 {
+    const bytes_max: u32 = @intCast(@min(max, cap.CAP));
+    const kept = (try cap.cut(
+        arena,
+        .of_text(text),
+        bytes_max,
+        bytes_max / 4,
+        @intCast(@min(lines_max, cap.OUT_LINES)),
+        path,
+        line0,
+    )) orelse return text;
+    return std.mem.concat(arena, u8, &.{ kept.head, kept.note, kept.tail });
 }
 
 /// A script's output and the end marker of its cut ("" when it is whole).
@@ -405,13 +477,18 @@ pub const SandboxLines = struct {
 /// the sandbox since the last command.
 fn sandbox_notice(
     arena: std.mem.Allocator,
-    shells: *const Procs,
+    shells: *Procs,
     finished: Procs.Finished,
     command: []const u8,
     lines: SandboxLines,
+    stop: *const std.atomic.Value(bool),
 ) error{OutOfMemory}![]const u8 {
     var text: []const u8 = "";
-    if (finished.sandbox) |index| if (shells.profiles[index]) |*profile| {
+    if (finished.sandbox) |index| if (shells.profiles[index]) |base| {
+        // The paths the user allowed since the start are not hidden now.
+        var shown = base;
+        shown.hide = try shells.hide_of(arena, base.hide);
+        const profile = &shown;
         const out = finished.output;
         const err = finished.err.output;
         if (guard.hint(true, finished.end.success(), out, err)) |hint| {
@@ -425,6 +502,7 @@ fn sandbox_notice(
                 command,
                 out,
                 err,
+                stop,
             );
             text = try std.mem.concat(arena, u8, &.{ hint, line });
         }
@@ -557,7 +635,8 @@ fn command_end(
         relative_base,
     );
     const shown = try with_notice(arena, preview, finished, notice);
-    const no_output = preview.text.len == 0 and !finished.inherited_sandbox;
+    // The sandbox lines and the outer sandbox's notice are a part of stderr: output.
+    const no_output = shown.text.len == 0;
     var facts = facts_of(finished, limit, base, no_output);
     // The notice about the outer sandbox is a part of stderr.
     const stderr = if (finished.inherited_sandbox)
@@ -670,108 +749,97 @@ fn details_of(
     return out.written();
 }
 
-/// An ended background job as a result: `job N ended`, its output, then the end when it is not
-/// a plain success. A job's output is one file in write order, with no folder it ended in.
-fn job_end(
-    arena: std.mem.Allocator,
-    spill: *Spill,
-    finished: Procs.Finished,
-    job: u32,
-    structured: bool,
-) error{OutOfMemory}!Result {
-    if (finished.stop == .interrupt) return interrupted();
-    if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
-    const how: outcome.Run = .{
-        .end = finished.end,
-        .stop = finished.stop,
-        .stop_reason = KILL_REASON,
-        .machine = finished.machine,
-        .output = finished.output,
-    };
-    const result = try outcome.of(arena, how, NO_COUNTS);
-    const preview = try preview_split(arena, spill, "out", finished, "");
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const writer = &out.writer;
-    const exit: ?u32 = if (finished.end == .exited) finished.end.exited else null;
-    const shown = try with_notice(arena, preview, finished, "");
-    write_text(writer, shown, result, exit, finished.ms, job) catch return error.OutOfMemory;
-    var details: []const u8 = "";
-    if (structured) {
-        details = try json(arena, .{
-            .exit = exit,
-            .state = JOB_STATE_WORDS.get(result.state),
-            .ms = finished.ms,
-            .output = preview.text,
-            .truncated = preview.cut,
-            .spill = if (finished.spill.len > 0) finished.spill else null,
-            .job = try arena.print("{d}", .{job}),
-        });
-    }
-    return .{ .text = out.written(), .details_json = details, .failed = result.state != .passed };
-}
+/// The longest job time limit a call gives: its nanoseconds fit in u64.
+const JOB_TIMEOUT_S_MAX: f64 = 1 << 32;
+/// The most bytes of a job's output file a read takes: its last ones.
+const JOB_READ_MAX: u32 = 1 << 20;
 
-fn write_text(
-    writer: *std.Io.Writer,
-    preview: Preview,
-    result: outcome.Outcome,
-    exit: ?u32,
-    ms: u64,
-    job: u32,
-) std.Io.Writer.Error!void {
-    try writer.print("job {d} ended\n", .{job});
-    try writer.writeAll(preview.text);
-    if (preview.text.len > 0 and preview.text[preview.text.len - 1] != '\n')
-        try writer.writeByte('\n');
-    switch (result.state) {
-        .passed => {},
-        .failed => {
-            // A silent failure says so: the facts line alone reads as the output.
-            if (preview.text.len == 0) try writer.writeAll("(no output)\n");
-            try writer.print("[exit {d} · ", .{exit.?});
-            try write_time(writer, ms);
-            try writer.writeAll("]\n");
-        },
-        else => try writer.print("{s}\n", .{result.report}),
+/// The number of a job id `bN`; null for any other text.
+fn job_number_of(id: []const u8) ?u32 {
+    if (id.len < 2 or id.len > 11 or id[0] != 'b' or id[1] == '0') return null;
+    for (id[1..]) |byte| {
+        if (!std.ascii.isDigit(byte)) return null;
     }
-}
-
-fn seconds_arg(args: Args, name: []const u8, fallback: u32, max: u32) ?u32 {
-    const value = args.number(name) orelse return fallback;
-    if (!(value > 0)) return null;
-    if (value >= @as(f64, @floatFromInt(max))) return max;
-    return @intFromFloat(@ceil(value));
+    return std.fmt.parseInt(u32, id[1..], 10) catch null;
 }
 
 /// A job id that names no job of this session: the id as given and the jobs it can read.
-fn unknown_job(arena: std.mem.Allocator, shells: *Procs, args: Args) error{OutOfMemory}!Result {
-    const given = if (args.string("job")) |text|
-        text
-    else if (args.int("job")) |n|
-        try arena.print("{d}", .{n})
-    else
-        "";
-    var numbers: [Procs.SLOTS_MAX]u32 = undefined;
+fn unknown_job(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+    given: []const u8,
+) error{OutOfMemory}!Result {
+    var numbers: [Procs.JOB_NUMBERS_MAX]u32 = undefined;
     var known: std.Io.Writer.Allocating = .init(arena);
     for (shells.job_numbers(&numbers), 0..) |n, i| {
         const comma = if (i > 0) ", " else "";
-        known.writer.print("{s}{d}", .{ comma, n }) catch return error.OutOfMemory;
+        known.writer.print("{s}b{d}", .{ comma, n }) catch return error.OutOfMemory;
     }
     const list = if (known.written().len > 0) known.written() else "none";
+    var quoted: std.Io.Writer.Allocating = .init(arena);
+    bash_facts.write_string(&quoted.writer, given) catch return error.OutOfMemory;
     return files.fail(
         arena,
-        "no background job \"{s}\" in this session (jobs: {s}); a job ends with the session",
-        .{ given, list },
+        "no background job {s} in this session (jobs: {s}); a job ends with the session",
+        .{ quoted.written(), list },
     );
 }
 
-fn job_arg(args: Args) ?u32 {
-    if (args.int("job")) |n| {
-        if (n > 0 and n <= std.math.maxInt(u32)) return @intCast(n);
-        return null;
+/// A job's time limit in seconds from the call's `timeout`; 0: none.
+fn job_limit(args: Args) f64 {
+    const wanted = args.number("timeout") orelse 0;
+    if (!(wanted > 0)) return 0;
+    return @min(wanted, JOB_TIMEOUT_S_MAX);
+}
+
+/// A started background job: its id, its shell's pid, its output file and how to read it.
+fn job_started(
+    arena: std.mem.Allocator,
+    shells: *Procs,
+    id: Procs.SlotId,
+    limit_s: f64,
+    structured: bool,
+    stop: *const std.atomic.Value(bool),
+) error{OutOfMemory}!Result {
+    const start = try shells.job_start(id, arena);
+    if (start.failed != null or start.spill.len == 0) {
+        // The output file opens after the shell starts: a job with no file ends at once.
+        shells.cancel(id, .kill);
+        if (shells.wait(id, stop, KILL_WAIT_NS, false)) _ = try shells.take(id, arena);
+        if (start.failed) |failure|
+            return files.fail(arena, "cannot start bash: {t}", .{failure.reason});
+        return files.fail(arena, "cannot write the job's output file {s}", .{start.lost_spill});
     }
-    const text = args.string("job") orelse return null;
-    const digits = if (std.mem.startsWith(u8, text, "job ")) text["job ".len..] else text;
-    return std.fmt.parseInt(u32, digits, 10) catch null;
+    const job = try arena.print("b{d}", .{shells.job_number(id)});
+    const note = if (limit_s > 0)
+        try arena.print("Its timeout is {d} s; wait does not extend it.", .{limit_s})
+    else
+        "It has no timeout.";
+    const text = try arena.print(
+        "started background job {s} (pid {d}); its output goes to {s}\n" ++
+            "bash{{job=\"{s}\"}} gives its state and output tail, " ++
+            "bash{{job=\"{s}\", wait=60}} waits up to 60 s for its end, " ++
+            "bash{{job=\"{s}\", kill=true}} ends it. {s} It ends with the session.\n",
+        .{ job, start.pid, start.spill, job, job, job, note },
+    );
+    var details: std.Io.Writer.Allocating = .init(arena);
+    if (structured) write_started(&details.writer, job, start.spill) catch
+        return error.OutOfMemory;
+    return .{ .text = text, .details_json = details.written() };
+}
+
+/// The details of a started job: the keys of a job read, with nothing read yet.
+fn write_started(
+    writer: *std.Io.Writer,
+    job: []const u8,
+    spill: []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"job\":");
+    try bash_facts.write_string(writer, job);
+    try writer.writeAll(",\"state\":\"running\",\"exit\":-1,\"ms\":0," ++
+        "\"lines\":0,\"bytes\":0,\"tail\":\"\",\"spill\":");
+    try bash_facts.write_string(writer, spill);
+    try writer.writeByte('}');
 }
 
 /// The bash tool. `procs` is null when the machine has no bash.
@@ -788,18 +856,22 @@ pub fn run(
     known: bash_known.Context,
 ) error{OutOfMemory}!Result {
     const shells = procs orelse return files.fail(arena, NO_BASH, .{});
-    if (args.get("job") != null) return run_job(arena, shells, spill, args, structured, stop);
-    if (args.boolean("status_only")) return files.fail(
+    // A job is named by its id, a string: any other value names none.
+    const job = args.string("job") orelse "";
+    if (args.boolean("status_only") and job.len == 0) return files.fail(
         arena,
         "status_only requires an owned background job; no command ran",
         .{},
     );
+    if (job.len > 0) return run_job(arena, shells, args, job, structured, stop);
     // A command that is not a string is no command.
     const command = args.string("command") orelse "";
     if (std.mem.trim(u8, command, " \t\r\n\x0b\x0c").len == 0)
         return files.fail(arena, "command is empty", .{});
     const limit: Limit = .of(args, command);
     const background = args.boolean("background");
+    // A job has no time limit unless the call gives one: it ends with the session.
+    const job_limit_s: f64 = if (background) job_limit(args) else 0;
     const repository = if (background or ChangedFiles.looks_only(command))
         null
     else
@@ -808,7 +880,7 @@ pub fn run(
     const id = shells.submit(.{
         .command = command,
         // A foreground command's limit is `wait_foreground`'s: it reads the stack first.
-        .timeout_ns = 0,
+        .timeout_ns = @intFromFloat(job_limit_s * std.time.ns_per_s),
         .job = background,
         .streams = if (background) .merged else .split,
         .track_sandbox = lines != null and !background,
@@ -827,22 +899,12 @@ pub fn run(
         ),
         error.BadCommand => files.fail(arena, "the command has a NUL byte", .{}),
     };
-    if (background) {
-        const number = shells.job_number(id);
-        const details = if (structured) try json(
-            arena,
-            .{ .job = try arena.print("{d}", .{number}), .state = "running" },
-        ) else "";
-        return .{ .text = try arena.print(
-            "job {d} started; job={d} with wait=seconds or kill=true",
-            .{ number, number },
-        ), .details_json = details };
-    }
+    if (background) return job_started(arena, shells, id, job_limit_s, structured, stop);
     const stack = try wait_foreground(arena, shells, id, stop, limit, changed.io) orelse
         return files.fail(arena, outcome.NOT_WATCHED, .{});
     const finished = try shells.take(id, arena);
     const notice = if (lines) |model|
-        try sandbox_notice(arena, shells, finished, command, model)
+        try sandbox_notice(arena, shells, finished, command, model, stop)
     else
         "";
     const changed_files = if (repository) |root|
@@ -929,111 +991,173 @@ pub fn user_end(
     return .{ .text = result.text, .exit = exit, .failed = result.failed };
 }
 
+/// bash{job=ID, wait?, kill?, status_only?}: the job's state, its output's tail (none for a
+/// status read) and its facts line. An ended job that a call read keeps its record: a later
+/// read gives the same end.
 fn run_job(
     arena: std.mem.Allocator,
     shells: *Procs,
-    spill: *Spill,
     args: Args,
+    given: []const u8,
     structured: bool,
     stop: *const std.atomic.Value(bool),
 ) error{OutOfMemory}!Result {
-    const number = job_arg(args) orelse return unknown_job(arena, shells, args);
-    const id = shells.find_job(number) orelse return unknown_job(arena, shells, args);
-    const kill = args.boolean("kill");
-    const status_only = args.boolean("status_only");
-    if (kill) shells.cancel(id, .kill);
-    const wait_s = seconds_arg(args, "wait", 0, WAIT_S_MAX) orelse 0;
-    const wait_ns: u64 = if (kill) KILL_WAIT_NS else @as(u64, wait_s) * std.time.ns_per_s;
-    const done = shells.wait(id, stop, wait_ns, false);
-    if (!done and stop.load(.acquire)) return interrupted();
-    if (status_only) return status(arena, shells, id, number, structured);
-    if (done) {
-        const finished = try shells.take(id, arena);
-        return job_end(arena, spill, finished, number, structured);
+    const number = job_number_of(given) orelse return unknown_job(arena, shells, given);
+    const job = shells.find_job(number) orelse return unknown_job(arena, shells, given);
+    const wait_s = args.number("wait") orelse 0;
+    var done = false;
+    switch (job) {
+        .slot => |id| {
+            const kill = args.boolean("kill");
+            if (kill) shells.cancel(id, .kill);
+            const wait_max: f64 = @floatFromInt(WAIT_S_MAX);
+            const wait_ns: u64 = if (kill)
+                KILL_WAIT_NS
+            else if (wait_s > 0)
+                @intFromFloat(@min(wait_s, wait_max) * std.time.ns_per_s)
+            else
+                0;
+            done = shells.wait(id, stop, wait_ns, false);
+        },
+        .record => {},
     }
-    const peek = try shells.peek(id, arena);
-    const parts: cap.Parts = if (peek.head.len == peek.total) .of_text(
-        peek.head,
-    ) else .{
-        .head = peek.head,
-        .tail = peek.tail,
-        .total = peek.total,
-        .newlines = peek.newlines,
-    };
-    const preview = try preview_of(arena, spill, "out", parts, peek.spill, "");
-    var out: std.Io.Writer.Allocating = .init(arena);
-    out.writer.print(
-        "job {d} running for {d} s\n{s}",
-        .{ number, peek.ms / std.time.ms_per_s, preview.text },
-    ) catch return error.OutOfMemory;
-    var details: []const u8 = "";
-    if (structured) {
-        details = try json(arena, .{
-            .state = "running",
-            .ms = peek.ms,
-            .output = preview.text,
-            .truncated = preview.cut,
-            .spill = if (peek.spill.len > 0) peek.spill else null,
-            .job = try arena.print("{d}", .{number}),
-        });
+    const peek = try shells.peek_job(job, arena);
+    var result = try job_result(arena, shells.io, number, peek, args.boolean("status_only"));
+    if (!structured) result.details_json = "";
+    if (done) shells.retire(job.slot);
+    if (peek.end == null and wait_s > @as(f64, @floatFromInt(WAIT_S_MAX))) {
+        result.text = try arena.print(
+            "{s}[a call waits at most {d} s: call bash{{job=\"b{d}\", wait=N}} again]\n",
+            .{ result.text, WAIT_S_MAX, number },
+        );
     }
-    return .{ .text = out.written(), .details_json = details };
+    return result;
 }
 
-/// A job's state without taking it: an ended job stays readable by job=ID. The text is one facts
-/// line, `[job N · STATE · TIME · whole output: PATH]`: a job writes its whole output to the
-/// file
-/// PATH from its start (no path only when that file did not open). The details have job, state,
-/// exit (-1 while it runs or when it ended with no exit code), ms, spill (the file) and killed
-/// (timeout or cancelled, when the job was ended), and no output: a reader reads the file. ms is
-/// the time since its start (to its end once it ended).
-fn status(
+/// What a job read took from the job's output file.
+const JobRead = struct {
+    /// The file's size.
+    bytes: u64,
+    /// Its last lines, clean.
+    tail: []const u8,
+    /// Its lines; null when the read took only its end.
+    lines: ?u64,
+};
+
+/// A job read as a result: the tail of its output (none for a status read), then its facts
+/// line; the details have job, state, exit (-1 while it runs), ms, spill, then bytes, tail and
+/// lines of a read, then killed (timeout or cancelled) for a job that ymir ended.
+fn job_result(
     arena: std.mem.Allocator,
-    shells: *Procs,
-    id: Procs.SlotId,
+    io: std.Io,
     number: u32,
-    structured: bool,
+    peek: Procs.Peek,
+    status_only: bool,
 ) error{OutOfMemory}!Result {
-    const peek = try shells.peek(id, arena);
     var state: ?outcome.State = null;
-    var exit: ?u32 = null;
-    var killed: ?[]const u8 = null;
+    var code: i64 = bash_facts.EXIT_UNKNOWN;
     if (peek.end) |end| {
-        const result = try outcome.of(arena, .{
+        state = (try outcome.of(arena, .{
             .end = end,
             .stop = peek.stop,
             .stop_reason = KILL_REASON,
             .machine = peek.machine,
-            .output = peek.tail,
-        }, NO_COUNTS);
-        state = result.state;
-        if (end == .exited) exit = end.exited;
-        killed = killed_of(result.state);
+            .output = "",
+        }, NO_COUNTS)).state;
+        code = exit_code(end);
+    }
+    const killed: []const u8 = if (state) |s| killed_of(s) orelse "" else "";
+    var read: ?JobRead = null;
+    if (!status_only) {
+        const end = try read_end(arena, io, peek.spill);
+        const text = (try model_text.clean(arena, end.bytes)).text;
+        read = .{
+            .bytes = end.size,
+            .tail = bash_facts.text_tail(text, bash_facts.TAIL_LINES, bash_facts.TAIL_BYTES),
+            .lines = if (end.bytes.len == end.size) cap.Size.of_text(text).lines else null,
+        };
     }
     var out: std.Io.Writer.Allocating = .init(arena);
-    write_status(
-        &out.writer,
-        number,
-        state,
-        exit,
-        peek.ms,
-        peek.spill,
-    ) catch return error.OutOfMemory;
-    var details: []const u8 = "";
-    if (structured) {
-        details = try json(arena, .{
-            .job = try arena.print("{d}", .{number}),
-            .state = if (state) |s| JOB_STATE_WORDS.get(s) else "running",
-            .exit = if (exit) |code| @as(i64, code) else -1,
-            .ms = peek.ms,
-            .spill = if (peek.spill.len > 0) peek.spill else null,
-            .killed = killed,
-        });
+    const writer = &out.writer;
+    if (read) |r| {
+        if (r.tail.len > 0) writer.print("{s}\n", .{r.tail}) catch return error.OutOfMemory;
     }
-    return .{ .text = out.written(), .details_json = details };
+    write_status(writer, number, state, code, peek.ms, peek.limit_ns, peek.spill) catch
+        return error.OutOfMemory;
+    var details: std.Io.Writer.Allocating = .init(arena);
+    write_job_details(&details.writer, .{
+        .number = number,
+        .state = state,
+        .code = code,
+        .ms = peek.ms,
+        .spill = peek.spill,
+        .read = read,
+        .killed = killed,
+    }) catch return error.OutOfMemory;
+    return .{
+        .text = out.written(),
+        .details_json = details.written(),
+        .failed = state != null and (code != 0 or killed.len > 0),
+    };
 }
 
-/// The `killed` member of a status read: `timeout` or `cancelled` when the job was ended by its
+/// The exit code a job read gives: a signal's is 128 and the signal, as a shell gives it.
+fn exit_code(end: @FieldType(Procs.Finished, "end")) i64 {
+    return switch (end) {
+        .exited => |code| code,
+        .signaled => |signal| 128 + @as(i64, signal),
+        .crashed => |code| code,
+        .failed_start => 127,
+    };
+}
+
+const FileEnd = struct { size: u64, bytes: []const u8 };
+
+/// The size of a job's output file and its last JOB_READ_MAX bytes at most. A file that cannot
+/// be opened is empty; a read that fails keeps what it read.
+fn read_end(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) error{OutOfMemory}!FileEnd {
+    const none: FileEnd = .{ .size = 0, .bytes = "" };
+    if (path.len == 0) return none;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return none;
+    defer file.close(io);
+    const size = (file.stat(io) catch return none).size;
+    const length: usize = @intCast(@min(size, JOB_READ_MAX));
+    const buffer = try arena.alloc(u8, length);
+    const got = file.readPositionalAll(io, buffer, size - length) catch 0;
+    return .{ .size = size, .bytes = buffer[0..got] };
+}
+
+const JobDetails = struct {
+    number: u32,
+    state: ?outcome.State,
+    code: i64,
+    ms: u64,
+    spill: []const u8,
+    read: ?JobRead,
+    killed: []const u8,
+};
+
+fn write_job_details(writer: *std.Io.Writer, job: JobDetails) std.Io.Writer.Error!void {
+    const word = if (job.state) |s| JOB_STATE_WORDS.get(s) else "running";
+    try writer.print(
+        "{{\"job\":\"b{d}\",\"state\":\"{s}\",\"exit\":{d},\"ms\":{d},\"spill\":",
+        .{ job.number, word, job.code, job.ms },
+    );
+    try bash_facts.write_string(writer, job.spill);
+    if (job.read) |r| {
+        try writer.print(",\"bytes\":{d},\"tail\":", .{r.bytes});
+        try bash_facts.write_string(writer, r.tail);
+        if (r.lines) |n| try writer.print(",\"lines\":{d}", .{n});
+    }
+    if (job.killed.len > 0) try writer.print(",\"killed\":\"{s}\"", .{job.killed});
+    try writer.writeByte('}');
+}
+
+/// The `killed` member of a job read: `timeout` or `cancelled` when the job was ended by its
 /// time limit or by a kill; null for any other end, so the member is absent (never null).
 fn killed_of(state: outcome.State) ?[]const u8 {
     return switch (state) {
@@ -1042,33 +1166,29 @@ fn killed_of(state: outcome.State) ?[]const u8 {
     };
 }
 
-/// The facts line of a status read: the running, timeout and cancelled states by their word, an
+/// The facts line of a job read: the running, timeout and cancelled states by their words, an
 /// ended job by its exit. A null state is a job that still runs.
 fn write_status(
     writer: *std.Io.Writer,
     number: u32,
     state: ?outcome.State,
-    exit: ?u32,
+    code: i64,
     ms: u64,
+    limit_ns: u64,
     spill: []const u8,
 ) std.Io.Writer.Error!void {
-    try writer.print("[job {d} · ", .{number});
-    if (state == .timed_out) {
-        try writer.print(
+    try writer.print("[job b{d} · ", .{number});
+    if (state) |ended| switch (ended) {
+        .timed_out => try writer.print(
             "timed out after {d} s",
-            .{@as(f64, @floatFromInt(ms)) / std.time.ms_per_s},
-        );
-    } else if (exit) |code| {
-        try writer.print("exit {d}", .{code});
-    } else if (state) |ended_state| {
-        try writer.writeAll(JOB_STATE_WORDS.get(ended_state));
-    } else {
-        try writer.writeAll("running");
-    }
+            .{@as(f64, @floatFromInt(limit_ns)) / std.time.ns_per_s},
+        ),
+        .killed, .interrupted => try writer.writeAll("cancelled"),
+        .passed, .failed, .not_started, .machine_error => try writer.print("exit {d}", .{code}),
+    } else try writer.writeAll("running");
     try writer.writeAll(" · ");
     try write_time(writer, ms);
-    if (spill.len > 0) try writer.print(" · whole output: {s}", .{spill});
-    try writer.writeAll("]\n");
+    try writer.print(" · whole output: {s}]\n", .{spill});
 }
 
 const write_time = bash_facts.write_time;
@@ -1290,50 +1410,34 @@ test "harness bash: stdout, then [stderr] and stderr; both streams over the cap 
     try testing.expect(first > lines + 1);
 }
 
-test "harness bash: a status read is one facts line: state or exit, time, whole output" {
-    const Case =
-        struct { state: ?outcome.State, exit: ?u32, ms: u64, spill: []const u8, text: []const u8 };
+test "harness bash: a job read's facts line: its state or exit, its time and its file" {
+    const Case = struct {
+        state: ?outcome.State,
+        code: i64,
+        ms: u64,
+        limit_ns: u64 = 0,
+        text: []const u8,
+    };
     const cases = [_]Case{
-        .{
-            .state = null,
-            .exit = null,
-            .ms = 850,
-            .spill = "",
-            .text = "[job 1 · running · 850 ms]\n",
-        },
-        .{
-            .state = .passed,
-            .exit = 0,
-            .ms = 2500,
-            .spill = "/x/bash-1-1.log",
-            .text = "[job 1 · exit 0 · 2.5 s · whole output: /x/bash-1-1.log]\n",
-        },
-        .{
-            .state = .failed,
-            .exit = 2,
-            .ms = 187_000,
-            .spill = "",
-            .text = "[job 1 · exit 2 · 3m 7s]\n",
-        },
-        .{
-            .state = .killed,
-            .exit = null,
-            .ms = 9000,
-            .spill = "",
-            .text = "[job 1 · cancelled · 9.0 s]\n",
-        },
+        .{ .state = null, .code = -1, .ms = 850, .text = "[job b1 · running · 850 ms" },
+        .{ .state = .passed, .code = 0, .ms = 2500, .text = "[job b1 · exit 0 · 2.5 s" },
+        .{ .state = .failed, .code = 2, .ms = 187_000, .text = "[job b1 · exit 2 · 3m 7s" },
+        .{ .state = .killed, .code = 137, .ms = 9000, .text = "[job b1 · cancelled · 9.0 s" },
         .{
             .state = .timed_out,
-            .exit = null,
+            .code = 137,
             .ms = 9000,
-            .spill = "",
-            .text = "[job 1 · timed out after 9 s · 9.0 s]\n",
+            .limit_ns = 1500 * std.time.ns_per_ms,
+            .text = "[job b1 · timed out after 1.5 s · 9.0 s",
         },
     };
     for (cases) |c| {
         var buffer: [128]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        try write_status(&writer, 1, c.state, c.exit, c.ms, c.spill);
-        try std.testing.expectEqualStrings(c.text, writer.buffered());
+        try write_status(&writer, 1, c.state, c.code, c.ms, c.limit_ns, "/x/bash-1-1.log");
+        const got = writer.buffered();
+        try std.testing.expectEqualStrings(c.text, got[0..@min(c.text.len, got.len)]);
+        const end = " · whole output: /x/bash-1-1.log]\n";
+        try std.testing.expectEqualStrings(end, got[c.text.len..]);
     }
 }

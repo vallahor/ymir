@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const sqlite = @import("../store/sqlite.zig");
+const store = @import("../store/store.zig");
 const run_module = @import("run.zig");
 const Bus = @import("bus.zig");
 const Run = run_module.Run;
@@ -146,7 +147,7 @@ fn runs_read(statement: *sqlite.Statement, gpa: std.mem.Allocator) Error![]Run {
 }
 
 /// The `kind` of the rows in project.db's `event` table.
-pub const EventKind = enum { limit, adopted, cleanup };
+pub const EventKind = enum { limit, adopted, cleanup, status };
 
 /// Writes one `event` row of run `run`.
 pub fn event_add(
@@ -165,6 +166,51 @@ pub fn event_add(
     try statement.bind_text(3, @tagName(kind));
     try statement.bind_text(4, text);
     _ = try statement.step();
+}
+
+/// Whether mail `id` went to `recipient`.
+pub fn mail_went_to(db: Db, id: i64, recipient: []const u8) Error!bool {
+    var statement = try db.prepare("SELECT 1 FROM mail WHERE id = ?1 AND recipient = ?2");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_text(2, recipient);
+    return statement.step();
+}
+
+/// Saves `run`'s result: report{}'s table as JSON, filed at `at_ms`. A later report replaces it.
+/// The table is made at its first use.
+pub fn result_put(
+    db: Db,
+    run: []const u8,
+    at_ms: i64,
+    data: []const u8,
+) (Error || store.OpenError)!void {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.run_result, &refusal);
+    var statement = try db.prepare("INSERT OR REPLACE INTO run_result (run, at, data) " ++
+        "VALUES (?1, ?2, ?3)");
+    defer statement.finalize();
+    try statement.bind_text(1, run);
+    try statement.bind_int(2, at_ms);
+    try statement.bind_text(3, data);
+    _ = try statement.step();
+}
+
+/// The result `run` filed in its current attempt, after its previous end, in `arena`; null:
+/// none (an older attempt's result is not this one's).
+pub fn result_get(
+    db: Db,
+    arena: std.mem.Allocator,
+    run: *const Run,
+) (Error || store.OpenError)!?[]const u8 {
+    var refusal: store.Refusal = .{};
+    try store.ensure(db, store.schema.in_place.run_result, &refusal);
+    var statement = try db.prepare("SELECT data FROM run_result WHERE run = ?1 AND at > ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, run.id);
+    try statement.bind_int(2, run.previous_ended_ms);
+    if (!try statement.step()) return null;
+    return try arena.dupe(u8, statement.column_text(0));
 }
 
 /// Keeps `answer` as the run's full last answer; the row must exist.
@@ -1173,7 +1219,6 @@ pub fn claim_release(
 }
 
 const testing = std.testing;
-const store = @import("../store/store.zig");
 
 pub const TestDb = struct {
     tmp: testing.TmpDir,

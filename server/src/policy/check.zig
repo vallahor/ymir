@@ -16,6 +16,8 @@ const rules = @import("rules.zig");
 const Document = @import("../wire/document.zig");
 const Index = @import("../wire/document.zig").Index;
 const plugin_registry = @import("../plugin/registry.zig");
+const run_module = @import("../workers/run.zig");
+const secrets_module = @import("../platform/secrets.zig");
 
 pub const Action = action.Action;
 pub const Decision = action.Decision;
@@ -32,6 +34,60 @@ pub const Call = struct {
     /// The arguments as a JSON object.
     args: []const u8,
     id: []const u8 = "",
+    /// The caller's model and the run rows that the coordination actions read.
+    runs: Runs = .{},
+};
+
+/// A run row as a coordination action reads it.
+pub const RunFacts = struct {
+    /// The run's own id: a child's name resolves to it.
+    id: []const u8,
+    agent: run_module.Agent,
+    /// Empty: the run has no model of its own.
+    model: []const u8,
+    worktree: bool,
+    state: run_module.State,
+    /// The caller started the run.
+    child: bool,
+};
+
+/// What the coordination actions read beside the call, as the tools read it: the caller's
+/// model (a start without a model runs on it), the worktree default of a start, and the run
+/// rows (a resume runs on the run's own agent, model and worktree). The default has no caller
+/// model, no worktree default and no rows.
+pub const Runs = struct {
+    context: ?*anyopaque = null,
+    vtable: ?*const VTable = null,
+
+    pub const VTable = struct {
+        /// `provider/id`; empty: none, the host's default.
+        caller_model: *const fn (context: ?*anyopaque, arena: std.mem.Allocator) Error![]const u8,
+        /// A start in the caller's folder gets a worktree when the call gives none.
+        worktree_default: *const fn (context: ?*anyopaque, arena: std.mem.Allocator) Error!bool,
+        /// Run `name`: an id, or the name of the caller's child. Null: no such run, or the
+        /// rows did not read (the tool then finds no run either).
+        run: *const fn (
+            context: ?*anyopaque,
+            arena: std.mem.Allocator,
+            name: []const u8,
+        ) Error!?RunFacts,
+    };
+
+    fn caller_model(runs: Runs, arena: std.mem.Allocator) Error![]const u8 {
+        const vtable = runs.vtable orelse return "";
+        return vtable.caller_model(runs.context, arena);
+    }
+
+    fn worktree_default(runs: Runs, arena: std.mem.Allocator) Error!bool {
+        const vtable = runs.vtable orelse return false;
+        return vtable.worktree_default(runs.context, arena);
+    }
+
+    fn run(runs: Runs, arena: std.mem.Allocator, name: []const u8) Error!?RunFacts {
+        if (name.len == 0) return null;
+        const vtable = runs.vtable orelse return null;
+        return vtable.run(runs.context, arena, name);
+    }
 };
 
 /// Who makes the call. A worker cannot ask the user yet: its ask is a deny with the rule's
@@ -46,6 +102,9 @@ pub const Resolver = struct {
     context: ?*anyopaque = null,
     real_path: ?*const fn (context: ?*anyopaque, arena: std.mem
         .Allocator, path: []const u8) Error![]const u8 = null,
+    /// The session's secrets (`platform/secrets.zig`): the walk's items and the user's
+    /// grants. The check fills the home and adds the session's trees to `keep`.
+    secrets: secrets_module.Policy = .{},
 
     fn resolve(resolver: Resolver, arena: std.mem.Allocator, path: []const u8) Error![]const u8 {
         if (resolver.io) |io| return bash.real_path(arena, io, path);
@@ -117,20 +176,43 @@ const ToolClass = enum {
     write,
     bash,
     git,
+    /// `msg`: the verb is the `action` argument; without one, the codemode helper
+    /// `msg{to?, text, call?, reply?}`.
     msg,
-    /// `plan`: the verb is the `action` argument, else `create`.
+    /// `plan`: the verb is the `action` argument; without one, the codemode helper
+    /// `plan{title, steps}`, `plan{step, ...}` or `plan{}`.
     plan,
-    /// The other plan tools: the verb is the `action` argument, else the tool name.
+    /// The other plan tools: one verb each (`PLAN_VERBS`).
     plan_verb,
-    /// Starts or cancels a worker.
-    spawn,
+    /// `worker`: the verb is the `action` argument; without one, the codemode helper
+    /// `worker{id, cancel?, model?}`.
+    worker,
+    /// `start` and `worker_start`: start a worker.
+    start,
     /// Starts a consultant.
     consult,
 };
 
-/// The `action` words of a worker or consultant call that the check tells apart; another
-/// word starts one.
-const SpawnVerb = enum { start, cancel };
+/// The `action` words of the worker tool that make an action; the others read or wait.
+const WorkerVerb = enum { start, @"resume", model, cancel };
+/// The `action` words of the msg tool that send; the others read or answer.
+const MsgVerb = enum { send, call, progress, forward };
+/// The `action` words of the plan tool that change the plan; `show` reads.
+const PlanVerb = enum { create, step, entry, decide };
+/// The argument words that change a plan verb: a step `state` and an entry `kind`.
+const PlanWord = enum { done, review };
+
+/// The plan verb of each other plan tool.
+const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
+    .{ "close", "close" },     .{ "review", "review" },      .{ "decide", "decide" },
+    .{ "decision", "decide" }, .{ "done", "done" },          .{ "report", "done" },
+    .{ "step_done", "close" }, .{ "plan_create", "create" },
+});
+
+/// Whether `tool` runs shell commands (its class is bash).
+pub fn is_bash(tool: []const u8) bool {
+    return TOOL_CLASSES.get(tool) == .bash;
+}
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "ask_user", .free },      .{ "skill", .free },       .{ "db_query", .free },
@@ -222,10 +304,10 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "plan_create",
         .plan_verb,
     },
-    .{ "worker", .spawn },       .{ "start", .spawn },
+    .{ "worker", .worker },      .{ "start", .start },
     .{
         "worker_start",
-        .spawn,
+        .start,
     },
     .{ "consult", .consult },    .{ "approval", .free },
 });
@@ -240,11 +322,247 @@ pub const Actions = struct {
 /// `lock`: a hard lock of the bash parse; its deny text is the hard-lock text with `why`.
 pub const Refusal = struct { rule: []const u8, why: []const u8, lock: bool = false };
 
+const ROOT: Index = @fromBackingInt(0);
+
 fn string_member(document: *const Document, name: []const u8) ?[]const u8 {
-    const root: Index = @fromBackingInt(0);
-    const value = document.find(root, name) orelse return null;
+    return string_in(document, ROOT, name);
+}
+
+fn string_in(document: *const Document, object: Index, name: []const u8) ?[]const u8 {
+    const value = document.find(object, name) orelse return null;
     if (document.tag(value) != .string) return null;
     return document.string(value);
+}
+
+/// True only for a JSON `true`.
+fn true_in(document: *const Document, object: Index, name: []const u8) bool {
+    const value = document.find(object, name) orelse return false;
+    return document.tag(value) == .true;
+}
+
+/// The text; null when it is empty or absent.
+fn given(text: ?[]const u8) ?[]const u8 {
+    const value = text orelse return null;
+    return if (value.len == 0) null else value;
+}
+
+/// The git sub-command of a git_state call, as the tool runs it: `show`, `blame`, `status`
+/// for an audit, `log`, else `diff`.
+fn git_command(document: *const Document) []const u8 {
+    if (given(string_member(document, "show")) != null) return "git show";
+    if (document.find(ROOT, "blame") != null) return "git blame";
+    if (true_in(document, ROOT, "audit")) return "git status";
+    if (document.find(ROOT, "log")) |log| switch (document.tag(log)) {
+        .integer, .float => if (document.number(log) >= 1) return "git log",
+        .null, .false, .true, .string, .array, .object => {},
+    };
+    return "git diff";
+}
+
+/// The actions of a coordination call (a native tool with its `action`, or a codemode helper
+/// without one): a start, a resume and a consult a spawn, a cancel a signal, a msg one msg
+/// per recipient (and the spawn of the resume of an ended child it wakes), the plan verbs a
+/// plan. Reads, waits and replies make none.
+fn coordination_actions(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    call: Call,
+    document: *const Document,
+    class: ToolClass,
+    out: *std.ArrayList(Action),
+) Error!void {
+    const runs = call.runs;
+    const verb = string_member(document, "action");
+    switch (class) {
+        .consult => {
+            // A consultant's consult reaches the tool, which refuses it with its own text
+            // before any effect.
+            if (policy.role == .consultant) return;
+            const model = given(trimmed(string_member(document, "model"))) orelse
+                try runs.caller_model(arena);
+            try out.append(arena, .{ .kind = .spawn, .target = try arena.print(
+                "consultant model={s} worktree=no",
+                .{model},
+            ) });
+        },
+        .start => {
+            // As a consultant's consult: the tool refuses a consultant's start.
+            if (policy.role == .consultant) return;
+            try out.append(arena, try start_spawn(arena, runs, document, ROOT));
+        },
+        .worker => {
+            const id = string_member(document, "id") orelse "";
+            const word = verb orelse {
+                // worker{id, cancel?, model?}: only a cancel acts.
+                if (true_in(document, ROOT, "cancel")) {
+                    try out.append(arena, .{ .kind = .signal, .target = id });
+                }
+                return;
+            };
+            switch (std.meta.stringToEnum(WorkerVerb, word) orelse return) {
+                .start => try out.append(arena, try start_spawn(arena, runs, document, ROOT)),
+                // The scheduler resumes the run as it was: a given model does not count.
+                .@"resume" => try out.append(arena, try run_spawn(
+                    arena,
+                    runs,
+                    try runs.run(arena, id),
+                    "",
+                )),
+                .model => {
+                    // An ended run's next start runs on the new model; a live run's switch
+                    // starts nothing.
+                    const model = given(trimmed(string_member(document, "model"))) orelse return;
+                    const found = try runs.run(arena, id) orelse return;
+                    if (found.state.live()) return;
+                    try out.append(arena, try run_spawn(arena, runs, found, model));
+                },
+                .cancel => try out.append(arena, .{ .kind = .signal, .target = id }),
+            }
+        },
+        .msg => {
+            if (verb) |word| {
+                _ = std.meta.stringToEnum(MsgVerb, word) orelse return;
+                return msg_recipients(arena, document, out);
+            }
+            // msg{to?, text, call?, reply?}: a reply sends no new message.
+            if (document.find(ROOT, "reply") != null) return;
+            try msg_recipients(arena, document, out);
+            if (true_in(document, ROOT, "call")) return;
+            // A msg to an ended child of the caller resumes it.
+            const found = try runs.run(arena, string_member(document, "to") orelse "") orelse
+                return;
+            if (!found.child or found.state.live()) return;
+            try out.append(arena, try run_spawn(arena, runs, found, ""));
+        },
+        .plan => {
+            if (verb) |word| {
+                const target = switch (std.meta.stringToEnum(PlanVerb, word) orelse return) {
+                    .create => "create",
+                    .step => if (plan_word(document, "state") == .done) "close" else "step",
+                    .entry => if (plan_word(document, "kind") == .review) "review" else "step",
+                    .decide => "decide",
+                };
+                return out.append(arena, .{ .kind = .plan, .target = target });
+            }
+            // plan{title, steps}: a create and a start per step with a task; plan{step}: a
+            // step; plan{}: a read.
+            if (document.find(ROOT, "title") != null) {
+                try out.append(arena, .{ .kind = .plan, .target = "create" });
+                const steps = document.find(ROOT, "steps") orelse return;
+                if (document.tag(steps) != .array) return;
+                for (0..document.len(steps)) |position| {
+                    const step = document.element(steps, @intCast(position));
+                    if (document.tag(step) != .object) continue;
+                    if (document.find(step, "task") == null) continue;
+                    if (out.items.len > CALL_ACTIONS_MAX) return;
+                    try out.append(arena, try start_spawn(arena, runs, document, step));
+                }
+            } else if (document.find(ROOT, "step") != null) {
+                try out.append(arena, .{ .kind = .plan, .target = "step" });
+            }
+        },
+        .plan_verb => {
+            const target = PLAN_VERBS.get(call.tool).?;
+            try out.append(arena, .{ .kind = .plan, .target = target });
+        },
+        .free, .read, .write, .bash, .git => unreachable,
+    }
+}
+
+fn trimmed(text: ?[]const u8) ?[]const u8 {
+    return std.mem.trim(u8, text orelse return null, " \t\r\n");
+}
+
+fn plan_word(document: *const Document, name: []const u8) ?PlanWord {
+    return std.meta.stringToEnum(PlanWord, string_member(document, name) orelse return null);
+}
+
+/// A msg to each recipient as given: `to`, one or a list; none: the supervisor (msg's
+/// default).
+fn msg_recipients(
+    arena: std.mem.Allocator,
+    document: *const Document,
+    out: *std.ArrayList(Action),
+) Error!void {
+    if (document.find(ROOT, "to")) |to| switch (document.tag(to)) {
+        .string => return out.append(arena, .{ .kind = .msg, .target = document.string(to) }),
+        .array => if (document.len(to) > 0) {
+            for (0..document.len(to)) |position| {
+                const item = document.element(to, @intCast(position));
+                if (document.tag(item) != .string) continue;
+                const name = document.string(item);
+                if (name.len == 0) continue;
+                if (out.items.len > CALL_ACTIONS_MAX) return;
+                try out.append(arena, .{ .kind = .msg, .target = name });
+            }
+            return;
+        },
+        .null, .false, .true, .integer, .float, .object => {},
+    };
+    try out.append(arena, .{ .kind = .msg, .target = "supervisor" });
+}
+
+/// The spawn of a start, from the object at `object` (the call, or a plan step): the given
+/// agent, model and worktree, else a worker, the caller's model and the worktree default (none
+/// for a review of `of`).
+fn start_spawn(
+    arena: std.mem.Allocator,
+    runs: Runs,
+    document: *const Document,
+    object: Index,
+) Error!Action {
+    const agent = given(string_in(document, object, "agent")) orelse "worker";
+    const model = given(string_in(document, object, "model")) orelse
+        try runs.caller_model(arena);
+    const worktree = if (document.find(object, "worktree")) |value| switch (document.tag(value)) {
+        .true => true,
+        .false => false,
+        .null, .integer, .float, .string, .array, .object => try default_worktree(
+            arena,
+            runs,
+            document,
+            object,
+        ),
+    } else try default_worktree(arena, runs, document, object);
+    return spawn_action(arena, agent, model, worktree);
+}
+
+fn default_worktree(
+    arena: std.mem.Allocator,
+    runs: Runs,
+    document: *const Document,
+    object: Index,
+) Error!bool {
+    if (given(string_in(document, object, "of")) != null) return false;
+    return runs.worktree_default(arena);
+}
+
+/// The spawn of a run's resume: the run's own agent, model and worktree; `model`, when set,
+/// in place of its own. No run: a worker on the caller's model (the resume then fails).
+fn run_spawn(
+    arena: std.mem.Allocator,
+    runs: Runs,
+    found: ?RunFacts,
+    model: []const u8,
+) Error!Action {
+    const run = found orelse {
+        const caller_model = given(model) orelse try runs.caller_model(arena);
+        return spawn_action(arena, "worker", caller_model, false);
+    };
+    const run_model = given(model) orelse given(run.model) orelse try runs.caller_model(arena);
+    return spawn_action(arena, @tagName(run.agent), run_model, run.worktree);
+}
+
+fn spawn_action(
+    arena: std.mem.Allocator,
+    agent: []const u8,
+    model: []const u8,
+    worktree: bool,
+) Error!Action {
+    return .{ .kind = .spawn, .target = try arena.print(
+        "{s} model={s} worktree={s}",
+        .{ agent, model, if (worktree) "yes" else "no" },
+    ) };
 }
 
 /// A path tool's path as the tools take it: the spaces around it trimmed, `~` the home, and
@@ -303,8 +621,12 @@ pub fn actions_of(
                 if (try protected.matches(arena, lexical, target))
                     return .{ .actions = out.items, .refusal = ROOTS_LOCK };
             }
-            const refusal = try path_refusal(arena, home, tool, known, item) orelse
-                if (other_home) try path_refusal(arena, account, tool, known, item) else null;
+            const scope = try secret_scope(arena, policy, resolver, home);
+            const refusal = try path_refusal(arena, home, tool, known, item, &scope) orelse
+                if (other_home)
+                    try path_refusal(arena, account, tool, known, item, null)
+                else
+                    null;
             return .{ .actions = out.items, .refusal = refusal };
         },
         .bash => {
@@ -335,6 +657,7 @@ pub fn actions_of(
                 try RootsProtection.init(arena, policy, resolver)
             else
                 null;
+            const scope = try secret_scope(arena, policy, resolver, home);
             var write_index: usize = 0;
             for (out.items) |item| {
                 if (item.kind == .file_write) {
@@ -344,8 +667,8 @@ pub fn actions_of(
                     if (try protected.?.matches(arena, lexical, item.target))
                         return .{ .actions = out.items, .refusal = ROOTS_LOCK };
                 }
-                const lock = try path_lock(arena, home, .bash, item) orelse
-                    if (other_home) try path_lock(arena, account, .bash, item) else null;
+                const lock = try path_lock(arena, home, .bash, item, &scope) orelse
+                    if (other_home) try path_lock(arena, account, .bash, item, null) else null;
                 const found = lock orelse continue;
                 const refusal: Refusal = .{ .rule = found.rule, .why = found.text, .lock = true };
                 return .{ .actions = out.items, .refusal = refusal };
@@ -353,52 +676,15 @@ pub fn actions_of(
             return .{ .actions = out.items };
         },
         .git => {
-            try out.append(arena, .{ .kind = .exec, .target = "git status" });
-            try out.append(arena, .{ .kind = .git, .target = "status" });
+            try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
             return .{ .actions = out.items };
         },
-        .msg => {
-            try out.append(
-                arena,
-                .{ .kind = .msg, .target = string_member(&document, "to") orelse "parent" },
-            );
-            return .{ .actions = out.items };
-        },
-        .plan, .plan_verb => {
-            const verb = string_member(&document, "action") orelse if (known == .plan)
-                "create"
-            else
-                tool;
-            try out.append(arena, .{ .kind = .plan, .target = verb });
-            return .{ .actions = out.items };
-        },
-        .spawn, .consult => {
-            // A consultant's start and consult reach the tool, which refuses each one with its
-            // own text before any effect (as the reference, whose gate passes them: they write
-            // nothing).
-            if (policy.role == .consultant and (known == .consult or
-                !std.mem.eql(u8, tool, "worker"))) return .{};
-            const verb = string_member(&document, "action") orelse "start";
-            if (std.meta.stringToEnum(SpawnVerb, verb) == .cancel or
-                string_member(&document, "cancel") != null)
-            {
-                const id = string_member(&document, "id") orelse string_member(
-                    &document,
-                    "cancel",
-                ) orelse "*";
-                try out.append(arena, .{ .kind = .signal, .target = id });
-                return .{ .actions = out.items };
-            }
-            const kind = if (known == .consult)
-                "consultant"
-            else
-                string_member(&document, "kind") orelse "worker";
-            const model = string_member(&document, "model") orelse "default";
-            const worktree = if (string_member(&document, "worktree")) |value| value else "no";
-            try out.append(arena, .{ .kind = .spawn, .target = try arena.print(
-                "{s} model={s} worktree={s}",
-                .{ kind, model, worktree },
-            ) });
+        .msg, .plan, .plan_verb, .worker, .start, .consult => {
+            try coordination_actions(arena, policy, call, &document, known, &out);
+            if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = .{
+                .rule = "arguments",
+                .why = "the call names more recipients or steps than one check takes",
+            } };
             return .{ .actions = out.items };
         },
     };
@@ -487,11 +773,12 @@ pub fn scout_read_lock(
 ) Error![]const u8 {
     const item: Action = .{ .kind = .file_read, .target = target };
     const home = try resolver.resolve(arena, policy.roots.home);
-    if (try path_refusal(arena, home, "grep", .read, item)) |lock| return lock.why;
+    const scope = try secret_scope(arena, policy, resolver, home);
+    if (try path_refusal(arena, home, "grep", .read, item, &scope)) |lock| return lock.why;
     if (policy.roots.account_home.len == 0) return "";
     const account = try resolver.resolve(arena, policy.roots.account_home);
     if (std.mem.eql(u8, home, account)) return "";
-    if (try path_refusal(arena, account, "grep", .read, item)) |lock| return lock.why;
+    if (try path_refusal(arena, account, "grep", .read, item, null)) |lock| return lock.why;
     return "";
 }
 
@@ -505,10 +792,11 @@ pub fn allows_canonical_read(
 ) Error!bool {
     const item: Action = .{ .kind = .file_read, .target = target };
     const home = try resolver.resolve(arena, policy.roots.home);
-    if (try path_lock(arena, home, .read, item) != null) return false;
+    const scope = try secret_scope(arena, policy, resolver, home);
+    if (try path_lock(arena, home, .read, item, &scope) != null) return false;
     if (policy.roots.account_home.len > 0) {
         const account = try resolver.resolve(arena, policy.roots.account_home);
-        if (try path_lock(arena, account, .read, item) != null) return false;
+        if (try path_lock(arena, account, .read, item, null) != null) return false;
     }
     return switch (policy.decide(item).decision) {
         .allow => true,
@@ -587,7 +875,7 @@ pub fn check(
                 if (verdict.decision != .deny or verdict.layer != .floor) continue;
                 if (verdict.lock.len > 0) continue;
                 const class = TOOL_CLASSES.get(call.tool) orelse continue;
-                const lock = try path_lock(arena, policy.roots.home, class, item);
+                const lock = try path_lock(arena, policy.roots.home, class, item, null);
                 verdict.lock = if (lock) |named| named.text else "";
             }
             outcome.verdict = verdicts[index];
@@ -714,6 +1002,60 @@ fn secret_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Erro
     return null;
 }
 
+/// What the owner-only rule reads: the session's set (`Resolver.secrets`) with the home and
+/// the kept trees as the targets are, and the file system to read the modes now.
+const SecretScope = struct { io: ?std.Io, policy: secrets_module.Policy };
+
+/// The scope of a check whose targets resolve as `home` did. The session's trees (the
+/// workspace, the project and the temp folder) are never secret to it.
+fn secret_scope(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    home: []const u8,
+) Error!SecretScope {
+    var keep: std.ArrayList([]const u8) = .empty;
+    const roots = policy.roots;
+    for ([_][]const u8{ roots.workspace, roots.project, roots.tmp }) |tree| {
+        if (tree.len != 0) try keep.append(arena, try resolver.resolve(arena, tree));
+    }
+    try keep.appendSlice(arena, resolver.secrets.keep);
+    var found = resolver.secrets;
+    found.home = home;
+    found.keep = keep.items;
+    return .{ .io = resolver.io, .policy = found };
+}
+
+/// The reason of a path that only its owner can read: the hidden path, then WHY. Null:
+/// none, or no scope.
+fn private_name(
+    arena: std.mem.Allocator,
+    scope: ?*const SecretScope,
+    target: []const u8,
+) Error!?[]const u8 {
+    const found = scope orelse return null;
+    const path = secrets_module.private_of(found.io, found.policy, target) orelse return null;
+    return try std.mem.concat(arena, u8, &.{ path, secrets_module.WHY });
+}
+
+/// The first secret under the folder `target` that a search from it would read: a floor
+/// path that exists (`~/.ssh`), else an item of the set that is not allowed. Null: none.
+fn secret_under(
+    arena: std.mem.Allocator,
+    scope: *const SecretScope,
+    target: []const u8,
+) Error!?[]const u8 {
+    const home = scope.policy.home;
+    if (home.len == 0) return null;
+    if (scope.io) |io| for (SECRET_FLOOR) |entry| {
+        const path = try std.fs.path.join(arena, &.{ home, std.mem.trimEnd(u8, entry, "*") });
+        if (std.mem.eql(u8, path, target) or !inside(path, target)) continue;
+        std.Io.Dir.cwd().access(io, path, .{}) catch continue;
+        return try std.mem.concat(arena, u8, &.{ "~/", entry });
+    };
+    return secrets_module.item_under(scope.policy, target);
+}
+
 /// The settings files of a project and of its sessions: they hold the security settings.
 /// Null: none. `low` is lower case.
 fn settings_name(low: []const u8) ?[]const u8 {
@@ -747,11 +1089,13 @@ fn path_lock(
     home_path: []const u8,
     class: ToolClass,
     item: Action,
+    scope: ?*const SecretScope,
 ) Error!?PathLock {
     if (!action.is_file(item.kind)) return null;
     const low = try bash.lock_path(arena, item.target);
     const home = try bash.lock_path(arena, home_path);
-    const secret = try secret_name(arena, home, low);
+    const secret = try secret_name(arena, home, low) orelse
+        try private_name(arena, scope, item.target);
     const state = try bash.state_name(arena, home, low);
     const hint = bash.STATE_HINT;
     const write = item.kind == .file_write;
@@ -805,18 +1149,27 @@ fn path_refusal(
     tool: []const u8,
     class: ToolClass,
     item: Action,
+    scope: ?*const SecretScope,
 ) Error!?Refusal {
-    if (try path_lock(arena, home_path, class, item)) |found| {
+    if (try path_lock(arena, home_path, class, item, scope)) |found| {
         return .{ .rule = found.rule, .why = found.text, .lock = true };
     }
     if (class != .read or std.mem.eql(u8, tool, "read") or home_path.len == 0) return null;
     const low = try bash.lock_path(arena, item.target);
     const home = try bash.lock_path(arena, home_path);
-    if (!inside(home, low)) return null;
-    const why = try arena.print("{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
-        tool, item.target,
-    });
-    return .{ .rule = HARD_LOCK, .why = why, .lock = true };
+    if (inside(home, low)) {
+        const why = try arena.print("{s} on {s} (it holds ~/.ssh and ~/.aws)", .{
+            tool, item.target,
+        });
+        return .{ .rule = HARD_LOCK, .why = why, .lock = true };
+    }
+    // A search from a folder that holds a secret reads it.
+    if (!std.mem.eql(u8, tool, "grep")) return null;
+    const found_scope = scope orelse return null;
+    const secret = try secret_under(arena, found_scope, item.target) orelse return null;
+    const end = if (std.mem.startsWith(u8, secret, "~/")) "" else secrets_module.WHY;
+    const why = try arena.print("grep on {s} reads {s}{s}", .{ item.target, secret, end });
+    return .{ .rule = SECRETS_READ, .why = why, .lock = true };
 }
 
 /// A deny's text: a hard lock's name, else the rule's why, else the rule and its layer.
@@ -1041,11 +1394,12 @@ test "one check: a consultant's start and consult reach the tool; its worker can
         try testing.expectEqual(Decision.allow, outcome.decision);
         try testing.expectEqual(0, outcome.actions.len);
     }
-    const status = try check(a, &policy, .{
+    const cancel = try check(a, &policy, .{
         .tool = "worker",
-        .args = "{\"id\":\"yw_1\"}",
+        .args = "{\"id\":\"yw_1\",\"cancel\":true}",
     }, .worker, .{}, .{});
-    try testing.expectEqual(1, status.actions.len);
+    try testing.expectEqual(1, cancel.actions.len);
+    try testing.expectEqual(action.Kind.signal, cancel.actions[0].kind);
     // A reviewer asks a consultant; it starts no worker.
     policy.role = .reviewer;
     policy.mode = .auto;
@@ -1879,6 +2233,103 @@ test "one check: a path tool's path is the path the tools open" {
     }
 }
 
+/// The hard lock's reason of a call, empty when the call is not locked.
+fn lock_reason(
+    a: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+    tool: []const u8,
+    arg: []const u8,
+) Error![]const u8 {
+    const json = if (std.mem.eql(u8, tool, "bash"))
+        try std.json.Stringify.valueAlloc(a, .{ .command = arg }, .{})
+    else
+        try std.json.Stringify.valueAlloc(a, .{ .path = arg }, .{});
+    const outcome = try check(a, policy, .{ .tool = tool, .args = json }, .main, resolver, .{});
+    const prefix = "Blocked by a hard lock: ";
+    if (!std.mem.startsWith(u8, outcome.text, prefix)) return "";
+    return outcome.text[prefix.len..];
+}
+
+test "one check: a file only its owner can read is a secret for every tool outside the project" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A private fake home: never the real one.
+    try tmp.dir.createDirPath(io, "home/proj");
+    try tmp.dir.createDirPath(io, "home/.docs");
+    const open: std.Io.File.Permissions = .fromMode(0o755);
+    try tmp.dir.setFilePermissions(io, "home", open, .{});
+    try tmp.dir.setFilePermissions(io, "home/proj", open, .{});
+    try tmp.dir.setFilePermissions(io, "home/.docs", open, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.docs/token", .data = "secret_value" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/proj/own", .data = "x" });
+    const owner_only: std.Io.File.Permissions = .fromMode(0o600);
+    try tmp.dir.setFilePermissions(io, "home/.docs/token", owner_only, .{});
+    try tmp.dir.setFilePermissions(io, "home/proj/own", owner_only, .{});
+    const home = try tmp.dir.realPathFileAlloc(io, "home", a);
+    const cwd = try std.fs.path.join(a, &.{ home, "proj" });
+    const key = try std.fs.path.join(a, &.{ home, ".docs", "token" });
+    var policy = try lock_policy_in(cwd, home);
+    defer policy.deinit();
+    const Case = struct { tool: []const u8, arg: []const u8 };
+    const locked = [_]Case{
+        .{ .tool = "read", .arg = key },
+        .{ .tool = "write", .arg = key },
+        .{ .tool = "edit", .arg = "../.docs/token" },
+        .{ .tool = "bash", .arg = "cat ../.docs/token" },
+        .{ .tool = "bash", .arg = "cp x $HOME/.docs/token" },
+    };
+    for (locked) |case| {
+        const reason = try lock_reason(a, &policy, .{ .io = io }, case.tool, case.arg);
+        errdefer std.debug.print("{s} {s}: \"{s}\"\n", .{ case.tool, case.arg, reason });
+        try testing.expect(std.mem.find(u8, reason, key) != null);
+        try testing.expect(std.mem.endsWith(u8, reason, secrets_module.WHY));
+        try testing.expect(std.mem.find(u8, reason, "secret_value") == null);
+    }
+    // A search from a folder that holds one: refused, and the card's path is the secret.
+    const items = [_]secrets_module.Secret{.{ .path = key, .tree = false }};
+    const set: Resolver = .{ .io = io, .secrets = .{ .items = &items } };
+    const grep = try lock_reason(a, &policy, set, "grep", "../.docs");
+    try testing.expect(std.mem.find(u8, grep, key) != null);
+    try testing.expectEqualStrings(key, secrets_module.grant_path(grep));
+    // A grant: no secret for the in-process tools any more, in bash words too.
+    var granted = set;
+    granted.secrets.allow = &.{key};
+    const passes = [_]Case{
+        .{ .tool = "read", .arg = key },
+        .{ .tool = "edit", .arg = "../.docs/token" },
+        .{ .tool = "bash", .arg = "cat ../.docs/token" },
+        .{ .tool = "grep", .arg = "../.docs" },
+    };
+    for (passes) |case| {
+        const reason = try lock_reason(a, &policy, granted, case.tool, case.arg);
+        errdefer std.debug.print("{s} {s} (granted): \"{s}\"\n", .{ case.tool, case.arg, reason });
+        try testing.expectEqualStrings("", reason);
+    }
+    // The floor stays, and its reason has no card.
+    var floor = set;
+    floor.secrets.allow = &.{try std.fs.path.join(a, &.{ home, ".ssh" })};
+    const ssh = try lock_reason(a, &policy, floor, "read", "~/.ssh/id_rsa");
+    try testing.expect(ssh.len > 0);
+    try testing.expectEqualStrings("", secrets_module.grant_path(ssh));
+    // The project's own owner-only files stay free.
+    const own = [_]Case{
+        .{ .tool = "read", .arg = "own" },
+        .{ .tool = "bash", .arg = "cat own" },
+        .{ .tool = "grep", .arg = "." },
+    };
+    for (own) |case| {
+        const reason = try lock_reason(a, &policy, .{ .io = io }, case.tool, case.arg);
+        errdefer std.debug.print("{s} {s} (own): \"{s}\"\n", .{ case.tool, case.arg, reason });
+        try testing.expectEqualStrings("", reason);
+    }
+}
+
 test "one check: symlinks are followed: a project through a link, a link into ~/.ssh" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -1930,4 +2381,328 @@ test "one check: symlinks are followed: a project through a link, a link into ~/
     defer policy.deinit();
     try lock_mismatches_in(a, &policy, .{ .io = io }, "bash", &.{"rm -rf build"}, false, &out);
     try testing.expectEqualStrings("", out.items);
+}
+
+/// Runs with a fixed caller model, no worktree default and fixed rows.
+const FixedRuns = struct {
+    model: []const u8,
+    rows: []const RunFacts = &.{},
+
+    fn runs(fixed: *const FixedRuns) Runs {
+        return .{ .context = @constCast(fixed), .vtable = &VTABLE };
+    }
+
+    const VTABLE: Runs.VTable = .{
+        .caller_model = caller_model,
+        .worktree_default = worktree_default,
+        .run = run,
+    };
+
+    fn caller_model(context: ?*anyopaque, _: std.mem.Allocator) Error![]const u8 {
+        const fixed: *const FixedRuns = @ptrCast(@alignCast(context.?));
+        return fixed.model;
+    }
+
+    fn worktree_default(_: ?*anyopaque, _: std.mem.Allocator) Error!bool {
+        return false;
+    }
+
+    fn run(context: ?*anyopaque, _: std.mem.Allocator, name: []const u8) Error!?RunFacts {
+        const fixed: *const FixedRuns = @ptrCast(@alignCast(context.?));
+        for (fixed.rows) |row| {
+            if (std.mem.eql(u8, row.id, name)) return row;
+        }
+        return null;
+    }
+};
+
+/// The actions of one call, as `<kind> <target>;` each.
+fn actions_text(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    runs: Runs,
+    tool: []const u8,
+    args: []const u8,
+) ![]const u8 {
+    const found = try actions_of(arena, policy, .{ .tool = tool, .args = args, .runs = runs }, .{});
+    try testing.expectEqual(null, found.refusal);
+    var out: std.ArrayList(u8) = .empty;
+    for (found.actions) |item| {
+        try out.print(arena, "{s} {s};", .{ action.kind_word(item.kind), item.target });
+    }
+    return out.items;
+}
+
+test "coordination actions: each tool and helper gives the actions of its effect" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var policy = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
+    defer policy.deinit();
+    const fixed: FixedRuns = .{ .model = "main-model" };
+    const Case = struct { tool: []const u8, args: []const u8, actions: []const u8 };
+    const cases = [_]Case{
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/opus-4\"," ++
+                "\"worktree\":true}",
+            .actions = "spawn worker model=p/opus-4 worktree=yes;",
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"reviewer\"," ++
+                "\"worktree\":false}",
+            .actions = "spawn reviewer model=main-model worktree=no;",
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"cancel\",\"id\":\"yw_a\"}",
+            .actions = "signal yw_a;",
+        },
+        .{ .tool = "worker", .args = "{\"action\":\"status\",\"id\":\"yw_a\"}", .actions = "" },
+        .{
+            .tool = "consult",
+            .args = "{\"question\":\"q\",\"model\":\"p/opus\"}",
+            .actions = "spawn consultant model=p/opus worktree=no;",
+        },
+        .{
+            .tool = "consult",
+            .args = "{\"question\":\"q\"}",
+            .actions = "spawn consultant model=main-model worktree=no;",
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"action\":\"send\",\"to\":\"supervisor\",\"text\":\"x\"}",
+            .actions = "msg supervisor;",
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"action\":\"call\",\"to\":[\"yw_a\",\"yw_b\"],\"text\":\"x\"}",
+            .actions = "msg yw_a;msg yw_b;",
+        },
+        .{ .tool = "msg", .args = "{\"action\":\"read\"}", .actions = "" },
+        .{ .tool = "msg", .args = "{\"action\":\"reply\",\"id\":3,\"text\":\"x\"}", .actions = "" },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"create\",\"title\":\"t\"}",
+            .actions = "plan create;",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"step\",\"step\":1,\"state\":\"done\"}",
+            .actions = "plan close;",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"step\",\"step\":1,\"state\":\"active\"}",
+            .actions = "plan step;",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"entry\",\"kind\":\"review\"}",
+            .actions = "plan review;",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"decide\",\"what\":\"x\"}",
+            .actions = "plan decide;",
+        },
+        .{ .tool = "plan", .args = "{\"action\":\"show\"}", .actions = "" },
+        .{ .tool = "decide", .args = "{\"action\":\"prepare\"}", .actions = "plan decide;" },
+        .{ .tool = "done", .args = "{\"status\":\"pass\"}", .actions = "plan done;" },
+        // The codemode helpers.
+        .{
+            .tool = "start",
+            .args = "{\"task\":\"x\",\"model\":\"m2\",\"worktree\":false}",
+            .actions = "spawn worker model=m2 worktree=no;",
+        },
+        .{ .tool = "close", .args = "{\"step\":1}", .actions = "plan close;" },
+        .{ .tool = "review", .args = "{\"verdict\":\"approve\"}", .actions = "plan review;" },
+        .{ .tool = "msg", .args = "{\"text\":\"x\"}", .actions = "msg supervisor;" },
+        .{ .tool = "msg", .args = "{\"reply\":3,\"text\":\"x\"}", .actions = "" },
+        .{
+            .tool = "worker",
+            .args = "{\"id\":\"yw_a\",\"cancel\":true}",
+            .actions = "signal yw_a;",
+        },
+        .{ .tool = "worker", .args = "{\"id\":\"yw_a\"}", .actions = "" },
+        .{
+            .tool = "plan",
+            .args = "{\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
+                "\"model\":\"m3\"," ++
+                "\"worktree\":false},{\"title\":\"b\"}]}",
+            .actions = "plan create;spawn worker model=m3 worktree=no;",
+        },
+        .{ .tool = "plan", .args = "{\"step\":2}", .actions = "plan step;" },
+        .{ .tool = "plan", .args = "{}", .actions = "" },
+        .{ .tool = "git_state", .args = "{\"base\":\"main\"}", .actions = "exec git diff;" },
+        .{ .tool = "git_state", .args = "{\"log\":5}", .actions = "exec git log;" },
+        .{ .tool = "git_state", .args = "{\"show\":\"HEAD:a\"}", .actions = "exec git show;" },
+        .{ .tool = "git", .args = "{\"blame\":{\"path\":\"a\"}}", .actions = "exec git blame;" },
+        .{ .tool = "git", .args = "{\"audit\":true}", .actions = "exec git status;" },
+    };
+    for (cases) |case| {
+        const got = try actions_text(arena, &policy, fixed.runs(), case.tool, case.args);
+        testing.expectEqualStrings(case.actions, got) catch |err| {
+            std.debug.print("{s} {s}\n", .{ case.tool, case.args });
+            return err;
+        };
+    }
+    for ([_][]const u8{ "ask_user", "skill", "db_query", "lesson", "claim", "test_run" }) |tool| {
+        const got =
+            try actions_text(arena, &policy, fixed.runs(), tool, "{\"action\":\"command\"}");
+        try testing.expectEqualStrings("", got);
+    }
+}
+
+test "coordination actions: a resume is a spawn of the run's own agent, model and worktree" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var open = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
+    defer open.deinit();
+    const fixed: FixedRuns = .{ .model = "p/caller-model", .rows = &.{
+        .{
+            .id = "yw_r",
+            .agent = .reviewer,
+            .model = "p/claude-opus-4",
+            .worktree = true,
+            .state = .done,
+            .child = true,
+        },
+        .{
+            .id = "yw_s",
+            .agent = .worker,
+            .model = "p/claude-sonnet-4",
+            .worktree = false,
+            .state = .done,
+            .child = true,
+        },
+        .{
+            .id = "yw_live",
+            .agent = .worker,
+            .model = "p/claude-opus-4",
+            .worktree = false,
+            .state = .running,
+            .child = true,
+        },
+        .{
+            .id = "yw_other",
+            .agent = .worker,
+            .model = "p/claude-opus-4",
+            .worktree = false,
+            .state = .done,
+            .child = false,
+        },
+    } };
+    const runs = fixed.runs();
+    const Case = struct { tool: []const u8, args: []const u8, spawns: []const u8 };
+    const reviewer = "spawn reviewer model=p/claude-opus-4 worktree=yes;";
+    const cases = [_]Case{
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"text\":\"go\"}",
+            .spawns = reviewer,
+        },
+        // A given model does not change what the scheduler resumes.
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"model\":\"p/sonnet\"," ++
+                "\"text\":\"go\"}",
+            .spawns = reviewer,
+        },
+        // An unknown id: the resume fails; the action is the caller's default spawn.
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_none\",\"text\":\"go\"}",
+            .spawns = "spawn worker model=p/caller-model worktree=no;",
+        },
+        // msg{} to an ended child: a msg and the spawn of its resume; to a live child, to a
+        // run of another parent, as a call or a reply: no spawn.
+        .{
+            .tool = "msg",
+            .args = "{\"to\":\"yw_r\",\"text\":\"go on\"}",
+            .spawns = "msg yw_r;" ++ reviewer,
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"to\":\"yw_live\",\"text\":\"go on\"}",
+            .spawns = "msg yw_live;",
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"to\":\"yw_other\",\"text\":\"go on\"}",
+            .spawns = "msg yw_other;",
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"to\":\"yw_r\",\"text\":\"go on\",\"call\":true}",
+            .spawns = "msg yw_r;",
+        },
+        .{ .tool = "msg", .args = "{\"reply\":7,\"text\":\"ok\"}", .spawns = "" },
+        // worker model on an ended run: its next start runs on the new model; on a live run:
+        // no spawn.
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"model\",\"id\":\"yw_s\",\"model\":\"p/claude-opus-4\"}",
+            .spawns = "spawn worker model=p/claude-opus-4 worktree=no;",
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"model\",\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
+            .spawns = "",
+        },
+    };
+    for (cases) |case| {
+        const got = try actions_text(arena, &open, runs, case.tool, case.args);
+        testing.expectEqualStrings(case.spawns, got) catch |err| {
+            std.debug.print("{s} {s}\n", .{ case.tool, case.args });
+            return err;
+        };
+    }
+    var deny = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"deny\":\"spawn * model=*opus*\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer deny.deinit();
+    const Refused = struct { tool: []const u8, args: []const u8, deny: bool };
+    const refused = [_]Refused{
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"text\":\"go\"}",
+            .deny = true,
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"model\":\"p/sonnet\"," ++
+                "\"text\":\"go\"}",
+            .deny = true,
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_s\",\"text\":\"go\"}",
+            .deny = false,
+        },
+        .{ .tool = "msg", .args = "{\"to\":\"yw_r\",\"text\":\"go on\"}", .deny = true },
+        .{ .tool = "msg", .args = "{\"to\":\"yw_live\",\"text\":\"go on\"}", .deny = false },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"model\",\"id\":\"yw_s\",\"model\":\"p/claude-opus-4\"}",
+            .deny = true,
+        },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"model\",\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
+            .deny = false,
+        },
+    };
+    for (refused) |case| {
+        const call: Call = .{ .tool = case.tool, .args = case.args, .runs = runs };
+        const outcome = try check(arena, &deny, call, .main, .{}, .{});
+        try testing.expectEqual(case.deny, outcome.decision == .deny);
+        if (case.deny) {
+            try testing.expect(std.mem.find(u8, outcome.text, "spawn * model=*opus*") != null);
+        }
+    }
 }

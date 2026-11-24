@@ -47,6 +47,8 @@ const Bell = @import("../workers/bell.zig");
 const Prep = @import("../workers/prep.zig");
 
 pub const Fd = c.fd_t;
+/// The value of a slot without a file: -1, or the invalid handle on Windows.
+pub const FD_NONE: Fd = if (builtin.os.tag == .windows) std.os.windows.INVALID_HANDLE_VALUE else -1;
 pub const ErrorKind = errors.ErrorKind;
 pub const Level = methods.Level;
 
@@ -234,7 +236,7 @@ pub const Sub = struct {
 pub const Client = struct {
     live: bool = false,
     gen: u32 = 0,
-    fd: Fd = -1,
+    fd: Fd = FD_NONE,
     /// The API's client id (`c_<id>`): never reused, unlike a slot.
     id: u64 = 0,
     /// `reader`, `outbox` and `device` hold buffers. A closed slot keeps small buffers, so
