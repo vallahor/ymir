@@ -88,6 +88,10 @@ fruit: u32 = 0,
 fruit_filter_bytes: [32]u8 = undefined,
 fruit_filter_len: u32 = 0,
 locked: u32 = 1,
+choice_selection: select_file.ChoiceSet = plant_choices(&.{ 0, 3 }),
+choice_query_bytes: [32]u8 = undefined,
+choice_query_len: u32 = 0,
+choice_done: bool = false,
 
 // actions: button variants, badges, key caps, spinners and progress.
 
@@ -518,6 +522,68 @@ fn choices(kit: *GalleryKit, ctx: *Context) Error!void {
         .disabled = true,
     });
     component.row_end(ctx);
+    try kit.choice_example(ctx);
+}
+
+const CHOICE_ITEMS: []const []const u8 = &.{ "Oak", "Pine", "Elm", "Rose", "Aster", "Iris" };
+const CHOICE_GROUPS: []const select_file.ChoiceGroup = &.{
+    .{ .first = 0, .title = "Trees" },
+    .{ .first = 3, .title = "Flowers" },
+};
+
+fn plant_choices(indices: []const u32) select_file.ChoiceSet {
+    std.debug.assert(indices.len <= CHOICE_ITEMS.len);
+    var result: select_file.ChoiceSet = .empty;
+    for (indices) |index| result.set(index);
+    return result;
+}
+
+fn choice_example(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Choose several plants", .{ .role = .bold });
+    var query: text_input.TextBuffer = .{
+        .bytes = &kit.choice_query_bytes,
+        .len = kit.choice_query_len,
+    };
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    const icon_width = ctx.metrics.control_height(.medium);
+    const result = try select_file.combobox_multi(
+        ctx,
+        @src(),
+        &kit.choice_selection,
+        CHOICE_ITEMS,
+        &query,
+        .{
+            .field = .{
+                .tag = "combo_plants",
+                .accessible_label = "Plants",
+                .width = if (ctx.metrics.unit == .pixel) icon_width else null,
+            },
+            .groups = CHOICE_GROUPS,
+            .disabled_items = plant_choices(&.{1}),
+            .clearable = true,
+            .trigger = choice_trigger,
+            .footer_label = "Done",
+        },
+    );
+    kit.choice_query_len = query.len;
+    if (result.changed) kit.choice_done = false;
+    if (result.footer_fired) kit.choice_done = true;
+    var bytes: [24]u8 = undefined;
+    const count = std.mem.print(&bytes, "Items: {d}", .{kit.choice_selection.count()});
+    _ = try element.label(ctx, @src(), count catch unreachable, .{ .wrap = .none });
+    component.row_end(ctx);
+    if (kit.choice_done) _ = try element.label(ctx, @src(), "Selection saved", .{});
+}
+
+fn choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
+    const icon: @import("command.zig").Icon = .tree;
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .color = value.color,
+        .icon = icon,
+        .icon_size = .medium,
+        .ink_anchor = .{ .input = value.field },
+        .wrap = .none,
+    });
 }
 
 const THEMES = [_][]const u8{ "Dark", "Light", "Dim", "Solarized", "High contrast" };
