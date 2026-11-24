@@ -775,10 +775,10 @@ missing file goes in a notice that the run's first prompt shows, and the run sta
 **Cleanup.** The cleanup state is apart from the run state: `waiting`, `asked`, `approved`, `done` or `deleted`
 (`server/src/workers/run.zig:Cleanup`). When a run with a tree ends, its cleanup waits. A cleaner on the host pool
 checks the tree (`server/src/workers/cleanup.zig:Cleaner`). A tree whose branch is merged into the base goes. If
-not, the parent gets `[ymir cleanup] ...` mail, at most twice, and decides with a `cleanup` request (`approve`,
-`keep` or `retry`); then a person decides. An approved tree with files in it waits for a person. Git never forces,
-and the removal is verified before the run is saved (`server/src/workers/cleanup.zig:remove`). A resume sets the
-asks back to 0.
+not, its `cleanup_why` says that it waits for approval (no mail goes to the parent), and the parent decides with a
+`cleanup` request (`approve`, `keep` or `retry`). A retry spends the asks; then a person decides. An approved tree
+with files in it waits for a person. Git never forces, and the removal is verified before the run is saved
+(`server/src/workers/cleanup.zig:remove`). A resume sets the asks back to 0.
 
 **The pinned binary.** A worker runs the host's own build: `<workers dir>/bin/<build id>/<binary>`, a hard link of
 the host's binary, or a copy on another volume (`server/src/workers/pin.zig:pin`). A rebuild that replaces the binary

@@ -163,8 +163,7 @@ pub const Msg = union(enum) {
     tick,
     /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
     /// check began; a run that changed since then keeps its new state.
-    cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8, ask_parent: bool =
-        false },
+    cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8 },
     /// The parent or a person decided a cleanup that waits (checked: cleanup.refusal).
     cleanup_decide: struct { run: u32, how: run_module.CleanupHow },
     /// The runner reported a model call (or the calls since its last report).
@@ -208,8 +207,6 @@ pub const Effect = union(enum) {
     /// The run's turn ended without `report{}` and it got the nudge: tell the parent now,
     /// with its last text (its end notice follows after the nudged turn).
     nudge_notice: u32,
-    /// Ask the parent to approve the run's cleanup (its `cleanup_why` says what waits).
-    cleanup_ask: u32,
     /// Publish a usage event with the run's and its tree's totals (and its last call).
     usage: struct { run: u32, point: UsagePoint },
     /// Tell the parent the run drifts past twice a focus limit; `text` is the message's.
@@ -520,10 +517,6 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             if (!run.state.terminal() or run.cleanup != c.from) return;
             run.cleanup = c.cleanup;
             try run.set(actor.gpa, "cleanup_why", c.why);
-            if (c.ask_parent) {
-                run.cleanup_asks += 1;
-                try out.add(.{ .cleanup_ask = c.run });
-            }
             try out.add(.{ .persist = c.run });
         },
         .cleanup_decide => |d| {
@@ -1141,16 +1134,15 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
     try testing.expectEqual(Cleanup.waiting, f.actor.get(a).cleanup);
     try testing.expectEqualStrings("cleanup pending: the run ended", f.actor.get(a).cleanup_why);
     try testing.expectEqual(Cleanup.none, f.actor.get(b).cleanup);
-    // A check that asks the parent counts the ask.
+    // A check that waits for approval only sets the why: no ask to the parent is counted.
     try f.send(.{ .cleaned = .{
         .run = a,
         .from = .waiting,
         .cleanup = .waiting,
         .why = "cleanup waits for approval: x",
-        .ask_parent = true,
     } });
-    try testing.expect(f.has(.{ .cleanup_ask = a }));
-    try testing.expectEqual(@as(u32, 1), f.actor.get(a).cleanup_asks);
+    try testing.expectEqualStrings("cleanup waits for approval: x", f.actor.get(a).cleanup_why);
+    try testing.expectEqual(@as(u32, 0), f.actor.get(a).cleanup_asks);
     // A check that began before a decision is dropped.
     try f.send(.{ .cleanup_decide = .{ .run = a, .how = .approve } });
     try testing.expectEqualStrings("approved: cleaning up", f.actor.get(a).cleanup_why);
@@ -1159,10 +1151,8 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
         .from = .waiting,
         .cleanup = .waiting,
         .why = "cleanup waits for approval: x",
-        .ask_parent = true,
     } });
     try testing.expectEqual(Cleanup.approved, f.actor.get(a).cleanup);
-    try testing.expect(!f.has(.{ .cleanup_ask = a }));
     // A retry spends the asks; keep ends the cleanup.
     try f.send(.{ .cleanup_decide = .{ .run = a, .how = .retry } });
     try testing.expectEqual(run_module.CLEANUP_ASKS, f.actor.get(a).cleanup_asks);

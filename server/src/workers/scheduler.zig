@@ -338,9 +338,6 @@ pub const fail_points = struct {
     }
 };
 
-/// The head of the mail that asks a parent to approve a cleanup.
-pub const CLEANUP_ASK_PREFIX = "[ymir cleanup] ";
-
 /// The wire form of a run's usage; a cost of 0 is unknown.
 /// The length of the first `ANSWER_KEPT_BYTES_MAX` bytes of `answer`, cut back to the start
 /// of a UTF-8 character.
@@ -643,7 +640,6 @@ fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
             }
         },
         .nudge_notice => |index| try scheduler.tell_nudge(index),
-        .cleanup_ask => |index| try scheduler.ask_cleanup(index),
         .usage => |u| try scheduler.usage(u.run, u.point),
         .drift_notice => |d| try scheduler.tell_drift(d.run, d.text),
     }
@@ -772,30 +768,6 @@ fn limit_record(
     }, now);
     if (scheduler.options.ring) |r| r.ring(parent);
     return reasons;
-}
-
-/// Mails the parent that the run's cleanup waits for its approval, and rings it.
-fn ask_cleanup(scheduler: *Scheduler, index: u32) Error!void {
-    const run = scheduler.actor.get(index);
-    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const text = try arena.print(CLEANUP_ASK_PREFIX ++
-        "{s} ({d} of {d}): {s}. Merge {s}, or approve the removal of {s}: " ++
-        "a request of kind cleanup, how approve. Then a person decides.", .{
-        run.id,      run.cleanup_asks, run_module.CLEANUP_ASKS, run.cleanup_why,
-        try risk_review.merge_text(
-            arena,
-            run,
-        ),
-        run.wt_path,
-    });
-    _ = try db_module.mail_send(scheduler.db, .{
-        .sender = db_module.SENDER_YMIR,
-        .recipient = run.parent,
-        .text = text,
-    }, scheduler.clock.wall_ms());
-    if (scheduler.options.ring) |r| r.ring(run.parent);
 }
 
 /// Lets every claim of the ended run `index` go (kv `bus`) and rings the runs that its
