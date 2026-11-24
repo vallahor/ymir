@@ -165,12 +165,13 @@ pub fn request(
     const operation = try arena.print("provider.{s}.request", .{provider_id});
     const outcome = try plugin.invoke(arena, operation, try input_json(arena, input));
     if (outcome.is_error) return .{ .failed = outcome.text };
+    if (outcome.text.len > Plugin.PAYLOAD_BYTES_MAX)
+        return .{ .failed = "the request callback output is over 1 MiB" };
     return parse_request(arena, outcome.text);
 }
 
+/// The request of a request callback's `output`. The caller bounds the output's size.
 pub fn parse_request(arena: Allocator, output: []const u8) Allocator.Error!RequestOutcome {
-    if (output.len > Plugin.PAYLOAD_BYTES_MAX)
-        return .{ .failed = "the request callback output is over 1 MiB" };
     const root = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,

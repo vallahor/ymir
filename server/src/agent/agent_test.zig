@@ -2650,6 +2650,182 @@ test "agent login: a partial hooked result is not sent again" {
     try testing.expectEqual(0, login.renewals);
 }
 
+/// The first bytes of each body `BodyHook` returns: the built body with one more field.
+const BODY_MARK = "{\"mapped\":true,";
+
+/// A request hook that adds a field to the built body, as a subscription plugin does, and
+/// keeps the url and the headers. A nonzero `pad_to` pads the returned body with spaces to
+/// that many bytes.
+const BodyHook = struct {
+    requests: u32 = 0,
+    pad_to: usize = 0,
+    /// The last body the hook returned, owned by `testing.allocator`.
+    returned: []u8 = &.{},
+
+    fn link(hook: *BodyHook) provider_hook.Link {
+        return .{
+            .context = hook,
+            .owner = .{ .entry = @fromBackingInt(0), .generation = 1 },
+            .invoke_fn = invoke,
+        };
+    }
+
+    fn deinit(hook: *BodyHook) void {
+        testing.allocator.free(hook.returned);
+        hook.* = undefined;
+    }
+
+    fn invoke(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        _: provider_hook.Owner,
+        phase: provider_hook.Phase,
+        input: []const u8,
+    ) provider_hook.Error![]const u8 {
+        const hook: *BodyHook = @ptrCast(@alignCast(context));
+        switch (phase) {
+            .request => {
+                hook.requests += 1;
+                const Header = struct { name: []const u8, value: []const u8 };
+                const Built = struct { url: []const u8, headers: []const Header, body: []const u8 };
+                const built = std.json.parseFromSliceLeaky(Built, arena, input, .{
+                    .ignore_unknown_fields = true,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.ProviderHookRefused,
+                };
+                if (built.body.len == 0 or built.body[0] != '{') return error.ProviderHookRefused;
+                const rest = built.body[1..];
+                testing.allocator.free(hook.returned);
+                hook.returned = &.{};
+                hook.returned = try testing.allocator.alloc(
+                    u8,
+                    @max(hook.pad_to, BODY_MARK.len + rest.len),
+                );
+                @memcpy(hook.returned[0..BODY_MARK.len], BODY_MARK);
+                @memcpy(hook.returned[BODY_MARK.len..][0..rest.len], rest);
+                @memset(hook.returned[BODY_MARK.len + rest.len ..], ' ');
+                return std.json.Stringify.valueAlloc(arena, .{
+                    .url = built.url,
+                    .headers = built.headers,
+                    .body = hook.returned,
+                }, .{});
+            },
+            .response => return "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}]}",
+            .models_request, .models_response => return error.ProviderHookRefused,
+        }
+    }
+};
+
+/// The Anthropic route against the fake provider, with `hook` as its request hook.
+fn start_hooked(h: *Harness, replies: []const fake.Reply, hook: *BodyHook) !void {
+    try h.start(replies, false);
+    h.descriptor = @import("../providers/descriptor.zig").find("anthropic").?.*;
+    h.descriptor.base_url = h.server.url(&h.url_buffer);
+    h.descriptor.flags.keepwarm = false;
+    h.native.config.transport.provider = hook.link();
+}
+
+/// Prompts with `text_bytes` of text and, when `image_bytes` is nonzero, one image of that
+/// much base64, then pulls to the turn's end. A large body takes seconds to build in Debug.
+fn prompt_large(
+    h: *Harness,
+    out: *std.Io.Writer.Allocating,
+    text_bytes: usize,
+    image_bytes: usize,
+) !void {
+    const gpa = testing.allocator;
+    const text = try gpa.alloc(u8, text_bytes);
+    defer gpa.free(text);
+    @memset(text, 'a');
+    const base64 = try gpa.alloc(u8, image_bytes);
+    defer gpa.free(base64);
+    @memset(base64, 'A');
+    const images = [_]@import("../wire/protocol.zig").Image{.{
+        .mime_type = "image/png",
+        .base64 = base64,
+    }};
+    try h.native.agent().prompt(.{
+        .text = text,
+        .images = images[0..@intFromBool(image_bytes > 0)],
+    });
+    const waits_max = 12;
+    for (0..waits_max) |_| {
+        pull(&h.native, out, null) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        return;
+    }
+    return error.Timeout;
+}
+
+/// One hooked Anthropic turn: the fake provider gets the body the hook returned.
+fn expect_hooked_body(text_bytes: usize, image_bytes: usize, pad_to: usize) !void {
+    const replies = [_]fake.Reply{.{
+        .recorded = @embedFile("../providers/testdata/anthropic_text.sse"),
+    }};
+    var hook: BodyHook = .{ .pad_to = pad_to };
+    defer hook.deinit();
+    var h: Harness = undefined;
+    try start_hooked(&h, &replies, &hook);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try prompt_large(&h, &out, text_bytes, image_bytes);
+    try testing.expectEqualStrings("start\ndelta DONE\nend DONE\ndone\n", out.written());
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(1, bodies.len);
+    try testing.expectEqual(1, hook.requests);
+    try testing.expect(bodies[0].len > text_bytes + image_bytes);
+    try testing.expect(bodies[0].len >= pad_to);
+    try testing.expect(std.mem.startsWith(u8, bodies[0], BODY_MARK));
+    try testing.expect(std.mem.eql(u8, hook.returned, bodies[0]));
+}
+
+test "agent provider hook: a hooked request of 3 MiB reaches the provider as the hook returned it" {
+    try expect_hooked_body(3 << 20, 0, 0);
+}
+
+test "agent provider hook: a hooked request of 12 MiB with a 5 MB image reaches the provider" {
+    try expect_hooked_body(7 << 20, 5_000_000, 0);
+}
+
+const REQUEST_BODY_BYTES_MAX = @import("../plugin/invoke.zig").REQUEST_BODY_BYTES_MAX;
+
+test "agent provider hook: a hooked body of exactly 32 MiB reaches the provider" {
+    try expect_hooked_body(1024, 0, REQUEST_BODY_BYTES_MAX);
+}
+
+/// A turn whose request body is over the limit fails with the limit's text and sends nothing.
+fn expect_too_large(hook: *BodyHook, text_bytes: usize) !void {
+    const replies = [_]fake.Reply{RECOVERY_SPARE};
+    var h: Harness = undefined;
+    try start_hooked(&h, &replies, hook);
+    defer h.close();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try prompt_large(&h, &out, text_bytes, 0);
+    try testing.expectEqualStrings("failure the request body is over 32 MiB\n", out.written());
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(0, bodies.len);
+}
+
+test "agent provider hook: a built body over 32 MiB fails the turn before the hook" {
+    var hook: BodyHook = .{};
+    defer hook.deinit();
+    try expect_too_large(&hook, REQUEST_BODY_BYTES_MAX);
+    try testing.expectEqual(0, hook.requests);
+}
+
+test "agent provider hook: a hooked body over 32 MiB fails the turn and sends nothing" {
+    var hook: BodyHook = .{ .pad_to = REQUEST_BODY_BYTES_MAX + 1 };
+    defer hook.deinit();
+    try expect_too_large(&hook, 1024);
+    try testing.expectEqual(1, hook.requests);
+}
+
 test "agent login: a login with no credential fails the request before a send" {
     const replies = [_]fake.Reply{RECOVERY_SPARE};
     var login: TestLogin = .{ .failure = "No Claude subscription login found" };
