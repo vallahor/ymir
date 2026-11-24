@@ -1056,9 +1056,13 @@ const Row = struct { path: []const u8, line: u32, in: []const u8 = "", code: []c
 fn row_of(f: Failure) Row {
     if (f.frames.len == 0) return .{ .path = f.path, .line = f.line };
     const top = f.frames[0];
-    // The test's own definition says nothing the name does not: "pkg.test_x" in test_x.
+    // The test's own definition says nothing the name does not: "pkg.test_x" in test_x, or
+    // in test.test_x (a Zig test block's frame).
     const dot = if (std.mem.findScalarLast(u8, f.name, '.')) |d| d + 1 else 0;
-    const own = std.mem.eql(u8, top.symbol, f.name[dot..]);
+    const short = f.name[dot..];
+    const symbol = top.symbol;
+    const own = std.mem.eql(u8, symbol, short) or (std.mem.startsWith(u8, symbol, "test.") and
+        std.mem.eql(u8, symbol["test.".len..], short));
     return .{
         .path = top.path,
         .line = top.line,
