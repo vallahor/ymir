@@ -596,6 +596,7 @@ fn shape_of(args: Args, structured: bool, bare: bool) Shape {
         .skeleton = single_symbol and args.boolean("skeleton"),
         .structured = structured,
         .bare_symbol = bare and single_symbol and !args.boolean("body"),
+        .single_symbol = single_symbol,
     };
 }
 
@@ -797,6 +798,8 @@ fn folder_outline(
     // The code files read, and all the code files under the folder (more when a cap cut the list).
     var read_count: usize = 0;
     var code_total: usize = 0;
+    // Path order, before the caps.
+    std.mem.sort([]const u8, walked.files.items, {}, less_path);
     for (walked.files.items, 0..) |relative, index| {
         if (read_count >= OUTLINE_FILES_MAX or bytes > files.READ_TEXT_MAX) {
             code_total = read_count;
@@ -1715,6 +1718,8 @@ const Shape = struct {
     structured: bool,
     /// json=true with one symbol: its matches as a bare list, or the text failure.
     bare_symbol: bool = false,
+    /// symbol= with no symbols=: a miss in a file guessed by lines is one line.
+    single_symbol: bool = false,
     /// The sources are a folder's candidates: a missing name never reads as a guess miss.
     tree: bool = false,
 };
@@ -1793,6 +1798,11 @@ fn answer(
         null;
     if (caller_list != null) assert(picks.items.len == 1);
     assert(named + many.items.len + missing.items.len <= names.len);
+    const guessed = !shape.tree and guessed_only(sources);
+    if (shape.single_symbol and guessed and missing.items.len == 1 and names.len == 1) {
+        return files.fail(arena, "symbol \"{s}\" not resolved by line-based guesses in {s}; " ++
+            "absence is not established; use LSP or text search", .{ names[0], where });
+    }
     if (shape.bare_symbol and names.len == 1) {
         const found = try find(arena, all, names[0]);
         if (found.at.len > 0) return .{
@@ -1823,7 +1833,7 @@ fn answer(
             many.items,
             missing.items,
             where,
-            !shape.tree and guessed_only(sources),
+            guessed,
         ) catch return error.OutOfMemory;
     }
     if (shape.callees and names.len == 1 and picks.items.len == 1) {
@@ -2759,6 +2769,22 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         "under src\nshown: 20 of 25 code files (path= a subfolder or a file narrows)\n\"src/a." ++
         "zig\"[4]{lines,kind,name}:\n"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, capped.text, "{lines,kind,name}"));
+    // Files come in path order, not walk order: a file after a subfolder's files.
+    try fixture.put("order/z.zig", "fn z() void {}\n");
+    try fixture.put("order/lib/m.zig", "fn m() void {}\n");
+    try fixture.put("order/a.zig", "fn a() void {}\n");
+    const ordered = try fixture.call(files.read, "{\"path\":\"order\",\"outline\":true}", false);
+    try testing.expectEqualStrings(
+        \\summary: 3 definitions in 3 files under order
+        \\shown: all
+        \\"order/a.zig"[1]{lines,kind,name}:
+        \\  1-1,function,a
+        \\"order/lib/m.zig"[1]:
+        \\  1-1,function,m
+        \\"order/z.zig"[1]:
+        \\  1-1,function,z
+        \\
+    , ordered.text);
 }
 
 test "read defs: symbol= shows the definition's numbered lines" {
@@ -3424,6 +3450,7 @@ test "read defs: a file read over line-based guesses names its outline state" {
         "function clean {\n  rm -rf out\n}\n");
     try fixture.put("b.kt", "fun known() {}\n");
     try fixture.put("notes.txt", "fn known() {}\n");
+    try fixture.put("conf.toml", "[server]\nport = 8080\n");
     // The outline, then the hint; the comment above a guess is its doc.
     const outline = try fixture.call(files.read, "{\"path\":\"run.sh\",\"outline\":true}", false);
     try testing.expectEqualStrings(
@@ -3465,6 +3492,26 @@ test "read defs: a file read over line-based guesses names its outline state" {
     try testing.expect(
         std.mem.find(u8, missed.details_json, "\"state\":\"missing_install\"") != null,
     );
+    // symbol= that no guess resolves: one line, then the hint; symbols= lists the misses.
+    const toml = try fixture.call(
+        files.read,
+        "{\"path\":\"conf.toml\",\"symbol\":\"server\"}",
+        false,
+    );
+    try testing.expect(toml.failed);
+    try testing.expectEqualStrings(
+        "symbol \"server\" not resolved by line-based guesses in conf.toml; absence is not " ++
+            "established; use LSP or text search\nhint: toml has no pinned upstream outline; " ++
+            "use LSP or text search; line-based guesses do not establish symbol absence\n",
+        toml.text,
+    );
+    const tomls = try fixture.call(
+        files.read,
+        "{\"path\":\"conf.toml\",\"symbols\":[\"server\"]}",
+        false,
+    );
+    try testing.expect(std.mem.startsWith(u8, tomls.text, "symbol \"server\" not resolved by " ++
+        "line-based guesses in conf.toml (0 guesses; absence is not established)"));
     // No pinned grammar at all.
     const plain = try fixture.call(files.read, "{\"path\":\"notes.txt\",\"outline\":true}", false);
     try testing.expect(std.mem.endsWith(u8, plain.text, "\nhint: no usable outline for this " ++
