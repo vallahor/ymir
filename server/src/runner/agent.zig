@@ -396,6 +396,31 @@ pub const GateResult = union(enum) {
 pub const Gate = struct {
     context: ?*anyopaque = null,
     check_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) GateResult = null,
+    /// The outer codemode call needs no argument-dependent check. Nested calls still check policy.
+    codemode_stream: bool = false,
+    /// Checks without an approval request or an audit row.
+    preview_fn: ?*const fn (context: ?*anyopaque, call: ToolCall) bool = null,
+
+    pub fn allows_codemode_stream(gate: Gate) bool {
+        return gate.check_fn == null or gate.codemode_stream;
+    }
+
+    pub fn allows_early(gate: Gate, call: ToolCall) bool {
+        if (gate.preview_fn) |preview| return preview(gate.context, call);
+        return gate.check_fn == null;
+    }
+
+    pub fn nested_refusal(gate: Gate, arena: std.mem.Allocator, call: ToolCall) std.mem.Allocator.Error![]const u8 {
+        return switch (gate.check(call)) {
+            .allow => "",
+            .deny => |text| try arena.dupe(u8, text),
+            .ask => |approval| try arena.print(
+                "Blocked: the policy asks before {s} {s}, and a script cannot ask; make this call " ++
+                    "directly.",
+                .{ call.name, approval.what },
+            ),
+        };
+    }
 
     pub const none: Gate = .{};
 

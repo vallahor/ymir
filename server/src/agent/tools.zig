@@ -58,6 +58,8 @@ pub const Result = struct {
     is_error: bool = false,
     /// The tool's result details as JSON, for the session item; empty: none.
     details: []const u8 = "",
+    /// This execution ended at the model answer boundary.
+    streamed: bool = false,
     /// A script's calls, in run order (in the same arena).
     nested: []const Nested = &.{},
 };
@@ -84,7 +86,16 @@ pub const Tools = struct {
         /// One delta of a call's arguments while the answer streams (`call.args_json` is the
         /// delta). Null: the tool waits for the end. The deltas of one answer come before
         /// any `run` of its calls.
-        stream: ?*const fn (context: *anyopaque, call: Call) void = null,
+        stream: ?*const fn (context: *anyopaque, call: Call) bool = null,
+        /// Join before the answer is saved. `accepted` admits owner calls; a cut takes the
+        /// result if work ran. The accepted result stays for `run` to publish in batch order.
+        settle_stream: ?*const fn (
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            call: Call,
+            stop: *const std.atomic.Value(bool),
+            accepted: bool,
+        ) ?Result = null,
         /// A fold dropped calls of the history (codemode drops its kept run). Null: nothing
         /// to do.
         folded: ?*const fn (context: *anyopaque) void = null,
@@ -110,8 +121,20 @@ pub const Tools = struct {
         return tools.vtable.run(tools.context, arena, call, stop);
     }
 
-    pub fn stream(tools: Tools, call: Call) void {
-        if (tools.vtable.stream) |stream_fn| stream_fn(tools.context, call);
+    pub fn stream(tools: Tools, call: Call) bool {
+        const stream_fn = tools.vtable.stream orelse return false;
+        return stream_fn(tools.context, call);
+    }
+
+    pub fn settle_stream(
+        tools: Tools,
+        arena: std.mem.Allocator,
+        call: Call,
+        stop: *const std.atomic.Value(bool),
+        accepted: bool,
+    ) ?Result {
+        const settle = tools.vtable.settle_stream orelse return null;
+        return settle(tools.context, arena, call, stop, accepted);
     }
 
     pub fn folded(tools: Tools) void {

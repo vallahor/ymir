@@ -102,6 +102,9 @@ rewritten: bool = false,
 /// Why the last prefix was fresh; null: the pin went out as it was.
 pin_why: ?prompt.Why = null,
 last_request_ms: ?i64 = null,
+/// The first call of the current batch has already joined its stream.
+stream_ready: bool = false,
+stream_answer_ms: ?i64 = null,
 skill_fold_floor: ?i64 = null,
 skill_last_thinking: ?thinking_module.Level = null,
 /// The newest log row that this process wrote (task thread), and the one of the last
@@ -1134,7 +1137,7 @@ fn save_rows(native: *Native, mark: transcript.Mark) error{OutOfMemory}!void {
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const at_ms = native.clock.wall_ms();
+    const at_ms = mark.at_ms orelse native.clock.wall_ms();
     if (mark.answer != null) {
         assert(native.saved_messages < messages.len);
         assert(messages[messages.len - 1].role == .assistant);
@@ -1331,6 +1334,7 @@ fn run_task(native: *Native) void {
                 native.telemetry_meta(),
                 native.clock.monotonic_ns(),
             );
+            native.hooks.vtable.turn_end(native.hooks.context);
             const result = turned catch |err| {
                 if (err != error.FoldFailed and !native.stopped()) native.push_text(
                     .failure,
@@ -1349,7 +1353,6 @@ fn run_task(native: *Native) void {
                 native.wake.call();
                 return;
             };
-            native.hooks.vtable.turn_end(native.hooks.context);
             if (result == .completed and !native.stopped()) {
                 native.push(.{ .kind = .done }) catch |err| switch (err) {
                     error.OutOfMemory, error.QueueFull => std.log.warn(
@@ -1431,7 +1434,7 @@ fn turn(native: *Native) TurnError!TurnResult {
                 reminder = next.reason;
             },
             .batch => |calls| {
-                if (native.stopped()) {
+                if (native.stopped() and !native.stream_ready) {
                     try native.close_calls();
                     return .ended;
                 }
@@ -1888,7 +1891,7 @@ fn call_with_login(
     const first = try native.call_once(sent, collect, credential, call_options);
     if (call_options.renewal == .spent) return first;
     const end = first.end orelse return first;
-    if (end.class != .auth or native.stopped()) return first;
+    if (end.class != .auth or native.stopped() or !collect.retryable()) return first;
     if (login.renew(link, credential, &buffers[1], note)) |fresh| credential = fresh;
     // A refusal comes before any frame: the next attempt starts clean.
     collect.end_attempt() catch |err| switch (err) {
@@ -1973,6 +1976,8 @@ fn request_answer(
     call.cache_why = if (native.pin_why) |why| @tagName(why) else "";
     call.effort = if (sent.effort) |effort| @tagName(effort) else "";
     var collect: Collect = .{ .native = native, .arena = arena, .stream = true };
+    var appended_answer = false;
+    errdefer collect.recover_stream(appended_answer);
     call.emit_at_send = native.emit_ns.load(.monotonic);
     const called_ns = native.clock.monotonic_ns();
     const outcome = native.call_with_login(&sent, &collect, .normal);
@@ -2007,6 +2012,7 @@ fn request_answer(
             .assistant,
             collect.text.items,
         );
+        _ = try collect.publish_cut_stream();
         return .ended;
     }
     var failure: ?[]const u8 = collect.failure;
@@ -2021,8 +2027,9 @@ fn request_answer(
             .assistant,
             collect.text.items,
         );
+        const had_effects = try collect.publish_cut_stream();
         if (outcome) |result| {
-            if (result.end) |end| if (end.exhausted and native.fallback_route() != null) {
+            if (result.end) |end| if (!had_effects and end.exhausted and native.fallback_route() != null) {
                 switch (end.class) {
                     .transient => return .{ .fallback = .transient },
                     .auth => return .{ .fallback = .auth },
@@ -2039,6 +2046,12 @@ fn request_answer(
         return .ended;
     }
     const answer = try collect.answer();
+    if (collect.early) {
+        if (answer != .batch or answer.batch == 0) {
+            const had_effects = try collect.publish_cut_stream();
+            if (had_effects) return .ended;
+        }
+    }
     const before_answer = native.history.items().len;
     switch (answer) {
         .ended => return .ended,
@@ -2050,6 +2063,12 @@ fn request_answer(
             const blocks = try collect.blocks(arena);
             if (blocks.len > 0) {
                 try native.history.append(.{ .role = .assistant, .blocks = blocks });
+                appended_answer = true;
+            }
+            if (collect.early) {
+                // The answer ends after its streamed run, not before its tool batch.
+                const args = if (collect.mismatch) "" else collect.calls[0].args.?;
+                _ = native.tools.settle_stream(arena, collect.stream_call(args), &native.stop, true);
             }
         },
     }
@@ -2059,13 +2078,17 @@ fn request_answer(
         native.context_ratio = fold.measure_ratio(input, estimated, native.context_ratio);
     }
     // Save while the model and usage still belong to this answer, before tools or a switch.
-    if (native.history.items().len > before_answer) try native.save_rows(.{ .answer = .{
-        .model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, sent.model }),
-        .usage = collect.usage orelse .{},
-        .cost = cost orelse .unknown,
-        .stop = collect.stop,
-        .cache_why = native.pin_why,
-    } });
+    const answer_at = native.clock.wall_ms();
+    if (native.history.items().len > before_answer) try native.save_rows(.{
+        .at_ms = answer_at,
+        .answer = .{
+            .model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, sent.model }),
+            .usage = collect.usage orelse .{},
+            .cost = cost orelse .unknown,
+            .stop = collect.stop,
+            .cache_why = native.pin_why,
+        },
+    });
     if (collect.started) {
         try native.push_text(.message_end, collect.text.items);
         // The runner delivers queued steers after it publishes the completed message.
@@ -2088,6 +2111,9 @@ fn request_answer(
             sent.cache_long,
         );
     }
+    native.stream_ready = collect.early;
+    native.stream_answer_ms = if (collect.early) answer_at else null;
+    collect.early = false;
     return answer;
 }
 
@@ -2443,7 +2469,27 @@ fn run_batch(native: *Native) TurnError!bool {
     assert(last.role == .assistant);
     var slots: [CALLS_MAX]Slot = undefined;
     var count_calls: usize = 0;
-    defer for (slots[0..count_calls]) |*slot| slot.arena.deinit();
+    const had_stream = native.stream_ready;
+    var saved_results = false;
+    defer {
+        if (native.stream_ready) {
+            assert(count_calls > 0);
+            const slot = &slots[0];
+            if (native.tools.settle_stream(slot.arena.allocator(), slot.call, &native.stop, false)) |result| {
+                slot.result = result;
+            }
+            native.hooks.vtable.after_writes(native.hooks.context, &.{slot.call});
+            native.stream_ready = false;
+        }
+        if (had_stream and !saved_results and count_calls > 0) {
+            const slot = &slots[0];
+            if (slot.result.streamed) keep_stream_result(native, slot, slot.arena.allocator()) catch |err| {
+                std.log.warn("agent: the streamed result was not kept: {t}", .{err});
+            };
+        }
+        native.stream_answer_ms = null;
+        for (slots[0..count_calls]) |*slot| slot.arena.deinit();
+    }
     var lanes: [CALLS_MAX]tools_module.Lane = undefined;
     for (last.blocks) |block| {
         if (block != .tool_call or count_calls == CALLS_MAX) continue;
@@ -2462,14 +2508,12 @@ fn run_batch(native: *Native) TurnError!bool {
             .first = count_calls == 0,
             .arena = .init(native.gpa),
         };
-        const args = try notes_module.check_args(
-            slots[count_calls].arena.allocator(),
-            slots[count_calls].call.args_json,
-        );
-        slots[count_calls].call.args_json = args.json;
-        slots[count_calls].args_note = args.note;
-        lanes[count_calls] = slots[count_calls].lane;
+        const slot = &slots[count_calls];
+        lanes[count_calls] = slot.lane;
         count_calls += 1;
+        const args = try notes_module.check_args(slot.arena.allocator(), slot.call.args_json);
+        slot.call.args_json = args.json;
+        slot.args_note = args.note;
     }
     native.config.secrets_refresh.run();
     // A call of a batch waits for the calls before it: each shows as asked before any runs.
@@ -2477,12 +2521,12 @@ fn run_batch(native: *Native) TurnError!bool {
         for (slots[0..count_calls]) |*slot| try native.push_tool_start(slot, true);
     }
     // The tree before the batch: a change no edit explains shows after it.
-    try native.guide.begin(native.io, native.config.parts.cwd);
+    if (!native.stream_ready) try native.guide.begin(native.io, native.config.parts.cwd);
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
     for (plan.items()) |step| {
         const order = plan.calls_of(step);
-        if (native.stopped()) break;
+        if (native.stopped() and !native.stream_ready) break;
         switch (step.kind) {
             .writes => {
                 for (order, 0..) |index, k| calls_buffer[k] = slots[index].call;
@@ -2494,9 +2538,11 @@ fn run_batch(native: *Native) TurnError!bool {
                 // A shell command, codemode or an MCP tool may change files too: the hooks
                 // decide with the call's name.
                 calls_buffer[0] = slots[order[0]].call;
-                native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
-                try native.run_one(&slots[order[0]]);
+                if (!native.stream_ready) native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
+                const ran = native.run_one(&slots[order[0]]);
                 native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
+                native.stream_ready = false;
+                try ran;
             },
             .reads => try native.run_reads(slots[0..count_calls], order),
         }
@@ -2588,17 +2634,48 @@ fn run_batch(native: *Native) TurnError!bool {
             .call_id = slot.call.id,
             .parts = parts,
             .is_error = slot.result.is_error,
+            .details = try transcript_details(arena, slot.call, slot.result),
+            .completed_ms = if (slot.result.streamed) native.stream_answer_ms else null,
             .script_calls = @intCast(slot.result.nested.len),
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
         } };
     }
     try native.history.append(.{ .role = .user, .blocks = blocks });
+    saved_results = true;
     try native.rewind_after();
     for (guide_calls[0..count_calls]) |call| {
         if (file_change(call.name)) return true;
         for (call.nested) |nested| if (file_change(nested.name)) return true;
     }
     return false;
+}
+
+/// A failed output publication must not discard a script that already changed state.
+fn keep_stream_result(native: *Native, slot: *Slot, arena: Allocator) TurnError!void {
+    const result = try mask_result(arena, slot.result, native.config.secrets);
+    try native.history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
+        .call_id = slot.call.id,
+        .parts = &.{.{ .text = result.text }},
+        .is_error = result.is_error,
+        .details = try transcript_details(arena, slot.call, result),
+        .completed_ms = if (result.streamed) native.stream_answer_ms else null,
+        .script_calls = @intCast(result.nested.len),
+        .file_calls = try script_file_calls(arena, result.nested, native.config.secrets),
+    } }} });
+    try native.close_calls();
+    try native.rewind_after();
+}
+
+fn transcript_details(arena: Allocator, call: tools_module.Call, result: tools_module.Result) Allocator.Error![]const u8 {
+    const base = result.details;
+    if (!std.mem.eql(u8, call.name, CODEMODE_NAME)) return base;
+    if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return base;
+    const patches = try nested_patches(arena, call.id, result.nested);
+    return arena.print("{s}{s}\"nestedCalls\":{s}}}", .{
+        base[0 .. base.len - 1],
+        if (base.len > 2) "," else "",
+        if (patches.len > 0) patches else "{\"calls\":[],\"complete\":true,\"omitted\":0}",
+    });
 }
 
 fn file_change(name: []const u8) bool {
@@ -2948,15 +3025,19 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
 }
 
 fn run_one(native: *Native, slot: *Slot) TurnError!void {
-    if (native.stopped()) return;
-    try native.push_tool_start(slot, false);
-    if (try native.admit(slot)) {
+    const streamed = slot.first and native.stream_ready;
+    if (native.stopped() and !streamed) return;
+    const shown = native.push_tool_start(slot, false);
+    if (!streamed) try shown;
+    if (streamed or try native.admit(slot)) {
         var call = slot.call;
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
-        if (slot.first and std.mem.eql(u8, call.name, CODEMODE_NAME)) {
-            native.tools.stream(.{
+        if (slot.first and !streamed and native.config.descriptor.wire != .custom and
+            std.mem.eql(u8, call.name, CODEMODE_NAME))
+        {
+            _ = native.tools.stream(.{
                 .id = call.id,
                 .name = call.name,
                 .args_json = call.args_json,
@@ -2966,6 +3047,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
     }
+    try shown;
     try native.push_tool_end(slot);
 }
 
@@ -3162,6 +3244,10 @@ const Collect = struct {
     calls: [CALLS_MAX]Pending = undefined,
     call_count: u8 = 0,
     calls_overflow: bool = false,
+    early: bool = false,
+    mismatch: bool = false,
+    cut_result: ?tools_module.Result = null,
+    pushed: std.ArrayList(u8) = .empty,
     usage: ?types.Usage = null,
     stop: ?types.StopReason = null,
     failure: ?[]const u8 = null,
@@ -3213,11 +3299,101 @@ const Collect = struct {
     }
 
     fn sink(collect: *Collect) transport.Sink {
-        return .{ .context = collect, .function = receive };
+        return .{ .context = collect, .function = receive, .can_retry = can_retry };
+    }
+
+    fn can_retry(context: *anyopaque) bool {
+        const collect: *Collect = @ptrCast(@alignCast(context));
+        return collect.retryable();
+    }
+
+    fn retryable(collect: *Collect) bool {
+        if (collect.early) collect.cut_result = collect.cut_stream();
+        return collect.cut_result == null;
+    }
+
+    fn stream_call(collect: *const Collect, args: []const u8) tools_module.Call {
+        assert(collect.call_count > 0);
+        const first = collect.calls[0];
+        return .{
+            .id = first.id,
+            .name = first.name,
+            .args_json = args,
+            .rewind = collect.native.rewind_tools(),
+            .steered = &collect.native.steered,
+        };
+    }
+
+    fn start_stream(collect: *Collect) error{OutOfMemory}!void {
+        const native = collect.native;
+        if (!collect.stream or native.config.descriptor.wire == .custom) return;
+        if (!native.gate.allows_codemode_stream() or native.stopped()) return;
+        const call = collect.stream_call("");
+        if (!std.mem.eql(u8, call.name, CODEMODE_NAME)) return;
+        if (!offers_revert(native.tools.schemas())) return;
+        if (!native.tools.stream(call)) return;
+        collect.early = true;
+        native.config.secrets_refresh.run();
+        native.hooks.vtable.before_writes(native.hooks.context, &.{call});
+        try native.guide.begin(native.io, native.config.parts.cwd);
+    }
+
+    fn feed_stream(collect: *Collect, bytes: []const u8) error{OutOfMemory}!void {
+        try collect.pushed.appendSlice(collect.arena, bytes);
+        _ = collect.native.tools.stream(collect.stream_call(bytes));
+    }
+
+    fn cut_stream(collect: *Collect) ?tools_module.Result {
+        assert(collect.early);
+        collect.early = false;
+        const native = collect.native;
+        const call = collect.stream_call("{}");
+        const result = native.tools.settle_stream(collect.arena, call, &native.stop, false);
+        native.hooks.vtable.after_writes(native.hooks.context, &.{call});
+        return result;
+    }
+
+    /// Keep work from a cut answer in the log and in the next request, without a resend.
+    fn publish_cut_stream(collect: *Collect) TurnError!bool {
+        if (collect.early) collect.cut_result = collect.cut_stream();
+        const result = collect.cut_result orelse return false;
+        const native = collect.native;
+        const call = collect.stream_call("{}");
+        var slot: Slot = .{ .call = call, .arena = .init(native.gpa) };
+        defer slot.arena.deinit();
+        slot.result = try mask_result(slot.arena.allocator(), result, native.config.secrets);
+        try native.history.append(.{ .role = .assistant, .blocks = &.{.{ .tool_call = .{
+            .id = call.id,
+            .name = call.name,
+            .args_json = call.args_json,
+        } }} });
+        collect.cut_result = null;
+        try keep_stream_result(native, &slot, collect.arena);
+        try native.push_tool_start(&slot, false);
+        try native.push_tool_end(&slot);
+        return true;
+    }
+
+    fn recover_stream(collect: *Collect, appended_answer: bool) void {
+        if (collect.early) collect.cut_result = collect.cut_stream();
+        if (!appended_answer) {
+            _ = collect.publish_cut_stream() catch |err| {
+                std.log.warn("agent: the cut script result was not kept: {t}", .{err});
+            };
+            return;
+        }
+        const result = collect.cut_result orelse return;
+        const call = collect.stream_call("{}");
+        var slot: Slot = .{ .call = call, .arena = .init(collect.native.gpa), .result = result };
+        defer slot.arena.deinit();
+        keep_stream_result(collect.native, &slot, collect.arena) catch |err| {
+            std.log.warn("agent: the streamed result was not kept: {t}", .{err});
+        };
     }
 
     fn receive(context: *anyopaque, event: types.Event) void {
         const collect: *Collect = @ptrCast(@alignCast(context));
+        if (collect.oom or collect.queue_full) return;
         collect.take(event) catch |err| switch (err) {
             error.OutOfMemory => collect.oom = true,
             error.QueueFull => collect.queue_full = true,
@@ -3263,13 +3439,22 @@ const Collect = struct {
                     .name = try arena.dupe(u8, start.name),
                 };
                 collect.call_count += 1;
+                if (collect.call_count == 1) try collect.start_stream();
             },
-            // Codemode can have effects while its arguments stream. Wait for the whole
-            // provider batch to be accepted before any of its calls run.
-            .tool_args_delta => {},
+            .tool_args_delta => |delta| {
+                if (collect.early and collect.calls[0].index == delta.index) {
+                    try collect.feed_stream(delta.text);
+                }
+            },
             .tool_end => |end| {
                 for (collect.calls[0..collect.call_count]) |*call| {
                     if (call.index == end.index) call.args = try arena.dupe(u8, end.text);
+                }
+                if (collect.early and collect.calls[0].index == end.index) {
+                    const sent = collect.pushed.items;
+                    if (std.mem.startsWith(u8, end.text, sent)) {
+                        try collect.feed_stream(end.text[sent.len..]);
+                    } else collect.mismatch = true;
                 }
             },
             .usage => |usage| collect.usage = usage,
@@ -3296,8 +3481,9 @@ const Collect = struct {
         }
     }
 
-    /// Keep visible text separate from the next attempt. No call from this attempt can run.
+    /// Keep visible text separate from the next attempt. A stream that ran work is not retried.
     fn end_attempt(collect: *Collect) error{ OutOfMemory, QueueFull }!void {
+        assert(!collect.early and collect.cut_result == null);
         const native = collect.native;
         if (collect.started) {
             try collect.partial_text.append(collect.arena, collect.text.items);
@@ -3310,6 +3496,8 @@ const Collect = struct {
         collect.signature = "";
         collect.in_thinking = false;
         collect.call_count = 0;
+        collect.pushed.clearRetainingCapacity();
+        collect.mismatch = false;
         collect.calls_overflow = false;
         collect.usage = null;
         collect.stop = null;

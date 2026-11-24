@@ -863,6 +863,10 @@ pub const Streamed = struct {
     ran: bool = false,
 };
 
+pub fn stream_has_effects(s: *const Streamed) bool {
+    return s.runner.effect_ran or s.runner.calls.items.len > 0;
+}
+
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
 /// top-level statement runs at once, after the static check of its nodes. When `hold` says a
 /// policy layer is set, the statements not run yet wait for the end of the source; then
@@ -1159,7 +1163,9 @@ fn host_store(
     const io = runner.options.io.?;
     shared.mutex.lockUncancelable(io);
     defer shared.mutex.unlock(io);
-    return shared.put(runner.options.store_allocator.?, kept_key, json_text);
+    const refused = try shared.put(runner.options.store_allocator.?, kept_key, json_text);
+    if (refused.len == 0) runner.effect_ran = true;
+    return refused;
 }
 
 fn runner_of(ev: *Eval) *Runner {

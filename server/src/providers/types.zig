@@ -31,6 +31,10 @@ pub const ToolResult = struct {
     call_id: []const u8,
     parts: []const ResultPart,
     is_error: bool = false,
+    /// JSON metadata for the transcript only. Not sent to the provider.
+    details: []const u8 = "",
+    /// The answer boundary for a result already complete when the answer was saved.
+    completed_ms: ?i64 = null,
     /// Nested codemode calls, for a fold after a restart. Not sent to the provider.
     script_calls: u32 = 0,
     /// The script's file calls that ran, as tool-call blocks. Not sent to the provider.

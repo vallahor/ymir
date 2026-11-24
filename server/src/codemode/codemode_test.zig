@@ -1403,7 +1403,7 @@ test "codemode stream: reads start while the arguments stream; effects wait; a r
     ;
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
-        tools.stream(
+        _ = tools.stream(
             .{
                 .id = "s1",
                 .name = "codemode",
@@ -1450,7 +1450,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
     ;
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
-        tools.stream(
+        _ = tools.stream(
             .{
                 .id = "s2",
                 .name = "codemode",
@@ -1459,7 +1459,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
         );
     }
     // Another call's stream and a call that never runs: deinit ends it.
-    tools.stream(
+    _ = tools.stream(
         .{
             .id = "s3",
             .name = "codemode",
@@ -1485,7 +1485,7 @@ test "codemode stream: a script that does not parse at its end names the reads t
 fn stream_in_pieces(tools: agent_tools.Tools, id: []const u8, args: []const u8) void {
     var index: usize = 0;
     while (index < args.len) : (index += 4) {
-        tools.stream(
+        _ = tools.stream(
             .{ .id = id, .name = "codemode", .args_json = args[index..@min(args.len, index + 4)] },
         );
     }

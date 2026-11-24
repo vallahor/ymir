@@ -118,6 +118,7 @@ const VTABLE: agent_tools.Tools.VTable = .{
     .lane = lane,
     .run = run,
     .stream = stream,
+    .settle_stream = settle_stream,
     .folded = folded,
     .request = request,
 };
@@ -238,13 +239,61 @@ fn find_stream(tool: *AgentTool, id: []const u8) ?*Streaming {
 
 /// A delta of a codemode call's arguments: its statements or its reads start early
 /// (stream.zig).
-fn stream(context: *anyopaque, call: agent_tools.Call) void {
+fn stream(context: *anyopaque, call: agent_tools.Call) bool {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
-    if (tool.mode == .off) return;
-    if (!std.mem.eql(u8, call.name, NAME) or call.id.len > CALL_ID_MAX) return;
-    const slot = tool.find_stream(call.id) orelse tool.open_stream(call) orelse return;
-    // No memory for the early reads: the call still runs whole at its end.
-    slot.stream.?.feed(call.args_json) catch tool.end_stream(slot);
+    if (tool.mode == .off) return false;
+    if (!std.mem.eql(u8, call.name, NAME) or call.id.len > CALL_ID_MAX) return false;
+    const slot = tool.find_stream(call.id) orelse tool.open_stream(call) orelse return false;
+    slot.stream.?.feed(call.args_json) catch |err| switch (err) {
+        // The stream stopped; keep the work it did instead of running it again.
+        error.OutOfMemory => {},
+    };
+    return true;
+}
+
+const Args = struct { code: []const u8, language: Language = .lua };
+
+fn settle_stream(
+    context: *anyopaque,
+    arena: Allocator,
+    call: agent_tools.Call,
+    stop: *const std.atomic.Value(bool),
+    accepted: bool,
+) ?agent_tools.Result {
+    const tool: *AgentTool = @ptrCast(@alignCast(context));
+    const slot = tool.find_stream(call.id) orelse return null;
+    const s = slot.stream.?;
+    if (accepted) {
+        if (s.config.mode == .on) {
+            const args = std.json.parseFromSliceLeaky(Args, arena, call.args_json, .{}) catch null;
+            const same = if (args) |parsed|
+                !resume_module.is_resume(parsed.code) and s.matches(parsed.code)
+            else
+                false;
+            admit_owner(slot, call, same, stop);
+            s.join(same, stop);
+        }
+        return null;
+    }
+    defer tool.end_stream(slot);
+    if (s.config.mode != .on) return null;
+    admit_owner(slot, call, false, stop);
+    const result = s.finish(arena, null, stop) catch return .{
+        .text = OUT_OF_MEMORY,
+        .is_error = true,
+    };
+    return tool.stream_result(arena, call, s, result orelse return null);
+}
+
+fn admit_owner(
+    slot: *Streaming,
+    call: agent_tools.Call,
+    same: bool,
+    stop: *const std.atomic.Value(bool),
+) void {
+    if (slot.rewind) |*rewind| {
+        if (!rewind.ready.isSet()) rewind.admit(if (same) call.rewind else null, stop);
+    }
 }
 
 fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
@@ -260,7 +309,8 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
     tool.end_stream(pick);
     const config: Stream.Config = .{
         .mode = tool.mode,
-        .gate = .{ .context = tool, .check = gate_check },
+        .steered = call.steered,
+        .gate = tool.gate,
         .prerun = tool.prerun,
         .probe = tool.probe,
         .coordination = tool.coordination,
@@ -321,7 +371,8 @@ fn run(
 ) agent_tools.Result {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
     if (!std.mem.eql(u8, call.name, NAME)) return .{ .text = "no such tool", .is_error = true };
-    const Args = struct { code: []const u8, language: Language = .lua };
+    const streamed = tool.find_stream(call.id);
+    defer if (streamed) |slot| tool.end_stream(slot);
     const args = std.json.parseFromSliceLeaky(
         Args,
         arena,
@@ -329,52 +380,34 @@ fn run(
         .{},
     ) catch |e| switch (e) {
         error.OutOfMemory => return .{ .text = OUT_OF_MEMORY, .is_error = true },
-        else => return .{ .text = ARGS_ERROR, .is_error = true },
+        else => {
+            if (streamed) |slot| {
+                const s = slot.stream.?;
+                if (s.config.mode == .on) {
+                    admit_owner(slot, call, false, stop);
+                    const cut = s.finish(arena, null, stop) catch return .{
+                        .text = OUT_OF_MEMORY,
+                        .is_error = true,
+                    };
+                    if (cut) |result| return tool.stream_result(arena, call, s, result);
+                }
+            }
+            return .{ .text = ARGS_ERROR, .is_error = true };
+        },
     };
-    const streamed = tool.find_stream(call.id);
-    defer if (streamed) |slot| tool.end_stream(slot);
     // A resume call never runs while it streams (stream.zig): it runs whole here.
-    const resume_call = resume_module.is_resume(args.code);
     if (streamed) |slot| {
         const s = slot.stream.?;
         // `on` mode: the statements ran while the arguments streamed; take that run.
-        if (s.config.mode == .on and !resume_call) {
+        if (s.config.mode == .on) {
             // A different final script must not admit the streamed script's owner calls.
-            if (slot.rewind) |*rewind| {
-                const same = s.decoder.state == .done and std.mem.eql(u8, s.code.items, args.code);
-                rewind.admit(if (same) call.rewind else null, stop);
-            }
-            const done = s.finish(arena, args.code, stop) catch return .{
+            const source = if (resume_module.is_resume(args.code)) null else args.code;
+            admit_owner(slot, call, if (source) |code| s.matches(code) else false, stop);
+            const done = s.finish(arena, source, stop) catch return .{
                 .text = OUT_OF_MEMORY,
                 .is_error = true,
             };
-            if (done) |result| {
-                // The streamed run was another codemode call: the kept run goes.
-                tool.kept.drop(.call);
-                // The calls ran before the call's item started: the observer sees them now,
-                // in run order, with their output, so a client shows them under the call as
-                // after a whole run.
-                if (call.observer) |observer| {
-                    const target = observer.context;
-                    for (s.recorded_calls()) |recorded| {
-                        const number = recorded.number;
-                        observer.started(target, number, recorded.name, recorded.args_json);
-                        if (!recorded.ended) continue;
-                        const details = recorded.details_json;
-                        observer.ended(target, number, recorded.text, details, recorded.failed);
-                    }
-                }
-                const text = tool.capped(arena, call.id, result.text) catch return .{
-                    .text = OUT_OF_MEMORY,
-                    .is_error = true,
-                };
-                return .{
-                    .text = text,
-                    .is_error = result.failed,
-                    .details = result.details_json,
-                    .nested = result.nested,
-                };
-            }
+            if (done) |result| return tool.stream_result(arena, call, s, result);
         }
     }
     var rewind: seam.RewindCatalog = undefined;
@@ -387,6 +420,7 @@ fn run(
         break :joined rewind.catalog();
     } else tool.catalog;
     defer if (call.rewind != null) rewind.deinit(tool.gpa);
+    const started = std.Io.Timestamp.now(tool.io, .awake);
     const result = codemode.run(tool.gpa, arena, catalog, args.code, .{
         .stop = stop,
         .steered = call.steered,
@@ -408,14 +442,58 @@ fn run(
         .explore = &tool.explore,
         .outcome = tool.outcome,
     }) catch return .{ .text = OUT_OF_MEMORY, .is_error = true };
-    const text = tool.capped(arena, call.id, result.text) catch return .{
+    return tool.result_with_details(
+        arena,
+        call.id,
+        result,
+        started.untilNow(tool.io, .awake).toMilliseconds(),
+    ) catch .{ .text = OUT_OF_MEMORY, .is_error = true };
+}
+
+fn stream_result(
+    tool: *AgentTool,
+    arena: Allocator,
+    call: agent_tools.Call,
+    s: *Stream,
+    result: codemode.Result,
+) agent_tools.Result {
+    tool.kept.drop(.call);
+    // Publish the held nested rows once, under the outer call.
+    if (call.observer) |observer| for (s.recorded_calls()) |recorded| {
+        observer.started(observer.context, recorded.number, recorded.name, recorded.args_json);
+        if (recorded.ended) observer.ended(
+            observer.context,
+            recorded.number,
+            recorded.text,
+            recorded.details_json,
+            recorded.failed,
+        );
+    };
+    var out = tool.result_with_details(arena, call.id, result, s.run_ms) catch .{
         .text = OUT_OF_MEMORY,
         .is_error = true,
     };
+    out.streamed = true;
+    return out;
+}
+
+fn result_with_details(
+    tool: *AgentTool,
+    arena: Allocator,
+    id: []const u8,
+    result: codemode.Result,
+    ms: i64,
+) Allocator.Error!agent_tools.Result {
+    const text = try tool.capped(arena, id, result.text);
+    const base = result.details_json;
+    const details = if (base.len >= 2 and base[base.len - 1] == '}') try arena.print(
+        "{s},\"ms\":{d},\"preview_bytes\":{d},\"output_complete\":{s}}}",
+        .{ base[0 .. base.len - 1], ms, text.len, if (text.len == result.text.len) "true" else "false" },
+    ) else base;
     return .{
         .text = text,
         .is_error = result.failed,
-        .details = result.details_json,
+        .details = details,
         .nested = result.nested,
     };
 }
@@ -471,16 +549,7 @@ fn gate_check(
     args_json: []const u8,
 ) Allocator.Error![]const u8 {
     const tool: *AgentTool = @ptrCast(@alignCast(context));
-    return switch (tool.gate.check(.{ .id = "", .name = name, .args = args_json })) {
-        .allow => "",
-        // The texts of a check live until the next check: copy them.
-        .deny => |text| try arena.dupe(u8, text),
-        .ask => |approval| try arena.print(
-            "Blocked: the policy asks before {s} {s}, and a script cannot ask; make this call " ++
-                "directly.",
-            .{ name, approval.what },
-        ),
-    };
+    return tool.gate.nested_refusal(arena, .{ .id = "", .name = name, .args = args_json });
 }
 
 comptime {
