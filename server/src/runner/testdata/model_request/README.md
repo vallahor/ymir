@@ -21,3 +21,6 @@ comes after the whole system prompt, including the tooling block.
 `chat_plugin` instead adds one trusted plugin tool. The tool uses its short name and
 comes after the built-in tools. `chat_mcp` lists one tool from a fixture server over
 stdio and pins the tool-data warning in the description.
+
+`chat_guide` holds the scripts, check settings and exact guide suffixes from ten
+paired loopback captures. It does not pin the preceding codemode result.
