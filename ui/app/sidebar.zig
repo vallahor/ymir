@@ -849,9 +849,10 @@ fn draw_session(
     if (tinted) icon_color = .focus;
     const ungrouped = project_name(app, app.sessions.items[index].project).len == 0;
     if (ctx.metrics.unit == .pixel) {
-        const icon: Icon = if (current) .diamond else .pyramid;
+        // Lucide's pyramid in every state; only its colour marks the current session
+        // (reference a0301b53d src/gui/app_sidebar.odin:135-144, 745-749).
         const ink = if (tinted) ctx.options.theme.session_current_ink else null;
-        try icon_tile(ctx, @src(), sizes.icon_tile, icon, icon_color, ink);
+        try icon_tile(ctx, @src(), sizes.icon_tile, .pyramid, icon_color, ink);
     } else if (ungrouped and current) {
         _ = try ymui.label(ctx, @src(), app_file.OPEN_MARK, .{ .color = icon_color });
     } else {
