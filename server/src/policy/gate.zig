@@ -41,6 +41,8 @@ db: ?sqlite.Db = null,
 /// The worker id of the audit rows; empty for the main session.
 run: []const u8 = "",
 resolver: check_module.Resolver = .{},
+/// The caller's model and run rows for the coordination actions; the default has none.
+runs: check_module.Runs = .{},
 /// The asked actions the user allowed for the session or the project (`policy_grants`
 /// entries, `<kind> <target>`), each once, at most `check_module.GRANTS_MAX`. The list and
 /// its strings live in `grant_arena`.
@@ -246,6 +248,7 @@ pub fn prerun(
         gate.session,
         gate.resolver,
         list.grants(),
+        gate.runs,
         call_id,
         .{ .guide = &gate.guide, .worker = gate.session != .main, .on = gate.guide_on },
     );
@@ -308,7 +311,7 @@ fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
         scratch.allocator(),
         gate.io,
         &gate.policy,
-        .{ .tool = call.name, .args = call.args, .id = call.id },
+        .{ .tool = call.name, .args = call.args, .id = call.id, .runs = gate.runs },
         gate.session,
         gate.resolver,
         list.grants(),
@@ -425,6 +428,7 @@ fn decide_locked(
         .tool = tool_call.name,
         .args = tool_call.args,
         .id = tool_call.id,
+        .runs = gate.runs,
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
     var outcome = try check_module.check_call(
@@ -1785,6 +1789,133 @@ test "policy_refusal_coord: spawn, signal, msg and plan rules refuse coordinatio
         },
     };
     for (cases) |case| try expect_routes(&gate, arena, case.tool, case.args, case.text);
+}
+
+/// The caller's model and one ended child run in a worktree, for the coordination actions.
+const CallerRuns = struct {
+    fn runs() check_module.Runs {
+        return .{ .vtable = &VTABLE };
+    }
+
+    const VTABLE: check_module.Runs.VTable = .{
+        .caller_model = caller_model,
+        .worktree_default = worktree_default,
+        .run = run,
+    };
+
+    fn caller_model(_: ?*anyopaque, _: std.mem.Allocator) check_module.Error![]const u8 {
+        return "p/claude-opus-4";
+    }
+
+    fn worktree_default(_: ?*anyopaque, _: std.mem.Allocator) check_module.Error!bool {
+        return false;
+    }
+
+    fn run(
+        _: ?*anyopaque,
+        _: std.mem.Allocator,
+        name: []const u8,
+    ) check_module.Error!?check_module.RunFacts {
+        if (!std.mem.eql(u8, name, "yw_r")) return null;
+        return .{
+            .id = "yw_r",
+            .agent = .worker,
+            .model = "p/sonnet",
+            .worktree = true,
+            .state = .done,
+            .child = true,
+        };
+    }
+};
+
+test "policy_refusal_coord: a deny rule refuses each coordination action the call makes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var clock: FakeClock = .{ .wall = 5 };
+    const pol = "{\"rules\":[{\"deny\":\"spawn * model=* worktree=yes\"}," ++
+        "{\"deny\":\"spawn reviewer *\"},{\"deny\":\"spawn * model=*opus*\"}," ++
+        "{\"deny\":\"msg yw_b\"},{\"deny\":\"exec git log\"}," ++
+        "{\"deny\":\"plan close\"},{\"deny\":\"plan review\"}]}";
+    var gate = try fixture_gate(&.{ null, null, pol }, .main, &clock);
+    defer gate.deinit();
+    gate.runs = CallerRuns.runs();
+    const blocked = "Blocked by the project policy rule ";
+    const Case = struct { tool: []const u8, args: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        // A boolean worktree.
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"model\":\"p/s\",\"worktree\":true}",
+            .text = blocked ++ "\"deny spawn * model=* worktree=yes\".",
+        },
+        // No model: the caller's.
+        .{
+            .tool = "start",
+            .args = "{\"task\":\"x\",\"worktree\":false}",
+            .text = blocked ++ "\"deny spawn * model=*opus*\".",
+        },
+        // A resume: the run's own model and worktree.
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"resume\",\"id\":\"yw_r\",\"text\":\"go\"}",
+            .text = blocked ++ "\"deny spawn * model=* worktree=yes\".",
+        },
+        // A msg that wakes an ended child resumes it.
+        .{
+            .tool = "msg",
+            .args = "{\"to\":\"yw_r\",\"text\":\"go on\"}",
+            .text = blocked ++ "\"deny spawn * model=* worktree=yes\".",
+        },
+        // The agent of the start.
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"start\",\"task\":\"x\",\"agent\":\"reviewer\"," ++
+                "\"model\":\"p/s\"," ++
+                "\"worktree\":false}",
+            .text = blocked ++ "\"deny spawn reviewer *\".",
+        },
+        // Each recipient of a list.
+        .{
+            .tool = "msg",
+            .args = "{\"action\":\"call\",\"to\":[\"yw_a\",\"yw_b\"],\"text\":\"x\"}",
+            .text = blocked ++ "\"deny msg yw_b\".",
+        },
+        .{
+            .tool = "msg",
+            .args = "{\"action\":\"call\",\"to\":[\"yw_a\"],\"text\":\"x\"}",
+            .text = "",
+        },
+        // The git sub-command that git_state runs.
+        .{
+            .tool = "git_state",
+            .args = "{\"log\":5}",
+            .text = blocked ++ "\"deny exec git log\".",
+        },
+        // The plan verbs of a step's state and an entry's kind, and a plan's starts.
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"step\",\"step\":1,\"state\":\"done\"}",
+            .text = blocked ++ "\"deny plan close\".",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"action\":\"entry\",\"kind\":\"review\",\"text\":\"ok\"}",
+            .text = blocked ++ "\"deny plan review\".",
+        },
+        .{
+            .tool = "plan",
+            .args = "{\"title\":\"t\",\"steps\":[{\"title\":\"a\",\"task\":\"x\"," ++
+                "\"worktree\":false}]}",
+            .text = blocked ++ "\"deny spawn * model=*opus*\".",
+        },
+    };
+    for (cases) |case| {
+        expect_routes(&gate, arena, case.tool, case.args, case.text) catch |err| {
+            std.debug.print("{s} {s}\n", .{ case.tool, case.args });
+            return err;
+        };
+    }
 }
 
 test "policy_approval_batch: a worker's batch posts all its asks before it waits for any" {
