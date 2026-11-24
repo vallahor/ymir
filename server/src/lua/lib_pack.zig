@@ -27,14 +27,28 @@ pub const lib_packsize = wrapped("packsize", str_packsize);
 
 const Inner = fn (ev: *Eval, args: []const Value) Error![]const Value;
 
-/// A builtin of inner: a missing first argument is nil.
+// The string wrapper calls the inner function as `f` at this line of ymir-prelude.
+const STRING_WRAP_LINE = 2297;
+
 fn wrapped(comptime name: []const u8, comptime inner: Inner) value.Builtin {
-    _ = name;
     return struct {
         fn call(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
             _ = f;
             const first = [1]Value{NIL};
-            return inner(ev, if (args.len > 0) args else &first);
+            return inner(ev, if (args.len > 0) args else &first) catch |err| {
+                if (err != error.LuaError or ev.err.kind != .string) return err;
+                if (!ev.prelude_sites) return err;
+                const text = value.as_str(&ev.o, ev.err);
+                var msg = text;
+                if (std.mem.cutPrefix(u8, text, eval.runtime_chunk(ev))) |rest| {
+                    if (std.mem.find(u8, rest, ": ")) |sep| msg = rest[sep + 2 ..];
+                }
+                if (std.mem.startsWith(u8, msg, "bad argument #")) {
+                    msg = try std.mem.replaceOwned(u8, ev.arena, msg, "to '" ++ name ++ "' (", "to 'f' (");
+                }
+                ev.err = try eval.str_fmt(ev, "[string \"ymir-prelude\"]:{d}: {s}", .{ STRING_WRAP_LINE, msg });
+                return error.LuaError;
+            };
         }
     }.call;
 }
@@ -459,8 +473,8 @@ test "pack, unpack and packsize" {
     ,
         \\11 7 ab xyz 12
         \\12 16 -2 3
-        \\[string "codemode"]:3: invalid format option 'q'
-        \\[string "codemode"]:4: bad argument #2 to 'unpack' (data string too short)
+        \\[string "ymir-prelude"]:2297: invalid format option 'q'
+        \\[string "ymir-prelude"]:2297: bad argument #2 to 'f' (data string too short)
         \\
     );
 }

@@ -350,7 +350,7 @@ test "runner claude: lever check ask: an ask becomes an approval and the user's 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const asked = try agent_turn(&fixture.claude, arena, "git push");
-    fixture.claude.agent().answer("toolu_1", true);
+    fixture.claude.agent().answer(.{ .call_id = "toolu_1" }, true);
     const rest = try agent_rest(fixture.claude.agent(), arena);
     try testing.expectEqualStrings(
         "approval toolu_1 | tool allow: ",

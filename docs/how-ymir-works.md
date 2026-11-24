@@ -580,12 +580,12 @@ the end (`server/src/workers/risk_review.zig`).
 - The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
   answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
   is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
-  "Risk review (reasons) by model, round N of 3:" and the verdict before the answer, then "Reviewed head: HASH.
-  Merge this commit, not a later head of its branch." The cleanup ask names the same reviewed head.
+  "Risk review (reasons) by model:" (", round N of 3" from the second round) and the verdict after the
+  "Result:" line, before the answer. The cleanup ask names the reviewed head.
 - When the head of the checkout moved while the reviewer ran, the verdict covers an older head: the review is
   pending again and the next round starts on the new head, at most 3 rounds (`ROUNDS_MAX`). A head that moved after
-  the last round adds "Review again: the head moved to NEW after the last of 3 rounds; this verdict covers OLD
-  only."
+  the last round adds "Risk review covers OLD; the branch moved to NEW after it: review again before merging"
+  (8 hex digits each), and the notice is urgent.
 - While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
   A `wait{}` with ids ends only when the held notice goes, and returns the verdict with the end notice. A resume
   of the worker clears the review: its next `done{}` classifies again. A cancel of the worker while its notice is

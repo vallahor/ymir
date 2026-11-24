@@ -1109,20 +1109,8 @@ test "codemode hint: an unknown global with no near name lists the built-ins, th
         }
         try testing.expectEqual(1, count);
     }
-    // Names the server has no helper for are not in the list.
-    for (
-        [_][]const u8{
-            "await",
-            "wait_mail",
-            "plan_create",
-            "worker_start",
-            "wait_workers",
-            "step_done",
-            "decision",
-            "worker_activity",
-            "brief_of",
-        },
-    ) |name| {
+    // Discovery can describe names that are not callable.
+    for ([_][]const u8{ "await", "wait_mail" }) |name| {
         try testing.expect(!contains(&HELPERS, name));
     }
     for (

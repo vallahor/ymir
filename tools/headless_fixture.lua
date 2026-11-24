@@ -13,6 +13,7 @@
 --   is listed first;
 -- - on the standard output: the app's other arguments, one per line (`--session ID` opens a
 --   session of the launch folder at the start).
+-- - BASE/github (when present): the saved API replies for that case.
 -- One builder serves each shared fixture; USES names the scripts of each builder.
 
 local LOCAL = { id = "local", name = "", via = "local" }
@@ -242,6 +243,10 @@ function builders.sidebar_menus(fx)
   session(fx, "aaa", "2026-01-01T10:00:00.000Z", { "user", "alpha one" })
   session(fx, "aab", "2026-01-02T10:00:00.000Z", { "user", "alpha two" })
   session(fx, "bbb", "2026-01-03T10:00:00.000Z", { "user", "beta one" })
+  -- Each fixture session has its own transcript as well as the launch index.
+  for _, s in ipairs(fx.sessions) do
+    write(fx, "sessions/" .. s.id .. ".jsonl", table.concat(s.lines, "\n") .. "\n")
+  end
 end
 
 -- One session of the launch folder, open at the start: a prompt and its answer.
@@ -426,6 +431,20 @@ function builders.themes_custom(fx)
   builders.themes_matrix(fx)
 end
 
+function builders.theme_accent(fx)
+  local case = path.dir(fx.base)
+  local home = assert(env.get("HOME"))
+  assert(home == path.join(case, "home"))
+  local dir = path.join(home, ".ymir", "themes")
+  assert(safe_root.check(case, nil, dir))
+  assert(fs.mkdir(dir))
+  local repo_dir = path.dir(path.dir(arg[0]))
+  local sample = "examples/themes/accent-buttons.json"
+  local data = assert(fs.read(path.join(repo_dir, sample)))
+  assert(fs.write(path.join(dir, path.base(sample)), data))
+  builders.themes_matrix(fx)
+end
+
 -- Start with the same two palette choices as the matrix, not the window's own defaults.
 function builders.themes_matrix(fx)
   write(fx, "state.json", json.encode({ version = 1,
@@ -458,6 +477,26 @@ main :: proc() {
   assert(diff and #diff > 0)
   write(fx, "changes.patch", diff)
   builders.themes_matrix(fx)
+end
+
+-- A clean repository with a remote name but no remote access.
+function builders.pull_requests(fx)
+  repo(fx, "launch", { ["a.txt"] = "a\n" })
+  git(fx, "launch", { "remote", "add", "origin", "https://github.com/acme/rocket.git" })
+  write(fx, "state.json", json.encode({ version = 1,
+    projects = { path.join(fx.base, "launch") } }) .. "\n")
+  mkdir(fx, "github")
+  local source = path.join(path.dir(path.dir(arg[0])), "ui/gui/testdata/github")
+  for _, name in ipairs({ "user.json",
+    "graphql_repo_acme_rocket_is_pr_is_open_sort_updated-desc.json",
+    "graphql_repo_acme_rocket_is_pr_is_open_author_me_sort_updated-desc.json",
+    "repos_acme_rocket_pulls_12.json", "repos_acme_rocket_pulls_12_files.json",
+    "repos_acme_rocket_pulls_12_reviews.json", "repos_acme_rocket_pulls_12_comments.json",
+    "repos_acme_rocket_issues_12_comments.json",
+    "repos_acme_rocket_commits_abc1234def5678_check-runs.json",
+    "repos_acme_rocket_commits_abc1234def5678_status.json" }) do
+    write(fx, path.join("github", name), assert(fs.read(path.join(source, name))))
+  end
 end
 
 -- A clean repository with a nested file, a 60-line source file and two non-text files.
@@ -526,7 +565,8 @@ local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
     "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
   worker_menu = { "menu_covers", "dismiss_workers" },
-  sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "sidebar_hide", "wave2_menus",
+  sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "a11y_keys_palette",
+    "sidebar_hide", "wave2_menus",
     "wave3_end_shortcuts", "tooltip" },
   btw = { "btw", "btw_mode", "oracle", "tabs_follow", "queue_images_btw",
     "queue_images_sessions" },
@@ -541,9 +581,11 @@ local USES = {
   fixture_sessions = { "fixture_sessions" },
   claude_subscription = { "claude_subscription_models", "claude_subscription_kept" },
   themes_custom = { "themes_custom" },
+  theme_accent = { "wave1_text_btns" },
   themes_diff = { "themes_diff" },
   themes_matrix = { "themes_matrix" },
   files_tree = { "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns" },
+  pull_requests = { "pr_list", "pr_list_keys" },
 }
 
 local builder_of = {}

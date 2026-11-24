@@ -381,6 +381,18 @@ pub fn inherit(session: *SkillSession, arena: Allocator, names: []const u8) Chan
     if (lines.next() != null) return error.SkillHistoryFull;
 }
 
+/// Report the skills whose text is active, not catalog defaults or pending removals.
+pub fn mark_loaded(session: *SkillSession, list: []@import("../wire/protocol.zig").SkillInfo) void {
+    session.mutex.lockUncancelable(session.io);
+    defer session.mutex.unlock(session.io);
+    for (list) |*info| {
+        info.on = if (session.lookup(info.name)) |index|
+            session.names.items[@backingInt(index)].payload == .active
+        else
+            false;
+    }
+}
+
 pub fn pending(session: *SkillSession) bool {
     session.mutex.lockUncancelable(session.io);
     defer session.mutex.unlock(session.io);

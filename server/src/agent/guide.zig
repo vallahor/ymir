@@ -148,6 +148,8 @@ pub const Call = struct {
     /// The gate refused the call (a deny, a denied ask): it ran nothing, so it is neither a
     /// verification nor a mutation, and no hint reads it.
     refused: bool = false,
+    structured: bool = false,
+    created_plan: i64 = 0,
     /// A script's nested calls, in run order: the guide reads them as calls of the batch.
     nested: []const Call = &.{},
 };
@@ -499,21 +501,38 @@ fn track(guide: *Guide, context: Context, call: Call) error{OutOfMemory}!void {
 fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []const Call) error{
     OutOfMemory,
 }![]const u8 {
-    if (context.worker or context.plan == 0) return "";
+    if (context.worker) return "";
+    var plan = context.plan;
+    var recipe_list = false;
     var steps: []const Value = &.{};
     var created = false;
     for (calls) |call| {
         const tool = tool_of(call) orelse continue;
-        if (tool != .plan and tool != .worker) continue;
+        switch (tool) {
+            .worker_start => return "",
+            .plan, .worker, .plan_create => {},
+            else => continue,
+        }
         const args = parse(arena, call.args) orelse continue;
         const action = action_of(args);
         if (tool == .worker and action == .start) return "";
-        if (tool == .plan and action == .create) {
+        if (tool == .plan_create) {
+            const id = field(args, "plan") orelse continue;
+            if (id != .integer or id.integer <= 0) continue;
+            plan = id.integer;
+            recipe_list = true;
+        }
+        if (call.failed) continue;
+        if (tool == .plan and action == .create and call.created_plan > 0) {
+            plan = call.created_plan;
+            recipe_list = true;
+        }
+        if (tool == .plan_create or (tool == .plan and action == .create)) {
             created = true;
             steps = array_of(args, "steps");
         }
     }
-    if (!created) return "";
+    if (!created or plan == 0) return "";
     var out: Writer.Allocating = .init(arena);
     const w = &out.writer;
     w.writeAll(TEXT.get(.delegate)) catch return error.OutOfMemory;
@@ -523,8 +542,9 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
         if (count == STEPS_MAX) break;
         w.print(
             "\ntext(worker_start{{task=[=[<the brief of step {d}>]=], plan={d}, step={d}, scout={{",
-            .{ number, context.plan, number },
+            .{ number, plan, number },
         ) catch return error.OutOfMemory;
+        if (recipe_list) w.writeByte('{') catch return error.OutOfMemory;
         if (guide.scout_id.len > 0) {
             w.writeAll("clone=") catch return error.OutOfMemory;
             quote(w, guide.scout_id) catch return error.OutOfMemory;
@@ -534,6 +554,7 @@ fn hint_delegate(guide: *Guide, arena: Allocator, context: Context, calls: []con
                 .{number},
             ) catch return error.OutOfMemory;
         }
+        if (recipe_list) w.writeByte('}') catch return error.OutOfMemory;
         w.writeAll("}})") catch return error.OutOfMemory;
         count += 1;
     }
@@ -950,7 +971,7 @@ fn eql(a: []const u8, b: []const u8) bool {
 
 /// The tools whose calls the hints read. The calls of other tools (helpers, MCP and plugin
 /// tools) are read by none.
-const Tool = enum { read, write, edit, bash, grep, scout, lsp, worker, plan, codemode };
+const Tool = enum { read, write, edit, bash, grep, scout, lsp, worker, plan, codemode, plan_create, worker_start };
 
 /// The tool of a call; null for a tool that no hint reads.
 fn tool_of(call: Call) ?Tool {
@@ -1106,6 +1127,8 @@ fn hint_body(arena: Allocator, calls: []const Call) error{OutOfMemory}![]const u
     for (calls[index + 1 ..]) |call|
         if (tool_of(call) == .read or tool_of(call) == .scout) return "";
     const call = calls[index];
+    // Structured grep already returns the enclosing definitions as item fields.
+    if (call.structured) return "";
     const args = parse(arena, call.args) orelse return "";
     if (field(args, "expand")) |expand| {
         if (expand == .bool or (expand == .string and expand.string.len > 0)) return "";
@@ -1431,6 +1454,25 @@ fn run_batch(
     return guide.hints(arena_state.allocator(), context, calls, false);
 }
 
+test "guide: a plan create result gives the plan id to the delegation hint" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .io = testing.io };
+    const calls = [_]Call{.{
+        .name = "plan",
+        .args = "{\"action\":\"create\",\"steps\":[{\"title\":\"s\"}]}",
+        .created_plan = 1,
+    }};
+    try testing.expectEqualStrings(
+        PREFIX ++ (comptime TEXT.get(.delegate)) ++
+            "\ntext(worker_start{task=[=[<the brief of step 1>]=], plan=1, " ++
+            "step=1, scout={{path=\"<the folder step 1 changes>\"}}})",
+        try run_batch(&guide, &arena, context, &calls),
+    );
+}
+
 test "guide: Workers fires for 2 status calls, at most GUIDE_HINT_MAX times a session" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
@@ -1538,6 +1580,9 @@ test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
         .args = "{\"pattern\":\"send\"}",
         .text = "src/a.zig:10: send()  [in run 5-20]\nsrc/a.zig:30: send()  [in stop 25-40]",
     }};
+    var structured = two;
+    structured[0].structured = true;
+    try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &structured));
     try testing.expectEqualStrings(
         PREFIX ++ comptime TEXT.get(
             .body,

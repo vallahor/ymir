@@ -21,10 +21,6 @@ pub const Layer = action.Layer;
 pub const Roots = action.Roots;
 pub const Rule = rules.Rule;
 
-/// The most rules of one layer; a policy with more does not parse.
-pub const LAYER_RULES_MAX: u32 = 512;
-/// The longest policy text of one layer.
-pub const POLICY_BYTES_MAX: u32 = 256 * 1024;
 /// The longest expanded path pattern.
 pub const GLOB_BYTES_MAX: u32 = 4096;
 /// The ask timeout when no layer sets `ask_timeout_s`.
@@ -223,6 +219,11 @@ pub const Policy = struct {
             }
         }
         var result = verdict orelse policy.mode_verdict(action_in);
+        // A rule's allow or ask never widens the read-only mode; a rule's deny keeps its text.
+        if (verdict != null and result.decision != .deny and policy.mode == .read_only) {
+            const mode = policy.mode_verdict(action_in);
+            if (mode.decision == .deny) result = mode;
+        }
         for ([_]Layer{
             .global,
             .project_shared,
@@ -418,45 +419,130 @@ const READ_ONLY_GIT_SET = action.word_set(&READ_ONLY_GIT);
 
 /// A layer's policy that does not parse.
 const ParseError = std.mem.Allocator.Error || error{
-    TooLong,
     NotJson,
     NotObject,
-    RulesNotArray,
-    TooManyRules,
     RuleNotObject,
-    DecisionNotString,
     NoDecision,
     UnparsableRule,
-    BadEscalate,
 };
 
 /// The rule text of `UnparsableRule`.
 const ParseDiagnostics = struct { rule: []const u8 = "" };
 
 fn parse_failure_text(
-    err: error{
-        TooLong,
-        NotJson,
-        NotObject,
-        RulesNotArray,
-        TooManyRules,
-        RuleNotObject,
-        DecisionNotString,
-        NoDecision,
-        BadEscalate,
-    },
+    err: error{ NotJson, NotObject, RuleNotObject, NoDecision },
 ) []const u8 {
     return switch (err) {
-        error.TooLong => "the policy is too long",
         error.NotJson => "not JSON",
         error.NotObject => "not a policy object",
-        error.RulesNotArray => "rules is not an array",
-        error.TooManyRules => "too many rules",
-        error.RuleNotObject => "a rule is not an object",
-        error.DecisionNotString => "a rule's decision is not a string",
-        error.NoDecision => "a rule without deny, ask or allow",
-        error.BadEscalate => "an escalate entry needs match and to (user or parent_model)",
+        error.RuleNotObject => "rule is not an object",
+        error.NoDecision => "rule without deny, ask or allow",
     };
+}
+
+/// A policy's parse failure under the name of its source: "project : not JSON", or for a
+/// rule "project: unparsable rule: <rule>".
+fn failure_message(
+    arena: std.mem.Allocator,
+    name: []const u8,
+    err: ParseError,
+    diagnostics: ParseDiagnostics,
+) std.mem.Allocator.Error![]const u8 {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnparsableRule => arena.print(
+            "{s}: unparsable rule: {s}",
+            .{ name, diagnostics.rule },
+        ),
+        else => |e| arena.print("{s} : {s}", .{ name, parse_failure_text(e) }),
+    };
+}
+
+/// Why a start's own policy gives no worker chain.
+pub const ChainDiagnostics = struct { why: []const u8 = "" };
+
+/// `OwnPolicy`: the start's own policy does not parse (`ChainDiagnostics.why`).
+pub const ChainError = std.mem.Allocator.Error || error{OwnPolicy};
+
+/// Where a coordinator gets the worker chain of a start: the caller's policy in force.
+pub const ChainSource = struct {
+    context: *anyopaque,
+    chain_fn: *const fn (
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        own: []const u8,
+        diagnostics: *ChainDiagnostics,
+    ) ChainError![]const u8,
+
+    pub fn chain(
+        source: ChainSource,
+        arena: std.mem.Allocator,
+        own: []const u8,
+        diagnostics: *ChainDiagnostics,
+    ) ChainError![]const u8 {
+        return source.chain_fn(source.context, arena, own, diagnostics);
+    }
+};
+
+/// The worker-chain layer that a worker starts with, as policy JSON text: every deny and
+/// ask rule of the caller's text layers (its own chain too, so a worker's child gets the
+/// chain again), then those of the start's own policy `own`. The allows are dropped: the
+/// layer only narrows. "" when there are none.
+pub fn worker_chain(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    own: []const u8,
+    diagnostics: *ChainDiagnostics,
+) ChainError![]const u8 {
+    var builder: Builder = .{ .arena = arena, .roots = policy.roots };
+    if (own.len > 0) {
+        var parse_diagnostics: ParseDiagnostics = .{};
+        if (builder.parse(.worker_chain, own, &parse_diagnostics)) |_| {} else |err| {
+            diagnostics.why = try failure_message(arena, "worker start", err, parse_diagnostics);
+            return error.OwnPolicy;
+        }
+    }
+    var chain: std.ArrayList(*const Rule) = .empty;
+    for (action.TEXT_LAYERS) |layer| {
+        for (policy.layer_rules(layer)) |*rule| {
+            if (rule.decision != .allow) try chain.append(arena, rule);
+        }
+    }
+    for (builder.rules.items) |*rule| {
+        if (rule.decision != .allow) try chain.append(arena, rule);
+    }
+    if (chain.items.len == 0) return "";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write_chain(&out.writer, arena, chain.items) catch |err| switch (err) {
+        error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+    };
+    return out.written();
+}
+
+fn write_chain(
+    writer: *std.Io.Writer,
+    arena: std.mem.Allocator,
+    chain: []const *const Rule,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    var json: std.json.Stringify = .{ .writer = writer };
+    try json.beginObject();
+    try json.objectField("rules");
+    try json.beginArray();
+    for (chain) |rule| {
+        try json.beginObject();
+        try json.objectField(action.DECISION_WORDS.get(rule.decision));
+        try json.write(try arena.print(
+            "{s} {s}",
+            .{ action.kind_word(rule.kind), rule.pattern },
+        ));
+        if (rule.why.len > 0) {
+            try json.objectField("why");
+            try json.write(rule.why);
+        }
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
 }
 
 /// `/bin/rm` is `rm`.
@@ -610,7 +696,6 @@ const Builder = struct {
     fn finish(builder: *Builder, layer_id: Layer, start: u32) void {
         const end: u32 = @intCast(builder.rules.items.len);
         const slice = builder.rules.items[start..end];
-        assert(slice.len <= LAYER_RULES_MAX);
         for (slice, 0..) |*rule, position| rule.source_position = @intCast(position);
         std.sort.block(Rule, slice, {}, struct {
             fn less(_: void, a: Rule, b: Rule) bool {
@@ -635,24 +720,14 @@ const Builder = struct {
         var diagnostics: ParseDiagnostics = .{};
         if (builder.parse(layer_id, text, &diagnostics)) |_| {} else |err| {
             builder.escalations.shrinkRetainingCapacity(escalations_start);
-            const why = switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.UnparsableRule => try builder.arena.print(
-                    "unparsable rule: {s}",
-                    .{diagnostics.rule},
-                ),
-                else => |e| parse_failure_text(e),
-            };
+            const name = action.layer_name(layer_id);
+            const message = try failure_message(builder.arena, name, err, diagnostics);
             builder.rules.shrinkRetainingCapacity(start);
             builder.closed.insert(layer_id);
-            const message = try builder.arena.print(
-                "{s}: {s}",
-                .{ action.layer_name(layer_id), why },
-            );
             try builder.errors.append(builder.arena, message);
             const closed_why = try builder.arena.print(
-                "the {s} policy does not parse, so it denies every action ({s})",
-                .{ action.layer_name(layer_id), why },
+                "the policy does not parse, so it denies every action ({s})",
+                .{message},
             );
             for (std.enums.values(Kind)) |kind| {
                 const pattern = if (action.is_file(kind)) "**" else "*";
@@ -662,14 +737,15 @@ const Builder = struct {
         builder.finish(layer_id, start);
     }
 
-    /// Reads one layer's policy object; its first failure is an error.
+    /// Reads one layer's policy object; its first failure is an error. A `rules` value that
+    /// is not an array gives no rules, and a decision key whose value is not a string is
+    /// not read. The loops are bounded by the parsed text, whose source caps its size.
     fn parse(
         builder: *Builder,
         layer_id: Layer,
         text: []const u8,
         diagnostics: *ParseDiagnostics,
     ) ParseError!void {
-        if (text.len > POLICY_BYTES_MAX) return error.TooLong;
         var document = Document.parse(builder.arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.NotJson,
@@ -685,12 +761,10 @@ const Builder = struct {
             layer_id,
             &document,
             entries,
-            diagnostics,
         );
         const list = document.find(root, "rules") orelse return;
-        if (document.tag(list) != .array) return error.RulesNotArray;
+        if (document.tag(list) != .array) return;
         const count = document.len(list);
-        if (count > LAYER_RULES_MAX) return error.TooManyRules;
         for (0..count) |position| {
             const entry = document.element(list, @intCast(position));
             if (document.tag(entry) != .object) return error.RuleNotObject;
@@ -701,7 +775,7 @@ const Builder = struct {
                     entry,
                     action.DECISION_WORDS.get(candidate),
                 ) orelse continue;
-                if (document.tag(value) != .string) return error.DecisionNotString;
+                if (document.tag(value) != .string) continue;
                 decision = candidate;
                 rule_text = document.string(value);
                 break;
@@ -720,29 +794,25 @@ const Builder = struct {
     }
 
     /// Reads one layer's `escalate` list: each entry a `match` pattern, a `to` and an
-    /// optional `why`.
+    /// optional `why`. A list that is not an array and an entry without a valid match and
+    /// `to` are skipped: they never change the layer's rules.
     fn parse_escalate(
         builder: *Builder,
         layer_id: Layer,
         document: *const Document,
         entries: Index,
-        diagnostics: *ParseDiagnostics,
-    ) ParseError!void {
-        if (document.tag(entries) != .array) return error.BadEscalate;
+    ) std.mem.Allocator.Error!void {
+        if (document.tag(entries) != .array) return;
         const count = document.len(entries);
-        if (count > LAYER_RULES_MAX) return error.TooManyRules;
         for (0..count) |position| {
             const entry = document.element(entries, @intCast(position));
-            if (document.tag(entry) != .object) return error.BadEscalate;
-            const match = string_of(document, entry, "match") orelse return error.BadEscalate;
+            if (document.tag(entry) != .object) continue;
+            const match = string_of(document, entry, "match") orelse continue;
             const to = std.meta.stringToEnum(
                 EscalateTo,
                 string_of(document, entry, "to") orelse "",
-            ) orelse return error.BadEscalate;
-            const target = rules.parse_target(match) orelse {
-                diagnostics.rule = match;
-                return error.UnparsableRule;
-            };
+            ) orelse continue;
+            const target = rules.parse_target(match) orelse continue;
             const rule = try builder.rule_of(
                 layer_id,
                 .ask,

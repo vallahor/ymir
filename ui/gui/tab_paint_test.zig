@@ -297,6 +297,197 @@ test "app paint: a menu with Shadows off leaves no pixels outside its border" {
     try expect(inside_off > 0);
 }
 
+fn expect_centered_caption(
+    driver: *Driver,
+    ctx: *Context,
+    tag: []const u8,
+    text: []const u8,
+    density: f32,
+    cap_prefix: ?[]const u8,
+) !void {
+    const row = try box(ctx, tag);
+    const label = try caption(ctx, row, text);
+    var image = try driver.inner.capture(gpa);
+    defer image.deinit(gpa);
+    const fill = gui.paint.pixel_rect(row, density);
+    const text_box = gui.paint.pixel_rect(label, density);
+    const top: u32 = @intCast(fill.y);
+    const end: u32 = @intCast(fill.y + fill.height);
+    const background = image.pixel(@intCast(fill.x + @divTrunc(fill.width, 2)), top).*;
+    const left: u32 = @intCast(text_box.x);
+    const width = if (cap_prefix) |prefix|
+        driver.inner.measure_text(.ui, prefix).width
+    else
+        label.width;
+    const right: u32 = @intFromFloat(@floor((label.x + width) * density));
+    var first = end;
+    var last = top;
+    for (top..end) |y| {
+        for (left..right) |x| {
+            if (std.meta.eql(image.pixel(@intCast(x), @intCast(y)).*, background)) continue;
+            first = @min(first, @as(u32, @intCast(y)));
+            last = @max(last, @as(u32, @intCast(y)));
+        }
+    }
+    try expect(first > top and first <= last);
+    try expect(last < end - 1);
+    if (cap_prefix != null) {
+        const band = driver.inner.cap_ink(.ui, label) orelse return error.MissingCapBand;
+        const cap_top = @ceil((label.y + band.top) * density);
+        const baseline = @round((label.y + band.bottom) * density);
+        // The raster can extend beyond the font's capital band at the antialiased edge.
+        try expect(@as(f32, @floatFromInt(first)) < baseline);
+        try expect(@as(f32, @floatFromInt(last + 1)) > cap_top);
+        try std.testing.expectApproxEqAbs(
+            cap_top - @as(f32, @floatFromInt(top)),
+            @as(f32, @floatFromInt(end)) - baseline,
+            1,
+        );
+        return;
+    }
+    try std.testing.expectApproxEqAbs(
+        @as(f32, @floatFromInt(first - top)),
+        @as(f32, @floatFromInt(end - 1 - last)),
+        1,
+    );
+}
+
+test "palette paint: search opens under the tabs and close and session rows receive input" {
+    for ([_]u8{ 1, 2 }) |density| {
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.set_project("Workshop");
+        try app.set_sessions(&.{
+            .{ .id = "s_a", .title = "Build a shelf", .status = .idle, .last_active = "" },
+            .{ .id = "s_b", .title = "Paint a shelf", .status = .idle, .last_active = "" },
+        });
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        app.palette.open_command();
+        _ = try driver.settle(ctx, &app);
+        const palette = try box(ctx, "palette");
+        const search = try box(ctx, "palette_filter");
+        const close = try box(ctx, "palette_close");
+        try std.testing.expectEqual(72, palette.y);
+        try std.testing.expectEqual(560, palette.width);
+        try std.testing.expectEqual(28, close.height);
+        const selected = try box(ctx, "palette_selected");
+        try std.testing.expectEqual(28, selected.height);
+        try std.testing.expectEqual(4, selected.x - palette.x);
+        try std.testing.expectEqual(4, palette.x + palette.width - selected.x - selected.width);
+        try expect(search.x + search.width < close.x);
+        _ = try caption(ctx, search, "Search sessions (title or project) and actions");
+        _ = try caption(ctx, palette, "Recent");
+        _ = try caption(ctx, palette, "Actions");
+        const scale: f32 = @floatFromInt(density);
+        const tag = "palette_selected";
+        try expect_centered_caption(&driver, ctx, tag, "Build a shelf", scale, "B");
+        try std.testing.expectError(error.MissingTabCaption, caption(ctx, palette, "⌘K"));
+        const hint = "type to filter · ↑↓ · Enter run · Esc close";
+        try std.testing.expectError(error.MissingTabCaption, caption(ctx, palette, hint));
+        try driver.script.click_tag(ctx, "palette_close");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("palette") == null);
+        try expect(app.intent == .none);
+
+        app.palette.open_command();
+        _ = try driver.settle(ctx, &app);
+        try driver.script.write_text("Workshop");
+        _ = try driver.settle(ctx, &app);
+        _ = try caption(ctx, try box(ctx, "palette"), "Sessions");
+        try driver.script.press_key(.down, .{});
+        try driver.script.press_key(.enter, .{});
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("palette") == null);
+        try expect(app.intent == .open);
+        try std.testing.expectEqual(@as(u32, 1), app.intent.open);
+    }
+}
+
+test "palette paint: Skills action and submenu center their ink at both densities" {
+    for ([_]u8{ 1, 2 }) |density| {
+        const scale: f32 = @floatFromInt(density);
+        var app: App = .init(gpa);
+        defer app.deinit();
+        app.palette.skill_rows = false;
+        app.skills.removable = true;
+        try app.palette.fill(gpa, .{ .skills = &.{
+            .{ .name = "Pdf" },
+            .{ .name = "Lint", .on = true },
+        } }, .{}, &.{});
+        var driver: Driver = .{ .inner = undefined, .script = .{ .gpa = gpa }, .frame_ms = 0 };
+        try driver.inner.init(gpa, std.testing.io, .{
+            .width = 1400,
+            .height = 900,
+            .density = density,
+            .target = .offscreen,
+        });
+        defer driver.inner.deinit();
+        defer driver.script.deinit();
+        const ctx = try Context.create(gpa, .{ .reduce_motion = true });
+        defer ctx.destroy(gpa);
+        _ = try driver.settle(ctx, &app);
+        app.palette.open_command();
+        _ = try driver.settle(ctx, &app);
+        try driver.script.write_text("skills");
+        _ = try driver.settle(ctx, &app);
+        _ = try caption(ctx, try box(ctx, "palette_selected"), "Skills");
+        try driver.script.click_tag(ctx, "palette_selected");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("status_skills") == null);
+        _ = try box(ctx, "status_more_skills");
+        const bar = try box(ctx, "status_more_menu");
+        const skills = try box(ctx, "skills");
+        try expect(ctx.find_tag("palette") == null);
+        try std.testing.expectEqual(bar.y - 4, skills.y + skills.height);
+        try driver.script.click_tag(ctx, "skill_remove");
+        _ = try driver.settle(ctx, &app);
+        try expect(app.take_intent() == .remove_skill);
+        try expect(app.skills.shown);
+        try driver.script.press_key(.down, .{});
+        try driver.script.press_key(.right, .{});
+        _ = try driver.settle(ctx, &app);
+        const sub = try box(ctx, "skills_sub");
+        try expect(sub.x + sub.width <= skills.x or sub.x >= skills.x + skills.width);
+        try expect_centered_caption(&driver, ctx, "skill_selected", "Pdf", scale, "P");
+        try driver.script.click_tag(ctx, "skill_inject");
+        _ = try driver.settle(ctx, &app);
+        try expect(app.take_intent() == .inject_skill);
+        try expect(app.skills.shown);
+        try driver.script.click_tag(ctx, "skill_selected");
+        _ = try driver.settle(ctx, &app);
+        try expect(!app.skills.shown);
+        try std.testing.expectEqualStrings("/skill:Pdf ", app.composer.text());
+        try driver.script.click_tag(ctx, "status_more");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("skills") == null);
+        try driver.script.click_tag(ctx, "status_more_skills");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("skills") != null);
+        try driver.script.click_tag(ctx, "status_more_skills");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("skills") == null);
+        try driver.script.press_key(.escape, .{});
+        _ = try driver.settle(ctx, &app);
+        app.status_format.restore("{skills} {fill} {more}");
+        _ = try driver.settle(ctx, &app);
+        _ = try box(ctx, "status_skills");
+        try driver.script.click_tag(ctx, "status_skills");
+        _ = try driver.settle(ctx, &app);
+        try expect(ctx.find_tag("skills") != null);
+        try expect(ctx.find_tag("status_more_menu") == null);
+    }
+}
+
 test "tab paint: Main and a wire worker select, hover, pin and close" {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();

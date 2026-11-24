@@ -148,6 +148,7 @@ id_count: u64 = 0,
 approval_request: std.ArrayList(u8) = .empty,
 approval_call: std.ArrayList(u8) = .empty,
 approval_audit: i64 = 0,
+approval_nonce: agent_module.ApprovalNonce = .none,
 approval_rpc: u64 = 0,
 /// The asked actions of the open approval, each ended by a 0 byte: a session or project
 /// answer grants them.
@@ -2169,6 +2170,7 @@ fn open_approval(runner: *Runner, approval: agent_module.Approval) !void {
     runner.approval_call.clearRetainingCapacity();
     try runner.approval_call.appendSlice(runner.gpa, approval.call_id);
     runner.approval_audit = approval.audit_id;
+    runner.approval_nonce = approval.nonce;
     runner.approval_dialog = approval.policy.len > 0;
     runner.approval_asked.clearRetainingCapacity();
     if (approval.asked.len <= ASKED_BYTES_MAX)
@@ -2289,6 +2291,8 @@ fn resolve_approval(
     try runner.resolved_request.appendSlice(runner.gpa, runner.approval_request.items);
     runner.approval_request.clearRetainingCapacity();
     runner.approval_audit = 0;
+    const nonce = runner.approval_nonce;
+    runner.approval_nonce = .none;
     if (decision == .session or decision == .project) try runner.store_grants(decision, author);
     runner.approval_asked.clearRetainingCapacity();
     if (runner.approval_row != 0) {
@@ -2304,7 +2308,10 @@ fn resolve_approval(
             try runner.end_command(.failed, COMMAND_DENIED, null);
         return seq;
     };
-    if (answer_agent) runner.agent.answer(runner.approval_call.items, allow);
+    if (answer_agent) runner.agent.answer(.{
+        .call_id = runner.approval_call.items,
+        .nonce = nonce,
+    }, allow);
     return seq;
 }
 
@@ -5881,6 +5888,7 @@ fn commands_list(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const shown: usize = if (trusted) commands.len - 1 else commands.len;
     const work = if (runner.untrusted_root == null) runner.work else "";
     const skills = try skills_module.list(arena, runner.io, work, runner.home);
+    if (runner.skills) |context| context.mark_loaded(skills);
     try runner.reply(
         message.id,
         protocol.CommandsListResult{ .commands = commands[0..shown], .skills = skills },

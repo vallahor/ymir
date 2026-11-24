@@ -139,6 +139,9 @@ pub const Find = struct {
                 .escape => if (key.mods.is_none()) {
                     find.closing = true;
                 } else continue,
+                .up, .down => if (key.mods.is_none()) {
+                    find.distance += if (key.code == .up) @as(i32, -1) else 1;
+                } else continue,
                 .enter => if (key.mods.is_none()) {
                     find.distance += 1;
                 } else if (key.mods.eql(.{ .shift = true })) {
@@ -173,7 +176,8 @@ pub const Find = struct {
         ctx.refresh(@src());
     }
 
-    pub fn bar(find: *Find, model: *const timeline.Timeline, ctx: *Context) Error!void {
+    pub fn bar(view: *View, model: *const timeline.Timeline, ctx: *Context) Error!void {
+        const find = &view.find;
         _ = try ymui.row_begin(ctx, @src(), .{
             .tag = "timeline_find",
             .width = .grow,
@@ -187,17 +191,17 @@ pub const Find = struct {
         var buffer: ymui.text_input.TextBuffer = .{ .bytes = &find.query, .len = find.len };
         const edited = try ymui.text_input.text_input(ctx, @src(), &buffer, .{
             .tag = "find_query",
+            .placeholder = "Find in conversation",
+            .placeholder_focused = true,
             .embedded = true,
             .fill = if (ctx.metrics.unit == .pixel) ctx.options.theme.title_fill else null,
             .height = .grow,
             .focus = true,
         });
         find.len = buffer.len;
-        if (edited.changed) {
-            find.index.revision = null;
-            find.index.current = .first;
-        }
+        if (edited.changed) find.index.revision = null;
         const changed = find.index.sync(model, buffer.text());
+        if (edited.changed) find.index.current = first_match(view, model);
         const empty = find.index.count == 0;
         if (try ymui.button(ctx, @src(), "↑", .{ .tag = "find_previous", .disabled = empty })) {
             find.distance -= 1;
@@ -217,6 +221,32 @@ pub const Find = struct {
         const label = if (find.len == 0) "" else if (empty) "No results" else count;
         _ = try ymui.label(ctx, @src(), label, .{ .tag = "find_count", .wrap = .none });
         if (try ymui.button(ctx, @src(), "×", .{ .tag = "find_close" })) find.closing = true;
+    }
+
+    /// A new query starts near the current reading position, not at the start of history.
+    fn first_match(view: *const View, model: *const timeline.Timeline) search.HitIndex {
+        const top = if (view.line_starts.items.len > 0 and view.last_first < view.line_count())
+            view.line_at(view.last_first).row
+        else
+            0;
+        const index = &view.find.index;
+        var fallback: ?search.HitIndex = null;
+        for (index.hits[0..index.count], 0..) |hit, offset| {
+            const row = hit.row.get().?;
+            if (row < top) continue;
+            const found: search.HitIndex = @fromBackingInt(@as(u32, @intCast(offset)));
+            if (fallback == null) fallback = found;
+            if (row >= view.rows.items.len) continue;
+            if (view.rows.items[row].group.get()) |head| {
+                if (!view.groups_open.isSet(head)) continue;
+            }
+            switch (model.row(row).kind) {
+                .tool_call, .command => if (!view.open.isSet(row)) continue,
+                else => {},
+            }
+            return found;
+        }
+        return fallback orelse .first;
     }
 
     pub fn unfold(find: *Find, view: *View, model: *const timeline.Timeline) void {

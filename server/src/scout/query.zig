@@ -1494,6 +1494,21 @@ fn rest_past(arena: Allocator, r: *QueryResult, offset: u32) Allocator.Error!voi
     r.rest = rest;
 }
 
+/// The innermost definition of a literal hit. The documentation belongs to the declaration
+/// below it, but does not change the declaration line used by the other queries.
+fn occurrence_enclosing(defs: []const Def, line: u32) ?Def {
+    var found: ?Def = null;
+    for (defs) |d| {
+        const first = d.first -| d.doc;
+        if (line < first or d.last < line) continue;
+        if (found) |previous| {
+            if (first < previous.first -| previous.doc or d.last > previous.last) continue;
+        }
+        found = d;
+    }
+    return found;
+}
+
 /// The enclosing definition of each shown hit line, after every query ran, within the shared
 /// parse bound: a row past the bound has no name.
 fn name_hits(scan: *Scan, packet: *Packet, sources: []Source) Allocator.Error!void {
@@ -1504,7 +1519,10 @@ fn name_hits(scan: *Scan, packet: *Packet, sources: []Source) Allocator.Error!vo
             try parse_source(scan, &sources[index]);
             const defs = sources[index].defs orelse continue;
             for (g.ranges.items) |*span| {
-                const d = Finder.enclosing(defs, span.first) orelse continue;
+                const d = (if (result.op == .occurrences)
+                    occurrence_enclosing(defs, span.first)
+                else
+                    Finder.enclosing(defs, span.first)) orelse continue;
                 span.def = try clip(scan.arena, d.name, DEF_BYTES_MAX - "…".len);
             }
         }

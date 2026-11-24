@@ -263,6 +263,7 @@ pub const Status = struct {
     row_id: ymui.Id = .none,
     model_bytes: [MODEL_BYTES_MAX]u8 = undefined,
     model_len: u8 = 0,
+    model_known: bool = false,
     model_label: [MODEL_BYTES_MAX]u8 = undefined,
     model_label_len: u8 = 0,
     model_catalog_due: bool = false,
@@ -435,6 +436,7 @@ pub const Status = struct {
         const SourceKey = enum { model, @"x-ymir/state" };
         const source_key = std.meta.stringToEnum(SourceKey, key);
         if (source_key == .model) {
+            status.model_known = true;
             const name = switch (value) {
                 .string => |text| markdown.clip_utf8(text, MODEL_BYTES_MAX),
                 else => "",
@@ -598,16 +600,11 @@ pub const Status = struct {
             leading += widths[i];
         }
         try ymui.spacer(ctx, @src(), .none);
-        if (skills) |button| if (!pixels) {
-            var skills_buffer: [PART_BYTES_MAX]u8 = undefined;
-            const skills_text =
-                std.mem.print(&skills_buffer, "Skills ({d})", .{button.loaded}) catch "Skills";
-            if (try ymui.button(ctx, @src(), skills_text, .{
-                .tag = "status_skills",
-                .style = .subtle,
-                .on = button.open,
-            })) action = .skills;
-        };
+        if (!pixels) {
+            if (skills) |button| {
+                if (try draw_skills_chip(ctx, button)) action = .skills;
+            }
+        }
         try usage_view.draw(
             &status.usage_popover,
             &status.usage,
@@ -638,7 +635,7 @@ pub const Status = struct {
         line.parse(format);
         var measurements: [status_format.BYTES_MAX]f32 = undefined;
         const widths = measurements[0..line.count];
-        status.measure_format(ctx, &line, widths, more_skills != null);
+        status.measure_format(ctx, &line, widths, more_skills != null, skills);
         line.collapse(widths);
         line.fit(widths, width);
         status.row_id = try ymui.row_begin(ctx, @src(), .{
@@ -649,7 +646,7 @@ pub const Status = struct {
             .clip_x = true,
         });
         defer ymui.row_end(ctx);
-        return status.draw_format_parts(ctx, &line, widths, width);
+        return status.draw_format_parts(ctx, &line, widths, width, skills);
     }
 
     fn measure_format(
@@ -658,10 +655,12 @@ pub const Status = struct {
         line: *const status_format.Line,
         widths: []f32,
         more_available: bool,
+        skills: ?SkillsButton,
     ) void {
         var buffer: [PART_BYTES_MAX]u8 = undefined;
         const scale = ctx.metrics.line / 20;
         var has_more = false;
+        var has_skills = false;
         for (line.kinds[0..line.count], widths, 0..) |kind, *width, index| {
             const text = line.text(index);
             width.* = switch (kind) {
@@ -675,6 +674,13 @@ pub const Status = struct {
                     const span = usage_view.width_of(&status.usage, ctx);
                     break :usage if (span > 0) span else -1;
                 } else -1,
+                .skills => chip: {
+                    if (has_skills or text.len > 0) break :chip -1;
+                    const button = skills orelse break :chip -1;
+                    has_skills = true;
+                    const label = skills_chip_label(&buffer, button);
+                    break :chip ctx.text_size(.small, label).width + 2 * ctx.metrics.gap(.lg);
+                },
                 .fill => 0,
                 else => if (status.format_text(&buffer, kind, text)) |label|
                     ctx.text_size(.small, label).width
@@ -690,6 +696,7 @@ pub const Status = struct {
         line: *const status_format.Line,
         widths: []const f32,
         row_width: f32,
+        skills: ?SkillsButton,
     ) Error!StatusMore.Action {
         const small: ymui.element.LabelOptions = .{
             .role = .small,
@@ -712,10 +719,11 @@ pub const Status = struct {
                     continue;
                 },
                 .more => {
-                    action = try status.more.draw_at(ctx, row_width, left - gap, .{
+                    const more_action = try status.more.draw_at(ctx, row_width, left - gap, .{
                         .free = gap,
                         .trust = if (status.untrusted) status.trust_root() else null,
                     });
+                    if (more_action != .none) action = more_action;
                     more_drawn = true;
                     gap = 0;
                     continue;
@@ -732,6 +740,8 @@ pub const Status = struct {
             }
             if (kind == .usage) {
                 try usage_view.draw(&status.usage_popover, &status.usage, ctx, true, width);
+            } else if (kind == .skills) {
+                if (try draw_skills_chip(ctx, skills.?)) action = .skills;
             } else {
                 var label = small;
                 label.key = .{ .number = index };
@@ -760,10 +770,26 @@ pub const Status = struct {
                 std.mem.print(buffer, "${d:.2}", .{amount}) catch "$?"
             else
                 null,
-            .more, .usage, .fill => unreachable,
+            .more, .usage, .skills, .fill => unreachable,
         };
     }
 };
+
+fn skills_chip_label(buffer: *[PART_BYTES_MAX]u8, button: SkillsButton) []const u8 {
+    return std.mem.print(buffer, "Skills ({d})", .{button.loaded}) catch unreachable;
+}
+
+fn draw_skills_chip(ctx: *Context, button: SkillsButton) Error!bool {
+    var buffer: [PART_BYTES_MAX]u8 = undefined;
+    const pixels = ctx.metrics.unit == .pixel;
+    return ymui.button(ctx, @src(), skills_chip_label(&buffer, button), .{
+        .tag = "status_skills",
+        .role = if (pixels) .small else .ui,
+        .style = .subtle,
+        .size = .compact,
+        .on = button.open,
+    });
+}
 
 fn format_totals(buffer: *[PART_BYTES_MAX]u8, input: i64, output: i64) ?[]const u8 {
     var w: std.Io.Writer = .fixed(buffer);

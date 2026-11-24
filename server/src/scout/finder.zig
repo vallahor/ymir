@@ -56,6 +56,13 @@ pub const Ref = struct {
     kind: RefKind,
 };
 
+/// A name explicitly marked as a call by an outline query.
+pub const CallRef = struct {
+    name: []const u8,
+    line: u32,
+    byte: u32,
+};
+
 pub const VTable = struct {
     /// The definitions of the file, in line order; null when the finder does not know the
     /// file's language.
@@ -103,7 +110,24 @@ pub const VTable = struct {
     /// A grammar reads the file and its parse of `data` succeeds. A finder without it
     /// parses no file.
     parses: ?*const fn (context: *anyopaque, path: []const u8, data: []const u8) bool = null,
+    calls: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        path: []const u8,
+        data: []const u8,
+    ) Allocator.Error!?[]const CallRef = null,
 };
+
+/// Calls in source order; null when no outline query supplies call captures.
+pub fn calls(
+    finder: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error!?[]const CallRef {
+    const call_fn = finder.vtable.calls orelse return null;
+    return call_fn(finder.context, arena, path, data);
+}
 
 pub fn defs(
     finder: Finder,

@@ -93,6 +93,7 @@ const VTABLE: Finder.VTable = .{
     .language = language_entry,
     .knows = knows_entry,
     .parses = parses_entry,
+    .calls = calls_entry,
 };
 
 pub fn deinit(tree_finder: *TreeFinder) void {
@@ -401,6 +402,80 @@ fn parses_entry(context: *anyopaque, path: []const u8, data: []const u8) bool {
     return true;
 }
 
+fn calls_entry(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error!?[]const finder_module.CallRef {
+    const finder_state: *TreeFinder = @ptrCast(@alignCast(context));
+    const grammar = finder_state.grammar_of(path) orelse return null;
+    return finder_state.grammar_calls(arena, grammar, data);
+}
+
+fn grammar_calls(
+    finder_state: *TreeFinder,
+    arena: Allocator,
+    grammar: Grammar,
+    data: []const u8,
+) Allocator.Error!?[]const finder_module.CallRef {
+    const parsed = finder_state.open(grammar, data, null) orelse return null;
+    defer finder_state.close(parsed);
+    if (std.mem.findScalar(Role, parsed.roles, .call) == null) return null;
+    const cursor = parsed.worker.cursor;
+    ts.ts_query_cursor_exec(cursor, parsed.query, ts.ts_tree_root_node(parsed.tree));
+    var calls: std.ArrayList(finder_module.CallRef) = .empty;
+    var match: ts.QueryMatch = undefined;
+    var matches: u32 = 0;
+    while (matches < MATCHES_MAX and calls.items.len < REFS_MAX and
+        ts.ts_query_cursor_next_match(cursor, &match)) : (matches += 1)
+    {
+        var name: ?ts.Node = null;
+        var call = false;
+        for (match.captures[0..@min(match.capture_count, CAPTURES_MAX)]) |capture| {
+            switch (parsed.role(capture.index)) {
+                .none, .item, .context => {},
+                .name => name = capture.node,
+                .call => call = true,
+            }
+        }
+        if (!call) continue;
+        if (name) |node| {
+            if (!predicates_pass(parsed.query, match, data)) continue;
+            try calls.append(arena, .{
+                .name = ts.text(node, data),
+                .line = ts.ts_node_start_point(node).row + 1,
+                .byte = ts.ts_node_start_byte(node),
+            });
+        }
+    }
+    std.mem.sort(finder_module.CallRef, calls.items, {}, call_before);
+    return calls.items;
+}
+
+test "read defs: a call query keeps each name in source order" {
+    var owner: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    var finder_state: TreeFinder = .{ .io = std.testing.io };
+    defer finder_state.deinit();
+    var grammar = grammars.builtin_grammar(.odin);
+    grammar.outline = "(call_expression function: (identifier) @name) @reference.call";
+    const source = "main :: proc() {\n    first(); second(first());\n}\n";
+    const found = (try finder_state.grammar_calls(arena, grammar, source)) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(3, found.len);
+    try std.testing.expectEqualStrings("first", found[0].name);
+    try std.testing.expectEqualStrings("second", found[1].name);
+    try std.testing.expectEqualStrings("first", found[2].name);
+    try std.testing.expectEqual(2, found[0].line);
+    try std.testing.expect(found[1].byte < found[2].byte);
+}
+
+fn call_before(_: void, first: finder_module.CallRef, second: finder_module.CallRef) bool {
+    return first.byte < second.byte;
+}
+
 fn note_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
     const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
     const store = tree_finder.store orelse return null;
@@ -546,10 +621,10 @@ const Parsed = struct {
 };
 
 /// What a capture of an outline query is for.
-const Role = enum { none, item, name, context };
+const Role = enum { none, item, name, context, call };
 
 const ROLES = std.StaticStringMap(Role).initComptime(.{
-    .{ "item", .item }, .{ "name", .name }, .{ "context", .context },
+    .{ "item", .item }, .{ "name", .name }, .{ "context", .context }, .{ "reference.call", .call },
 });
 
 /// One outline item before nesting: its bytes, its name bytes, its rows (from 0) and its kind.
@@ -662,7 +737,7 @@ fn item_of(
                 if (source != null) pieces.appendAssumeCapacity(.of(name.node));
                 continue;
             },
-            .none, .item => continue,
+            .none, .item, .call => continue,
         }
         const start = ts.ts_node_start_byte(name.node);
         const end = ts.ts_node_end_byte(name.node);

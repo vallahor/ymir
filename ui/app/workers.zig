@@ -152,10 +152,17 @@ pub fn save(workers: *const Workers, io: std.Io, dir: Dir) bool {
     const gpa = workers.arena.child_allocator;
     const data = marshal(gpa, workers) catch return false;
     defer gpa.free(data);
-    var temp_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const temp = std.mem.print(&temp_buffer, "{s}.tmp", .{workers.path}) catch return false;
-    dir.writeFile(io, .{ .sub_path = temp, .data = data }) catch return false;
-    dir.rename(temp, dir, workers.path, io) catch return false;
+    const permissions: Dir.Permissions = if (@hasDecl(Dir.Permissions, "fromMode"))
+        .fromMode(0o600)
+    else
+        .default_file;
+    var file = dir.createFileAtomic(io, workers.path, .{
+        .replace = true,
+        .permissions = permissions,
+    }) catch return false;
+    defer file.deinit(io);
+    file.file.writeStreamingAll(io, data) catch return false;
+    file.replace(io) catch return false;
     return true;
 }
 

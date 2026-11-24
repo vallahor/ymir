@@ -737,6 +737,7 @@ fn composer_frames(
     var screen: Screen = .{};
     try screen.init(frame_metrics);
     defer screen.deinit();
+    screen.app.take_setting(.{ .key = "model", .value = .null });
     const t = &screen.t;
     try t.write_text("Fix the");
     try t.press_key(.enter, .{ .shift = true });
@@ -927,19 +928,12 @@ fn record_caret(screen: *Screen, writer: *std.Io.Writer) !void {
     const ctx = screen.ctx;
     const card = try bounds(ctx, .prompt_card);
     const caret = ctx.extras.caret orelse return error.MissingCaret;
-    for (ctx.commands.items) |cmd| {
-        if (cmd.kind != .text or cmd.data == .none) continue;
-        if (ctx.data.items[@backingInt(cmd.data)].icon != .paperclip) continue;
-        const labels = [_][]const u8{ "caret", "paperclip" };
-        const rectangles = [_]ymui.metrics.Rect{ caret.box, cmd.box };
-        for (labels, rectangles) |label, rect| {
-            try writer.print("{s} {d},{d} {d}x{d}\n", .{
-                label, rect.x - card.x, rect.y - card.y, rect.width, rect.height,
-            });
-        }
-        return;
-    }
-    return error.MissingFooterInk;
+    const attach = try bounds(ctx, .attach);
+    try expect_footer_ink(ctx, attach, "", .paperclip, .muted);
+    const rect = caret.box;
+    try writer.print("caret {d},{d} {d}x{d}\n", .{
+        rect.x - card.x, rect.y - card.y, rect.width, rect.height,
+    });
 }
 
 test "composer pixels: an image keeps the paperclip in place and the caret in its column" {
@@ -996,7 +990,16 @@ test "composer pixels: an image keeps the paperclip in place and the caret in it
         try testing.expectEqual(composer_chip.bottom, sent_chip.bottom);
         try testing.expectEqual(composer_chip.icon_gap, sent_chip.icon_gap);
     }
-    try expect_golden("composer_caret_pixels.txt", record.written());
+    const expected = @embedFile("testdata/composer_caret_pixels.txt");
+    var lines = std.mem.splitScalar(u8, expected, '\n');
+    var actual = std.mem.splitScalar(u8, record.written(), '\n');
+    for (0..expected.len) |_| {
+        const line = lines.next() orelse break;
+        // The centered icon is checked against its control, not its old left offset.
+        if (std.mem.startsWith(u8, line, "paperclip ")) continue;
+        try testing.expectEqualStrings(line, actual.next() orelse return error.MissingLine);
+    }
+    try testing.expectEqual(null, actual.next());
 }
 
 test "composer record: wrap after the last glyph that fits the editor" {
@@ -1036,8 +1039,7 @@ fn expect_footer_ink(
             try testing.expectEqual(control.x + 8, cmd.box.x);
             try testing.expectEqualStrings(label, ctx.event_text(cmd.kind.text.text));
         } else {
-            const shift: f32 = if (icon == .paperclip) 4 else 0;
-            try testing.expectEqual(control.center().x - shift, cmd.box.center().x);
+            try testing.expectEqual(control.center().x, cmd.box.center().x);
             try testing.expectEqual(16, cmd.box.width);
         }
         return;
@@ -1154,6 +1156,9 @@ test "prompt footer: an unset model opens the picker" {
         var screen: Screen = .{};
         try screen.init(metrics);
         defer screen.deinit();
+        try testing.expect(screen.ctx.find_tag("model") == null);
+        screen.app.take_setting(.{ .key = "model", .value = .null });
+        try screen.settle();
         try testing.expect(screen.ctx.find_tag("model") != null);
         try testing.expect(std.mem.find(u8, screen.t.recorded(), "Select model ▾") != null);
         // An earlier load may have cached an empty list. The chip must ask again.
@@ -1209,6 +1214,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "access");
     try screen.settle();
     try testing.expectEqual(.access, app.palette.level);
+    try screen.t.press_key(.home, .{});
     try screen.t.press_key(.down, .{});
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -1231,6 +1237,52 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "stop");
     try screen.settle();
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
+test "mode menu receiver: Enter needs a lit row and pointer motion can change it" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const width = 900 * density;
+        const height = 500 * density;
+        var screen: Screen = .{};
+        try screen.init(.pixels(.{ .width = width, .height = height }, density));
+        defer screen.deinit();
+        const app = &screen.app;
+        app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+        app.composer.set_text("keep this draft");
+        try screen.settle();
+        _ = app.take_intent();
+        try screen.t.click_tag(screen.ctx, "access");
+        try screen.settle();
+        _ = app.take_intent();
+        try testing.expect(screen.ctx.find_tag("palette_selected") == null);
+        try screen.t.press_key(.enter, .{});
+        try screen.settle();
+        try testing.expect(app.palette.shown);
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try screen.t.press_key(.end, .{});
+        try screen.settle();
+        const full_id = screen.ctx.find_tag("palette_selected").?;
+        const full = screen.ctx.box_of(full_id).?;
+        try screen.t.press_key(.down, .{});
+        try screen.settle();
+        const first_id = screen.ctx.find_tag("palette_selected").?;
+        const first = screen.ctx.box_of(first_id).?;
+        try testing.expect(first.y < full.y);
+        try testing.expectEqual(first.width, full.width);
+        try screen.t.push(.{ .motion = .{ .position = .{
+            .x = full.x + full.width / 2,
+            .y = full.y + full.height / 2,
+        } } });
+        try screen.settle();
+        try testing.expectEqual(@as(?ymui.Id, full_id), screen.ctx.find_tag("palette_selected"));
+        try screen.t.press_key(.enter, .{});
+        try screen.settle();
+        const write = app.palette.write_of(app.take_intent().write_setting).?;
+        try testing.expectEqualStrings("mode", write.key);
+        try testing.expectEqualStrings("full", write.value.string);
+        try testing.expect(!app.palette.shown);
+        try testing.expectEqualStrings("keep this draft", app.composer.text());
+    }
 }
 
 test "composer images: paste replaces the selection with one atomic chip" {

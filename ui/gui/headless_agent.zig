@@ -110,6 +110,7 @@ pub const Message = struct {
     error_message: Span = .empty,
     /// A custom message's type and whether it shows.
     custom_type: Span = .empty,
+    loaded_skill: Span = .empty,
     display: bool = true,
     /// `ymirNotice`: the agent's own message in the user role, not a prompt.
     notice: bool = false,
@@ -490,6 +491,8 @@ const Decoder = struct {
         const role = std.meta.stringToEnum(Role, string_of(object.get("role"))) orelse
             return error.UnknownRole;
         const content = object.get("content");
+        const custom_type = string_of(object.get("customType"));
+        const loaded_skill = skill_name(role, custom_type, object.get("details"));
         return .{
             .role = role,
             .text = try decoder.content_text(content, .text),
@@ -497,10 +500,18 @@ const Decoder = struct {
             .stop = std.meta.stringToEnum(StopReason, string_of(object.get("stopReason"))) orelse
                 .none,
             .error_message = try decoder.add(string_of(object.get("errorMessage"))),
-            .custom_type = try decoder.add(string_of(object.get("customType"))),
+            .custom_type = try decoder.add(custom_type),
+            .loaded_skill = try decoder.add(loaded_skill),
             .display = if (object.get("display")) |shown| shown != .bool or shown.bool else true,
             .notice = bool_of(object.get("ymirNotice")),
         };
+    }
+
+    fn skill_name(role: Role, custom_type: []const u8, details: ?Value) []const u8 {
+        if (role != .custom) return "";
+        if (!std.mem.eql(u8, custom_type, "ymir-skill")) return "";
+        const fields = object_of(details orelse return "") orelse return "";
+        return string_of(fields.get("name"));
     }
 
     /// A tool line; `field` holds its arguments (start), its result (update, end) or its
@@ -587,6 +598,8 @@ pub const Translator = struct {
     queue_seq: u32 = 0,
     /// The name, arguments and output of each call id, by `CallId`.
     tools: std.ArrayList(ToolState) = .empty,
+    /// Skill markers of this session, in the script's string store.
+    loaded_skills: std.ArrayList(Span) = .empty,
     pub const ToolState = struct {
         name: Span = .empty,
         args: Span = .empty,
@@ -595,10 +608,22 @@ pub const Translator = struct {
 
     pub fn deinit(translator: *Translator, gpa: Allocator) void {
         translator.tools.deinit(gpa);
+        translator.loaded_skills.deinit(gpa);
         translator.* = undefined;
     }
 
-    pub const Error = std.Io.Writer.Error || error{OutOfMemory};
+    pub const Error = std.Io.Writer.Error || error{ OutOfMemory, TooManySkills };
+
+    pub fn skill_loaded(
+        translator: *const Translator,
+        list: *const EventList,
+        name: []const u8,
+    ) bool {
+        for (translator.loaded_skills.items) |skill| {
+            if (std.mem.eql(u8, list.text(skill), name)) return true;
+        }
+        return false;
+    }
 
     /// Writes the wire lines of event `index` of `list` for `session`.
     pub fn translate(
@@ -631,6 +656,15 @@ pub const Translator = struct {
             },
             .message_start, .message_end => |item| {
                 const ended = list.get(index) == .message_end;
+                if (!ended and item.loaded_skill.len > 0) {
+                    const name = list.text(item.loaded_skill);
+                    if (!translator.skill_loaded(list, name)) {
+                        if (translator.loaded_skills.items.len == LIST_MAX) {
+                            return error.TooManySkills;
+                        }
+                        try translator.loaded_skills.append(gpa, item.loaded_skill);
+                    }
+                }
                 try translator.message(line, item, ended);
             },
             .message_text => |delta| {
@@ -1097,6 +1131,27 @@ test "headless agent: a turn becomes wire session events" {
         "\"session\":\"s_1\",\"type\":\"session.updated\",\"turn\":\"t1\"," ++
         "\"data\":{\"status\":\"idle\"}}}\n";
     try std.testing.expectEqualStrings(expected ++ "\n" ++ completion ++ idle, out.written());
+}
+
+test "headless agent: a skill marker loads a skill only in its own session" {
+    const gpa = std.testing.allocator;
+    var list: EventList = .empty;
+    defer list.deinit(gpa);
+    const marker = "{\"type\":\"message_start\",\"message\":{\"role\":\"custom\"," ++
+        "\"customType\":\"ymir-skill\",\"display\":false,\"details\":{\"name\":\"pdf\"}}}";
+    const event = try decode_line(&list, gpa, marker);
+    var owner: Translator = .{};
+    defer owner.deinit(gpa);
+    var other: Translator = .{};
+    defer other.deinit(gpa);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try owner.translate(gpa, &list, event, "owner", &out.writer);
+    try owner.translate(gpa, &list, event, "owner", &out.writer);
+    try std.testing.expect(owner.skill_loaded(&list, "pdf"));
+    try std.testing.expect(!owner.skill_loaded(&list, "tables"));
+    try std.testing.expect(!other.skill_loaded(&list, "pdf"));
+    try std.testing.expectEqual(1, owner.loaded_skills.items.len);
 }
 
 test "headless agent: the lines of a turn decode into typed events" {

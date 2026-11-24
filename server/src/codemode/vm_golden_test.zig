@@ -65,6 +65,7 @@ const TOOL_NAMES = [_][]const u8{
     "claim",
     "check",
     "lsp",
+    "decisions",
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
@@ -114,9 +115,10 @@ const Fake = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
+        const structured = options.structured;
         _ = stop;
         const fake: *Fake = @ptrCast(@alignCast(context));
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
@@ -205,9 +207,13 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
                     "\",\"report\":\"the report\\nline " ++
                     "2\"},{\"id\":\"w2\",\"state\":\"running\",\"reason\":\"working\"}]}",
             },
-        .plan => if (has(args, "\"title\""))
-            .{ .text = "plan P7", .details_json = "{\"plan\":7}" }
-        else if (has(args, "\"state\""))
+        .plan => if (has(args, "\"title\"")) plan: {
+            if (!has(args, "\"steps\"")) break :plan .{
+                .text = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).",
+                .failed = true,
+            };
+            break :plan .{ .text = "plan P7", .details_json = "{\"plan\":7}" };
+        } else if (has(args, "\"state\""))
             .{ .text = "step done", .details_json = "{\"ended\":true,\"next_step\":2,\"plan\":7}" }
         else
             .{ .text = "plan P7: t\n  1. s · open" },
@@ -256,7 +262,6 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .text = "w1 · cancelled",
             .details_json = "{\"id\":\"w1\",\"state\":\"cancelled\",\"text\":\"w1 · cancelled\"}",
         },
-        .decisions => .{ .text = "No earlier answers match." },
         .consult => .{ .text = "Use the bell." },
         .ask_user => .{
             .text = "ask_user: the user's question card is not built in this server yet; ask in " ++
@@ -264,7 +269,12 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .failed = true,
         },
         .search => if (has(args, "\"query\":\"q\"")) no_hits("q") else no_hits("x"),
-        .lessons => if (has(args, "\"id\":7"))
+        .lessons => if (has(args, "\"since\":\"1.5d\""))
+            .{
+                .text = "lessons: since \"1.5d\": a day (2026-11-01) or an age (7d)",
+                .failed = true,
+            }
+        else if (has(args, "\"id\":7"))
             missing_lesson("7")
         else if (has(args, "\"id\":2"))
             missing_lesson("2")
@@ -272,6 +282,8 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
             .{ .text = "no lesson about about" }
         else if (has(args, "\"about\":\"w\""))
             .{ .text = "no lesson about w" }
+        else if (std.mem.eql(u8, args, "{}"))
+            .{ .text = "no lesson about this project" }
         else
             .{
                 .text = "lesson 7 [t] x",
@@ -280,6 +292,10 @@ fn coordination_answer(helper: helpers.Helper, args: []const u8) Result {
         .lesson => if (std.mem.eql(u8, args, "{}")) .{
             .text = "lesson: topic, title, symptom, cause, fix and cites are the fields " ++
                 "(id=N updates one)",
+            .failed = true,
+        } else if (has(args, "\"verified\":true") and !has(args, "\"symptom\":")) .{
+            .text = "lesson: symptom is required (a new lesson: topic, title, symptom, " ++
+                "cause, fix, cites)",
             .failed = true,
         } else .{
             .text = "lesson 3 saved: docs/lessons/t/x.md",
@@ -634,6 +650,10 @@ fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
         else => Args{ .pattern = "\\bx\\b" },
     };
     const word = parsed.pattern[2 .. parsed.pattern.len - 2];
+    if (std.mem.eql(u8, word, "foo")) return .{
+        .text = "",
+        .details_json = "{\"items\":[],\"truncated\":false}",
+    };
     return .{
         .text = try arena.print(
             "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  " ++
@@ -672,6 +692,7 @@ const FILES_FAILED = [_]struct { []const u8, []const u8 }{
     .{ "gone", "gone.txt: no such file" },
     .{ "e.txt", "e.txt: read failed" },
     .{ "missing", "missing: no such file" },
+    .{ "[exit 0 · 3 ms]", "no such file" },
 };
 
 /// The lines of one raw page of the fake: small, so a case reads more than one page.
@@ -903,7 +924,7 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
             for ([_][]const u8{
                 "o2 true string read result",
                 "g2 false string git status failed in ROOT/d (exit 128): not a git repository?",
-                "g4 true string (took bse as base)\nmain @ abc1234, base main (fork " ++
+                "g4 true string main @ abc1234, base main (fork " ++
                     "abc1234): 0 ahead, 0 behind",
                 "d1 false string unknown commit \"r\"",
                 "l5 true table table | [1,2]",

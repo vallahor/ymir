@@ -41,7 +41,6 @@ const prices = @import("../spend/prices.zig");
 const tooling = @import("../codemode/tooling.zig");
 const notes = @import("notes.zig");
 const secret_mask = @import("secret_mask.zig");
-const rewind = @import("rewind.zig");
 const Undo = @import("file_undo.zig");
 const paths = @import("../platform/paths.zig");
 const Runner = @import("../runner/runner.zig");
@@ -179,7 +178,10 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                 "", if (end.details.len > 0) " details " else "", end.details }),
             .approval => |approval| {
                 try w.print("approval {s}\n", .{approval.what});
-                agent.answer(approval.call_id, answer orelse return);
+                agent.answer(.{
+                    .call_id = approval.call_id,
+                    .nonce = approval.nonce,
+                }, answer orelse return);
             },
             .notice => |text| try w.print("notice {s}\n", .{text}),
             .warning => |text| try w.print("warning {s}\n", .{text}),
@@ -204,6 +206,11 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
     }
     return error.Timeout;
 }
+
+/// The guide line on the last result of a batch that changed no file.
+const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads in one call. " ++
+    "Edit when you can name the place, the existing code it reuses and the done check; for a " ++
+    "question, answer from what you read.";
 
 /// A tool set with one tool per lane; `bash` blocks until the stop flag when `block` is set.
 const TestTools = struct {
@@ -576,8 +583,9 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "tool bash {\"command\":\"ls\"}\nresult ran {\"command\":\"ls\"}\nstart\ndelta " ++
-            "donedone\nend donedone\ndone\n",
+        "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult ran " ++
+            "{\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+            "\nstart\ndelta donedone\nend donedone\ndone\n",
         out.written(),
     );
     try testing.expect(h.native.agent().next() == null);
@@ -666,7 +674,8 @@ test "agent core: the tool's result details go out with its end" {
     try testing.expect(std.mem.find(
         u8,
         out.written(),
-        "result ran {\"command\":\"ls\"} details {\"engine\":\"native\",\"calls\":0}\n",
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+            " details {\"engine\":\"native\",\"calls\":0}\n",
     ) != null);
     try h.finish();
 }
@@ -688,9 +697,9 @@ test "agent core: nested script call: a script's call goes out under the call th
     try pull(&h.native, &out, null);
     // The script's call starts and ends inside the call that runs it; its id is the parent's
     // id, "/" and its number.
-    try testing.expect(std.mem.startsWith(u8, out.written(), "tool bash {\"command\":\"ls\"}\nto" ++
-        "ol read {\"path\":\"a\"} in call_fake_1 as call_fake_1/1\nresult alpha\nresult ran " ++
-        "{\"command\":\"ls\"}\n"));
+    try testing.expect(std.mem.startsWith(u8, out.written(), "asked bash {\"command\":\"ls\"}\n" ++
+        "tool bash {\"command\":\"ls\"}\ntool read {\"path\":\"a\"} in call_fake_1 as " ++
+        "call_fake_1/1\nresult alpha\nresult ran {\"command\":\"ls\"}\n"));
     try h.finish();
 }
 
@@ -1107,11 +1116,13 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
-    // Each call of the batch shows as asked, in call order, before the first one runs.
+    // Each call of the batch shows as asked, then starts, in call order, before the first one
+    // runs; the ends follow in call order.
     try testing.expect(std.mem.startsWith(
         u8,
         out.written(),
-        "asked read {}\nasked edit {}\nasked edit {}\nasked bash {}\ntool edit {}\n",
+        "asked read {}\nasked edit {}\nasked edit {}\nasked bash {}\n" ++
+            "tool read {}\ntool edit {}\ntool edit {}\ntool bash {}\nresult ran {}\n",
     ));
     try testing.expectEqual(@as(u32, 2), t.before);
     try testing.expectEqual(@as(u32, 2), t.after);
@@ -1119,6 +1130,103 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings("r1", results[0].tool_result.call_id);
     try testing.expectEqualStrings("b1", results[3].tool_result.call_id);
+    try h.finish();
+}
+
+/// A read, an edit, a script and a read: the writes run first, the script alone, the reads last.
+const MIXED_CALLS = [_][2][]const u8{
+    .{ "r1", "read" }, .{ "e1", "edit" }, .{ "c1", "codemode" }, .{ "r2", "read" },
+};
+
+/// A recorded chat stream whose answer makes `calls` (id, name), each with "{}".
+fn record_calls(record: *std.ArrayList(u8), calls: []const [2][]const u8) !void {
+    const call = "{{\"index\":{d},\"id\":\"{s}\",\"type\":\"function\",\"function\":" ++
+        "{{\"name\":\"{s}\",\"arguments\":\"{{}}\"}}}}";
+    try record.appendSlice(testing.allocator, "data: {\"choices\":[{\"index\":0,\"delta\":" ++
+        "{\"role\":\"assistant\",\"tool_calls\":[");
+    for (calls, 0..) |pair, index| {
+        if (index > 0) try record.append(testing.allocator, ',');
+        try record.print(testing.allocator, call, .{ index, pair[0], pair[1] });
+    }
+    try record.appendSlice(testing.allocator, "]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n");
+}
+
+test "agent core: a mixed answer publishes and keeps its results in answer order" {
+    const calls = MIXED_CALLS;
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record_calls(&record, &calls);
+    const replies = [_]fake.Reply{
+        .{ .recorded = record.items },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    // The edit runs first, the script alone after it, the reads last; each call runs once.
+    try testing.expectEqualStrings("edit codemode read read ", t.runs.items);
+    // One item per call: asked, started and ended, each phase in answer order.
+    const written = out.written();
+    errdefer std.debug.print("output:\n{s}\n", .{written});
+    try testing.expect(std.mem.startsWith(u8, written, "asked read {}\nasked edit {}\n" ++
+        "asked codemode {}\nasked read {}\ntool read {}\ntool edit {}\ntool codemode {}\n" ++
+        "tool read {}\nresult ran {}\nresult ran {}\nresult ran {}\nresult ran {}"));
+    try testing.expect(std.mem.endsWith(u8, written, "\nstart\ndelta ok\nend ok\ndone\n"));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, written, "\nresult "));
+    // The history keeps one result per call in answer order, the text the runner showed.
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqual(calls.len, results.len);
+    for (results, calls) |block, pair| {
+        try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
+        const text = block.tool_result.parts[0].text;
+        try testing.expect(std.mem.find(u8, written, text) != null);
+    }
+    try h.finish();
+}
+
+test "agent core: a cancel in a mixed answer keeps one result per call in answer order" {
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record_calls(&record, &MIXED_CALLS);
+    const replies = [_]fake.Reply{.{ .recorded = record.items }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true, .block = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    var waited: u32 = 0;
+    while (!t.started.load(.acquire) and waited < 5000) : (waited += 1)
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    try testing.expect(t.started.load(.acquire));
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+    // The edit runs first and ends interrupted; the script and the reads never start.
+    const messages = h.native.history.items();
+    try testing.expectEqual(@as(usize, 3), messages.len);
+    const results = messages[2].blocks;
+    try testing.expectEqual(MIXED_CALLS.len, results.len);
+    const texts = [_][]const u8{
+        History.NOT_STARTED, tools_module.INTERRUPTED, History.NOT_STARTED, History.NOT_STARTED,
+    };
+    for (results, MIXED_CALLS, texts) |block, pair, text| {
+        try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
+        try testing.expectEqualStrings(text, block.tool_result.parts[0].text);
+        try testing.expect(block.tool_result.is_error);
+    }
     try h.finish();
 }
 
@@ -1160,13 +1268,141 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, true);
     try testing.expectEqualStrings(
-        "tool bash {\"command\":\"ls\"}\nresult Blocked: no shell (error)\nstart\ndelta a\nend " ++
-            "a\ndone\n" ++
-            "tool bash {\"command\":\"ls\"}\napproval run bash?\nresult ran {\"command\":\"ls\"}" ++
-            "\nstart\ndelta b\nend b\ndone\n",
+        "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult Blocked: no " ++
+            "shell\n" ++ NO_CHANGE_GUIDE ++ " (error)\nstart\ndelta a\nend a\ndone\n" ++
+            "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\n" ++
+            "approval run bash?\n" ++
+            "result ran {\"command\":\"ls\"}\nstart\ndelta b\nend b\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
+    try h.finish();
+}
+
+test "agent core: a denied ask gives the gate's mode or rule text, else the default text" {
+    const Gate = struct {
+        refused: ?[]const u8,
+        fn check(context: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const refused = gate.refused orelse
+                return .{ .ask = .{ .call_id = call.id, .what = "ls" } };
+            return .{ .ask = .{ .call_id = call.id, .what = "ls", .refused = refused } };
+        }
+    };
+    const mode_text = "Blocked by ymir's ask mode (the user did not allow it).";
+    const rule_text = "Blocked: the user did not allow it (the project policy rule " ++
+        "\"ask exec ls\").";
+    // The script's tool call comes only before any tool result: the later ones are recorded.
+    const bash_ls = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+        "\"tool_calls\":[{\"index\":0,\"id\":\"c9\",\"type\":\"function\",\"function\":{\"name" ++
+        "\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]},\"finish_reason\":null" ++
+        "}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\nda" ++
+        "ta: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "a" } },
+        .{ .recorded = bash_ls },
+        .{ .script = .{ .text = "b" } },
+        .{ .recorded = bash_ls },
+        .{ .script = .{ .text = "c" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{ .refused = mode_text };
+    h.native.gate = .{ .context = &gate, .check_fn = Gate.check };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    for ([_]?[]const u8{ mode_text, rule_text, null }, [_][]const u8{ "one", "two", "three" }) |
+        refused,
+        prompt_text,
+    | {
+        gate.refused = refused;
+        try h.native.agent().prompt(.{ .text = prompt_text });
+        try pull(&h.native, &out, false);
+    }
+    const asked = "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\napproval ls\n";
+    try testing.expectEqualStrings(
+        asked ++ "result " ++ mode_text ++ "\n" ++ NO_CHANGE_GUIDE ++
+            " (error)\nstart\ndelta a\nend a\ndone\n" ++
+            asked ++ "result " ++ rule_text ++ " (error)\nstart\ndelta b\nend b\ndone\n" ++
+            asked ++ "result the user denied it (error)\nstart\ndelta c\nend c\ndone\n",
+        out.written(),
+    );
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
+test "agent core: a worker's batch posts every ask before it waits for any; the calls run after" {
+    const Gate = struct {
+        log: std.ArrayList(u8) = .empty,
+        runs: *const std.ArrayList(u8),
+        const Pending = struct { id: []const u8 };
+        fn check(_: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            return .{ .deny = "Blocked: the batch posts" };
+        }
+        fn post(context: ?*anyopaque, arena: std.mem.Allocator, call: seam.ToolCall) seam.Posted {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const id = arena.create(Pending) catch return .{ .result = .{ .deny = "memory" } };
+            id.id = arena.dupe(u8, call.id) catch return .{ .result = .{ .deny = "memory" } };
+            gate.log.print(testing.allocator, "post {s}\n", .{call.id}) catch
+                return .{ .result = .{ .deny = "memory" } };
+            return .{ .pending = id };
+        }
+        fn settle(
+            context: ?*anyopaque,
+            _: std.mem.Allocator,
+            pending: *anyopaque,
+        ) seam.GateResult {
+            const gate: *@This() = @ptrCast(@alignCast(context.?));
+            const id: *const Pending = @ptrCast(@alignCast(pending));
+            gate.log.print(
+                testing.allocator,
+                "settle {s} after {d} runs\n",
+                .{ id.id, gate.runs.items.len },
+            ) catch return .{ .deny = "memory" };
+            return .allow;
+        }
+    };
+    const record = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"," ++
+        "\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":" ++
+        "{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make a\\\"}\"}}," ++
+        "{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":" ++
+        "{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make b\\\"}\"}}]}," ++
+        "\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .recorded = record },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    var gate: Gate = .{ .runs = &t.runs };
+    defer gate.log.deinit(testing.allocator);
+    h.native.gate = .{
+        .context = &gate,
+        .check_fn = Gate.check,
+        .post_fn = Gate.post,
+        .settle_fn = Gate.settle,
+    };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings(
+        "post c1\npost c2\nsettle c1 after 0 runs\nsettle c2 after 0 runs\n",
+        gate.log.items,
+    );
+    try testing.expectEqualStrings("bash bash ", t.runs.items);
     try h.finish();
 }
 
@@ -1226,7 +1462,7 @@ test "agent core: a direct special tool meets the gate; a refused one never runs
     try h.finish();
 }
 
-test "agent core: an answer to another call id leaves the ask open" {
+test "agent core: approval rejects stale nonces even with the same call id" {
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
             return .{ .ask = .{ .call_id = call.id, .what = "run bash?" } };
@@ -1247,6 +1483,7 @@ test "agent core: an answer to another call id leaves the ask open" {
     try agent.prompt(.{ .text = "one" });
     var call_id: [64]u8 = undefined;
     var call_id_len: usize = 0;
+    var nonce: seam.ApprovalNonce = .none;
     var waited: u32 = 0;
     while (call_id_len == 0) : (waited += 1) {
         if (waited >= 10_000) return error.Timeout;
@@ -1255,20 +1492,23 @@ test "agent core: an answer to another call id leaves the ask open" {
             .approval => |approval| {
                 call_id_len = approval.call_id.len;
                 @memcpy(call_id[0..call_id_len], approval.call_id);
+                nonce = approval.nonce;
             },
             else => try testing.io.sleep(.fromMilliseconds(1), .awake),
         }
     }
-    agent.answer("not-this-call", true);
+    try testing.expect(nonce != .none);
+    agent.answer(.{ .call_id = "not-this-call", .nonce = nonce }, true);
+    agent.answer(.{ .call_id = call_id[0..call_id_len] }, true);
     try testing.io.sleep(.fromMilliseconds(50), .awake);
     try testing.expectEqual(@as(?seam.Output, .pending), agent.next());
     try testing.expectEqualStrings("", t.runs.items);
-    agent.answer(call_id[0..call_id_len], true);
+    agent.answer(.{ .call_id = call_id[0..call_id_len], .nonce = nonce }, true);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "result ran {\"command\":\"ls\"}\nstart\ndelta a\nend a\ndone\n",
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++ "\nstart\ndelta a\nend a\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
@@ -2447,6 +2687,72 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
+test "agent core: streamed codemode guide starts from the first script's tree" {
+    const ShellScript = struct {
+        dir: std.Io.Dir,
+        streamed: bool,
+
+        fn schemas(_: *anyopaque) []const types.ToolSchema {
+            return &TestTools.SCHEMAS_CODEMODE;
+        }
+
+        fn run(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: tools_module.Call,
+            _: *const std.atomic.Value(bool),
+        ) tools_module.Result {
+            const script: *@This() = @ptrCast(@alignCast(context));
+            script.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "an effect" }) catch
+                return .{ .text = "could not write new.txt", .is_error = true };
+            return .{ .text = "shell result", .streamed = script.streamed };
+        }
+    };
+    for ([_]bool{ true, false }) |streamed| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+        defer testing.allocator.free(root);
+        // The parent checkout ignores the test folder. Track changes in its own tree.
+        const git = std.process.run(testing.allocator, testing.io, .{
+            .argv = &.{ "git", "-C", root, "init", "-q" },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+        }) catch return error.SkipZigTest;
+        defer testing.allocator.free(git.stdout);
+        defer testing.allocator.free(git.stderr);
+        try testing.expect(git.term.success());
+        var h: Harness = undefined;
+        try h.start(&.{
+            .{ .recorded = one_call("c1", "codemode", "{\\\"code\\\":\\\"shell\\\"}") },
+            .{ .script = .{ .text = "done" } },
+        }, false);
+        defer h.close();
+        h.native.config.parts.cwd = root;
+        var script: ShellScript = .{ .dir = tmp.dir, .streamed = streamed };
+        h.native.tools = .{ .context = &script, .vtable = &.{
+            .schemas = ShellScript.schemas,
+            .lane = TestTools.lane,
+            .run = ShellScript.run,
+        } };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "run a script" });
+        try pull(&h.native, &out, null);
+        try h.finish();
+        try testing.expectEqual(2, h.server.bodies.items.len);
+        const body = h.server.bodies.items[1];
+        const guide = if (streamed)
+            "[ymir guide] No change yet. Next: the remaining reads in one call."
+        else
+            "[ymir guide] Changed since the last verification: files a command changed.";
+        try testing.expect(std.mem.find(u8, body, "shell result") != null);
+        if (std.mem.find(u8, body, guide) == null) {
+            std.debug.print("streamed={}: expected {s} in {s}\n", .{ streamed, guide, body });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 /// A script catalog with no tools: a codemode run under it calls only helpers.
 const EmptyCatalog = struct {
     const Catalog = @import("../codemode/catalog.zig");
@@ -2458,7 +2764,7 @@ const EmptyCatalog = struct {
         _: *anyopaque,
         _: []const u8,
         _: []const u8,
-        _: bool,
+        _: Catalog.StartOptions,
         _: *const std.atomic.Value(bool),
     ) Catalog.StartError!Catalog.CallId {
         return error.UnknownTool;
@@ -2631,7 +2937,7 @@ const StreamProof = struct {
         context: *anyopaque,
         _: []const u8,
         _: []const u8,
-        _: bool,
+        _: Catalog.StartOptions,
         _: *const std.atomic.Value(bool),
     ) Catalog.StartError!Catalog.CallId {
         const proof: *StreamProof = @ptrCast(@alignCast(context));
@@ -4436,15 +4742,15 @@ test "agent core: context/compact during approval folds before the next request"
     h.native.gate = .{ .context = null, .check_fn = Gate.check };
     const agent = h.native.agent();
     try agent.prompt(.{ .text = "Ship it." });
-    const call_id = wait: for (0..10_000) |_| {
+    const approval = wait: for (0..10_000) |_| {
         const output = agent.next() orelse return error.TestUnexpectedResult;
-        if (output == .approval) break :wait output.approval.call_id;
+        if (output == .approval) break :wait output.approval;
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     } else return error.Timeout;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     try testing.expectEqual(.none, try agent.compact(memory.allocator()));
-    agent.answer(call_id, true);
+    agent.answer(.{ .call_id = approval.call_id, .nonce = approval.nonce }, true);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try pull(&h.native, &out, null);
@@ -5078,6 +5384,65 @@ fn saved_prompt_after_restart(comptime mode: @import("../wire/protocol.zig").Tur
     try testing.expectEqual(2, reopened.turns);
 }
 
+test "runner restart delivers a saved worker completion once to the parent provider" {
+    const worker_db = @import("../workers/db.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var h: Harness = undefined;
+    try h.start(&.{.{ .script = .{ .text = "received" } }}, false);
+    defer h.close();
+    var before = seam.FakeAgent.init(gpa);
+    defer before.deinit();
+    var options: Runner.Options = .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = before.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    };
+    const parent = "sup:s_test";
+    const notice = "[ymir_worker completed] **worker** (runId `yw_saved`, exit 0)";
+    {
+        var runner = try Runner.open(gpa, io, &out.writer, options);
+        defer runner.close();
+        _ = try worker_db.mail_send(runner.project_db, .{
+            .sender = worker_db.SENDER_YMIR,
+            .recipient = parent,
+            .text = notice,
+        }, h.clock.clock().wall_ms());
+        try testing.expectEqual(1, try worker_db.mail_unread(runner.project_db, parent));
+    }
+    options.agent = h.native.agent();
+    var runner = try Runner.open(gpa, io, &out.writer, options);
+    defer runner.close();
+    try runner.mail_watch();
+    try testing.expect(runner.busy());
+    for (0..10_000) |_| {
+        if (runner.waits_for_agent()) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            runner.agent_woke();
+        }
+        if (!runner.wants_step()) break;
+        try runner.step();
+    }
+    try testing.expect(!runner.busy());
+    try testing.expectEqual(0, try worker_db.mail_unread(runner.project_db, parent));
+    h.clock.advance_ns(std.time.ns_per_s);
+    try runner.mail_watch();
+    try testing.expect(!runner.busy());
+    try h.finish();
+    try testing.expectEqual(1, h.server.bodies.items.len);
+    try testing.expectEqual(1, std.mem.count(u8, h.server.bodies.items[0], notice));
+}
+
 /// A log in memory: row `n` is `rows[n - 1]`.
 const MemoryLog = struct {
     rows: std.ArrayList([]u8) = .empty,
@@ -5364,8 +5729,8 @@ test "fold parity: a separately stored skill event starts the kept span" {
 const ANTHROPIC_CACHE = ",\"cache_control\":{\"type\":\"ephemeral\"}";
 
 fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: []const u8) !void {
-    // These bytes use the reference's system, message and breakpoint layout. The native
-    // agent adds its checkpoint and rewind tools; the subscription gives them wire names.
+    // Check the reference system, message and breakpoint layout. This fixture has no
+    // tool schemas; checkpoint and rewind are not advertised as direct model tools.
     const gpa = testing.allocator;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -5375,14 +5740,7 @@ fn expect_anthropic_fold_body(actual: []const u8, subscription: bool, messages: 
         "{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"},",
     );
     try writer.writeAll("{\"type\":\"text\",\"text\":\"System.\"" ++ ANTHROPIC_CACHE ++ "}," ++
-        "{\"type\":\"text\",\"text\":\"\\n\\nWorking directory: /p\\nDate: 2026-11-21\\n\"}],\"tools\":[");
-    for (rewind.SCHEMAS, 0..) |tool, index| {
-        if (index != 0) try writer.writeByte(',');
-        try writer.print("{{\"name\":\"{s}{s}\",\"description\":\"{s}\",\"input_schema\":{s}}}", .{
-            if (subscription) "mcp__ymir__" else "", tool.name, tool.description, tool.schema,
-        });
-    }
-    try writer.writeAll("],\"messages\":[");
+        "{\"type\":\"text\",\"text\":\"\\n\\nWorking directory: /p\\nDate: 2026-11-21\\n\"}],\"messages\":[");
     try writer.writeAll(messages);
     try writer.writeAll("]}");
     try testing.expectEqualStrings(out.written(), actual);
@@ -5407,7 +5765,12 @@ test "fold parity: native Anthropic keeps its cache breakpoint after a fold and 
         "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Later.\"";
     const after = try std.mem.concat(arena, u8, &.{ folded, next, ANTHROPIC_CACHE, "}]}" });
     const reopened = try std.mem.concat(arena, u8, &.{ folded, next, "}]}", later, ANTHROPIC_CACHE, "}]}" });
-    for ([_][]const u8{ "claude-subscription", "anthropic" }) |provider| {
+    const descriptors = @import("../providers/descriptor.zig");
+    const routes = [_]*const descriptors.Descriptor{
+        &descriptors.test_claude_subscription,
+        descriptors.find("anthropic").?,
+    };
+    for (routes) |descriptor| {
         var log: MemoryLog = .{};
         defer log.deinit();
         for ([_]bool{ false, true }) |reload| {
@@ -5417,7 +5780,7 @@ test "fold parity: native Anthropic keeps its cache breakpoint after a fold and 
             var h: Harness = undefined;
             try h.start(replies[0..if (reload) @as(usize, 1) else 3], false);
             defer h.close();
-            h.descriptor = @import("../providers/descriptor.zig").find(provider).?.*;
+            h.descriptor = descriptor.*;
             h.descriptor.base_url = h.server.url(&h.url_buffer);
             h.descriptor.flags.keepwarm = false;
             h.native.config.head = "System.";

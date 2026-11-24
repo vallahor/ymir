@@ -183,6 +183,8 @@ waiting_approval: bool = false,
 /// The id of the call whose ask waits (empty: none), owned by `gpa`: only an answer to
 /// this call lets the turn go on.
 waiting_call: []u8 = &.{},
+/// Increases for each approval wait. It is not reset between turns.
+approval_nonce: seam.ApprovalNonce = .none,
 // Owned by the runner's thread.
 current: ?Item = null,
 /// The runner's view: a turn runs until `done` or `failure` was pulled, or an abort.
@@ -197,7 +199,7 @@ abort_call: transport.Abort = .{},
 answer_event: std.Io.Event = .unset,
 /// Set when the runner asks for output after the message boundary.
 boundary_event: std.Io.Event = .unset,
-answer_allow: bool = false,
+answer_allow: ?bool = null,
 
 /// The most model requests of one turn.
 pub const STEPS_MAX: u32 = 256;
@@ -358,6 +360,7 @@ const Item = struct {
     e: []u8 = &.{},
     flag: bool = false,
     audit: i64 = 0,
+    approval_nonce: seam.ApprovalNonce = .none,
     tokens_after: i64 = 0,
     retry: union { start: types.Retry, end: types.RetryEnd } = undefined,
     user_input: ?OwnedInput = null,
@@ -428,6 +431,7 @@ const Item = struct {
                 .policy = item.d,
                 .asked = item.e,
                 .audit_id = item.audit,
+                .nonce = item.approval_nonce,
             } },
             .failure => .{ .failure = .{ .text = item.a, .provider_end = item.provider_end } },
             .done => .done,
@@ -853,14 +857,15 @@ fn vt_next(context: *anyopaque) ?seam.Output {
     return native.current.?.output();
 }
 
-fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+fn vt_answer(context: *anyopaque, key: seam.ApprovalKey, allow: bool) void {
     const native = from(context);
     native.lock();
-    const waits = native.waiting_approval and std.mem.eql(u8, native.waiting_call, call_id);
-    if (waits) native.answer_allow = allow;
-    native.unlock();
-    // An answer to another call (a stale or a wrong one) changes nothing.
-    if (waits) native.answer_event.set(native.io);
+    defer native.unlock();
+    if (!native.waiting_approval or native.answer_allow != null) return;
+    if (key.nonce != native.approval_nonce) return;
+    if (!std.mem.eql(u8, native.waiting_call, key.call_id)) return;
+    native.answer_allow = allow;
+    native.answer_event.set(native.io);
 }
 
 fn vt_stats(context: *anyopaque) seam.Stats {
@@ -2555,6 +2560,9 @@ const Slot = struct {
     allowed: bool = false,
     /// The gate refused the call: for the guide it ran nothing.
     refused: bool = false,
+    /// A worker's ask that the gate posted; the batch waits for its answer after every
+    /// call met the gate. Null: none.
+    pending: ?*anyopaque = null,
     /// What `check_args` decided about the call's arguments; "" when nothing.
     args_note: []const u8 = "",
     /// The first call of its answer. Once admitted, its arguments go whole to the tool's
@@ -2575,6 +2583,8 @@ fn run_batch(native: *Native) TurnError!bool {
     var count_calls: usize = 0;
     const had_stream = native.stream_ready;
     var saved_results = false;
+    // The calls whose start the runner has: an orphaned streamed result still shows its end.
+    var shown_calls: usize = 0;
     defer {
         if (native.stream_ready) {
             assert(count_calls > 0);
@@ -2587,9 +2597,12 @@ fn run_batch(native: *Native) TurnError!bool {
         }
         if (had_stream and !saved_results and count_calls > 0) {
             const slot = &slots[0];
-            if (slot.result.streamed) keep_stream_result(native, slot, slot.arena.allocator()) catch |err| {
-                std.log.warn("agent: the streamed result was not kept: {t}", .{err});
-            };
+            if (slot.result.streamed) {
+                keep_stream_result(native, slot, slot.arena.allocator()) catch |err| {
+                    std.log.warn("agent: the streamed result was not kept: {t}", .{err});
+                };
+                native.publish_orphan(slot, shown_calls > 0);
+            }
         }
         native.stream_answer_ms = null;
         for (slots[0..count_calls]) |*slot| slot.arena.deinit();
@@ -2621,12 +2634,32 @@ fn run_batch(native: *Native) TurnError!bool {
         slot.args_note = args.note;
     }
     native.config.secrets_refresh.run();
-    // A call of a batch waits for the calls before it: each shows as asked before any runs.
-    if (count_calls > 1) {
-        for (slots[0..count_calls]) |*slot| try native.push_tool_start(slot, true);
+    // A streamed script runs already: it shows as running. Each other call shows as asked,
+    // in call order, until the batch starts it.
+    const streamed_first = native.stream_ready;
+    if (streamed_first) {
+        try native.push_tool_start(&slots[0], false);
+        slots[0].allowed = true;
+        shown_calls = 1;
+    }
+    for (slots[shown_calls..count_calls]) |*slot| try native.push_tool_start(slot, true);
+    // Each call starts and meets the gate in call order before any call runs.
+    for (slots[shown_calls..count_calls]) |*slot| {
+        try native.push_tool_start(slot, false);
+        shown_calls += 1;
+        if (!native.stopped()) slot.allowed = try native.admit(slot);
+    }
+    // A worker's asks are all posted: each waits for its answer, in call order. A stop ends
+    // each wait at once and closes its row.
+    for (slots[0..count_calls]) |*slot| {
+        const pending = slot.pending orelse continue;
+        slot.pending = null;
+        const arena = slot.arena.allocator();
+        slot.allowed = try native.admit_result(slot, native.gate.settle(arena, pending));
     }
     // The tree before the batch: a change no edit explains shows after it.
-    if (!native.stream_ready) try native.guide.begin(native.io, native.config.parts.cwd);
+    const first_batch = native.guide.print == null;
+    try native.guide.begin(native.io, native.config.parts.cwd);
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
     for (plan.items()) |step| {
@@ -2648,6 +2681,12 @@ fn run_batch(native: *Native) TurnError!bool {
                 native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
                 native.stream_ready = false;
                 try ran;
+                if (first_batch and order[0] == 0 and slots[0].result.streamed) {
+                    // The first streamed script belongs to the answer. Its tree is the
+                    // batch baseline, but its explicit edits still count from its call rows.
+                    native.guide.print = null;
+                    try native.guide.begin(native.io, native.config.parts.cwd);
+                }
             },
             .reads => try native.run_reads(slots[0..count_calls], order),
         }
@@ -2665,6 +2704,8 @@ fn run_batch(native: *Native) TurnError!bool {
             .text = made.text,
             .failed = made.failed,
             .refused = made.refused,
+            .structured = made.structured,
+            .created_plan = made.created_plan,
         };
         guide_calls[index] = .{
             .name = slot.call.name,
@@ -2744,6 +2785,10 @@ fn run_batch(native: *Native) TurnError!bool {
             .script_calls = @intCast(slot.result.nested.len),
             .file_calls = try script_file_calls(arena, slot.result.nested, native.config.secrets),
         } };
+    }
+    // The ends go in call order with the text the model gets, after every call of the batch.
+    for (slots[0..count_calls], blocks) |*slot, block| {
+        try native.push_tool_end(slot, block.tool_result.parts[0].text);
     }
     try native.history.append(.{ .role = .user, .blocks = blocks });
     saved_results = true;
@@ -3074,8 +3119,8 @@ fn result_notes(
     );
 }
 
-/// The gate's answer for one call; an ask waits for the user. False: the call does not run
-/// and its result says why.
+/// The gate's check of one call; a worker's ask is posted (`slot.pending`) and the batch waits
+/// for it later. False: the call does not run yet and its result says why.
 fn admit(native: *Native, slot: *Slot) TurnError!bool {
     const arena = slot.arena.allocator();
     if (native.sent_tools_mode == .codemode and !std.mem.eql(u8, slot.call.name, CODEMODE_NAME)) {
@@ -3086,12 +3131,25 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
         slot.refused = true;
         return false;
     }
-    switch (native.gate.check(.{
+    switch (native.gate.post(arena, .{
         .id = slot.call.id,
         .name = slot.route_name orelse slot.call.name,
         .args = slot.call.args_json,
         .stop = &native.stop,
     })) {
+        .result => |result| return native.admit_result(slot, result),
+        .pending => |pending| {
+            slot.pending = pending;
+            return false;
+        },
+    }
+}
+
+/// The gate's answer for one call: an ask waits for the user. False: the call does not
+/// run and its result says why.
+fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError!bool {
+    const arena = slot.arena.allocator();
+    switch (result) {
         .allow => return true,
         .deny => |why| {
             slot.result = .{ .text = try arena.dupe(u8, why), .is_error = true };
@@ -3099,54 +3157,82 @@ fn admit(native: *Native, slot: *Slot) TurnError!bool {
             return false;
         },
         .ask => |approval| {
-            const waiting_call = try native.gpa.dupe(u8, slot.call.id);
-            native.answer_event.reset();
-            native.lock();
-            native.waiting_approval = true;
-            native.waiting_call = waiting_call;
-            native.unlock();
-            defer {
-                native.lock();
-                native.waiting_approval = false;
-                native.gpa.free(native.waiting_call);
-                native.waiting_call = &.{};
-                native.unlock();
-            }
-            var item = try Item.copy(
-                native.gpa,
-                .approval,
-                &.{
-                    approval.call_id,
-                    approval.what,
-                    approval.tool,
-                    approval.policy,
-                    approval.asked,
-                },
-            );
-            item.audit = approval.audit_id;
-            try native.push(item);
-            native.wake.call();
-            native.answer_event.waitUncancelable(native.io);
+            // The gate's texts last only until its next check: keep the refusal.
+            const refused = try arena.dupe(u8, approval.refused);
+            if (try native.wait_approval(approval)) return true;
             if (native.stopped()) return false;
-            if (native.answer_allow) return true;
-            slot.result = .{ .text = seam.FakeAgent.USER_DENIED, .is_error = true };
+            slot.result = .{ .text = refused, .is_error = true };
             slot.refused = true;
             return false;
         },
     }
 }
 
+fn wait_approval(
+    native: *Native,
+    approval: seam.Approval,
+) error{ OutOfMemory, QueueFull }!bool {
+    const waiting_call = try native.gpa.dupe(u8, approval.call_id);
+    native.lock();
+    assert(!native.waiting_approval);
+    native.answer_event.reset();
+    native.answer_allow = null;
+    const nonce: seam.ApprovalNonce = @fromBackingInt(@backingInt(native.approval_nonce) + 1);
+    native.approval_nonce = nonce;
+    native.waiting_approval = true;
+    native.waiting_call = waiting_call;
+    native.unlock();
+    defer {
+        native.lock();
+        native.waiting_approval = false;
+        native.gpa.free(native.waiting_call);
+        native.waiting_call = &.{};
+        native.unlock();
+    }
+    // A stop may have set the event before it was reset above.
+    if (native.stopped()) return false;
+    var item = try Item.copy(native.gpa, .approval, &.{
+        approval.call_id,
+        approval.what,
+        approval.tool,
+        approval.policy,
+        approval.asked,
+    });
+    item.audit = approval.audit_id;
+    item.approval_nonce = nonce;
+    try native.push(item);
+    native.wake.call();
+    native.answer_event.waitUncancelable(native.io);
+    if (native.stopped()) return false;
+    native.lock();
+    defer native.unlock();
+    return native.answer_allow orelse false;
+}
+
+fn nested_approval(
+    context: *anyopaque,
+    approval: seam.Approval,
+) Allocator.Error!seam.ApprovalWait.Outcome {
+    const native = from(context);
+    const allowed = native.wait_approval(approval) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.QueueFull => return .unavailable,
+    };
+    if (native.stopped()) return .stopped;
+    return if (allowed) .allow else .deny;
+}
+
+/// Runs one admitted call; its start and its end show with the batch.
 fn run_one(native: *Native, slot: *Slot) TurnError!void {
     const streamed = slot.first and native.stream_ready;
     if (native.stopped() and !streamed) return;
-    const shown = native.push_tool_start(slot, false);
-    if (!streamed) try shown;
-    if (streamed or try native.admit(slot)) {
+    if (slot.allowed) {
         var call = slot.call;
         call.name = slot.route_name orelse call.name;
         call.steered = &native.steered;
         var script_calls: ScriptCalls = .{ .native = native, .parent = call.id };
         call.observer = script_calls.observer();
+        call.approval = .{ .context = native, .wait = nested_approval };
         if (slot.first and !streamed and native.config.descriptor.wire != .custom and
             std.mem.eql(u8, call.name, CODEMODE_NAME))
         {
@@ -3155,21 +3241,15 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
                 .name = call.name,
                 .args_json = call.args_json,
                 .rewind = native.rewind_tools(),
+                .approval = call.approval,
             });
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
     }
-    try shown;
-    try native.push_tool_end(slot);
 }
 
 fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void {
-    for (order) |index| {
-        if (native.stopped()) break;
-        try native.push_tool_start(&slots[index], false);
-        slots[index].allowed = try native.admit(&slots[index]);
-    }
     // One task per read; each writes only its own slot. With no free thread the Io runs the
     // read here.
     var group: std.Io.Group = .init;
@@ -3187,14 +3267,6 @@ fn run_reads(native: *Native, slots: []Slot, order: []const u32) TurnError!void 
     group.await(native.io) catch |err| switch (err) {
         error.Canceled => native.io.recancel(),
     };
-    for (order) |index| {
-        const slot = &slots[index];
-        if (slot.allowed or !std.mem.eql(
-            u8,
-            slot.result.text,
-            History.NOT_STARTED,
-        )) try native.push_tool_end(slot);
-    }
 }
 
 fn run_read(native: *Native, slot: *Slot) void {
@@ -3213,6 +3285,21 @@ fn mask(native: *Native, slot: *Slot) error{OutOfMemory}!void {
     slot.result = try mask_result(slot.arena.allocator(), slot.result, native.config.secrets);
 }
 
+/// A streamed result that no batch settles: the runner shows it as the history keeps it.
+/// The output may be the reason the batch failed: a failure here is only logged.
+fn publish_orphan(native: *Native, slot: *Slot, shown: bool) void {
+    native.mask(slot) catch {
+        slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+    };
+    if (!shown) native.push_tool_start(slot, false) catch |err| {
+        std.log.warn("agent: the streamed call did not show: {t}", .{err});
+        return;
+    };
+    native.push_tool_end(slot, slot.result.text) catch |err| {
+        std.log.warn("agent: the streamed result did not show: {t}", .{err});
+    };
+}
+
 /// `pending`: the model asked for the call and it has not started.
 fn push_tool_start(native: *Native, slot: *const Slot, pending: bool) TurnError!void {
     var item = try Item.copy(
@@ -3225,13 +3312,14 @@ fn push_tool_start(native: *Native, slot: *const Slot, pending: bool) TurnError!
     native.wake.call();
 }
 
-fn push_tool_end(native: *Native, slot: *const Slot) TurnError!void {
-    native.run_stats.tool(slot.call.name, slot.result.text.len, slot.result.is_error);
+/// `text`: the result's text as the model gets it.
+fn push_tool_end(native: *Native, slot: *const Slot, text: []const u8) TurnError!void {
+    native.run_stats.tool(slot.call.name, text.len, slot.result.is_error);
     var arena_state: std.heap.ArenaAllocator = .init(native.gpa);
     defer arena_state.deinit();
     const result = &slot.result;
     const nested = try nested_patches(arena_state.allocator(), slot.call.id, result.nested);
-    const texts = [_][]const u8{ slot.call.id, result.text, result.details, nested };
+    const texts = [_][]const u8{ slot.call.id, text, result.details, nested };
     var item = try Item.copy(native.gpa, .tool_end, &texts);
     item.flag = slot.result.is_error;
     try native.push(item);
@@ -3435,10 +3523,11 @@ const Collect = struct {
             .args_json = args,
             .rewind = collect.native.rewind_tools(),
             .steered = &collect.native.steered,
+            .approval = .{ .context = collect.native, .wait = nested_approval },
         };
     }
 
-    fn start_stream(collect: *Collect) error{OutOfMemory}!void {
+    fn start_stream(collect: *Collect) void {
         const native = collect.native;
         if (!collect.stream or native.config.descriptor.wire == .custom) return;
         if (!native.gate.allows_codemode_stream() or native.stopped()) return;
@@ -3449,7 +3538,6 @@ const Collect = struct {
         collect.early = true;
         native.config.secrets_refresh.run();
         native.hooks.vtable.before_writes(native.hooks.context, &.{call});
-        try native.guide.begin(native.io, native.config.parts.cwd);
     }
 
     fn feed_stream(collect: *Collect, bytes: []const u8) error{OutOfMemory}!void {
@@ -3484,7 +3572,7 @@ const Collect = struct {
         collect.cut_result = null;
         try keep_stream_result(native, &slot, collect.arena);
         try native.push_tool_start(&slot, false);
-        try native.push_tool_end(&slot);
+        try native.push_tool_end(&slot, slot.result.text);
         return true;
     }
 
@@ -3503,6 +3591,7 @@ const Collect = struct {
         keep_stream_result(collect.native, &slot, collect.arena) catch |err| {
             std.log.warn("agent: the streamed result was not kept: {t}", .{err});
         };
+        collect.native.publish_orphan(&slot, false);
     }
 
     fn receive(context: *anyopaque, event: types.Event) void {
@@ -3553,7 +3642,7 @@ const Collect = struct {
                     .name = try arena.dupe(u8, start.name),
                 };
                 collect.call_count += 1;
-                if (collect.call_count == 1) try collect.start_stream();
+                if (collect.call_count == 1) collect.start_stream();
             },
             .tool_args_delta => |delta| {
                 if (collect.early and collect.calls[0].index == delta.index) {

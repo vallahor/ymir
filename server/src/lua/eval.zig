@@ -70,6 +70,8 @@ pub const Frame = struct {
     from_lua: bool,
     /// Called by return f(...): Lua's stack has no frame for the caller.
     tail: bool,
+    /// The native prelude callback site; 0 for an ordinary call.
+    prelude_caller_line: u16,
 };
 
 comptime {
@@ -219,6 +221,9 @@ pub const Eval = struct {
     host: host.Host,
     /// The embedder's library state (the script library's), or null.
     lib_ctx: ?*anyopaque = null,
+    /// Errors of the codemode prelude wrappers name their prelude site; off (a script file):
+    /// they name the caller's site, as plain Lua does.
+    prelude_sites: bool = true,
     /// print's line, reused.
     line_buf: std.ArrayList(u8) = .empty,
     /// Bytes and outputs out() sent.
@@ -290,6 +295,18 @@ pub fn str_at_frame(ev: *Eval, i: u32, msg: []const u8) Error!Value {
     return str_fmt(ev, "[string \"codemode\"]:{d}: {s}", .{ line, msg });
 }
 
+/// A string value with the site of a call in the native prelude.
+pub fn str_at_prelude(ev: *Eval, line: u16, msg: []const u8) Error!Value {
+    assert(line > 0);
+    return str_fmt(ev, "[string \"ymir-prelude\"]:{d}: {s}", .{ line, msg });
+}
+
+pub fn prelude_error(ev: *Eval, line: u16, msg: []const u8) Error {
+    if (!ev.prelude_sites) return throw_at_caller(ev, msg);
+    ev.err = try str_at_prelude(ev, line, msg);
+    return error.LuaError;
+}
+
 /// A string value of formatted text (the bytes go to the byte store).
 pub fn str_fmt(ev: *Eval, comptime format: []const u8, args: anytype) Error!Value {
     // Formatted in the arena first: an argument may be a slice of the byte store.
@@ -297,14 +314,16 @@ pub fn str_fmt(ev: *Eval, comptime format: []const u8, args: anytype) Error!Valu
     return value.str_copy(&ev.o, ev.arena, s);
 }
 
+/// The chunk label in a runtime error, including the default for the main script.
+pub fn runtime_chunk(ev: *const Eval) []const u8 {
+    const chunk = chunk_name(ev);
+    return if (chunk.len > 0) chunk else "[string \"codemode\"]";
+}
+
 /// A runtime error at line (the VM's luaG_runerror form). Returns the error to raise.
 pub fn rt_error(ev: *Eval, line: i32, msg: []const u8) Error {
     @branchHint(.cold);
-    const chunk = chunk_name(ev);
-    ev.err = if (chunk.len > 0)
-        try str_fmt(ev, "{s}:{d}: {s}", .{ chunk, line, msg })
-    else
-        try str_fmt(ev, "[string \"codemode\"]:{d}: {s}", .{ line, msg });
+    ev.err = try str_fmt(ev, "{s}:{d}: {s}", .{ runtime_chunk(ev), line, msg });
     return error.LuaError;
 }
 
@@ -402,6 +421,7 @@ const FrameInit = struct {
     site: NodeId = 0,
     from_lua: bool = false,
     tail: bool = false,
+    prelude_caller_line: u16 = 0,
 };
 
 /// A new frame on the running coroutine's stack: its slots are nil, the varargs follow them.
@@ -425,6 +445,7 @@ fn push_frame(ev: *Eval, f: FrameInit, va: []const Value) Error!void {
         .site = f.site,
         .from_lua = f.from_lua,
         .tail = f.tail,
+        .prelude_caller_line = f.prelude_caller_line,
     });
     cs.top = index;
     cs.base = base;
@@ -718,6 +739,16 @@ pub fn call_value(ev: *Eval, fv: Value, args: []const Value) Error![]const Value
 
 /// Every call, Lua function or builtin, adds one level.
 pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Value {
+    return call_function_at_prelude(ev, f, args, 0);
+}
+
+/// The prelude caller site belongs to this call, not to calls the callback makes.
+pub fn call_function_at_prelude(
+    ev: *Eval,
+    f: FuncId,
+    args: []const Value,
+    prelude_line: u16,
+) Error![]const Value {
     const from_lua = ev.lua_call;
     const site = ev.call_site;
     const tail = ev.tail_call;
@@ -756,6 +787,7 @@ pub fn call_function(ev: *Eval, f: FuncId, args: []const Value) Error![]const Va
         .site = site,
         .from_lua = from_lua,
         .tail = tail,
+        .prelude_caller_line = prelude_line,
     }, va);
     defer pop_frame(ev);
     for (params, 0..) |v, i| {

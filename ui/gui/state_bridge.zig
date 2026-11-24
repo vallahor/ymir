@@ -28,6 +28,7 @@ pub fn restore_with_images(
     app.shadows = state.settings.shadows;
     app.reduce_motion = state.settings.reduce_motion;
     app.status_format.restore(state.settings.status_format);
+    app.ui_font = state.settings.ui_font;
     app.code_font = state.settings.code_font;
     const Selection = @TypeOf(app.window_themes.selected.get(.interface));
     if (Selection.parse(state.settings.theme_ui.bytes)) |choice| {
@@ -109,6 +110,7 @@ pub fn capture(
     next.settings.shadows = app.shadows;
     if (app.reduce_motion_changed) next.settings.reduce_motion = app.reduce_motion;
     next.settings.status_format = try arena.dupe(u8, app.status_format.value());
+    next.settings.ui_font = app.ui_font;
     next.settings.code_font = app.code_font;
     var theme_id: [screens.state.THEME_ID_MAX]u8 = undefined;
     const interface = app.window_themes.selected.get(.interface);

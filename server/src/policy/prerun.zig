@@ -2,10 +2,10 @@
 //! a table of literals (strings, numbers, booleans, nested literal tables, folded `..` of
 //! strings, locals bound to a literal) is checked, in loops, branches and functions too: the
 //! parse holds every call node, so the list comes from the parse that runs the script. A deny
-//! (or a worker's ask, which is a deny) refuses the whole script: no half-done effects, and
+//! refuses the whole script: no half-done effects, and
 //! the text names every refused call and each distinct rule once, so one rewrite fixes them
-//! all. An ask does not refuse: the call asks when it runs. A computed argument is checked
-//! when its call runs; the per-call check stays as the backstop.
+//! all. An ask does not refuse, in a worker too: the call asks when it runs. A computed
+//! argument is checked when its call runs; the per-call check stays as the backstop.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -14,6 +14,9 @@ const Ast = ast_module.Ast;
 const codec = @import("../wire/codec.zig");
 const check_module = @import("check.zig");
 const audit = @import("audit.zig");
+const action = @import("action.zig");
+const section = @import("section.zig");
+const Document = @import("../wire/document.zig");
 const Policy = check_module.Policy;
 
 pub const Error = std.mem.Allocator.Error;
@@ -59,10 +62,11 @@ pub fn literal_calls_from(
         if (args.len != 1) continue;
         if (ast.nodes.items(.kind)[args[0]] != .table) continue;
         var json: std.Io.Writer.Allocating = .init(arena);
-        const literal = write_literal(ast, &json.writer, args[0], 0) catch |err| switch (err) {
-            error.LiteralDepthLimit => continue,
-            error.WriteFailed => return error.OutOfMemory,
-        };
+        const literal = write_literal(ast, arena, &json.writer, args[0], 0) catch |err|
+            switch (err) {
+                error.LiteralDepthLimit => continue,
+                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+            };
         if (!literal) continue;
         try out.append(arena, .{
             .name = callee.name,
@@ -92,10 +96,16 @@ pub fn callee_name(ast: *const Ast, id: u32) ?Callee {
     }
 }
 
-const LiteralError = std.Io.Writer.Error || error{LiteralDepthLimit};
+const LiteralError = std.Io.Writer.Error || error{ LiteralDepthLimit, OutOfMemory };
 
 /// Writes the literal value at `id` as JSON; false: it is not a literal.
-fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) LiteralError!bool {
+fn write_literal(
+    ast: *const Ast,
+    arena: std.mem.Allocator,
+    w: *std.Io.Writer,
+    id: u32,
+    depth: u32,
+) LiteralError!bool {
     // At most ten frames of scalar and slice locals fit on the normal thread stack.
     if (depth > TABLE_DEPTH_MAX) return error.LiteralDepthLimit;
     const node = ast.full(id);
@@ -115,7 +125,11 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) Litera
             if (variable.flags.assigned or variable.value == 0) return false;
             const value_kind = ast.nodes.items(.kind)[variable.value];
             if (value_kind == .table or value_kind == .local) return false;
-            return write_literal(ast, w, variable.value, depth + 1);
+            return write_literal(ast, arena, w, variable.value, depth + 1);
+        },
+        .binary => {
+            const text = try concat_text(ast, arena, id, depth) orelse return false;
+            try codec.write_string(w, text);
         },
         .table => {
             const values = ast.span_ids(node.list);
@@ -133,7 +147,7 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) Litera
                 try w.writeByte('[');
                 for (values, 0..) |value, i| {
                     if (i > 0) try w.writeByte(',');
-                    if (!try write_literal(ast, w, value, depth + 1)) return false;
+                    if (!try write_literal(ast, arena, w, value, depth + 1)) return false;
                 }
                 try w.writeByte(']');
                 return true;
@@ -146,13 +160,41 @@ fn write_literal(ast: *const Ast, w: *std.Io.Writer, id: u32, depth: u32) Litera
                 if (i > 0) try w.writeByte(',');
                 try codec.write_string(w, ast.str_text(@intCast(key_node.v)));
                 try w.writeByte(':');
-                if (!try write_literal(ast, w, value, depth + 1)) return false;
+                if (!try write_literal(ast, arena, w, value, depth + 1)) return false;
             }
             try w.writeByte('}');
         },
         else => return false,
     }
     return true;
+}
+
+/// The text of a `..` of strings and of locals bound to one (the parser folds only two
+/// string constants); null: a computed value, checked when its call runs.
+fn concat_text(
+    ast: *const Ast,
+    arena: std.mem.Allocator,
+    id: u32,
+    depth: u32,
+) LiteralError!?[]const u8 {
+    if (depth > TABLE_DEPTH_MAX) return error.LiteralDepthLimit;
+    const node = ast.full(id);
+    switch (node.kind) {
+        .string => return ast.str_text(@intCast(node.v)),
+        .local => {
+            const variable = ast.vars.items[@intCast(node.v)];
+            if (variable.flags.assigned or variable.value == 0) return null;
+            if (ast.nodes.items(.kind)[variable.value] == .local) return null;
+            return concat_text(ast, arena, variable.value, depth + 1);
+        },
+        .binary => {
+            if (node.op != .concat) return null;
+            const left = try concat_text(ast, arena, node.a, depth + 1) orelse return null;
+            const right = try concat_text(ast, arena, node.b, depth + 1) orelse return null;
+            return try std.mem.concat(arena, u8, &.{ left, right });
+        },
+        else => return null,
+    }
 }
 
 /// Helpers that make no policy action of their own; the rest map to a tool.
@@ -189,9 +231,17 @@ pub const Prerun = struct {
     refused: []const Refused = &.{},
 };
 
+/// The session's guide lines: the first refusal by a rule adds one (`section.Guide`).
+pub const Guided = struct {
+    guide: *section.Guide,
+    worker: bool,
+    on: bool,
+};
+
 /// Checks every literal call. `call_id` is the script's call: each refused call's audit row
-/// carries it. The text names each refused call, then every rule that refuses an action of
-/// them once: each deny rule of a call's chain, and in a worker each ask rule too.
+/// carries it. The text names each refused call, then for each call its deny's text and the
+/// rest of its chain: each other deny rule and each asked action. A rule that an earlier
+/// call named is not named again. `guided`: the guide line after a rule's first refusal.
 pub fn prerun(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -201,6 +251,7 @@ pub fn prerun(
     resolver: check_module.Resolver,
     grants: check_module.Grants,
     call_id: []const u8,
+    guided: ?Guided,
 ) Error!Prerun {
     var refused: std.ArrayList(Refused) = .empty;
     var shown: std.ArrayList(u8) = .empty;
@@ -212,34 +263,24 @@ pub fn prerun(
         // The same entry as the per-call gate: the inline-code refusal comes first.
         const outcome =
             try check_module.check_call(arena, io, policy, call, session, resolver, grants);
-        if (outcome.decision != .deny) continue;
+        // An ask, a worker's too, waits for its answer when the call runs.
+        if (outcome.verdict.decision != .deny) continue;
         try refused.append(arena, .{ .call = call, .outcome = outcome });
         if (refused.items.len <= CALLS_SHOWN) {
             if (refused.items.len > 1) try shown.appendSlice(arena, ", ");
-            const prefix = if (literal.native) "tools." else "";
-            try shown.print(arena, "{s}{s}{{...}} ({s} {s})", .{
-                prefix,                 literal.name,
-                @import("action.zig").kind_word(
-                    outcome.subject.kind,
-                ),
-                outcome.subject.target,
-            });
+            try shown.appendSlice(arena, try call_text(arena, literal, tool));
         }
         if (outcome.verdict.layer == .inline_code) {
             // Its text names what to use instead.
             try name_once(arena, &seen, &rules, outcome.text, outcome.text);
             continue;
         }
-        var named = false;
-        for (outcome.verdicts) |verdict| {
-            const refuses = verdict.decision == .deny or (verdict.decision == .ask and
-                session == .worker);
-            if (!refuses) continue;
-            named = true;
-            try name_rule(arena, &seen, &rules, verdict);
-        }
         // A refusal before any rule (a hard lock, an unknown tool) has no verdicts.
-        if (!named) try name_rule(arena, &seen, &rules, outcome.verdict);
+        if (outcome.verdicts.len == 0) {
+            try name_rule(arena, &seen, &rules, outcome.verdict);
+            continue;
+        }
+        try name_call(arena, &seen, &rules, &outcome, guided);
     }
     const count = refused.items.len;
     if (count == 0) return .{};
@@ -252,6 +293,103 @@ pub fn prerun(
             .{ REFUSED, count, shown.items, rules.items },
         );
     return .{ .text = text, .refused = refused.items };
+}
+
+/// `tools.bash{...} (bash git push)`: the call, then its tool and its command or path.
+fn call_text(arena: std.mem.Allocator, literal: LiteralCall, tool: []const u8) Error![]const u8 {
+    const prefix = if (literal.native) "tools." else "";
+    const what = try argument_text(arena, literal.args);
+    if (what.len == 0) return arena.print("{s}{s}{{...}}", .{ prefix, literal.name });
+    return arena.print("{s}{s}{{...}} ({s} {s})", .{ prefix, literal.name, tool, what });
+}
+
+/// The `command` argument, else the `path` argument, else empty.
+fn argument_text(arena: std.mem.Allocator, args: []const u8) Error![]const u8 {
+    var document = Document.parse(arena, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "",
+    };
+    const root: Document.Index = @fromBackingInt(0);
+    if (document.tag(root) != .object) return "";
+    for ([_][]const u8{ "command", "path" }) |name| {
+        const value = document.find(root, name) orelse continue;
+        if (document.tag(value) != .string) continue;
+        const text = document.string(value);
+        if (text.len > 0) return text;
+    }
+    return "";
+}
+
+/// `layer\x00rule`: one rule of one layer.
+fn rule_key(arena: std.mem.Allocator, verdict: check_module.Verdict) Error![]const u8 {
+    return std.mem.concat(arena, u8, &.{ action.layer_name(verdict.layer), "\x00", verdict.rule });
+}
+
+/// One refused call by the rules: its deny's text unless an earlier call named that rule,
+/// then the rest of its chain; the guide line after a rule's first refusal.
+fn name_call(
+    arena: std.mem.Allocator,
+    seen: *std.ArrayList([]const u8),
+    rules: *std.ArrayList(u8),
+    outcome: *const check_module.Outcome,
+    guided: ?Guided,
+) Error!void {
+    const verdict = outcome.verdict;
+    assert(verdict.decision == .deny);
+    assert(outcome.verdicts.len == outcome.actions.len);
+    const key = try rule_key(arena, verdict);
+    const first = !seen_before(seen.items, key);
+    if (first) {
+        try seen.append(arena, key);
+        try rules.append(arena, ' ');
+        try rules.appendSlice(arena, try check_module.deny_text(arena, verdict));
+    }
+    try chain_rest(arena, seen, rules, outcome);
+    if (!first) return;
+    const session_guide = guided orelse return;
+    // A hard lock and a mode keep their own text, as in the per-call gate.
+    if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode) return;
+    const line = session_guide.guide.line(key, session_guide.worker, session_guide.on) orelse
+        return;
+    try rules.append(arena, '\n');
+    try rules.appendSlice(arena, line);
+}
+
+/// The rest of a refused call's chain: each deny rule no text named yet, then each asked
+/// action. A single action has no rest. A mode's verdict has no rule to name.
+fn chain_rest(
+    arena: std.mem.Allocator,
+    seen: *std.ArrayList([]const u8),
+    rules: *std.ArrayList(u8),
+    outcome: *const check_module.Outcome,
+) Error!void {
+    if (outcome.actions.len < 2) return;
+    assert(outcome.actions.len <= check_module.CALL_ACTIONS_MAX);
+    var asks: std.ArrayList(u8) = .empty;
+    for (outcome.verdicts, outcome.actions) |verdict, item| {
+        if (verdict.layer == .mode) continue;
+        switch (verdict.decision) {
+            .allow => {},
+            .deny => {
+                const key = try rule_key(arena, verdict);
+                if (seen_before(seen.items, key)) continue;
+                try seen.append(arena, key);
+                try rules.append(arena, ' ');
+                try rules.appendSlice(arena, try check_module.deny_text(arena, verdict));
+            },
+            .ask => try asks.print(
+                arena,
+                " The {s} policy also asks before {s} {s} (rule \"{s}\").",
+                .{
+                    action.layer_name(verdict.layer),
+                    action.kind_word(item.kind),
+                    item.target,
+                    verdict.rule,
+                },
+            ),
+        }
+    }
+    try rules.appendSlice(arena, asks.items);
 }
 
 /// Adds the rule's text unless an earlier refused action named the same rule.
@@ -340,26 +478,46 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
         .{ .workspace = "/p" },
     );
     defer policy.deinit();
-    const main = try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1");
+    const main =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1", null);
     try testing.expectEqual(@as(usize, 2), main.refused.len);
     try testing.expect(std.mem.startsWith(u8, main.text, REFUSED));
     try testing.expect(std.mem.find(
         u8,
         main.text,
-        "its 2 refused calls: tools.write{...} (file.write /p/docs/a.md), tools.edit{...}",
+        "its 2 refused calls: tools.write{...} (write docs/a.md), tools.edit{...} (edit docs/b.md)",
     ) != null);
     // One rule, named once.
     const first = std.mem.find(u8, main.text, "docs are generated").?;
     try testing.expect(std.mem.find(u8, main.text[first + 1 ..], "docs are generated") == null);
-    // A worker's ask refuses too.
+    // A worker's ask waits for its answer when the call runs: no pre-run refusal.
     const worker =
-        try prerun(arena.allocator(), testing.io, &policy, calls, .worker, .{}, .{}, "c1");
-    try testing.expectEqual(@as(usize, 3), worker.refused.len);
+        try prerun(arena.allocator(), testing.io, &policy, calls, .worker, .{}, .{}, "c1", null);
+    try testing.expectEqual(@as(usize, 2), worker.refused.len);
     // No deny: the script runs.
     var open = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p" });
     defer open.deinit();
-    const opened = try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, "c1");
+    const opened =
+        try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, "c1", null);
     try testing.expectEqualStrings("", opened.text);
+}
+
+test "policy_prerun: a `..` with a local bound to a string is literal; a computed one is not" {
+    var parser: Parser = undefined;
+    parser.init(testing.allocator);
+    defer parser.deinit();
+    const source =
+        \\local w = "publish"
+        \\tools.bash{command="npm " .. w}
+        \\local v = string.lower("PUBLISH")
+        \\tools.bash{command="npm " .. v}
+    ;
+    try testing.expect(try parser.parse(source, .{}));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const calls = try literal_calls(arena.allocator(), &parser.ast);
+    try testing.expectEqual(1, calls.len);
+    try testing.expectEqualStrings("{\"command\":\"npm publish\"}", calls[0].args);
 }
 
 test "policy_prerun: empty tool arguments are an object; nested lists stay arrays" {
@@ -405,8 +563,17 @@ test "policy_prerun: one audit row per refused call" {
     const calls = try literal_calls(arena.allocator(), &parser.ast);
     var policy = try Policy.load(testing.allocator, &.{}, .{ .home = "/h", .workspace = "/p" });
     defer policy.deinit();
-    const result =
-        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "script-1");
+    const result = try prerun(
+        arena.allocator(),
+        testing.io,
+        &policy,
+        calls,
+        .main,
+        .{},
+        .{},
+        "script-1",
+        null,
+    );
     var db = try @import("../store/sqlite.zig").Db.open(":memory:", .read_write_create);
     defer db.close();
     for (@import("../store/schema.zig").of(.run_session).objects) |object| {
@@ -437,7 +604,8 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
     var policy = try Policy.load(testing.allocator, &.{"{\"rules\":[{\"deny\":\"exec rm *\"}," ++
         "{\"deny\":\"exec chmod *\"},{\"deny\":\"file.write docs/**\"}]}"}, .{ .workspace = "/p" });
     defer policy.deinit();
-    const result = try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1");
+    const result =
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1", null);
     try testing.expectEqual(@as(usize, 3), result.refused.len);
     try testing.expect(std.mem.find(
         u8,
@@ -447,7 +615,7 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
     try testing.expect(std.mem.find(
         u8,
         result.text,
-        "tools.write{...} (file.write /p/docs/a.md)",
+        "tools.write{...} (write docs/a.md)",
     ) != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny exec chmod *\"") != null);
     try testing.expect(std.mem.find(u8, result.text, "rule \"deny file.write docs/**\"") != null);

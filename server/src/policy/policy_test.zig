@@ -80,6 +80,133 @@ test "policy_decide_layers: inside a layer deny beats ask beats allow, then the 
     );
 }
 
+fn expect_verdict(
+    decision: policy_module.Decision,
+    layer_name: []const u8,
+    rule: []const u8,
+    verdict: policy_module.Verdict,
+) !void {
+    try testing.expectEqual(decision, verdict.decision);
+    try testing.expectEqualStrings(layer_name, policy_module.action.layer_name(verdict.layer));
+    try testing.expectEqualStrings(rule, verdict.rule);
+}
+
+test "policy_decide_layers: the reference layer pairs, one layer's order, the call's actions" {
+    const global_ask = "{\"rules\":[{\"ask\":\"exec git push *\"}]}";
+    const global_deny = "{\"rules\":[{\"deny\":\"exec git *\"}]}";
+    const local_allow = "{\"rules\":[{\"allow\":\"exec git push *\"}]}";
+    const session_ask = "{\"rules\":[{\"ask\":\"exec git push *\"}]}";
+    const session_allow = "{\"rules\":[{\"allow\":\"exec git *\"}]}";
+    const shared_deny = "{\"rules\":[{\"deny\":\"exec git push *\"}]}";
+    const shared_allow = "{\"rules\":[{\"allow\":\"exec git *\"}]}";
+    const chain_deny = "{\"rules\":[{\"deny\":\"exec git push *\"}]}";
+    const Case = struct {
+        layers: []const ?[]const u8,
+        decision: policy_module.Decision,
+        layer: []const u8,
+        rule: []const u8,
+    };
+    const cases = [_]Case{
+        // The most local user-owned layer with a match decides.
+        .{
+            .layers = &.{ global_ask, null, local_allow },
+            .decision = .allow,
+            .layer = "project",
+            .rule = "allow exec git push *",
+        },
+        .{
+            .layers = &.{ global_deny, null, local_allow },
+            .decision = .allow,
+            .layer = "project",
+            .rule = "allow exec git push *",
+        },
+        .{
+            .layers = &.{ null, null, local_allow, session_ask },
+            .decision = .ask,
+            .layer = "session",
+            .rule = "ask exec git push *",
+        },
+        // The narrow layers add their deny and ask; their allow widens nothing.
+        .{
+            .layers = &.{ null, shared_deny, local_allow },
+            .decision = .deny,
+            .layer = "project_shared",
+            .rule = "deny exec git push *",
+        },
+        .{
+            .layers = &.{ global_ask, shared_allow },
+            .decision = .ask,
+            .layer = "global",
+            .rule = "ask exec git push *",
+        },
+        .{
+            .layers = &.{ null, null, null, session_allow, chain_deny },
+            .decision = .deny,
+            .layer = "worker",
+            .rule = "deny exec git push *",
+        },
+    };
+    for (cases) |case| {
+        var policy = try load(case.layers);
+        defer policy.deinit();
+        try expect_verdict(
+            case.decision,
+            case.layer,
+            case.rule,
+            decide(&policy, .exec, "git push origin"),
+        );
+    }
+    // Inside one layer deny > ask > allow: the literal deny, then without it the ask.
+    var one = try load(&.{"{\"rules\":[{\"allow\":\"exec git *\"},{\"ask\":\"exec git push *\"}," ++
+        "{\"deny\":\"exec git push origin\"}]}"});
+    defer one.deinit();
+    try expect_verdict(
+        .deny,
+        "global",
+        "deny exec git push origin",
+        decide(&one, .exec, "git push origin"),
+    );
+    const allow_ask = "{\"rules\":[{\"allow\":\"exec git *\"},{\"ask\":\"exec git push *\"}]}";
+    var two = try load(&.{allow_ask});
+    defer two.deinit();
+    const pushed = decide(&two, .exec, "git push origin");
+    try expect_verdict(.ask, "global", "ask exec git push *", pushed);
+    // No match in any layer: no rule, the mode decides.
+    var none = try load(&.{ global_deny, shared_deny, null, session_ask });
+    defer none.deinit();
+    try expect_verdict(.allow, "mode", "", decide(&none, .file_write, "/p/docs/a.md"));
+    // The most specific rule of the winning decision.
+    const two_denies = "{\"rules\":[{\"deny\":\"exec git *\"},{\"deny\":\"exec git push *\"}]}";
+    var specific = try load(&.{two_denies});
+    defer specific.deinit();
+    const named = decide(&specific, .exec, "git push x");
+    try expect_verdict(.deny, "global", "deny exec git push *", named);
+}
+
+test "policy_decide_layers: two actions of one call" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: policy_module.check.Call = .{
+        .tool = "bash",
+        .args = "{\"command\":\"git status > docs/a.md\"}",
+    };
+    const low = "{\"rules\":[{\"allow\":\"exec git status|diff|log *\"}]}";
+    // An allow on one action and no rule on the other: the mode decides the other.
+    var policy = try load(&.{ null, null, low });
+    defer policy.deinit();
+    policy.mode = .ask;
+    const asked = try policy_module.check.check(arena, &policy, call, .main, .{}, .{});
+    try testing.expectEqual(policy_module.Decision.ask, asked.decision);
+    try testing.expectEqual(policy_module.Layer.mode, asked.verdict.layer);
+    // A deny on any action denies the call.
+    var denied = try load(&.{ null, null, low, "{\"rules\":[{\"deny\":\"file.write docs/**\"}]}" });
+    defer denied.deinit();
+    const refused = try policy_module.check.check(arena, &denied, call, .main, .{}, .{});
+    try testing.expectEqual(policy_module.Decision.deny, refused.decision);
+    try testing.expectEqualStrings("deny file.write docs/**", refused.verdict.rule);
+}
+
 test "policy_floor: nothing overrides the floor, full mode keeps it" {
     var policy = try load(&.{
         null, null,
@@ -188,6 +315,72 @@ test "policy that does not parse fails closed" {
         policy_module.Decision.deny,
         decide(&bad_json, .file_read, "/p/a").decision,
     );
+}
+
+/// The global layer `text` loads with no error and denies `exec ls` itself.
+fn expect_open_deny(text: []const u8) !void {
+    var policy = try load(&.{text});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 0), policy.errors.len);
+    const verdict = decide(&policy, .exec, "ls");
+    try testing.expectEqual(policy_module.Decision.deny, verdict.decision);
+    try testing.expectEqual(policy_module.Layer.global, verdict.layer);
+    try testing.expectEqualStrings("deny exec ls", verdict.rule);
+    try testing.expect(decide(&policy, .file_read, "/p/a").layer != .global);
+}
+
+test "policy_parse: a rules value that is not an array gives no rules and no error" {
+    var policy = try load(&.{"{\"rules\":{\"deny\":\"exec ls\"}}"});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 0), policy.errors.len);
+    try testing.expect(decide(&policy, .exec, "ls").layer != .global);
+    try testing.expect(decide(&policy, .file_read, "/p/a").layer != .global);
+}
+
+test "policy_parse: a decision that is not a string is not read; none left: the layer closes" {
+    try expect_open_deny("{\"rules\":[{\"ask\":5,\"deny\":\"exec ls\"}]}");
+    var policy = try load(&.{"{\"rules\":[{\"deny\":5}]}"});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 1), policy.errors.len);
+    try testing.expectEqualStrings(
+        "global : rule without deny, ask or allow",
+        policy.errors[0],
+    );
+}
+
+test "policy_parse: a long policy text parses whole" {
+    const head = "{\"rules\":[{\"deny\":\"exec ls\",\"why\":\"";
+    const tail = "\"}]}";
+    const text = try testing.allocator.alloc(u8, head.len + 300 * 1024 + tail.len);
+    defer testing.allocator.free(text);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len .. text.len - tail.len], 'x');
+    @memcpy(text[text.len - tail.len ..], tail);
+    try expect_open_deny(text);
+}
+
+test "policy_parse: a layer with many rules keeps them all" {
+    var text: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try text.writer.writeAll("{\"rules\":[");
+    for (0..600) |index| try text.writer.print("{{\"ask\":\"exec tool{d}\"}},", .{index});
+    try text.writer.writeAll("{\"deny\":\"exec ls\"}]}");
+    try expect_open_deny(text.written());
+    var policy = try load(&.{text.written()});
+    defer policy.deinit();
+    try testing.expectEqualStrings("ask exec tool599", decide(&policy, .exec, "tool599").rule);
+}
+
+test "policy_parse: a bad escalate list or entry is skipped; the layer keeps its rules" {
+    try expect_open_deny("{\"rules\":[{\"deny\":\"exec ls\"}],\"escalate\":5}");
+    const entries = "{\"rules\":[{\"deny\":\"exec ls\"}],\"escalate\":[5," ++
+        "{\"match\":\"exec x\",\"to\":\"nobody\"},{\"match\":\"Bash(x)\",\"to\":\"user\"}," ++
+        "{\"to\":\"user\"},{\"match\":\"exec make *\",\"to\":\"user\"}]}";
+    try expect_open_deny(entries);
+    var policy = try load(&.{entries});
+    defer policy.deinit();
+    try testing.expectEqual(@as(usize, 1), policy.escalations.len);
+    try testing.expectEqualStrings("make *", policy.escalations[0].rule.pattern);
 }
 
 test "no rule: the mode decides and the verdict names the mode" {

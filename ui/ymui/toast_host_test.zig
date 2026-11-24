@@ -139,6 +139,35 @@ test "ymui toast_host: the reference placements stack in cells and pixels" {
     for ([_]f32{ 1, 2 }) |density| try geometry(PIXELS.with_density(density), 380, 36);
 }
 
+test "ymui toast_host: Targino paints only the success notice border in mauve" {
+    var probe = try Probe.init(PIXELS);
+    defer probe.deinit();
+    _ = try probe.model.toasts.push(.{ .text = "Saved", .tone = .success, .ms = null });
+    _ = try probe.model.toasts.push(.{ .text = "Warning", .tone = .warning, .ms = null });
+    const rendered = try probe.frame(0);
+    const theme = &probe.ctx.options.theme;
+    const mauve = comptime @import("themes.zig").hex("#887589");
+    var success_count: u8 = 0;
+    var warning_count: u8 = 0;
+    for (rendered.commands) |*item| {
+        if (item.kind != .border) continue;
+        const data = rendered.user_data(item) orelse continue;
+        switch (data.border_color) {
+            .success => {
+                try equal(mauve, item.kind.border.color);
+                success_count += 1;
+            },
+            .warning => {
+                try equal(theme.rgba(.warning), item.kind.border.color);
+                warning_count += 1;
+            },
+            else => {},
+        }
+    }
+    try equal(1, success_count);
+    try equal(1, warning_count);
+}
+
 test "ymui toast_host: placement overrides stack separately but use one queue" {
     for ([_]f32{ 1, 2 }) |density| {
         var probe = try Probe.init(PIXELS.with_density(density));

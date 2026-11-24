@@ -150,6 +150,7 @@ fn helper_problem(
     helper: helpers.Helper,
     fields: []const Field,
 ) Allocator.Error!?[]const u8 {
+    if (helpers.ignores_unknown(helper)) return null;
     const valid = helpers.SPECS.get(helper).fields orelse return null;
     var meant: std.ArrayList([]const u8) = .empty;
     var unknown: std.ArrayList([]const u8) = .empty;

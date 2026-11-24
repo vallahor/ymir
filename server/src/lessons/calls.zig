@@ -260,8 +260,8 @@ pub fn lessons_answer(
         );
     }
     var s = open_store(arena, place) catch |err| return broken(arena, "lessons", err);
-    const id = int_of(args, "id");
-    if (id > 0) {
+    if (args.get("id") != null) {
+        const id = int_of(args, "id");
         const got = store.get(
             arena,
             &s,
@@ -556,6 +556,10 @@ test "lesson calls: lessons{id=} of no lesson is refused" {
         "lessons: no lesson 99 in this tree (lessons{} lists them)",
         answer.text,
     );
+    try testing.expect(answer.failed);
+    const zero = try lessons_answer(fixture.arena(), fixture.place(), "{\"id\":0}");
+    try testing.expectEqualStrings("lessons: no lesson 0 in this tree (lessons{} lists them)", zero.text);
+    try testing.expect(zero.failed);
 }
 
 test "lesson calls: lessons{id=} gives the lesson as one item" {

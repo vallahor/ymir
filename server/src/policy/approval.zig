@@ -1046,7 +1046,7 @@ const ESCALATE_POLICY =
     \\  {"match":"exec make deploy*","to":"user","why":"prod"},{"match":"exec npm *","to":"user"}]}
 ;
 
-test "approval: escalate parses; a user entry wins; a bad entry fails its layer" {
+test "approval: escalate parses; a user entry wins; a bad entry is skipped" {
     var policy = try layers.Policy.load(
         testing.allocator,
         &.{ESCALATE_POLICY},
@@ -1069,6 +1069,7 @@ test "approval: escalate parses; a user entry wins; a bad entry fails its layer"
     );
     defer bad.deinit();
     try testing.expectEqual(0, bad.escalations.len);
+    try testing.expectEqual(0, bad.errors.len);
 }
 
 test "approval: an escalated allow goes to the user or to the holder's model; a deny stays a deny" {

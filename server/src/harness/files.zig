@@ -31,6 +31,8 @@ const Result = catalog.Result;
 pub const READ_LINES_MAX: u32 = cap.OUT_LINES;
 /// Bytes of line text one read shows; a longer range ends early with a `next:` line.
 pub const READ_TEXT_MAX: usize = cap.READ_CAP;
+/// A larger source file with definitions opens as its outline, unless a range or full is given.
+const READ_OUTLINE_BYTES_MIN: usize = 32 << 10;
 /// A longer line is cut in the text (the structured lines keep it whole).
 pub const LINE_BYTES_MAX: usize = 2000;
 /// The largest file read, edit and write load.
@@ -522,6 +524,14 @@ pub fn read(
         return .{ .text = bytes, .details_json = details };
     }
     if (bytes.len > FILE_BYTES_MAX) return file_error(arena, shown_path, error.FileTooBig);
+    if (bytes.len > READ_OUTLINE_BYTES_MIN and !structured and !args.boolean("full") and
+        args.get("offset") == null and args.get("limit") == null)
+    {
+        if (context.finder) |finder| {
+            if (try read_defs.long_outline(arena, finder, full, shown_path, bytes)) |outline|
+                return outline;
+        }
+    }
 
     // Every line, without its line end; a last line end starts no line.
     var all: std.ArrayList([]const u8) = .empty;
@@ -1333,7 +1343,7 @@ const Matcher = struct {
 /// enclosing definitions (no expand). `plain`: `path:line:text` lines (expand=none or false, or
 /// a context). `definition`: the plain lines with their enclosing definitions (expand=definition
 /// or true).
-const GrepForm = enum { model, plain, definition };
+const GrepForm = enum { model, plain, definition, body };
 
 /// The match lines that a grep with a context names the definition of.
 const NAV_TAG_HITS: u32 = 50;
@@ -1419,6 +1429,8 @@ const GrepRun = struct {
     rows: std.ArrayList(model_text.Hit) = .empty,
     plain: std.ArrayList(PlainLine) = .empty,
     items: std.ArrayList(GrepItem) = .empty,
+    bodies: ?read_defs.GrepBodies = null,
+    structured: bool,
     /// expand: the shown matches outside every definition, as "path:line:text".
     outside: std.ArrayList([]const u8) = .empty,
     outside_count: u32 = 0,
@@ -1497,6 +1509,7 @@ const GrepRun = struct {
         for (file.matches) |match| matched[match.index] = true;
         var defs: ?read_defs.FileDefs = null;
         var defs_read = false;
+        var picks: std.ArrayList(read_defs.Entry) = .empty;
         var next: usize = 0;
         for (file.matches) |match| {
             const start = @max(next, match.index -| run.context_lines);
@@ -1554,13 +1567,25 @@ const GrepRun = struct {
                     .suffix = suffix,
                 });
                 if (context) continue;
+                if (run.form == .body) {
+                    if (!defs_read) {
+                        defs_read = true;
+                        if (file.data.len <= read_defs.REFS_FILE_BYTES_MAX) {
+                            defs = try read_defs.file_defs(scratch, run.finder, file.full, file.data);
+                        }
+                    }
+                    if (defs) |found| {
+                        if (read_defs.innermost(found.entries, line, true)) |entry| {
+                            try read_defs.keep_grep_body(scratch, &picks, entry);
+                            continue;
+                        }
+                    }
+                    try run.add_outside(file.shown, line, text);
+                    continue;
+                }
                 if (file.grammar) run.code_hits += 1;
                 if (run.form == .definition and definition == null) {
-                    run.outside_count += 1;
-                    if (run.outside.items.len < GREP_OUTSIDE_MAX) try run.outside.append(
-                        run.arena,
-                        try run.arena.print("{s}:{d}:{s}", .{ file.shown, line, text }),
-                    );
+                    try run.add_outside(file.shown, line, text);
                     continue;
                 }
                 const column = matched_column(file.matches, index);
@@ -1582,6 +1607,17 @@ const GrepRun = struct {
             }
             next = end;
         }
+        if (run.bodies) |*bodies| {
+            try bodies.add(run.arena, scratch, file.shown, file.lines, picks.items, run.structured);
+        }
+    }
+
+    fn add_outside(run: *GrepRun, path: []const u8, line: u32, text: []const u8) error{OutOfMemory}!void {
+        run.outside_count += 1;
+        if (run.outside.items.len < GREP_OUTSIDE_MAX) try run.outside.append(
+            run.arena,
+            try run.arena.print("{s}:{d}:{s}", .{ path, line, text }),
+        );
     }
 };
 
@@ -1629,11 +1665,30 @@ fn write_plain(w: *Io.Writer, run: *const GrepRun, one: bool) Io.Writer.Error!vo
         if (!one) try w.print("{s}{c}", .{ line.path, mark });
         try w.print("{d}{c}{s}{s}\n", .{ line.line, mark, line.text, line.suffix });
     }
+    try write_grep_cut(w, run, shown);
+}
+
+fn write_grep_cut(w: *Io.Writer, run: *const GrepRun, shown: usize) Io.Writer.Error!void {
     if (run.line_total > shown) try w.print(
         "[{d} more lines: {d} of {d} lines shown ({d} matching lines in {d} files); narrow the " ++
             "pattern or the path, or raise limit]\n",
         .{ run.line_total - shown, shown, run.line_total, run.total, run.files },
     );
+}
+
+fn write_grep_bodies(w: *Io.Writer, run: *const GrepRun) Io.Writer.Error!void {
+    try run.bodies.?.write(w);
+    const shown = run.plain.items.len;
+    if (run.outside_count == 0 and run.line_total <= shown) return;
+    if (run.bodies.?.shown > 0) try w.writeByte('\n');
+    if (run.outside_count > 0) {
+        try w.print("[{d} matches outside every definition]\n", .{run.outside_count});
+        for (run.outside.items) |line| try w.print("{s}\n", .{line});
+        if (run.outside_count > run.outside.items.len) {
+            try w.print("[{d} more]\n", .{run.outside_count - run.outside.items.len});
+        }
+    }
+    try write_grep_cut(w, run, shown);
 }
 
 pub fn grep(
@@ -1645,7 +1700,6 @@ pub fn grep(
 ) error{OutOfMemory}!Result {
     const pattern = args.string("pattern") orelse return fail(arena, "grep needs pattern", .{});
     if (pattern.len == 0) return fail(arena, "grep needs a pattern that is not empty", .{});
-    const limit = count_arg(args, "limit", GREP_SHOWN_DEFAULT, SHOWN_MAX);
     const glob = args.string("glob");
     var form: GrepForm = switch (args.get("expand") orelse .null) {
         .bool => |on| if (on) .definition else .plain,
@@ -1666,16 +1720,22 @@ pub fn grep(
         return fail(arena, "context must be an integer from 0 to 4294967295", .{});
     }
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
+    if (form != .plain and args.boolean("body")) form = .body;
+    const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
+    const limit = count_arg(args, "limit", default_limit, SHOWN_MAX);
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
-    if (nav or (form == .model and args.boolean("list"))) form = .plain;
+    if (nav) form = .plain;
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
-    var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignore_case") };
+    var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignoreCase") };
     if (args.boolean("literal")) {
         matcher.literal = pattern;
     } else {
-        const flags: pike.Flags = .{ .case_insensitive = matcher.ignore_case };
+        const flags: pike.Flags = .{
+            .case_insensitive = matcher.ignore_case,
+            .hash_comments = false,
+        };
         matcher.program = pike.create(arena, pattern, flags) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadRegex => return fail(
@@ -1727,6 +1787,8 @@ pub fn grep(
         .finder = finder,
         .guesses = lines_state.finder(),
         .form = form,
+        .bodies = if (form == .body) .{ .report = .init(arena) } else null,
+        .structured = structured,
         .nav = nav,
         .context_lines = context_lines,
         .limit = limit,
@@ -1783,19 +1845,23 @@ pub fn grep(
         };
         switch (form) {
             .model => try run.add_rows(scratch, searched),
-            .plain, .definition => try run.add_lines(scratch, searched),
+            .plain, .definition, .body => try run.add_lines(scratch, searched),
         }
     }
     if (run.total == 0) {
-        const hint = args.boolean("literal") and std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
+        const literal_hint = args.boolean("literal") and
+            std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
+        const text = if (literal_hint)
+            NO_MATCHES ++ ". " ++ LITERAL_HINT
+        else if (kind == .directory)
+            try empty_glob_hint(arena, context, search, full, glob)
+        else
+            NO_MATCHES;
         const details = if (structured)
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
             "";
-        return .{ .text = if (hint)
-            NO_MATCHES ++ ". " ++ LITERAL_HINT
-        else
-            NO_MATCHES, .details_json = details };
+        return .{ .text = text, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -1813,6 +1879,7 @@ pub fn grep(
             if (searches_text and run.code_hits > 0)
                 where_hint(w, pattern) catch return error.OutOfMemory;
         },
+        .body => if (!structured) write_grep_bodies(w, &run) catch return error.OutOfMemory,
         .plain, .definition => {
             write_plain(w, &run, kind != .directory) catch return error.OutOfMemory;
             if (nav and run.code_hits > 0) {
@@ -1832,9 +1899,11 @@ pub fn grep(
     if (structured) {
         const shown_all = switch (form) {
             .model => run.rows.items.len >= run.total,
-            .plain, .definition => run.plain.items.len >= run.line_total,
+            .plain, .definition, .body => run.plain.items.len >= run.line_total,
         };
-        details = if (form == .definition)
+        details = if (form == .body)
+            try run.bodies.?.json(arena, run.outside.items)
+        else if (form == .definition)
             std.json.Stringify.valueAlloc(arena, .{
                 .items = run.items.items,
                 .outside = run.outside.items,
@@ -1848,7 +1917,45 @@ pub fn grep(
                 .{ .emit_null_optional_fields = false },
             ) catch return error.OutOfMemory;
     }
-    return .{ .text = out.written(), .details_json = details };
+    return .{
+        .text = out.written(),
+        .details_json = details,
+        .outline_read = structured and form != .body and run.items.items.len > 0,
+    };
+}
+
+/// A grep backend can return only files that contain the needle. Use the file list to tell
+/// a glob that matched nothing from a search that missed in files selected by the glob.
+fn empty_glob_hint(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    search: Search,
+    full: []const u8,
+    glob: ?[]const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const pattern = glob orelse return NO_MATCHES;
+    if (pattern.len == 0) return NO_MATCHES;
+    var scratch_state: std.heap.ArenaAllocator = .init(arena);
+    defer scratch_state.deinit();
+    const files = search_files(
+        scratch_state.allocator(),
+        context.io,
+        search,
+        context.root,
+        full,
+        .list,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled, error.Timeout => return NO_MATCHES,
+    };
+    if (files.truncated) return NO_MATCHES;
+    for (files.files.items) |file| {
+        if (glob_matches(pattern, file)) return NO_MATCHES;
+    }
+    return arena.print(NO_MATCHES ++
+        ". No file under {s} matches glob {q}: widen the glob or drop it.", .{
+        display(context, full), pattern,
+    });
 }
 
 /// A glob without `/` matches the file's name at any depth; one with `/` the whole relative
@@ -2604,7 +2711,7 @@ test "harness files: grep and find give the walk's answer from fff and from rg" 
         },
         .{
             .find = false,
-            .args = "{\"pattern\":\"MAIN\",\"ignore_case\":true,\"expand\":\"none\"}",
+            .args = "{\"pattern\":\"MAIN\",\"ignoreCase\":true,\"expand\":\"none\"}",
         },
         .{ .find = false, .args = "{\"pattern\":\"ma[i]n\\\\b\",\"glob\":\"*.zig\"}" },
         .{ .find = false, .args = "{\"pattern\":\"qqq\"}" },
@@ -2930,6 +3037,29 @@ test "harness files: a cancel and the deadline stop grep and find" {
     try testing.expect(std.mem.startsWith(u8, grep_late.text, "grep stopped at its 120 s limit"));
 }
 
+test "harness files: grep treats hashes in regex alternatives as text" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("workers.md", "## Integration\nIntegration\n## Branch\n## Other\n");
+    var flag: std.atomic.Value(bool) = .init(false);
+    const search: Search = .{ .stop = .{ .io = testing.io, .flag = &flag } };
+    const result = try grep(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"## Integration|## Branch\",\"path\":\"workers.md\"}"),
+        true,
+        search,
+    );
+    try testing.expect(!result.failed);
+    const data = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{});
+    const items = data.object.get("items").?.array.items;
+    try testing.expectEqual(2, items.len);
+    try testing.expectEqualStrings("## Integration", items[0].object.get("text").?.string);
+    try testing.expectEqualStrings("## Branch", items[1].object.get("text").?.string);
+}
+
 test "harness files: grep with no match gives an empty items list; a context out of 0 to 2^32-1 fails" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -3084,6 +3214,28 @@ test "harness files: grep rows carry a role and an enclosing definition, find an
     try testing.expect(bad.failed);
     const none = try fixture.search(grep, "{\"pattern\":\"qqq\"}", false);
     try testing.expectEqualStrings("No matches", none.text);
+    const glob_empty = try fixture.search(
+        grep,
+        "{\"pattern\":\"main\",\"glob\":\"*.go\"}",
+        true,
+    );
+    try testing.expectEqualStrings(
+        "No matches. No file under . matches glob \"*.go\": widen the glob or drop it.",
+        glob_empty.text,
+    );
+    try testing.expectEqualStrings("{\"items\":[],\"truncated\":false}", glob_empty.details_json);
+    const needle_missing = try fixture.search(
+        grep,
+        "{\"pattern\":\"qqq\",\"glob\":\"*.zig\"}",
+        false,
+    );
+    try testing.expectEqualStrings("No matches", needle_missing.text);
+    const single_missing = try fixture.search(
+        grep,
+        "{\"pattern\":\"qqq\",\"path\":\"src/a.zig\",\"glob\":\"*.go\"}",
+        false,
+    );
+    try testing.expectEqualStrings("No matches", single_missing.text);
     const literal = try fixture.search(grep, "{\"pattern\":\"a|b\",\"literal\":true}", false);
     try testing.expectEqualStrings("No matches. literal=true searched these characters as text " ++
         "(| ( * \\ are not regex here): drop literal for a regex.", literal.text);

@@ -226,6 +226,74 @@ test "ymui buttons: disabled and loading take no click and no tab stop" {
     }
 }
 
+test "ymui buttons: danger ink and tints follow the reference" {
+    var probe: Probe(Pair) = try .init(pixels, .{});
+    defer probe.deinit();
+    var fired: u32 = 0;
+    var second: u32 = 0;
+    var screen: Pair = .{
+        .options = .{ .variant = .danger },
+        .fired = &fired,
+        .second_fired = &second,
+    };
+    _ = try probe.frame_at(0, screen);
+    try expect_danger(try probe.frame_at(0, screen), 51, .danger, 255);
+
+    const position = try Testing.center_of(probe.ctx, "first");
+    try probe.t.move_to(probe.ctx, "first");
+    try expect_danger(try probe.frame_at(0, screen), 77, .danger, 255);
+    try probe.t.push(.{ .mouse = .{ .action = .press, .button = .left, .position = position } });
+    try expect_danger(try probe.frame_at(0, screen), 102, .danger, 255);
+    try probe.t.push(.{ .mouse = .{ .action = .release, .button = .left, .position = position } });
+    try expect_danger(try probe.frame_at(0, screen), 77, .danger, 255);
+    try std.testing.expectEqual(1, fired);
+
+    screen.options.disabled = true;
+    try expect_danger(try probe.frame_at(0, screen), 8, .muted, 128);
+    try probe.t.click_tag(probe.ctx, "first");
+    try expect_danger(try probe.frame_at(0, screen), 8, .muted, 128);
+    try std.testing.expectEqual(1, fired);
+
+    screen.options.disabled = false;
+    screen.options.loading = true;
+    try expect_danger(try probe.frame_at(0, screen), 51, .danger, 255);
+    try probe.t.click_tag(probe.ctx, "first");
+    try expect_danger(try probe.frame_at(0, screen), 51, .danger, 255);
+    try std.testing.expect(probe.recorded_has("icon=loader_circle"));
+    try std.testing.expectEqual(1, fired);
+}
+
+fn expect_danger(
+    frame: command.Frame,
+    fill_alpha: u8,
+    ink_token: command.ColorToken,
+    ink_alpha: u8,
+) !void {
+    const theme = &command.Theme.default;
+    var fill = theme.rgba(.danger);
+    fill.a = fill_alpha;
+    var ink = theme.rgba(ink_token);
+    ink.a = ink_alpha;
+    var saw_fill = false;
+    var saw_ink = false;
+    for (frame.commands) |*item| switch (item.kind) {
+        .rectangle => |rect| {
+            const data = frame.user_data(item) orelse continue;
+            if (!std.mem.eql(u8, frame.bytes(data.tag), "first")) continue;
+            try std.testing.expectEqual(fill, rect.color);
+            saw_fill = true;
+        },
+        .text => |label| {
+            if (!std.mem.eql(u8, frame.bytes(label.text), "Save")) continue;
+            try std.testing.expectEqual(ink, label.color);
+            saw_ink = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_fill);
+    try std.testing.expect(saw_ink);
+}
+
 test "ymui buttons: a link underlines its text while hovered" {
     var probe: Probe(Pair) = try .init(pixels, .{});
     defer probe.deinit();

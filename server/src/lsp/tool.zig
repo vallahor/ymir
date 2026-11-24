@@ -25,8 +25,15 @@ pub const DESCRIPTION = "Navigate before reading or editing: definition (docs, b
     "line=); without a symbol, line and column (1-based) give the place.";
 
 pub const SCHEMA =
-    \\{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["definition","references","hover","symbols","diagnostics"]},"path":{"type":"string"},"query":{"type":"string","description":"Search project symbols by name"},"line":{"type":"integer","description":"1-based (default: the symbol's first use)"},"symbol":{"type":"string"},"column":{"type":"integer","description":"1-based, without symbol"},"server":{"type":"string","description":"when a result asks"}}}
-;
+    "{\"type\":\"object\",\"required\":[\"action\"]," ++
+    "\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"definition\",\"references\"," ++
+    "\"hover\",\"symbols\",\"diagnostics\"]},\"path\":{\"type\":\"string\"}," ++
+    "\"query\":{\"type\":\"string\",\"description\":\"symbols: project search\"}," ++
+    "\"line\":{\"type\":\"integer\",\"description\":\"1-based (default: symbol's line)\"}," ++
+    "\"symbol\":{\"type\":\"string\"},\"column\":{\"" ++
+    "type\":\"integer\",\"description\":\"1-based," ++
+    " without symbol\"},\"server\":{\"type\":\"string\",\"description\":\"when a result " ++
+    "asks\"}}}";
 
 pub const TOOL: Tool = .{
     .name = NAME,
@@ -217,12 +224,12 @@ pub const LspCatalog = struct {
         context: *anyopaque,
         name: []const u8,
         args_json: []const u8,
-        structured: bool,
+        options: catalog_module.StartOptions,
         stop: *const std.atomic.Value(bool),
     ) catalog_module.StartError!CallId {
         const lsp_catalog: *LspCatalog = @ptrCast(@alignCast(context));
         if (!std.mem.eql(u8, name, NAME)) {
-            const id = try lsp_catalog.inner.start(name, args_json, structured, stop);
+            const id = try lsp_catalog.inner.start_with(name, args_json, options, stop);
             assert(@backingInt(id) & LSP_BIT == 0);
             return id;
         }
@@ -232,7 +239,7 @@ pub const LspCatalog = struct {
             slot.result = if (stop.load(.acquire))
                 failure("interrupted")
             else
-                try lsp_catalog.tool.call(slot.memory.allocator(), args_json, structured);
+                try lsp_catalog.tool.call(slot.memory.allocator(), args_json, options.structured);
             if (stop.load(.acquire)) slot.result.nav = "";
             slot.used = true;
             return @fromBackingInt(LSP_BIT | @as(u32, @intCast(index)));

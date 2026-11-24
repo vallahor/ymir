@@ -696,6 +696,7 @@ fn app_screen(
     var app: App = .init(gpa);
     defer app.deinit();
     app.composer.image_io = io;
+    app.pulls.project = true;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks and
         persistence.state.settings.chat_rich_blocks;
     app.view.rich_export_enabled = true;
@@ -708,6 +709,7 @@ fn app_screen(
     app.system_reduce_motion = gui.settings.system_reduce_motion();
     try app.window_themes.start(gpa, io, init.environ_map.get("HOME"));
     try persistence.restore(&app, project_folder);
+    try persistence.restore_workers(io, &app);
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {
         try link.open(&app, &client, arena_state.allocator(), id);
@@ -726,6 +728,8 @@ fn app_screen(
         .frames_max = options.frames_max,
         .report = report_or_null,
         .project_folder = project_folder,
+        .state_dir = persistence.directory(),
+        .environ = init.environ_map,
     });
     persistence.save_on_exit(io, gpa, &app, project_folder);
     try report.finish();
@@ -736,6 +740,8 @@ const Loop = struct {
     frames_max: ?u32,
     report: ?*gui.frame_stats.Report,
     project_folder: []const u8,
+    state_dir: ?std.Io.Dir,
+    environ: *const std.process.Environ.Map,
 };
 
 fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8) void {
@@ -769,6 +775,19 @@ fn app_loop(
     project: link.Project,
     loop: Loop,
 ) !void {
+    var github: @import("github_worker.zig") = .{ .source = .{
+        .mode = if (loop.environ.get("YMIR_GITHUB_FAKE")) |folder|
+            .{ .fixtures = .{ .folder = folder } }
+        else
+            .{ .live = loop.environ },
+        .origin = .{ .project = loop.project_folder },
+    } };
+    defer github.deinit(renderer.io);
+    var terminals: @import("TerminalRuntime.zig") = .{};
+    defer terminals.deinit(app.gpa);
+    app.terminals.available = @TypeOf(terminals).supported;
+    const home = loop.environ.get("HOME");
+    app.install_skills.available = home != null;
     const frames_max = loop.frames_max;
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
@@ -781,6 +800,7 @@ fn app_loop(
         if (renderer.frame_delay(schedule, pending != null) == 0) {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
+            @import("session_path.zig").find(app, renderer.io, .{ .project = loop.project_folder });
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             const image_opened = @import("composer_image.zig").open(app, renderer);
             if (app.composer.pick_files) {
@@ -788,7 +808,9 @@ fn app_loop(
                 renderer.pick_files();
             }
             const web_urls = [_]?[:0]const u8{
+                app.pulls.take_url(),
                 app.view.take_web_url(),
+                app.pulls.take_url(),
                 app.status.usage.take_web_url(),
             };
             for (web_urls) |maybe_url| {
@@ -812,7 +834,11 @@ fn app_loop(
             if (app.files.take_reveal()) |relative| {
                 reveal_file(renderer.io, arena, loop.project_folder, relative);
             }
-            pending = if (app.intent != .none or export_request != null or image_opened)
+            const storage_changed = @import("state_store").Persistence
+                .refresh_storage(renderer.io, app, loop.state_dir);
+            const skill_added = @import("skill_install.zig").perform(app, renderer.io, home);
+            pending = if (app.intent != .none or export_request != null or
+                image_opened or storage_changed or skill_added)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
@@ -833,6 +859,12 @@ fn app_loop(
         }
         app.toasts.live_ms = renderer.now_ms();
         if (try link.read_host(app, client, arena, project)) pending = .host;
+        if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
+        if (try terminals.pump(&app.terminals, app.gpa, renderer.io, arena, .{
+            .folder = loop.project_folder,
+            .environ = loop.environ,
+            .mode = .window,
+        })) pending = .intent;
         const clock = ymir_app.ProviderUsage.Clock.read(client.io);
         if (try link.update_usage(app, client, arena, project, clock)) pending = .host;
         var handles: [1]u32 = undefined;
@@ -843,7 +875,12 @@ fn app_loop(
                 handle_count = 1;
             }
         }
-        var timeout_ms = renderer.frame_delay(schedule, pending != null);
+        const due = renderer.frame_delay(schedule, pending != null);
+        const poll_ms = @TypeOf(terminals).POLL_MS;
+        var timeout_ms = if (github.future != null or terminals.running())
+            @min(due orelse poll_ms, poll_ms)
+        else
+            due;
         if (app.current() != null) if (app.status.usage.wait_ms(clock)) |delay| {
             timeout_ms = @min(timeout_ms orelse delay, delay);
         };

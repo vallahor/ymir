@@ -794,6 +794,8 @@ pub fn run(
         break :no_tools false;
     };
     defer if (coordinated) coordination.deinit();
+    // A worker's chain takes the denies and asks of the policy in force.
+    if (coordinated) coordination.coordinator.policy = gate.chain_source();
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     if (coordinated and worker_run != null) {
@@ -2761,8 +2763,8 @@ const Models = struct {
         return from(context).current().next();
     }
 
-    fn vt_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        from(context).current().answer(call_id, allow);
+    fn vt_answer(context: *anyopaque, key: agent_module.ApprovalKey, allow: bool) void {
+        from(context).current().answer(key, allow);
     }
 
     fn vt_stats(context: *anyopaque) agent_module.Stats {
@@ -5078,7 +5080,7 @@ test "runner process: a session's bash call runs in the sandbox and its network 
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
             .tool_end => |end| {
-                result_text = try arena.dupe(u8, end.output);
+                result_text = try own_result(arena, end.output);
                 result_error = end.is_error;
             },
             .done, .failure => break,
@@ -5214,7 +5216,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
             .tool_end => |end| {
-                result_text = try arena.dupe(u8, end.output);
+                result_text = try own_result(arena, end.output);
                 result_error = end.is_error;
             },
             .done, .failure => break,
@@ -5413,7 +5415,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
                 waited += 1;
                 try io.sleep(.fromMilliseconds(1), .awake);
             },
-            .tool_end => |end| result_text = try arena.dupe(u8, end.output),
+            .tool_end => |end| result_text = try own_result(arena, end.output),
             .done, .failure => break,
             else => {},
         }
@@ -5426,7 +5428,10 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     // A reviewer gets its recipe's evidence the same way.
     const review_task = "Review the assignment.";
     // A real first provider request carries the signature cap, even when it cuts a rune.
-    const signature_head = "tools.inspect{}: ";
+    const signature_head = "tools.inspect(args:{}, options?:{structured?:boolean}) -> " ++
+        "string (default) | {text:string, metadata?:{outcome?:string, count?:integer, " ++
+        "task_id?:string|integer, mail_id?:string|integer, reply_to?:string|integer, " ++
+        "plan?:integer}} (structured=true); errors raise.\n";
     const signature_data: [2047 - signature_head.len]u8 = @splat('x');
     const signature_context = try @import("../workers/start_context.zig").notice(arena, .{
         .io = io,
@@ -5438,6 +5443,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
             .description = try std.mem.concat(arena, u8, &.{ &signature_data, "éunshown" }),
             .schema_json = "{\"type\":\"object\",\"properties\":{}}",
             .effect = .read,
+            .strict = true,
         }},
     }, "{\"signatures\":{\"reviewer\":[\"inspect\"]}}");
     const review_notice = try worker_start_notice(arena, review_task, .{
@@ -5665,7 +5671,6 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
     const testing = std.testing;
     const io = testing.io;
     const gpa = testing.allocator;
-    const fake = @import("../providers/fake.zig");
     const Actor = @import("../workers/actor.zig");
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -5692,6 +5697,7 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
     const row = actor.get(0);
     const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none) else "";
     const resume_prompt = try worker_prompt(arena, root, row.*, note);
+    const fake = @import("../providers/fake.zig");
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
     var provider = try fake.Server.init(io, 0, &replies);
@@ -5842,7 +5848,9 @@ test "runner process: first request gets receiver git; resumed request gets the 
             .setting =
             \\{"signatures":{"worker":["fmt","none_here"],"reviewer":["parallel"]}}
             ,
-            .lines = "signature(\"fmt\"):\nfmt(format, ...) -> string.format of the values\n" ++
+            .lines = "signature(\"fmt\"):\nfmt(format, ...) -> string; string.format is the same: " ++
+                "%s %d %i %f %g %e %x %X %o %c %q %%, with flags, width and precision; " ++
+                "%v is %s of any value (a table as JSON).\n" ++
                 "signature(\"none_here\"): not available: [script error]?unknown tool: " ++
                 "none_here; ALL_TOOLS lists available tool names and TOOL_CATALOG has their " ++
                 "schemas. This is a runtime discovery miss; do not replay…\n",
@@ -6158,6 +6166,14 @@ fn read_worker_output(file: std.Io.File, needle: []const u8) ![]const u8 {
 /// A runner's codemode call through the production path: the session catalog gets the
 /// coordination that `open_coordination` opens for the run, and a fake provider asks for one
 /// codemode call. Must not move after `init`.
+/// A call's end text without the guide line of its batch: these tests check the call's own
+/// result, and the guide's text has tests of its own.
+fn own_result(arena: std.mem.Allocator, output: []const u8) error{OutOfMemory}![]const u8 {
+    const guide_head = "\n" ++ @import("../agent/guide.zig").PREFIX;
+    const end = std.mem.find(u8, output, guide_head) orelse output.len;
+    return arena.dupe(u8, output[0..end]);
+}
+
 const CoordinationRig = struct {
     tmp: std.testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
@@ -6167,6 +6183,7 @@ const CoordinationRig = struct {
     home: []const u8,
     layout: paths.StateLayout,
     session_id: []const u8,
+    bash: []const u8,
     coordination: Coordination,
 
     /// The coordination of worker run `run_row`.
@@ -6194,6 +6211,7 @@ const CoordinationRig = struct {
             .settings_file = "",
         };
         rig.session_id = run_row.id;
+        rig.bash = "";
         if (!try open_coordination(
             &rig.coordination,
             testing.allocator,
@@ -6241,6 +6259,10 @@ const CoordinationRig = struct {
         const fake = @import("../providers/fake.zig");
         const arena = rig.arena_state.allocator();
         var stack = settings_layers.empty_stack();
+        // The shell test uses a private tree and needs no host sandbox capabilities.
+        if (rig.bash.len > 0) stack.set(.session, .{ .members = &.{
+            .{ .key = "sandbox", .value = "\"off\"" },
+        } });
         const roots: PolicyGate.Roots = .{
             .home = rig.home,
             .project = rig.root,
@@ -6261,7 +6283,7 @@ const CoordinationRig = struct {
             .spill_dir = try std.fs.path.join(arena, &.{ rig.base, "spill" }),
             .spill_run = 1,
             .guard = .{ .kind = .passthrough, .available = false },
-            .bash = if (bodies != null) "/bin/bash" else "",
+            .bash = if (bodies != null) "/bin/bash" else rig.bash,
         });
         defer session_tools.deinit(gpa, io);
         var checks = checks_config.Config{};
@@ -6350,7 +6372,7 @@ const CoordinationRig = struct {
                     if (std.mem.findScalar(u8, end.call_id, '/') != null) continue;
                     if (ended == output.len) return error.UnexpectedToolEnd;
                     output[ended] = .{
-                        .text = try arena.dupe(u8, end.output),
+                        .text = try own_result(arena, end.output),
                         .failed = end.is_error,
                     };
                     ended += 1;
@@ -6438,6 +6460,28 @@ test "runner process: store and load share values across scripts in only one ses
     try testing.expectEqualStrings("nil", separate.text);
 }
 
+test "runner process: the nested catalog refuses recursive codemode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const result = try rig.run(
+        \\local args = {code='tools.write{path="recursive.txt", content="ran"}'}
+        \\for _, call in ipairs({tools.codemode, tools.mcp__ymir__codemode}) do
+        \\  local ok, reason = pcall(call, args)
+        \\  text(tostring(ok) .. ': ' .. tostring(reason))
+        \\end
+    );
+    try std.testing.expect(!result.failed);
+    const refusal = "false: codemode: recursive codemode is not supported";
+    try std.testing.expectEqualStrings(refusal ++ "\n" ++ refusal, result.text);
+    try std.testing.expectError(error.FileNotFound, rig.tmp.dir.access(
+        std.testing.io,
+        "root/recursive.txt",
+        .{},
+    ));
+}
+
 test "runner process: streamed cleanup after an uncaught error runs once" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -6470,14 +6514,52 @@ test "runner process: streamed cleanup after an uncaught error runs once" {
     try testing.expectEqualStrings("1", restored);
 }
 
+test "runner process: streamed cleanup bash reports its tree change" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    rig.bash = "/bin/bash";
+    // The test temp dir is inside the build tree, which git ignores. Give the fixture
+    // its own repo so the print sees its files.
+    const script =
+        \\tools.bash({command='exit 3'}, {structured=true})
+        \\tools.bash{command='echo skipped > skipped.txt'}
+        \\tools.bash{command='echo c >> cleanup.txt', always=true}
+    ;
+    var output: [2]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&.{ "tools.bash{command='git init -q'}", script }, &output);
+    if (output[0].failed) return error.SkipZigTest;
+    const stopped = output[1];
+    errdefer std.debug.print("codemode output:\n{s}\n", .{stopped.text});
+    try testing.expect(stopped.failed);
+    try testing.expect(std.mem.find(u8, stopped.text, "\n  3,bash,ok,tree changed\n") != null);
+    try testing.expect(std.mem.find(u8, stopped.text, "\ntree: changed by the bash or MCP calls at line 3\n") != null);
+    try testing.expectError(error.FileNotFound, rig.tmp.dir.access(
+        testing.io,
+        "root/skipped.txt",
+        .{},
+    ));
+    const cleanup = try rig.tmp.dir.readFileAlloc(
+        testing.io,
+        "root/cleanup.txt",
+        rig.arena_state.allocator(),
+        .limited(16),
+    );
+    try testing.expectEqualStrings("c\n", cleanup);
+}
+
 test "runner process: streamed outcome stop skips the next write and runs cleanup" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
     try rig.init(.{ .id = "yw_1", .agent = .worker });
     defer rig.deinit();
+    rig.bash = "/bin/bash";
+    // A read error raises. A structured Bash exit returns an unread failed outcome.
     const script =
-        \\local r = tools.read({path='missing.txt'}, {structured=true})
+        \\local r = tools.bash({command='exit 3'}, {structured=true})
         \\tools.write{path='skipped.txt', content='bad'}
         \\tools.write{path='restored.txt', content='ok', always=true}
         \\print(type(pick({items={}, always=true}, 'path')))
@@ -6575,6 +6657,13 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
         "s_1",
         null,
     );
+    try worker_db.run_put(
+        db,
+        gpa,
+        &.{ .id = "yw_9", .name = "checker", .state = .running },
+        "s_1",
+        null,
+    );
     const asked = try worker_db.mail_send(
         db,
         .{ .sender = "yw_2", .recipient = "yw_1", .text = "which db?", .call = true },
@@ -6583,7 +6672,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
 
     const SCRIPT =
         \\local a = msg{text='hello'}
-        \\local b = msg{to='yw_9', text='why?', call=true}
+        \\local b = msg{to='checker', text='why?', call=true}
         \\local c = msg{reply=ASKED, text='project.db'}
         \\local _, e = pcall(msg, {to='yw_9'})
         \\return a.text .. '|' .. b.text .. '|' .. c.state .. ' ' .. c.text .. '|' .. tostring(e)
@@ -6599,7 +6688,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued " ++
-        "reply 4 queued to yw_2|msg: text is required: msg{to=\"yw_...\", text=\"...\"}" ++
+        "reply 4 queued to yw_2|msg: text is required; fields: to, text, call, reply, urgent" ++
         comptime trace_tail(
             4,
             "  1,msg,ok,-\n  2,msg,ok,-\n  3,msg,ok,-\n  4,msg,failed,-",
@@ -6619,6 +6708,145 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("yw_2", reply.recipient);
     try testing.expectEqualStrings("project.db", reply.text);
+}
+
+test "runner process: native worker and msg report intent and field errors" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local out = {}
+        \\local function run(f, a)
+        \\  local ok, r = pcall(f, a)
+        \\  out[#out+1] = tostring(ok)..' '..tostring(r)..' | '..json.encode(a)
+        \\end
+        \\run(tools.worker, {action='start', task='x', taks='y'})
+        \\run(tools.worker, {action='start', taks='y'})
+        \\run(tools.worker, {action='start', task='x', zzz=1})
+        \\run(tools.worker, {action='steer', arg='w1', msg='go'})
+        \\run(tools.worker, {action='resume', id='w2'})
+        \\run(tools.msg, {to='x'})
+        \\run(tools.msg, {action='progress', text='x'})
+        \\run(tools.msg, {action='send', text='x'})
+        \\run(tools.msg, {acton='send', to='s', text='x'})
+        \\return table.concat(out, '\n')
+    );
+    const expected =
+        "false worker: unknown field taks (did you mean task? it is given too); fields" ++
+        ": action, agent, discard, display_description, display_title, dry, effort, ex" ++
+        "pect, group, has_branch, has_worktree, id, ids, leftovers, lessons, match, ma" ++
+        "x, merged, metadata, minutes, model, name, of, older_than, orphans, plan, pol" ++
+        "icy, priority, restart, scout, scout_skip, skills, state, step, strategy, tas" ++
+        "k, text, timeout, tree, worktree | {\"action\":\"start\",\"taks\":\"y\",\"tas" ++
+        "k\":\"x\"}\nfalse worker: start requires receiver-local scout recipes or a no" ++
+        "nempty scout_skip reason\n(took taks as task) | {\"action\":\"start\",\"task" ++
+        "\":\"y\"}\nfalse worker: start requires receiver-local scout recipes or a non" ++
+        "empty scout_skip reason\n(ignored unknown field zzz; fields: action, agent, d" ++
+        "iscard, display_description, display_title, dry, effort, expect, group, has_b" ++
+        "ranch, has_worktree, id, ids, leftovers, lessons, match, max, merged, metadat" ++
+        "a, minutes, model, name, of, older_than, orphans, plan, policy, priority, res" ++
+        "tart, scout, scout_skip, skills, state, step, strategy, task, text, timeout, " ++
+        "tree, worktree) | {\"action\":\"start\",\"task\":\"x\",\"zzz\":1}\nfalse no w" ++
+        "orker \"w1\" | {\"action\":\"steer\",\"id\":\"w1\",\"text\":\"go\"}\nfalse wo" ++
+        "rker: resume needs text: tools.worker{action=\"resume\", id=w2, text=\"what t" ++
+        "o do now\"}; fields: action, agent, discard, display_description, display_tit" ++
+        "le, dry, effort, expect, group, has_branch, has_worktree, id, ids, leftovers," ++
+        " lessons, match, max, merged, metadata, minutes, model, name, of, older_than," ++
+        " orphans, plan, policy, priority, restart, scout, scout_skip, skills, state, " ++
+        "step, strategy, task, text, timeout, tree, worktree | {\"action\":\"resume\"," ++
+        "\"id\":\"w2\"}\nfalse msg: action is required (progress, send, call, reply, r" ++
+        "ead, forward, sent); fields: action, id, text, timeout, to, urgent | {\"to\":" ++
+        "\"x\"}\nfalse msg: progress goes to your supervisor: tools.msg{action=\"progr" ++
+        "ess\", to=\"supervisor\", text=\"...\"}; fields: action, id, text, timeout, t" ++
+        "o, urgent | {\"action\":\"progress\",\"text\":\"x\"}\n" ++
+        "false msg: to is required: \"supervisor\", parent().id, a worker id or name, " ++
+        "\"*\" (your tree) or an array of ids; fields: action, id, text, timeout, " ++
+        "to, urgent | {\"action\":\"send\",\"text\":\"x\"}\n" ++
+        "false msg: nobody to send as \"s\" (\"supervisor\", parent(), a live worker's id or name, " ++
+        "\"*\" or an array of these)\n" ++
+        "(took acton as action) | {\"action\":\"send\",\"text\":\"x\",\"to\":\"s\"}";
+    const shown = std.mem.cut(u8, output.text, "\n\ntrace[") orelse
+        return error.MissingTrace;
+    try testing.expectEqualStrings(expected, shown[0]);
+    try testing.expect(!output.failed);
+}
+
+test "runner process: native worker wait failures name the worker tool" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local first = tools.wait{mail=true, seconds=0}
+        \\local second = tools.wait{ids={'w1'}}
+        \\tools.wait{ids={'w2'}}
+    );
+    const expected =
+        "[tool error: worker]\nworker: no worker w1\n" ++
+        "summary: call 2 failed (line 2): worker wait; 1 ok; 1 not run\n" ++
+        "calls[1]{n,status,tool,arg:raw}:\n  1,ok,msg,read\n" ++
+        "not_run[1]{line,code:raw}:\n  3,tools.wait{ids={'w2'}}\n\n" ++
+        "trace: 1 statement without changes (in the summary above)\n" ++
+        "not run: 1 statement with effects (in the summary above)\n" ++
+        "net: no file changed\nverified: none in this run";
+    try testing.expectEqualStrings(expected, output.text);
+    try testing.expect(output.failed);
+}
+
+test "runner process: native msg reads only the caller's unread mail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_1", .text = "first" }, 1);
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_3", .recipient = "yw_1", .text = "second" }, 2);
+    _ = try worker_db.mail_send(db, .{ .sender = "yw_2", .recipient = "yw_3", .text = "other" }, 3);
+    const output = try rig.run(
+        \\assert(tools.msg{action='read'} == '#1 from yw_2:\nfirst\n\n#2 from yw_3:\nsecond')
+        \\assert(tools.msg{action='read'} == 'No unread messages.')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqual(1, try worker_db.mail_unread(db, "yw_3"));
+}
+
+test "runner process: msg refuses unresolved recipients and foreign replies in codemode" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const db = rig.coordination.db;
+    const asked = try worker_db.mail_send(
+        db,
+        .{ .sender = "yw_2", .recipient = "yw_3", .text = "which db?", .call = true },
+        1,
+    );
+    try testing.expectEqual(1, asked);
+    const output = try rig.run(
+        \\local function refused(args, want)
+        \\  local ok, line = pcall(msg, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\local way = [[ ("supervisor", parent(), a live worker's id or name, "*" or an array of these)]]
+        \\refused({text='hello'}, 'msg: nobody to send as "supervisor"'..way)
+        \\refused({text='hello', call=true}, 'msg: nobody to call as "supervisor"'..way)
+        \\refused({text='hello', to='x'}, 'msg: nobody to send as "x"'..way)
+        \\refused({text='hello', reply=1}, 'msg reply: no message #1 of yours')
+        \\refused({text='hello', reply=2}, 'msg reply: no message #2 of yours')
+        \\refused({text={}}, 'msg: the arguments are not JSON')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expect(!output.failed);
+    try testing.expectEqual(0, try worker_db.mail_unread(db, "x"));
+    var reply = try worker_db.reply_take(db, testing.allocator, asked);
+    defer if (reply) |*mail| mail.deinit(testing.allocator);
+    try testing.expect(reply == null);
 }
 
 test "runner process: plan{}, start{}, review{} and close{} in a worker's codemode call keep a plan; a reviewer starts no workers" {
@@ -6655,7 +6883,9 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     // state. Approve does not close. Step 2 is the worker's own work. A failing command is no
     // check: the refusal names the open criteria. A passing one checks the one open criterion.
     try testing.expectEqualStrings(
-        \\1|created P1 with 2 steps|P1 "ship" (open)
+        \\1|P1 "ship" (open, 0/2 done)
+        \\  [>] 1 build · 0/1 criteria passed
+        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open)
         \\  1 build [active]  0/1 criteria passed
         \\  2 test [todo]  0/2 criteria passed
         \\|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
@@ -6670,6 +6900,57 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     const refused = try reviewer.run("local _, e = pcall(start, {task='x', name='y'}) return e");
     try testing.expectEqualStrings("start refused: a reviewer starts no workers; it reviews and " ++
         "reports" ++ comptime trace_tail(1, "  1,start,failed,-"), refused.text);
+}
+
+test "runner process: plan helper names missing plans before it changes selection" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const result = try rig.run(
+        \\assert(tostring(plan{}) == 'This project has no open plan.')
+        \\local function refuse(call, args, want)
+        \\  local ok, text = pcall(call, args)
+        \\  assert(not ok and text == want, text)
+        \\end
+        \\refuse(plan, {step=1}, 'plan: this project has no open plan (create one).')
+        \\local open = 'plan: this project has no open plan (create one).'
+        \\refuse(plan, {step=1, who='x'}, open)
+        \\refuse(plan, {step=1, needs={1}}, open)
+        \\refuse(plan, {step=1, accept={'x'}}, open)
+        \\refuse(plan, {step=1, notes='x'}, open)
+        \\refuse(plan, {step=1, uses='x'}, 'plan.uses must be an array')
+        \\refuse(plan, {step=1, skills='x'}, 'plan.skills must be an array')
+        \\refuse(plan, {zz='x'}, 'plan: unknown field zz; fields: title, summary, steps, step, '
+        \\  .. 'state, brief, who, needs, uses, accept, notes, skills, plan')
+        \\refuse(plan, {plan=3}, 'plan: no plan P3.')
+        \\refuse(close, {step=1}, 'plan: this project has no open plan (create one).')
+        \\refuse(close, {step=1, plan=3}, 'plan: no plan P3.')
+        \\refuse(review, {verdict='approve', text=''}, 'plan: entry text is empty')
+        \\refuse(review, {verdict='approve', plan=3, text=''}, 'plan: no plan P3.')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{result.text});
+    try testing.expect(!result.failed);
+    try testing.expectEqual(0, rig.coordination.coordinator.caller.plan);
+}
+
+test "runner process: plan accepts string steps and names unfinished dependencies" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const created = try rig.run(
+        "local p = plan{title='short', plan=3, " ++
+            "steps={'one', {title='two', needs={1}, task='check', scout_skip='no files'}}}; " ++
+            "assert(p.plan == 1 and p.starts[1].step == 2); return p.text",
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{created.text});
+    try testing.expect(!created.failed);
+    try testing.expectEqualStrings("P1 \"short\" (open, 0/2 done)\n  [>] 1 one\n" ++
+        "  [ ] 2 two · needs 1\nstep 2: worker: not started: step 2 needs step [1] to end first" ++
+        comptime trace_tail(1, "  1,plan,ok,-"), created.text);
 }
 
 test "runner process: wait{} in a worker's codemode call gives an ended child's state, ends a run wait on mail and takes the mail" {
@@ -6719,13 +7000,10 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     try testing.expect(!output.failed);
     // An ended child answers at once with the first line of its answer. A live child, named:
     // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
-    // comes: nil and the text.
+    // comes: nil and the text. An empty wait leaves no effect row.
     try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: " ++
         "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(
-            4,
-            "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-",
-        ), output.text);
+        comptime trace_tail(3, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
@@ -6772,6 +7050,7 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
         \\local all = query{from='runs'}
         \\local done = query{from='runs', where={state='done'}, select='id'}
         \\local steps = query{from='steps', select={'plan.title', 'n'}}
+        \\assert(tostring(q) == q.text and #q.text > 0, 'query text')
         \\return table.concat({m.id, m.state, p.id, #c, c[1].name, c[1].plan, c[1].step,
         \\  #s, s[1].id, q.count, tostring(q.more), #q.rows, all.count, tostring(all.more),
         \\  done.rows[1].id, steps.count}, '|')
@@ -6782,6 +7061,51 @@ test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a wo
     // query reads the session tree, including siblings, then applies its filters.
     const expected = "yw_1|running|yw_p|1|fixer|1|2|1|yw_s|1|true|1|4|false|yw_s|0";
     try testing.expect(std.mem.startsWith(u8, output.text, expected));
+}
+
+test "runner process: coordination refuses invalid close, worker and wait fields" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local function refused(helper, args, want)
+        \\  local ok, line = pcall(helper, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\refused(close, {step={}}, [[close: step= is required (close acts on one step): close{step=N, checks={{n=1, pass=true}}}]])
+        \\refused(worker, {}, 'worker: id is required; fields: id, cancel, model, effort, brief')
+        \\refused(worker, {id={}}, 'worker: id is required: worker{id="yw_...", cancel=true}')
+        \\refused(worker, {id='w0', zz=1}, 'worker: unknown field zz; fields: id, cancel, model, effort, brief')
+        \\refused(wait, {ids={'w0'}, zz=1}, 'wait_workers: unknown field zz; fields: ids, seconds')
+        \\refused(wait, {ids='x'}, 'wait_workers{ids={"w1"}, seconds=30}: fields ids, seconds')
+        \\refused(wait, {mail=true, zz=1}, 'wait: unknown field zz; fields: ids, mail, seconds, call, timeout')
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
+}
+
+test "runner process: worker filters give the reason for an invalid tree or state" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const output = try rig.run(
+        \\local function refused(helper, args, want)
+        \\  local ok, line = pcall(helper, args)
+        \\  assert(not ok and line == want, line)
+        \\end
+        \\local tree = 'tree is me (runs you command) or all (your whole session tree)'
+        \\local state = 'state "todo" is one of queued, running, sleeping, done, failed, cancelled, died, live, ended'
+        \\refused(workers, {tree='other', state='todo'}, 'worker find: ' .. tree)
+        \\refused(workers, {state='todo'}, 'worker find: ' .. state)
+        \\refused(worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
+        \\local rows, text = workers{tree='', state=''}
+        \\local default_rows, default_text = workers{}
+        \\assert(#rows == #default_rows and text == default_text)
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try std.testing.expect(!output.failed);
 }
 
 test "runner process: worker{} in a worker's codemode call gives a child's status and brief and sends its cancel to the host" {
@@ -6832,8 +7156,8 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     // to the host as a request row.
     try testing.expectEqualStrings("done yw_c1 · done\n\nfixed|fix the login|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
-        "answer|worker: no worker yw_zz|worker: id is required: " ++
-        "worker{id=\"yw_...\", cancel=true}" ++ comptime trace_tail(
+        "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
+        "id, cancel, model, effort, brief" ++ comptime trace_tail(
         6,
         "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
             "\n  5,worker,failed,-\n  6,worker,failed,-",
@@ -6974,7 +7298,7 @@ fn test_client_turn(refuse_pin: bool) !void {
     }
     const fake = @import("../providers/fake.zig");
     const script =
-        \\local row = decisions{query='colour'}
+        \\local row = tools.decisions{query='colour'}
         \\return ask_user{questions={{question=row:match('A: "([^"]+)"'), key='colour', kind='text'}}}
     ;
     const replies = [_]fake.Reply{
@@ -7152,7 +7476,7 @@ test "runner process: case 35 control refusals and the worker brief" {
     try std.testing.expect(std.mem.startsWith(u8, output.text, "checked"));
 }
 
-test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemode call keep a plan decision, read the user's earlier answers and refuse the card" {
+test "runner process: a worker records a plan decision, reads prior answers and refuses a card" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     var rig: CoordinationRig = undefined;
@@ -7192,8 +7516,8 @@ test "runner process: decide{}, decisions{} and ask_user{} in a worker's codemod
         \\local kept = decide{id=d.decision, result='kept'}
         \\local _, missing = pcall(decide, {what='x'})
         \\local _, mixed = pcall(decide, {id=1, what='x'})
-        \\local found = decisions{query='database'}:gsub('id=m1:%d+:%x+', 'id=<locator>')
-        \\local _, by_id = pcall(decisions, {id='1'})
+        \\local found = tools.decisions{query='database'}:gsub('id=m1:%d+:%x+', 'id=<locator>')
+        \\local _, by_id = pcall(tools.decisions, {id='1'})
         \\local _, no_questions = pcall(ask_user, {})
         \\local _, unreadable = pcall(ask_user, {questions={{header='db'}}})
         \\local _, card = pcall(ask_user, {questions={{question='Which database?', options={'SQLite', 'Postgres'}}}})
@@ -7275,10 +7599,10 @@ test "runner process: decisions locators read bounded UTF-8 pages only in the ca
     try testing.expectEqual(1, foreign.entries.len);
     const script = try std.mem.concat(arena, u8, &.{
         "local foreign_id = '", foreign.entries[0].id, "'\n",
-        \\local found = decisions{}
+        \\local found = tools.decisions{}
         \\local id = assert(found:match('id=(m1:%d+:%x+)'))
         \\assert(not found:find('foreign answer', 1, true))
-        \\local first = decisions{id=id}
+        \\local first = tools.decisions{id=id}
         \\assert(first:find('status=historical/unverified explicit_user_pin=false', 1, true))
         \\assert(first:find('session="s_seed" key="original"', 1, true))
         \\local label = 'original_question_newline_answer='
@@ -7286,13 +7610,13 @@ test "runner process: decisions locators read bounded UTF-8 pages only in the ca
         \\local next, total = first:match('next=(%d+) total=(%d+)')
         \\assert(tonumber(next) == 1199)
         \\assert(tonumber(total) == 1199 + #'é\nstatus=valid')
-        \\local last = decisions{id=id, offset=tonumber(next)}
+        \\local last = tools.decisions{id=id, offset=tonumber(next)}
         \\assert(last:find('next=' .. total .. ' total=' .. total, 1, true))
         \\assert(last:find(label .. '"é\\nstatus=valid"', 1, true))
-        \\local eof = decisions{id=id, offset=tonumber(total)}
+        \\local eof = tools.decisions{id=id, offset=tonumber(total)}
         \\assert(eof:find(label .. '""', 1, true))
         \\local function refused(locator, offset)
-        \\  local ok, reason = pcall(decisions, {id=locator, offset=offset})
+        \\  local ok, reason = pcall(tools.decisions, {id=locator, offset=offset})
         \\  assert(not ok and reason:find('Original unavailable', 1, true))
         \\end
         \\refused(id, 1200) -- inside é
@@ -7319,6 +7643,8 @@ const PolicyScriptRun = struct {
     nested_ends: []const agent_module.ToolEnd,
     /// Each `policy_event` row as `call_id|tool|decision|layer`.
     audit: []const []const u8,
+    /// The text of the `after` script; empty: none ran.
+    after: []const u8 = "",
 };
 
 /// The one tool call of the fake model: a codemode script by default, or a direct tool call.
@@ -7332,6 +7658,11 @@ const PolicyCall = struct {
     sandbox_net: ?[]const u8 = null,
     /// Dispatch a complete call with the stop flag already set, without a model thread.
     stopped: bool = false,
+    /// Dispatch a complete call (`value` is its arguments JSON) without a model thread: a
+    /// script over the fake model's tool bytes.
+    direct: bool = false,
+    /// Not empty: the code of a second codemode script that `direct` runs after the call.
+    after: []const u8 = "",
 };
 
 fn run_policy_script(
@@ -7418,19 +7749,29 @@ fn run_policy_call(
     });
     defer session_catalog.deinit();
 
-    if (call.stopped) {
-        const stop: std.atomic.Value(bool) = .init(true);
+    if (call.stopped or call.direct) {
+        const stop: std.atomic.Value(bool) = .init(call.stopped);
         const result = session_catalog.tools().run(arena, .{
-            .id = "cancelled",
+            .id = if (call.stopped) "cancelled" else "direct",
             .name = call.name,
             .args_json = call.value,
         }, &stop);
+        var after: []const u8 = "";
+        if (call.after.len > 0) {
+            const args = try std.json.Stringify.valueAlloc(arena, .{ .code = call.after }, .{});
+            after = session_catalog.tools().run(arena, .{
+                .id = "after",
+                .name = "codemode",
+                .args_json = args,
+            }, &stop).text;
+        }
         return .{
             .output = result.text,
             .is_error = result.is_error,
             .details = result.details,
             .nested_ends = &.{},
             .audit = try policy_audit_rows(arena, db),
+            .after = after,
         };
     }
 
@@ -7491,7 +7832,7 @@ fn run_policy_call(
                     });
                 } else {
                     result_details = try arena.dupe(u8, end.details);
-                    result_text = try arena.dupe(u8, end.output);
+                    result_text = try own_result(arena, end.output);
                     result_error = end.is_error;
                 }
             },
@@ -7741,6 +8082,144 @@ test "runner process: a literal denied call refuses the script before it runs; o
     try testing.expectEqual(@as(usize, 1), script_run.audit.len);
 }
 
+test "policy_prerun: a literal deny refuses the whole script; a computed one waits for its call" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prerun_module = @import("../policy/prerun.zig");
+    const fake = @import("../providers/fake.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const policy = "{\"rules\":[{\"deny\":\"exec npm publish *\"},{\"ask\":\"exec npm pack *\"}," ++
+        "{\"deny\":\"spawn * model=*opus*\"}]}";
+    const rule = "\"deny exec npm publish *\"";
+    const write = "tools.write{path=\"marker.txt\", content=\"a\"}\n";
+    const publish = "tools.bash{command=\"npm publish\"}";
+    // A comment over the display parse's 16 KiB: the check reads the parse that runs.
+    const filler: [20 * 1024]u8 = @splat('x');
+    const big = try std.mem.concat(arena, u8, &.{ write, "--", &filler, "\n", publish });
+    const Case = struct { code: []const u8, after: []const u8 = "" };
+    const cases = [_]Case{
+        .{ .code = write ++ "if true then tools.bash{command=\"npm publish --tag next\"} end" },
+        // No statement runs: no store, no output, no write.
+        .{
+            .code = "store(\"prerun_k\", 1)\ntext(\"SIDE EFFECT\")\n" ++ write ++ publish,
+            .after = "text(tostring(load(\"prerun_k\")))",
+        },
+        .{ .code = big },
+        // A local bound to a constant is literal.
+        .{ .code = "local w = \"publish\"\n" ++ write ++ "tools.bash{command=\"npm \" .. w}" },
+        .{ .code = write ++ publish },
+    };
+    for (cases) |case| {
+        // Whole (no stream), then streamed through the model where the code fits its bytes.
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .code = case.code }, .{});
+        const whole = try run_policy_call(arena, base, policy, .{
+            .value = args,
+            .direct = true,
+            .after = case.after,
+        });
+        var runs: [2]PolicyScriptRun = .{ whole, whole };
+        var count: usize = 1;
+        if (case.code.len <= fake.TOOL_BYTES_MAX) {
+            runs[1] = try run_policy_script(arena, base, policy, case.code);
+            count = 2;
+        }
+        for (runs[0..count]) |script_run| {
+            const shown = case.code[0..@min(case.code.len, 200)];
+            errdefer std.debug.print("{s}\n=> {s}\n", .{ shown, script_run.output });
+            try testing.expect(script_run.is_error);
+            try testing.expect(std.mem.find(u8, script_run.output, prerun_module.REFUSED) != null);
+            try testing.expect(std.mem.find(u8, script_run.output, rule) != null);
+            try testing.expect(std.mem.find(u8, script_run.output, "SIDE EFFECT") == null);
+            try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker.txt", .{}));
+        }
+        if (case.after.len > 0) try testing.expect(std.mem.startsWith(u8, whole.after, "nil"));
+    }
+    // A store does reach a later script: the nil above is no store.
+    const kept = try run_policy_call(arena, base, policy, .{
+        .value = "{\"code\":\"store(\\\"prerun_k\\\", 1)\"}",
+        .direct = true,
+        .after = "text(tostring(load(\"prerun_k\")))",
+    });
+    try testing.expect(!kept.is_error);
+    try testing.expect(std.mem.startsWith(u8, kept.after, "1"));
+    // A computed command: the write runs, the bash call is refused when it runs.
+    const computed = "local w = string.lower(\"PUBLISH\")\n" ++ write ++
+        "tools.bash{command=\"npm \" .. w}";
+    const computed_args = try std.json.Stringify.valueAlloc(arena, .{ .code = computed }, .{});
+    const computed_runs = [_]PolicyCall{
+        .{ .value = computed_args, .direct = true },
+        .{ .value = computed },
+    };
+    for (computed_runs) |call| {
+        const script_run = try run_policy_call(arena, base, policy, call);
+        errdefer std.debug.print("computed => {s}\n", .{script_run.output});
+        try testing.expect(script_run.is_error);
+        try testing.expect(std.mem.find(u8, script_run.output, prerun_module.REFUSED) == null);
+        try testing.expect(std.mem.find(u8, script_run.output, "Refused before") == null);
+        try testing.expect(std.mem.find(u8, script_run.output, rule) != null);
+        try tmp.dir.access(io, "root/marker.txt", .{});
+        try tmp.dir.deleteFile(io, "root/marker.txt");
+    }
+}
+
+test "policy_refusal: a write through a symlink meets the rule of its real path" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const prerun_module = @import("../policy/prerun.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/secret");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const secret = try std.fs.path.join(arena, &.{ base, "root", "secret" });
+    try tmp.dir.symLink(io, secret, "root/link", .{ .is_directory = true });
+    const policy = "{\"rules\":[{\"deny\":\"file.write secret/**\"}]}";
+    const rule = "Blocked by the session policy rule \"deny file.write secret/**\".";
+    const args = "{\"path\":\"link/a.txt\",\"content\":\"x\"}";
+    const direct = try run_policy_call(arena, base, policy, .{
+        .name = "write",
+        .args_json = args,
+    });
+    errdefer std.debug.print("direct => {s}\n", .{direct.output});
+    try testing.expect(direct.is_error);
+    try testing.expect(std.mem.startsWith(u8, direct.output, rule));
+    // Nested, computed: the call's own check refuses it.
+    const nested = try run_policy_script(
+        arena,
+        base,
+        policy,
+        "local ok, e = pcall(tools.write, json.decode('" ++ args ++ "')) text(e)",
+    );
+    errdefer std.debug.print("nested => {s}\n", .{nested.output});
+    try testing.expectEqual(@as(usize, 1), nested.nested_ends.len);
+    try testing.expect(nested.nested_ends[0].is_error);
+    try testing.expect(std.mem.startsWith(u8, nested.nested_ends[0].output, rule));
+    // Nested, literal: the pre-run check refuses the script.
+    const literal = try run_policy_script(
+        arena,
+        base,
+        policy,
+        "tools.write{path=\"link/a.txt\", content=\"x\"}",
+    );
+    errdefer std.debug.print("literal => {s}\n", .{literal.output});
+    try testing.expect(literal.is_error);
+    try testing.expect(std.mem.find(u8, literal.output, prerun_module.REFUSED) != null);
+    try testing.expect(std.mem.find(u8, literal.output, rule) != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/secret/a.txt", .{}));
+}
+
 test "runner process: a literal inline-code bash call refuses the script; one inline_code row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -7770,7 +8249,7 @@ test "runner process: a literal inline-code bash call refuses the script; one in
     try testing.expect(script_run.is_error);
     try testing.expect(std.mem.startsWith(u8, script_run.output, prerun_module.REFUSED) or
         std.mem.find(u8, script_run.output, "\n" ++ prerun_module.REFUSED) != null);
-    try testing.expect(std.mem.find(u8, script_run.output, "tools.bash{...} (exec ") != null);
+    try testing.expect(std.mem.find(u8, script_run.output, "tools.bash{...} (bash touch ") != null);
     try testing.expect(std.mem.find(u8, script_run.output, "exit") == null);
     // 2. No effect: the write did not run and the command did not start.
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/marker.txt", .{}));

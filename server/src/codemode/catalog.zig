@@ -64,11 +64,15 @@ pub const Result = struct {
     /// The structured fields as one JSON object ("": none).
     details_json: []const u8 = "",
     failed: bool = false,
+    /// The grep result includes a read-only outline of its hits.
+    outline_read: bool = false,
     /// A script's result: the calls it made, in run order.
     nested: []const Nested = &.{},
     /// A navigation line for the model ("" none): the run shows it after the script's output,
     /// never in the text the script gets.
     nav: []const u8 = "",
+    /// The id of the plan this call created (0: none).
+    created_plan: i64 = 0,
 };
 
 /// One call a script made, for the agent's guide. The strings live with the result.
@@ -81,12 +85,15 @@ pub const Nested = struct {
     failed: bool = false,
     /// The gate refused the call: it ran nothing.
     refused: bool = false,
+    /// The script asked for structured data instead of the display text.
+    structured: bool = false,
     /// The call's number in the script, from 1.
     number: u32 = 0,
     /// The unified patch of a write or an edit; else empty.
     patch: []const u8 = "",
     /// The record was past its byte budget: the patch was not kept.
     patch_omitted: bool = false,
+    created_plan: i64 = 0,
 
     pub const Status = enum { ok, @"error" };
 };
@@ -115,6 +122,8 @@ pub const CallId = enum(u32) { _ };
 
 pub const StartError = error{ OutOfMemory, UnknownTool };
 
+pub const BashPurpose = harness_catalog.BashPurpose;
+pub const StartOptions = harness_catalog.StartOptions;
 pub const Catalog = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -128,7 +137,7 @@ pub const Catalog = struct {
             context: *anyopaque,
             name: []const u8,
             args_json: []const u8,
-            structured: bool,
+            options: StartOptions,
             stop: *const std.atomic.Value(bool),
         ) StartError!CallId,
         /// The result of call `id`, its text in `arena`.
@@ -148,7 +157,17 @@ pub const Catalog = struct {
         structured: bool,
         stop: *const std.atomic.Value(bool),
     ) StartError!CallId {
-        return catalog.vtable.start(catalog.context, name, args_json, structured, stop);
+        return catalog.start_with(name, args_json, .{ .structured = structured }, stop);
+    }
+
+    pub fn start_with(
+        catalog: Catalog,
+        name: []const u8,
+        args_json: []const u8,
+        options: StartOptions,
+        stop: *const std.atomic.Value(bool),
+    ) StartError!CallId {
+        return catalog.vtable.start(catalog.context, name, args_json, options, stop);
     }
 
     pub fn wait(catalog: Catalog, id: CallId, arena: std.mem.Allocator) error{OutOfMemory}!Result {

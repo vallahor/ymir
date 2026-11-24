@@ -72,9 +72,14 @@ pub const Action = union(enum) {
     restore,
     add_selection,
     open_file: FileIndex,
+    focus_terminal,
+    close_terminal: TerminalTabs.Id,
 };
 
 pub const Launcher = enum { closed, center, right, worker, session };
+pub const Surface = enum(u8) { diff, files, pulls };
+pub const LauncherChoice = enum(u8) { diff, files, pulls, terminal };
+const TerminalTabs = @import("TerminalTabs.zig");
 
 /// The sizes of the pane in the unit of its metrics.
 pub const Sizes = struct {
@@ -172,10 +177,13 @@ pub const DiffView = struct {
     rows: patch.Store = .{},
     body: body_file.Body = .{},
     wants_refresh: bool = false,
+    surface: Surface = .diff,
+    launcher_choice: ?LauncherChoice = null,
+    terminal_requested: bool = false,
+    pull_tab: ?@import("github.zig").Number = null,
     source: enum { pending, git, recorded } = .pending,
     probe_source: bool = false,
     jump: ?u32 = null,
-    surface: enum { diff, files } = .diff,
     launcher: Launcher = .closed,
     worker_menu_owner: ymui.Id = .none,
     files: [FILES_MAX]File = undefined,
@@ -354,7 +362,12 @@ pub const DiffView = struct {
     }
 };
 
-pub const DrawOptions = struct { width: f32, code_font: i32 };
+pub const DrawOptions = struct {
+    width: f32,
+    code_font: i32,
+    project_open: bool = false,
+    terminals: ?*TerminalTabs = null,
+};
 
 /// The pane: the tab strip, then the Changes view. `maxed`: the pane covers the frame, and the
 /// strip offers "Restore layout" in place of the expand button.
@@ -367,7 +380,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
         .height = .grow,
     });
     const pane_width = if (ctx.box_of(pane)) |box| box.width else sizes.narrow + 1;
-    const action = try draw_strip(view, ctx, sizes, maxed);
+    const action = try panel_strip(view, ctx, sizes, maxed, null, options.terminals);
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     if (try draw_toolbar(view, ctx, sizes, pane_width, width)) ctx.refresh(@src());
     _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
@@ -388,7 +401,7 @@ pub fn draw(view: *DiffView, ctx: *Context, maxed: bool, options: DrawOptions) E
         });
         ymui.column_end(ctx);
         break :empty .none;
-    } else try draw_files(view, ctx, sizes, options.code_font);
+    } else try draw_files(view, ctx, sizes, options);
     if (view.tree and view.count > 0) try draw_tree(view, ctx, sizes);
     ymui.row_end(ctx);
     if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
@@ -420,9 +433,16 @@ fn strip_end(ctx: *Context) void {
     ymui.row_end(ctx);
 }
 
-fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, insets: ymui.element.Insets) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{
-        .tag = tag,
+const PanelTab = enum { panel_tab, open_file_tab };
+
+fn tab_begin(
+    ctx: *Context,
+    sizes: Sizes,
+    tab: PanelTab,
+    insets: ymui.element.Insets,
+) Error!ymui.Id {
+    const id = try ymui.row_begin(ctx, @src(), .{
+        .tag = @tagName(tab),
         .height = .{ .fixed = sizes.tab_height },
         .insets = insets,
         .square_bottom = ctx.metrics.unit == .pixel,
@@ -431,8 +451,12 @@ fn tab_begin(ctx: *Context, sizes: Sizes, tag: []const u8, insets: ymui.element.
         .radius = .round,
         .align_y = .center,
     });
-    const inset = @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1);
+    const inset = switch (tab) {
+        .panel_tab => sizes.tab_pad,
+        .open_file_tab => @max(sizes.tab_pad, ctx.text_advance(.small, " ") + 1),
+    };
     try space(ctx, @src(), inset);
+    return id;
 }
 
 const TabAction = enum { none, select, close, pin };
@@ -584,7 +608,7 @@ pub fn main_strip(
         app.activate_worker_tab(null);
         ctx.refresh(@src());
     }
-    const picked = try view_launcher(view, ctx, sizes, .center, app);
+    const picked = try view_launcher(view, ctx, sizes, .center, app, &app.terminals);
     var act: TabAction = .none;
     var index: u32 = 0;
     var ids: [@import("worker_tabs.zig").WORKERS_MAX]ymui.Id = undefined;
@@ -654,21 +678,22 @@ fn drop_worker(ctx: *Context, app: *App, ids: []const ymui.Id) Error!void {
     }, .{ .fill = .accent, .tag = "tab_insertion" });
 }
 
-fn draw_strip(view: *DiffView, ctx: *Context, sizes: Sizes, maxed: bool) Error!Action {
-    return panel_strip(view, ctx, sizes, maxed, null);
-}
-
 pub fn panel_strip(
     view: *DiffView,
     ctx: *Context,
     sizes: Sizes,
     maxed: bool,
     files: ?*@import("files_view.zig"),
+    terminals: ?*TerminalTabs,
 ) Error!Action {
     var action: Action = .none;
     try strip_begin(ctx, sizes, "panel_tabs");
-    try tab_begin(ctx, sizes, "panel_tab", .{ .top = .xs, .bottom = .tab_gap });
-    const icon: Icon = if (view.surface == .files) .folder else .file_diff;
+    const base = try tab_begin(ctx, sizes, .panel_tab, .{ .top = .xs, .bottom = .tab_gap });
+    const icon: Icon = switch (view.surface) {
+        .diff => .file_diff,
+        .files => .folder,
+        .pulls => .git_pull_request,
+    };
     _ = try ymui.label(ctx, @src(), icon.glyph(), .{
         .color = .strong,
         .icon = icon,
@@ -676,15 +701,20 @@ pub fn panel_strip(
         .wrap = .none,
     });
     try space(ctx, @src(), sizes.tab_gap);
-    const title = if (view.surface == .files) "Files" else "Diff";
+    const title = switch (view.surface) {
+        .diff => "Diff",
+        .files => "Files",
+        .pulls => "Pull requests",
+    };
     const opened = if (files) |state| state.open_path() else null;
-    if (opened != null) {
+    if (opened != null or view.pull_tab != null) {
         if (try ymui.button(ctx, @src(), title, .{
             .style = .subtle,
             .tag = "files_back",
             .role = .small,
         })) {
-            files.?.open_len = 0;
+            if (files) |state| state.open_len = 0;
+            view.pull_tab = null;
             ctx.refresh(@src());
         }
     } else {
@@ -702,7 +732,7 @@ pub fn panel_strip(
     try space(ctx, @src(), if (ctx.metrics.unit == .cell) sizes.tab_gap else sizes.tab_pad / 2);
     ymui.row_end(ctx);
     if (opened) |name| {
-        try tab_begin(ctx, sizes, "open_file_tab", .{ .top = .xs, .bottom = .tab_gap });
+        _ = try tab_begin(ctx, sizes, .open_file_tab, .{ .top = .xs, .bottom = .tab_gap });
         _ = try ymui.label(ctx, @src(), std.fs.path.basenamePosix(name), .{
             .color = .text,
             .role = .small,
@@ -711,8 +741,20 @@ pub fn panel_strip(
         });
         ymui.row_end(ctx);
     }
+    if (terminals) |tabs| {
+        if (tabs.selected != null and action != .close) {
+            if (ctx.target_of(base)) |target| {
+                if (ymui.element.clicked(ctx, @src(), target)) {
+                    tabs.selected = null;
+                    ctx.refresh(@src());
+                }
+            }
+        }
+        const tab_action = try terminal_tabs(ctx, sizes, tabs);
+        if (action == .none) action = tab_action;
+    }
     try ymui.spacer(ctx, @src(), .none);
-    _ = try view_launcher(view, ctx, sizes, .right, null);
+    _ = try view_launcher(view, ctx, sizes, .right, null, terminals);
     if (maxed) {
         if (try ymui.button(ctx, @src(), "Restore layout", .{
             .tag = "panel_restore",
@@ -728,6 +770,41 @@ pub fn panel_strip(
     return action;
 }
 
+fn terminal_tabs(ctx: *Context, sizes: Sizes, tabs: *TerminalTabs) Error!Action {
+    var action: Action = .none;
+    for (tabs.slots) |slot| {
+        const tab = slot orelse continue;
+        const number = @backingInt(tab.id);
+        const selected = tab.id == tabs.selected;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .key = .{ .number = number },
+            .height = .{ .fixed = sizes.tab_height },
+            .gap = .tab_gap,
+            .insets = .{ .left = .md, .right = .md, .top = .xs, .bottom = .tab_gap },
+            .square_bottom = true,
+            .radius = .round,
+            .fill = if (selected) ctx.options.theme.panel_fill else .none,
+            .align_y = .center,
+        });
+        defer ymui.row_end(ctx);
+        var title: [24]u8 = undefined;
+        const label = std.mem.print(&title, "Terminal {d}", .{number}) catch unreachable;
+        if (try ymui.button(ctx, @src(), label, .{
+            .tag = "terminal_tab",
+            .style = .subtle,
+            .role = .small,
+            .on = selected,
+        })) {
+            tabs.selected = tab.id;
+            action = .focus_terminal;
+        }
+        if (try square(ctx, @src(), .close, sizes.tab_close, false, false, "terminal_close")) {
+            action = .{ .close_terminal = tab.id };
+        }
+    }
+    return action;
+}
+
 /// Both strips open the same choices. Keep rows disabled until their views exist.
 fn view_launcher(
     view: *DiffView,
@@ -735,6 +812,7 @@ fn view_launcher(
     sizes: Sizes,
     owner: Launcher,
     app: ?*App,
+    terminals: ?*TerminalTabs,
 ) Error!bool {
     assert(owner != .closed);
     const tag = if (owner == .center) "center_plus" else "surf_plus";
@@ -750,6 +828,7 @@ fn view_launcher(
     defer ymui.row_end(ctx);
     if (try square(ctx, @src(), .plus, sizes.strip_button, view.launcher == owner, false, tag)) {
         view.launcher = if (view.launcher == owner) .closed else owner;
+        view.launcher_choice = null;
         ctx.refresh(@src());
     }
     if (view.launcher != owner) return false;
@@ -770,18 +849,51 @@ fn view_launcher(
     const picked = try ymui.list_item(ctx, @src(), "Diff", .{
         .tag = "view_diff",
         .icon = .file_diff,
+        .selected = view.launcher_choice == .diff,
     });
     const files_picked = try ymui.list_item(ctx, @src(), "Files", .{
         .tag = "view_files",
         .icon = .folder,
+        .selected = view.launcher_choice == .files,
     });
     if (files_picked) {
         view.surface = .files;
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    const names = .{ "Plan", "Terminal", "Image", "/btw" };
-    const icons = .{ .file, .terminal, .file, .message_square };
+    const pulls_picked = ctx.metrics.unit == .pixel and try ymui.component.menu_item(
+        ctx,
+        @src(),
+        "Pull requests",
+        "L",
+        .{
+            .tag = "view_pulls",
+            .icon = .git_pull_request,
+            .selected = view.launcher_choice == .pulls,
+        },
+    );
+    if (pulls_picked) {
+        view.surface = .pulls;
+        view.pull_tab = null;
+        view.launcher = .closed;
+        ctx.refresh(@src());
+    }
+    if (terminals) |tabs| {
+        if (ctx.metrics.unit == .pixel and tabs.available) {
+            if (try ymui.component.menu_item(ctx, @src(), "Terminal", "T", .{
+                .tag = "view_terminal",
+                .icon = .terminal,
+                .selected = view.launcher_choice == .terminal,
+            })) {
+                view.terminal_requested = true;
+                view.launcher = .closed;
+                ctx.refresh(@src());
+            }
+        }
+        if (picked or files_picked or pulls_picked) tabs.selected = null;
+    }
+    const names = .{ "Plan", "Image", "/btw" };
+    const icons = .{ .file, .file, .message_square };
     inline for (names, icons) |name, icon| {
         _ = try ymui.list_item(ctx, @src(), name, .{
             .key = .{ .text = name },
@@ -807,7 +919,7 @@ fn view_launcher(
         view.launcher = .closed;
         ctx.refresh(@src());
     }
-    return picked or files_picked;
+    return picked or files_picked or pulls_picked;
 }
 
 /// Draws the toolbar; true when a toggle changed the view.
@@ -937,7 +1049,8 @@ fn draw_branches(view: *const DiffView, ctx: *Context, sizes: Sizes, pane_width:
     _ = try label_button(ctx, @src(), sizes, "base", view.base(), .small);
 }
 
-fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Error!Action {
+fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, options: DrawOptions) Error!Action {
+    const code_font = options.code_font;
     const list = try ymui.column_begin(ctx, @src(), .{
         .tag = "diff_list",
         .width = .grow,
@@ -945,6 +1058,20 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
         .clip_x = true,
         .clip_y = true,
     });
+    if (options.project_open and view.count == 0 and ctx.metrics.unit == .pixel) {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .padding = .md,
+            .align_x = .center,
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), "No recorded patches.", .{
+            .color = .faint,
+            .role = .small,
+        });
+        ymui.column_end(ctx);
+    }
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
     const tint = try view.reveal_tint(ctx);

@@ -302,8 +302,8 @@ pub const BackendAgent = struct {
         return from(context).current().next();
     }
 
-    fn forward_answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
-        from(context).current().answer(call_id, allow);
+    fn forward_answer(context: *anyopaque, key: agent_module.ApprovalKey, allow: bool) void {
+        from(context).current().answer(key, allow);
     }
 
     fn forward_stats(context: *anyopaque) agent_module.Stats {
@@ -803,9 +803,9 @@ pub const ClaudeAgent = struct {
         claude.ask_input.clearRetainingCapacity();
     }
 
-    fn answer(context: *anyopaque, call_id: []const u8, allow: bool) void {
+    fn answer(context: *anyopaque, key: agent_module.ApprovalKey, allow: bool) void {
         const claude = from(context);
-        if (!std.mem.eql(u8, call_id, claude.ask_call.items)) return;
+        if (!std.mem.eql(u8, key.call_id, claude.ask_call.items)) return;
         const behavior: Behavior = if (allow) .allow else .deny;
         claude.send_permission(
             claude.ask_request.items,

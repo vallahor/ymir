@@ -24,6 +24,8 @@ const schema_file = @import("schema.zig");
 const model_tools = @import("model_tools.zig");
 const markdown = @import("markdown.zig");
 const providers_file = @import("settings_providers.zig");
+const App = @import("app.zig").App;
+const sidebar = @import("sidebar.zig");
 
 pub const wire = ymir_client.wire;
 const Allocator = std.mem.Allocator;
@@ -77,6 +79,11 @@ pub const Level = enum(u8) { root, settings, models, access, themes, values, edi
 pub const MODEL_PLACEHOLDER = "Filter models…";
 /// The heading of the command palette's rows.
 pub const ACTIONS_HEADING = "Actions";
+pub const SEARCH_HINT = "Search sessions (title or project) and actions";
+const COMMAND_WIDTH = 560;
+const COMMAND_TOP = 72;
+const RECENT_MAX = 12;
+const SESSION_SCAN_MAX = 200;
 
 /// The filter line of the themes when it is empty.
 pub const THEME_PLACEHOLDER = "Select Theme...";
@@ -151,6 +158,12 @@ pub const Action = union(enum) {
     models,
     /// The command palette's "Settings: PAGE": the Settings window at this page.
     page: Page,
+    toggle_changes,
+    compact,
+    copy_session_path,
+    manage_skills,
+    skills_menu,
+    session: u32,
 };
 
 pub const Row = struct {
@@ -186,7 +199,12 @@ pub const Palette = struct {
     /// The navigation shows.
     shown: bool = false,
     from_footer: bool = false,
+    command_focus: bool = false,
+    command_reveal: bool = false,
     level: Level = .settings,
+    workspace_actions_only: bool = false,
+    can_copy_session_path: bool = false,
+    can_install_skills: bool = false,
     /// The index in `schema` of the setting whose level shows.
     setting: u8 = 0,
     /// The levels above the one that shows, the top first.
@@ -201,6 +219,10 @@ pub const Palette = struct {
     /// ⌘A selected the whole filter: the next typed text or Backspace replaces it.
     filter_all: bool = false,
     cursor: u32 = 0,
+    /// The mode menu opens without a selected row. Pointer movement and keys share this pick.
+    access_selection: ?status_file.Mode = null,
+    access_targets: std.EnumArray(status_file.Mode, ymui.Id) = .initFill(.none),
+    access_layer: ymui.layer.Layer = .page,
     /// The lists of the open session came.
     loaded: bool = false,
     /// The skills are top rows (`skill:NAME`); false in the window, whose skills menu lists
@@ -254,6 +276,8 @@ pub const Palette = struct {
     pub fn open_command(palette: *Palette) void {
         palette.open_settings();
         palette.level = .command;
+        palette.command_focus = true;
+        palette.command_reveal = true;
     }
 
     /// Open the session's models even while the catalog is loading.
@@ -300,6 +324,8 @@ pub const Palette = struct {
 
     fn top(palette: *Palette) void {
         palette.from_footer = false;
+        palette.access_selection = null;
+        palette.access_targets = .initFill(.none);
         palette.depth = 0;
         palette.filter_all = false;
         palette.level = .settings;
@@ -474,6 +500,8 @@ pub const Palette = struct {
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
+            .toggle_changes, .compact, .copy_session_path, .manage_skills => null,
+            .skills_menu, .session => null,
         };
     }
 
@@ -708,13 +736,11 @@ pub const Palette = struct {
             .access => {
                 for (status_file.MODE_NAMES, status_file.MODE_DETAILS, 0..) |label, detail, index| {
                     const value: u8 = @intCast(index);
-                    const mode = status_file.MODE_SETTING;
-                    const chosen: Chosen = .{ .setting = .{ .setting = mode, .value = value } };
                     buffer[count] = .{
                         .label = label,
                         .detail = detail,
-                        .marked = status.current[mode] == value,
-                        .action = .{ .chosen = chosen },
+                        .marked = status.current[status_file.MODE_SETTING] == value,
+                        .action = mode_action(@fromBackingInt(value)),
                     };
                     count += 1;
                 }
@@ -737,22 +763,63 @@ pub const Palette = struct {
             // The filter line is the typed value.
             .edit => return buffer[0..0],
             .command => {
-                buffer[count] = .{ .label = "Model…", .action = .models };
+                if (!palette.skill_rows) for (palette.entries.items) |entry| {
+                    if (entry.kind != .skill) continue;
+                    buffer[count] = .{ .label = "Skills…", .action = .skills_menu };
+                    count += 1;
+                    break;
+                };
+                if (palette.can_install_skills) {
+                    buffer[count] = .{ .label = "Manage skills…", .action = .manage_skills };
+                    count += 1;
+                }
+                buffer[count] = .{ .label = "Toggle Diff panel", .action = .toggle_changes };
                 count += 1;
-                const options = status.thinking_options();
-                if (options.count() > 1) {
-                    for (std.enums.values(Thinking)) |level_value| {
-                        if (!options.contains(level_value)) continue;
-                        buffer[count] = .{
-                            .label = THINKING_ACTIONS.get(level_value),
-                            .split = "Thinking level".len,
-                            .marked = status.thinking_level() == level_value,
-                            .action = thinking_action(level_value),
-                        };
-                        count += 1;
+                if (palette.can_copy_session_path) {
+                    buffer[count] = .{
+                        .label = "Copy session path",
+                        .action = .copy_session_path,
+                    };
+                    count += 1;
+                }
+                if (!palette.workspace_actions_only) {
+                    buffer[count] = .{ .label = "Compact context", .action = .compact };
+                    count += 1;
+                    buffer[count] = .{ .label = "Model…", .action = .models };
+                    count += 1;
+                    const options = status.thinking_options();
+                    if (options.count() > 1) {
+                        for (std.enums.values(Thinking)) |level_value| {
+                            if (!options.contains(level_value)) continue;
+                            buffer[count] = .{
+                                .label = THINKING_ACTIONS.get(level_value),
+                                .split = "Thinking level".len,
+                                .marked = status.thinking_level() == level_value,
+                                .action = thinking_action(level_value),
+                            };
+                            count += 1;
+                        }
+                    }
+                    if (status.current[status_file.MODE_SETTING]) |current| {
+                        for (std.enums.values(status_file.Mode)) |mode| {
+                            const index = @backingInt(mode);
+                            buffer[count] = .{
+                                .label = MODE_ACTIONS.get(mode),
+                                .split = "Mode:".len,
+                                .marked = current == index,
+                                .action = mode_action(mode),
+                            };
+                            count += 1;
+                        }
                     }
                 }
                 for (std.enums.values(Page), PAGE_LABELS) |page, label| {
+                    if (palette.workspace_actions_only) {
+                        switch (page) {
+                            .appearance, .github => {},
+                            else => continue,
+                        }
+                    }
                     buffer[count] = .{ .label = label, .split = PAGE_SPLIT, .action = .{
                         .page = page,
                     } };
@@ -825,10 +892,51 @@ pub const Palette = struct {
                     chosen = palette.press(ctx, key, status);
                 },
                 .paste => ctx.handle(event, @src()),
+                .motion => |motion| {
+                    if (palette.shown and palette.level == .access and chosen == null) {
+                        palette.access_motion(ctx, motion.position);
+                    }
+                },
                 else => {},
             }
         }
         return chosen;
+    }
+
+    fn access_motion(palette: *Palette, ctx: *Context, point: ymui.event.Point) void {
+        var selection: ?status_file.Mode = null;
+        for (std.enums.values(status_file.Mode)) |mode| {
+            var target = ctx.target_of(palette.access_targets.get(mode)) orelse continue;
+            // Input runs at page level, before the menu sets the context layer for drawing.
+            target.layer = palette.access_layer;
+            if (ctx.match_point(point, target) != .yes) continue;
+            selection = mode;
+            break;
+        }
+        if (selection != palette.access_selection) ctx.refresh(@src());
+        palette.access_selection = selection;
+    }
+
+    fn access_key(palette: *Palette, key: ymui.event.Key, status: *const Status) ?Action {
+        const mode = palette.access_selection;
+        const count = status_file.MODE_NAMES.len;
+        switch (key.code) {
+            .escape => palette.close(),
+            .home => palette.access_selection = .read_only,
+            .end => palette.access_selection = .full,
+            .up, .down => {
+                const up = key.code == .up;
+                const index = if (mode) |current|
+                    step_cursor(@backingInt(current), count, up)
+                else if (up) count - 1 else 0;
+                palette.access_selection = @fromBackingInt(@as(u8, @intCast(index)));
+            },
+            .enter => if (key.action == .press) {
+                if (mode) |picked| return palette.take(mode_action(picked), status);
+            },
+            else => {},
+        }
+        return null;
     }
 
     fn press(
@@ -837,6 +945,7 @@ pub const Palette = struct {
         pressed: ymui.event.Key,
         status: *const Status,
     ) ?Action {
+        if (palette.level == .access) return palette.access_key(pressed, status);
         const typing = !pressed.mods.ctrl and !pressed.mods.alt and !pressed.mods.super;
         const all = palette.filter_all;
         palette.filter_all = false;
@@ -882,7 +991,7 @@ pub const Palette = struct {
                 if (listed.len == 0) return null;
                 return palette.take(listed[@min(palette.cursor, listed.len - 1)].action, status);
             },
-            .codepoint => if (typing and palette.level != .access) {
+            .codepoint => if (typing) {
                 const typed_text = ctx.event_text(pressed.text);
                 if (palette.filter_len + typed_text.len <= FILTER_BYTES_MAX) {
                     const room = palette.filter_bytes[palette.filter_len..];
@@ -912,7 +1021,11 @@ pub const Palette = struct {
                 palette.open_models();
                 return null;
             },
-            .page => {
+            .skills_menu, .session => {
+                palette.close();
+                return action;
+            },
+            .page, .toggle_changes, .compact, .copy_session_path, .manage_skills => {
                 palette.close();
                 return action;
             },
@@ -1273,6 +1386,288 @@ pub const Palette = struct {
         return hit.fired();
     }
 
+    const CommandRows = struct {
+        sessions: []const Row,
+        actions: []const Row,
+
+        fn count(listing: CommandRows) usize {
+            return listing.sessions.len + listing.actions.len;
+        }
+
+        fn at(listing: CommandRows, index: usize) Row {
+            if (index < listing.sessions.len) return listing.sessions[index];
+            return listing.actions[index - listing.sessions.len];
+        }
+
+        fn display_index(listing: CommandRows, index: usize) usize {
+            const past_sessions = listing.sessions.len > 0 and index >= listing.sessions.len;
+            return index + 1 + @intFromBool(past_sessions);
+        }
+    };
+
+    fn command_rows(
+        palette: *const Palette,
+        app: *const App,
+        sessions: *[SESSION_SCAN_MAX]Row,
+        actions: *[ROWS_MAX]Row,
+    ) CommandRows {
+        const query = palette.filter();
+        const project = app.project_name();
+        var found: usize = 0;
+        var runs: [FILTER_BYTES_MAX]Span = undefined;
+        const project_score = if (fuzzy_match(project, query, &runs)) |hit|
+            match_score(project, hit)
+        else
+            null;
+        for (0..@min(app.session_count(), SESSION_SCAN_MAX)) |index| {
+            const session: u32 = @intCast(index);
+            if (query.len == 0 and app.is_current(session)) continue;
+            const title = app.session_title(session);
+            const label = if (title.len > 0) title else "Empty session";
+            const title_score = if (fuzzy_match(label, query, &runs)) |hit|
+                match_score(label, hit)
+            else
+                null;
+            const missing = std.math.minInt(i32);
+            const score = @max(project_score orelse missing, title_score orelse missing);
+            if (score == missing) continue;
+            sessions[found] = .{
+                .label = label,
+                .detail = project,
+                .score = score,
+                .action = .{ .session = session },
+            };
+            found += 1;
+            if (query.len == 0 and found == RECENT_MAX) break;
+        }
+        if (query.len > 0) std.mem.sort(Row, sessions[0..found], {}, score_greater);
+        return .{ .sessions = sessions[0..found], .actions = palette.rows(&app.status, actions) };
+    }
+
+    fn command_scale(ctx: *const Context) f32 {
+        return ctx.metrics.control_height(.medium) / 28;
+    }
+
+    pub fn place_command(ctx: *const Context, options: *ymui.layer.LayerOptions) void {
+        const scale = command_scale(ctx);
+        const width = @max(0, @min(COMMAND_WIDTH * scale, ctx.metrics.size.width - 24 * scale));
+        options.origin = .{ .x = (ctx.metrics.size.width - width) / 2, .y = COMMAND_TOP * scale };
+        options.card.width = .{ .fixed = width };
+        options.card.padding = .none;
+        options.card.radius = .bubble;
+        options.card.overlay_border = true;
+    }
+
+    pub fn command_keys(palette: *Palette, app: *const App, ctx: *Context) void {
+        const card = if (ctx.find_tag("palette")) |id| ctx.box_of(id) else null;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled) continue;
+            switch (event.data) {
+                .key => |key| switch (key.code) {
+                    .escape => {
+                        ctx.handle(event, @src());
+                        palette.dismiss_command(ctx);
+                        return;
+                    },
+                    .up, .down => {
+                        ctx.handle(event, @src());
+                        var sessions: [SESSION_SCAN_MAX]Row = undefined;
+                        var actions: [ROWS_MAX]Row = undefined;
+                        const listing = palette.command_rows(app, &sessions, &actions);
+                        if (listing.count() == 0) continue;
+                        const count = listing.count();
+                        palette.cursor = step_cursor(palette.cursor, count, key.code == .up);
+                        palette.command_reveal = true;
+                    },
+                    else => {},
+                },
+                .mouse => |mouse| if (mouse.action == .press) {
+                    if (card) |bounds| if (!bounds.contains(mouse.position)) {
+                        ctx.handle(event, @src());
+                        palette.dismiss_command(ctx);
+                        return;
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn dismiss_command(palette: *Palette, ctx: *Context) void {
+        palette.close();
+        ctx.focus = .none;
+        ctx.refresh(@src());
+    }
+
+    pub fn draw_command(palette: *Palette, app: *const App, ctx: *Context) Error!?Action {
+        const scale = command_scale(ctx);
+        const row_height = ctx.metrics.control_height(.medium);
+        const header = ctx.text_size(.ui, " ").height + 22 * scale;
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .tag = "palette_search_bar",
+            .width = .grow,
+            .height = .{ .fixed = header },
+            .padding_left = .xl,
+            .padding_right = .md,
+            .align_y = .center,
+            .gap = .md,
+            .border = .thin,
+            .border_color = .border_focus,
+            .border_sides = .{ .left = false, .right = false, .top = false },
+            .reserve_border = false,
+        });
+        var text_buffer: ymui.text_input.TextBuffer = .{
+            .bytes = &palette.filter_bytes,
+            .len = palette.filter_len,
+            .caret_to = if (palette.command_focus) palette.filter_len else null,
+        };
+        const input = try ymui.text_input.text_input(ctx, @src(), &text_buffer, .{
+            .tag = "palette_filter",
+            .accessible_label = "Search sessions and actions",
+            .placeholder = SEARCH_HINT,
+            .placeholder_focused = true,
+            .focus = if (palette.command_focus) true else null,
+            .embedded = true,
+            .enter = .submit,
+        });
+        _ = try ymui.column_begin(ctx, @src(), .{ .height = .grow, .padding_top = .sm });
+        const close_button = try ymui.icon_button(ctx, @src(), .close, .{
+            .tag = "palette_close",
+            .accessible_label = "Close command palette",
+            .tab_index = 1,
+        });
+        ymui.column_end(ctx);
+        ymui.row_end(ctx);
+        palette.command_focus = false;
+        if (close_button) {
+            palette.dismiss_command(ctx);
+            return null;
+        }
+        palette.filter_len = @intCast(text_buffer.len);
+        if (input.changed) {
+            palette.cursor = 0;
+            palette.command_reveal = true;
+        }
+        var sessions: [SESSION_SCAN_MAX]Row = undefined;
+        var actions: [ROWS_MAX]Row = undefined;
+        const listing = palette.command_rows(app, &sessions, &actions);
+        const picked = try palette.draw_command_rows(ctx, listing, header, row_height, scale);
+        const chosen = picked orelse if (input.submitted and listing.count() > 0)
+            listing.at(palette.cursor).action
+        else
+            return null;
+        ctx.focus = .none;
+        ctx.refresh(@src());
+        return palette.take(chosen, &app.status);
+    }
+
+    fn draw_command_rows(
+        palette: *Palette,
+        ctx: *Context,
+        listing: CommandRows,
+        header: f32,
+        row_height: f32,
+        scale: f32,
+    ) Error!?Action {
+        _ = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .padding = .sm });
+        defer ymui.column_end(ctx);
+        if (listing.count() == 0) {
+            try command_heading(ctx, @src(), "No match", row_height);
+            return null;
+        }
+        palette.cursor = @min(palette.cursor, @as(u32, @intCast(listing.count() - 1)));
+        const groups = @as(usize, @intFromBool(listing.sessions.len > 0)) +
+            @intFromBool(listing.actions.len > 0);
+        const count = listing.count() + groups;
+        const available = ctx.metrics.size.height - (COMMAND_TOP + 24) * scale - header;
+        const fit = @max(3, @floor(available / row_height));
+        const count_f: f32 = @floatFromInt(count);
+        const visible: u16 = @intFromFloat(@min(count_f, fit));
+        const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(count), .{
+            .tag = "palette_results",
+            .rows = visible,
+            .row_height = row_height,
+            .reveal = @intCast(listing.display_index(palette.cursor)),
+            .force_reveal = palette.command_reveal,
+        });
+        defer ymui.scroll.scroll_list_end(ctx);
+        palette.command_reveal = false;
+        const section = if (listing.sessions.len == 0) 0 else listing.sessions.len + 1;
+        var picked: ?Action = null;
+        for (window.first..window.end) |line_index| {
+            if (line_index == 0 and listing.sessions.len > 0) {
+                const heading = if (palette.filter_len == 0) "Recent" else "Sessions";
+                try command_heading(ctx, @src(), heading, row_height);
+            } else if (line_index == section) {
+                try command_heading(ctx, @src(), ACTIONS_HEADING, row_height);
+            } else {
+                const index = line_index - 1 - @intFromBool(line_index > section and section > 0);
+                const row = listing.at(index);
+                if (try palette.draw_command_row(ctx, row, index, row_height, scale)) {
+                    picked = row.action;
+                }
+            }
+        }
+        return picked;
+    }
+
+    fn draw_command_row(
+        palette: *const Palette,
+        ctx: *Context,
+        row: Row,
+        index: usize,
+        height: f32,
+        scale: f32,
+    ) Error!bool {
+        const id = try ctx.make_id(@src(), .{ .number = index });
+        const hit = try ymui.element.interact(ctx, @src(), id, .{ .tab = null });
+        const selected = index == palette.cursor;
+        try ymui.element.box_open(ctx, id, .{
+            .tag = if (selected) "palette_selected" else "palette_result",
+            .width = .grow,
+            .height = .{ .fixed = height },
+            .padding_x = .row_gap,
+            .align_y = .center,
+            .gap = .row_gap,
+            .fill = if (selected) .selection else if (hit.hovered) .hover else .none,
+            .radius = .round,
+            .semantic = .button,
+            .accessible_label = row.label,
+        });
+        defer ymui.box_end(ctx);
+        const available = @min(COMMAND_WIDTH * scale, ctx.metrics.size.width - 24 * scale);
+        var label_buffer: [@import("app.zig").TITLE_BYTES_MAX + "…".len]u8 = undefined;
+        const label = sidebar.fit_text(ctx, .ui, row.label, available / 2, &label_buffer);
+        // All UI labels share the renderer’s cap-band baseline in this row.
+        const color: ymui.command.ColorToken = if (selected) .strong else .text;
+        if (row.split > 0 and row.split < label.len) {
+            const prefix = label[0..row.split];
+            _ = try ymui.label(ctx, @src(), prefix, .{ .color = color, .wrap = .none });
+            _ = try ymui.label(ctx, @src(), label[row.split..], .{ .color = color, .wrap = .none });
+        } else {
+            try draw_match(ctx, label, palette.filter(), color, .ui, .center);
+        }
+        const keys = if (row.action == .toggle_changes) "⌘D" else "";
+        _ = try ymui.row_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .align_y = .center,
+            .align_x = if (keys.len > 0) .end else .start,
+            .clip_x = true,
+        });
+        if (keys.len > 0) {
+            _ = try ymui.label(ctx, @src(), keys, .{ .role = .small, .color = .muted });
+        } else if (row.detail.len > 0) {
+            _ = try ymui.label(ctx, @src(), row.detail, .{
+                .role = .small,
+                .color = .muted,
+                .wrap = .none,
+            });
+        }
+        ymui.row_end(ctx);
+        return hit.fired();
+    }
+
     /// The breadcrumb and the filter line, the rows in view and the hint.
     pub fn draw(palette: *Palette, ctx: *Context, status: *const Status) Error!?Action {
         // The settings rows open levels in place: Enter only.
@@ -1391,8 +1786,22 @@ pub const Palette = struct {
         const first = (palette.cursor + 1) -| rows_shown;
         const end = @min(listed.len, first + rows_shown);
         const grouped = palette.level == .models;
+        const access = palette.level == .access;
+        const command = palette.level == .command;
+        const row_height = if (command) ctx.metrics.control_height(.medium) else line;
+        if (access) {
+            palette.access_targets = .initFill(.none);
+            palette.access_layer = ctx.layer;
+        }
         for (listed[first..end], first..) |row, index| {
-            const selected = index == palette.cursor;
+            const mode: ?status_file.Mode = if (access)
+                @fromBackingInt(@as(u8, @intCast(index)))
+            else
+                null;
+            const selected = if (mode) |value|
+                palette.access_selection == value
+            else
+                index == palette.cursor;
             // A heading over each provider's models, and over the first row in view.
             if (grouped) if (row_provider(row)) |provider| {
                 const before = if (index > first) row_provider(listed[index - 1]) else null;
@@ -1403,11 +1812,18 @@ pub const Palette = struct {
                 .key = .{ .number = @intCast(index) },
                 .tag = if (selected) "palette_selected" else "",
                 .width = .grow,
-                .height = .{ .fixed = line },
+                .height = .{ .fixed = row_height },
                 .gap = .sm,
+                // Give the rounded label ink room above the cap band.
+                .padding_top = if (command and ctx.metrics.unit == .pixel)
+                    .label_overhang
+                else
+                    null,
+                .align_y = if (command) .center else .start,
                 .clip_x = true,
                 .fill = if (selected) .selection else .none,
             });
+            if (mode) |value| palette.access_targets.set(value, row_id);
             if (clickable) {
                 const hit = try ymui.element.interact(ctx, @src(), row_id, .{ .tab = null });
                 if (hit.fired()) picked = row.action;
@@ -1429,7 +1845,8 @@ pub const Palette = struct {
                 _ = try ymui.label(ctx, @src(), head, .{ .color = color, .wrap = .none });
                 _ = try ymui.label(ctx, @src(), tail, .{ .color = color, .wrap = .none });
             } else {
-                try draw_matched(ctx, row.label, palette.filter(), color, .ui);
+                const style: MatchStyle = if (command) .center else .line;
+                try draw_match(ctx, row.label, palette.filter(), color, .ui, style);
                 _ = try ymui.label(ctx, @src(), row.detail, .{ .color = .muted, .wrap = .none });
             }
             ymui.row_end(ctx);
@@ -1556,6 +1973,35 @@ pub fn draw_matched(
     color: ymui.command.ColorToken,
     role: ymui.metrics.TextRole,
 ) Error!void {
+    try draw_match(ctx, label, typed_filter, color, role, .line);
+}
+
+const MatchStyle = enum { line, center };
+
+fn command_heading(
+    ctx: *Context,
+    src: std.lang.SourceLocation,
+    text: []const u8,
+    height: f32,
+) Error!void {
+    _ = try ymui.row_begin(ctx, src, .{
+        .width = .grow,
+        .height = .{ .fixed = height },
+        .padding_x = .row_gap,
+        .align_y = .center,
+    });
+    _ = try ymui.label(ctx, src, text, .{ .role = .small, .color = .muted, .wrap = .none });
+    ymui.row_end(ctx);
+}
+
+fn draw_match(
+    ctx: *Context,
+    label: []const u8,
+    typed_filter: []const u8,
+    color: ymui.command.ColorToken,
+    role: ymui.metrics.TextRole,
+    style: MatchStyle,
+) Error!void {
     var runs_buffer: [FILTER_BYTES_MAX]Span = undefined;
     const found = fuzzy_match(label, typed_filter, &runs_buffer);
     const runs = if (found) |matched| matched.runs else &.{};
@@ -1563,7 +2009,10 @@ pub fn draw_matched(
         _ = try ymui.label(ctx, @src(), label, .{ .role = role, .color = color, .wrap = .none });
         return;
     }
-    _ = try ymui.row_begin(ctx, @src(), .{ .height = .{ .fixed = ctx.metrics.line } });
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .height = if (style == .center) .grow else .{ .fixed = ctx.metrics.line },
+        .align_y = if (style == .center) .center else .start,
+    });
     var at: u32 = 0;
     var segment: u64 = 0;
     for (runs) |run| {
@@ -1626,6 +2075,20 @@ fn provider_label(provider: []const u8) []const u8 {
 
 fn provider_less(_: void, left: Row, right: Row) bool {
     return std.mem.lessThan(u8, row_provider(left).?, row_provider(right).?);
+}
+
+const MODE_ACTIONS: std.EnumArray(status_file.Mode, []const u8) = .init(.{
+    .read_only = "Mode: " ++ status_file.MODE_NAMES[0],
+    .ask = "Mode: " ++ status_file.MODE_NAMES[1],
+    .auto = "Mode: " ++ status_file.MODE_NAMES[2],
+    .full = "Mode: " ++ status_file.MODE_NAMES[3],
+});
+
+fn mode_action(mode: status_file.Mode) Action {
+    return .{ .chosen = .{ .setting = .{
+        .setting = status_file.MODE_SETTING,
+        .value = @backingInt(mode),
+    } } };
 }
 
 const THINKING_ACTIONS: std.EnumArray(Thinking, []const u8) = .init(.{

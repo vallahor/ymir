@@ -116,6 +116,8 @@ pub const Theme = struct {
     session_current_ink: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
+    /// When unset, a success notice uses the global success color.
+    notice_success_border: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
 
     /// The theme of a window: Targino.
@@ -367,6 +369,7 @@ pub const TextWidth = enum { label, advance };
 pub const InkAnchor = union(enum) {
     none,
     input: Id,
+    input_mask: Id,
     adjacent_text: struct {
         id: Id,
         line_height: f32,

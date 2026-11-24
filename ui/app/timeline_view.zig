@@ -1520,7 +1520,7 @@ pub fn draw(view: *View, gpa: Allocator, timeline: *const Timeline, ctx: *Contex
     _ = try ymui.box_begin(ctx, @src(), .{ .height = .{ .fixed = top } });
     ymui.box_end(ctx);
     if (view.find.shown) {
-        try view.find.bar(timeline, ctx);
+        try Find.bar(view, timeline, ctx);
         if (view.find.closing) {
             try Find.close(view, ctx);
         } else {

@@ -362,6 +362,9 @@ fn handshake_and_exit(source: ExitSource) !void {
     const late = try client.expect("\"id\":\"h1\"");
     try testing.expect(std.mem.find(u8, late, "\"kind\":\"conflict\"") != null);
 
+    try forward_rewrite_and_retry(&client, &runner);
+    try open_card_replay(&client, &runner, socket_path);
+
     // An event line reaches the subscriber byte for byte.
     const event = host.EVENT_PREFIX ++
         "{\"seq\":1,\"type\":\"note\",\"session\":\"s_1\",\"data\":{}}}";
@@ -436,6 +439,98 @@ fn handshake_and_exit(source: ExitSource) !void {
     try testing.expectEqual(@as(u8, 0), code);
 }
 
+/// The id of a line the host forwarded to the runner: the digits after "id":.
+fn forwarded_id(line: []const u8) ![]const u8 {
+    const id_start = (std.mem.find(u8, line, "\"id\":") orelse return error.NoId) + 5;
+    var id_end = id_start;
+    while (id_end < line.len and line[id_end] >= '0' and line[id_end] <= '9') id_end += 1;
+    if (id_end == id_start) return error.NoId;
+    return line[id_start..id_end];
+}
+
+/// A forwarded request goes out under a host id with the host's author and level in place of
+/// the client's; a second request with the same client_request_id gets the first result and
+/// does not reach the runner.
+fn forward_rewrite_and_retry(client: *LineIn, runner: *LineIn) !void {
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\",\"author\":{\"id\":\"spoof\"},\"level\":\"admin\"," ++
+        "\"client_request_id\":\"q1\"}}\n");
+    const forwarded = try runner.expect("\"client_request_id\":\"q1\"");
+    const id = try forwarded_id(forwarded);
+    try testing.expect(!std.mem.eql(u8, "6", id));
+    var prefix_buffer: [192]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, forwarded, try std.mem.print(
+        &prefix_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"session/read\",\"params\":{{\"session\":" ++
+            "\"s_1\",\"client_request_id\":\"q1\",\"author\":{{\"id\":\"local:",
+        .{id},
+    )));
+    try testing.expect(std.mem.endsWith(u8, forwarded, ",\"level\":\"drive\"}}"));
+    try testing.expect(std.mem.find(u8, forwarded, "spoof") == null);
+    try testing.expect(std.mem.find(u8, forwarded, "admin") == null);
+    var reply_buffer: [128]u8 = undefined;
+    try runner.send(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":2}}}}\n",
+        .{id},
+    ));
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"ok\":2}}",
+        try client.expect("\"id\":6,"),
+    );
+    // The same client_request_id again: the first result, under the new request's id.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\",\"client_request_id\":\"q1\"}}\n");
+    try testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"ok\":2}}",
+        try client.expect("\"id\":8,"),
+    );
+    // The runner's next request is a later one: the retry never reached it.
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}\n");
+    const next = try runner.expect("\"method\":\"session/read\"");
+    try testing.expect(std.mem.find(u8, next, "client_request_id") == null);
+    try runner.send(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"ok\":3}}}}\n",
+        .{try forwarded_id(next)},
+    ));
+    _ = try client.expect("\"id\":9,");
+}
+
+/// An open card goes to a drive client that subscribes after it was sent; that client's answer
+/// reaches the runner under the runner's id, and the first client's late answer conflicts.
+fn open_card_replay(client: *LineIn, runner: *LineIn, socket_path: []const u8) !void {
+    const card = "{\"jsonrpc\":\"2.0\",\"id\":\"h2\",\"method\":\"request/approval\",\"params\":" ++
+        "{\"session\":\"s_1\",\"request\":\"rq2\"}}";
+    try runner.send("{\"jsonrpc\":\"2.0\",\"id\":\"r8\",\"method\":\"request/approval\"," ++
+        "\"params\":{\"session\":\"s_1\",\"request\":\"rq2\"}}\n");
+    try testing.expectEqualStrings(card, try client.expect("request/approval"));
+    var other: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(other.fd);
+    try other.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":" ++
+        "{\"protocol_version\":1}}\n");
+    _ = try other.expect("\"id\":1,");
+    try other.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    try other.send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/subscribe\",\"params\":" ++
+        "{\"session\":\"s_1\",\"snapshot\":\"none\"}}\n");
+    _ = try other.expect("\"id\":2,");
+    try testing.expectEqualStrings(card, try other.expect("request/approval"));
+    try other.send("{\"jsonrpc\":\"2.0\",\"id\":\"h2\",\"result\":{\"decision\":\"deny\"," ++
+        "\"author\":{\"id\":\"spoof\"}}}\n");
+    const to_runner = try runner.expect("\"id\":\"r8\",");
+    try testing.expect(std.mem.startsWith(
+        u8,
+        to_runner,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"r8\",\"result\":{\"decision\":\"deny\",\"author\":" ++
+            "{\"id\":\"local:",
+    ));
+    try testing.expect(std.mem.find(u8, to_runner, "spoof") == null);
+    try client.send("{\"jsonrpc\":\"2.0\",\"id\":\"h2\",\"result\":{\"decision\":\"allow\"}}\n");
+    const late = try client.expect("\"id\":\"h2\"");
+    try testing.expect(std.mem.find(u8, late, "\"kind\":\"conflict\"") != null);
+}
+
 /// Sends a request line and returns the reply with id `id`.
 fn send_request(
     client: *LineIn,
@@ -444,13 +539,23 @@ fn send_request(
     method: []const u8,
     params: []const u8,
 ) ![]const u8 {
+    try write_request(client, buffer, id, method, params);
+    var needle: [32]u8 = undefined;
+    return client.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}));
+}
+
+fn write_request(
+    client: *LineIn,
+    buffer: []u8,
+    id: u32,
+    method: []const u8,
+    params: []const u8,
+) !void {
     try client.send(try std.mem.print(
         buffer,
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"{s}\",\"params\":{s}}}\n",
         .{ id, method, params },
     ));
-    var needle: [32]u8 = undefined;
-    return client.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}));
 }
 
 test "host context/compact saves a completed fold before the reply" {
@@ -567,7 +672,313 @@ test "host context/compact saves a completed fold before the reply" {
     try testing.expect(std.mem.find(u8, next, "OLD-CONTEXT") == null);
 }
 
+test "host codemode approval: streamed write runs once and denial suppresses later cards" {
+    try codemode_approval(null, .deny);
+}
+
+test "host codemode approval: write and edit ask when only reads start early" {
+    try codemode_approval("reads", .deny);
+}
+
+test "host codemode approval: Stop ends the script and closes the open card" {
+    try codemode_approval(null, .stop);
+}
+
+const ApprovalScenario = enum { deny, stop };
+
+fn codemode_approval(stream_mode: ?[]const u8, scenario: ApprovalScenario) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd = std.Io.Dir.cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("approval test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const home = try arena.print("{s}/h", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    const temp = try arena.print("{s}/t", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, home, state, temp,
+    } });
+    for ([_][]const u8{ home, state, temp }) |path| try cwd.createDirPath(io, path);
+    const db_path = try session_module.db_path(arena, root, SESSION);
+    var writer = try session_module.Writer.open(gpa, io, db_path, SESSION, 1);
+    writer.close();
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    const script =
+        \\tools.write{path='out.txt', content='written'}
+        \\text('AFTER-WRITE')
+        \\text(tools.write({path='.git/approval-test', content='blocked'}, {expect='any'}))
+        \\local function edit() tools.edit{path='out.txt', oldText='written', newText='changed'} end
+        \\assert(not pcall(edit))
+        \\for i = 1, 2 do
+        \\  text(tools.edit({path='out.txt', oldText='written', newText='changed'}, {expect='any'}))
+        \\end
+        \\text('AFTER-RETRIES')
+        \\edit()
+        \\text('AFTER-EDIT')
+    ;
+    const fake = @import("../providers/fake.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{ .text = "DONE" } },
+    };
+    var provider = try fake.Server.init(io, 0, &replies);
+    defer provider.deinit(io, gpa);
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    if (stream_mode) |mode| try cwd.writeFile(io, .{
+        .sub_path = try arena.print("{s}/settings.json", .{state}),
+        .data = try std.json.Stringify.valueAlloc(arena, .{ .codemode_stream = mode }, .{}),
+    });
+    var url: [64]u8 = undefined;
+    var starter: @import("runners.zig").ProcessStarter = .{
+        .exe = try cwd.realPathFileAlloc(io, exe, arena),
+        .log_dir = root,
+        .state = state,
+        .env = &.{
+            try arena.print("HOME={s}", .{home}),
+            try arena.print("TMPDIR={s}", .{temp}),
+            try arena.print("YMIR_STATE_DIR={s}", .{state}),
+            try arena.print("YMIR_TRUST_ROOTS={s}", .{root}),
+            try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{provider.url(&url)}),
+            try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
+            "YMIR_PROVIDER_FAKE_MODELS=m",
+            "YMIR_MODEL=fake/m",
+            "YMIR_SECURITY=ask",
+            "YMIR_KEEPWARM=0",
+            "PATH=/usr/bin:/bin",
+        },
+    };
+    try receive_codemode_approval(arena, root, listen_dir, &resolved.id, &starter, scenario);
+    if (scenario == .stop) {
+        serving.cancel(io) catch |err| switch (err) {
+            error.Canceled => {},
+            else => return err,
+        };
+        try testing.expectEqual(1, provider.bodies.items.len);
+        return;
+    }
+    try serving.await(io);
+    try testing.expectEqual(2, provider.bodies.items.len);
+    const next = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        provider.bodies.items[1],
+        .{},
+    );
+    const messages = next.object.get("messages").?.array.items;
+    const result = messages[messages.len - 1].object.get("content").?.string;
+    try testing.expect(std.mem.find(u8, result, "AFTER-WRITE") != null);
+    try testing.expect(std.mem.find(u8, result, "Blocked by a hard lock: writes to .git/") != null);
+    try testing.expect(std.mem.find(u8, result, "AFTER-RETRIES") != null);
+    const mode_denied = "Blocked by ymir's ask mode (the user did not allow it).";
+    try testing.expect(std.mem.find(u8, result, mode_denied) != null);
+    try testing.expect(std.mem.find(u8, result, "AFTER-EDIT") == null);
+}
+
+fn receive_codemode_approval(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    listen_dir: []const u8,
+    id: *const [project.ID_LEN]u8,
+    starter: *@import("runners.zig").ProcessStarter,
+    scenario: ApprovalScenario,
+) !void {
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(testing.io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = id, .root = root }},
+        .starter = starter.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+        testing.expectEqual(0, code) catch |err| std.log.err("approval test host: {t}", .{err});
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    const socket = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket) };
+    defer host.fd_module.close(client.fd);
+    var buffer: [512]u8 = undefined;
+    const initialize = "{\"protocol_version\":1}";
+    _ = try result_of(try send_request(&client, &buffer, 1, "initialize", initialize));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const subscribe = "{\"session\":\"s_1\",\"snapshot\":\"none\"}";
+    _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", subscribe));
+    const input = "{\"session\":\"s_1\",\"input\":{\"text\":\"Run the approval check\"}}";
+    _ = try result_of(try send_request(&client, &buffer, 3, "turn/start", input));
+    const path = try arena.print("{s}/out.txt", .{root});
+    const cwd = std.Io.Dir.cwd();
+    var receiver: ApprovalReceiver = .{ .client = &client };
+    const write = try receiver.card(arena, "Allow write?");
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, path, .{}));
+    if (scenario == .stop) {
+        try receiver.interrupt(arena, &buffer, write.request);
+        const stale = try receiver.answer(&buffer, 5, write.request, .once, false);
+        try testing.expect(std.mem.find(u8, stale, "the request is resolved") != null);
+        try testing.expectEqual(0, receiver.writes);
+        try testing.expectError(error.FileNotFound, cwd.access(testing.io, path, .{}));
+        return;
+    }
+    _ = try result_of(try receiver.answer(&buffer, 4, write.request, .once, true));
+    const edit = try receiver.card(arena, "Allow edit?");
+    try testing.expect(!std.mem.eql(u8, write.request, edit.request));
+    const stale = try receiver.answer(&buffer, 5, write.request, .once, false);
+    try testing.expect(std.mem.find(u8, stale, "the request is resolved") != null);
+    const before = try cwd.readFileAlloc(testing.io, path, arena, .limited(64));
+    try testing.expectEqualStrings("written", before);
+    _ = try result_of(try receiver.answer(&buffer, 6, edit.request, .deny, false));
+    _ = try receiver.expect("\"type\":\"turn.completed\"", false);
+    try testing.expectEqual(1, receiver.writes);
+    const after = try cwd.readFileAlloc(testing.io, path, arena, .limited(64));
+    try testing.expectEqualStrings(before, after);
+    const locked_path = try arena.print("{s}/.git/approval-test", .{root});
+    try testing.expectError(error.FileNotFound, cwd.access(testing.io, locked_path, .{}));
+}
+
+/// The client side of the approval tests: every line passes `next`, which counts the completed
+/// writes and fails on a card where none may come.
+const ApprovalReceiver = struct {
+    client: *LineIn,
+    writes: u32 = 0,
+
+    const Card = struct { request: []const u8 };
+    const APPROVAL = "\"method\":\"request/approval\"";
+    const LINES_MAX_RECEIVER = 256;
+
+    fn next(receiver: *ApprovalReceiver, allow_card: bool) ![]const u8 {
+        const line = try receiver.client.next();
+        if (!allow_card) try testing.expect(std.mem.find(u8, line, APPROVAL) == null);
+        if (std.mem.find(u8, line, "\"type\":\"item.completed\"") != null and
+            std.mem.find(u8, line, "\"kind\":\"tool_call\"") != null and
+            std.mem.find(u8, line, "\"tool\":\"write\"") != null and
+            std.mem.find(u8, line, "\"status\":\"completed\"") != null)
+        {
+            receiver.writes += 1;
+        }
+        return line;
+    }
+
+    fn expect(receiver: *ApprovalReceiver, needle: []const u8, allow_card: bool) ![]const u8 {
+        for (0..LINES_MAX_RECEIVER) |_| {
+            const line = try receiver.next(allow_card);
+            if (std.mem.find(u8, line, needle) != null) return line;
+        }
+        return error.NotFound;
+    }
+
+    fn card(receiver: *ApprovalReceiver, arena: std.mem.Allocator, title: []const u8) !Card {
+        const line = try receiver.expect(APPROVAL, true);
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params").?.object;
+        try testing.expectEqualStrings(title, params.get("title").?.string);
+        try testing.expectEqualStrings("tool", params.get("kind").?.string);
+        const message = params.get("message") orelse return error.TestUnexpectedResult;
+        try testing.expect(std.mem.find(u8, message.string, "out.txt") != null);
+        return .{ .request = try arena.dupe(u8, params.get("request").?.string) };
+    }
+
+    fn answer(
+        receiver: *ApprovalReceiver,
+        buffer: []u8,
+        id: u32,
+        request: []const u8,
+        decision: protocol.ApprovalDecision,
+        allow_card: bool,
+    ) ![]const u8 {
+        var params: [256]u8 = undefined;
+        const json = try std.mem.print(
+            &params,
+            "{{\"session\":\"s_1\",\"request\":\"{s}\",\"decision\":\"{t}\"}}",
+            .{ request, decision },
+        );
+        try write_request(receiver.client, buffer, id, "request/respond", json);
+        var needle: [32]u8 = undefined;
+        return receiver.expect(try std.mem.print(&needle, "\"id\":{d},", .{id}), allow_card);
+    }
+
+    /// Stop while the card is open: the card resolves as cancelled and the turn ends interrupted.
+    fn interrupt(
+        receiver: *ApprovalReceiver,
+        arena: std.mem.Allocator,
+        buffer: []u8,
+        request: []const u8,
+    ) !void {
+        try write_request(receiver.client, buffer, 4, "turn/interrupt", "{\"session\":\"s_1\"}");
+        var resolved = false;
+        var completed = false;
+        var replied = false;
+        for (0..LINES_MAX_RECEIVER) |_| {
+            const line = try receiver.next(false);
+            if (std.mem.find(u8, line, "\"type\":\"request.resolved\"") != null) {
+                const event = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+                const data = event.object.get("params").?.object.get("data").?.object;
+                try testing.expectEqualStrings(request, data.get("request").?.string);
+                try testing.expectEqualStrings("cancel", data.get("decision").?.string);
+                resolved = true;
+            } else if (std.mem.find(u8, line, "\"type\":\"turn.completed\"") != null) {
+                try testing.expect(std.mem.find(u8, line, "\"status\":\"interrupted\"") != null);
+                completed = true;
+            } else if (std.mem.find(u8, line, "\"id\":4,") != null) {
+                _ = try result_of(line);
+                replied = true;
+            }
+            if (resolved and completed and replied) return;
+        }
+        return error.NotFound;
+    }
+};
+
 test "host workers: an omitted model uses the parent's model at the provider and in stats" {
+    try expect_worker_model(.session_file);
+}
+
+test "host workers: tools.worker_start inherits the one-shot model override" {
+    try expect_worker_model(.one_shot);
+}
+
+const WorkerModelInput = enum { session_file, one_shot };
+
+const WorkerModelError = @import("safe_root").Error || project.Error || paths.Error ||
+    session_module.OpenError || @import("../store/store.zig").OpenError ||
+    @import("../workers/db.zig").Error || @import("../providers/fake.zig").Server.ServeError ||
+    std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError || std.Io.Dir.ReadFileAllocError ||
+    std.Io.Dir.RealPathFileAllocError || std.Io.net.Ip4Address.ParseError ||
+    std.Io.net.IpAddress.ListenError || std.Thread.SpawnError || std.Io.ConcurrentError ||
+    unix_socket.ConnectError || std.json.ParseError(std.json.Scanner) ||
+    error{
+        SkipZigTest,
+        TestExpectedEqual,
+        TestUnexpectedResult,
+        Timeout,
+        Closed,
+        NotFound,
+        NoResult,
+        NoSpaceLeft,
+    };
+
+fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
     if (exe.len == 0) return error.SkipZigTest;
@@ -590,6 +1001,16 @@ test "host workers: an omitted model uses the parent's model at the provider and
         listen_dir, home, state, temp, stats_path,
     } });
     for ([_][]const u8{ home, state, temp }) |path| try std.Io.Dir.cwd().createDirPath(io, path);
+    if (input == .one_shot) {
+        const git = @import("../workers/risk_review.zig").git;
+        const config = try git(arena, io, root, &.{ "config", "core.hooksPath", "/dev/null" });
+        try testing.expect(config != null);
+        const commit = try git(arena, io, root, &.{
+            "-c",     "user.name=test", "-c",            "user.email=t@t",
+            "commit", "--no-gpg-sign",  "--allow-empty", "-mseed",
+        });
+        try testing.expect(commit != null);
+    }
     var resolved = try project.resolve(gpa, io, root, true);
     defer resolved.deinit(gpa);
     const parent_db = try session_module.db_path(arena, root, SESSION);
@@ -600,7 +1021,10 @@ test "host workers: an omitted model uses the parent's model at the provider and
     const parent_folder = std.fs.path.dirname(parent_db).?;
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{parent_folder}),
-        .data = "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
+        .data = switch (input) {
+            .session_file => "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
+            .one_shot => "{\"thinking\":\"high\"}",
+        },
     });
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{state}),
@@ -613,8 +1037,20 @@ test "host workers: an omitted model uses the parent's model at the provider and
         \\    scout_skip='No files are needed', worktree=false}
         \\return wait{ids={worker.run}, seconds=15}
     ;
+    const direct_script =
+        \\local started = tools.worker_start{task='Check the receiver', name='Receiver check',
+        \\    scout_skip='No files are needed', worktree=true}
+        \\return wait{ids={assert(started:match('yw_%x+'))}, seconds=15}
+    ;
     const replies = [_]fake.Reply{
-        .{ .script = .{ .tool = script, .tool_name = "codemode", .tool_arg = "code" } },
+        .{ .script = .{
+            .tool = switch (input) {
+                .session_file => script,
+                .one_shot => direct_script,
+            },
+            .tool_name = "codemode",
+            .tool_arg = "code",
+        } },
         .{ .script = .{ .text = "Worker finished" } },
         .{ .script = .{ .text = "Parent finished" } },
     };
@@ -624,7 +1060,7 @@ test "host workers: an omitted model uses the parent's model at the provider and
     defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url: [64]u8 = undefined;
     const endpoint = provider.url(&url);
-    const env: []const []const u8 = &.{
+    const base_env: []const []const u8 = &.{
         try arena.print("HOME={s}", .{home}),
         try arena.print("TMPDIR={s}", .{temp}),
         try arena.print("YMIR_STATE_DIR={s}", .{state}),
@@ -635,12 +1071,15 @@ test "host workers: an omitted model uses the parent's model at the provider and
         try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
         "YMIR_PROVIDER_LOOPBACK_KEY=receiver-key",
         "YMIR_PROVIDER_LOOPBACK_MODELS=m-variant",
-        "YMIR_MODEL=fake/m-default",
         "YMIR_WORKERS={\"worker\":{\"thinking\":\"high\"}}",
         "YMIR_KEEPWARM=0",
-        "YMIR_TOOLS=all",
         "PATH=/usr/bin:/bin",
     };
+    const extra_env: []const []const u8 = switch (input) {
+        .session_file => &.{ "YMIR_TOOLS=all", "YMIR_MODEL=fake/m-default" },
+        .one_shot => &.{"YMIR_TOOLS=codemode"},
+    };
+    const env = try std.mem.concat(arena, []const u8, &.{ base_env, extra_env });
     var starter: @import("runners.zig").ProcessStarter = .{
         .exe = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena),
         .log_dir = root,
@@ -678,8 +1117,16 @@ test "host workers: an omitted model uses the parent's model at the provider and
     var buffer: [1024]u8 = undefined;
     _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
-    _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", "{\"session\":\"s_1\",\"snapshot\":\"none\"}"));
-    _ = try result_of(try send_request(&client, &buffer, 3, "turn/start", "{\"session\":\"s_1\",\"input\":{\"text\":\"Start the receiver check\"}}"));
+    const subscribe_params = "{\"session\":\"s_1\",\"snapshot\":\"none\"}";
+    _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", subscribe_params));
+    if (input == .one_shot) {
+        // The one-shot client writes --model to the new session over this route.
+        const model_params = "{\"session\":\"s_1\",\"scope\":\"session\",\"key\":\"model\"," ++
+            "\"value\":\"loopback/m-variant\"}";
+        _ = try result_of(try send_request(&client, &buffer, 3, "settings/write", model_params));
+    }
+    const start_params = "{\"session\":\"s_1\",\"input\":{\"text\":\"Start the receiver check\"}}";
+    _ = try result_of(try send_request(&client, &buffer, 4, "turn/start", start_params));
     _ = try client.expect("\"type\":\"turn.completed\"");
     try serving.await(io);
     host.request_stop();
@@ -703,6 +1150,8 @@ test "host workers: an omitted model uses the parent's model at the provider and
     defer db.close();
     const runs = try @import("../workers/db.zig").run_load(db, arena, false);
     try testing.expectEqual(1, runs.len);
+    try testing.expectEqualStrings("loopback/m-variant", runs[0].model);
+    if (input == .one_shot) try testing.expect(runs[0].worktree);
     const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
     const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     try expect_worker_model_stats(arena, stats_path, parent_db, worker_db);

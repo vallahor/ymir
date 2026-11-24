@@ -97,6 +97,15 @@ const SCRIPTED_HOST: wire.ServerInfo = .{
     .version = "scripted",
     .build = ymir_client.client.BUILD_ID,
 };
+/// The scripted agent's normal catalog. A response or backend fixture takes precedence.
+const SCRIPTED_MODELS: []const wire.ModelInfo = &.{
+    .{ .provider = "fake", .id = "fake-model", .name = "Fake Model" },
+    .{ .provider = "fake", .id = "fake-model-2", .name = "Fake Model" },
+    .{ .provider = "fake", .id = "fake-mini", .name = "Fake Mini" },
+    .{ .provider = "other", .id = "other-large", .name = "Other Large" },
+    .{ .provider = "other", .id = "other-small", .name = "Other Small" },
+};
+
 /// Settings served by the scripted link. The setting choices stay in the app.
 const SCRIPTED_SETTINGS = settings: {
     @setEvalBranchQuota(2000);
@@ -418,7 +427,12 @@ test "headless run: a get_available_models response lists its models; other data
 /// The commands and skills of a `get_commands` response's data (`{"commands":[...]}`): a
 /// command whose source is `skill` is a skill, named without its `skill:` prefix. Data that is
 /// not that shape lists none.
-fn commands_of(arena: Allocator, data: []const u8) Allocator.Error!wire.CommandsListResult {
+const CollectedCommands = struct {
+    commands: []const wire.CommandInfo = &.{},
+    skills: []wire.SkillInfo = &.{},
+};
+
+fn commands_of(arena: Allocator, data: []const u8) Allocator.Error!CollectedCommands {
     const Listed = struct {
         commands: []const struct {
             name: []const u8,
@@ -480,8 +494,11 @@ const Runner = struct {
     app: *App,
     arena_state: std.heap.ArenaAllocator,
     options: Options,
+    state_dir: ?std.Io.Dir,
     /// The project folder's real path: a rich block export goes under it.
     project_root: []const u8,
+    github: ymir_app.GitHubSource,
+    terminals: @import("TerminalRuntime.zig") = .{},
     width: f32 = headless.SIZE_WIDTH,
     height: f32 = headless.SIZE_HEIGHT,
     density: f32 = headless.DENSITY,
@@ -527,6 +544,7 @@ const Runner = struct {
     };
 
     fn deinit(runner: *Runner) void {
+        runner.terminals.deinit(runner.gpa);
         if (runner.backends) |*parsed| parsed.deinit();
         if (runner.usage_host) |*host| host.deinit(runner.io);
         if (runner.project_patch) |bytes| runner.gpa.free(bytes);
@@ -682,6 +700,8 @@ const Runner = struct {
         try runner.app.timeline.load(arena, snapshot);
         try runner.app.switch_session(id, kind);
         runner.app.diff_pending = runner.project_patch != null;
+        // As the host's session/read: no model until the session's own lines set one.
+        runner.app.take_setting(.{ .key = "model", .value = .null });
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
         runner.app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
         // Restore the draft after the retained prompts, as a full host snapshot does.
@@ -1007,8 +1027,20 @@ const Runner = struct {
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
+        runner.screen.inner.fonts.set_interface_size(runner.app.ui_font);
         runner.screen.inner.fonts.set_code_size(runner.app.code_font);
+        const session_path = @import("session_path.zig");
+        if (runner.real != null) {
+            session_path.find(runner.app, runner.io, .{ .project = runner.project_root });
+        } else if (runner.options.fixture) |path| {
+            session_path.find(runner.app, runner.io, .{ .fixture = path });
+        }
         const frame = try ymui.renderer.run_frame(runner.ctx, runner.screen, runner.app);
+        if (@import("skill_install.zig").perform(
+            runner.app,
+            runner.io,
+            runner.options.environ_map.get("HOME"),
+        )) runner.ctx.refresh(@src());
         if (runner.app.status.usage.take_web_url()) |url| {
             try runner.out.print("{s}\n", .{url});
         }
@@ -1044,8 +1076,30 @@ const Runner = struct {
             };
             if (path) |file| try runner.out.print("reveal {s}\n", .{file});
         }
+        const storage_changed = @import("state_store").Persistence
+            .refresh_storage(runner.io, runner.app, runner.state_dir);
+        // Browser requests are never dispatched by the offscreen runner.
+        _ = runner.app.pulls.take_url();
+        var work: ymir_app.github.Work = undefined;
+        const github_changed = runner.app.pulls.take(&work);
+        if (github_changed) {
+            const answer = runner.github.execute(runner.gpa, runner.io, &work);
+            runner.app.pulls.receive(answer, runner.screen.now_ms());
+        }
+        const terminal_changed = try runner.terminals.pump(
+            &runner.app.terminals,
+            runner.gpa,
+            runner.io,
+            runner.arena_state.allocator(),
+            .{
+                .folder = runner.project_root,
+                .environ = runner.options.environ_map,
+                .mode = .headless,
+            },
+        );
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
-            export_request != null or image_opened;
+            export_request != null or image_opened or storage_changed or
+            github_changed or terminal_changed;
         try runner.perform();
         return busy;
     }
@@ -1126,11 +1180,17 @@ const Runner = struct {
         return .{ .command = .prompt };
     }
 
+    fn log_compact(runner: *Runner) !Asked {
+        try runner.log_sent(.compact, "{\"type\":\"compact\"}");
+        return .{ .command = .compact };
+    }
+
     /// Logs the frame's intent as the agent command it stands for. Null: it sends none.
     fn log_intent(runner: *Runner) !Asked {
         const arena = runner.arena_state.allocator();
         const app = runner.app;
         switch (app.intent) {
+            .compact => return runner.log_compact(),
             .submit => {
                 const typed = app.composer.text();
                 if (std.mem.trim(u8, typed, " \t\r\n").len == 0) return .{};
@@ -1144,10 +1204,7 @@ const Runner = struct {
                     return .{ .command = .bash };
                 }
                 if (app.composer.editing != .none) return .{};
-                if (link.is_compact(typed)) {
-                    try runner.log_sent(.compact, "{\"type\":\"compact\"}");
-                    return .{ .command = .compact };
-                }
+                if (link.is_compact(typed)) return runner.log_compact();
                 const steer = app.turn_running() and app.intent.submit == .steer;
                 if (app.turn_running() and !steer) return .{};
                 return runner.log_prompt(typed, steer);
@@ -1215,6 +1272,7 @@ const Runner = struct {
             .worker_read,
             .create,
             .remove_skill,
+            .inject_skill,
             .load_diff,
             .find_files,
             .list_paths,
@@ -1236,7 +1294,9 @@ const Runner = struct {
         if (write.value != .string) return .{};
         const value = write.value.string;
         const arena = runner.arena_state.allocator();
-        if (std.mem.eql(u8, write.key, "model")) {
+        const Key = enum { model, thinking, mode };
+        const key = std.meta.stringToEnum(Key, write.key) orelse return .{};
+        if (key == .model) {
             if (runner.moves(write.scope, value)) return .{ .move = true };
             const provider, const id = std.mem.cutScalar(u8, value, '/') orelse return .{};
             const line = try arena.print("{f}", .{std.json.fmt(.{
@@ -1247,7 +1307,7 @@ const Runner = struct {
             try runner.log_sent(.set_model, line);
             return .{ .command = .set_model };
         }
-        if (std.mem.eql(u8, write.key, "thinking")) {
+        if (key == .thinking) {
             const line = try arena.print("{f}", .{std.json.fmt(.{
                 .type = "set_thinking",
                 .level = value,
@@ -1255,7 +1315,15 @@ const Runner = struct {
             try runner.log_sent(.set_thinking, line);
             return .{ .command = .set_thinking };
         }
-        return .{};
+        // The script's agent oracle speaks in prompt records; the app writes a setting.
+        const message = try arena.print("/ymir-mode {s}", .{value});
+        const line = try arena.print("{f}", .{std.json.fmt(.{
+            .type = "prompt",
+            .message = message,
+            .streamingBehavior = "steer",
+        }, .{})});
+        try runner.log_sent(.prompt, line);
+        return .{ .command = .prompt };
     }
 
     /// A pending steer the agent gave back, as after `queue/cancel`: Edit and Back to queue
@@ -1317,8 +1385,8 @@ const Runner = struct {
             .check, .install, .previous => app.settings_window.fff.accept(null),
         };
         // A prompt starts the launch session's first turn: from now on it cannot move.
-        if (asked.command == .prompt and runner.backend == .claude_code_cold and
-            runner.launch_backends() != null)
+        if (app.intent == .submit and asked.command == .prompt and
+            runner.backend == .claude_code_cold and runner.launch_backends() != null)
         {
             runner.backend = .claude_code;
         }
@@ -1327,7 +1395,7 @@ const Runner = struct {
         switch (intent) {
             .none, .worker_read, .grammars_status, .grammars_install, .grammars_never => {},
             // The scripted host, as the server, does not serve `skills/set`.
-            .interrupt, .trust, .remove_skill => {},
+            .interrupt, .compact, .trust, .remove_skill, .inject_skill => {},
             .load_diff => if (runner.project_patch) |bytes| {
                 const limit = ymir_app.diff_view.FILES_MAX;
                 const files = try ymir_client.diff.files(arena, bytes, limit);
@@ -1580,11 +1648,15 @@ const Runner = struct {
                 }
                 try runner.fill_palette();
             },
+            .message_start => |item| {
+                if (runner.scripted_current() == index and item.loaded_skill.len > 0) {
+                    try runner.fill_palette();
+                }
+            },
             else => {},
         }
     }
 
-    /// Settings carried by a scripted state response.
     fn agent_state(runner: *Runner, index: u32, data: []const u8) !void {
         const State = struct {
             model: ?wire.ModelInfo = null,
@@ -1638,14 +1710,23 @@ const Runner = struct {
             };
         } else if (runner.models_event) |event| {
             models = try models_of(arena, list.text(list.get(event).response.data));
+        } else if (runner.scripted_current() != null) {
+            models.models = SCRIPTED_MODELS;
         }
-        var commands: wire.CommandsListResult = .{};
-        if (runner.commands_event) |event| {
-            commands = try commands_of(arena, list.text(list.get(event).response.data));
+        const commands = if (runner.commands_event) |event|
+            try commands_of(arena, list.text(list.get(event).response.data))
+        else
+            CollectedCommands{};
+        if (runner.scripted_current()) |index| {
+            const session = &runner.scripted.items(.translator)[index];
+            for (commands.skills) |*skill| skill.on = session.skill_loaded(list, skill.name);
         }
         const context = runner.app.palette.schema.context;
         runner.app.status.set_model_catalog(models.models);
-        try runner.app.palette.fill(runner.gpa, commands, models, &SCRIPTED_SETTINGS);
+        try runner.app.palette.fill(runner.gpa, .{
+            .commands = commands.commands,
+            .skills = commands.skills,
+        }, models, &SCRIPTED_SETTINGS);
         if (context) |settings| runner.app.palette.schema.context = settings;
         runner.app.palette.model_tools.ready = true;
     }
@@ -1839,10 +1920,15 @@ const Runner = struct {
     }
 
     fn type_text(runner: *Runner, typed: []const u8) !void {
-        const view = std.unicode.Utf8View.init(typed) catch return runner.fail("type: not UTF-8");
+        const token_marker = "[secret: github_token]";
+        const token_field = runner.ctx.find_tag("github_token");
+        const inject = runner.github.mode.fixtures == .folder and token_field != null and
+            token_field.? == runner.ctx.focus and std.mem.eql(u8, typed, token_marker);
+        const bytes = if (inject) "not_a_real_fixture_credential" else typed;
+        const view = std.unicode.Utf8View.init(bytes) catch return runner.fail("type: not UTF-8");
         var codepoints = view.iterator();
         var buffer: [4]u8 = undefined;
-        for (0..typed.len) |_| {
+        for (0..bytes.len) |_| {
             const codepoint = codepoints.nextCodepoint() orelse break;
             const len = std.unicode.utf8Encode(codepoint, &buffer) catch unreachable;
             const span = try runner.screen.event_list.append_text(runner.gpa, buffer[0..len]);
@@ -2473,12 +2559,17 @@ pub fn run(
     var path_buffer: [PATH_BYTES_MAX]u8 = undefined;
     const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
     const project_root = path_buffer[0..project_len];
+    app.pulls.project = true;
+    app.terminals.available = @import("TerminalRuntime.zig").supported;
     app.set_project_root(project_root);
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }
-    try app.window_themes.start(gpa, io, options.environ_map.get("HOME"));
+    const home = options.environ_map.get("HOME");
+    app.install_skills.available = home != null;
+    try app.window_themes.start(gpa, io, home);
     try persistence.restore(&app, project_root);
+    try persistence.restore_workers(io, &app);
     // The window starts with the keys in the prompt.
     app.focus = .composer;
     app.palette.skill_rows = false;
@@ -2492,8 +2583,17 @@ pub fn run(
         .app = &app,
         .arena_state = .init(gpa),
         .options = options,
+        .state_dir = persistence.directory(),
         .project_root = project_root,
+        .github = .{
+            .mode = .{ .fixtures = if (options.environ_map.get("YMIR_GITHUB_FAKE")) |folder|
+                .{ .folder = folder }
+            else
+                .missing },
+            .origin = .{ .project = project_root },
+        },
     };
+    defer runner.github.deinit();
     defer runner.deinit();
     var client: Client = undefined;
     var client_live = false;
