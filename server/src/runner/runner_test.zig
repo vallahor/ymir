@@ -2925,6 +2925,48 @@ test "runner: a settings/write of model changes the model of the next turn" {
     try testing.expectEqualStrings("c/d", fixture.fake.model.items);
 }
 
+test "runner: model and start settings obey their wire contracts without changing refused files" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"model\":\"p/m\"}");
+    try put(fixture, "session.json", "{\"model\":\"b\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    const layers = @import("../settings/layers.zig");
+    const value = try layers.merge(testing.allocator, &runner.settings.stack, "model");
+    try testing.expectEqualStrings("\"b\"", value.chain.get(.session) orelse return error.NoModel);
+    try testing.expect(value.refused.contains(.session));
+    try testing.expectEqualStrings("\"p/m\"", value.value orelse return error.NoModel);
+    const request = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"settings/write\",\"params\":" ++
+        "{\"session\":\"s_1\",\"scope\":";
+    const model = try send(fixture, &runner, request ++
+        "\"project\",\"key\":\"model\",\"value\":\"b\"}}");
+    defer testing.allocator.free(model);
+    try testing.expectEqual(1, count(model, "\"code\":-32602"));
+    try testing.expectEqual(1, count(model, "\"message\":\"model: not a valid value: \\\"b\\\"\""));
+    const start = try send(fixture, &runner, request ++
+        "\"session\",\"key\":\"x-ymir/start\",\"value\":{}}}");
+    defer testing.allocator.free(start);
+    try testing.expectEqual(1, count(start, "\"id\":2,\"result\""));
+    const bad = try send(fixture, &runner, request ++
+        "\"session\",\"key\":\"x-ymir/start\",\"value\":\"x\"}}");
+    defer testing.allocator.free(bad);
+    try testing.expectEqual(1, count(bad, "\"code\":-32602"));
+    const expected = [_][]const u8{ "{\"model\":\"p/m\"}", "{\"model\":\"b\"}" };
+    for (names, expected) |path, bytes| {
+        const actual = try std.Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            path,
+            testing.allocator,
+            .limited(1 << 16),
+        );
+        defer testing.allocator.free(actual);
+        try testing.expectEqualStrings(bytes, actual);
+    }
+}
+
 /// The fake agent with a model list.
 const ListAgent = struct {
     fake: *FakeAgent,

@@ -378,23 +378,6 @@ pub const Pair = struct {
     value: ?[]const u8,
 };
 
-/// A project or session store records the model as JSON. The wire checks model selection
-/// before it stores the value; runner-owned keys never belong in these files.
-fn file_write_check(
-    arena: std.mem.Allocator,
-    layer: Layer,
-    pair: Pair,
-) std.mem.Allocator.Error!layers.WriteCheck {
-    if (layer == .project or layer == .session) {
-        if (table.is_own_key(pair.key)) return .bad_value;
-        if (table.key_of(pair.key) == .model) {
-            const value = pair.value orelse return .ok;
-            return if (try layers.is_json(arena, value)) .ok else .bad_value;
-        }
-    }
-    return layers.write_check(arena, layer, pair.key, pair.value);
-}
-
 /// Sets or removes keys in the settings file of `layer` at `path`. The file's other keys and
 /// their order stay; a new key goes at the end. Null: written, or nothing to change. Else the
 /// text of the refusal: a bad value or key (nothing is written), a file that does not parse
@@ -408,15 +391,17 @@ pub fn write(
     pairs: []const Pair,
 ) Error!?[]const u8 {
     for (pairs) |pair| {
-        const check = try file_write_check(arena, layer, pair);
+        const check: layers.WriteCheck = if (table.is_own_key(pair.key))
+            .bad_value
+        else
+            try layers.write_check(arena, layer, pair.key, pair.value);
         if (check != .ok) return try refusal_text(arena, path, layer, pair.key, check);
     }
     var compact_pairs: std.ArrayList(Pair) = .empty;
     for (pairs) |pair| {
-        // write_check proved the text is JSON.
         const value = if (pair.value) |text| compact(arena, text) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => unreachable,
+            else => return try refusal_text(arena, path, layer, pair.key, .bad_value),
         } else null;
         try compact_pairs.append(arena, .{ .key = pair.key, .value = value });
     }

@@ -5909,6 +5909,12 @@ fn settings_write(
             }
         }
         if (check == .ok) continue;
+        if (check == .bad_value and table.key_of(pair.key) == .model) {
+            return runner.reply_kind(message.id, .invalid_params, try arena.print(
+                "model: not a valid value: {s}",
+                .{pair.value orelse "null"},
+            ));
+        }
         var text: std.Io.Writer.Allocating = .init(arena);
         try layers.write_refusal(&text.writer, layer, pair.key, check);
         return runner.reply_kind(message.id, if (check == .scope)
