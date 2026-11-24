@@ -1866,7 +1866,15 @@ const FakeTransport = struct {
     authorization_len: u8 = 0,
 
     fn transport(fake: *FakeTransport) service_module.Transport {
-        return .{ .context = fake, .send_fn = send };
+        return .{ .context = fake, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: Allocator,
+        _: service_module.WebSocket,
+    ) service_module.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
     }
 
     fn send(
