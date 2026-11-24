@@ -15,6 +15,7 @@ const render = @import("render.zig");
 const followup = @import("followup.zig");
 const retention = @import("retention.zig");
 const packet_module = @import("packet.zig");
+const LibraryRoots = @import("../harness/library_roots.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -97,7 +98,6 @@ pub const Scout = struct {
             request,
         );
         var tree = scout.access_tree();
-        const LibraryRoots = @import("../harness/library_roots.zig");
         var dispatch: LibraryRoots.Dispatch = .{ .request = request };
         if (scout.library_roots) |roots| {
             dispatch = try roots.prepare(arena, request, .scout);
@@ -118,17 +118,7 @@ pub const Scout = struct {
             .stopped => return .{ .text = "scout watch stopped" },
             .ready => |made| made,
         };
-        var result = try scout.finish(arena, request, &ready, structured);
-        const shown = try dispatch.show(arena, tree.checkout, .{
-            .text = result.text,
-            .details_json = result.details_json,
-            .failed = result.failed,
-            .nav = result.nav,
-        });
-        result.text = shown.text;
-        result.details_json = shown.details_json;
-        result.nav = shown.nav;
-        return result;
+        return scout.finish(arena, &dispatch, &ready, structured);
     }
 
     fn followup_context(scout: *const Scout, tree: tree_module.Tree) followup.Context {
@@ -168,10 +158,15 @@ pub const Scout = struct {
     fn finish(
         scout: *Scout,
         arena: Allocator,
-        request: JsonValue,
+        dispatch: *const LibraryRoots.Dispatch,
         ready: *const followup.Ready,
         structured: bool,
     ) Allocator.Error!Result {
+        const request = dispatch.request;
+        const checkout = scout.access_tree().checkout;
+        // Keep transient root diagnostics out of the retained rows and rerun recipe.
+        var presentation = dispatch.*;
+        presentation.problems = "";
         const result = &ready.result;
         const listing = if (result.packet.investigation) |meta| meta.mode == .listing else false;
         const expansion = query.get(request, "expand") != null;
@@ -184,26 +179,26 @@ pub const Scout = struct {
                 if (result.packet.investigation != null) return failure("investigation output bound; narrow query limits");
                 return failure("scout output budget exhausted; narrow query limit");
             }
-            if (ready.json) return .{ .text = encoded, .details_json = if (structured) encoded else "" };
+            if (ready.json) return scout_result(try dispatch.show(arena, checkout, .{
+                .text = encoded,
+                .details_json = if (structured) encoded else "",
+            }));
         }
-        const rows = render.render(arena, &result.packet, request) catch |e| switch (e) {
+        const rendered = render.render(arena, &result.packet, request) catch |e| switch (e) {
             // An allocating writer fails only when it cannot grow.
             error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
         };
+        const rows = (try presentation.show(arena, checkout, .{ .text = rendered })).text;
         if (rows.len > scout.bounds.packet_bytes_max) return failure(
             "scout packet exceeds output bound; narrow queries",
         );
-        const short = try scout.remember(arena, request, ready, rows);
+        const scope = try request_scope(arena, &presentation, checkout, ready.roots);
+        const short = try scout.remember(arena, &presentation, ready, rows, scope);
         var text = rows;
         if (short.len > 0) {
             var out: std.Io.Writer.Allocating = .init(arena);
             const w = &out.writer;
-            write_evidence(
-                w,
-                arena,
-                short,
-                try request_scope(arena, request, ready.roots),
-            ) catch return error.OutOfMemory;
+            write_evidence(w, arena, short, scope) catch return error.OutOfMemory;
             w.writeAll(rows) catch return error.OutOfMemory;
             text = out.written();
         }
@@ -212,16 +207,23 @@ pub const Scout = struct {
             &result.packet,
             short,
         ) else "";
-        return .{ .text = text, .details_json = details };
+        var answer = try presentation.show(arena, checkout, .{
+            .text = "",
+            .details_json = details,
+        });
+        answer.text = text;
+        if (presentation.used.items.len == 0) return scout_result(answer);
+        return scout_result(try dispatch.with_problems(arena, answer));
     }
 
     /// Stores a readable result for recall; its short id, or "" when it is not stored.
     fn remember(
         scout: *Scout,
         arena: Allocator,
-        request: JsonValue,
+        presentation: *const LibraryRoots.Dispatch,
         ready: *const followup.Ready,
         rows: []const u8,
+        scope: []const u8,
     ) Allocator.Error![]const u8 {
         const store = scout.store orelse return "";
         if (scout.session.len == 0) return "";
@@ -237,10 +239,23 @@ pub const Scout = struct {
             result_id
         else
             investigation_id;
-        const encoded = if (handle.len == 0) "" else try request_json(arena, request);
+        const rooted = presentation.used.items.len > 0;
+        if (rooted) {
+            for (citations.paths.items) |*file| {
+                file.display_path = try display_path(
+                    arena,
+                    store.root,
+                    file.path,
+                    presentation.used.items,
+                );
+            }
+        }
+        const recipe = if (handle.len == 0) "" else try request_json(arena, presentation.request);
+        const encoded = (try presentation.show(arena, store.root, .{ .text = recipe })).text;
         const short = try store.put_evidence(arena, .{
             .session = scout.session,
-            .scope = try request_scope(arena, request, ready.roots),
+            .scope = scope,
+            .library_rooted = rooted,
             .text = rows,
             .files = citations.paths.items,
             .roots = ready.roots,
@@ -269,7 +284,12 @@ pub const Scout = struct {
         const got = try store.get(arena, scout.session, short, scout.now_ms());
         if (got.why != .found) return failure(got.why.text());
         const r = got.record;
-        const tree = scout.access_tree();
+        var tree = scout.access_tree();
+        // A logical root is not a grant. Recheck the whole record under the current policy.
+        if (r.library_rooted) {
+            const roots = scout.library_roots orelse return failure(LIBRARY_RECALL_NEEDS_SCOPE);
+            tree.read_scope = roots.scope orelse return failure(LIBRARY_RECALL_NEEDS_SCOPE);
+        }
         for (r.roots) |path| {
             const reason = try tree.denied(arena, path);
             if (reason.len > 0) return failure(try arena.print("recall blocked: {s}", .{reason}));
@@ -365,7 +385,10 @@ pub const Scout = struct {
             ) == version;
             if (fresh) continue;
             changed_count += 1;
-            if (changed.items.len < CHANGED_MAX) try changed.append(arena, file.path);
+            if (changed.items.len < CHANGED_MAX) {
+                const label = if (file.display_path.len > 0) file.display_path else file.path;
+                try changed.append(arena, label);
+            }
         }
         if (checked == 0) return w.writeAll(
             "Source: not tracked for this result (no cited files recorded); rerun the query " ++
@@ -423,19 +446,62 @@ fn failure(text: []const u8) Result {
     return .{ .text = text, .failed = true };
 }
 
-/// The request's scope as one label: its roots joined.
-fn request_scope(arena: Allocator, request: JsonValue, roots: []const []const u8) Allocator.Error![]const u8 {
-    if (query.string_of(query.get(request, "path"))) |path| {
-        if (path.len > 0) return path;
+fn scout_result(result: @import("../harness/catalog.zig").Result) Result {
+    return .{
+        .text = result.text,
+        .details_json = result.details_json,
+        .failed = result.failed,
+        .nav = result.nav,
+    };
+}
+
+const LIBRARY_RECALL_NEEDS_SCOPE = "library evidence requires read authorization";
+
+fn display_path(
+    arena: Allocator,
+    checkout: []const u8,
+    path: []const u8,
+    used: []const LibraryRoots.Root,
+) Allocator.Error![]const u8 {
+    if (used.len == 0 or path.len == 0) return path;
+    const native = if (std.fs.path.isAbsolute(path))
+        path
+    else
+        try tree_module.canonical(arena, checkout, path);
+    for (used) |root| {
+        const relative = LibraryRoots.relative(root.path, native) orelse continue;
+        return arena.print("{s}:{s}", .{ root.name, relative });
     }
+    return path;
+}
+
+/// The request's scope as one label: its roots joined.
+fn request_scope(
+    arena: Allocator,
+    presentation: *const LibraryRoots.Dispatch,
+    checkout: []const u8,
+    roots: []const []const u8,
+) Allocator.Error![]const u8 {
+    const request = presentation.request;
+    const used = presentation.used.items;
+    if (query.string_of(query.get(request, "path"))) |path| {
+        if (path.len > 0) return display_path(arena, checkout, path, used);
+    }
+    var labels: [query.ROOTS_MAX][]const u8 = undefined;
     if (query.get(request, "paths")) |paths| {
-        if (paths == .array and paths.array.items.len <= query.ROOTS_MAX) {
-            var labels: [query.ROOTS_MAX][]const u8 = undefined;
-            for (paths.array.items, 0..) |path, index| labels[index] = query.string_of(path) orelse "";
+        if (paths == .array and paths.array.items.len <= labels.len) {
+            for (paths.array.items, 0..) |value, index| {
+                const path = query.string_of(value) orelse "";
+                labels[index] = try display_path(arena, checkout, path, used);
+            }
             return std.mem.join(arena, ", ", labels[0..paths.array.items.len]);
         }
     }
-    return std.mem.join(arena, ", ", roots);
+    assert(roots.len <= labels.len);
+    for (roots, 0..) |path, index| {
+        labels[index] = try display_path(arena, checkout, path, used);
+    }
+    return std.mem.join(arena, ", ", labels[0..roots.len]);
 }
 
 fn request_json(arena: Allocator, request: JsonValue) Allocator.Error![]const u8 {

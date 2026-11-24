@@ -1016,6 +1016,7 @@ fn scout_read_refusal(
     return gate.scout_read_refusal(arena, path);
 }
 
+/// Library dispatch and recall both need the full read policy, not only Scout's hard locks.
 fn library_read_refusal(
     context: *anyopaque,
     arena: Allocator,
@@ -1168,6 +1169,103 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
     const listing = try catalog.wait(listing_call, arena);
     try testing.expect(!listing.failed);
     try testing.expect(std.mem.find(u8, listing.text, "unavailable: reads ~/.ssh") != null);
+}
+
+test "session catalog: rooted Scout recall checks the receiver's current read policy" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "home/lib/nested");
+    const relative_file = "home/lib/nested/private.zig";
+    const old_source = "fn library_value() u32 { return 912; }";
+    try tmp.dir.writeFile(io, .{ .sub_path = relative_file, .data = old_source ++ "\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/roots.json",
+        .data = "{\"roots\":{\"public\":\"../home/lib\"}}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const library = try tmp.dir.realPathFileAlloc(io, "home/lib", arena);
+    const policy_roots: @import("../policy/layers.zig").Roots = .{
+        .workspace = root,
+        .project = root,
+        .home = home,
+    };
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(gpa, &.{}, policy_roots);
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+
+    const LibraryRoots = @import("../harness/library_roots.zig");
+    var roots: LibraryRoots = .init(gpa, .{ .io = io, .cwd = root, .home = home });
+    defer roots.deinit();
+    roots.scope = .{ .context = &gate, .check = library_read_refusal };
+    var recalls: RecallStore = .init(gpa, "ab".*);
+    defer recalls.deinit();
+    recalls.root = root;
+    const repo = try tmp.dir.openDir(io, "repo", .{});
+    defer repo.close(io);
+    var disk: DiskTree = .{ .io = io, .root = repo };
+    var lines: @import("../scout/line_finder.zig").LineFinder = .{};
+    var receiver: scout_tool.Scout = .{
+        .io = io,
+        .tree = disk.tree(),
+        .finder = lines.finder(),
+        .store = &recalls,
+        .session = "receiver",
+        .read_scope = .{ .context = &gate, .check = scout_read_refusal },
+        .library_roots = &roots,
+    };
+
+    // Start at the directory so the later denial must check a cited descendant.
+    const initial = try receiver.call(arena,
+        \\{"path":"public:","view":"full",
+        \\ "queries":[{"id":"body","op":"body","symbol":"library_value"}]}
+    , false);
+    try testing.expect(!initial.failed);
+    try testing.expect(std.mem.startsWith(u8, initial.text, "Evidence s1-ab (public:)"));
+    try testing.expect(std.mem.find(u8, initial.text, old_source) != null);
+    const logical_file = "public:nested/private.zig";
+    try testing.expect(std.mem.find(u8, initial.text, logical_file) != null);
+    try testing.expect(std.mem.find(u8, initial.text, library) == null);
+
+    const recall_args = "{\"recall\":\"s1-ab\"}";
+    const recalled = try receiver.call(arena, recall_args, false);
+    try testing.expect(!recalled.failed);
+    try testing.expect(std.mem.find(u8, recalled.text, "scope: public:") != null);
+    try testing.expect(std.mem.find(u8, recalled.text, "Source: unchanged since") != null);
+    const _, const rows = std.mem.cutScalar(u8, initial.text, '\n') orelse
+        return error.TestUnexpectedResult;
+    try testing.expect(std.mem.endsWith(u8, recalled.text, rows));
+    try testing.expect(std.mem.find(u8, recalled.text, library) == null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = relative_file, .data = "// changed\n" });
+    const stale = try receiver.call(arena, recall_args, false);
+    try testing.expect(!stale.failed);
+    const changed_note = "Source: changed or unreadable since: " ++ logical_file;
+    try testing.expect(std.mem.find(u8, stale.text, changed_note) != null);
+    try testing.expect(std.mem.find(u8, stale.text, old_source) != null);
+    try testing.expect(std.mem.find(u8, stale.text, library) == null);
+
+    gate.put(try Policy.load(gpa, &.{
+        null,
+        \\{"rules":[{"deny":"file.read ~/lib/nested/private.zig"}]}
+    }, policy_roots), false);
+    try testing.expect(try gate.allows_read(arena, library));
+    const refused = try receiver.call(arena, recall_args, false);
+    try testing.expect(refused.failed);
+    try testing.expectEqualStrings(
+        "recall blocked: the policy does not allow reads here",
+        refused.text,
+    );
+    try testing.expect(std.mem.find(u8, refused.text, old_source) == null);
+    try testing.expect(std.mem.find(u8, refused.text, library) == null);
 }
 
 /// A catalog of MCP-named tools that answer with their name and arguments.

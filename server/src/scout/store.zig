@@ -39,6 +39,8 @@ pub const LABEL_BYTES_MAX: u32 = 4096;
 pub const File = struct {
     path: []const u8,
     version: ?u64,
+    /// The logical library citation, separate from the path checked and reopened.
+    display_path: []const u8 = "",
 };
 
 pub const Investigation = struct {
@@ -66,6 +68,7 @@ pub const Record = struct {
     text: []const u8 = "",
     files: []const File = &.{},
     roots: []const []const u8 = &.{},
+    library_rooted: bool = false,
     files_cut: bool = false,
     at_ms: i64 = 0,
 };
@@ -163,6 +166,7 @@ pub fn put(
         .text = try memory.dupe(u8, record.text),
         .files = files,
         .roots = roots,
+        .library_rooted = record.library_rooted,
         .files_cut = record.files_cut,
         .at_ms = now_ms,
     };
@@ -178,6 +182,7 @@ fn valid_citations(files: []const File) bool {
     var access_only: u32 = 0;
     for (files) |file| {
         if (file.path.len == 0 or file.path.len > LABEL_BYTES_MAX) return false;
+        if (file.display_path.len > LABEL_BYTES_MAX) return false;
         if (file.version != null) tracked += 1 else access_only += 1;
     }
     return tracked <= FILES_MAX and access_only <= ACCESS_PATHS_MAX;
@@ -191,6 +196,7 @@ fn copy_evidence(
     for (record.files, files) |from, *to| to.* = .{
         .path = try arena.dupe(u8, from.path),
         .version = from.version,
+        .display_path = try arena.dupe(u8, from.display_path),
     };
     const roots = try arena.alloc([]const u8, record.roots.len);
     for (record.roots, roots) |from, *to| to.* = try arena.dupe(u8, from);
@@ -328,6 +334,7 @@ pub fn put_evidence(
                 errdefer comptime unreachable;
                 slot.record.files = files;
                 slot.record.roots = roots;
+                slot.record.library_rooted = record.library_rooted;
                 slot.record.files_cut = record.files_cut;
                 slot.record.handle = handle;
                 slot.record.request_json = request_json;
@@ -356,13 +363,7 @@ pub fn get(
         if (!std.mem.eql(u8, slot.record.short, short)) continue;
         if (!store.owned(&slot.record, session)) return .{ .why = .foreign };
         const r = slot.record;
-        const files = try arena.alloc(File, r.files.len);
-        for (r.files, files) |from, *to| to.* = .{
-            .path = try arena.dupe(u8, from.path),
-            .version = from.version,
-        };
-        const roots = try arena.alloc([]const u8, r.roots.len);
-        for (r.roots, roots) |from, *to| to.* = try arena.dupe(u8, from);
+        const files, const roots = try copy_evidence(arena, &r);
         return .{
             .record = .{
                 .root = try arena.dupe(u8, r.root),
@@ -374,6 +375,7 @@ pub fn get(
                 .request_json = try arena.dupe(u8, r.request_json),
                 .files = files,
                 .roots = roots,
+                .library_rooted = r.library_rooted,
                 .files_cut = r.files_cut,
                 .at_ms = r.at_ms,
             },
