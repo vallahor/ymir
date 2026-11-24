@@ -101,7 +101,9 @@ pub fn page_column_begin(ctx: *Context, src: Source, options: PageOptions) Error
         ctx.handle(event, src);
         const down, _ = ymui.scroll.wheel_axes(wheel);
         const rows = ymui.scroll.wheel_rows(&scroll.remainder, down);
-        scroll.offset += @as(f32, @floatFromInt(rows)) * WHEEL_LINES * ctx.metrics.line;
+        // Settings has a continuous page in the GUI. Keep the row step for cell layouts.
+        const lines = if (ctx.metrics.unit == .pixel) 1 else WHEEL_LINES;
+        scroll.offset += @as(f32, @floatFromInt(rows)) * lines * ctx.metrics.line;
     };
     const content = ymui.id.make(viewport, content_src(), .none);
     const view = ctx.box_of(viewport);
@@ -280,6 +282,53 @@ pub fn settings_row_begin(ctx: *Context, src: Source, options: RowOptions) Error
 pub fn settings_row_end(ctx: *Context) void {
     ctx.close(); // the controls
     ctx.close(); // the row
+}
+
+pub const TextButton = struct {
+    key: Key = .none,
+    tag: []const u8,
+    kind: enum { action, profile } = .action,
+    size: ymui.metrics.ControlSize = .medium,
+    style: ymui.style.StyleId = .subtle,
+    on: bool = false,
+    disabled: bool = false,
+};
+
+/// Measure the complete label in the same font it draws with. Both sides use one inset.
+pub fn text_button(
+    ctx: *Context,
+    src: Source,
+    text: []const u8,
+    options: TextButton,
+) Error!bool {
+    assert(text.len > 0);
+    const id = try ctx.make_id(src, options.key);
+    const hit = try ymui.element.interact(ctx, src, id, .{ .disabled = options.disabled });
+    const states = hit.states(options.on, options.disabled);
+    const resolved = try ymui.element.resolve_hover(ctx, src, id, options.style, states);
+    const pixel = ctx.metrics.unit == .pixel;
+    const padding: ymui.metrics.Space = if (pixel) switch (options.kind) {
+        .action => .lg,
+        .profile => .row_gap,
+    } else .xs;
+    try ymui.element.styled_open(ctx, id, resolved, .{
+        .tag = options.tag,
+        .semantic = .button,
+        .accessible_label = text,
+        .width = .fit,
+        .height = if (pixel) .{ .fixed = ctx.metrics.control_height(options.size) } else .fit,
+        .padding_x = padding,
+        .align_x = .center,
+        .align_y = .center,
+        .overlay_border = true,
+    });
+    defer ymui.box_end(ctx);
+    _ = try ymui.label(ctx, src, text, .{
+        .color = resolved.text(),
+        .mods = resolved.focus_mark(&ctx.metrics),
+        .wrap = .none,
+    });
+    return hit.fired();
 }
 
 /// The reset icon of a row: a muted glyph, a fill on hover, a tab stop before the control.

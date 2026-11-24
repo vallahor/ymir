@@ -87,6 +87,8 @@ pub const Intent = union(enum) {
     create,
     /// Send the composer's text: `turn/start` (with no open session, make one first).
     submit: wire.TurnMode,
+    /// Request a context summary without submitting a prompt.
+    compact,
     queue_action: queue_file.Action,
     /// Interrupt the running shell line, else the running turn.
     interrupt,
@@ -169,6 +171,9 @@ pub const App = struct {
     crumb_title_len: u32 = 0,
     crumb_menu: crumb_menu_file.Menu = .{},
     workers: worker_tabs.Tabs = .{},
+    worker_profiles: @import("WorkerProfiles.zig"),
+    terminals: @import("TerminalTabs.zig") = .{},
+    storage_page: @import("StoragePage.zig") = .{},
     workers_cleanup_s: i32 = @as(@import("state.zig").Settings, .{}).workers_cleanup_s,
     /// Which side cards show (Cmd+B, Cmd+D and the title strip's toggles).
     panels: frame_layout.Panels = .{},
@@ -176,6 +181,10 @@ pub const App = struct {
     project_bytes: [PROJECT_NAME_BYTES_MAX]u8 = undefined,
     project_len: u8 = 0,
     focus: Pane = .sidebar,
+    /// The local receiver sets a path only for a session with a file.
+    session_path: [4096]u8 = undefined,
+    session_path_len: u32 = 0,
+    session_path_checked: bool = false,
     /// The open session's timeline.
     timeline: Timeline,
     view: timeline_view.View = .{},
@@ -187,6 +196,7 @@ pub const App = struct {
     card: card_file.Card = .{},
     palette: palette_file.Palette = .{},
     settings_window: SettingsWindow = .{},
+    install_skills: @import("InstallSkills.zig") = .{},
     /// Only a change in Settings is saved; a startup flag is temporary.
     chat_rich_blocks_changed: bool = false,
     shadows: bool = true,
@@ -195,6 +205,7 @@ pub const App = struct {
     reduce_motion_changed: bool = false,
     status_format: settings_file.StatusFormat = .{},
     spacing: @import("spacing.zig") = .{},
+    ui_font: i32 = @import("spacing.zig").UI_FONT_DEFAULT,
     code_font: i32 = @import("spacing.zig").CODE_FONT_DEFAULT,
     menu: slash_menu_file.SlashMenu = .{},
     mention: mention_file.Menu = .{},
@@ -226,13 +237,19 @@ pub const App = struct {
     diff: diff_view.DiffView,
     diff_pending: bool = false,
     files: @import("files_view.zig") = .{},
+    pulls: @import("PullRequests.zig") = .{},
     toasts: toasts_file.Toasts = .{},
     /// The right pane covers the frame (its expand button, Shift+Escape).
     panel_maxed: bool = false,
     worker_bar_bottom: bool = false,
 
     pub fn init(gpa: Allocator) App {
-        return .{ .gpa = gpa, .timeline = .init(gpa), .diff = .{ .gpa = gpa } };
+        return .{
+            .gpa = gpa,
+            .timeline = .init(gpa),
+            .diff = .{ .gpa = gpa },
+            .worker_profiles = .init(gpa),
+        };
     }
 
     pub fn deinit(app: *App) void {
@@ -248,7 +265,10 @@ pub const App = struct {
         app.pending.deinit(app.gpa);
         app.composer.deinit(app.gpa);
         app.files.deinit(app.gpa);
+        app.pulls.deinit();
         app.settings_window.deinit(app.gpa);
+        app.worker_profiles.deinit();
+        app.terminals.deinit(app.gpa);
         app.window_themes.deinit(app.gpa);
         app.palette.deinit(app.gpa);
         app.mention.deinit(app.gpa);
@@ -681,6 +701,8 @@ pub const App = struct {
             }
             app.diff.clear();
             app.diff_pending = false;
+            app.session_path_len = 0;
+            app.session_path_checked = false;
             app.crumb_title_len = 0;
             app.workers = .{};
             app.crumb_menu = .{};
@@ -811,6 +833,7 @@ pub const App = struct {
         theme.code = chosen.code;
         theme.source = chosen.source;
         theme.tone = chosen.tone;
+        theme.styles.set(.filled, chosen.styles.get(.filled));
         theme.panel_fill = chosen.panel_fill;
         theme.title_fill = chosen.title_fill;
         theme.diff_add_gutter = chosen.diff_add_gutter;
@@ -907,6 +930,10 @@ pub const App = struct {
         try ctx.set_title(app.window_title());
         app.track_focus(ctx);
         app.dismiss_view_menu(ctx);
+        if (app.diff.terminal_requested) {
+            app.diff.terminal_requested = false;
+            app.show_terminal(ctx, .new);
+        }
         app.files.dismiss_menu(ctx);
         if (frame_metrics.unit == .pixel) try app.sweep_workers(ctx);
         const worker_view = app.active_worker_tab() != null;
@@ -917,8 +944,11 @@ pub const App = struct {
             app.card.sync(ctx, &app.timeline, typing or app.modal_shown)
         else
             null;
+        const github_settings = app.settings_window.shown and
+            app.settings_window.schema_page == .github;
+        if (!github_settings) app.pulls.draft.clear();
         if (app.settings_window.shown) {
-            if (card_row != null or worker_view or app.current() == null) {
+            if (!github_settings and (card_row != null or worker_view)) {
                 app.settings_window.reset();
                 app.palette.close();
                 ctx.focus = .none;
@@ -957,8 +987,13 @@ pub const App = struct {
                     &motion,
                     &app.status_format,
                     &app.spacing,
+                    &app.ui_font,
                     &app.code_font,
                     &app.window_themes,
+                    &app.worker_profiles,
+                    &app.storage_page,
+                    &app.install_skills,
+                    &app.pulls,
                 );
                 if (motion.enabled != ctx.reduce_motion) {
                     app.reduce_motion = motion.enabled;
@@ -966,7 +1001,7 @@ pub const App = struct {
                     ctx.refresh(@src());
                 }
                 if (app.view.chat_rich_blocks != rich_before) app.chat_rich_blocks_changed = true;
-                if (action) |chosen| app.palette_action(chosen);
+                if (action) |chosen| try app.palette_action(ctx, chosen);
                 if (app.intent == .open) {
                     app.settings_window.reset();
                     app.palette.close();
@@ -1020,6 +1055,16 @@ pub const App = struct {
             app.skills_dismiss(ctx, false);
         }
         if (!card_opens) app.pointer_focus(ctx, 0, keys_at);
+        if (card_row == null and !grammars_shown and !image_menu and !app.palette.shown and
+            !app.files.finder_shown and !app.skills.shown and app.diff.launcher == .closed)
+        {
+            app.terminal_shortcut(ctx);
+            if (app.focus == .diff_view and app.terminals.selected != null and
+                app.panels.shown(.right) and !app.composer.image_preview.shown)
+            {
+                try app.terminals.input(ctx, app.gpa);
+            }
+        }
         if (worker_view) {
             try app.take_keys(ctx);
         } else if (card_row) |row| {
@@ -1032,7 +1077,9 @@ pub const App = struct {
         } else if (app.files.finder_shown) {
             // The file finder takes its input when it draws.
         } else if (app.palette.shown) {
-            if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
+            if (app.palette.take_keys(ctx, &app.status)) |action| {
+                try app.palette_action(ctx, action);
+            }
         } else {
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 try timeline_view.Find.keys(&app.view, ctx, &app.focus);
@@ -1064,7 +1111,9 @@ pub const App = struct {
             if (!finding) try app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
             if (app.palette.shown) {
-                if (app.palette.take_keys(ctx, &app.status)) |action| app.palette_action(action);
+                if (app.palette.take_keys(ctx, &app.status)) |action| {
+                    try app.palette_action(ctx, action);
+                }
             }
         }
         app.show_theme(ctx);
@@ -1206,12 +1255,15 @@ pub const App = struct {
             const pane_action: diff_view.Action = if (app.composer.image_preview.shown) image: {
                 try app.composer.image_preview.draw(ctx, cards.right);
                 break :image .none;
-            } else switch (app.diff.surface) {
+            } else if (app.terminals.selected != null)
+                try app.draw_terminal(ctx)
+            else switch (app.diff.surface) {
                 .diff => diff: {
                     app.files.owner = null;
                     break :diff try diff_view.draw(&app.diff, ctx, app.panel_maxed, .{
                         .width = cards.right,
                         .code_font = app.code_font,
+                        .terminals = &app.terminals,
                     });
                 },
                 .files => files: {
@@ -1227,6 +1279,7 @@ pub const App = struct {
                         .of(frame_metrics),
                         app.panel_maxed,
                         &app.files,
+                        &app.terminals,
                     );
                     try app.files.draw(ctx, cards.right, .{
                         .session = app.files_session(),
@@ -1242,6 +1295,7 @@ pub const App = struct {
                     }
                     break :files strip;
                 },
+                .pulls => try app.draw_pulls(ctx, cards.right),
             };
             if (pane_action != .none) ctx.refresh(@src());
             switch (pane_action) {
@@ -1250,6 +1304,11 @@ pub const App = struct {
                 .close => app.toggle_side(.right),
                 .maximize => app.panel_maxed = true,
                 .restore => app.panel_maxed = false,
+                .focus_terminal => app.focus_terminal(ctx),
+                .close_terminal => |id| {
+                    app.terminals.close(app.gpa, id);
+                    if (app.terminals.selected != null) app.focus_terminal(ctx);
+                },
                 .add_selection => try app.add_diff_selection(ctx),
                 .open_file => |file| {
                     if (app.files.open(.{ .path = app.diff.path(@backingInt(file)) })) {
@@ -1397,7 +1456,9 @@ pub const App = struct {
                 try app.composer.apply(app.gpa, edit, ctx.now_ms);
                 app.focus = .composer;
             },
-            .manage => app.palette.open_settings(),
+            .manage => if (app.install_skills.available and ctx.metrics.unit == .pixel) {
+                app.show_settings_window(ctx, .skills);
+            } else app.palette.open_settings(),
             .remove => unreachable,
         }
     }
@@ -1852,6 +1913,8 @@ pub const App = struct {
                 app.focus = .composer;
             },
             .settings, .themes, .grammars, .open, .chosen, .models, .page => unreachable,
+            .toggle_changes, .compact, .copy_session_path => unreachable,
+            .manage_skills, .skills_menu => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
     }
@@ -1907,7 +1970,9 @@ pub const App = struct {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
             },
             .palette => {
-                if (try app.palette.draw(ctx, &app.status)) |action| app.palette_action(action);
+                if (try app.palette.draw(ctx, &app.status)) |action| {
+                    try app.palette_action(ctx, action);
+                }
             },
             .menu => if (try app.menu.draw(ctx, &app.palette, &app.status)) |choice| {
                 try app.menu_choice(ctx, choice);
@@ -2025,41 +2090,66 @@ pub const App = struct {
         ctx: *Context,
         page: ?@import("settings_index.zig").Page,
     ) void {
-        if (app.current() == null or app.active_worker_tab() != null) {
+        const workspace_page = page == .github or page == .appearance or
+            (page == .skills and app.install_skills.available);
+        if (!workspace_page and (app.current() == null or app.active_worker_tab() != null)) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
             if (page) |target| {
                 app.settings_window.open_page(target);
             } else app.settings_window.open();
-            if (!app.palette.loaded) app.ask(.palette_load);
+            if (app.current() != null and !app.palette.loaded) app.ask(.palette_load);
             ctx.focus = .none;
         }
         ctx.refresh(@src());
     }
 
-    /// ⌘K: the command palette of a main session, with its lists.
+    /// ⌘K: workspace actions, plus session actions when Main is open.
     fn open_command_palette(app: *App, ctx: *Context) void {
-        if (app.current() == null or app.active_worker_tab() != null) {
-            app.composer.set_notice(.info, "Open a main session to use the command palette", .{});
-        } else {
-            app.palette.open_command();
-            if (!app.palette.loaded) app.ask(.palette_load);
-        }
+        if (app.active_worker_tab() != null) return;
+        app.palette.open_command();
+        app.palette.workspace_actions_only = app.current() == null;
+        app.palette.can_copy_session_path = app.session_path_len != 0;
+        app.palette.can_install_skills = app.install_skills.available;
+        if (!app.palette.workspace_actions_only and !app.palette.loaded) app.ask(.palette_load);
         ctx.refresh(@src());
     }
 
-    /// What the navigation's Enter chose: a model or a value goes to the server.
-    fn palette_action(app: *App, action: palette_file.Action) void {
+    fn palette_action(app: *App, ctx: *Context, action: palette_file.Action) Error!void {
         switch (action) {
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
-            .page => |page| {
-                app.settings_window.open_page(page);
-                if (!app.palette.loaded) app.ask(.palette_load);
+            .page => |page| app.show_settings_window(ctx, page),
+            .manage_skills => app.show_settings_window(ctx, .skills),
+            .skills_menu => {
+                app.skills.open();
+                app.focus = .composer;
+                ctx.refresh(@src());
+            },
+            .toggle_changes => app.toggle_changes(ctx),
+            .copy_session_path => if (app.session_path_len > 0) {
+                try ctx.copy(app.session_path[0..app.session_path_len]);
+            },
+            .compact => {
+                if (app.turn_running() or app.command_running()) {
+                    app.composer.set_notice(.info, "Wait for the current turn to finish", .{});
+                } else if (app.current() != null) app.ask(.compact);
             },
             // The navigation opens its own levels; the top rows are the menu's.
             .settings, .themes, .open, .builtin, .insert, .grammars, .models => {},
         }
+    }
+
+    fn toggle_changes(app: *App, ctx: *Context) void {
+        const changes = app.diff.surface == .diff and app.terminals.selected == null and
+            !app.composer.image_preview.shown;
+        const shown = app.panels.shown(.right);
+        app.diff.surface = .diff;
+        app.diff.launcher = .closed;
+        app.terminals.selected = null;
+        app.composer.image_preview.shown = false;
+        if (changes or !shown) app.toggle_side(.right);
+        ctx.refresh(@src());
     }
 
     /// What a key of the grammar card asks of the server.
@@ -2078,17 +2168,30 @@ pub const App = struct {
             if (event.handled) continue;
             switch (event.data) {
                 .key => |key| {
-                    if (!key.mods.is_none()) continue;
+                    var mods = key.mods;
+                    mods.shift = false;
+                    if (!mods.is_none()) continue;
                     switch (app.diff.launcher) {
                         .worker, .session => if (key.code != .escape) continue,
                         else => {},
                     }
                     ctx.handle(event, @src());
                     if (key.action != .press) continue;
-                    if (key.code == .enter or (key.code == .codepoint and key.codepoint == 'd')) {
-                        app.diff.surface = .diff;
+                    if (key.code != .escape) {
+                        const choice = app.launcher_key(ctx, key) orelse continue;
+                        if (choice != .terminal) app.terminals.selected = null;
+                        switch (choice) {
+                            .terminal => app.show_terminal(ctx, .new),
+                            .diff => app.diff.surface = .diff,
+                            .files => app.show_files(),
+                            .pulls => {
+                                app.diff.surface = .pulls;
+                                app.diff.pull_tab = null;
+                                app.composer.image_preview.shown = false;
+                            },
+                        }
                         if (!app.panels.shown(.right)) app.toggle_side(.right);
-                    } else if (key.code != .escape) continue;
+                    }
                 },
                 .mouse => |mouse| {
                     if (mouse.action != .press) continue;
@@ -2110,7 +2213,126 @@ pub const App = struct {
         }
     }
 
+    fn launcher_key(app: *App, ctx: *Context, key: ymui.event.Key) ?diff_view.LauncherChoice {
+        const terminal = ctx.metrics.unit == .pixel and app.terminals.available;
+        const last: diff_view.LauncherChoice = if (terminal)
+            .terminal
+        else if (ctx.metrics.unit == .pixel) .pulls else .files;
+        const count = @as(u8, @backingInt(last)) + 1;
+        const choice = app.diff.launcher_choice;
+        switch (key.code) {
+            .enter => return choice orelse .diff,
+            .codepoint => return switch (key.codepoint) {
+                'd', 'D' => .diff,
+                'f', 'F' => .files,
+                'l', 'L' => if (ctx.metrics.unit == .pixel) .pulls else null,
+                't', 'T' => if (terminal) .terminal else null,
+                else => null,
+            },
+            .up => app.diff.launcher_choice = if (choice) |surface|
+                @fromBackingInt((@backingInt(surface) + count - 1) % count)
+            else
+                last,
+            .down => app.diff.launcher_choice = if (choice) |surface|
+                @fromBackingInt((@backingInt(surface) + 1) % count)
+            else
+                .diff,
+            .home => app.diff.launcher_choice = .diff,
+            .end => app.diff.launcher_choice = last,
+            else => return null,
+        }
+        ctx.refresh(@src());
+        return null;
+    }
+
+    const TerminalOpen = enum { new, latest };
+
+    fn show_terminal(app: *App, ctx: *Context, mode: TerminalOpen) void {
+        if (!app.terminals.available or ctx.metrics.unit != .pixel) return;
+        const existing = if (mode == .latest) app.terminals.latest() else null;
+        if (existing) |id| {
+            app.terminals.selected = id;
+        } else app.terminals.open() catch |err| switch (err) {
+            error.TerminalLimit => {
+                app.composer.set_notice(.info, "Close a terminal before opening another", .{});
+                ctx.refresh(@src());
+                return;
+            },
+        };
+        app.composer.image_preview.shown = false;
+        if (!app.panels.shown(.right)) app.toggle_side(.right);
+        app.focus_terminal(ctx);
+    }
+
+    fn focus_terminal(app: *App, ctx: *Context) void {
+        app.focus = .diff_view;
+        ctx.focus = .none;
+        ctx.refresh(@src());
+    }
+
+    fn terminal_shortcut(app: *App, ctx: *Context) void {
+        if (!app.terminals.available or ctx.metrics.unit != .pixel) return;
+        for (ctx.frame_events()) |*event| {
+            if (event.handled or event.data != .key) continue;
+            const key = event.data.key;
+            if (key.code != .codepoint or key.codepoint != '`') continue;
+            if (!key.mods.eql(.{ .ctrl = true })) continue;
+            ctx.handle(event, @src());
+            if (key.action == .press) app.show_terminal(ctx, .latest);
+        }
+    }
+
+    fn draw_terminal(app: *App, ctx: *Context) Error!diff_view.Action {
+        app.files.owner = null;
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const strip = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            null,
+            &app.terminals,
+        );
+        try frame_layout.body_begin(ctx, @src());
+        defer ymui.column_end(ctx);
+        try app.terminals.draw(ctx, app.focus == .diff_view and !app.modal_shown);
+        return strip;
+    }
+
+    fn draw_pulls(app: *App, ctx: *Context, width: f32) Error!diff_view.Action {
+        app.files.owner = null;
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .tag = "diff_view",
+            .width = .grow,
+            .height = .grow,
+        });
+        defer ymui.column_end(ctx);
+        const action = try diff_view.panel_strip(
+            &app.diff,
+            ctx,
+            .of(&ctx.metrics),
+            app.panel_maxed,
+            null,
+            &app.terminals,
+        );
+        if (app.diff.pull_tab != app.pulls.selected) app.pulls.open(app.diff.pull_tab);
+        // A choice in the right-hand launcher can have changed the surface this frame.
+        if (app.diff.surface != .pulls) return action;
+        try @import("pull_requests_view.zig").tabs(&app.pulls, ctx);
+        if (try @import("pull_requests_view.zig").draw(&app.pulls, ctx, width) == .settings) {
+            app.show_settings_window(ctx, .github);
+        }
+        app.diff.pull_tab = app.pulls.selected;
+        return action;
+    }
+
     fn show_files(app: *App) void {
+        app.terminals.selected = null;
         app.diff.surface = .files;
         app.diff.launcher = .closed;
         app.composer.image_preview.shown = false;
@@ -2241,6 +2463,10 @@ pub const App = struct {
                 }
             }
             const pane = app.focus;
+            if (app.diff.surface == .pulls and app.panels.shown(.right)) {
+                if (key.code == .tab) continue;
+                if (ctx.focus != .none and ctx.tabs.visible and key.code == .enter) continue;
+            }
             // A keyboard-focused breadcrumb takes Enter before the sidebar or timeline.
             if (key.code == .enter and ctx.tabs.visible and ctx.focus != .none) {
                 if (ctx.focus == app.crumb_menu.session or ctx.focus == app.crumb_menu.worker) {

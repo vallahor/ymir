@@ -1096,6 +1096,7 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "access");
     try screen.settle();
     try testing.expectEqual(.access, app.palette.level);
+    try screen.t.press_key(.home, .{});
     try screen.t.press_key(.down, .{});
     try screen.t.press_key(.enter, .{});
     try screen.settle();
@@ -1118,6 +1119,52 @@ test "status row and prompt footer: chips open their lists; send and stop use th
     try screen.t.click_tag(screen.ctx, "stop");
     try screen.settle();
     try testing.expectEqual(app_file.Intent.interrupt, app.take_intent());
+}
+
+test "mode menu receiver: Enter needs a lit row and pointer motion can change it" {
+    for ([_]f32{ 1, 2 }) |density| {
+        const width = 900 * density;
+        const height = 500 * density;
+        var screen: Screen = .{};
+        try screen.init(.pixels(.{ .width = width, .height = height }, density));
+        defer screen.deinit();
+        const app = &screen.app;
+        app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
+        app.composer.set_text("keep this draft");
+        try screen.settle();
+        _ = app.take_intent();
+        try screen.t.click_tag(screen.ctx, "access");
+        try screen.settle();
+        _ = app.take_intent();
+        try testing.expect(screen.ctx.find_tag("palette_selected") == null);
+        try screen.t.press_key(.enter, .{});
+        try screen.settle();
+        try testing.expect(app.palette.shown);
+        try testing.expectEqual(app_file.Intent.none, app.take_intent());
+        try screen.t.press_key(.end, .{});
+        try screen.settle();
+        const full_id = screen.ctx.find_tag("palette_selected").?;
+        const full = screen.ctx.box_of(full_id).?;
+        try screen.t.press_key(.down, .{});
+        try screen.settle();
+        const first_id = screen.ctx.find_tag("palette_selected").?;
+        const first = screen.ctx.box_of(first_id).?;
+        try testing.expect(first.y < full.y);
+        try testing.expectEqual(first.width, full.width);
+        try screen.t.push(.{ .motion = .{ .position = .{
+            .x = full.x + full.width / 2,
+            .y = full.y + full.height / 2,
+        } } });
+        try screen.settle();
+        try testing.expectEqual(@as(?ymui.Id, full_id), screen.ctx.find_tag("palette_selected"));
+        try screen.t.press_key(.enter, .{});
+        try screen.settle();
+        const write = app.palette.write_of(app.take_intent().write_setting).?;
+        try testing.expectEqualStrings("mode", write.key);
+        try testing.expectEqualStrings("full", write.value.string);
+        try testing.expect(!app.palette.shown);
+        try testing.expectEqualStrings("keep this draft", app.composer.text());
+    }
 }
 
 test "composer images: paste replaces the selection with one atomic chip" {

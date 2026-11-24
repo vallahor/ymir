@@ -251,7 +251,8 @@ local function clean(argv, vars)
   out[#out + 1] = "GIT_CONFIG_NOSYSTEM=1"
   out[#out + 1] = "YMIR_PROC_HARNESS=" .. assert(safe_root.harness())
   for _, name in ipairs({ "HOME", "TMPDIR", "YMIR_STATE_DIR", "YMIR_PROVIDER_FAKE_URL",
-    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_VIEW_COMPARE" }) do
+    "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_VIEW_COMPARE",
+    "YMIR_GITHUB_FAKE" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
@@ -359,6 +360,11 @@ local function build_fixture(job, index, vars, work)
   for a in r.stdout:gmatch("[^\n]+") do job.fixture_args[#job.fixture_args + 1] = a end
   local launch = checked_dir(path.join(base, "launch"))
   local prepared = fs.exists(path.join(launch, ".git"))
+  local replies = path.join(base, "github")
+  if fs.exists(replies) then
+    guard(prepared and launch or nil, launch, vars, replies)
+    vars.YMIR_GITHUB_FAKE = checked_dir(replies)
+  end
   guard(prepared and launch or nil, launch, vars, job.fixture)
   job.project = init_project(launch, vars, prepared)
   return job.project
