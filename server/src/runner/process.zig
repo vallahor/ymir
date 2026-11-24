@@ -4063,13 +4063,13 @@ test "runner process: the tools mode: YMIR_TOOLS first, then the model's row, th
     defer models.deinit();
     const agent = models.agent();
     try agent.select_model("fake/m1");
-    try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
-    // The settings: a row for fake/m2 only.
+    try testing.expectEqual(tools_module.Mode.codemode, models.native.tools_mode.load(.acquire));
+    // Set all explicitly to distinguish the global setting from the per-model row.
     var stack = settings_layers.empty_stack();
-    stack.set(
-        .global,
-        .{ .members = &.{.{ .key = "tools_mode_models", .value = "{\"fake/m2\":\"codemode\"}" }} },
-    );
+    stack.set(.global, .{ .members = &.{
+        .{ .key = "tools_mode", .value = "\"all\"" },
+        .{ .key = "tools_mode_models", .value = "{\"fake/m2\":\"codemode\"}" },
+    } });
     models.put_tools_settings(try models.tools_settings_of(&stack));
     try testing.expectEqual(tools_module.Mode.all, models.native.tools_mode.load(.acquire));
     try agent.select_model("fake/m2");
