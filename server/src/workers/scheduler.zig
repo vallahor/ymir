@@ -1459,6 +1459,22 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     ));
 }
 
+test "workers scheduler: a cancelled run's notice names who cancelled it and its status" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    try s.send(.{ .cancel = .{ .run = c, .reason = "cancelled by sup:s1" } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir_worker cancelled] **worker** (runId `yw_c`, exit 1) " ++
+        "(cancelled: cancelled by sup:s1)\nUsage: 0 turns, 0 tokens, 0 s active; answer cost " ++
+        "own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
+        "Status: failed: cancelled\n\n", mails[0].text);
+}
+
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {
     var rig = try Rig.init();
     defer rig.deinit();
