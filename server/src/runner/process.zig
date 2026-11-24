@@ -1074,6 +1074,7 @@ pub fn run(
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
+    models.worker = worker_run != null;
     models.worker_model = worker_model;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
@@ -1818,6 +1819,30 @@ fn no_model_text(
     return text.written();
 }
 
+/// The failure text of a worker's turn that no model can run, in one line: the parent model
+/// reads it in the end notice, so it names the cause and not the client's controls.
+fn worker_no_model_text(
+    arena: std.mem.Allocator,
+    reason: NoModel,
+    full: []const u8,
+    descriptor: ?descriptor_module.Descriptor,
+) error{OutOfMemory}![]const u8 {
+    std.debug.assert(reason != .claude_code);
+    const slash = std.mem.findScalar(u8, full, '/');
+    if (reason == .no_key) {
+        const found = descriptor.?;
+        const name = if (found.name.len > 0) found.name else found.id;
+        return arena.print("no key for {s}: connect it in Settings → Providers", .{name});
+    }
+    if (reason == .no_provider) {
+        if (slash) |at| {
+            return arena.print("ymir has no client for provider \"{s}\"", .{full[0..at]});
+        }
+    }
+    return "no model is set up: add an API key or sign in in Settings → Providers, then " ++
+        "pick a model";
+}
+
 /// The environment of a custom provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and `_MODELS` (a
 /// comma list). NAME is the provider id in capitals; a byte that is not a letter or a digit
 /// is `_`.
@@ -2258,6 +2283,8 @@ const Models = struct {
     env: *const std.process.Environ.Map,
     /// `--backend fake`: the fake agent answers with any model set.
     fake_only: bool,
+    /// A worker's runner: a failure text goes to its parent model in the end notice.
+    worker: bool = false,
     worker_model: []const u8 = "",
     /// The native agent's config without its model.
     base: Native.Config,
@@ -2573,13 +2600,24 @@ const Models = struct {
             provider_available(models.fold_plugins, config.descriptor.id) and can_use(config)
         else
             false;
-        const guide: []u8 = if (usable) &.{} else try models.gpa.dupe(u8, try no_model_text(
-            next_arena.allocator(),
-            no_model_of(full, found),
-            full,
-            if (found) |config| config.descriptor.key_env else "",
-            models.env,
-        ));
+        const reason = no_model_of(full, found);
+        const guide: []u8 = if (usable)
+            &.{}
+        else if (models.worker and reason != .claude_code)
+            try models.gpa.dupe(u8, try worker_no_model_text(
+                next_arena.allocator(),
+                reason,
+                full,
+                if (found) |config| config.descriptor else null,
+            ))
+        else
+            try models.gpa.dupe(u8, try no_model_text(
+                next_arena.allocator(),
+                reason,
+                full,
+                if (found) |config| config.descriptor.key_env else "",
+                models.env,
+            ));
         const fallback = if (usable) try models.handoff_route(
             next_arena.allocator(),
             entries,
@@ -4183,11 +4221,13 @@ test "runner process: the model in force picks the agent and its provider model"
     try testing.expectEqualStrings("nowhere/x", try agent.selected(testing.allocator));
 }
 
-/// The text of the failure that ends the next turn of `models`; each line fits 80 columns.
+/// The text of the failure that ends the next turn of `models`; for a client each line fits
+/// 80 columns, a worker's one line goes to its parent model.
 fn guide_of(models: *Models) ![]const u8 {
     const agent = models.agent();
     try agent.prompt(.{ .text = "hello" });
     const text = agent.next().?.failure.text;
+    if (models.worker) return text;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(line.len <= 80);
     return text;
@@ -4247,6 +4287,26 @@ test "runner process: a turn with no usable model fails with the next step, and 
     try testing.expect(std.mem.find(u8, claude, "claude must be on PATH") != null);
 
     // A key in the environment: the guide of no model names it, and its model runs natively.
+    // A worker's guide is one line for its parent model.
+    models.worker = true;
+    try agent.select_model("");
+    try testing.expectEqualStrings("no model is set up: add an API key or sign in in " ++
+        "Settings → Providers, then pick a model", try guide_of(&models));
+    try agent.select_model("sonnet");
+    try testing.expectEqualStrings("no model is set up: add an API key or sign in in " ++
+        "Settings → Providers, then pick a model", try guide_of(&models));
+    try agent.select_model("nowhere/x");
+    try testing.expectEqualStrings(
+        "ymir has no client for provider \"nowhere\"",
+        try guide_of(&models),
+    );
+    try agent.select_model("anthropic/claude-x");
+    try testing.expectEqualStrings(
+        "no key for Anthropic: connect it in Settings → Providers",
+        try guide_of(&models),
+    );
+    models.worker = false;
+
     try env.put("ANTHROPIC_API_KEY", "fake-key");
     try env.put("OPENAI_API_KEY", "fake-key");
     try agent.select_model("");
