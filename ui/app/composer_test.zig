@@ -114,6 +114,7 @@ test "file preview: a path click requests the file and draws its received text" 
     screen.app.diff.surface = .files;
     screen.app.files.receive(&.{"src/example.zig"});
     try screen.settle();
+    try click_file_label(&screen, "src", .left);
     try screen.t.click_tag(screen.ctx, "files_path");
     try screen.settle();
     try testing.expectEqualStrings("src/example.zig", screen.app.files.wanted_path().?);
@@ -185,12 +186,8 @@ test "file preview: Add to prompt appends the exact path mention and keeps the d
     app.files.receive(&.{"assets/logo mark.png"});
     app.composer.set_text("Check this");
     try screen.settle();
-    try screen.t.push(.{ .mouse = .{
-        .button = .right,
-        .action = .press,
-        .position = try Testing.center_of(screen.ctx, "files_path"),
-    } });
-    try screen.settle();
+    try click_file_label(&screen, "assets", .left);
+    try click_file_label(&screen, "logo mark.png", .right);
     try screen.t.click_tag(screen.ctx, "file_add_to_prompt");
     try screen.settle();
     try testing.expectEqualStrings("Check this @\"assets/logo mark.png\" ", app.composer.text());
