@@ -2030,6 +2030,10 @@ test "agent login: a refused request renews once and sends the same body with th
     const routes = h.server.routes.items;
     try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
     try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
+    // The resend keeps the URL and every header but the credential.
+    try testing.expectEqualStrings(routes[0].target, routes[1].target);
+    try testing.expectEqualStrings(routes[0].others, routes[1].others);
+    try expect_body(routes[1].others, "application/json");
     try testing.expectEqual(1, login.prepared);
     try testing.expectEqual(1, login.renewals);
 }
@@ -2107,6 +2111,8 @@ test "agent login: a clean refusal reuses the mapped request and changes only au
     try testing.expectEqualStrings("Bearer test-key", routes[0].authorization);
     try testing.expectEqualStrings("Bearer renewed-token", routes[1].authorization);
     for (routes) |route| try testing.expectEqualStrings("mapped-session", route.session);
+    try testing.expectEqualStrings(routes[0].target, routes[1].target);
+    try testing.expectEqualStrings(routes[0].others, routes[1].others);
     try testing.expectEqual(1, hook.requests);
     try testing.expectEqual(1, hook.responses);
     try testing.expectEqual(1, login.renewals);
