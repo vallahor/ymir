@@ -116,6 +116,17 @@ const Run = struct {
 /// Parses `request`, runs it over the tree and renders it; a parse or run failure fails the
 /// test with its text.
 fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query.Bounds) !Run {
+    return run_seam(arena, files, request, bounds, null);
+}
+
+/// `run` with a language server seam.
+fn run_seam(
+    arena: Allocator,
+    files: []const File,
+    request: []const u8,
+    bounds: query.Bounds,
+    semantic: ?query.Semantic,
+) !Run {
     var memory: MemoryTree = .{ .files = files };
     var finder_state: TreeFinder = .{ .io = testing.io };
     defer finder_state.deinit();
@@ -133,7 +144,7 @@ fn run(arena: Allocator, files: []const File, request: []const u8, bounds: query
         finder_state.finder(),
         parsed,
         bounds,
-        null,
+        semantic,
     )) {
         .packet => |p| p,
         .failure => |f| {
@@ -323,29 +334,39 @@ test "scout query: a grammar the line finder does not know gives the symbols of 
     try testing.expect(std.mem.find(u8, out.text, "2-4,method,sum\n") != null);
 }
 
-test "scout query: references list the uses of one definition, comments left out" {
+// The reference (a0301b53d, scout_query_semantic) answers references only through the language
+// server: without one, the query is unavailable with no text rows, and a definition keeps its
+// syntax rows.
+test "scout query: references without a language server seam are unavailable" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
     const out = try run(arena, &FILES,
-        \\{"path":"src","queries":[{"id":"r","op":"references","symbol":"helper"}]}
+        \\{"path":"src","queries":[{"id":"r","op":"references","symbol":"helper"},
+        \\{"id":"d","op":"definition","symbol":"helper"}]}
     , .{});
     const r = out.result.packet.queries.items[0];
-    try testing.expectEqual(packet_module.Status.ok, r.status);
-    try testing.expectEqualStrings("helper", r.seed.?.name);
-    try testing.expectEqual(@as(usize, 1), r.groups.items[0].ranges.items.len);
-    try testing.expectEqual(@as(u32, 4), r.groups.items[0].ranges.items[0].first);
-    try testing.expect(
-        std.mem.find(u8, out.text, "  Uses of function helper (src/main.zig:7-10).\n") != null,
-    );
-    // No language server seam: the unavailable row.
-    try testing.expect(
-        std.mem.find(
-            u8,
-            out.text,
-            "  [LSP src/main.zig: unavailable; no native LSP callback; lexical evidence only; ",
-        ) != null,
-    );
+    try testing.expectEqual(packet_module.Status.unavailable, r.status);
+    try testing.expectEqual(packet_module.Coverage.semantic_unavailable, r.coverage);
+    try testing.expect(!r.partial);
+    try testing.expectEqual(@as(usize, 1), r.groups.items.len);
+    try testing.expectEqualStrings("helper", r.groups.items[0].symbols.items[0].name);
+    try testing.expectEqual(@as(usize, 0), r.groups.items[0].ranges.items.len);
+    const d = out.result.packet.queries.items[1];
+    try testing.expectEqual(packet_module.Status.ok, d.status);
+    try testing.expectEqual(packet_module.Coverage.syntax, d.coverage);
+    try testing.expect(std.mem.find(u8, out.text, "r (references): unavailable\n") != null);
+    try testing.expect(std.mem.find(u8, out.text, "d (definition): ok") != null);
+    try testing.expect(std.mem.find(u8, out.text, "Uses of") == null);
+    try testing.expect(std.mem.find(u8, out.text, "[LSP ") == null);
+    const json = try packet_module.details(arena, &out.result.packet, "");
+    try testing.expect(std.mem.find(
+        u8,
+        json,
+        "\"status\":\"unavailable\",\"coverage\":\"semantic references unavailable; " ++
+            "use explicit occurrences for literal text coverage\"",
+    ) != null);
+    try testing.expect(std.mem.find(u8, json, "\"lsp\"") == null);
     // Two definitions with one name are ambiguous.
     const twin = [_]File{
         .{ .path = "a.zig", .data = "fn same() void {}\n" },
@@ -358,6 +379,85 @@ test "scout query: references list the uses of one definition, comments left out
         packet_module.Status.ambiguous,
         ambiguous.result.packet.queries.items[0].status,
     );
+}
+
+/// A language server seam with fixed answers; it keeps the questions it was asked.
+const FakeSemantic = struct {
+    answers: []const query.SemanticAnswer,
+    questions: [4]query.SemanticQuestion = undefined,
+    asked: u32 = 0,
+
+    fn semantic(fake: *FakeSemantic) query.Semantic {
+        return .{ .context = fake, .relations = relations };
+    }
+
+    fn relations(
+        context: *anyopaque,
+        arena: Allocator,
+        question: query.SemanticQuestion,
+    ) Allocator.Error!query.SemanticAnswer {
+        _ = arena;
+        const fake: *FakeSemantic = @ptrCast(@alignCast(context));
+        std.debug.assert(fake.asked < fake.answers.len);
+        fake.questions[fake.asked] = question;
+        fake.asked += 1;
+        return fake.answers[fake.asked - 1];
+    }
+};
+
+// The reference (a0301b53d, scout_query_semantic) asks the server at the name line, takes its
+// status and detail as the query's, adds its rows as ranges, and stops after 2 questions.
+test "scout query: definition and references take the language server's answer" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{
+            .path = "a.zig",
+            .data = "/// Doubles n.\nfn twice(n: u32) u32 {\n    return n * 2;\n}\n\n" ++
+                "fn use() u32 {\n    return twice(3);\n}\n",
+        },
+    };
+    const missing = "lsp: no language server for a.zig; rejected targets 0";
+    var fake: FakeSemantic = .{ .answers = &.{
+        .{
+            .status = .confirmed,
+            .detail = "LSP-confirmed",
+            .rows = &.{.{ .path = "a.zig", .first = 7, .last = 7 }},
+        },
+        .{ .status = .unavailable, .detail = missing, .partial = true },
+    } };
+    const out = try run_seam(arena, &files,
+        \\{"path":".","queries":[{"id":"d","op":"definition","symbol":"twice"},
+        \\{"id":"r","op":"references","symbol":"twice"},
+        \\{"id":"x","op":"references","symbol":"use"}]}
+    , .{}, fake.semantic());
+    try testing.expectEqual(@as(u32, 2), fake.asked);
+    try testing.expectEqual(query.Relation.definition, fake.questions[0].relation);
+    try testing.expectEqual(query.Relation.references, fake.questions[1].relation);
+    try testing.expectEqualStrings("a.zig", fake.questions[0].path);
+    try testing.expectEqualStrings("twice", fake.questions[0].name);
+    // The name line, not the doc comment line.
+    try testing.expectEqual(@as(u32, 2), fake.questions[0].line);
+    const queries = out.result.packet.queries.items;
+    try testing.expectEqual(packet_module.Status.confirmed, queries[0].status);
+    try testing.expect(!queries[0].partial);
+    try testing.expectEqualStrings("LSP-confirmed", try queries[0].coverage_text(arena));
+    const ranges = queries[0].groups.items[0].ranges.items;
+    try testing.expectEqual(@as(usize, 1), ranges.len);
+    try testing.expectEqual(@as(u32, 7), ranges[0].first);
+    try testing.expectEqualStrings("twice", ranges[0].name);
+    try testing.expectEqual(packet_module.Status.unavailable, queries[1].status);
+    try testing.expect(queries[1].partial);
+    try testing.expectEqualStrings(missing, try queries[1].coverage_text(arena));
+    try testing.expectEqual(packet_module.Status.budget_exhausted, queries[2].status);
+    try testing.expect(queries[2].partial);
+    try testing.expectEqual(packet_module.Coverage.semantic_spent, queries[2].coverage);
+    try testing.expect(std.mem.find(u8, out.text, "r (references): unavailable; partial") != null);
+    try testing.expect(
+        std.mem.find(u8, out.text, "x (references): budget_exhausted; partial") != null,
+    );
+    try testing.expect(std.mem.find(u8, out.text, "[LSP ") == null);
 }
 
 test "scout query: orient shows folders, files and the head of a readme; files match a path part" {
