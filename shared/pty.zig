@@ -1,7 +1,4 @@
-//! The pseudo terminal behind `pty.spawn` of the script library (script_lib.zig): a program on
-//! the slave side of a new pseudo terminal, in its own session with that terminal as its
-//! controlling terminal, as a shell starts it. Its output goes into the terminal model of
-//! libghostty-vt, so a script reads the screen as text and waits for a text instead of a sleep.
+//! A child process on a pseudo terminal and the terminal model that receives its output.
 //! macOS and Linux only: on Windows `supported` is false and the script call says so.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -179,15 +176,47 @@ const PosixProcess = struct {
     /// Waits up to `wait_ms` for output, reads what is there into the terminal model, and
     /// reaps the program once it ended.
     pub fn pump(p: *PosixProcess, wait_ms: u32) void {
+        _ = p.poll_output(wait_ms);
+    }
+
+    pub fn poll_output(p: *PosixProcess, wait_ms: u32) bool {
+        const ended = p.end != null;
+        var changed = false;
         var poll_fd = [1]c.pollfd{.{ .fd = p.master, .events = c.POLL.IN, .revents = 0 }};
         _ = c.poll(&poll_fd, 1, @intCast(@min(wait_ms, POLL_MS_MAX)));
         var chunk: [READ_BYTES_MAX]u8 = undefined;
         for (0..READS_MAX) |_| {
             const count = c.read(p.master, &chunk, chunk.len);
             if (count <= 0) break;
+            changed = true;
             p.feed(chunk[0..@intCast(count)]);
         }
         p.reap();
+        return changed or (ended != (p.end != null));
+    }
+
+    pub const ResizeError = error{ TerminalSize, TerminalModel };
+
+    pub fn resize(p: *PosixProcess, gpa: Allocator, columns: u16, rows: u16) ResizeError!void {
+        assert(columns > 0);
+        assert(rows > 0);
+        p.terminal.resize(gpa, .{ .cols = columns, .rows = rows }) catch {
+            return error.TerminalModel;
+        };
+        const size: posix.winsize = .{ .row = rows, .col = columns, .xpixel = 0, .ypixel = 0 };
+        if (c.ioctl(p.slave, @bitCast(SET_WINDOW_SIZE), &size) != 0) return error.TerminalSize;
+    }
+
+    /// Writes available bytes without waiting. The caller keeps the unwritten part.
+    pub fn write_some(p: *PosixProcess, bytes: []const u8) error{SendFailed}!usize {
+        assert(bytes.len <= SEND_BYTES_MAX);
+        if (p.end != null) return error.SendFailed;
+        const count = c.write(p.master, bytes.ptr, bytes.len);
+        if (count >= 0) return @intCast(count);
+        return switch (posix.errno(count)) {
+            .AGAIN, .INTR => 0,
+            else => error.SendFailed,
+        };
     }
 
     fn feed(p: *PosixProcess, bytes: []const u8) void {

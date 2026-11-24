@@ -118,16 +118,21 @@ pub fn build(b: *std.Build) void {
         );
         module.addImport("ymir_plugin_h", plugin_header);
     }
-    // The terminal model of the script library's pty.spawn (server/src/lua/script_pty.zig): the
-    // terminal core of Ghostty, as the TUI uses it. POSIX only, as the TUI.
+    const pty = b.createModule(.{
+        .root_source_file = b.path("shared/pty.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
     if (target.result.os.tag != .windows) {
         const ghostty = b.dependency("ghostty", .{
             .target = target,
             .optimize = optimize,
             .simd = false,
         });
-        for (modules) |module| module.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
+        pty.addImport("ghostty-vt", ghostty.module("ghostty-vt"));
     }
+    for (modules) |module| module.addImport("pty", pty);
     server.addOptions("test_options", no_fixture_options);
     server_test.addOptions("test_options", fixture_options);
     const state_paths = b.createModule(.{
@@ -313,6 +318,7 @@ pub fn build(b: *std.Build) void {
         state_paths,
         safe_root,
         native_subscription,
+        pty,
     );
 }
 
@@ -334,6 +340,7 @@ fn add_ui(
     state_paths: *std.Build.Module,
     safe_root: *std.Build.Module,
     native_subscription: *std.Build.Module,
+    pty: *std.Build.Module,
 ) void {
     const ymui = b.addModule("ymui", .{
         .root_source_file = b.path("ui/ymui/root.zig"),
@@ -435,7 +442,18 @@ fn add_ui(
     const state_tests = b.addTest(.{ .root_module = state_store, .filters = test_filters });
     ui_test.dependOn(&b.addRunArtifact(state_tests).step);
     check.dependOn(&b.addTest(.{ .root_module = state_store }).step);
-    add_gui(b, target, optimize, test_filters, ui_test, check, ui_modules, server_exe, state_store);
+    add_gui(
+        b,
+        target,
+        optimize,
+        test_filters,
+        ui_test,
+        check,
+        ui_modules,
+        server_exe,
+        state_store,
+        pty,
+    );
 
     // The TUI has a POSIX terminal only: the Windows console comes after the first release.
     if (target.result.os.tag == .windows) return;
@@ -574,6 +592,7 @@ fn add_gui(
     modules: UiModules,
     server_exe: *std.Build.Step.Compile,
     state_store: *std.Build.Module,
+    pty: *std.Build.Module,
 ) void {
     const gui_text = "Build and install ymir, the GUI (with -Dgui; the native target only for now)";
     const gui_step = b.step("gui", gui_text);
@@ -675,12 +694,20 @@ fn add_gui(
             .{ .name = "gui", .module = gui },
             .{ .name = "state_store", .module = state_store },
             .{ .name = "project_paths", .module = project_paths },
+            .{ .name = "pty", .module = pty },
             .{ .name = "ymui", .module = modules.ymui },
             .{ .name = "ymir_app", .module = modules.app },
             .{ .name = "ymir_client", .module = modules.client },
             .{ .name = "sdl", .module = sdl },
         },
     };
+    var terminal_options = main_options;
+    terminal_options.root_source_file = b.path("ui/gui/TerminalRuntime.zig");
+    const terminal_tests = b.addTest(.{
+        .root_module = b.createModule(terminal_options),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(terminal_tests).step);
     // Exercise SDL event translation and the app together without a window or a host.
     var drop_options = main_options;
     drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");

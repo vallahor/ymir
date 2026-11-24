@@ -172,7 +172,6 @@ tabs_follow: center tabs: the reference runner's tabs-native command (line 9)
 tabs_order: needs host state: workers
 tabs_scroll: needs host state: workers
 tabs_scroll_reverse: needs host state: workers
-terminal_close: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_colors: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_echo: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 3)
 terminal_select: the reference start screen (Main, the project header and Settings): does not draw "Main" (line 4)

@@ -788,6 +788,9 @@ fn app_loop(
         .origin = .{ .project = loop.project_folder },
     } };
     defer github.deinit(renderer.io);
+    var terminals: @import("TerminalRuntime.zig") = .{};
+    defer terminals.deinit(app.gpa);
+    app.terminals.available = @TypeOf(terminals).supported;
     const frames_max = loop.frames_max;
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
@@ -859,6 +862,11 @@ fn app_loop(
         app.toasts.live_ms = renderer.now_ms();
         if (try link.read_host(app, client, arena, project)) pending = .host;
         if (github.pump(&app.pulls, app.gpa, renderer.io, renderer.now_ms())) pending = .intent;
+        if (try terminals.pump(&app.terminals, app.gpa, renderer.io, arena, .{
+            .folder = loop.project_folder,
+            .environ = loop.environ,
+            .mode = .window,
+        })) pending = .intent;
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
         if (comptime WATCH_HOST) {
@@ -868,7 +876,11 @@ fn app_loop(
             }
         }
         const due = renderer.frame_delay(schedule, pending != null);
-        const timeout_ms = if (github.future != null) @min(due orelse 25, 25) else due;
+        const poll_ms = @TypeOf(terminals).POLL_MS;
+        const timeout_ms = if (github.future != null or terminals.running())
+            @min(due orelse poll_ms, poll_ms)
+        else
+            due;
         if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);

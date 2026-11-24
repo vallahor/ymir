@@ -482,6 +482,7 @@ const Runner = struct {
     /// The project folder's real path: a rich block export goes under it.
     project_root: []const u8,
     github: ymir_app.GitHubSource,
+    terminals: @import("TerminalRuntime.zig") = .{},
     width: f32 = headless.SIZE_WIDTH,
     height: f32 = headless.SIZE_HEIGHT,
     density: f32 = headless.DENSITY,
@@ -514,6 +515,7 @@ const Runner = struct {
     backend: Backend = .claude_code_cold,
 
     fn deinit(runner: *Runner) void {
+        runner.terminals.deinit(runner.gpa);
         if (runner.backends) |*parsed| parsed.deinit();
         if (runner.project_patch) |bytes| runner.gpa.free(bytes);
         const slice = runner.scripted.slice();
@@ -934,9 +936,20 @@ const Runner = struct {
             const answer = runner.github.execute(runner.gpa, runner.io, &work);
             runner.app.pulls.receive(answer, runner.screen.now_ms());
         }
+        const terminal_changed = try runner.terminals.pump(
+            &runner.app.terminals,
+            runner.gpa,
+            runner.io,
+            runner.arena_state.allocator(),
+            .{
+                .folder = runner.project_root,
+                .environ = runner.options.environ_map,
+                .mode = .headless,
+            },
+        );
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
             export_request != null or image_opened or files_changed or storage_changed or
-            github_changed;
+            github_changed or terminal_changed;
         try runner.perform();
         return busy;
     }
@@ -2352,6 +2365,7 @@ pub fn run(
     const project_len = try std.Io.Dir.cwd().realPathFile(io, options.folder, &path_buffer);
     const project_root = path_buffer[0..project_len];
     app.pulls.project = true;
+    app.terminals.available = @import("TerminalRuntime.zig").supported;
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }
