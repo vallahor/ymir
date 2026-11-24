@@ -984,6 +984,182 @@ test "workers tools: query projects typed fields and scopes related rows" {
     );
 }
 
+/// A query script, the text its result holds, and whether it fails.
+const ScopeCase = struct { code: []const u8, want: []const u8, bad: bool = false };
+
+/// The reference's two session trees: s_one with yw_a (plan 7 step 1) and its child yw_b, and
+/// s_two with yw_x on its plans 8 (its own) and 9 (shared: yw_a of s_one reviewed it).
+fn two_trees(rig: *Rig) !void {
+    var refusal: store.Refusal = .{};
+    try store.ensure(rig.db, store.schema.in_place.run_result, &refusal);
+    try rig.db.exec(
+        \\INSERT INTO run(id,parent,name,state,created,data,supervisor,plan,step,answer) VALUES
+        \\ ('yw_a','sup:s_one','p7-sup','done',5,'{}','s_one','7',1,'the answer'),
+        \\ ('yw_b','yw_a','','running',6,'{}','s_one','',0,''),
+        \\ ('yw_x','sup:s_two','x-secret','running',7,'{}','s_two','9',1,'secret answer');
+        \\INSERT INTO event(at,run,kind,text) VALUES (1,'yw_a','done','ok'),
+        \\ (2,'yw_x','start','secret event');
+        \\INSERT INTO mail(at,sender,recipient,text) VALUES (1,'yw_b','yw_a','hi'),
+        \\ (3,'yw_a','sup:s_one','done'),(2,'yw_x','sup:s_two','secret mail');
+        \\INSERT INTO kv(key,value) VALUES ('bus','x');
+        \\INSERT INTO run_result(run,at,data) VALUES ('yw_a',9,'{"status":"pass"}'),
+        \\ ('yw_x',9,'{"status":"pass","summary":"secret"}')
+    );
+    try rig.planner_db.exec(
+        \\INSERT INTO plan(id,cwd,session,title,created,updated) VALUES
+        \\ (7,'/p','s_one','Plan seven',1,1),(8,'/p','s_two','Plan eight',1,1),
+        \\ (9,'/p','s_two','Plan nine',2,2);
+        \\INSERT INTO step(plan,n,title,state,who,updated) VALUES
+        \\ (7,1,'Step one',2,'yw_a',1),(7,2,'Step two',0,'',1),(8,1,'Secret step',1,'yw_x',1),
+        \\ (9,1,'Shared step',1,'yw_x',2);
+        \\INSERT INTO criterion(plan,n,k,text,pass) VALUES (7,1,1,'check{} clean',1);
+        \\INSERT INTO entry(plan,n,kind,verdict,body,author,created) VALUES
+        \\ (7,1,0,0,'the brief','sup',1),(8,1,1,0,'secret report','yw_x',3),
+        \\ (9,1,2,1,'looks right','yw_a',4)
+    );
+}
+
+fn expect_scope_cases(rig: *Rig, who: []const u8, cases: []const ScopeCase) !void {
+    for (cases) |case| {
+        const got = try rig.go(case.code);
+        errdefer std.debug.print("{s}: {s}\ngot: {s}\n", .{ who, case.code, got.text });
+        try testing.expectEqual(case.bad, got.failed);
+        try testing.expect(std.mem.find(u8, got.text, case.want) != null);
+    }
+}
+
+test "workers tools: query on two session trees: neither caller reads the other session" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    try two_trees(&rig);
+    // Both callers: the other session's rows are not there, whatever the request names.
+    const hidden = [_]ScopeCase{
+        .{ .code = "text(query{from='runs', where={id='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(query{from='runs', count=true}.rows[1].count)", .want = "2" },
+        .{ .code = "text(query{from='events', where={run='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(query{from='mail', where={sender='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(query{from='mail', where={recipient='sup:s_two'}}.count)", .want = "0" },
+        .{ .code = "text(query{from='reports', where={run='yw_x'}}.count)", .want = "0" },
+        .{ .code = "text(query{from='plans', where={id=8}}.count)", .want = "0" },
+        .{ .code = "text(query{from='steps', where={plan=8}}.count)", .want = "0" },
+        .{ .code = "text(query{from='entries', where={plan=8}}.count)", .want = "0" },
+        .{ .code = "text(query{from='plan_runs', where={plan=8}}.count)", .want = "0" },
+        .{
+            .code = "text(query{from='steps', where={plan=9, who='yw_x'}, " ++
+                "select={'plan','who.task'}}.rows[1]['who.task'] or 'hidden')",
+            .want = "hidden",
+        },
+        .{
+            .code = "query{from='messages', of='s_two'}",
+            .want = "query: of=s_two is not of your session tree",
+            .bad = true,
+        },
+        .{
+            .code = "query{from='session_settings', of='yw_x'}",
+            .want = "query: of=yw_x is not of your session tree",
+            .bad = true,
+        },
+        // plan_runs: a run of another session has no at.
+        .{
+            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_x', role='worker'}, " ++
+                "select={'run','at'}}; text(r.count .. ' ' .. tostring(r.rows[1].at))",
+            .want = "1 nil",
+        },
+        .{
+            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_a'}, " ++
+                "select={'run','at'}}; text(tostring(r.rows[1].at ~= nil))",
+            .want = "true",
+        },
+        // The shared plan 9: visible, the other session's run as minimal rows only.
+        .{ .code = "text(query{from='plans', where={id=9}}.rows[1].title)", .want = "Plan nine" },
+        .{
+            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_x', role='worker'}, " ++
+                "select={'run','role','state','step','run.task'}}; text(r.rows[1].role .. ' ' " ++
+                ".. r.rows[1].state .. ' ' .. r.rows[1].step .. ' ' .. " ++
+                "tostring(r.rows[1]['run.task']))",
+            .want = "worker running 1 nil",
+        },
+        .{
+            .code = "local r=query{from='plan_runs', where={plan=9, run='yw_a'}}; " ++
+                "text(r.rows[1].role)",
+            .want = "reviewer",
+        },
+        .{
+            .code = "local r=query{from='plan_runs', where={run='yw_a'}, order='plan', " ++
+                "group='plan'}; text(r.rows[1].plan .. ' ' .. r.rows[2].plan)",
+            .want = "7 9",
+        },
+        .{
+            .code = "local r=query{from='plan_sessions', where={plan=9}, order='role'}; " ++
+                "text(r.rows[1].session .. ' ' .. r.rows[1].role .. ' ' .. r.rows[2].session " ++
+                ".. ' ' .. r.rows[2].role)",
+            .want = "s_two owner s_one worked",
+        },
+        .{
+            .code = "text(query{from='plan_sessions', where={plan=7}}.rows[1].session)",
+            .want = "s_one",
+        },
+        .{ .code = "text(query{from='entries', where={plan=9}}.rows[1].author)", .want = "yw_a" },
+        // Project-wide by design.
+        .{ .code = "text(query{from='settings'}.scope)", .want = "scope: project-wide" },
+    };
+    rig.coordinator.caller = .{ .id = "sup:s_one", .session = "s_one", .cwd = "/p", .plan = 7 };
+    try expect_scope_cases(&rig, "main", &hidden);
+    try expect_scope_cases(&rig, "main", &.{
+        .{
+            .code = "text(query{from='steps'}.scope)",
+            .want = "scope: your session tree; plan 7 (yours)",
+        },
+        .{ .code = "text(query{from='steps'}.count)", .want = "2" },
+        .{
+            .code = "text(query{from='steps', where={plan=9}}.scope)",
+            .want = "scope: your session tree",
+        },
+        .{ .code = "text(query{from='steps', where={plan='mine'}}.count)", .want = "2" },
+        .{ .code = "text(query{from='mail'}.scope)", .want = "to or from sup:s_one (yours)" },
+        .{ .code = "text(query{from='mail'}.rows[1].text)", .want = "done" },
+        .{ .code = "text(query{from='mail'}.count)", .want = "1" },
+        .{ .code = "text(query{from='mail', where={recipient='yw_a'}}.count)", .want = "1" },
+        .{ .code = "text(query{from='events'}.count)", .want = "1" },
+        .{
+            .code = "local r=query{from='kv'}; text(r.text)",
+            .want = "scope: your session tree\nkey\tvalue\nbus\tx",
+        },
+    });
+    // A worker of s_one (yw_a, on plan 7 step 1): the same tree; its defaults are its plan,
+    // step, run and mail.
+    rig.coordinator.caller = .{
+        .id = "yw_a",
+        .session = "s_one",
+        .cwd = "/p",
+        .role = .worker,
+        .plan = 7,
+    };
+    try expect_scope_cases(&rig, "worker", &hidden);
+    try expect_scope_cases(&rig, "worker", &.{
+        .{
+            .code = "text(query{from='entries'}.scope)",
+            .want = "scope: your session tree; plan 7 step 1 (yours)",
+        },
+        .{ .code = "text(query{from='entries'}.count)", .want = "1" },
+        .{
+            .code = "text(query{from='entries', where={plan=9}, select='body'}.rows[1].body)",
+            .want = "looks right",
+        },
+        .{ .code = "text(query{from='steps'}.count)", .want = "2" },
+        .{ .code = "text(query{from='criteria', where={n='mine'}}.count)", .want = "1" },
+        .{ .code = "text(query{from='events'}.scope)", .want = "run yw_a (yours)" },
+        .{ .code = "text(query{from='mail'}.count)", .want = "2" },
+        .{
+            .code = "text(query{from='mail', where={sender='me'}}.rows[1].recipient)",
+            .want = "sup:s_one",
+        },
+        .{ .code = "text(query{from='mail', where={recipient='me'}}.count)", .want = "1" },
+        .{ .code = "text(query{from='runs', where={id='me'}}.rows[1].name)", .want = "p7-sup" },
+    });
+}
+
 test "workers tools: query caps the visible rows at 200" {
     var rig: Rig = undefined;
     try rig.init();

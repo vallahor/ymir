@@ -1294,6 +1294,29 @@ pub fn worker_look_result(ev: *Eval, details: Value) LuaFailure!Value {
     return if (get(ev, out, "text").kind == .string) text_result(ev, out) else value.table_value(out);
 }
 
+/// db{} and query{} rows hold no null fields: a SQL NULL reads as nil, not json.null, so
+/// `row.x or default` works. Each row is replaced by a copy without them.
+pub fn rows_without_null(ev: *Eval, details: TableId) LuaFailure!void {
+    const rows = value.raw_get_str(&ev.o, details, "rows");
+    if (!is_table(ev, rows)) return;
+    const count = value.raw_len(&ev.o, rows.u.t);
+    var index: i64 = 1;
+    while (index <= count) : (index += 1) {
+        const row = value.raw_get(&ev.o, rows.u.t, value.int_value(index));
+        if (!is_table(ev, row)) continue;
+        const out = try new_table(ev);
+        var key = NIL;
+        while (value.table_next(&ev.o, row.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            if (next.v.kind == .table and next.v.u.t == ev.json_null) continue;
+            try value.raw_set(&ev.o, ev.arena, out, next.k, next.v);
+        }
+        const slot = value.int_value(index);
+        try value.raw_set(&ev.o, ev.arena, rows.u.t, slot, value.table_value(out));
+    }
+}
+
 /// The named argument table of a coordination helper, as it goes to the Coordination
 /// interface: without the call options (expect, always), then through `check_named`. A value
 /// that is no table, and claim's list of paths, go as they are.

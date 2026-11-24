@@ -3344,6 +3344,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             ev,
             try value.str_copy(&ev.o, ev.arena, result.details_json),
         );
+        if (details.kind == .table and (helper == .db or helper == .query)) {
+            try helpers.rows_without_null(ev, details.u.t);
+        }
         if (details.kind == .table and textual(helper)) {
             return lib.ret1(ev, helpers.text_result(ev, details.u.t));
         }
