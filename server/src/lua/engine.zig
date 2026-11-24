@@ -347,6 +347,8 @@ pub const StreamEnd = struct {
     statements: u32 = 0,
     /// The source did not parse; the `statements` before the error ran.
     syntax_error: bool = false,
+    /// Bytes charged to the engine memory guard before the run arena is destroyed.
+    memory_bytes: usize = 0,
 };
 
 /// The check before a batch of streamed statements runs (codemode's static and pre-run checks).
@@ -410,18 +412,18 @@ pub fn run_streamed(
         error.LuaError => {
             if (ev.exit_code) |code| {
                 s.end = .{ .exited = code };
-                return s;
+            } else {
+                const msg = if (ev.err.kind == .string) try origin.with_note(
+                    &ev,
+                    value.as_str(&ev.o, ev.err),
+                ) else "Lua failed";
+                _ = try fail(h, msg);
+                s.end = if (ev.stopped) .stopped else .failed;
             }
-            const msg = if (ev.err.kind == .string) try origin.with_note(
-                &ev,
-                value.as_str(&ev.o, ev.err),
-            ) else "Lua failed";
-            _ = try fail(h, msg);
-            s.end = if (ev.stopped) .stopped else .failed;
-            return s;
         },
         else => |x| return x,
     };
+    s.memory_bytes = guard.used;
     return s;
 }
 
