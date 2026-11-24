@@ -639,7 +639,14 @@ fn dispatch(
             arena,
             try parse(query_module.Args, arena, args_json),
         ),
-        .consult => coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json)),
+        .consult => {
+            if (removed_consult_key(arena, args_json)) |key| return coordinator.refuse(
+                arena,
+                "consult: {s} has been removed with worker budgets",
+                .{key},
+            );
+            return coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json));
+        },
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
         .claim => if (coordinator.control.claim_fn) |claim|
             claim(coordinator.control.context, arena, args_json)
@@ -712,6 +719,18 @@ const CONSULT_SCHEMA = "{\"properties\":{\"context\":{\"description\":\"full: it
     "{\"description\":\"provider/id[:thinking]; default: yours at thinking high\",\"type\":" ++
     "\"string\"},\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]," ++
     "\"type\":\"object\"}";
+
+/// The removed budget key a consult call gives, in the order the reference checks them;
+/// a codemode call refuses them before the call (`removed_control`).
+fn removed_consult_key(arena: Allocator, args_json: []const u8) ?[]const u8 {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch
+        return null;
+    if (value != .object) return null;
+    for ([_][]const u8{ "max_minutes", "max_cost" }) |key| {
+        if (value.object.contains(key)) return key;
+    }
+    return null;
+}
 
 const ConsultArgs = struct {
     question: []const u8 = "",

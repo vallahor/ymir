@@ -369,6 +369,33 @@ test "workers tools: worker and consult refuse the removed controls with the ref
     try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }
 
+test "workers tools: a native consult refuses the removed budget keys with the reference text" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const cases = [_]struct { args: []const u8, text: []const u8 }{
+        .{
+            .args = "{\"question\":\"x\",\"max_cost\":-1}",
+            .text = "consult: max_cost has been removed with worker budgets",
+        },
+        .{
+            .args = "{\"question\":\"x\",\"max_minutes\":5}",
+            .text = "consult: max_minutes has been removed with worker budgets",
+        },
+        .{
+            .args = "{\"max_cost\":1,\"max_minutes\":5}",
+            .text = "consult: max_minutes has been removed with worker budgets",
+        },
+    };
+    for (cases) |case| {
+        const result = try rig.coordinator.call(arena, .consult, case.args);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+}
+
 test "workers tools: consult starts a read-only consultant and returns its answer" {
     var rig: Rig = undefined;
     try rig.init();
