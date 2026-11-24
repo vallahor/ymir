@@ -105,6 +105,7 @@ const RULES = [_]Rule{
     },
     .{ .name = "grep", .has = "near", .text = "5:x\n30:y" },
     .{ .name = "grep", .has = "none", .text = "No matches", .details = "{\"items\":[]}" },
+    .{ .name = "grep", .has = "\\\\bfoo\\\\b", .text = "No matches", .details = "{\"items\":[]}" },
     .{
         .name = "read",
         .has = "\"region\":6",
@@ -1040,6 +1041,19 @@ test "codemode helpers: refs lists each use with its kind and definition, and su
             .calls = "grep {\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bgo\\\\b\"}\ngrep " ++
                 "{\"expand\":\"definition\",\"limit\":5000,\"path\":\"src\",\"pattern\":\"\\\\bg" ++
                 "o\\\\b\"}\n",
+        },
+        .{
+            .source = "local r = refs('foo') return r.summary..' | '..json.encode(r)",
+            .text = "0 references of foo in 0 files (tree-sitter) | " ++
+                "{\"by_file\":[],\"files\":0,\"items\":[],\"partial\":false,\"skipped\":[]," ++
+                "\"source\":\"tree-sitter\",\"summary\":\"0 references of foo in 0 files (tree-sitter)\"," ++
+                "\"text\":\"refs of foo (tree-sitter, by name): 0 in 0 of 0 files\"}",
+            .calls = "grep {\"limit\":5000,\"path\":\".\",\"pattern\":\"\\\\bfoo\\\\b\"}\n",
+        },
+        .{
+            .source = "return select(2, pcall(refs, 5))",
+            .text = "refs{...}: give a table with fields name, path",
+            .calls = "",
         },
         // The summary: per file, most first; the source is tree-sitter with no language server.
         .{

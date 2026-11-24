@@ -639,6 +639,10 @@ fn refs_grep(arena: Allocator, args: []const u8) Allocator.Error!Result {
         else => Args{ .pattern = "\\bx\\b" },
     };
     const word = parsed.pattern[2 .. parsed.pattern.len - 2];
+    if (std.mem.eql(u8, word, "foo")) return .{
+        .text = "",
+        .details_json = "{\"items\":[],\"truncated\":false}",
+    };
     return .{
         .text = try arena.print(
             "a.odin:3:{0s} :: proc() {{  [in {0s} 3-8]\nb.odin:5:  {0s}(1)\na.odin:9:x := {0s}  " ++
