@@ -1460,3 +1460,115 @@ fn put_file(root: []const u8, path: []const u8, data: []const u8) !void {
     try Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(full).?);
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = full, .data = data });
 }
+
+test "harness: grep names the regex syntax it refuses with the pattern and the reason" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try put_file(fixture.root, "uni/a.txt", "cafe word_1 end\ncaf! x\nKELVIN\n");
+    const Case = struct { pattern: []const u8, want: []const u8 };
+    const parse = "search failed: regex parse error in ";
+    const unsupported = "search failed: unsupported regex syntax in ";
+    const rewrite = "; rewrite the pattern without it";
+    const nul = "search failed: pattern contains \"\\0\" but it is impossible to match";
+    for ([_]Case{
+        .{ .pattern = "\\pL", .want = unsupported ++ "\"\\\\pL\": \\p" ++ rewrite },
+        .{
+            .pattern = "[\\d-z]",
+            .want = unsupported ++ "\"[\\\\d-z]\": a range from a class" ++ rewrite,
+        },
+        .{ .pattern = "\\x00", .want = nul },
+        .{ .pattern = "[\\x00]", .want = nul },
+        .{
+            .pattern = "^a{,3}$",
+            .want = parse ++ "\"^a{,3}$\": an invalid repetition at \"{,3}$\"" ++
+                " (a literal { is written \\{)",
+        },
+        .{
+            .pattern = "a{x}",
+            .want = parse ++ "\"a{x}\": an invalid repetition at \"{x}\"" ++
+                " (a literal { is written \\{)",
+        },
+        .{
+            .pattern = "x{2",
+            .want = parse ++ "\"x{2\": an invalid repetition at \"{2\"" ++
+                " (a literal { is written \\{)",
+        },
+        .{ .pattern = "a)", .want = parse ++ "\"a)\": an unmatched )" },
+        .{
+            .pattern = "f%(",
+            .want = parse ++ "\"f%(\": unexpected end (an unclosed [, ( or {, or a trailing \\?)" ++
+                "; %( %. %[ are Lua pattern escapes: the search takes a regex, as \\( \\. \\[",
+        },
+        .{
+            .pattern = "a{0}*",
+            .want = unsupported ++ "\"a{0}*\": a {0} count on a repetition" ++ rewrite,
+        },
+    }) |case| {
+        const args = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .pattern = case.pattern, .path = "uni" },
+            .{},
+        );
+        for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+            const got = fixture.harness.run(
+                arena,
+                .grep,
+                args,
+                false,
+                &fixture.no_stop,
+                presentation,
+            );
+            try testing.expect(got.failed);
+            try testing.expectEqualStrings(case.want, got.text);
+        }
+    }
+    // A literal search without case keeps each character: past the table it is refused, never cut.
+    // The text is past the cap: its spill file keeps the whole refusal.
+    const long = try arena.alloc(u8, 0x10000);
+    @memset(long, 'a');
+    const long_args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .pattern = long, .path = "uni", .literal = true, .ignoreCase = true },
+        .{},
+    );
+    for ([_]bash_module.Presentation{ .direct, .script }) |presentation| {
+        const got = fixture.harness.run(
+            arena,
+            .grep,
+            long_args,
+            false,
+            &fixture.no_stop,
+            presentation,
+        );
+        try testing.expect(got.failed);
+        try testing.expectStringStartsWith(got.text, unsupported ++ "\"aaaa");
+        // A script's call is cut here; a direct call is cut later, by the tool's cap.
+        const note = "whole output: ";
+        const whole = if (std.mem.find(u8, got.text, note)) |found| whole: {
+            try testing.expectEqual(bash_module.Presentation.script, presentation);
+            const at = found + note.len;
+            const path_end = std.mem.findScalarPos(u8, got.text, at, ';').?;
+            break :whole try Io.Dir.cwd().readFileAlloc(
+                testing.io,
+                got.text[at..path_end],
+                arena,
+                .limited(1 << 18),
+            );
+        } else got.text;
+        try testing.expectStringStartsWith(whole, unsupported ++ "\"aaaa");
+        try testing.expectStringEndsWith(whole, "\": too many classes and escapes" ++ rewrite);
+    }
+    // A leading (?i) makes the pattern case blind.
+    const blind = fixture.harness.run(
+        arena,
+        .grep,
+        "{\"pattern\":\"(?i)^kelvin$\",\"path\":\"uni\",\"expand\":\"none\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(!blind.failed);
+    try testing.expect(std.mem.find(u8, blind.text, "KELVIN") != null);
+}

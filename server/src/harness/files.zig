@@ -9,6 +9,8 @@ const catalog = @import("catalog.zig");
 const model_text = @import("model_text.zig");
 const cap = @import("cap.zig");
 const pike = @import("../regex/pike.zig");
+const grep_syntax = @import("../regex/grep_syntax.zig");
+const unicode_print = @import("../lua/support/unicode_print.zig");
 const rules = @import("../policy/rules.zig");
 const read_defs = @import("read_defs.zig");
 const Finder = @import("../scout/finder.zig");
@@ -2070,6 +2072,145 @@ fn write_grep_bodies(w: *Io.Writer, run: *const GrepRun) Io.Writer.Error!void {
     try write_grep_cut(w, run, shown);
 }
 
+const LUA_ESCAPE_NOTE = "; %( %. %[ are Lua pattern escapes: the search takes a regex, as " ++
+    "\\( \\. \\[";
+
+/// The note for a pattern with a Lua pattern escape (%( %. ...), which a regex reads as a %
+/// before a bare ( . or [.
+fn lua_escape_note(pattern: []const u8) []const u8 {
+    if (pattern.len < 2) return "";
+    for (pattern[0 .. pattern.len - 1], pattern[1..]) |c, next| {
+        if (c == '%' and std.mem.findScalar(u8, "().[]{}*+?-^$", next) != null) {
+            return LUA_ESCAPE_NOTE;
+        }
+    }
+    return "";
+}
+
+/// text in double quotes with escapes: \" and \\; \a \b \e \f \n \r \t \v; \xHH for another
+/// ASCII control and for a byte that starts no UTF-8 sequence; \uHHHH or \UHHHHHHHH for a code
+/// point that is not printable.
+fn quote_escaped(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '"');
+    var i: usize = 0;
+    while (i < text.len) {
+        const width = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+        const code_point: ?u21 = if (width == 0 or i + width > text.len)
+            null
+        else
+            std.unicode.utf8Decode(text[i..][0..width]) catch null;
+        const c = code_point orelse {
+            try out.print(arena, "\\x{x:0>2}", .{text[i]});
+            i += 1;
+            continue;
+        };
+        i += width;
+        switch (c) {
+            '"' => try out.appendSlice(arena, "\\\""),
+            '\\' => try out.appendSlice(arena, "\\\\"),
+            0x07 => try out.appendSlice(arena, "\\a"),
+            0x08 => try out.appendSlice(arena, "\\b"),
+            0x1B => try out.appendSlice(arena, "\\e"),
+            0x0C => try out.appendSlice(arena, "\\f"),
+            '\n' => try out.appendSlice(arena, "\\n"),
+            '\r' => try out.appendSlice(arena, "\\r"),
+            '\t' => try out.appendSlice(arena, "\\t"),
+            0x0B => try out.appendSlice(arena, "\\v"),
+            else => if (unicode_print.is_print(c)) {
+                try out.appendSlice(arena, text[i - width .. i]);
+            } else if (c <= 0x7F) {
+                try out.print(arena, "\\x{x:0>2}", .{c});
+            } else if (c <= 0xFFFF) {
+                try out.print(arena, "\\u{x:0>4}", .{c});
+            } else {
+                try out.print(arena, "\\U{x:0>8}", .{c});
+            },
+        }
+    }
+    try out.append(arena, '"');
+    return out.items;
+}
+
+/// The failure text of a pattern grep_syntax refuses.
+fn refusal_text(
+    arena: std.mem.Allocator,
+    pattern: []const u8,
+    refusal: grep_syntax.Refusal,
+) error{OutOfMemory}![]const u8 {
+    const bytes = pattern[refusal.start..refusal.end];
+    const why = switch (refusal.kind) {
+        .nul => return "search failed: pattern contains \"\\0\" but it is impossible to match",
+        .escape_invalid,
+        .word_boundary_brace,
+        .escape_unknown,
+        .class_posix_unknown,
+        .class_escape,
+        => bytes,
+        .class_unclosed => "an unclosed [",
+        .class_range_invalid => try arena.print("an invalid range {s}", .{bytes}),
+        .paren_unmatched => "an unmatched )",
+        .repetition_invalid => try arena.print(
+            "an invalid repetition at {s} (a literal {{ is written \\{{)",
+            .{try quote_escaped(arena, bytes)},
+        ),
+        .class_nested => "a class in a class",
+        .class_range_from_class => "a range from a class",
+        .class_set_operation => "a class set operation (&&, -- or ~~)",
+        .group_kind => try arena.print(
+            "{s} (a flag or group kind; only (?: and a leading (?i) are known)",
+            .{bytes},
+        ),
+        .too_many => "too many classes and escapes",
+        .zero_count_repeated => "a {0} count on a repetition",
+    };
+    const quoted = try quote_escaped(arena, pattern);
+    if (refusal.kind.invalid()) {
+        return arena.print(
+            "search failed: regex parse error in {s}: {s}{s}",
+            .{ quoted, why, lua_escape_note(pattern) },
+        );
+    }
+    return arena.print(
+        "search failed: unsupported regex syntax in {s}: {s}; rewrite the pattern without it",
+        .{ quoted, why },
+    );
+}
+
+/// The failure text of a pattern pike does not compile. A refusal that comes after the parse
+/// (a {0} count, NUL) comes before the compile limit. Pike refuses every {0} count, which grep
+/// takes: with a repeated {0} count, its refusal comes first.
+fn compile_failure_text(
+    arena: std.mem.Allocator,
+    pattern: []const u8,
+    reason: pike.Reason,
+    refusal: ?grep_syntax.Refusal,
+) error{OutOfMemory}![]const u8 {
+    if (refusal) |refused| {
+        assert(refused.kind.after_parse());
+        const first = reason == .too_big or
+            (refused.kind == .zero_count_repeated and reason == .invalid_repetition);
+        if (first) return refusal_text(arena, pattern, refused);
+    }
+    const quoted = try quote_escaped(arena, pattern);
+    const why = switch (reason) {
+        .too_big => return arena.print(
+            "search failed: regex parse error in {s}: the pattern is too large",
+            .{quoted},
+        ),
+        .expected_token => "a token is missing (an unclosed group?)",
+        .invalid_repetition => "invalid repetition",
+        .invalid_token => "a token in the wrong place (a repetition with nothing before it?)",
+        .invalid_unicode => "invalid UTF-8",
+        .too_many_capture_groups => "too many groups",
+        .unexpected_eof => "unexpected end (an unclosed [, ( or {, or a trailing \\?)",
+    };
+    return arena.print(
+        "search failed: regex parse error in {s}: {s}{s}",
+        .{ quoted, why, lua_escape_note(pattern) },
+    );
+}
+
 pub fn grep(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -2110,25 +2251,6 @@ pub fn grep(
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
     var matcher: Matcher = .{ .literal = null, .ignore_case = args.boolean("ignoreCase") };
-    if (args.boolean("literal")) {
-        matcher.literal = pattern;
-    } else {
-        const flags: pike.Flags = .{
-            .case_insensitive = matcher.ignore_case,
-            .hash_comments = false,
-        };
-        matcher.program = pike.create(arena, pattern, flags) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BadRegex => return fail(
-                arena,
-                "bad regex: {s} (RE2-like syntax; literal=true searches the text as it is)",
-                .{pattern},
-            ),
-            error.ProgramTooBig => return fail(arena, "the regex is too large: {s}", .{pattern}),
-        };
-        matcher.unicode = flags.unicode;
-        matcher.machine = try pike.Machine.init(arena, &matcher.program, REGEX_BYTES_MAX);
-    }
     const full = try resolve(arena, context, args.string("path") orelse ".");
     var files: []const []const u8 = &.{};
     var prefix: []const u8 = "";
@@ -2138,6 +2260,38 @@ pub fn grep(
         .kind => |kind| kind,
         .failed => |failed| return failed,
     };
+    // The pattern is checked after the path, as the search reads it there.
+    const literal = args.boolean("literal");
+    const refusal = grep_syntax.check(pattern, literal, matcher.ignore_case);
+    if (refusal) |refused| if (!refused.kind.after_parse()) {
+        return fail(arena, "{s}", .{try refusal_text(arena, pattern, refused)});
+    };
+    if (literal) {
+        matcher.literal = pattern;
+    } else {
+        const case_blind = std.mem.startsWith(u8, pattern, grep_syntax.CASE_BLIND_PREFIX);
+        const flags: pike.Flags = .{
+            .case_insensitive = matcher.ignore_case or case_blind,
+            .hash_comments = false,
+        };
+        const source = if (case_blind) pattern[grep_syntax.CASE_BLIND_PREFIX.len..] else pattern;
+        var diagnostic: pike.Diagnostic = .{};
+        if (pike.create_diagnosed(arena, source, flags, &diagnostic)) |program| {
+            matcher.program = program;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadRegex, error.ProgramTooBig => return fail(
+                arena,
+                "{s}",
+                .{try compile_failure_text(arena, pattern, diagnostic.reason, refusal)},
+            ),
+        }
+        if (refusal) |refused| {
+            return fail(arena, "{s}", .{try refusal_text(arena, pattern, refused)});
+        }
+        matcher.unicode = flags.unicode;
+        matcher.machine = try pike.Machine.init(arena, &matcher.program, REGEX_BYTES_MAX);
+    }
     if (kind == .directory) {
         const query: Searcher.Query = .{ .grep = .{
             .pattern = pattern,
