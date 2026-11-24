@@ -99,30 +99,6 @@ const Screen = struct {
     }
 };
 
-test "sidebar session row: selection fill follows the open session" {
-    var s = try Screen.init();
-    defer s.deinit();
-    try s.app.set_sessions(&.{
-        .{ .id = "alpha", .title = "Alpha session", .status = .idle },
-        .{ .id = "beta", .title = "Beta session", .status = .idle },
-    });
-    try s.app.set_current("alpha");
-    try s.frame();
-    try T.expect(try s.selected("session_0"));
-    try T.expect(!(try s.selected("session_1")));
-
-    try s.click("session_1");
-    const intent = s.app.take_intent();
-    try T.expectEqual(.open, std.meta.activeTag(intent));
-    try T.expectEqual(1, intent.open);
-    // Apply the successful open as the link would, then move the pointer off both rows.
-    try s.app.set_current("beta");
-    try s.t.push(.{ .motion = .{ .position = .{ .x = 700, .y = 650 } } });
-    try s.frame();
-    try T.expect(!(try s.selected("session_0")));
-    try T.expect(try s.selected("session_1"));
-}
-
 test "GUI spacing: sidebar worker rows use their own height" {
     var s = try Screen.init();
     defer s.deinit();

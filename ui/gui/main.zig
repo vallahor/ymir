@@ -466,6 +466,7 @@ const Fixture = struct {
     draft_image: ?[]const u8 = null,
     settings: []const wire.SettingValue = &.{},
     stats: ?wire.SessionStats = null,
+    weekly_percent: ?u8 = null,
     commands: wire.CommandsListResult = .{},
     models: wire.ModelListResult = .{},
     sessions: []const wire.SessionSummary = &.{},
@@ -501,6 +502,10 @@ fn load_fixture(app: *App, io: std.Io, arena: std.mem.Allocator, path: []const u
     if (fixture.settings.len > app.palette.schema.entries.len) return error.TooManySettings;
     for (fixture.settings) |setting| app.take_setting(setting);
     if (fixture.stats) |stats| app.status.set_stats(stats);
+    if (fixture.weekly_percent) |pct| {
+        if (pct > 100) return error.InvalidQuota;
+        app.status.weekly_percent = pct;
+    }
     try app.palette.fill(app.gpa, fixture.commands, fixture.models, &.{});
     if (fixture.focus) |pane| app.focus = pane;
     if (fixture.diff) |diff| try app.diff.load(diff.files, diff.head, diff.base);
@@ -696,11 +701,11 @@ fn app_screen(
     var app: App = .init(gpa);
     defer app.deinit();
     app.composer.image_io = io;
+    app.files.backend = .local;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks and
         persistence.state.settings.chat_rich_blocks;
     app.view.rich_export_enabled = true;
     app.set_project(std.fs.path.basename(project_folder));
-    app.set_project_root(project_folder);
     link.host_notice(&app, hello.server_info, ymir_client.client.BUILD_ID);
     // The window starts with the keys in the prompt; its skills have their own menu.
     app.focus = .composer;
@@ -711,7 +716,7 @@ fn app_screen(
     try link.start_sessions(&app, &client, arena_state.allocator(), project);
     if (options.startup.requested(&app)) |id| {
         try link.open(&app, &client, arena_state.allocator(), id);
-    } else try link.load_project_draft(&app, &client, arena_state.allocator(), project);
+    }
     _ = arena_state.reset(.retain_capacity);
 
     var renderer: Renderer = undefined;
@@ -740,7 +745,7 @@ const Loop = struct {
 
 fn reveal_file(io: std.Io, arena: std.mem.Allocator, root: []const u8, relative: []const u8) void {
     if (builtin.os.tag != .macos) return;
-    const path = @import("file_reveal.zig").reveal_path(io, arena, root, relative) catch |err| {
+    const path = @import("files_local.zig").reveal_path(io, arena, root, relative) catch |err| {
         std.log.warn("Cannot reveal project file: {t}", .{err});
         return;
     };
@@ -787,12 +792,7 @@ fn app_loop(
                 app.composer.pick_files = false;
                 renderer.pick_files();
             }
-            const web_urls = [_]?[:0]const u8{
-                app.view.take_web_url(),
-                app.status.usage.take_web_url(),
-            };
-            for (web_urls) |maybe_url| {
-                const url = maybe_url orelse continue;
+            if (app.view.take_web_url()) |url| {
                 const sdl = @import("sdl");
                 if (!sdl.SDL_OpenURL(url.ptr)) {
                     const sdl_error = std.mem.span(sdl.SDL_GetError());
@@ -812,7 +812,14 @@ fn app_loop(
             if (app.files.take_reveal()) |relative| {
                 reveal_file(renderer.io, arena, loop.project_folder, relative);
             }
-            pending = if (app.intent != .none or export_request != null or image_opened)
+            const files_changed = @import("files_local.zig").perform(
+                app,
+                renderer.io,
+                arena,
+                loop.project_folder,
+            );
+            pending = if (app.intent != .none or export_request != null or
+                image_opened or files_changed)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
@@ -833,8 +840,6 @@ fn app_loop(
         }
         app.toasts.live_ms = renderer.now_ms();
         if (try link.read_host(app, client, arena, project)) pending = .host;
-        const clock = ymir_app.ProviderUsage.Clock.read(client.io);
-        if (try link.update_usage(app, client, arena, project, clock)) pending = .host;
         var handles: [1]u32 = undefined;
         var handle_count: usize = 0;
         if (comptime WATCH_HOST) {
@@ -843,10 +848,7 @@ fn app_loop(
                 handle_count = 1;
             }
         }
-        var timeout_ms = renderer.frame_delay(schedule, pending != null);
-        if (app.current() != null) if (app.status.usage.wait_ms(clock)) |delay| {
-            timeout_ms = @min(timeout_ms orelse delay, delay);
-        };
+        const timeout_ms = renderer.frame_delay(schedule, pending != null);
         if (loop.report) |report| try report.wait(timeout_ms);
         const wake = try renderer.wait(timeout_ms, handles[0..handle_count]);
         if (loop.report) |report| try report.wake(wake, renderer.wait_events, renderer.presents);

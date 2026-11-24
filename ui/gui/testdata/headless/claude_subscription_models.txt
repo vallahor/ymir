@@ -10,7 +10,7 @@ wait "Claude Subscription (native)"
 expect "Claude Sonnet (Claude Code)"
 expect "Claude Opus (Claude Code)"
 expect "Claude Haiku (Claude Code)"
-# Search the live subscription rows by display name and id.
+# Inference-only tokens still expose current models without metadata permission.
 type "5.5"
 expect "Claude Sonnet 5.5"
 expect "Claude Opus 5.5"
