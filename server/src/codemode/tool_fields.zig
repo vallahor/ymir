@@ -123,9 +123,13 @@ const Fields = struct {
     }
 };
 
-// The native inbox read is separate from the send and reply helper form.
+// The native inbox read and the sent list are separate from the send and reply helper form.
 const MSG_READ_SCHEMA =
     \\{"type":"object","properties":{"action":{"enum":["read"]}},"required":["action"]}
+;
+const MSG_SENT_SCHEMA =
+    \\{"type":"object","properties":{"action":{"enum":["sent"]},"id":{"type":"integer"}},
+    \\"required":["action"]}
 ;
 
 /// Checks and fixes the fields of `t` (null: no table, as {}) for the strict tool `name`.
@@ -133,10 +137,17 @@ const MSG_READ_SCHEMA =
 pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
     const intent_tool = std.meta.stringToEnum(Intent, name);
     const action = if (t) |table| value.raw_get_str(&ev.o, table, "action") else NIL;
-    const reads_mail = intent_tool == .msg and action.kind == .string and
-        std.mem.eql(u8, value.as_str(&ev.o, action), "read");
-    const schema = try helpers.schema_fields(ev.arena, if (reads_mail) MSG_READ_SCHEMA else schema_json) orelse
-        return .{};
+    const MsgAction = enum { read, sent };
+    const msg_action: ?MsgAction = if (intent_tool == .msg and action.kind == .string)
+        std.meta.stringToEnum(MsgAction, value.as_str(&ev.o, action))
+    else
+        null;
+    const reads_mail = msg_action != null;
+    const own_schema = if (msg_action) |chosen| switch (chosen) {
+        .read => MSG_READ_SCHEMA,
+        .sent => MSG_SENT_SCHEMA,
+    } else schema_json;
+    const schema = try helpers.schema_fields(ev.arena, own_schema) orelse return .{};
     var fields: Fields = .{};
     if (t) |table| {
         try positional(ev, table, schema);

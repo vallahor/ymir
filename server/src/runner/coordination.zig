@@ -353,7 +353,7 @@ const MsgArgs = struct {
 /// msg{to?, text, call?, reply?, urgent?}: `to` defaults to the caller's parent run. A
 /// message (not a call) to an ended child of the caller resumes the child with the text.
 /// The recipient's bell and the host's ring, so a running recipient and a sleeping one
-/// both see the mail. details: {id, state, text}, or {resumed, text} after a resume.
+/// both see the mail. details: {text}, or {resumed, text} after a resume.
 fn msg(
     coordination: *Coordination,
     arena: Allocator,
@@ -416,25 +416,31 @@ fn msg(
         try std.json.Stringify.valueAlloc(arena, args, .{}),
     );
     if (result.failed) return result;
-    // The reply's recipient is the caller of call `reply`: its text names it last.
-    const to = if (args.reply != 0)
-        result.text[(std.mem.findLast(u8, result.text, " ") orelse 0) + 1 ..]
-    else
-        args.to;
-    coordination.ring_of(to);
-    coordination.ring_of(requests.SCHEDULER_BELL);
-    const queued = try read_details(Queued, arena, result.details_json) orelse return result;
-    return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(
+    // A reply goes to the caller of call `reply`.
+    const recipients: []const []const u8 = if (args.reply != 0) reply: {
+        const asked = (Coordinator.call_of(
+            coordination.db,
+            arena,
+            args.reply,
+            coordination.coordinator.caller.id,
+        ) catch |err| return failed(arena, "msg", err)) orelse return result;
+        break :reply try arena.dupe([]const u8, &.{asked.sender});
+    } else Coordinator.msg_recipients(
+        coordination.db,
         arena,
-        .{ .id = queued.id, .state = queued.state, .text = result.text },
-        .{},
-    ) };
+        coordination.coordinator.caller,
+        args.to,
+    ) catch |err| return failed(arena, "msg", err);
+    for (recipients) |recipient| coordination.ring_of(recipient);
+    coordination.ring_of(requests.SCHEDULER_BELL);
+    return result;
 }
 
 /// Resolve a run by ID first, then by the name of a live run. Session addresses pass through.
 fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) !?[]const u8 {
     if (std.mem.eql(u8, to, "supervisor")) return coordination.parent_of(arena);
     if (std.mem.startsWith(u8, to, "sup:")) return to;
+    if (std.mem.eql(u8, to, Coordinator.EVERYONE)) return to;
     var statement = try coordination.db.prepare(
         "SELECT id FROM run WHERE id = ?1 OR " ++
             "(name = ?1 AND state IN ('queued', 'running', 'sleeping')) " ++
@@ -446,10 +452,6 @@ fn msg_recipient(coordination: *Coordination, arena: Allocator, to: []const u8) 
     return try arena.dupe(u8, statement.column_text(0));
 }
 
-/// The state of a msg{} that the coordinator gives: a sent message waits in the queue.
-const MailState = enum { queued };
-/// The details of a queued msg{}.
-const Queued = struct { id: i64, state: MailState };
 /// The details of a started run.
 const Started = struct { run: []const u8 };
 
@@ -4024,18 +4026,6 @@ fn test_record_runs(tool: *ReportTool, arena: Allocator, tmp: *testing.TmpDir, t
     try expect_result_line(green_call.text, "true");
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/wt/readme.md", .data = "edit since green\n" });
     return .{ .head = git_facts.short(head), .base = git_facts.short(base) };
-}
-
-test "runner coordination: msg details with an unknown member still read" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const queued = (try Coordination.read_details(
-        Coordination.Queued,
-        arena.allocator(),
-        "{\"id\":7,\"state\":\"queued\",\"later\":true}",
-    )).?;
-    try testing.expectEqual(@as(i64, 7), queued.id);
-    try testing.expectEqual(Coordination.MailState.queued, queued.state);
 }
 
 test "runner coordination: start details with an unknown member still read" {

@@ -265,7 +265,9 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     // `txet` is one swap from the required `text`: the call takes it as text.
     const fixed = try rig.go("return tools.msg{to=\"yw_x\", txet=\"why?\"}");
     try testing.expect(!fixed.failed);
-    try testing.expect(std.mem.find(u8, fixed.text, "message 1 queued to yw_x") != null);
+    // The reference bytes: a run with no row reads as queued.
+    try testing.expect(std.mem.find(u8, fixed.text, "Sent to yw_x:\n#1 to yw_x: queued; yw_x is " ++
+        "queued.\nymir_msg sent shows each state later.") != null);
     try testing.expect(std.mem.find(u8, fixed.text, "(took txet as text)") != null);
     const mails = try db_module.mail_take(rig.db, testing.allocator, "yw_x", 4);
     defer db_module.Mail.free_all(testing.allocator, mails);
@@ -541,12 +543,16 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     try testing.expect(std.mem.find(u8, no_parent.text, "has no supervisor") != null);
     rig.coordinator.caller.id = id;
     const up = try rig.go("return tools.msg{to=\"supervisor\", text=\"which color?\", call=true}");
-    try testing.expect(std.mem.find(u8, up.text, "queued to sup:s1") != null);
+    try testing.expect(std.mem.find(u8, up.text, " sent to supervisor (queued; main gets it at " ++
+        "its next request, or as a new turn when idle). Keep working:") != null);
     rig.coordinator.caller.id = "sup:s1";
     // Running: plain mail.
     const sent = try rig.go(script);
-    try testing.expect(std.mem.startsWith(u8, sent.text, "message ") and
-        std.mem.find(u8, sent.text, " queued to ") != null);
+    try testing.expect(std.mem.find(u8, sent.text, try rig.arena.allocator().print(
+        " to {s}: queued; {s} is running: it joins its next request.\n",
+        .{ id, id },
+    )) != null);
+    try testing.expect(std.mem.startsWith(u8, sent.text, "Sent to "));
     // Its turn ends (its task asks for no report{}, so no nudge): done.
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "a" } } });
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
@@ -564,13 +570,92 @@ test "workers tools: msg to an ended child resumes it; to a running one it is ma
     ), resumed.text);
     try testing.expectEqual(run_module.State.running, rig.scheduler.actor.get(0).state);
     try testing.expectEqualStrings("one more line", rig.scheduler.actor.get(0).resume_text);
-    // Another caller's ended run is not resumed: plain mail.
+    // Another caller's ended run is not resumed: the message is undeliverable, kept with
+    // the reason.
     try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "c" } } });
     rig.coordinator.caller.id = "sup:s2";
-    const other = try rig.go(script);
-    try testing.expect(std.mem.startsWith(u8, other.text, "message ") and
-        std.mem.find(u8, other.text, " queued to ") != null);
+    const other = try rig.go(try rig.arena.allocator().print(
+        "return tools.msg({{to=\"{s}\", text=\"one more line\"}}, {{expect=\"fail\"}})",
+        .{id},
+    ));
+    try testing.expect(std.mem.find(u8, other.text, try rig.arena.allocator().print(
+        " to {s}: undeliverable: {s} ended (done).",
+        .{ id, id },
+    )) != null);
+    try testing.expect(std.mem.find(u8, other.text, "msg send: #") != null);
     try testing.expectEqual(run_module.State.done, rig.scheduler.actor.get(0).state);
+}
+
+test "workers tools: msg to everyone, to an ended run, and the sent list give the reference bytes" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const gpa = testing.allocator;
+    // yw_b is the worker of yw_a, a supervisor; yw_c ended and is no child of the caller.
+    try db_module.run_put(rig.db, gpa, &.{
+        .id = "yw_a",
+        .parent = "sup:s1",
+        .state = .running,
+    }, "s1", null);
+    try db_module.run_put(rig.db, gpa, &.{
+        .id = "yw_b",
+        .parent = "yw_a",
+        .state = .sleeping,
+        .wait_kind = .message,
+    }, "s1", null);
+    try db_module.run_put(rig.db, gpa, &.{
+        .id = "yw_c",
+        .parent = "sup:s9",
+        .state = .done,
+    }, "s1", null);
+    // Several recipients: one line each. yw_a gets a copy of main's mail to its worker (#3).
+    const everyone = try rig.go("return tools.msg{to=\"*\", text=\"hello all\\nsecond line\"}");
+    try testing.expect(std.mem.find(u8, everyone.text, "Sent to yw_a, yw_b:\n" ++
+        "#1 to yw_a: queued; yw_a is running: it joins its next request.\n" ++
+        "#2 to yw_b: queued; yw_b sleeps (waits for message): it gets it when it wakes.\n" ++
+        "ymir_msg sent shows each state later.") != null);
+    const copies = try db_module.mail_take(rig.db, gpa, "yw_a", 4);
+    defer db_module.Mail.free_all(gpa, copies);
+    try testing.expectEqual(@as(usize, 2), copies.len);
+    try testing.expectEqualStrings(
+        "[ymir copy] main wrote to your worker yw_b (#2):\nhello all\nsecond line",
+        copies[1].text,
+    );
+    // Every recipient ended: an error, the row kept with the reason.
+    const dead = try rig.go("return tools.msg({to=\"yw_c\", text=string.rep(\"x\", 61)}, " ++
+        "{expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, dead.text, "msg send: #4 to yw_c: undeliverable: yw_c " ++
+        "ended (done).") != null);
+    _ = try rig.go("return tools.msg{to=\"yw_a\", text=\"why?\", call=true}");
+    _ = try db_module.mail_send(rig.db, .{
+        .sender = "yw_a",
+        .recipient = "sup:s1",
+        .text = "x",
+        .reply_to = 5,
+    }, 1_000);
+    // #1 came in 40 s after its sending.
+    var statement = try rig.db.prepare("UPDATE mail SET delivered = at + 40000 WHERE id = 1");
+    defer statement.finalize();
+    _ = try statement.step();
+    rig.fake_clock.advance_ns(90 * std.time.ns_per_s);
+    const listed = try rig.go("return tools.msg{action=\"sent\"}");
+    const list =
+        "#1 message to yw_a, 1 min ago: delivered 40 s after sending · hello all\n" ++
+        "#2 message to yw_b, 1 min ago: queued · hello all\n" ++
+        "#4 message to yw_c, 1 min ago: undeliverable: yw_c ended (done) · " ++
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\n" ++
+        "#5 call to yw_a, 1 min ago: answered (#6) · why?";
+    try testing.expect(std.mem.find(u8, listed.text, list) != null);
+    const one = try rig.go("return tools.msg{action=\"sent\", id=2}");
+    try testing.expect(
+        std.mem.find(u8, one.text, "#2 message to yw_b, 1 min ago: queued · hello all") != null,
+    );
+    try testing.expect(std.mem.find(u8, one.text, "#1 ") == null);
+    const foreign = try rig.go("return tools.msg({action=\"sent\", id=6}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, foreign.text, "msg sent: no message #6 of yours") != null);
+    rig.coordinator.caller.id = "yw_b";
+    const none = try rig.go("return tools.msg{action=\"sent\"}");
+    try testing.expect(std.mem.find(u8, none.text, "You sent no messages.") != null);
 }
 
 test "workers tools: msg call and reply; wait ends the turn with its kind; query reads rows" {
@@ -578,10 +663,12 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try rig.init();
     defer rig.deinit();
     const sent = try rig.go("return tools.msg{to=\"yw_x\", text=\"why?\", call=true}");
-    try testing.expect(std.mem.find(u8, sent.text, "call 1 queued to yw_x") != null);
+    try testing.expect(std.mem.find(u8, sent.text, "Call #1 sent to yw_x (queued; yw_x is " ++
+        "queued). Keep working: the answer comes as mail. Only if you cannot go on without " ++
+        "it: wait_mail{call=1}.") != null);
     rig.coordinator.caller.id = "yw_x";
     const replied = try rig.go("return tools.msg{reply=1, text=\"because\"}");
-    try testing.expect(std.mem.find(u8, replied.text, "reply 2 queued to sup:s1") != null);
+    try testing.expect(std.mem.find(u8, replied.text, "Answered #1 (to sup:s1).") != null);
     var reply = (try db_module.reply_take(rig.db, testing.allocator, 1)).?;
     defer reply.deinit(testing.allocator);
     try testing.expectEqualStrings("because", reply.text);

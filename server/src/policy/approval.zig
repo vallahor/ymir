@@ -372,8 +372,8 @@ fn escalation_of(policy: *const layers.Policy, actions: []const []const u8) ?lay
 
 /// The holder's wake mails are read once it looks: they only wake it.
 fn quiet(db: Db, holder: []const u8) Error!void {
-    var statement = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE recipient = " ++
-        "?1 AND read = 0 AND " ++ db_module.WAKE_SQL ++ " = 1");
+    var statement = try db.prepare("UPDATE mail SET read = 1, " ++ db_module.DELIVERED_NOW ++
+        " WHERE recipient = ?1 AND read = 0 AND " ++ db_module.WAKE_SQL ++ " = 1");
     defer statement.finalize();
     try statement.bind_text(1, holder);
     _ = try statement.step();
