@@ -513,6 +513,7 @@ const Fake = struct {
 const Desk = struct {
     arena: Allocator,
     seen: []const u8 = "",
+    wait_timeout: bool = false,
 
     fn coordination(desk: *Desk) helpers.Coordination {
         return .{ .context = desk, .call = call };
@@ -544,6 +545,10 @@ const Desk = struct {
                 .details_json = try arena.dupe(u8, "{\"outcome\":\"granted\",\"count\":0}"),
             };
         }
+        if (helper == .wait and desk.wait_timeout) return .{
+            .text = "No mail after 1 s.",
+            .details_json = "{\"outcome\":\"timeout\"}",
+        };
         if (helper == .worker_activity) return .{
             .text = "No running or sleeping workers.",
             .details_json = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
@@ -2011,6 +2016,30 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
         try testing.expectEqualStrings(case.text, body);
         try testing.expectEqualStrings(case.seen, desk.seen);
     }
+}
+
+test "codemode helpers: an empty mail wait adds no effect row" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var desk: Desk = .{ .arena = arena, .wait_timeout = true };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var workspace: @import("trace.zig").Workspace = .{
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(pcall(tools.wait, {timeout = 1})) text(type(TOOL_CATALOG))",
+        .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
+    );
+    try testing.expectEqualStrings("true\ntable", result.text);
+    try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
