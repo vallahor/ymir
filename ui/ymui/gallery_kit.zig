@@ -92,6 +92,9 @@ choice_selection: select_file.ChoiceSet = plant_choices(&.{ 0, 3 }),
 choice_query_bytes: [32]u8 = undefined,
 choice_query_len: u32 = 0,
 choice_done: bool = false,
+choice_theme: u32 = 0,
+choice_theme_query: [32]u8 = undefined,
+choice_theme_query_len: u32 = 0,
 
 // actions: button variants, badges, key caps, spinners and progress.
 
@@ -523,6 +526,7 @@ fn choices(kit: *GalleryKit, ctx: *Context) Error!void {
     });
     component.row_end(ctx);
     try kit.choice_example(ctx);
+    try kit.select_example(ctx);
 }
 
 const CHOICE_ITEMS: []const []const u8 = &.{ "Oak", "Pine", "Elm", "Rose", "Aster", "Iris" };
@@ -587,6 +591,55 @@ fn choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
 }
 
 const THEMES = [_][]const u8{ "Dark", "Light", "Dim", "Solarized", "High contrast" };
+const THEME_GROUPS: []const select_file.ChoiceGroup = &.{
+    .{ .first = 0, .title = "Standard" },
+    .{ .first = 3, .title = "Variants" },
+};
+
+fn select_example(kit: *GalleryKit, ctx: *Context) Error!void {
+    _ = try element.label(ctx, @src(), "Choose one theme", .{ .role = .bold });
+    _ = try component.row_begin(ctx, @src(), .{ .gap = .sm, .align_y = .center });
+    defer component.row_end(ctx);
+    var query: text_input.TextBuffer = .{
+        .bytes = &kit.choice_theme_query,
+        .len = kit.choice_theme_query_len,
+    };
+    var disabled: select_file.ChoiceSet = .empty;
+    disabled.set(1);
+    const icon_width = ctx.metrics.control_height(.medium);
+    _ = try select_file.select_choices(ctx, @src(), &kit.choice_theme, &THEMES, &query, .{
+        .field = .{
+            .tag = "select_search_theme",
+            .accessible_label = "Search themes",
+            .width = if (ctx.metrics.unit == .pixel) icon_width else null,
+        },
+        .groups = THEME_GROUPS,
+        .disabled_items = disabled,
+        .clearable = true,
+        .search_placeholder = "Find a theme",
+        .empty_label = "No themes match",
+        .trigger = theme_choice_trigger,
+    });
+    kit.choice_theme_query_len = query.len;
+    var bytes: [32]u8 = undefined;
+    const value = if (kit.choice_theme < THEMES.len)
+        std.mem.print(&bytes, "Current: {s}", .{THEMES[kit.choice_theme]}) catch unreachable
+    else
+        "No theme selected";
+    _ = try element.label(ctx, @src(), value, .{ .wrap = .none });
+}
+
+fn theme_choice_trigger(ctx: *Context, value: select_file.Trigger) Error!void {
+    const icon: @import("command.zig").Icon = .settings;
+    _ = try element.label(ctx, @src(), icon.glyph(), .{
+        .color = value.color,
+        .icon = icon,
+        .icon_size = .medium,
+        .ink_anchor = .{ .input = value.field },
+        .wrap = .none,
+    });
+}
+
 const FRUITS = [_][]const u8{
     "Apple",      "Apricot", "Avocado",   "Banana",     "Blackberry",  "Blueberry",
     "Cherry",     "Coconut", "Cranberry", "Date",       "Dragonfruit", "Durian",

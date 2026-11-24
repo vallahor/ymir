@@ -71,6 +71,9 @@ pub const ChoiceOptions = struct {
     groups: []const ChoiceGroup = &.{},
     disabled_items: ChoiceSet = .empty,
     clearable: bool = false,
+    /// Show this message instead of rows when no choice matches.
+    empty_label: []const u8 = "",
+    search_placeholder: []const u8 = "",
     /// Draw the trigger face in the field. The field still owns input and focus.
     trigger: ?*const fn (*Context, Trigger) Error!void = null,
     /// A button below the rows and their scroll area. It closes the popup on activation.
@@ -196,6 +199,16 @@ pub fn matches(item: []const u8, query: []const u8) bool {
 
 /// The next row after `from` whose item starts with `letter` (ASCII case ignored), wrapping.
 pub fn type_ahead(items: []const []const u8, rows: []const u32, from: u32, letter: u8) ?u32 {
+    return type_ahead_enabled(items, rows, from, letter, .{});
+}
+
+fn type_ahead_enabled(
+    items: []const []const u8,
+    rows: []const u32,
+    from: u32,
+    letter: u8,
+    options: ChoiceOptions,
+) ?u32 {
     assert(rows.len <= items_max);
     const count: u32 = @intCast(rows.len);
     if (count == 0) return null;
@@ -203,6 +216,7 @@ pub fn type_ahead(items: []const []const u8, rows: []const u32, from: u32, lette
     for (1..count + 1) |offset_usize| {
         const offset: u32 = @intCast(offset_usize);
         const row = (from + offset) % count;
+        if (disabled_item(options, rows[row])) continue;
         const item = items[rows[row]];
         if (item.len > 0 and std.ascii.toLower(item[0]) == lower) return row;
     }
@@ -240,6 +254,20 @@ pub fn combobox(
     return result.changed;
 }
 
+/// Pick one value. Pass a buffer to show a search field, or null for an unfiltered list.
+/// An index beyond `items` is empty. Clear sets it to `maxInt(u32)`.
+pub fn select_choices(
+    ctx: *Context,
+    src: SourceLocation,
+    selected: *u32,
+    items: []const []const u8,
+    filter: ?*text_input.TextBuffer,
+    options: ChoiceOptions,
+) Error!ChoiceResult {
+    assert_choices(items, options.groups);
+    return pick_list(ctx, src, .{ .single = selected }, items, filter, options);
+}
+
 /// Pick several values. Clicking a row or pressing Enter toggles it without closing the list.
 /// Bits refer to positions in `items`, which has at most `items_max` entries.
 pub fn combobox_multi(
@@ -250,13 +278,17 @@ pub fn combobox_multi(
     filter: *text_input.TextBuffer,
     options: ChoiceOptions,
 ) Error!ChoiceResult {
-    assert(items.len <= items_max);
-    assert(options.groups.len <= items.len);
-    for (options.groups, 0..) |group, index| {
-        assert(group.first < items.len);
-        if (index > 0) assert(options.groups[index - 1].first < group.first);
-    }
+    assert_choices(items, options.groups);
     return pick_list(ctx, src, .{ .multiple = selected }, items, filter, options);
+}
+
+fn assert_choices(items: []const []const u8, groups: []const ChoiceGroup) void {
+    assert(items.len <= items_max);
+    assert(groups.len <= items.len);
+    for (groups, 0..) |group, index| {
+        assert(group.first < items.len);
+        if (index > 0) assert(groups[index - 1].first < group.first);
+    }
 }
 
 fn tag_with(
@@ -391,7 +423,9 @@ fn close(ctx: *Context, state: *ListState, id: Id) void {
 
 fn pick(ctx: *Context, state: *ListState, id: Id, rows: *const Rows, frame: *PickFrame) void {
     if (rows.count == 0) {
-        if (frame.selection == .single) close(ctx, state, id);
+        if (frame.selection == .single and frame.options.empty_label.len == 0) {
+            close(ctx, state, id);
+        }
         return;
     }
     const index = rows.indices[state.highlight];
@@ -452,7 +486,13 @@ fn list_events(
                             pick(ctx, state, id, rows, frame);
                         } else if (key.codepoint < 0x80) {
                             const letter: u8 = @intCast(key.codepoint);
-                            const row = type_ahead(items, rows.slice(), state.highlight, letter);
+                            const row = type_ahead_enabled(
+                                items,
+                                rows.slice(),
+                                state.highlight,
+                                letter,
+                                options,
+                            );
                             if (row) |at| state.highlight = at;
                         }
                     },
@@ -593,11 +633,13 @@ fn draw_list(
     }
     if (filter) |buffer| {
         var filter_tag: [tag_bytes_max]u8 = undefined;
+        var placeholder = frame.options.search_placeholder;
+        if (placeholder.len == 0 and frame.selection == .multiple) placeholder = "Filter choices";
         const result = try text_input.text_input(ctx, @src(), buffer, .{
             .tag = tag_with(&filter_tag, options.tag, "filter", null),
             .focus = if (state.focus_filter) true else null,
             .width = .grow,
-            .placeholder = if (frame.selection == .multiple) "Filter choices" else "",
+            .placeholder = placeholder,
         });
         state.filter = result.id;
         state.focus_filter = false;
@@ -606,10 +648,27 @@ fn draw_list(
             state.highlight = rows.seek(frame.options, 0, .down) orelse 0;
         }
     }
-    try draw_rows(ctx, src, id, state, items, rows, frame);
+    if (rows.count == 0 and frame.options.empty_label.len > 0) {
+        try draw_empty(ctx, frame.options);
+    } else {
+        try draw_rows(ctx, src, id, state, items, rows, frame);
+    }
     if (state.open and frame.options.footer_label.len > 0) {
         try draw_footer(ctx, id, state, frame);
     }
+}
+
+fn draw_empty(ctx: *Context, options: ChoiceOptions) Error!void {
+    var tag: [tag_bytes_max]u8 = undefined;
+    _ = try component.row_begin(ctx, @src(), .{
+        .tag = tag_with(&tag, options.field.tag, "empty", null),
+        .width = .grow,
+        .semantic = .status,
+        .padding = .sm,
+        .align_y = .center,
+    });
+    defer component.row_end(ctx);
+    _ = try element.label(ctx, @src(), options.empty_label, .{ .color = .muted });
 }
 
 fn draw_footer(ctx: *Context, id: Id, state: *ListState, frame: *PickFrame) Error!void {
