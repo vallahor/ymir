@@ -364,6 +364,8 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
+    /// A catalog call started or a shared store changed. A cancelled attempt does not count.
+    stream_effects: bool = false,
     /// The run streamed: its report sees the code only for a syntax error or the check before
     /// the run.
     streamed: bool = false,
@@ -891,7 +893,7 @@ pub const Streamed = struct {
 };
 
 pub fn stream_has_effects(s: *const Streamed) bool {
-    return s.runner.effect_ran or s.runner.calls.items.len > 0;
+    return s.runner.stream_effects;
 }
 
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
@@ -996,6 +998,7 @@ fn stream_verdict(
         s.held = true;
     }
     if (!batch.last) return .hold;
+    if (s.runner.options.stop.load(.acquire)) return .{ .stop = "cancelled" };
     if (s.runner.options.prerun) |check| {
         const calls = try prerun_module.literal_calls_from(arena, batch.tree, batch.first_node);
         const refused = try check.check(check.context, arena, calls);
@@ -1191,7 +1194,10 @@ fn host_store(
     shared.mutex.lockUncancelable(io);
     defer shared.mutex.unlock(io);
     const refused = try shared.put(runner.options.store_allocator.?, kept_key, json_text);
-    if (refused.len == 0) runner.effect_ran = true;
+    if (refused.len == 0) {
+        runner.effect_ran = true;
+        runner.stream_effects = true;
+    }
     return refused;
 }
 
@@ -3007,6 +3013,7 @@ fn start_catalog(
             .failed = true,
         } },
     };
+    runner.stream_effects = true;
     return .{ .started = id };
 }
 

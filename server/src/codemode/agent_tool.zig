@@ -469,7 +469,7 @@ fn stream_result(
             recorded.failed,
         );
     };
-    var out = tool.result_with_details(arena, call.id, result, s.run_ms) catch .{
+    var out: agent_tools.Result = tool.result_with_details(arena, call.id, result, s.run_ms) catch .{
         .text = OUT_OF_MEMORY,
         .is_error = true,
     };

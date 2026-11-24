@@ -2518,7 +2518,7 @@ fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: [
     defer tool.deinit();
     h.native.tools = tool.tools();
     h.native.guide.pieces = .{};
-    h.native.set_tools_mode(.codemode);
+    h.native.set_tools_mode(if (wire == .responses) .all else .codemode);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "run the proof" });
@@ -2580,6 +2580,101 @@ test "agent core: codemode overlap on Anthropic starts during argument deltas" {
 
 test "agent core: codemode overlap off keeps execution after the answer" {
     try expect_stream_proof(.responses, "0", false);
+}
+
+const CutProof = enum { nested_call, held, store };
+
+fn expect_cut_proof(kind: CutProof) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const prefix = switch (kind) {
+        .nested_call, .held => PROOF_PREFIX,
+        .store => "{\"code\":\"store('sample', 7)\\nlocal value = 'stream proof'\\n",
+    };
+    const sent = try std.json.Stringify.valueAlloc(arena, prefix, .{});
+    const args = try std.mem.concat(arena, u8, &.{ prefix, PROOF_TAIL });
+    const full = try std.json.Stringify.valueAlloc(arena, args, .{});
+    const cut = try arena.print(
+        "{s}" ++
+            "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":{s}}}\n\n" ++
+            "data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":{s}}}\n\n" ++
+            "data: {{\"type\":\"ignored\"}}\n\n",
+        .{ PROOF_RESPONSE_START, sent, full },
+    );
+    const replies = [_]fake.Reply{ .{ .disconnect = cut }, (try proof_frames(arena, .responses))[1] };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .responses;
+    h.server.frame_delay_ms = 140;
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    h.native.log = log.log();
+    var proof: StreamProof = .{};
+    const Policy = struct {
+        fn preview(_: ?*anyopaque, _: seam.ToolCall) bool {
+            return false;
+        }
+
+        fn check(context: ?*anyopaque, _: seam.ToolCall) seam.GateResult {
+            const calls: *u32 = @ptrCast(@alignCast(context.?));
+            calls.* += 1;
+            return .{ .deny = "the policy would ask" };
+        }
+    };
+    var policy_checks: u32 = 0;
+    const gate: seam.Gate = if (kind == .held) .{
+        .context = &policy_checks,
+        .check_fn = Policy.check,
+        .preview_fn = Policy.preview,
+        .codemode_stream = true,
+    } else .none;
+    h.native.gate = gate;
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .outcome = .{},
+        .gate = gate,
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(.codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run the proof" });
+    try pull(&h.native, &out, null);
+    const bodies = try h.finish_recovery();
+    errdefer std.debug.print("cut proof ({t}):\n{s}\n", .{ kind, out.written() });
+    if (kind == .held) {
+        // JSON arguments ended, but the answer did not. No held work ran, so retry is safe.
+        try testing.expectEqual(2, bodies.len);
+        try testing.expectEqual(0, proof.count);
+        try testing.expectEqual(0, policy_checks);
+        try testing.expectEqual(2, log.rows.items.len);
+    } else {
+        try testing.expectEqual(1, bodies.len);
+        try testing.expectEqual(3, log.rows.items.len);
+        const result = try row_object(arena, log.rows.items[2]);
+        try testing.expectEqualStrings("toolResult", result.get("role").?.string);
+        const details = result.get("details").?.object;
+        try testing.expect(details.get("ms").?.integer > 0);
+        try testing.expectEqual(if (kind == .nested_call) @as(u32, 1) else 0, proof.count);
+    }
+}
+
+test "agent core: codemode overlap does not retry after a nested call ran" {
+    try expect_cut_proof(.nested_call);
+}
+
+test "agent core: codemode overlap does not release policy holds on a cut answer" {
+    try expect_cut_proof(.held);
+}
+
+test "agent core: codemode overlap does not retry after a shared store write" {
+    try expect_cut_proof(.store);
 }
 
 test "agent core: rewind: the messages since the checkpoint leave the context and the report takes their place" {

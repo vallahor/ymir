@@ -2653,16 +2653,23 @@ fn run_batch(native: *Native) TurnError!bool {
 /// A failed output publication must not discard a script that already changed state.
 fn keep_stream_result(native: *Native, slot: *Slot, arena: Allocator) TurnError!void {
     const result = try mask_result(arena, slot.result, native.config.secrets);
-    try native.history.append(.{ .role = .user, .blocks = &.{.{ .tool_result = .{
-        .call_id = slot.call.id,
-        .parts = &.{.{ .text = result.text }},
-        .is_error = result.is_error,
-        .details = try transcript_details(arena, slot.call, result),
-        .completed_ms = if (result.streamed) native.stream_answer_ms else null,
-        .script_calls = @intCast(result.nested.len),
-        .file_calls = try script_file_calls(arena, result.nested, native.config.secrets),
-    } }} });
-    try native.close_calls();
+    const part = [_]types.ResultPart{.{ .text = result.text }};
+    const not_started = [_]types.ResultPart{.{ .text = History.NOT_STARTED }};
+    var ids: [CALLS_MAX][]const u8 = undefined;
+    var blocks: [CALLS_MAX]types.Block = undefined;
+    const open = native.history.open_calls(&ids);
+    for (open, blocks[0..open.len]) |id, *block| {
+        block.* = .{ .tool_result = if (std.mem.eql(u8, id, slot.call.id)) .{
+            .call_id = id,
+            .parts = &part,
+            .is_error = result.is_error,
+            .details = try transcript_details(arena, slot.call, result),
+            .completed_ms = if (result.streamed) native.stream_answer_ms else null,
+            .script_calls = @intCast(result.nested.len),
+            .file_calls = try script_file_calls(arena, result.nested, native.config.secrets),
+        } else .{ .call_id = id, .parts = &not_started, .is_error = true } };
+    }
+    if (open.len > 0) try native.history.append(.{ .role = .user, .blocks = blocks[0..open.len] });
     try native.rewind_after();
 }
 
