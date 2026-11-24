@@ -1090,6 +1090,8 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
         "{\"watch\":false}",
         "{\"path\":\"src\",\"watch\":false}",
         "{\"paths\":[\"src\"],\"watch\":false}",
+        // watch=false comes before the focus refusal.
+        "{\"path\":\"src\",\"focus\":\"target\",\"watch\":false}",
     }) |request| {
         const stopped = try fixture.scout.call(arena, request, false);
         try testing.expect(!stopped.failed);
@@ -1103,6 +1105,19 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
             .request = "{\"path\":\"src\",\"watch\":true,\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
             .text = "composed scout watch=true is unsupported",
         },
+    });
+    // focus is removed: the refusal names the calls to use, before any other control.
+    const removed = "focus is not supported; use tools.scout{path=\"src\",queries={{id=\"s\"," ++
+        "op=\"symbols\",symbol=\"Name\"}}} or tools.scout{path=\"src\"} for orientation";
+    try check_refusals(&fixture, arena, &.{
+        .{ .request = "{\"path\":\"src\",\"focus\":\"target\"}", .text = removed },
+        .{ .request = "{\"focus\":\"target\",\"typo\":0}", .text = removed },
+        .{
+            .request = "{\"path\":\"src\",\"focus\":\"x\"," ++
+                "\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}]}",
+            .text = removed,
+        },
+        .{ .request = "{\"path\":\"src\",\"focus\":\"x\",\"run\":[]}", .text = removed },
     });
 }
 
