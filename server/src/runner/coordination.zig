@@ -207,6 +207,7 @@ fn helper_call(
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
     const coordination: *Coordination = @ptrCast(@alignCast(context));
+    coordination.coordinator.in_script = true;
     return switch (helper) {
         .claim => coordination.claim(arena, args_json),
         .msg => coordination.msg(arena, args_json),
@@ -433,7 +434,11 @@ fn native_msg(
         id: i64 = 0,
         timeout: ?f64 = null,
     };
-    const args = parse_args(Args, arena, args_json) catch |err| return bad_args(arena, .msg, err);
+    // A direct call's `to` is one id: an array is not this shape.
+    const args = parse_args(Args, arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .text = "msg: the arguments are not JSON", .failed = true },
+    };
     switch (args.action) {
         .read => {
             const seconds = @max(0, @min(args.timeout orelse 30, 120));
@@ -792,6 +797,73 @@ test "runner coordination: the policy reads the run rows, so a deny rule refuses
         );
         try testing.expectEqual(case.deny, outcome.decision == .deny);
     }
+}
+
+test "msg_send_each: in a script, msg send to an array sends once per id; a bad id fails" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "builder", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_live",
+        .parent = "builder",
+        .state = .running,
+    }, "s_1", null);
+    const send = "{\"action\":\"send\",\"text\":\"go on\",\"to\":";
+    // Straight from the model, `to` is one id: an array is refused.
+    const direct = try coordination.coordinator.call(arena, .msg, send ++ "[\"yw_live\"]}");
+    try testing.expect(direct.failed);
+    try testing.expectEqualStrings("msg: the arguments are not JSON", direct.text);
+    // A call from the model names the read it can make; a script names wait_mail.
+    const call = "{\"action\":\"call\",\"text\":\"why?\",\"to\":\"yw_live\"}";
+    const asked = try coordination.coordinator.call(arena, .msg, call);
+    try testing.expect(std.mem.endsWith(u8, asked.text, "without it: msg read id=1."));
+    coordination.coordinator.in_script = true;
+    const scripted = try coordination.coordinator.call(arena, .msg, call);
+    try testing.expect(std.mem.endsWith(u8, scripted.text, "without it: wait_mail{call=2}."));
+    const empty = try coordination.coordinator.call(arena, .msg, send ++ "[]}");
+    try testing.expect(empty.failed);
+    try testing.expectEqualStrings("msg send: to is an empty list", empty.text);
+    const mixed = try coordination.coordinator.call(arena, .msg, send ++ "[\"yw_live\",7]}");
+    try testing.expect(mixed.failed);
+    try testing.expect(std.mem.startsWith(u8, mixed.text, "yw_live: Sent to yw_live:\n#"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        mixed.text,
+        "\nymir_msg sent shows each state later.\n?: msg send: to must list ids (strings)",
+    ));
+    const one = try coordination.coordinator.call(arena, .msg, send ++ "[\"yw_live\"]}");
+    try testing.expect(!one.failed);
+    try testing.expect(std.mem.startsWith(u8, one.text, "yw_live: Sent to yw_live:\n#"));
+    // A string `to` is one send, with no id prefix.
+    const plain = try coordination.coordinator.call(arena, .msg, send ++ "\"yw_live\"}");
+    try testing.expect(std.mem.startsWith(u8, plain.text, "Sent to yw_live:\n#"));
+    // The catalog marks each call: a script's call splits, the model's call is refused.
+    var none: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &none,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const model = try tools_catalog.start("msg", send ++ "[\"yw_live\"]}", false, &stop);
+    const refused_text = (try tools_catalog.wait(model, arena)).text;
+    try testing.expectEqualStrings("msg: the arguments are not JSON", refused_text);
+    const ran = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "text(tools.msg{action='send', text='go on', to={'yw_live'}}.text)",
+        .{ .stop = &stop },
+    );
+    try testing.expect(std.mem.startsWith(u8, ran.text, "yw_live: Sent to yw_live:\n#"));
 }
 
 test "runner coordination: consult requires a question before it checks the caller's role" {

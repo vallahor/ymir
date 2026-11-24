@@ -53,6 +53,9 @@ workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 reviewer_route: []const u8 = "",
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
+/// The current call comes from a codemode script: its texts name the script's helpers, and
+/// msg send takes an array `to`.
+in_script: bool = false,
 /// The caller's policy in force, which a worker's chain takes its denies and asks from.
 /// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
 policy: ?policy_layers.ChainSource = null,
@@ -196,82 +199,73 @@ const PLAN_DESCRIPTION =
     "generation, plan, first, last, budget 1-32}.";
 
 const PLAN_SCHEMA =
-    \\{
-    \\  "properties": {
-    \\    "accept": {"items":{"type":"string"},"type":"array"},
-    \\    "action": {
-    \\      "enum": ["create","step","entry","decide","show","list","drop","continuation"],
-    \\      "type": "string"
-    \\    },
-    \\    "after": {"description":"show step=N: entries after this id (next: N)","type":"integer"},
-    \\    "all": {"description":"show step=N: every entry","type":"boolean"},
-    \\    "brief": {"description":"at most 3 lines / 500 chars","type":"string"},
-    \\    "checks": {
-    \\      "items": {
-    \\        "properties": {
-    \\          "n": {"description":"criterion number, not text","type":"integer"},
-    \\          "note": {"type":"string"},
-    \\          "pass": {"type":"boolean"}
-    \\        },
-    \\        "required": ["n","pass"],
-    \\        "type": "object"
-    \\      },
-    \\      "type": "array"
-    \\    },
-    \\    "decision": {"type":"integer"},
-    \\    "evidence": {"type":"string"},
-    \\    "kind": {"enum":["task","report","review","fix"],"type":"string"},
-    \\    "needs": {"items":{"type":"integer"},"type":"array"},
-    \\    "notes": {"description":"step: the step's notes","type":"string"},
-    \\    "plan": {"description":"its number (default: the current plan)","type":"integer"},
-    \\    "result": {"type":"string"},
-    \\    "skills": {
-    \\      "description":
-    \\        "installed skill names (at most 4): loaded for the step's owner while it is active",
-    \\      "items": {"type":"string"},
-    \\      "type": "array"
-    \\    },
-    \\    "state": {"enum":["todo","active","done","skipped","blocked"],"type":"string"},
-    \\    "step": {"description":"1-based; append: default the next","type":"integer"},
-    \\    "steps": {
-    \\      "items": {
-    \\        "anyOf": [
-    \\          {"type":"string"},
-    \\          {
-    \\            "properties": {
-    \\              "accept": {"items":{"type":"string"},"type":"array"},
-    \\              "design": {"type":"boolean"},
-    \\              "needs": {"items":{"type":"integer"},"type":"array"},
-    \\              "skills": {"items":{"type":"string"},"type":"array"},
-    \\              "summary": {"type":"string"},
-    \\              "title": {"type":"string"},
-    \\              "uses": {"items":{"type":"integer"},"type":"array"},
-    \\              "who": {"type":"string"}
-    \\            },
-    \\            "required": ["title"],
-    \\            "type": "object"
-    \\          }
-    \\        ]
-    \\      },
-    \\      "type": "array"
-    \\    },
-    \\    "summary": {"type":"string"},
-    \\    "text": {"description":"entry body","type":"string"},
-    \\    "title": {"type":"string"},
-    \\    "uses": {"items":{"type":"integer"},"type":"array"},
-    \\    "verdict": {
-    \\      "description": "required for review entries only",
-    \\      "enum": ["approve","changes"],
-    \\      "type": "string"
-    \\    },
-    \\    "what": {"type":"string"},
-    \\    "who": {"type":"string"},
-    \\    "why": {"type":"string"}
-    \\  },
-    \\  "required": ["action"],
-    \\  "type": "object"
-    \\}
-;
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"st" ++
+    "ring\",\"enum\":[\"create\",\"step\",\"entry\",\"decide\",\"show\",\"list\",\"drop\",\"c" ++
+    "ontinuation\"]},\"what\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"},\"evidence" ++
+    "\":{\"type\":\"string\"},\"result\":{\"type\":\"string\"},\"decision\":{\"type\":\"integ" ++
+    "er\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"kind\":{\"type" ++
+    "\":\"string\",\"enum\":[\"task\",\"report\",\"review\",\"fix\"]},\"text\":{\"type\":\"st" ++
+    "ring\",\"description\":\"entry body\"},\"verdict\":{\"type\":\"string\",\"enum\":[\"appr" ++
+    "ove\",\"changes\"],\"description\":\"required for review entries only\"},\"steps\":{\"ty" ++
+    "pe\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"object\",\"proper" ++
+    "ties\":{\"title\":{\"type\":\"string\"},\"who\":{\"type\":\"string\"},\"summary\":{\"typ" ++
+    "e\":\"string\"},\"design\":{\"type\":\"boolean\"},\"needs\":{\"type\":\"array\",\"items" ++
+    "\":{\"type\":\"integer\"}},\"uses\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}" ++
+    "},\"accept\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"skills\":{\"type\":" ++
+    "\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\"]}]}},\"plan\":{\"typ" ++
+    "e\":\"integer\",\"description\":\"its number (default: the current plan)\"},\"step\":{\"" ++
+    "type\":\"integer\",\"description\":\"1-based; append: default the next\"},\"accept\":{\"" ++
+    "type\":\"array\",\"items\":{\"type\":\"string\"}},\"checks\":{\"type\":\"array\",\"items" ++
+    "\":{\"type\":\"object\",\"required\":[\"n\",\"pass\"],\"properties\":{\"n\":{\"type\":\"" ++
+    "integer\",\"description\":\"criterion number, not text\"},\"pass\":{\"type\":\"boolean\"" ++
+    "},\"note\":{\"type\":\"string\"}}}},\"state\":{\"type\":\"string\",\"enum\":[\"todo\",\"" ++
+    "active\",\"done\",\"skipped\",\"blocked\"]},\"brief\":{\"type\":\"string\",\"description" ++
+    "\":\"at most 3 lines / 500 chars\"},\"who\":{\"type\":\"string\"},\"needs\":{\"type\":\"" ++
+    "array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"type\":\"array\",\"items\":{\"type" ++
+    "\":\"integer\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"descri" ++
+    "ption\":\"installed skill names (at most 4): loaded for the step's owner while it is act" ++
+    "ive\"},\"notes\":{\"type\":\"string\",\"description\":\"step: the step's notes\"},\"all" ++
+    "\":{\"type\":\"boolean\",\"description\":\"show step=N: every entry\"},\"after\":{\"type" ++
+    "\":\"integer\",\"description\":\"show step=N: entries after this id (next: N)\"}}}";
+
+const WORKER_DESCRIPTION =
+    "Delegate a finite task; start returns the id, the end comes as mail. In a git checkout w" ++
+    "ith a commit, start creates a managed worktree by default and copies configured worktree" ++
+    "-include paths. With of, the default is the caller's tree; worktree=false also uses the " ++
+    "caller's tree. The scheduler owns placement, status and cleanup tracking; use cleanup af" ++
+    "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
+    "rvisor acts on a run. wait: until its end or mail worth a turn (≤10 min); status: stat" ++
+    "e, cleanup, worktree, merge, last events; link: couple failures; cleanup: after the merg" ++
+    "e; model: switch model; activity: progress (no id: all yours), brief: task, steers, mail" ++
+    ", report.";
+
+const MSG_DESCRIPTION =
+    "to: worker id/name, supervisor or * (tree). progress: useful history only, no wake; do n" ++
+    "ot send routine progress or ACKs. send: next-request delivery; returns each id and state" ++
+    " (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymi" ++
+    "r finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent s" ++
+    "teers the next request, not cancellation. call: a blocking question; returns at once, th" ++
+    "e answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to" ++
+    " your supervisor when you cannot decide; text is your note. sent: your last messages and" ++
+    " their states (queued, delivered, answered, undeliverable); id: one.";
+
+const CLAIM_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"st" ++
+    "ring\",\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":\"array\",\"items\":{\"type" ++
+    "\":\"string\"}},\"priority\":{\"type\":\"integer\"}}}";
+
+const CONSULT_SCHEMA =
+    "{\"properties\":{\"context\":{\"description\":\"full: it starts from your context; defau" ++
+    "lt handoff\",\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"},\"handoff\":{\"descrip" ++
+    "tion\":\"what it needs: decisions, constraints, paths and lines, what you tried; a few t" ++
+    "housand tokens at most\",\"type\":\"string\"},\"model\":{\"description\":\"provider/id[:" ++
+    "thinking]; default: yours at thinking high\",\"type\":\"string\"},\"question\":{\"type\"" ++
+    ":\"string\"}},\"required\":[\"question\"],\"type\":\"object\"}";
+
+const DECISIONS_SCHEMA =
+    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\"" ++
+    ":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer" ++
+    "\",\"minimum\":0}}}";
 
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
@@ -324,7 +318,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "msg",
-        .description = "Send mail, a call or a reply.",
+        .description = MSG_DESCRIPTION,
         .schema_json = MSG_SCHEMA,
         .effect = .agents,
         .fields = &.{ "action", "id", "text", "timeout", "to", "urgent" },
@@ -342,7 +336,7 @@ pub const TOOLS = [_]Tool{
         .name = "consult",
         .description = "Ask a read-only consultant one question; its answer is this call's " ++
             "result. Blocks until it ends or you are stopped. No recursion.",
-        .schema_json = schema_of(Coordinator.ConsultArgs),
+        .schema_json = CONSULT_SCHEMA,
         .effect = .agents,
         .fields = &.{ "question", "handoff", "context", "model" },
         .strict = true,
@@ -360,7 +354,7 @@ pub const TOOLS = [_]Tool{
         .description = "Claim shared writes in this checkout (paths, folders ending /, globs). " ++
             "Busy claims notify when granted. Release when done; no paths releases all; " ++
             "run end releases claims.",
-        .schema_json = schema_of(ClaimArgs),
+        .schema_json = CLAIM_SCHEMA,
         .effect = .write,
         .fields = &.{ "action", "paths", "priority" },
         .strict = true,
@@ -369,14 +363,14 @@ pub const TOOLS = [_]Tool{
         .name = "decisions",
         .description = "Search prior user answers before asking again; may be stale. " ++
             "Page with id/offset.",
-        .schema_json = schema_of(DecisionsArgs),
+        .schema_json = DECISIONS_SCHEMA,
         .effect = .read,
         .fields = &.{ "query", "limit", "id", "offset" },
         .strict = true,
     },
     .{
         .name = "worker",
-        .description = "Start, inspect, wait for or manage a run.",
+        .description = WORKER_DESCRIPTION,
         .schema_json = WORKER_SCHEMA,
         .effect = .agents,
         .fields = &.{
@@ -480,11 +474,7 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
-    msg_fn: ?*const fn (
-        context: *anyopaque,
-        arena: Allocator,
-        args_json: []const u8,
-    ) Allocator.Error!Result = null,
+    msg_fn: ?MsgFn = null,
 
     worker_fn: ?*const fn (
         context: *anyopaque,
@@ -1537,12 +1527,54 @@ fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const 
                 .send, .call, .reply, .progress, .forward => {},
             }
             if (coordinator.control.msg_fn) |native| {
+                const to = input.object.get("to") orelse .null;
+                if (verb == .send and to == .array and coordinator.in_script) {
+                    return send_each(coordinator, arena, native, input, to.array.items);
+                }
                 return native(coordinator.control.context, arena, args_json);
             }
             return coordinator.refuse(arena, "msg: {t} is not available here", .{verb});
         }
     }
     return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+}
+
+const MsgFn = *const fn (
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!Result;
+
+/// msg send with `to` as an array of ids (a script's siblings()): one send per id, one
+/// `ID: RESULT` line each; it fails when any send failed.
+fn send_each(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    native: MsgFn,
+    input: std.json.Value,
+    ids: []const std.json.Value,
+) CallError!Result {
+    if (ids.len == 0) return .{ .text = "msg send: to is an empty list", .failed = true };
+    var one = input;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var failed = false;
+    for (ids, 0..) |id, index| {
+        if (index > 0) try text.writer.writeByte('\n');
+        if (id != .string) {
+            try text.writer.writeAll("?: msg send: to must list ids (strings)");
+            failed = true;
+            continue;
+        }
+        try one.object.put(arena, "to", id);
+        const line = try native(
+            coordinator.control.context,
+            arena,
+            try std.json.Stringify.valueAlloc(arena, one, .{}),
+        );
+        try text.writer.print("{s}: {s}", .{ id.string, line.text });
+        if (line.failed) failed = true;
+    }
+    return .{ .text = text.written(), .failed = failed };
 }
 
 /// Take only the caller's unread mail. An oracle can take only the questions it handles.
@@ -1759,8 +1791,11 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     }
     if (args.call) return text_result(arena, try arena.print(
         "Call #{d} sent to {s} ({s}). Keep working: the answer comes as mail. Only if you " ++
-            "cannot go on without it: wait_mail{{call={d}}}.",
-        .{ id, who_name(recipients[0]), state, id },
+            "cannot go on without it: {s}.",
+        .{ id, who_name(recipients[0]), state, if (coordinator.in_script)
+            try arena.print("wait_mail{{call={d}}}", .{id})
+        else
+            try arena.print("msg read id={d}", .{id}) },
     ));
     // "Sent to <names>:" comes first: the app reads the recipient from it.
     var names: std.Io.Writer.Allocating = .init(arena);
@@ -2133,6 +2168,7 @@ pub const CoordCatalog = struct {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
             coord.coordinator.stop = stop;
+            coord.coordinator.in_script = options.script;
             slot.result = if (stop.load(.acquire))
                 .{ .text = "interrupted", .failed = true }
             else

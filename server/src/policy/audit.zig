@@ -228,62 +228,58 @@ fn cut(text: []const u8) []const u8 {
     return text[0..@min(text.len, TEXT_BYTES_MAX)];
 }
 
-/// Key prefixes whose rest is a secret.
+/// The key characters after a prefix that make a key; a shorter run stays.
+const REDACT_KEY_MIN: u32 = 16;
+const BEARER = "Bearer ";
+/// Key prefixes whose rest is a secret. `Bearer ` needs no word start before it.
 const SECRET_PREFIXES = [_][]const u8{
-    "sk-",
-    "ghp_",
-    "gho_",
-    "ghs_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "AKIA",
-    "glpat-",
+    "sk-",    "sk_",  "ghp_", "gho_", "ghs_", "github_pat_", "xoxb-", "xoxp-", "AKIA", BEARER,
+    "glpat-", "AIza",
 };
 
-fn token_byte(byte: u8) bool {
-    return std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_' or byte == '.' or
-        byte == '/' or byte == '+' or byte == '=';
+fn key_byte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-';
 }
 
-/// `text` with the secret part of each key and each `Bearer` token replaced by `***`, cut to
-/// the buffer.
+/// `text` with each key and `Bearer` token replaced by `[redacted]` after its prefix, cut to
+/// the buffer. A key is a known prefix (at a word start, except `Bearer `) followed by
+/// `REDACT_KEY_MIN` or more key characters with a digit among them; a run without a digit
+/// (a long CSS class name) stays.
 pub fn redact(text: []const u8, buffer: *[TEXT_BYTES_MAX]u8) []const u8 {
     var w: std.Io.Writer = .fixed(buffer);
     var at: usize = 0;
+    var last: usize = 0;
     while (at < text.len) {
-        const keep = secret_head(text, at);
-        if (keep > 0) {
-            w.writeAll(text[at..][0..keep]) catch break;
-            w.writeAll("***") catch break;
-            at += keep;
-            while (at < text.len and token_byte(text[at])) at += 1;
+        const head = prefix_at(text, at);
+        if (head == 0) {
+            at += 1;
             continue;
         }
-        w.writeByte(text[at]) catch break;
-        at += 1;
+        var end = at + head;
+        var digit = false;
+        while (end < text.len and key_byte(text[end])) : (end += 1) {
+            if (std.ascii.isDigit(text[end])) digit = true;
+        }
+        if (end - at - head >= REDACT_KEY_MIN and digit) {
+            w.writeAll(text[last .. at + head]) catch return w.buffered();
+            w.writeAll("[redacted]") catch return w.buffered();
+            last = end;
+        }
+        at = end;
     }
+    w.writeAll(text[last..]) catch return w.buffered();
     return w.buffered();
 }
 
-/// The length of the visible head of a secret that starts at `at`, or 0: `Bearer ` or a key
-/// prefix at a word start, with token bytes after it.
-fn secret_head(text: []const u8, at: usize) usize {
-    if (at > 0) {
-        const before = text[at - 1];
-        if (std.ascii.isAlphanumeric(before) or before == '-' or before == '_') return 0;
-    }
-    const rest = text[at..];
+/// The length of the key prefix at `at`, or 0. Of two prefixes that match, the later one in
+/// `SECRET_PREFIXES` counts.
+fn prefix_at(text: []const u8, at: usize) usize {
+    const word_start = at == 0 or !key_byte(text[at - 1]);
     var head: usize = 0;
-    if (std.ascii.startsWithIgnoreCase(rest, "bearer ")) head = "bearer ".len else {
-        for (SECRET_PREFIXES) |prefix| {
-            if (std.mem.startsWith(u8, rest, prefix)) {
-                head = prefix.len;
-                break;
-            }
-        }
+    for (SECRET_PREFIXES) |prefix| {
+        if (!std.mem.startsWith(u8, text[at..], prefix)) continue;
+        if (word_start or std.mem.eql(u8, prefix, BEARER)) head = prefix.len;
     }
-    if (head == 0 or head >= rest.len or !token_byte(rest[head])) return 0;
     return head;
 }
 
@@ -307,7 +303,7 @@ test "policy_audit_rows: one row per refusal, redacted, with its answer" {
         .at_ms = 10,
         .call_id = "c1",
         .tool = "bash",
-        .action = "exec curl -H Authorization: Bearer abc.def-123 https://x",
+        .action = "exec curl -H Authorization: Bearer " ++ KEY_RUN ++ " https://x",
         .decision = .ask,
         .rule = "ask exec curl *",
         .layer = "global",
@@ -329,7 +325,7 @@ test "policy_audit_rows: one row per refusal, redacted, with its answer" {
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqualStrings(
-        "exec curl -H Authorization: Bearer *** https://x",
+        "exec curl -H Authorization: Bearer [redacted] https://x",
         statement.column_text(0),
     );
     try testing.expectEqualStrings("ask", statement.column_text(1));
@@ -349,14 +345,17 @@ test "policy_audit_chain_action: sandbox rows and key prefixes" {
         .at_ms = 1,
         .call_id = "c",
         .tool = "bash",
-        .action = "exec env OPENAI=sk-proj-XYZ make",
+        .action = "exec env OPENAI=sk" ++ "-" ++ KEY_RUN ++ " make",
         .decision = .sandbox_deny,
         .layer = "sandbox",
     });
     var statement = try db.prepare("SELECT action, decision FROM policy_event");
     defer statement.finalize();
     try testing.expect(try statement.step());
-    try testing.expectEqualStrings("exec env OPENAI=sk-*** make", statement.column_text(0));
+    try testing.expectEqualStrings(
+        "exec env OPENAI=sk" ++ "-[redacted] make",
+        statement.column_text(0),
+    );
     try testing.expectEqualStrings("sandbox_deny", statement.column_text(1));
 }
 
@@ -410,4 +409,38 @@ test "redact keeps plain text" {
         redact("exec git push origin task-sk-1", &buffer),
     );
     try testing.expectEqualStrings("bearer", redact("bearer", &buffer));
+}
+
+/// Key characters with a digit, longer than `REDACT_KEY_MIN`: built so the source holds no
+/// key shape.
+const KEY_RUN = "abcdefghijklmnop" ++ "1234";
+
+test "policy_audit_redact: a key and a Bearer token lose their secret; a name stays" {
+    var buffer: [TEXT_BYTES_MAX]u8 = undefined;
+    // The reference text keeps a key-prefixed name with no digit.
+    const css = "key [redacted] and Bearer [redacted] ok; sk" ++ "-some-long-css-class-name";
+    const kept = redact(css, &buffer);
+    try testing.expect(std.mem.find(u8, kept, "abcdefghijklmnop1234") == null);
+    try testing.expect(std.mem.find(u8, kept, "qrs9") == null);
+    try testing.expect(std.mem.find(u8, kept, "sk" ++ "-some-long-css-class-name") != null);
+    try testing.expectEqualStrings(css, kept);
+    // A key and a Bearer token with a digit lose their secret.
+    const secret = "key sk" ++ "-" ++ KEY_RUN ++ " and Bearer abcdefghqrs9tuvwxyz ok";
+    try testing.expectEqualStrings(
+        "key sk" ++ "-[redacted] and Bearer [redacted] ok",
+        redact(secret, &buffer),
+    );
+    // Fewer than 16 key characters, or no digit: kept.
+    try testing.expectEqualStrings("Bearer abc.def-123", redact("Bearer abc.def-123", &buffer));
+    try testing.expectEqualStrings(
+        "ghp" ++ "_abcdefghijklmnopqrst",
+        redact("ghp" ++ "_abcdefghijklmnopqrst", &buffer),
+    );
+    // A prefix inside a word is no key; `Bearer ` is one anywhere.
+    const inside = "xsk" ++ "-" ++ KEY_RUN;
+    try testing.expectEqualStrings(inside, redact(inside, &buffer));
+    try testing.expectEqualStrings(
+        "aBearer [redacted]",
+        redact("aBearer " ++ KEY_RUN, &buffer),
+    );
 }

@@ -580,6 +580,25 @@ fn expect_golden(role: Role, golden: []const u8) !void {
     try testing.expectEqualStrings(golden, out.written());
 }
 
+test "codemode_api_descriptions: the description and the head teach plain calls, no async" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // The form without the outcome pieces holds the whole call-order clause.
+    const plain = try description.build(arena, .{ .form = .main, .outcome = .empty });
+    try testing.expect(std.mem.find(u8, plain, "Call tools and helpers directly; independent " ++
+        "calls already run in parallel, and a value is awaited only when the code uses it.") != null);
+    for ([_][]const u8{ "async.NAME", "await(", "before awaiting" }) |word| {
+        try testing.expect(std.mem.find(u8, plain, word) == null);
+    }
+    try testing.expect(std.mem.find(u8, PROMPT_HEAD, "async") == null);
+    try testing.expect(std.mem.find(
+        u8,
+        PROMPT_HEAD,
+        "independent calls in one script already run in parallel",
+    ) != null);
+}
+
 test "agent prompt: the main system text equals the reference bytes" {
     try expect_golden(.main, @embedFile("testdata/system_main.txt"));
 }
