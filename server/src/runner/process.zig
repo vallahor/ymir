@@ -816,7 +816,7 @@ pub fn run(
     };
     defer grant_card.deinit();
     // A tool call on a hidden path asks the same way; a worker gets the note.
-    gate.secret_offer = grant_card.seam();
+    if (worker_run == null or coordinated) gate.secret_offer = grant_card.seam();
     if (worker_run == null or coordinated)
         session_tools.harness.sandbox_lines.grant = grant_card.hook();
     if (coordinated and worker_run != null) {
