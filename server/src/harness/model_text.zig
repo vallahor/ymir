@@ -630,18 +630,18 @@ test "harness model text: list_line reads the paths of find and ls text back" {
 }
 
 test "harness model text: split reads keep escape and UTF-8 state" {
-    const raw = "日\x1b[31m本\x1b]hide\nthis\x1b\\語\x1b(BA\r\n\xe2\x82!\xf0\x9f";
+    const input_bytes = "日\x1b[31m本\x1b]hide\nthis\x1b\\語\x1b(BA\r\n\xe2\x82!\xf0\x9f";
     const expected = "日本語A\n��!��";
-    for (0..raw.len + 1) |split| {
+    for (0..input_bytes.len + 1) |split| {
         var scan: CleanScanner = .{};
         var buffer: [expected.len]u8 = undefined;
         var writer: Writer = .fixed(&buffer);
-        for ([_][]const u8{ raw[0..split], raw[split..] }, [_]bool{ false, true }) |part, final| {
+        for ([_][]const u8{ input_bytes[0..split], input_bytes[split..] }, [_]bool{ false, true }) |part, final| {
             var input = part;
             while (scan.next(&input, final)) |cleaned| try writer.writeAll(cleaned);
         }
         try testing.expectEqualStrings(expected, writer.buffered());
-        try testing.expect(!scan.binary(raw.len));
+        try testing.expect(!scan.binary(input_bytes.len));
     }
 }
 
