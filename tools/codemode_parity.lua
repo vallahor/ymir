@@ -20,40 +20,8 @@
 -- Both texts are normalized as in server/src/runner/codemode_text_golden_test.zig: the repository folder becomes
 -- ROOT, a duration " DIGITS ms" becomes " N ms" and a word that holds "/ymir-out/" becomes SPILL. Prints per case
 -- `same`, `differs` with the first different byte and a window of each text, or `not run` with the reason; then the
--- counts per set. --out DIR keeps both texts of each case that is not the same. An exact approved pair
--- prints `expected` with the reason and does not fail the run. Exit 0 when every other case is the same,
--- 1 when one differs or did not run, 2 on a usage error.
-
--- 03 §7 excludes frozen prelude line numbers. Match only these error sites; the error
--- message, report, guide and error status must still match.
-local prelude_site = { ["vm/45"] = 1851, ["vm/50"] = 878, ["vm/51"] = 2326 }
-local function expected_difference(id, ref, zig, vm_text, guide)
-  local line = prelude_site[id]
-  if line and ref.is_error and zig.is_error then
-    local old = ('[script error]\n[string "ymir-prelude"]:%d: '):format(line)
-    local new = '[script error]\n[string "codemode"]:1: '
-    if ref.text:sub(1, #old) == old and new .. ref.text:sub(#old + 1) == zig.text then
-      return "03 §7: the error names the script line instead of a frozen prelude site"
-    end
-  end
-  if id == "vm/57" and ref.is_error and zig.is_error then
-    -- B4 deletes the internal runner lookup, not the failed step or its later statements.
-    local old = "summary: call 2 failed (line 14): bash; 1 ok; 9 not run\n" ..
-      "calls[1]{n,status,tool,arg:raw}:\n  1,ok,test_run,runners\n"
-    local new = "summary: call 1 failed (line 14): bash; 0 ok; 9 not run\n"
-    local i, j = ref.text:find(old, 1, true)
-    if i and ref.text:sub(1, i - 1) .. new .. ref.text:sub(j + 1) == zig.text then
-      return "B4: only the internal runner lookup and its call number differ"
-    end
-  end
-  if id ~= "vm/17" or ref.is_error or not zig.is_error then return nil end
-  local ref_text = "function\n[]\n" .. ("parallel requires a dense callback list\n"):rep(6) ..
-    "parallel callback must return a distinct live tool handle\n" ..
-    "cannot read a.txt: Not_Exist\nNearest folder that exists: .. It has: data/, docs/, src/."
-  if ref.text == ref_text .. guide and zig.text == vm_text .. guide then
-    return "B5: parallel is absent; the name check rejects the call before any effect"
-  end
-end
+-- counts per set. --out DIR keeps both texts of each case that is not the same. Exit 0 when all cases are the same,
+-- 1 when one differs or did not run, 2 on a usage error. The approved policy differences are not in this suite.
 
 local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [FILTER...]\n"
 
@@ -137,10 +105,8 @@ local function lines_of(file)
   for line in text:gmatch("[^\n]+") do out[#out + 1] = line end
   return out
 end
-local vm_text, guide
 for i, line in ipairs(lines_of(GOLDEN)) do
   local v = json.decode(line)
-  if v.name == "empty" then guide = v.text:match("^%(no output%)(\n.*)$") end
   if i == 1 then
     tree = v.tree
   elseif v.name == "find_limit" then
@@ -154,10 +120,8 @@ for i, line in ipairs(lines_of(GOLDEN)) do
 end
 for i, line in ipairs(lines_of(VM_GOLDEN)) do
   local row = json.decode(line)
-  if i == 17 then vm_text = row.text end
   add("vm", ("%02d"):format(i), row.code)
 end
-assert(vm_text and guide, "missing case 17 or the empty-result guide")
 -- The bench chunks: `{ name = "N", code = [[...]] }`; a newline right after `[[` is not part of the string.
 for name, code in assert(fs.read(BENCH)):gmatch('{ name = "([%w_]+)", code = %[%[\n?(.-)%]%] }') do
   add("bench", name, code)
@@ -797,26 +761,22 @@ end
 -- Without an explicit replacement, require the complete live reference row, including errors.
 local function case_43_rows()
   local rows = {}
-  local function row(name, first, last, expected, source)
-    rows[#rows + 1] = {name=name, first=first, last=last, expected=expected,
-      source=source or ("live reference R%d-%d"):format(first, last)}
+  local function row(name, first, last)
+    rows[#rows + 1] = {name=name, first=first, last=last,
+      source=("live reference R%d-%d"):format(first, last)}
   end
   row("o1",1,2); row("o2",3,4); row("o3",5,5); row("o4",6,6)
   row("r1",7,8); row("r2",9,10); row("r3",11,11); row("r4",12,12)
   for i = 1, 7 do row("s" .. i, 12 + i, 12 + i) end
   row("g1",20,25); row("g2",26,26); row("g3",27,27)
-  row("g4",28,32,nil,"live reference R28-32, with the B9:373 rename note before the value")
-  rows[#rows].note = "(took bse as base)"
+  row("g4",28,32)
   row("g5",33,33); row("g6",34,34); row("g7",35,40)
   row("d1",41,41); row("d2",42,42); row("q1",43,44); row("q2",45,46)
-  -- B9 supplies the validation rule. The helper field lists and their order are witnessed
-  -- independently by R47 and R61 and by the argument diagnostic at R66, respectively.
-  row("q3",47,49,"q3 false string search: unknown field zz; fields: query, q, text, in, limit, k, n",
-    "B9:375-379; search fields R47")
+  row("q3",47,49)
   row("q4",50,50); row("q5",51,53); row("q6",54,54)
   for i = 1, 5 do row("l" .. i, 54 + i, 54 + i) end
   row("l6",60,60)
-  row("l7",61,62,"l7 true string (took abuot as about)\nno lesson about x", "B9:367-374; B6:341-343")
+  row("l7",61,62)
   row("w1",63,63); row("w2",64,64)
   row("w3",65,65)
   row("w4",66,66); row("w5",67,67)
@@ -862,24 +822,10 @@ local function compare_rows(id, ref, zig)
   local ok = not ref.is_error and not zig.is_error
   print(("%s %s is_error: reference=%s candidate=%s expected=false"):format(
     ok and "pass" or "FAIL", id, tostring(ref.is_error), tostring(zig.is_error)))
-  local r = 1
   for i, test in ipairs(spec) do
-    -- A recorded expected text gets the same machine values as the two arms' texts.
-    local expected = test.expected and machine_values(test.expected)
-    local aligned = true
-    if test.last >= test.first then
-      local from = reference[r]
-      aligned = from and from.first == test.first and from.last == test.last
-      if not expected and aligned then
-        expected = from.text
-        if test.note then
-          local prefix = test.name .. " true string "
-          aligned = expected:sub(1, #prefix) == prefix
-          expected = prefix .. test.note .. "\n" .. expected:sub(#prefix + 1)
-        end
-      end
-      r = r + 1
-    end
+    local from = reference[i]
+    local aligned = from and from.first == test.first and from.last == test.last
+    local expected = aligned and from.text
     local actual = candidate[i] and candidate[i].text
     local pass = aligned and expected ~= nil and actual == expected
     print(("%s %s %s: %s"):format(pass and "pass" or "FAIL", id, test.name, test.source))
@@ -892,9 +838,9 @@ local function compare_rows(id, ref, zig)
       end
     end
   end
-  if r ~= #reference + 1 or #candidate ~= #spec then
+  if #reference ~= #spec or #candidate ~= #spec then
     print(("FAIL %s coverage: reference %d/%d rows; candidate %d/%d rows"):format(
-      id, r - 1, #reference, #candidate, #spec))
+      id, #reference, #spec, #candidate, #spec))
     ok = false
   end
   return ok
@@ -927,18 +873,12 @@ for index, case in ipairs(cases) do
     if got.zig then keep(case, "zig", got.zig.text) end
   else
     local at = first_difference(got.ref.text, got.zig.text)
-    local reason = expected_difference(id, got.ref, got.zig, vm_text, guide)
-    if id == "vm/42" or id == "vm/43" then
-      if compare_rows(id, got.ref, got.zig) then
-        count.expected = count.expected + 1
-        print("passed   " .. id .. ": every provider assertion")
-      else
-        count.differs = count.differs + 1
-        bad = bad + 1
-      end
-      keep(case, "ref", got.ref.text)
-      keep(case, "zig", got.zig.text)
-    elseif #got.ref.failed + #got.zig.failed > 0 then
+    local rows_ok = true
+    if id == "vm/42" or id == "vm/43" then rows_ok = compare_rows(id, got.ref, got.zig) end
+    if case.kind == "cost" then
+      print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
+    end
+    if #got.ref.failed + #got.zig.failed > 0 then
       count.differs = count.differs + 1
       bad = bad + 1
       print(("differs  %s: a state assertion failed%s"):format(id, at and (", first text difference at byte " .. at) or ""))
@@ -947,19 +887,9 @@ for index, case in ipairs(cases) do
       end
       keep(case, "ref", got.ref.text)
       keep(case, "zig", got.zig.text)
-    elseif case.kind == "cost" then
-      count.expected = count.expected + 1
-      print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
-      keep(case, "ref", got.ref.text)
-      keep(case, "zig", got.zig.text)
-    elseif not at and got.ref.is_error == got.zig.is_error then
+    elseif rows_ok and not at and got.ref.is_error == got.zig.is_error then
       count.same = count.same + 1
       print("same     " .. id)
-    elseif reason then
-      count.expected = count.expected + 1
-      print(("expected %s: %s"):format(id, reason))
-      keep(case, "ref", got.ref.text)
-      keep(case, "zig", got.zig.text)
     else
       count.differs = count.differs + 1
       bad = bad + 1
