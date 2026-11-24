@@ -799,6 +799,9 @@ fn result_error(
     const object = parsed orelse return "unavailable: read " ++
         "did not return structured source (path may have changed or recovered); source not " ++
         "supplied";
+    // A read that recovered a missing path read another file than the one named.
+    if (object.get("recovery") != null) return "unavailable: read recovered a missing path " ++
+        "to another file; source not supplied";
     for ([_][]const u8{ "missing", "ambiguous", "more" }) |key| {
         if (array_of(object, key).len > 0) return try std.fmt.allocPrint(
             arena,
@@ -890,6 +893,7 @@ fn locations(
     const object = parsed orelse return &.{};
     if (array_of(object, "missing").len > 0 or array_of(object, "ambiguous").len > 0)
         return &.{};
+    if (object.get("recovery") != null) return &.{};
     const all = try std.mem.concat(arena, Value, &.{
         array_of(object, "items"),
         array_of(object, "more"),
@@ -1242,7 +1246,8 @@ test "agent mention: an inline mention gets each body once as literal source" {
     const prompt = "Read @a.zig:first@";
     const expected = try fixture.print("{s}{s}{{\"mention\":\"@a.zig:first@\"," ++
         "\"status\":\"resolved\",\"source\":{{\"items\":[{{\"path\":\"a.zig\",\"name\":" ++
-        "\"first\",\"kind\":\"function\",\"first\":1,\"last\":3,\"depth\":0}}]}}," ++
+        "\"first\",\"kind\":\"function\",\"first\":1,\"last\":3,\"line\":1,\"signature\":" ++
+        "\"fn first() u32\",\"label\":\"fn first\",\"depth\":0}}]}}," ++
         "\"source_bytes\":{d}}}\n{s}", .{ prompt, HEADER, literal.len, literal });
     try testing.expectEqualStrings(expected, try fixture.expand_text(prompt));
     const prompts = [_][]const u8{

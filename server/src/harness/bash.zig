@@ -34,7 +34,9 @@ const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
 /// The bash tool's text when the machine has no bash (Windows without Git Bash).
 pub const NO_BASH = "no bash on this machine; use tools.pwsh";
 const KILL_REASON = "the call asked to kill the job";
-pub const Presentation = enum { direct, script };
+/// `user`: a user's shell line (`command/exec`). The item keeps the output as the command
+/// wrote it: absolute paths, the direct cut, and the trailer only when it failed.
+pub const Presentation = enum { direct, script, user };
 
 const INHERITED_SANDBOX_NOTICE =
     "ymir: no OS sandbox here (already inside a sandbox (its rules apply)): " ++
@@ -676,7 +678,7 @@ fn command_end(
     var details_facts = facts;
     if (facts.code != 0 and both_shown.ptr != both.ptr)
         details_facts.errors = try bash_known.error_lines(arena, both);
-    const plain = presentation == .script and !facts.failed();
+    const plain = presentation != .direct and !facts.failed();
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     writer.writeAll(shown.text) catch return error.OutOfMemory;
@@ -981,7 +983,7 @@ pub fn user_end(
             limit,
             false,
             base,
-            .direct,
+            .user,
             &.{},
             null,
             "",
