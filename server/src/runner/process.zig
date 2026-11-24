@@ -7270,6 +7270,8 @@ fn run_policy_call(
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
     try env.put("YMIR_PROVIDER_FAKE_URL", provider.url(&url_buffer));
+    // Direct-call cases must reach policy dispatch, not the codemode-only guard.
+    if (!std.mem.eql(u8, call.name, "codemode")) try env.put("YMIR_TOOLS", "all");
 
     var models: Models = .init(gpa, io, system_clock.clock(), &env, false, .{
         .descriptor = undefined,
