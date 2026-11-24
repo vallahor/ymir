@@ -70,6 +70,7 @@ pub const dispatch = command.dispatch;
 pub const box_begin = element.box_begin;
 pub const box_end = element.box_end;
 pub const label = element.label;
+pub const styled_label = @import("styled_label.zig");
 pub const button = element.button;
 pub const row_begin = component.row_begin;
 pub const row_end = component.row_end;
@@ -290,6 +291,7 @@ test {
     _ = @import("message_test.zig");
     _ = @import("bubble_test.zig");
     _ = @import("text_view_test.zig");
+    _ = @import("styled_label_test.zig");
     _ = @import("marker_test.zig");
     _ = @import("message_scroller_test.zig");
     _ = @import("attachment_test.zig");
