@@ -405,10 +405,12 @@ local function machine_values(text)
   return text:sub(1, first - 1) .. "PROCESS ROWS" .. text:sub(stop + 1)
 end
 
--- The run's own values out, as the golden test does: each form of the repository folder becomes ROOT, a duration
--- " N ms", a spill path (from the space before "/ymir-out/" to the next space or newline) SPILL.
-local function normal(text, roots)
+-- The run's own values out, as the golden test does: each form of the repository folder becomes ROOT, each form of
+-- the private HOME (a language server error names its checks.json) HOME, a duration " N ms", a spill path (from the
+-- space before "/ymir-out/" to the next space or newline) SPILL.
+local function normal(text, roots, homes)
   for _, r in ipairs(roots) do text = replace_plain(text, r, "ROOT") end
+  for _, h in ipairs(homes or {}) do text = replace_plain(text, h, "HOME") end
   text = text:gsub(" %d+ ms", " N ms")
   -- A table's address and the random nonce of a notice differ on each run.
   text = text:gsub("table: 0x%x+", "table: ADDR")
@@ -836,7 +838,9 @@ local function run_arm(bin, case, dir)
       parts[#parts + 1] = texts[k]
       if #codes > 1 then parts[#parts + 1] = "\n" end
     end
-    local text = normal(table.concat(parts), { repo, (repo:gsub("^" .. real_base:gsub("%p", "%%%0"), base)) })
+    local private = "^" .. real_base:gsub("%p", "%%%0")
+    local text = normal(table.concat(parts), { repo, (repo:gsub(private, base)) },
+      { home, (home:gsub(private, base)) })
     -- The state assertions of the case on this arm: each one that fails is a line.
     local failed = {}
     for _, w in ipairs(case.want or {}) do
