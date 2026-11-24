@@ -362,6 +362,7 @@ pub const TextWidth = enum { label, advance };
 pub const InkAnchor = union(enum) {
     none,
     input: Id,
+    input_mask: Id,
     adjacent_text: struct {
         id: Id,
         line_height: f32,
