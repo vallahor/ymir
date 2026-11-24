@@ -124,11 +124,13 @@ pub const Method = enum {
     @"settings/write",
     @"settings/schema",
     @"vcs/diff",
+    @"fs/read",
     @"x-ymir/files/find",
     @"x-ymir/symbols/find",
     @"x-ymir/plugin/command",
     @"x-ymir/grammars/status",
     @"x-ymir/grammars/install",
+    @"x-ymir/usage",
     @"x-ymir/providers/list",
     @"x-ymir/providers/key",
     @"x-ymir/providers/signin",
@@ -366,6 +368,13 @@ pub const SubscribeResult = struct {
 
 pub const SessionParams = struct {
     session: []const u8,
+};
+
+pub const ModelListParams = struct {
+    session: []const u8,
+    /// With no session, the project whose catalog the composer opens.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
 };
 
 pub const PolicyLogParams = struct {
@@ -696,6 +705,9 @@ pub const GrammarsInstalledData = struct {
 /// The values of `keys` (all when empty); `scope` reads only that layer.
 pub const SettingsReadParams = struct {
     session: []const u8,
+    /// With no session, the project whose launch settings the composer shows.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
     scope: ?SettingLayer = null,
     keys: []const []const u8 = &.{},
 };
@@ -707,6 +719,9 @@ pub const SettingsReadResult = struct {
 /// `values` (an object of keys) or `key` and `value`.
 pub const SettingsWriteParams = struct {
     session: []const u8,
+    /// With no session, the project whose launch settings change.
+    project: ?[]const u8 = null,
+    root: ?[]const u8 = null,
     scope: WriteScope,
     key: ?[]const u8 = null,
     value: ?Value = null,
@@ -742,6 +757,18 @@ pub const VcsDiffParams = struct {
 
 pub const VcsDiffResult = struct { diff: []const u8 };
 
+pub const FsReadParams = struct {
+    session: []const u8,
+    path: []const u8,
+    range: ?struct { offset: i64, length: i64 } = null,
+};
+
+pub const FsReadResult = struct {
+    text: ?[]const u8 = null,
+    base64: ?[]const u8 = null,
+    size: i64,
+};
+
 pub const PluginCommandParams = struct {
     session: []const u8,
     plugin: []const u8,
@@ -763,11 +790,11 @@ pub fn Params(comptime method: Method) type {
         .@"session/stats",
         .@"session/read",
         .@"commands/list",
-        .@"model/list",
         .@"workers/list",
         .@"workers/cancel",
         .@"settings/schema",
         => SessionParams,
+        .@"model/list" => ModelListParams,
         .@"turn/start" => TurnStartParams,
         .@"turn/interrupt" => TurnInterruptParams,
         .@"queue/list" => SessionParams,
@@ -780,12 +807,13 @@ pub fn Params(comptime method: Method) type {
         .@"settings/read" => SettingsReadParams,
         .@"settings/write" => SettingsWriteParams,
         .@"vcs/diff" => VcsDiffParams,
+        .@"fs/read" => FsReadParams,
         .@"x-ymir/files/find" => FilesFindParams,
         .@"x-ymir/symbols/find" => SymbolsFindParams,
         .@"x-ymir/plugin/command" => PluginCommandParams,
         .@"x-ymir/grammars/status" => SessionParams,
         .@"x-ymir/grammars/install" => GrammarsInstallParams,
-        .@"x-ymir/providers/list" => SessionParams,
+        .@"x-ymir/usage", .@"x-ymir/providers/list" => SessionParams,
         .@"x-ymir/providers/key" => ProviderKeyParams,
         .@"x-ymir/providers/signin" => ProviderSigninParams,
     };
@@ -816,6 +844,7 @@ pub fn Result(comptime method: Method) type {
         .@"settings/write" => SettingsWriteResult,
         .@"settings/schema" => SettingsSchemaResult,
         .@"vcs/diff" => VcsDiffResult,
+        .@"fs/read" => FsReadResult,
         .@"x-ymir/files/find" => FilesFindResult,
         .@"x-ymir/symbols/find" => SymbolsFindResult,
         .@"x-ymir/plugin/command" => PluginCommandResult,
@@ -823,6 +852,7 @@ pub fn Result(comptime method: Method) type {
         .@"x-ymir/grammars/install" => GrammarsInstallResult,
         .@"x-ymir/providers/list", .@"x-ymir/providers/key" => ProvidersResult,
         .@"x-ymir/providers/signin" => ProviderSigninResult,
+        .@"x-ymir/usage" => struct { value: Value },
     };
 }
 

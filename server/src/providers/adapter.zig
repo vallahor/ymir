@@ -334,7 +334,7 @@ test "adapter: the Claude subscription speaks as Claude Code; Anthropic does not
     const arena = arena_state.allocator();
     const request: Request = .{ .model = "claude-opus-4-7" };
     var buffer: [HEADERS_MAX]Header = undefined;
-    const subscription = descriptor_mod.find("claude-subscription").?;
+    const subscription = &descriptor_mod.test_claude_subscription;
     const all = try headers(arena, &buffer, &request, subscription, .{ .secret = "tok" });
     const expected = [_][2][]const u8{
         .{ "authorization", "Bearer tok" },

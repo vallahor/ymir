@@ -368,9 +368,7 @@ function builders.fixture_sessions(fx)
     { "user", "a middle prompt", "title", "The titled middle" })
 end
 
--- The server's model lists, read from its sources so that the fixture shows the real catalogs:
--- Claude Code's models (runner/claude.zig MODELS) and the Claude subscription's
--- (providers/descriptor.zig CATALOG).
+-- Claude Code aliases come from the runner. Subscription rows stand in for a live catalog.
 local REPO = path.dir(path.dir(arg[0]))
 
 local function source_of(relative)
@@ -393,15 +391,12 @@ local function claude_code_models()
 end
 
 local function subscription_models()
-  local text = source_of("server/src/providers/descriptor.zig")
-  local models = {}
-  local listed = 'listed%("claude%-subscription", "([^"]+)", "([^"]+)", ([%d_]+)%)'
-  for id, name, window in text:gmatch(listed) do
-    models[#models + 1] = { provider = "claude-subscription", id = id, name = name,
-      context_window = math.tointeger(tonumber((window:gsub("_", "")))) }
+  local text = source_of("ui/gui/testdata/headless/claude_subscription_data/catalog.json")
+  local rows = json.decode(text)
+  if type(rows) ~= "table" or #rows == 0 or #rows > 32 then
+    die("invalid subscription catalog fixture")
   end
-  if #models == 0 then die("no claude-subscription models in descriptor.zig CATALOG") end
-  return models
+  return rows
 end
 
 -- A cold Claude Code launch session (`--backends`, ui/gui/headless_run.zig Backends): it lists
@@ -584,12 +579,12 @@ local USES = {
   mention_nav = { "mention_nav" },
   large_paste = { "paste_replace", "text_edit_basics" },
   fixture_sessions = { "fixture_sessions" },
-  claude_subscription = { "claude_subscription_models" },
+  claude_subscription = { "claude_subscription_models", "claude_subscription_kept" },
   themes_custom = { "themes_custom" },
   theme_accent = { "wave1_text_btns" },
   themes_diff = { "themes_diff" },
   themes_matrix = { "themes_matrix" },
-  files_tree = { "files_chip", "files_tree", "files_view", "wave1_files_btns" },
+  files_tree = { "files_chip", "files_inset", "files_tree", "files_view", "wave1_files_btns" },
   pull_requests = { "pr_list", "pr_list_keys" },
 }
 

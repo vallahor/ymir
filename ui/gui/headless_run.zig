@@ -24,6 +24,8 @@ const agent = gui.headless_agent;
 const Renderer = gui.window.Renderer;
 const App = ymir_app.App;
 const link = ymir_app.link;
+const ProviderUsage = ymir_app.ProviderUsage;
+const usage_wire = ymir_client.provider_usage;
 const card_file = ymir_app.card;
 const toasts = ymir_app.toasts;
 const rich_export = @import("rich_export.zig");
@@ -526,11 +528,25 @@ const Runner = struct {
     /// `--backends`: the launch session's agent backends; null: none.
     backends: ?std.json.Parsed(Backends) = null,
     project_patch: ?[]const u8 = null,
+    files_host: ?struct { client: *Client, session: []const u8 } = null,
     backend: Backend = .claude_code_cold,
+    usage_host: ?UsageHost = null,
+
+    const UsageHost = struct {
+        clock: ProviderUsage.Clock,
+        client: Client,
+        peer: std.Io.net.Stream,
+
+        fn deinit(host: *UsageHost, io: std.Io) void {
+            host.peer.close(io);
+            host.client.deinit();
+        }
+    };
 
     fn deinit(runner: *Runner) void {
         runner.terminals.deinit(runner.gpa);
         if (runner.backends) |*parsed| parsed.deinit();
+        if (runner.usage_host) |*host| host.deinit(runner.io);
         if (runner.project_patch) |bytes| runner.gpa.free(bytes);
         const slice = runner.scripted.slice();
         for (slice.items(.translator), slice.items(.lines)) |*translator, *lines| {
@@ -887,6 +903,105 @@ const Runner = struct {
         try runner.setting_update(runner.launch.?, .session, "model", name);
     }
 
+    fn start_usage(runner: *Runner, unix_ms: i64, methods: []const u8) !void {
+        if (runner.real != null) return runner.fail("usage-host requires a scripted host");
+        if (runner.app.current() == null) try runner.new_session();
+        if (runner.usage_host) |*previous| previous.deinit(runner.io);
+        runner.usage_host = null;
+        const io = runner.io;
+        var listener = try std.Io.net.IpAddress.listen(&.{ .ip4 = .loopback(0) }, io, .{});
+        defer listener.deinit(io);
+        var client = try Client.init(runner.gpa, io, .{ .timeout_ms = 500 });
+        errdefer client.deinit();
+        // The listener is already bound on loopback and its queue is empty.
+        client.stream = try listener.socket.address.connect(io, .{ .mode = .stream });
+        const peer = try listener.accept(io);
+        errdefer peer.close(io);
+        var writer = peer.writer(io, &.{});
+        try writer.interface.print(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocol_version\":1," ++
+                "\"server_info\":{{\"name\":\"script\",\"version\":\"1\"}}," ++
+                "\"client\":{{\"id\":\"script\",\"level\":\"drive\"}}," ++
+                "\"capabilities\":{{\"methods\":{s}}}}}}}\n",
+            .{methods},
+        );
+        try writer.interface.flush();
+        _ = try client.handshake(runner.scratch());
+        runner.app.status.usage.connected(client.serves(usage_wire.METHOD));
+        runner.usage_host = .{
+            .clock = .{ .elapsed_ms = 0, .unix_ms = unix_ms },
+            .client = client,
+            .peer = peer,
+        };
+    }
+
+    fn reply_usage(runner: *Runner, relative: []const u8) !void {
+        if (runner.usage_host == null) return runner.fail("usage-reply requires a scripted host");
+        const host = &runner.usage_host.?;
+        const before = host.client.provider_usage.id orelse
+            return runner.fail("usage-reply has no pending request");
+        const folder = std.fs.path.dirname(runner.options.script) orelse ".";
+        const path = try std.fs.path.resolve(runner.scratch(), &.{ folder, relative });
+        const data = try std.Io.Dir.cwd().readFileAlloc(
+            runner.io,
+            path,
+            runner.scratch(),
+            .limited(usage_wire.REPLY_BYTES_MAX),
+        );
+        // The fixture is pretty-printed JSON. Put exactly one reply on the wire.
+        const line = try runner.scratch().alloc(u8, data.len + 1);
+        var used: u32 = 0;
+        for (data) |byte| {
+            if (byte == '\n' or byte == '\r') continue;
+            line[used] = byte;
+            used += 1;
+        }
+        line[used] = '\n';
+        var writer = host.peer.writer(runner.io, &.{});
+        try writer.interface.writeAll(line[0 .. used + 1]);
+        try writer.interface.flush();
+        for (0..headless.SETTLE_MS / SETTLE_POLL_MS + 1) |_| {
+            try runner.settle();
+            if (host.client.provider_usage.id != before) return;
+            try runner.sleep(SETTLE_POLL_MS);
+        }
+        return runner.fail("usage-reply did not match the pending request");
+    }
+
+    fn expect_usage_meter(runner: *Runner, used: u8, tick: u8) !void {
+        const id = runner.ctx.find_tag("usage_meter") orelse
+            return runner.fail("no usage meter");
+        const box = runner.ctx.box_of(id) orelse return runner.fail("no usage meter box");
+        var image = try runner.screen.inner.capture(runner.gpa);
+        defer image.deinit(runner.gpa);
+        const d = runner.density;
+        const x0: u32 = @intFromFloat(@round(@max(0, box.x * d)));
+        const y: u32 = @intFromFloat(@round(@max(0, box.center().y * d)));
+        const width: u32 = @intFromFloat(@round(box.width * d));
+        if (y >= image.height or width == 0 or x0 + width > image.width)
+            return runner.fail("usage meter is outside the image");
+        const red = rgb_of(runner.ctx.rgba_of(.danger));
+        const pace = rgb_of(runner.ctx.rgba_of(.strong));
+        var right: ?u32 = null;
+        var marker: ?u32 = null;
+        for (0..width) |index| {
+            const x: u32 = @intCast(index);
+            const rgb = image.pixel(x0 + x, y)[0..3];
+            if (std.mem.eql(u8, rgb, &red)) right = x + 1;
+            if (std.mem.eql(u8, rgb, &pace)) marker = x;
+        }
+        const used_x = right orelse return runner.fail("no red fill in the usage meter");
+        const tick_x = marker orelse return runner.fail("no pace tick in the usage meter");
+        // Allow raster rounding at the rounded fill edge and the one-device-pixel tick.
+        if (@abs(@as(i64, used_x) * 100 - @as(i64, width) * used) > 200 or
+            @abs(@as(i64, tick_x) * 100 - @as(i64, width) * tick) > 200)
+            return runner.fail("usage fill or pace tick has the wrong position");
+    }
+
+    fn rgb_of(color: ymui.clay.Color) [3]u8 {
+        return .{ @intFromFloat(color.r), @intFromFloat(color.g), @intFromFloat(color.b) };
+    }
+
     // Frames.
 
     /// One frame, then what it asked. True: the app wants another frame.
@@ -897,6 +1012,16 @@ const Runner = struct {
             const arena = runner.arena_state.allocator();
             runner.app.toasts.live_ms = runner.screen.now_ms();
             host_changed = try link.read_host(runner.app, real.client, arena, real.project);
+            const clock = ProviderUsage.Clock.read(runner.io);
+            if (try link.update_usage(runner.app, real.client, arena, real.project, clock))
+                host_changed = true;
+        } else if (runner.usage_host) |*host| {
+            _ = try host.client.poll_message(runner.scratch());
+            host_changed = try runner.app.status.usage.update(
+                &host.client,
+                runner.app.current(),
+                host.clock,
+            );
         }
         // Paste reads the script's clipboard, as the window reads the system's.
         runner.ctx.clipboard = .{ .memory = runner.screen.clipboard.items };
@@ -914,6 +1039,9 @@ const Runner = struct {
             runner.io,
             runner.options.environ_map.get("HOME"),
         )) runner.ctx.refresh(@src());
+        if (runner.app.status.usage.take_web_url()) |url| {
+            try runner.out.print("{s}\n", .{url});
+        }
         // As the window does after drawing: save the rich block the frame asked for, and log
         // the toast text, which names the file.
         const export_request = runner.app.view.take_rich_export();
@@ -935,7 +1063,7 @@ const Runner = struct {
         }
         const image_opened = @import("composer_image.zig").open(runner.app, &runner.screen.inner);
         if (runner.app.files.take_reveal()) |relative| {
-            const path = @import("files_local.zig").reveal_path(
+            const path = @import("file_reveal.zig").reveal_path(
                 runner.io,
                 runner.arena_state.allocator(),
                 runner.project_root,
@@ -946,12 +1074,6 @@ const Runner = struct {
             };
             if (path) |file| try runner.out.print("reveal {s}\n", .{file});
         }
-        const files_changed = @import("files_local.zig").perform(
-            runner.app,
-            runner.io,
-            runner.arena_state.allocator(),
-            runner.project_root,
-        );
         const storage_changed = @import("state_store").Persistence
             .refresh_storage(runner.io, runner.app, runner.state_dir);
         // Browser requests are never dispatched by the offscreen runner.
@@ -974,7 +1096,7 @@ const Runner = struct {
             },
         );
         const busy = host_changed or frame.refresh != null or runner.app.intent != .none or
-            export_request != null or image_opened or files_changed or storage_changed or
+            export_request != null or image_opened or storage_changed or
             github_changed or terminal_changed;
         try runner.perform();
         return busy;
@@ -1151,6 +1273,7 @@ const Runner = struct {
             .load_diff,
             .find_files,
             .list_paths,
+            .read_path,
             .find_symbols,
             .grammars_status,
             .grammars_install,
@@ -1315,7 +1438,14 @@ const Runner = struct {
                 if (asked.move) try runner.move_native();
             },
             .palette_load => try runner.fill_palette(),
-            .list_paths => app.files.result = .{ .failed = .unavailable },
+            .list_paths => if (runner.files_host) |host| {
+                try link.list_paths(app, host.client, arena, host.session);
+            } else {
+                app.files.result = .{ .failed = .unavailable };
+            },
+            .read_path => if (runner.files_host) |host| {
+                try link.read_path(app, host.client, arena, host.session);
+            } else app.files.missing(),
             .find_files => {
                 app.mention.asked = true;
                 try app.mention.set_paths(runner.gpa, app.mention.query(), &.{});
@@ -1589,6 +1719,7 @@ const Runner = struct {
             for (commands.skills) |*skill| skill.on = session.skill_loaded(list, skill.name);
         }
         const context = runner.app.palette.schema.context;
+        runner.app.status.set_model_catalog(models.models);
         try runner.app.palette.fill(runner.gpa, .{
             .commands = commands.commands,
             .skills = commands.skills,
@@ -2225,8 +2356,18 @@ const Runner = struct {
             .clip => try runner.out.print("{s}\n", .{runner.screen.clipboard.items}),
             .advance => |ms| {
                 runner.screen.skew_ms += ms;
+                if (runner.usage_host) |*host| {
+                    host.clock.unix_ms += ms;
+                    host.clock.elapsed_ms += ms;
+                }
                 try runner.settle();
             },
+            .usage_host => |host| {
+                try runner.start_usage(host.unix_ms, runner.text(host.methods));
+                try runner.settle();
+            },
+            .usage_reply => |span| try runner.reply_usage(runner.text(span)),
+            .expect_usage_meter => |meter| try runner.expect_usage_meter(meter.used, meter.tick),
             .fake_model => |model| try runner.fake_model(model.provider, model.model),
             .drop => |range| {
                 const spans = runner.script.spans.items[range.start..][0..range.len];
@@ -2402,7 +2543,6 @@ pub fn run(
     defer ctx.destroy(gpa);
     var app: App = .init(gpa);
     app.composer.image_io = io;
-    app.files.backend = .local;
     app.view.chat_rich_blocks = options.display.chat_rich_blocks;
     app.view.rich_export_enabled = true;
     defer app.deinit();
@@ -2418,6 +2558,7 @@ pub fn run(
     const project_root = path_buffer[0..project_len];
     app.pulls.project = true;
     app.terminals.available = @import("TerminalRuntime.zig").supported;
+    app.set_project_root(project_root);
     if (!options.real) {
         if (options.fixture) |path| try load_gui_state(io, &persistence, path);
     }
@@ -2455,6 +2596,7 @@ pub fn run(
     var client_live = false;
     defer if (client_live) client.deinit();
     var project_buffer: [PROJECT_ID_BYTES_MAX]u8 = undefined;
+    var files_session: [ymir_client.client.SESSION_ID_BYTES_MAX]u8 = undefined;
     if (options.fixture) |path| {
         if (options.real) {
             try err_out.print("FAIL {s}: a fixture is for the scripted link\n", .{options.script});
@@ -2471,7 +2613,9 @@ pub fn run(
             else => |other| return other,
         };
     }
-    if (options.real) {
+    const fixture_files = options.fixture != null and
+        options.environ_map.get("YMIR_HEADLESS_FILES") != null;
+    if (options.real or fixture_files) {
         const environ_map = options.environ_map;
         client = try .init(gpa, io, .{ .name = "ymir" });
         client_live = true;
@@ -2492,8 +2636,17 @@ pub fn run(
             try err_out.flush();
             return 1;
         };
-        runner.real = .{ .client = &client, .project = project };
-        try link.load_sessions(&app, &client, arena, project);
+        if (options.real) {
+            runner.real = .{ .client = &client, .project = project };
+            try link.load_sessions(&app, &client, arena, project);
+        } else {
+            // The fixture's chat is scripted, but its project files use a private host.
+            const created = try client.call(arena, .@"session/create", .{ .project = project.id });
+            const id = created.session.id;
+            if (id.len > files_session.len) return error.NoSpaceLeft;
+            @memcpy(files_session[0..id.len], id);
+            runner.files_host = .{ .client = &client, .session = files_session[0..id.len] };
+        }
     }
     if (options.startup.requested(&app)) |id| {
         if (runner.real) |real| {
@@ -2511,6 +2664,16 @@ pub fn run(
             const index = try runner.scripted_add(SESSION_PREFIX ++ "1", false);
             runner.launch = index;
             try runner.open_session(index, .created);
+        }
+    }
+    if (app.current() == null) {
+        if (runner.real) |real| {
+            try link.load_project_draft(
+                &app,
+                real.client,
+                runner.arena_state.allocator(),
+                real.project,
+            );
         }
     }
     try runner.settle();

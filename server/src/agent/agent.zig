@@ -264,6 +264,7 @@ pub const ModelRoute = struct {
     model: []const u8,
     thinking: ?thinking_module.Level = null,
     login: ?Login = null,
+    provider: ?provider_hook.Link = null,
 };
 
 pub const ModelPick = struct {
@@ -276,6 +277,8 @@ pub const ModelControl = struct {
     context: *anyopaque,
     read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
 };
+
+const provider_hook = @import("../plugin/provider_hook.zig");
 
 pub const Config = struct {
     model_control: ?ModelControl = null,
@@ -1814,7 +1817,10 @@ fn request_of(
 fn options(native: *const Native, mode: transport.Mode) transport.Options {
     var out = native.config.transport;
     out.mode = mode;
-    if (native.active_route != null) out.base_url = null;
+    if (native.active_route) |route| {
+        out.base_url = null;
+        out.provider = route.provider;
+    }
     return out;
 }
 
@@ -1871,6 +1877,8 @@ fn call_with_login(
     var call_options = native.options(mode);
     const login = native.login_now() orelse
         return native.call_once(sent, collect, native.config.credential, call_options);
+    var retained: transport.HookRequest = .{ .arena = collect.arena };
+    if (call_options.provider != null) call_options.hook_request = &retained;
     const link: transport.Link = .{
         .client = &native.client,
         .detached = &native.detached,
@@ -1890,7 +1898,7 @@ fn call_with_login(
     const first = try native.call_once(sent, collect, credential, call_options);
     if (call_options.renewal == .spent) return first;
     const end = first.end orelse return first;
-    if (end.class != .auth or native.stopped()) return first;
+    if (end.class != .auth or first.first_frame_ns != 0 or native.stopped()) return first;
     if (!collect.retryable()) return first;
     if (login.renew(link, credential, &buffers[1], note)) |fresh| credential = fresh;
     // A refusal comes before any frame: the next attempt starts clean.
@@ -2017,8 +2025,26 @@ fn request_answer(
         return .ended;
     }
     var failure: ?[]const u8 = collect.failure;
+    var mapped_blocks: ?[]types.Block = null;
     if (outcome) |result| {
         if (result.failed and failure == null) failure = "the provider call failed";
+        if (failure == null) if (native.options(.normal).provider) |link| {
+            if (try collect.answer() == .batch) {
+                const blocks = try collect.blocks(arena);
+                if (provider_hook.response(link, arena, blocks, sent.tools)) {
+                    mapped_blocks = blocks;
+                    var index: usize = 0;
+                    for (blocks) |block| {
+                        if (block != .tool_call) continue;
+                        collect.calls[index].name = block.tool_call.name;
+                        index += 1;
+                    }
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ProviderHookRefused => failure = "the provider response hook refused",
+                }
+            }
+        };
     } else |err| {
         failure = try arena.print("the provider call failed: {t}", .{err});
     }
@@ -2061,7 +2087,7 @@ fn request_answer(
             if (next.progress) try native.history.append_text(.assistant, collect.text.items);
         },
         .batch => {
-            const blocks = try collect.blocks(arena);
+            const blocks = mapped_blocks orelse try collect.blocks(arena);
             if (blocks.len > 0) {
                 try native.history.append(.{ .role = .assistant, .blocks = blocks });
                 appended_answer = true;

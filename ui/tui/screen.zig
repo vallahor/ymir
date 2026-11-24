@@ -2,6 +2,7 @@
 const std = @import("std");
 const markdown = @import("ymir_app").markdown;
 const timeline = @import("ymir_client").timeline;
+const ProviderUsage = @import("ymir_app").ProviderUsage;
 const App = @import("app.zig");
 const cells = @import("cells.zig");
 const tty = @import("tty.zig");
@@ -349,6 +350,49 @@ fn layout_settings(lines: *Lines, app: *const App, setting: App.Setting, height:
     }
 }
 
+const UsageError = std.mem.Allocator.Error || Writer.Error;
+
+fn layout_usage(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
+    var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
+    try usage_line(lines, usage.title(&buffer), .bold);
+    try usage_line(lines, "Esc: close", .dim);
+    if (usage.age(&buffer)) |text| try usage_line(lines, text, .dim);
+    if (usage.notice()) |text| try usage_line(lines, text, .dim);
+    if (usage.website()) |url| try usage_line(lines, url, .normal);
+    if (usage.snapshot) |*snapshot| {
+        for (snapshot.rows()) |*row| {
+            try usage_line(lines, ProviderUsage.row_title(row), .bold);
+            try usage_line(lines, ProviderUsage.detail(row, &buffer), .normal);
+            if (usage.pace(row)) |text| try usage_line(lines, text, .dim);
+            if (usage.reset(row, &buffer)) |text| try usage_line(lines, text, .dim);
+        }
+    }
+}
+
+fn usage_line(lines: *Lines, text: []const u8, style: Style) UsageError!void {
+    try lines.put(text, style, true);
+    try lines.newline();
+}
+
+fn usage_footer(lines: *Lines, usage: *const ProviderUsage) UsageError!void {
+    var buffer: [ProviderUsage.TEXT_BYTES_MAX]u8 = undefined;
+    if (usage.snapshot) |*snapshot| {
+        if (snapshot.count > 0) {
+            const line = usage.compact(&snapshot.rows()[0], &buffer);
+            const style: Style = if (snapshot.state == .stale) .dim else .normal;
+            if (line.label.len != 0) {
+                try lines.put(line.label, style, false);
+                try lines.put(" ", style, false);
+            }
+            try lines.put(line.value, style, false);
+            try lines.put(" | ", .dim, false);
+        }
+    }
+    const hint = if (usage.website() != null) "F3: ChatGPT usage" else "F3: usage";
+    try lines.put(hint, .dim, false);
+    try lines.newline();
+}
+
 fn footer(lines: *Lines, app: *const App) !void {
     var context_buffer: [32]u8 = undefined;
     var cost_buffer: [32]u8 = undefined;
@@ -428,10 +472,14 @@ pub fn draw(
     var prompt = Lines.init(arena, width, method);
     var status = Lines.init(arena, width, method);
     try footer(&status, app);
+    const usage_available = app.status.usage.available();
+    if (usage_available) try usage_footer(&status, &app.status.usage);
     const cursor = try layout_prompt(&prompt, &app.editor);
-    const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, height - 1));
+    const status_rows: u16 = if (usage_available and height > 2) 2 else 1;
+    const text_rows = height - status_rows;
+    const prompt_rows: u16 = @intCast(@min(prompt.lines.items.len, PROMPT_ROWS_MAX, text_rows));
     const prompt_start = @min(cursor.y -| (prompt_rows -| 1), prompt.lines.items.len - prompt_rows);
-    const chat_rows = height - 1 - prompt_rows;
+    const chat_rows = text_rows - prompt_rows;
     app.page_rows = @max(1, chat_rows);
 
     try terminal.write(SYNC_START);
@@ -439,14 +487,19 @@ pub fn draw(
         screen.session_serial = app.session_serial;
         screen.exported = null;
     }
-    if (app.setting) |setting| {
-        try layout_settings(&chat, app, setting, height - 1);
+    if (app.status.usage.shown) {
+        chat.width = width;
+        try layout_usage(&chat, &app.status.usage);
+        try terminal.write(CLEAR);
+        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
+    } else if (app.setting) |setting| {
+        try layout_settings(&chat, app, setting, text_rows);
         if (app.notice().len > 0) {
             try chat.put(app.notice(), .dim, false);
             try chat.newline();
         }
         try terminal.write(CLEAR);
-        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, height - 1), 0);
+        try draw_lines(terminal, &chat, 0, @min(chat.lines.items.len, text_rows), 0);
     } else {
         const stable_end = try layout_chat(&chat, app);
         const count = chat.lines.items.len;
@@ -458,8 +511,8 @@ pub fn draw(
         try draw_lines(terminal, &chat, end -| chat_rows, end, 0);
         try draw_lines(terminal, &prompt, prompt_start, prompt_start + prompt_rows, chat_rows);
     }
-    try draw_lines(terminal, &status, 0, 1, height - 1);
-    if (app.setting == null and prompt_rows > 0) {
+    try draw_lines(terminal, &status, 0, status_rows, text_rows);
+    if (app.setting == null and !app.status.usage.shown and prompt_rows > 0) {
         try at(terminal, @intCast(chat_rows + cursor.y - prompt_start), cursor.x);
         try terminal.write("\x1b[?25h");
     }
