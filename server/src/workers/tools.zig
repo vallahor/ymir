@@ -53,6 +53,9 @@ workers_thinking: std.atomic.Value(RouteThinking) = .init(.unset),
 reviewer_route: []const u8 = "",
 /// The stop flag of the current call: a blocking tool ends when it is set.
 stop: ?*const std.atomic.Value(bool) = null,
+/// The current call comes from a codemode script: its texts name the script's helpers, and
+/// msg send takes an array `to`.
+in_script: bool = false,
 /// The caller's policy in force, which a worker's chain takes its denies and asks from.
 /// Null: the caller has no policy gate here, and only its own chain (`caller.policy`) counts.
 policy: ?policy_layers.ChainSource = null,
@@ -229,6 +232,27 @@ const PLAN_SCHEMA =
     "ntry\"},\"after\":{\"type\":\"integer\",\"description\":\"show step=N: entries after" ++
     " this id (next: N)\"}}}";
 
+const WORKER_DESCRIPTION =
+    "Delegate a finite task; start returns the id, the end comes as mail. In a git checkout w" ++
+    "ith a commit, start creates a managed worktree by default and copies configured worktree" ++
+    "-include paths. With of, the default is the caller's tree; worktree=false also uses the " ++
+    "caller's tree. The scheduler owns placement, status and cleanup tracking; use cleanup af" ++
+    "ter integration instead of manual worktree lifecycle management. Only the parent or supe" ++
+    "rvisor acts on a run. wait: until its end or mail worth a turn (≤10 min); status: stat" ++
+    "e, cleanup, worktree, merge, last events; link: couple failures; cleanup: after the merg" ++
+    "e; model: switch model; activity: progress (no id: all yours), brief: task, steers, mail" ++
+    ", report.";
+
+const MSG_DESCRIPTION =
+    "to: worker id/name, supervisor or * (tree). progress: useful history only, no wake; do n" ++
+    "ot send routine progress or ACKs. send: next-request delivery; returns each id and state" ++
+    " (queued, or undeliverable when the recipient ended); prefix concrete findings with [ymi" ++
+    "r finding] and relayed user decisions with [ymir decision] to interrupt a wait. urgent s" ++
+    "teers the next request, not cancellation. call: a blocking question; returns at once, th" ++
+    "e answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to" ++
+    " your supervisor when you cannot decide; text is your note. sent: your last messages and" ++
+    " their states (queued, delivered, answered, undeliverable); id: one.";
+
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
 /// before the call (codemode/tool_fields.zig).
@@ -280,7 +304,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "msg",
-        .description = "Send mail, a call or a reply.",
+        .description = MSG_DESCRIPTION,
         .schema_json = MSG_SCHEMA,
         .effect = .agents,
         .fields = &.{ "action", "id", "text", "timeout", "to", "urgent" },
@@ -333,7 +357,7 @@ pub const TOOLS = [_]Tool{
     },
     .{
         .name = "worker",
-        .description = "Start, inspect, wait for or manage a run.",
+        .description = WORKER_DESCRIPTION,
         .schema_json = WORKER_SCHEMA,
         .effect = .agents,
         .fields = &.{
@@ -462,11 +486,7 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
-    msg_fn: ?*const fn (
-        context: *anyopaque,
-        arena: Allocator,
-        args_json: []const u8,
-    ) Allocator.Error!Result = null,
+    msg_fn: ?MsgFn = null,
 
     worker_fn: ?*const fn (
         context: *anyopaque,
@@ -1580,12 +1600,54 @@ fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const 
                 .send, .call, .reply, .progress, .forward => {},
             }
             if (coordinator.control.msg_fn) |native| {
+                const to = input.object.get("to") orelse .null;
+                if (verb == .send and to == .array and coordinator.in_script) {
+                    return send_each(coordinator, arena, native, input, to.array.items);
+                }
                 return native(coordinator.control.context, arena, args_json);
             }
             return coordinator.refuse(arena, "msg: {t} is not available here", .{verb});
         }
     }
     return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+}
+
+const MsgFn = *const fn (
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!Result;
+
+/// msg send with `to` as an array of ids (a script's siblings()): one send per id, one
+/// `ID: RESULT` line each; it fails when any send failed.
+fn send_each(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    native: MsgFn,
+    input: std.json.Value,
+    ids: []const std.json.Value,
+) CallError!Result {
+    if (ids.len == 0) return .{ .text = "msg send: to is an empty list", .failed = true };
+    var one = input;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var failed = false;
+    for (ids, 0..) |id, index| {
+        if (index > 0) try text.writer.writeByte('\n');
+        if (id != .string) {
+            try text.writer.writeAll("?: msg send: to must list ids (strings)");
+            failed = true;
+            continue;
+        }
+        try one.object.put(arena, "to", id);
+        const line = try native(
+            coordinator.control.context,
+            arena,
+            try std.json.Stringify.valueAlloc(arena, one, .{}),
+        );
+        try text.writer.print("{s}: {s}", .{ id.string, line.text });
+        if (line.failed) failed = true;
+    }
+    return .{ .text = text.written(), .failed = failed };
 }
 
 /// Take only the caller's unread mail. An oracle can take only the questions it handles.
@@ -1802,8 +1864,11 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     }
     if (args.call) return text_result(arena, try arena.print(
         "Call #{d} sent to {s} ({s}). Keep working: the answer comes as mail. Only if you " ++
-            "cannot go on without it: wait_mail{{call={d}}}.",
-        .{ id, who_name(recipients[0]), state, id },
+            "cannot go on without it: {s}.",
+        .{ id, who_name(recipients[0]), state, if (coordinator.in_script)
+            try arena.print("wait_mail{{call={d}}}", .{id})
+        else
+            try arena.print("msg read id={d}", .{id}) },
     ));
     // "Sent to <names>:" comes first: the app reads the recipient from it.
     var names: std.Io.Writer.Allocating = .init(arena);
@@ -2187,6 +2252,7 @@ pub const CoordCatalog = struct {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
             coord.coordinator.stop = stop;
+            coord.coordinator.in_script = options.script;
             slot.result = if (stop.load(.acquire))
                 .{ .text = "interrupted", .failed = true }
             else

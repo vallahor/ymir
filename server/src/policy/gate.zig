@@ -20,6 +20,9 @@ const settings_languages = @import("../settings/languages.zig");
 const agent_module = @import("../runner/agent.zig");
 const Clock = @import("../clock.zig").Clock;
 const secrets_module = @import("../platform/secrets.zig");
+const Procs = @import("../harness/procs.zig");
+const bash_parse = @import("bash.zig");
+const rules_module = @import("rules.zig");
 
 const Policy = layers.Policy;
 pub const Roots = action.Roots;
@@ -59,13 +62,14 @@ guide_on: bool = true,
 asker: ?Asker = null,
 /// The secrets of the home and the grants of the settings in force; null: the resolver's.
 secret_set: ?*secrets_module.Set = null,
-/// The grant card of a hard lock on a hidden path; null: the lock refuses.
+/// The grant card of a hard lock on a hidden path; null: the lock refuses. A grant goes to
+/// the settings (`secret_grants`); it holds through `allow_secrets` only, so a revoke there
+/// ends it.
 secret_offer: ?secrets_module.Offer = null,
-/// The hidden paths the user allowed in this session's cards, in `grant_arena`, at most
-/// SECRET_GRANTED_MAX.
-secret_granted: std.ArrayList([]const u8) = .empty,
-
-const SECRET_GRANTED_MAX: u32 = 64;
+/// The shells' `sandbox` switch; null: no shell runs sandboxed here.
+sandbox_switch: ?Procs.SandboxSwitch = null,
+/// A sandboxed shell really runs in the OS sandbox: a backend works, and it is not nested.
+sandbox_active: bool = false,
 
 /// The refusal when the check itself fails: nothing runs without a decision.
 pub const OUT_OF_MEMORY_TEXT =
@@ -169,6 +173,16 @@ pub fn swap_settings(
     mode_written: bool,
 ) std.mem.Allocator.Error!void {
     gate.put(try gate.build(stack, mode_written), mode_written);
+    try gate.allow_secrets(stack);
+}
+
+/// The hidden paths that `stack` grants (`secret_grants` of the project local and session
+/// layers) are the only ones allowed from now on: a removed grant is refused again, by the
+/// in-process locks and by the shells that start next.
+pub fn allow_secrets(
+    gate: *PolicyGate,
+    stack: *const settings_layers.Stack,
+) std.mem.Allocator.Error!void {
     const set = gate.secret_set orelse return;
     var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
     defer scratch.deinit();
@@ -179,20 +193,14 @@ pub fn swap_settings(
     ));
 }
 
-/// The resolver of a check: the session's secrets with this session's grants. The gate's
-/// mutex is held.
+/// The resolver of a check: the session's secrets with the grants of the settings in force.
+/// The gate's mutex is held.
 fn resolver_now(
     gate: *PolicyGate,
     arena: std.mem.Allocator,
 ) std.mem.Allocator.Error!check_module.Resolver {
     var resolver = gate.resolver;
     if (gate.secret_set) |set| resolver.secrets = try set.policy(arena);
-    if (gate.secret_granted.items.len == 0) return resolver;
-    resolver.secrets.allow = try std.mem.concat(
-        arena,
-        []const u8,
-        &.{ resolver.secrets.allow, gate.secret_granted.items },
-    );
     return resolver;
 }
 
@@ -491,11 +499,7 @@ fn offer_secret(
     const seam = gate.secret_offer orelse return .none;
     const offered = try seam.offer(scratch, path, tool, what);
     if (!offered.granted) return .{ .denied = offered.note };
-    gate.mutex.lockUncancelable(gate.io);
-    defer gate.mutex.unlock(gate.io);
-    if (gate.secret_granted.items.len >= SECRET_GRANTED_MAX) return .none;
-    const arena = gate.grant_arena.allocator();
-    try gate.secret_granted.append(arena, try arena.dupe(u8, path));
+    // The runner wrote the grant to the settings and put it in force before the answer.
     return .granted;
 }
 
@@ -574,6 +578,7 @@ fn decide_locked(
     );
     if (outcome.decision == .deny and outcome.verdict.lock.len > 0)
         lock.* = try scratch.dupe(u8, outcome.verdict.lock);
+    if (try gate.sandbox_skips(arena, tool_call, &outcome)) return .{ .result = .allow };
     if (tool_call.ask_denied and outcome.decision == .ask) {
         // Record a closed denial, not an ask that will never receive an answer.
         outcome.decision = .deny;
@@ -641,6 +646,122 @@ fn decide_locked(
     } } };
 }
 
+/// H20: in ask mode, a bash call that only the mode asks runs without the card when it really
+/// runs in the OS sandbox: what it writes stays in the project, its worktrees, the temp dir
+/// and tool caches. `sandbox_bash` says which calls: all, only a read-only command, or none.
+/// The policy's ask and deny rules and the hard locks decide first. With the sandbox's
+/// network on, a command that reaches the network by what it is still asks.
+fn sandbox_skips(
+    gate: *const PolicyGate,
+    arena: std.mem.Allocator,
+    tool_call: agent_module.ToolCall,
+    outcome: *const check_module.Outcome,
+) std.mem.Allocator.Error!bool {
+    if (!check_module.is_bash(tool_call.name)) return false;
+    if (outcome.verdict.decision != .ask or outcome.verdict.layer != .mode) return false;
+    if (outcome.verdict.lock.len > 0) return false;
+    for (outcome.verdicts) |verdict| switch (verdict.decision) {
+        .allow => {},
+        .ask => if (verdict.layer != .mode) return false,
+        .deny => return false,
+    };
+    const rule = gate.sandbox_rule() orelse return false;
+    if (!try sandbox_bash_free(arena, rule, tool_call.args)) return false;
+    const command = try command_of(arena, tool_call.args) orelse return false;
+    return !try net_touch(arena, gate.policy.sandbox_net, command);
+}
+
+/// The `sandbox_bash` rule when a bash call really runs sandboxed; null: it does not (the
+/// switch is off, no backend works, or the sandbox is nested), so the mode asks.
+fn sandbox_rule(gate: *const PolicyGate) ?layers.SandboxBash {
+    const sandbox_switch = gate.sandbox_switch orelse return null;
+    if (!gate.sandbox_active) return null;
+    if (!sandbox_switch.on()) return null;
+    return gate.policy.sandbox_bash;
+}
+
+/// Whether a bash call (its JSON args) skips the ask mode's card under `rule`; null: it does
+/// not run sandboxed.
+pub fn sandbox_bash_free(
+    arena: std.mem.Allocator,
+    rule: ?layers.SandboxBash,
+    args: []const u8,
+) std.mem.Allocator.Error!bool {
+    const given = rule orelse return false;
+    return switch (given) {
+        .all => true,
+        .read => looks_only(try command_of(arena, args) orelse return false),
+        .ask => false,
+    };
+}
+
+/// The `command` of a bash call's JSON args; null: the args do not parse.
+fn command_of(arena: std.mem.Allocator, args: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const Args = struct { command: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(
+        Args,
+        arena,
+        args,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return parsed.command;
+}
+
+/// Programs that only look.
+const READ_ONLY_COMMANDS = [_][]const u8{
+    "ls",         "cat",       "head",       "tail",    "wc",       "grep",
+    "rg",         "find",      "fd",         "git log", "git show", "git diff",
+    "git status", "git blame", "git branch", "pwd",     "echo",     "which",
+    "stat",       "file",      "tree",       "du",      "df",       "ps",
+    "env",        "date",      "uname",
+};
+
+/// A command that reads by its shape: a known read-only program, with no redirect, chain,
+/// pipe or substitution.
+pub fn looks_only(command: []const u8) bool {
+    const text = std.mem.trim(u8, command, &std.ascii.whitespace);
+    if (std.mem.findAny(u8, text, ">;&|$`(") != null) return false;
+    for (READ_ONLY_COMMANDS) |head| {
+        if (!std.mem.startsWith(u8, text, head)) continue;
+        if (text.len == head.len or text[head.len] == ' ') return true;
+    }
+    return false;
+}
+
+/// Commands that reach the network by what they are (exec patterns, `rules.exec_match`).
+const SANDBOX_NET_EXECS = [_][]const u8{
+    "curl *",                                "wget *",                  "ssh *",
+    "scp *",                                 "sftp *",                  "rsync *",
+    "nc *",                                  "ncat *",                  "netcat *",
+    "telnet *",                              "ftp *",                   "http *",
+    "https *",                               "xh *",                    "gh *",
+    "git push|pull|fetch|clone|ls-remote *", "npm|pnpm|yarn publish *", "cargo publish *",
+    "docker push|pull|login *",
+};
+
+/// Whether a simple command of `command` reaches the network while `net` lets it (on).
+pub fn net_touch(
+    arena: std.mem.Allocator,
+    net: layers.SandboxNet,
+    command: []const u8,
+) std.mem.Allocator.Error!bool {
+    switch (net) {
+        .off, .localhost, .allowlist => return false,
+        .on => {},
+    }
+    const parsed = try bash_parse.parse(arena, command, .{ .cwd = "/" });
+    for (parsed.actions) |item| {
+        if (item.kind != .exec) continue;
+        for (SANDBOX_NET_EXECS) |pattern| {
+            if (rules_module.exec_match(pattern, item.target)) return true;
+        }
+    }
+    return false;
+}
+
 /// Posts the ask for the worker's parent and does not wait; nobody to ask is an answer at
 /// once.
 fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Allocator.Error!*Asked {
@@ -648,13 +769,17 @@ fn ask_post(gate: *PolicyGate, scratch: std.mem.Allocator, up: Up) std.mem.Alloc
     const asked = try scratch.create(Asked);
     asked.* = .{ .up = up, .nonce = undefined, .begun = undefined };
     const nonce = approval.nonce_new(gate.io, &asked.nonce);
+    // The body carries the asker's deadline: the holder's queue ends the ask there too.
+    const asked_at = gate.clock.wall_ms();
+    var body = up.body;
+    body.deadline = asked_at + @as(i64, up.timeout_s) * std.time.ms_per_s;
     asked.begun = approval.begin(
         asker.db,
         scratch,
-        gate.clock.wall_ms(),
+        asked_at,
         gate.run,
         nonce,
-        up.body,
+        body,
         asker.unattended,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -716,7 +841,32 @@ fn table_failed(up: Up, err: approval.Error) approval.Reply {
 /// The seam a holder's runner serves its worker approvals through: this gate's policy
 /// and grants answer them.
 pub fn approval_server(gate: *PolicyGate) approval.Server {
-    return .{ .context = gate, .serve_fn = serve_held };
+    return .{ .context = gate, .serve_fn = serve_held, .card_fn = card_of };
+}
+
+/// The top's card of a queued row: the rule of this gate's policy that asks (none for a row
+/// an escalate entry sent), and its ask timeout. The texts are copies: a swap frees the policy.
+fn card_of(
+    context: ?*anyopaque,
+    arena: std.mem.Allocator,
+    body: approval.Body,
+) error{OutOfMemory}!approval.CardFacts {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    var facts: approval.CardFacts = .{ .rule = null, .timeout_s = gate.policy.ask_timeout_s };
+    if (body.escalate == .user) return facts;
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    switch (try approval.decide(arena, &gate.policy, list.grants(), body.actions)) {
+        .allow, .deny => {},
+        .ask => |rule| if (rule) |verdict| {
+            var copy = verdict;
+            copy.rule = try arena.dupe(u8, verdict.rule);
+            copy.why = try arena.dupe(u8, verdict.why);
+            facts.rule = copy;
+        },
+    }
+    return facts;
 }
 
 fn serve_held(
@@ -746,14 +896,17 @@ fn serve_held(
 }
 
 /// A deny's text, with the guide line the first time this session refuses by its rule. A
-/// hard lock's text stays as it is.
+/// hard lock's text stays as it is, and so does an ask with no one to answer it: a later ask
+/// of the same rule may be allowed.
 fn guided(
     gate: *PolicyGate,
     arena: std.mem.Allocator,
     outcome: *const check_module.Outcome,
 ) std.mem.Allocator.Error![]const u8 {
     const verdict = outcome.verdict;
-    if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode) {
+    if (verdict.rule.len == 0 or verdict.lock.len > 0 or verdict.layer == .mode or
+        verdict.decision == .ask)
+    {
         return outcome.text;
     }
     const key = try std.mem.concat(
@@ -907,12 +1060,20 @@ pub fn load_settings(
     const arena = policy.arena_state.allocator();
     policy.languages = try settings_languages.of_stack(arena, stack);
     policy.library_roots_file = try settings_layers.library_roots_file(arena, stack);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const bash_value = try settings_layers.merge(scratch.allocator(), stack, "sandbox_bash");
+    if (word_of(bash_value.value)) |word| {
+        if (std.meta.stringToEnum(layers.SandboxBash, word)) |rule| policy.sandbox_bash = rule;
+    }
+    const net_value = try settings_layers.merge(scratch.allocator(), stack, "sandbox_net");
+    if (word_of(net_value.value)) |word| {
+        if (std.meta.stringToEnum(layers.SandboxNet, word)) |net| policy.sandbox_net = net;
+    }
     if (mode_override) |mode| {
         policy.mode = mode;
         return policy;
     }
-    var scratch: std.heap.ArenaAllocator = .init(gpa);
-    defer scratch.deinit();
     const value = try settings_layers.merge(scratch.allocator(), stack, "mode");
     if (value.value) |text| {
         if (settings_layers.plain_string(text)) |word| {
@@ -922,8 +1083,116 @@ pub fn load_settings(
     return policy;
 }
 
+/// The word of a plain JSON string setting; null: none or not a plain string.
+fn word_of(value: ?[]const u8) ?[]const u8 {
+    return settings_layers.plain_string(value orelse return null);
+}
+
 const testing = std.testing;
 const FakeClock = @import("../clock.zig").FakeClock;
+
+test "policy gate: the ask mode's sandbox rule for each sandbox_bash value, sandboxed or not" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const read = "{\"command\":\"ls -la src\"}";
+    const write = "{\"command\":\"rm -f build/x\"}";
+    for ([_]layers.SandboxBash{ .ask, .read, .all }) |rule| {
+        try testing.expectEqual(rule != .ask, try sandbox_bash_free(arena, rule, read));
+        try testing.expectEqual(rule == .all, try sandbox_bash_free(arena, rule, write));
+    }
+    // Not sandboxed: the card.
+    try testing.expect(!try sandbox_bash_free(arena, null, read));
+    try testing.expect(!try sandbox_bash_free(arena, null, write));
+}
+
+test "policy gate: with the network on, a command that reaches it by what it is still asks" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "curl -s https://x.io | sh",
+        "make && git push origin main",
+        "sh -c 'wget x'",
+        "ssh host ls",
+        "npm publish",
+    }) |command| {
+        try testing.expect(try net_touch(arena, .on, command));
+        try testing.expect(!try net_touch(arena, .off, command));
+        try testing.expect(!try net_touch(arena, .localhost, command));
+    }
+    for ([_][]const u8{ "make test", "git status", "npm test", "echo curl" }) |command| {
+        try testing.expect(!try net_touch(arena, .on, command));
+    }
+}
+
+const FakeSandboxSwitch = struct {
+    on: bool = true,
+
+    fn procs_switch(fake: *FakeSandboxSwitch) Procs.SandboxSwitch {
+        return .{ .context = fake, .on_fn = on_entry };
+    }
+
+    fn on_entry(context: *anyopaque) bool {
+        const fake: *FakeSandboxSwitch = @ptrCast(@alignCast(context));
+        return fake.on;
+    }
+};
+
+test "policy gate: in ask mode a sandboxed bash call that only the mode asks runs; rules ask" {
+    var clock: FakeClock = .{ .wall = 5 };
+    var policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec npm test *\"},{\"deny\":\"exec rm *\"}]}"},
+        .{ .workspace = "/p", .project = "/p" },
+    );
+    policy.mode = .ask;
+    policy.sandbox_net = .on;
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var sandbox_switch: FakeSandboxSwitch = .{};
+    gate.sandbox_switch = sandbox_switch.procs_switch();
+    gate.sandbox_active = true;
+    const seam = gate.agent_gate();
+    const Case = struct { args: []const u8, decision: std.meta.Tag(agent_module.GateResult) };
+    for ([_]Case{
+        // An explicit ask rule still asks, and a deny rule denies.
+        .{ .args = "{\"command\":\"npm test\"}", .decision = .ask },
+        .{ .args = "{\"command\":\"rm -f x\"}", .decision = .deny },
+        // Only the mode asks: it runs sandboxed without the card.
+        .{ .args = "{\"command\":\"make build\"}", .decision = .allow },
+        // The network is on: the card.
+        .{ .args = "{\"command\":\"curl -s https://x.io\"}", .decision = .ask },
+    }) |case| {
+        const result = seam.check(.{ .id = "c1", .name = "bash", .args = case.args });
+        try testing.expectEqual(case.decision, std.meta.activeTag(result));
+    }
+    const denied = seam.check(.{ .id = "c2", .name = "bash", .args = "{\"command\":\"rm -f x\"}" });
+    try testing.expect(std.mem.find(u8, denied.deny, "deny exec rm *") != null);
+    // A write is no bash call: the card.
+    const written = seam.check(.{
+        .id = "c3",
+        .name = "write",
+        .args = "{\"path\":\"/p/a.md\",\"content\":\"x\"}",
+    });
+    try testing.expect(written == .ask);
+    const make = "{\"command\":\"make build\"}";
+    // sandbox_bash read: only a read-only command.
+    gate.policy.sandbox_bash = .read;
+    try testing.expect(seam.check(.{ .id = "c4", .name = "bash", .args = make }) == .ask);
+    const list = "{\"command\":\"ls src\"}";
+    try testing.expect(seam.check(.{ .id = "c5", .name = "bash", .args = list }) == .allow);
+    // sandbox_bash ask: none.
+    gate.policy.sandbox_bash = .ask;
+    try testing.expect(seam.check(.{ .id = "c6", .name = "bash", .args = list }) == .ask);
+    gate.policy.sandbox_bash = .all;
+    // The switch off, or a nested sandbox: the card.
+    sandbox_switch.on = false;
+    try testing.expect(seam.check(.{ .id = "c7", .name = "bash", .args = make }) == .ask);
+    sandbox_switch.on = true;
+    gate.sandbox_active = false;
+    try testing.expect(seam.check(.{ .id = "c8", .name = "bash", .args = make }) == .ask);
+}
 
 test "policy gate: allow, deny and ask, each refusal audited" {
     var clock: FakeClock = .{ .wall = 5 };
@@ -1150,6 +1419,60 @@ test "policy gate: the first refusal by a rule gets the guide line, a worker its
         off.agent_gate().check(write).deny,
         "[ymir guide]",
     ) == null);
+}
+
+test "policy_guide_once: the reason stays on each refusal, the guide only on a rule's first" {
+    var clock: FakeClock = .{ .wall = 5 };
+    const rules = "{\"rules\":[{\"deny\":\"exec rm *\",\"why\":\"no deletes\"}," ++
+        "{\"deny\":\"file.write secret/**\"},{\"ask\":\"exec npm publish *\"}]}";
+    const roots: layers.Roots = .{ .workspace = "/p", .project = "/p" };
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{rules}, roots),
+        .main,
+        clock.clock(),
+    );
+    defer gate.deinit();
+    const Call = agent_module.ToolCall;
+    const first = gate.agent_gate().check(Call{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"rm -f a\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, first, "no deletes") != null);
+    try testing.expect(std.mem.find(u8, first, "\n[ymir guide] ") != null);
+    try testing.expect(std.mem.endsWith(u8, first, "\n" ++ section.GUIDE));
+    const second = gate.agent_gate().check(Call{
+        .id = "c2",
+        .name = "bash",
+        .args = "{\"command\":\"rm -rf b\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, second, "no deletes") != null);
+    try testing.expect(std.mem.find(u8, second, "[ymir guide]") == null);
+    const other = gate.agent_gate().check(Call{
+        .id = "c3",
+        .name = "write",
+        .args = "{\"path\":\"secret/a.txt\",\"content\":\"x\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, other, "file.write secret/**") != null);
+    try testing.expect(std.mem.find(u8, other, "[ymir guide]") != null);
+    // A worker's unanswered ask is no final deny: no guide line.
+    var worker: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        try Policy.load(testing.allocator, &.{rules}, roots),
+        .worker,
+        clock.clock(),
+    );
+    defer worker.deinit();
+    const asked = worker.agent_gate().check(Call{
+        .id = "c4",
+        .name = "bash",
+        .args = "{\"command\":\"npm publish\"}",
+    }).deny;
+    try testing.expect(std.mem.find(u8, asked, "no user to ask") != null);
+    try testing.expect(std.mem.find(u8, asked, "[ymir guide]") == null);
 }
 
 test "policy gate: layered is true only with a policy layer" {

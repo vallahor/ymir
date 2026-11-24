@@ -2998,6 +2998,35 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
     try testing.expect(std.mem.find(u8, bodies[1], "read did not run") != null);
 }
 
+test "tool_renamed: a direct call by an old name runs nothing and names the new tool" {
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool_name = "ymir_msg", .tool_args = "{}" } },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    // In codemode mode too: the old name's text, not the direct call refusal.
+    h.native.set_tools_mode(.codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "send it" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(2, bodies.len);
+    try testing.expect(std.mem.find(
+        u8,
+        bodies[1],
+        "\"content\":\"no tool ymir_msg: it is msg now; call tools.msg{...} in codemode\\n",
+    ) != null);
+    try testing.expect(std.mem.find(u8, bodies[1], "Direct tool calls are off") == null);
+}
+
 test "agent core: tools mode all: every tool goes to the provider" {
     var t: TestTools = .{ .with_codemode = true };
     const offered = t.tools().schemas();

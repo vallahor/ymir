@@ -638,6 +638,449 @@ fn braces_end(syntax: Syntax, lines: []const []const u8, index: usize) u32 {
     return @intCast(lines.len);
 }
 
+// guesses -------------------------------------------------------------------------------------
+
+/// Lines one guessed definition's end search reads.
+const GUESS_SCAN_MAX: usize = 4000;
+/// Lines a guessed header over several lines may take before its body opens.
+const GUESS_HEADER_LINES_MAX: usize = 40;
+/// Bytes of one guessed signature.
+const GUESS_SIGNATURE_BYTES_MAX: usize = 160;
+/// The width of a tab in a guessed indent.
+const GUESS_TAB_WIDTH: usize = 4;
+/// The indent of a blank line: more than every other line's.
+const GUESS_BLANK_INDENT: usize = 1 << 30;
+
+const GUESS_MODIFIERS = [_][]const u8{
+    "export ", "default ", "pub ",    "pub(crate) ", "async ",    "static ",
+    "local ",  "private ", "public ", "protected ",  "abstract ", "final ",
+    "unsafe ", "inline ",  "extern ", "override ",   "virtual ",
+};
+
+const GuessKey = struct { word: []const u8, kind: DefKind };
+
+/// The keywords that start a declaration, in match order (`impl` is a type).
+const GUESS_KEYS = [_]GuessKey{
+    .{ .word = "func", .kind = .function },  .{ .word = "def", .kind = .function },
+    .{ .word = "fn", .kind = .function },    .{ .word = "function", .kind = .function },
+    .{ .word = "class", .kind = .class },    .{ .word = "struct", .kind = .@"struct" },
+    .{ .word = "enum", .kind = .@"enum" },   .{ .word = "union", .kind = .@"union" },
+    .{ .word = "trait", .kind = .type },     .{ .word = "impl", .kind = .type },
+    .{ .word = "interface", .kind = .type }, .{ .word = "type", .kind = .type },
+    .{ .word = "module", .kind = .module },  .{ .word = "proc", .kind = .procedure },
+    .{ .word = "sub", .kind = .function },
+};
+
+/// The first words of a statement that looks like a call with a body.
+const GUESS_STATEMENTS = [_][]const u8{
+    "if",    "for",  "while", "switch",  "return", "else", "elif",  "with",
+    "match", "case", "when",  "foreach", "defer",  "try",  "catch", "do",
+};
+
+/// The names before `(` that are not declarations.
+const GUESS_NOT_NAMES = [_][]const u8{
+    "if",    "for",   "while",  "switch", "catch", "return",  "else",   "do",
+    "case",  "when",  "elif",   "with",   "match", "foreach", "sizeof", "assert",
+    "defer", "print", "printf", "await",  "throw", "new",     "delete", "not",
+    "and",   "or",    "in",
+};
+
+/// The words that end the text before a call, not a return type.
+const GUESS_NOT_TYPES = [_][]const u8{ "return", "else", "await", "new", "throw", "case", "yield" };
+
+/// The comment and attribute starts of the lines above a guessed definition: its doc.
+const GUESS_DOC_STARTS = [_][]const u8{ "//", "#", "--", ";", "@" };
+
+/// Line-based guesses for a file no grammar and no syntax of this finder reads: each line
+/// that starts like a declaration in the common languages, its end by braces or indentation,
+/// and the comment lines right above it as its doc.
+pub fn guess_defs(arena: Allocator, data: []const u8) Allocator.Error![]const Def {
+    const lines = try split_lines(arena, data);
+    var out: std.ArrayList(Def) = .empty;
+    for (lines, 1..) |line, number| {
+        const found = guess_decl(line) orelse continue;
+        const last = @max(guess_end(lines, number), number);
+        var first = number;
+        while (first > 1) : (first -= 1) {
+            const above = std.mem.trimStart(u8, lines[first - 2], " \t");
+            if (!starts_any(above, &GUESS_DOC_STARTS)) break;
+        }
+        const head = trim_space(line);
+        const open = std.mem.endsWith(u8, head, "{");
+        const without_brace = if (open) head[0 .. head.len - 1] else head;
+        try out.append(arena, .{
+            .name = found.name,
+            .kind = found.kind,
+            .first = @intCast(number),
+            .last = @intCast(last),
+            .doc = @intCast(number - first),
+            .signature = try guess_squash(arena, without_brace),
+        });
+    }
+    return out.items;
+}
+
+/// The declaration a line starts, if it starts like one; a name that is not UTF-8 is none.
+fn guess_decl(line: []const u8) ?Found {
+    const found = guess_decl_raw(line) orelse return null;
+    if (!std.unicode.utf8ValidateSlice(found.name)) return null;
+    return found;
+}
+
+fn guess_decl_raw(line: []const u8) ?Found {
+    var t = trim_space(line);
+    // Attributes and decorators before a declaration on the same line.
+    for (0..line.len) |_| {
+        if (t.len <= 1 or t[0] != '@') break;
+        var j: usize = 1;
+        while (j < t.len and (is_guess_ident_byte(t[j]) or t[j] == '.')) j += 1;
+        if (j < t.len and t[j] == '(') {
+            var depth: usize = 0;
+            while (j < t.len) : (j += 1) {
+                if (t[j] == '(') depth += 1;
+                if (t[j] == ')') {
+                    depth -|= 1;
+                    if (depth == 0) {
+                        j += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if (j == 1) return null;
+        t = std.mem.trimStart(u8, t[j..], SPACES);
+    }
+    if (t.len == 0 or t[0] == '}' or t[0] == ')' or t[0] == '@') return null;
+    if (t[0] == '#' and !std.mem.startsWith(u8, t, "#force")) return null;
+    if (starts_any(t, &.{ "//", "/*", "*", "--" })) return null;
+    if (guess_double_colon(t)) |found| return found;
+    // A global with a body, `NAME := T{` or `NAME: T = {`, at column 0 only.
+    if (line[0] != ' ' and line[0] != '\t' and std.mem.endsWith(u8, t, "{")) {
+        if (std.mem.findScalar(u8, t, ':')) |colon| {
+            const name = trim_space(t[0..colon]);
+            if (colon > 0 and is_guess_ident(name)) {
+                if (std.mem.findScalar(u8, t[colon + 1 ..], '=')) |offset| {
+                    const eq = colon + 1 + offset;
+                    if (eq + 1 >= t.len or (t[eq + 1] != '=' and t[eq + 1] != '>'))
+                        return .{ .name = name, .kind = .variable };
+                }
+            }
+        }
+    }
+    const w = guess_strip_modifiers(t);
+    if (guess_keyword(t, w)) |keyword| return keyword.found;
+    for ([_][]const u8{ "const ", "let ", "var " }) |word| {
+        if (!std.mem.startsWith(u8, w, word)) continue;
+        const rest = std.mem.trimStart(u8, w[word.len..], SPACES);
+        const name = guess_ident_prefix(rest);
+        const after = std.mem.trimStart(u8, rest[name.len..], SPACES);
+        if (name.len > 0 and std.mem.startsWith(u8, after, "=") and
+            (std.mem.find(u8, after, "=>") != null or std.mem.find(u8, after, "function") != null))
+            return .{ .name = name, .kind = .function };
+        return null;
+    }
+    if (std.mem.find(u8, w, "= function")) |eq| {
+        if (eq > 0) {
+            const before = w[0..eq];
+            const lhs = trim_space(if (std.mem.startsWith(u8, before, "local "))
+                before["local ".len..]
+            else
+                before);
+            if (is_guess_dotted(lhs)) return .{ .name = lhs, .kind = .function };
+        }
+    }
+    return guess_c_like(line, w);
+}
+
+/// `name :: proc`, `name :: struct`, a constant: the declarations with a double colon.
+fn guess_double_colon(t: []const u8) ?Found {
+    const at = std.mem.find(u8, t, "::") orelse return null;
+    const name = trim_space(t[0..at]);
+    if (at == 0 or !is_guess_ident(name)) return null;
+    var rest = trim_space(t[at + 2 ..]);
+    for (0..t.len) |_| {
+        if (!std.mem.startsWith(u8, rest, "#")) break;
+        const space = std.mem.findScalar(u8, rest, ' ') orelse break;
+        rest = std.mem.trimStart(u8, rest[space..], SPACES);
+    }
+    const Prefix = struct { word: []const u8, kind: DefKind };
+    const prefixes = [_]Prefix{
+        .{ .word = "proc", .kind = .procedure }, .{ .word = "struct", .kind = .@"struct" },
+        .{ .word = "enum", .kind = .@"enum" },   .{ .word = "union", .kind = .@"union" },
+        .{ .word = "distinct", .kind = .type },  .{ .word = "bit_set", .kind = .type },
+        .{ .word = "bit_field", .kind = .type },
+    };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, rest, prefix.word))
+            return .{ .name = name, .kind = prefix.kind };
+    }
+    return .{ .name = name, .kind = .constant };
+}
+
+fn guess_strip_modifiers(t: []const u8) []const u8 {
+    var w = t;
+    for (0..t.len) |_| {
+        var changed = false;
+        for (GUESS_MODIFIERS) |modifier| {
+            if (std.mem.startsWith(u8, w, modifier)) {
+                w = std.mem.trimStart(u8, w[modifier.len..], SPACES);
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
+    return w;
+}
+
+/// A keyword declaration (`func`, `class`, `impl X for Y`); `none` when the line starts with
+/// a keyword but names nothing.
+const Keyword = struct { found: ?Found };
+
+fn guess_keyword(t: []const u8, w: []const u8) ?Keyword {
+    for (GUESS_KEYS) |key| {
+        if (!std.mem.startsWith(u8, w, key.word) or w.len == key.word.len) continue;
+        const next = w[key.word.len];
+        if (next != ' ' and next != '\t' and next != '(' and next != '<') continue;
+        var rest = std.mem.trimStart(u8, w[key.word.len..], SPACES);
+        var kind = key.kind;
+        if (std.mem.eql(u8, key.word, "func") and std.mem.startsWith(u8, rest, "(")) {
+            // A Go method: func (r *T) Name(
+            const close = std.mem.findScalar(u8, rest, ')') orelse return .{ .found = null };
+            rest = std.mem.trimStart(u8, rest[close + 1 ..], SPACES);
+            kind = .method;
+        }
+        if (std.mem.eql(u8, key.word, "impl")) {
+            if (std.mem.startsWith(u8, rest, "<")) {
+                const close = std.mem.findScalar(u8, rest, '>') orelse 0;
+                rest = std.mem.trimStart(u8, rest[close + 1 ..], SPACES);
+            }
+            if (std.mem.find(u8, rest, " for ")) |at|
+                rest = std.mem.trimStart(u8, rest[at + " for ".len ..], SPACES);
+        }
+        const name = guess_ident_prefix(rest);
+        if (name.len == 0) return .{ .found = null };
+        if (std.mem.eql(u8, key.word, "type") and std.mem.findScalar(u8, t, '{') == null and
+            std.mem.find(u8, t, "struct") == null and std.mem.find(u8, t, "interface") == null and
+            std.mem.findScalar(u8, t, '=') == null) return .{ .found = null };
+        return .{ .found = .{ .name = name, .kind = kind } };
+    }
+    return null;
+}
+
+/// `[type words] name(args) {`: a line with `(` whose head is not a keyword and holds no `=`
+/// or `;`; a function at column 0, else a method.
+fn guess_c_like(line: []const u8, w: []const u8) ?Found {
+    const open = std.mem.findScalar(u8, w, '(') orelse return null;
+    if (open == 0 or std.mem.findScalar(u8, w, ';') != null) return null;
+    if (std.mem.findScalar(u8, w[0..open], '=') != null) return null;
+    if (!std.mem.endsWith(u8, w, "{") and !std.mem.endsWith(u8, w, ")")) return null;
+    // A call that takes a callback, it("...", () => {: a call, not a declaration.
+    const args = std.mem.trimStart(u8, w[open + 1 ..], SPACES);
+    if (args.len > 0 and (args[0] == '"' or args[0] == '\'' or args[0] == '`')) return null;
+    const call = w[open..];
+    if (std.mem.find(u8, call, "=>") != null or std.mem.find(u8, call, "function(") != null or
+        std.mem.find(u8, call, "function (") != null) return null;
+    const first_word = w[0 .. std.mem.findAny(u8, w, " (\t") orelse 0];
+    if (in_list(first_word, &GUESS_STATEMENTS)) return null;
+    const head = std.mem.trimEnd(u8, w[0..open], SPACES);
+    var j = head.len;
+    while (j > 0 and is_guess_ident_byte(head[j - 1])) j -= 1;
+    const name = head[j..];
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return null;
+    if (in_list(name, &GUESS_NOT_NAMES)) return null;
+    if (j == 0) {
+        // A call on its own line, not a declaration; `name(args) {` is a method.
+        if (!std.mem.endsWith(u8, w, "{")) return null;
+    } else {
+        const before = std.mem.trimEnd(u8, head[0..j], SPACES);
+        if (before.len == 0) return null;
+        for ([_][]const u8{ ".", "->", ",", "(" }) |end| {
+            if (std.mem.endsWith(u8, before, end)) return null;
+        }
+        for (GUESS_NOT_TYPES) |word| {
+            if (std.mem.endsWith(u8, before, word)) return null;
+        }
+    }
+    const top = line[0] != ' ' and line[0] != '\t';
+    return .{ .name = name, .kind = if (top) .function else .method };
+}
+
+/// The last line (from 1) of the guessed declaration on line `first`: its closing brace, for a
+/// header that ends in `:` the last line indented more than it, else `first`.
+fn guess_end(lines: []const []const u8, first: usize) usize {
+    if (first < 1 or first > lines.len) return first;
+    const head = std.mem.trimEnd(u8, lines[first - 1], SPACES);
+    const indent = guess_indent(lines[first - 1]);
+    var depth = guess_braces(head);
+    if (depth > 0 or (depth == 0 and std.mem.endsWith(u8, head, "{"))) {
+        for (first..@min(lines.len, first + GUESS_SCAN_MAX)) |index| {
+            depth += guess_braces(lines[index]);
+            if (depth <= 0) return index + 1;
+        }
+        return first;
+    }
+    if (std.mem.endsWith(u8, head, "(") or std.mem.endsWith(u8, head, ",")) {
+        // A header over several lines: its body opens later.
+        for (first..@min(lines.len, first + GUESS_HEADER_LINES_MAX)) |index| {
+            const text = std.mem.trimEnd(u8, lines[index], SPACES);
+            if (std.mem.endsWith(u8, text, "{") or std.mem.endsWith(u8, text, ":"))
+                return guess_end_from(lines, first, index + 1, indent);
+        }
+        return first;
+    }
+    if (std.mem.endsWith(u8, head, ":") or
+        (first < lines.len and std.mem.eql(u8, trim_space(lines[first]), "{")))
+        return guess_end_from(lines, first, first, indent);
+    // A body by indentation that a keyword closes (Lua, Ruby `end`).
+    if (first < lines.len) {
+        const next = guess_indent(lines[first]);
+        if (next > indent and next < GUESS_BLANK_INDENT) {
+            var last = first + 1;
+            for (first + 1..@min(lines.len, first + GUESS_SCAN_MAX)) |index| {
+                const text = trim_space(lines[index]);
+                if (text.len == 0) continue;
+                if (guess_indent(lines[index]) <= indent) {
+                    if (std.mem.eql(u8, text, "end")) last = index + 1;
+                    break;
+                }
+                last = index + 1;
+            }
+            return last;
+        }
+    }
+    return first;
+}
+
+fn guess_end_from(lines: []const []const u8, first: usize, open_line: usize, indent: usize) usize {
+    assert(open_line >= first);
+    const open = std.mem.trimEnd(u8, lines[open_line - 1], SPACES);
+    if (std.mem.endsWith(u8, open, ":")) {
+        // A body by indentation.
+        var last = open_line;
+        for (open_line..@min(lines.len, open_line + GUESS_SCAN_MAX)) |index| {
+            if (trim_space(lines[index]).len == 0) continue;
+            if (guess_indent(lines[index]) <= indent) break;
+            last = index + 1;
+        }
+        return last;
+    }
+    var depth: i64 = 0;
+    for (first - 1..@min(lines.len, first + GUESS_SCAN_MAX)) |index| {
+        depth += guess_braces(lines[index]);
+        if (index + 1 >= open_line and depth <= 0) return index + 1;
+    }
+    return first;
+}
+
+/// Braces opened minus braces closed on a line, outside strings, characters and a `//` comment.
+fn guess_braces(line: []const u8) i64 {
+    var count: i64 = 0;
+    var quote: u8 = 0;
+    var index: usize = 0;
+    while (index < line.len) : (index += 1) {
+        const c = line[index];
+        if (quote != 0) {
+            if (c == '\\') {
+                index += 1;
+            } else if (c == quote) quote = 0;
+            continue;
+        }
+        switch (c) {
+            '"', '`' => quote = c,
+            // A character literal, not a Rust lifetime.
+            '\'' => if (index + 2 < line.len and
+                (line[index + 2] == '\'' or line[index + 1] == '\\'))
+            {
+                quote = c;
+            },
+            '/' => if (index + 1 < line.len and line[index + 1] == '/') return count,
+            '{' => count += 1,
+            '}' => count -= 1,
+            else => {},
+        }
+    }
+    return count;
+}
+
+/// The columns before a line's text (a tab is GUESS_TAB_WIDTH); a blank line: GUESS_BLANK_INDENT.
+fn guess_indent(line: []const u8) usize {
+    var count: usize = 0;
+    for (line) |c| switch (c) {
+        ' ' => count += 1,
+        '\t' => count += GUESS_TAB_WIDTH,
+        else => return count,
+    };
+    return GUESS_BLANK_INDENT;
+}
+
+fn is_guess_ident_byte(c: u8) bool {
+    return c == '_' or std.ascii.isAlphanumeric(c) or c >= 0x80;
+}
+
+fn is_guess_ident(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (!is_guess_ident_byte(c)) return false;
+    }
+    return true;
+}
+
+fn is_guess_dotted(text: []const u8) bool {
+    if (text.len == 0 or text[0] == '.' or text[text.len - 1] == '.') return false;
+    for (text) |c| {
+        if (!is_guess_ident_byte(c) and c != '.') return false;
+    }
+    return true;
+}
+
+/// The identifier at the start of `text`, with `.` and `::` parts, without a last `.` or `:`.
+fn guess_ident_prefix(text: []const u8) []const u8 {
+    var j: usize = 0;
+    while (j < text.len) : (j += 1) {
+        const c = text[j];
+        if (is_guess_ident_byte(c) or c == '.') continue;
+        if (c == ':' and j > 0 and j + 1 < text.len and is_guess_ident_byte(text[j + 1])) continue;
+        break;
+    }
+    return std.mem.trimEnd(u8, text[0..j], ".:");
+}
+
+fn in_list(word: []const u8, list: []const []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, word, item)) return true;
+    }
+    return false;
+}
+
+const SPACES = " \t\r\n\x0b\x0c";
+
+fn trim_space(text: []const u8) []const u8 {
+    return std.mem.trim(u8, text, SPACES);
+}
+
+/// `text` on one line: each run of blanks as one space, trimmed, cut at
+/// GUESS_SIGNATURE_BYTES_MAX bytes on a character boundary with "…".
+fn guess_squash(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, @min(text.len, GUESS_SIGNATURE_BYTES_MAX) + 4);
+    var space = false;
+    for (trim_space(text)) |c| {
+        if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+            space = true;
+            continue;
+        }
+        if (space) try out.append(arena, ' ');
+        space = false;
+        if (out.items.len >= GUESS_SIGNATURE_BYTES_MAX) {
+            while (out.items.len > 0 and out.items[out.items.len - 1] & 0xC0 == 0x80) _ = out.pop();
+            try out.appendSlice(arena, "…");
+            break;
+        }
+        try out.append(arena, c);
+    }
+    return out.items;
+}
+
 test "line finder: zig, lua, python and markdown definitions with their last lines" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -717,4 +1160,28 @@ test "line finder: go types without braces end on their line; C signatures; refe
     try std.testing.expectEqual(Finder.RefKind.call, r[1].kind);
     try std.testing.expectEqual(@as(u32, 5), r[2].line);
     try std.testing.expectEqual(Finder.RefKind.ref, r[2].kind);
+}
+
+test "line finder: guesses for a file of any language, with docs, ends and signatures" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const g = try guess_defs(
+        arena,
+        "// m\n\n// Doc.\nfunc main() {\n\trun()\n}\n\nfunc run() {\n}\n" ++
+            "class A:\n    def b(self):\n        pass\nx :: proc() {\n}\nrun()\n",
+    );
+    try std.testing.expectEqual(@as(usize, 5), g.len);
+    try std.testing.expectEqualStrings("main", g[0].name);
+    try std.testing.expectEqual(DefKind.function, g[0].kind);
+    try std.testing.expectEqual(@as(u32, 4), g[0].first);
+    try std.testing.expectEqual(@as(u32, 6), g[0].last);
+    try std.testing.expectEqual(@as(u32, 1), g[0].doc);
+    try std.testing.expectEqualStrings("func main()", g[0].signature);
+    try std.testing.expectEqual(@as(u32, 9), g[1].last);
+    try std.testing.expectEqual(DefKind.class, g[2].kind);
+    try std.testing.expectEqual(@as(u32, 12), g[2].last);
+    try std.testing.expectEqualStrings("b", g[3].name);
+    try std.testing.expectEqual(DefKind.procedure, g[4].kind);
+    try std.testing.expectEqual(@as(u32, 14), g[4].last);
 }

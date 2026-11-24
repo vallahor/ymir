@@ -1251,12 +1251,37 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
 }
 
 /// A grant card that answers as told and counts its cards.
+/// The runner's side of a grant card in a test: it answers as told, writes an Allow to that
+/// layer's `secret_grants` and puts the settings in force, as the runner does before it
+/// answers.
 const GrantProbe = struct {
-    answer: bool,
-    /// Holds the last path; it outlives the gate's scratch.
+    answer: Answer,
+    /// Holds the last path and the grants; it outlives the gate's scratch.
     arena: Allocator,
+    gate: *PolicyGate,
     cards: u32 = 0,
     path: []const u8 = "",
+    session: std.ArrayList([]const u8) = .empty,
+    project: std.ArrayList([]const u8) = .empty,
+
+    const Answer = enum { deny, session, project };
+    const layers_module = @import("../settings/layers.zig");
+
+    /// The two layers' grants in force, as a settings write puts them.
+    fn apply(probe: *GrantProbe) Allocator.Error!void {
+        var stack = layers_module.empty_stack();
+        const session = try std.json.Stringify.valueAlloc(probe.arena, probe.session.items, .{});
+        const project = try std.json.Stringify.valueAlloc(probe.arena, probe.project.items, .{});
+        const session_members = try probe.arena.dupe(layers_module.Member, &.{
+            .{ .key = "secret_grants", .value = session },
+        });
+        const project_members = try probe.arena.dupe(layers_module.Member, &.{
+            .{ .key = "secret_grants", .value = project },
+        });
+        stack.set(.session, .{ .members = session_members });
+        stack.set(.project, .{ .members = project_members });
+        try probe.gate.allow_secrets(&stack);
+    }
 
     fn seam(probe: *GrantProbe) @import("../platform/secrets.zig").Offer {
         return .{ .context = probe, .offer_fn = offer };
@@ -1275,8 +1300,13 @@ const GrantProbe = struct {
         probe.cards += 1;
         _ = arena;
         probe.path = try probe.arena.dupe(u8, path);
-        if (probe.answer) return .{ .granted = true };
-        return .{ .granted = false, .note = "the user denied access to it" };
+        switch (probe.answer) {
+            .deny => return .{ .granted = false, .note = "the user denied access to it" },
+            .session => try probe.session.append(probe.arena, probe.path),
+            .project => try probe.project.append(probe.arena, probe.path),
+        }
+        try probe.apply();
+        return .{ .granted = true };
     }
 };
 
@@ -1417,8 +1447,12 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expect(in_set.failed);
     try testing.expect(std.mem.find(u8, in_set.text, dep) != null);
     try testing.expect(std.mem.find(u8, in_set.text, "dep_value") == null);
+    // The session's set: the grants of the settings in force (no walk: the modes decide).
+    var set: @import("../platform/secrets.zig").Set = .init(gpa, io, home, &.{root});
+    defer set.deinit();
+    gate.secret_set = &set;
     // The user's Deny: the refusal says so, and no file bytes come back.
-    var probe: GrantProbe = .{ .answer = false, .arena = arena };
+    var probe: GrantProbe = .{ .answer = .deny, .arena = arena, .gate = &gate };
     gate.secret_offer = probe.seam();
     const denied = try catalog.wait(
         try catalog.start("read", "{\"path\":\"priv:b.txt\"}", false, &stop),
@@ -1440,7 +1474,8 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expect(std.mem.endsWith(u8, gate_denied.deny, " (the user denied access to it)"));
     try testing.expectEqual(2, probe.cards);
     // A grant: the call passes, and the next one asks no more.
-    probe = .{ .answer = true, .arena = arena };
+    probe.answer = .session;
+    probe.cards = 0;
     for (0..2) |_| {
         const granted = try catalog.wait(
             try catalog.start("read", "{\"path\":\"priv:b.txt\"}", false, &stop),
@@ -1459,6 +1494,47 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     );
     try testing.expect(floor.failed);
     try testing.expectEqual(1, probe.cards);
+    // A project grant of another hidden path.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.tok", .data = "tok_value" });
+    try tmp.dir.setFilePermissions(io, "home/.tok", .fromMode(0o600), .{});
+    const token = try std.json.Stringify.valueAlloc(arena, .{
+        .path = try std.fs.path.join(arena, &.{ home, ".tok" }),
+    }, .{});
+    const token_call: @import("agent.zig").ToolCall = .{
+        .id = "c2",
+        .name = "read",
+        .args = token,
+    };
+    probe.answer = .project;
+    try testing.expect(try gate.decide(token_call, .model) != .deny);
+    try testing.expectEqual(2, probe.cards);
+    // The revoke of the session grant (Settings > Security removes the session row): the
+    // path is refused again, by a read and by a bash word; the project grant stays.
+    probe.session.clearRetainingCapacity();
+    try probe.apply();
+    probe.answer = .deny;
+    const revoked = try catalog.wait(
+        try catalog.start("read", "{\"path\":\"priv:b.txt\"}", false, &stop),
+        arena,
+    );
+    errdefer std.debug.print("revoked: {s}\n", .{revoked.text});
+    try testing.expect(revoked.failed);
+    try testing.expect(std.mem.find(u8, revoked.text, "secret_value") == null);
+    try testing.expect(std.mem.endsWith(u8, revoked.text, " (the user denied access to it)"));
+    try testing.expectEqual(3, probe.cards);
+    const word = try std.json.Stringify.valueAlloc(arena, .{
+        .command = try arena.print("cat {s}/b.txt", .{priv}),
+    }, .{});
+    const bash_call: @import("agent.zig").ToolCall = .{ .id = "c3", .name = "bash", .args = word };
+    const bash_revoked = try gate.decide(bash_call, .model);
+    try testing.expect(bash_revoked == .deny);
+    errdefer std.debug.print("bash revoked: {s}\n", .{bash_revoked.deny});
+    const touches = "Blocked by a hard lock: touches ";
+    try testing.expect(std.mem.startsWith(u8, bash_revoked.deny, touches));
+    try testing.expect(std.mem.find(u8, bash_revoked.deny, priv) != null);
+    try testing.expectEqual(4, probe.cards);
+    try testing.expect(try gate.decide(token_call, .model) != .deny);
+    try testing.expectEqual(4, probe.cards);
 }
 
 test "session catalog: rooted Scout handles use the receiver's current read policy" {
@@ -2753,9 +2829,11 @@ test "session catalog: every native tool is a fields tool; another tool is not" 
 }
 
 /// The runner's side of a grant card in a test: it answers each posted card, "session" for
-/// `allowed` and "deny" for any other path, and keeps the titles.
+/// `allowed` (written to the shells' set first, as the runner's settings write does) and
+/// "deny" for any other path, and keeps the titles.
 const GrantAnswerer = struct {
     card: *ask_card.Card,
+    set: *@import("../platform/secrets.zig").Set,
     allowed: []const u8,
     done: std.atomic.Value(bool) = .init(false),
     titles: [4][]const u8 = @splat(""),
@@ -2774,6 +2852,7 @@ const GrantAnswerer = struct {
             }
             answerer.count += 1;
             const allow = std.mem.eql(u8, posted.grant, answerer.allowed);
+            if (allow) answerer.set.set_allow(&.{answerer.allowed}) catch return;
             answerer.card.resolve(if (allow) "session" else "deny") catch return;
         }
     }
@@ -2811,11 +2890,14 @@ fn grant_case(mode: GrantMode) !void {
         .net = .{ .mode = .off },
     });
     var system: SystemClock = .init(io);
+    var set: @import("../platform/secrets.zig").Set = .init(gpa, io, root, &.{root});
+    defer set.deinit();
     var harness: Harness = undefined;
     try harness.init(.{
         .gpa = gpa,
         .io = io,
         .clock = system.clock(),
+        .secret_set = &set,
         .guard = seatbelt,
         .profiles = try arena.dupe(?Profile, &.{profile}),
         .root = root,
@@ -2831,11 +2913,15 @@ fn grant_case(mode: GrantMode) !void {
         .gpa = gpa,
         .io = io,
         .card = &card,
-        .procs = &harness.procs,
     };
     defer grant.deinit();
     harness.sandbox_lines = .{ .grant = grant.hook(), .ask_user = true };
-    var answerer: GrantAnswerer = .{ .card = &card, .allowed = allowed, .arena = .init(gpa) };
+    var answerer: GrantAnswerer = .{
+        .card = &card,
+        .set = &set,
+        .allowed = allowed,
+        .arena = .init(gpa),
+    };
     defer answerer.arena.deinit();
     const thread = try std.Thread.spawn(.{}, GrantAnswerer.run, .{&answerer});
     defer thread.join();
@@ -2894,19 +2980,27 @@ fn grant_case(mode: GrantMode) !void {
     try testing.expect(std.mem.find(u8, again, "s3cret") != null);
     try testing.expect(std.mem.find(u8, again, guard_module.HINT) == null);
 
+    // The revoke (the session row removed): the next shell hides the file again, and the
+    // refused command asks again.
+    try set.set_allow(&.{});
+    const revoked = try bash.run(arena, allowed);
+    try testing.expect(std.mem.find(u8, revoked, "s3cret") == null);
+    try testing.expect(std.mem.find(u8, revoked, guard_module.HINT) != null);
+    try testing.expectEqual(@as(u32, 2), answerer.count);
+
     // Denied: the file stays hidden, and the deny holds for the session with no second card.
     const refused = try bash.run(arena, denied);
     try testing.expect(std.mem.find(u8, refused, "t0ken") == null);
     try testing.expect(std.mem.find(u8, refused, try arena.print("ymir: {s} is hidden by the " ++
         "sandbox (only its owner can read it); the user denied access to it.\n", .{denied})) !=
         null);
-    try testing.expectEqual(@as(u32, 2), answerer.count);
+    try testing.expectEqual(@as(u32, 3), answerer.count);
     const later = try bash.run(arena, denied);
     try testing.expect(std.mem.find(u8, later, "t0ken") == null);
     try testing.expect(std.mem.find(u8, later, try arena.print("ymir: {s} is hidden by the " ++
         "sandbox (only its owner can read it); the user denied access to it earlier in this " ++
         "session.\n", .{denied})) != null);
-    try testing.expectEqual(@as(u32, 2), answerer.count);
+    try testing.expectEqual(@as(u32, 3), answerer.count);
 }
 
 test "session catalog: a hidden path's grant card in native bash: allow, then deny" {

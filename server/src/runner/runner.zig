@@ -162,9 +162,11 @@ approval_asked: std.ArrayList(u8) = .empty,
 approval_dialog: bool = false,
 /// Serves the worker approvals this session holds; null: none.
 approvals: ?approval_module.Server = null,
-/// The worker's approval row that the open card answers; 0: the card is the agent's own.
-approval_row: i64 = 0,
 approval_checked_ms: i64 = 0,
+/// The worker asks that only this top session's user answers, oldest first, each taken by
+/// this runner, and the card that shows them.
+approval_queue: std.ArrayList(i64) = .empty,
+queue_card: QueueCard = .{},
 /// The last resolved request: a later answer to it gets conflict.
 resolved_request: std.ArrayList(u8) = .empty,
 /// The user's question card of ask_user{} (ask_card.zig); null: this runner has none.
@@ -1063,6 +1065,8 @@ pub fn close(runner: *Runner) void {
     runner.approval_request.deinit(runner.gpa);
     runner.approval_call.deinit(runner.gpa);
     runner.approval_asked.deinit(runner.gpa);
+    runner.approval_queue.deinit(runner.gpa);
+    runner.queue_card.deinit(runner.gpa);
     runner.resolved_request.deinit(runner.gpa);
     runner.ask_request.deinit(runner.gpa);
     runner.ask_grant.deinit(runner.gpa);
@@ -2299,12 +2303,9 @@ fn resolve_approval(
     runner.approval_audit = 0;
     const nonce = runner.approval_nonce;
     runner.approval_nonce = .none;
-    if (decision == .session or decision == .project) try runner.store_grants(decision, author);
+    if (decision == .session or decision == .project)
+        try runner.store_grants(decision, author, runner.approval_asked.items);
     runner.approval_asked.clearRetainingCapacity();
-    if (runner.approval_row != 0) {
-        runner.answer_row(decision);
-        return seq;
-    }
     const allow = decision == .once or decision == .session or decision == .project;
     // A user's shell line waits for this card: it runs, or it ends denied.
     if (runner.user_command) |command| if (command.slot == null) {
@@ -2321,20 +2322,22 @@ fn resolve_approval(
     return seq;
 }
 
-/// A session or project answer: the asked actions go to the policy check at once, then to
-/// `policy_grants` in the session or the project local settings file, so a later runner
-/// keeps them. A file that does not load or write keeps the grants for this runner only.
+/// A session or project answer: the asked actions (`asked_list`, each ended by a 0 byte) go
+/// to the policy check at once, then to `policy_grants` in the session or the project local
+/// settings file, so a later runner keeps them. A file that does not load or write keeps the
+/// grants for this runner only.
 fn store_grants(
     runner: *Runner,
     decision: protocol.ApprovalDecision,
     author: protocol.Author,
+    asked_list: []const u8,
 ) !void {
     assert(decision == .session or decision == .project);
     var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var asked: std.ArrayList([]const u8) = .empty;
-    var parts = std.mem.tokenizeScalar(u8, runner.approval_asked.items, 0);
+    var parts = std.mem.tokenizeScalar(u8, asked_list, 0);
     while (parts.next()) |entry| {
         if (asked.items.len >= GRANTS_MAX) break;
         try runner.grants.grant(entry);
@@ -2438,47 +2441,42 @@ fn dialog_option(decision: protocol.ApprovalDecision) []const u8 {
     unreachable;
 }
 
-/// The user's answer to the worker's row of the open card: once allows the call, deny
-/// denies it; a cancel gives the row back, so the next watch opens a new card.
-fn answer_row(runner: *Runner, decision: protocol.ApprovalDecision) void {
-    const id = runner.approval_row;
-    assert(id != 0);
-    runner.approval_row = 0;
-    var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
-    const holder = recipient_of(&holder_buffer, runner.session_id);
-    const done = switch (decision) {
-        .cancel => approval_module.release(runner.project_db, id, holder),
-        .once => approval_module.answer(
-            runner.project_db,
-            runner.clock.wall_ms(),
-            id,
-            holder,
-            .allow_once,
-            "",
-            .user,
-        ),
-        .deny, .session, .project => approval_module.answer(
-            runner.project_db,
-            runner.clock.wall_ms(),
-            id,
-            holder,
-            .deny,
-            "",
-            .user,
-        ),
-    };
-    if (done) |_| {} else |err| std.log.warn(
-        "runner: the answer to approval {d} was not written: {t}",
-        .{ id, err },
-    );
-}
+/// The most worker asks the top session's queue holds; a row past it is given back, so a
+/// later pass takes it again.
+const APPROVAL_QUEUE_MAX = 4 * approval_module.TAKE_MAX;
+
+/// The card of the top session's approval queue: the dialog open now, the rows its answer
+/// settles and the state of a deny's note.
+const QueueCard = struct {
+    /// The open dialog's request id (empty: none) and its `request/dialog` call id.
+    request: std.ArrayList(u8) = .empty,
+    rpc: u64 = 0,
+    /// The rows its answer settles.
+    ids: std.ArrayList(i64) = .empty,
+    /// The worker of the "Deny all from worker" option (empty: not offered).
+    deny_from: std.ArrayList(u8) = .empty,
+    /// The open dialog is the deny's note input.
+    note: bool = false,
+    /// The card's end (wall ms): then its rows get a timeout.
+    until_ms: i64 = 0,
+    /// The row the user asked to answer on its own ("One by one"); 0: none.
+    single: i64 = 0,
+
+    fn deinit(card: *QueueCard, gpa: std.mem.Allocator) void {
+        card.request.deinit(gpa);
+        card.ids.deinit(gpa);
+        card.deny_from.deinit(gpa);
+        card.* = undefined;
+    }
+};
 
 /// Serves the worker approvals this session holds, at most once per `ORACLE_CHECK_MS`:
-/// its policy answers them, an ask goes on up the chain, and at the top a row only the
-/// user can answer opens the card (one at a time). A failed read changes nothing.
+/// its policy answers them and an ask goes on up the chain. At the top the rows that only
+/// the user can answer join the queue, which each pass serves (`queue_pass`). A failed read
+/// changes nothing.
 pub fn approval_watch(runner: *Runner) !void {
     const server = runner.approvals orelse return;
-    if (runner.oracle_source.len > 0 or runner.approval_request.items.len > 0) return;
+    if (runner.oracle_source.len > 0) return;
     const now = runner.clock.wall_ms();
     if (runner.approval_checked_ms != 0 and
         now - runner.approval_checked_ms < ORACLE_CHECK_MS) return;
@@ -2508,8 +2506,26 @@ pub fn approval_watch(runner: *Runner) !void {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
-    if (for_user.len == 0) return;
-    for (for_user[1..]) |item| {
+    // Only the top's user answers a row: a worker's serve passes every ask on.
+    if (parent != null) return;
+    try runner.queue_pass(arena, now, holder, for_user);
+}
+
+/// One pass of the top session's queue: the rows `add` join it; then each row whose deadline
+/// passed ends as a timeout and each row of an ended worker as unattended, also while a card
+/// is open; then the open card's own end; then the next card.
+fn queue_pass(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    now: i64,
+    holder: []const u8,
+    add: []const approval_module.ForUser,
+) !void {
+    for (add) |item| {
+        if (runner.approval_queue.items.len < APPROVAL_QUEUE_MAX) {
+            try runner.approval_queue.append(runner.gpa, item.row.id);
+            continue;
+        }
         if (approval_module.release(
             runner.project_db,
             item.row.id,
@@ -2519,13 +2535,326 @@ pub fn approval_watch(runner: *Runner) !void {
             .{ item.row.id, err },
         );
     }
-    const first = for_user[0];
-    try runner.open_approval(.{
-        .call_id = first.body.call,
-        .tool = first.body.tool,
-        .what = try approval_module.card_text(arena, first.row.origin, first.body, first.rule),
-    });
-    runner.approval_row = first.row.id;
+    const card = &runner.queue_card;
+    var index: usize = 0;
+    while (index < runner.approval_queue.items.len) {
+        const id = runner.approval_queue.items[index];
+        if (!try runner.queue_row_ended(arena, now, holder, id)) {
+            index += 1;
+            continue;
+        }
+        _ = runner.approval_queue.orderedRemove(index);
+        // The card goes; the next one shows the rows that are left.
+        if (std.mem.findScalar(i64, card.ids.items, id) != null) try runner.queue_card_close();
+    }
+    if (card.request.items.len > 0 and now >= card.until_ms) {
+        // No answer in time: a timeout. A deny whose note did not come stays a deny.
+        if (card.note)
+            try runner.queue_settle(arena, now, holder, .deny, .user, "", LOCAL_AUTHOR)
+        else
+            try runner.queue_settle(arena, now, holder, .timeout, .policy, "", LOCAL_AUTHOR);
+    }
+    if (card.request.items.len == 0 and runner.approval_queue.items.len > 0) {
+        try runner.queue_card_show(arena, now, holder);
+    }
+}
+
+/// Whether queued row `id` leaves the queue: gone, answered, passed on, past its deadline (a
+/// timeout) or of a worker that ended (unattended).
+fn queue_row_ended(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    now: i64,
+    holder: []const u8,
+    id: i64,
+) !bool {
+    const db = runner.project_db;
+    const row = try approval_module.get(db, arena, id) orelse return true;
+    if (row.answer != .none or !std.mem.eql(u8, row.holder, holder)) return true;
+    if (try approval_module.Body.decode(arena, row.body)) |body| {
+        if (body.deadline > 0 and now >= body.deadline) {
+            _ = try approval_module.answer(db, now, id, holder, .timeout, "", .policy);
+            return true;
+        }
+    }
+    if (try approval_module.ended(db, row.origin)) {
+        const note = try arena.print("{s} ended", .{row.origin});
+        _ = try approval_module.answer(db, now, id, holder, .unattended, note, .policy);
+        return true;
+    }
+    return false;
+}
+
+/// The card of the queue's head: the queued asks of the same actions (one answer settles them
+/// all), who else waits, and its end: the earliest deadline of its rows, at most the top's own
+/// ask timeout away. A head that does not parse is a deny.
+fn queue_card_show(runner: *Runner, arena: std.mem.Allocator, now: i64, holder: []const u8) !void {
+    const server = runner.approvals.?;
+    const db = runner.project_db;
+    const card = &runner.queue_card;
+    assert(card.request.items.len == 0);
+    const head_id = runner.approval_queue.items[0];
+    const head_row = try approval_module.get(db, arena, head_id);
+    const head_body = if (head_row) |row|
+        try approval_module.Body.decode(arena, row.body)
+    else
+        null;
+    if (head_row == null or head_body == null) {
+        if (head_row != null) _ = try approval_module.answer(
+            db,
+            now,
+            head_id,
+            holder,
+            .deny,
+            "the request did not parse",
+            .holder,
+        );
+        _ = runner.approval_queue.orderedRemove(0);
+        return;
+    }
+    const head = head_row.?;
+    const body = head_body.?;
+    const facts = try server.card_facts(arena, body);
+    const key = try approval_module.actions_key(arena, body.actions);
+    card.ids.clearRetainingCapacity();
+    var group: std.ArrayList(u8) = .empty;
+    var others: std.ArrayList([]const u8) = .empty;
+    var more: u32 = 0;
+    var from_head: u32 = 0;
+    var earliest = body.deadline;
+    for (runner.approval_queue.items) |id| {
+        const row = try approval_module.get(db, arena, id) orelse continue;
+        const request = try approval_module.Body.decode(arena, row.body);
+        if (std.mem.eql(u8, row.origin, head.origin)) from_head += 1;
+        const same = id == head.id or (request != null and card.single != head.id and
+            std.mem.eql(u8, try approval_module.actions_key(arena, request.?.actions), key));
+        if (same) {
+            const asked = request orelse body;
+            try card.ids.append(runner.gpa, id);
+            try group.appendSlice(arena, try approval_module.group_line(arena, row.origin, asked));
+            if (asked.deadline > 0 and (earliest == 0 or asked.deadline < earliest)) {
+                earliest = asked.deadline;
+            }
+            continue;
+        }
+        more += 1;
+        var known = false;
+        for (others.items) |name| known = known or std.mem.eql(u8, name, row.origin);
+        if (!known) try others.append(arena, row.origin);
+    }
+    var text: std.ArrayList(u8) = .empty;
+    const head_text = try approval_module.card_text(arena, head.origin, body, facts.rule);
+    try text.appendSlice(arena, head_text);
+    if (card.ids.items.len > 1) try text.appendSlice(arena, try arena.print(
+        "\n\n{d} asks of the same actions; one answer settles all:{s}",
+        .{ card.ids.items.len, group.items },
+    ));
+    if (more > 0) try text.appendSlice(arena, try arena.print(
+        "\n\n{d} more waiting ({s})",
+        .{ more, try std.mem.join(arena, ", ", others.items) },
+    ));
+    card.deny_from.clearRetainingCapacity();
+    if (from_head > 1) try card.deny_from.appendSlice(runner.gpa, head.origin);
+    var timeout_ms: i64 = @as(i64, facts.timeout_s) * std.time.ms_per_s;
+    if (earliest > 0) timeout_ms = @min(timeout_ms, earliest - now);
+    timeout_ms = @max(timeout_ms, 1);
+    card.until_ms = now + timeout_ms;
+    const options = try approval_module.card_options(
+        arena,
+        card.ids.items.len,
+        card.deny_from.items,
+    );
+    const labels = try arena.alloc([]const u8, options.len);
+    for (labels, options) |*label, option| label.* = option.label;
+    try runner.queue_dialog_open(.select, text.items, labels, timeout_ms);
+}
+
+/// Opens a dialog of the queue's card: `request.opened`, then a `request/dialog` to the host.
+fn queue_dialog_open(
+    runner: *Runner,
+    kind: protocol.RequestKind,
+    title: []const u8,
+    options: []const []const u8,
+    timeout_ms: i64,
+) !void {
+    const card = &runner.queue_card;
+    assert(card.request.items.len == 0);
+    var id_buffer: [ID_BYTES]u8 = undefined;
+    try card.request.appendSlice(runner.gpa, runner.new_id(&id_buffer, "rq"));
+    runner.rpc_count += 1;
+    card.rpc = runner.rpc_count;
+    const request: protocol.Request = .{
+        .request = card.request.items,
+        .session = runner.session_id,
+        .kind = kind,
+        .title = title,
+        .options = options,
+        .@"x-ymir/timeout_ms" = timeout_ms,
+    };
+    _ = try runner.publish(.@"request.opened", runner.turn_or_null(), null, null, request, null);
+    try event.write_request(runner.out, card.rpc, "request/dialog", request);
+    try runner.out.writeByte('\n');
+}
+
+/// The card goes; its rows stay queued unless settled. A dialog still open resolves as
+/// cancelled, so the clients close it.
+fn queue_card_close(runner: *Runner) !void {
+    const card = &runner.queue_card;
+    if (card.request.items.len > 0) {
+        _ = try runner.publish(.@"request.resolved", runner
+            .turn_or_null(), null, LOCAL_AUTHOR, protocol.RequestResolvedData{
+            .request = card.request.items,
+            .decision = .{ .json = "{\"cancelled\":true}" },
+            .author = LOCAL_AUTHOR,
+        }, null);
+        runner.resolved_request.clearRetainingCapacity();
+        try runner.resolved_request.appendSlice(runner.gpa, card.request.items);
+        card.request.clearRetainingCapacity();
+    }
+    card.ids.clearRetainingCapacity();
+    card.deny_from.clearRetainingCapacity();
+    card.note = false;
+}
+
+/// The card's answer to each of its rows, then the card goes. A session or project grant is
+/// written once, from the first row's actions: the rows share them.
+fn queue_settle(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    now: i64,
+    holder: []const u8,
+    given: approval_module.Answer,
+    by: approval_module.By,
+    note: []const u8,
+    author: protocol.Author,
+) !void {
+    const card = &runner.queue_card;
+    const db = runner.project_db;
+    const grant: ?protocol.ApprovalDecision = switch (given) {
+        .allow_session => .session,
+        .allow_project => .project,
+        .none, .allow_once, .deny, .timeout, .unattended => null,
+    };
+    if (grant) |decision| if (card.ids.items.len > 0) {
+        const row = try approval_module.get(db, arena, card.ids.items[0]);
+        const body = if (row) |first| try approval_module.Body.decode(arena, first.body) else null;
+        if (body) |request| {
+            var asked: std.ArrayList(u8) = .empty;
+            for (request.actions) |entry| {
+                try asked.appendSlice(arena, entry);
+                try asked.append(arena, 0);
+            }
+            try runner.store_grants(decision, author, asked.items);
+        }
+    };
+    for (card.ids.items) |id| {
+        if (approval_module.answer(db, now, id, holder, given, note, by)) |_| {} else |err| {
+            std.log.warn("runner: the answer to approval {d} was not written: {t}", .{ id, err });
+        }
+        if (std.mem.findScalar(i64, runner.approval_queue.items, id)) |at| {
+            _ = runner.approval_queue.orderedRemove(at);
+        }
+    }
+    try runner.queue_card_close();
+}
+
+fn is_queue_card_reply(runner: *const Runner, message: envelope.Message) bool {
+    if (runner.queue_card.request.items.len == 0) return false;
+    const id = std.fmt.parseInt(u64, message.id.json, 10) catch return false;
+    return id == runner.queue_card.rpc;
+}
+
+/// The host's reply to the queue card's `request/dialog`; an error reply cancels it.
+fn queue_card_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
+    const failed = message.@"error" != null or message.result.json.len == 0;
+    const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(
+        arena,
+        message.result.json,
+    ) orelse AskAnswer{ .value = null };
+    _ = try runner.queue_card_answer(arena, answer, answer.author orelse LOCAL_AUTHOR);
+}
+
+/// The user's answer to the queue's card: `request.resolved`, then the rows get it (a cancel
+/// is a deny), a deny asks for its note first and "One by one" shows the head alone; then the
+/// next card opens. Returns the event's seq.
+fn queue_card_answer(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    answer: AskAnswer,
+    author: protocol.Author,
+) !i64 {
+    const card = &runner.queue_card;
+    assert(card.request.items.len > 0);
+    var decision: std.Io.Writer.Allocating = .init(arena);
+    if (answer.value) |value| {
+        try decision.writer.writeAll("{\"value\":");
+        try codec.write_string(&decision.writer, value);
+        try decision.writer.writeByte('}');
+    } else try decision.writer.writeAll("{\"cancelled\":true}");
+    const seq = try runner.publish(.@"request.resolved", runner
+        .turn_or_null(), null, author, protocol.RequestResolvedData{
+        .request = card.request.items,
+        .decision = .{ .json = decision.written() },
+        .author = author,
+    }, null);
+    runner.resolved_request.clearRetainingCapacity();
+    try runner.resolved_request.appendSlice(runner.gpa, card.request.items);
+    card.request.clearRetainingCapacity();
+    const now = runner.clock.wall_ms();
+    var holder_buffer: [RECIPIENT_BYTES]u8 = undefined;
+    const holder = recipient_of(&holder_buffer, runner.session_id);
+    try runner.queue_choose(arena, now, holder, answer.value, author);
+    try runner.queue_pass(arena, now, holder, &.{});
+    return seq;
+}
+
+/// What the answer `value` (null: cancelled) does to the card's rows.
+fn queue_choose(
+    runner: *Runner,
+    arena: std.mem.Allocator,
+    now: i64,
+    holder: []const u8,
+    value: ?[]const u8,
+    author: protocol.Author,
+) !void {
+    const card = &runner.queue_card;
+    const given = value orelse
+        return runner.queue_settle(arena, now, holder, .deny, .user, "", author);
+    if (card.note) {
+        const note = std.mem.trim(u8, given, &std.ascii.whitespace);
+        return runner.queue_settle(arena, now, holder, .deny, .user, note, author);
+    }
+    const options = try approval_module.card_options(
+        arena,
+        card.ids.items.len,
+        card.deny_from.items,
+    );
+    const choice = approval_module.card_choice(options, given) orelse
+        return runner.queue_settle(arena, now, holder, .deny, .user, "", author);
+    switch (choice) {
+        .once => try runner.queue_settle(arena, now, holder, .allow_once, .user, "", author),
+        .session => try runner.queue_settle(arena, now, holder, .allow_session, .user, "", author),
+        .project => try runner.queue_settle(arena, now, holder, .allow_project, .user, "", author),
+        .one_by_one => {
+            card.single = card.ids.items[0];
+            try runner.queue_card_close();
+        },
+        .deny, .deny_from => {
+            if (choice == .deny_from) {
+                card.ids.clearRetainingCapacity();
+                for (runner.approval_queue.items) |id| {
+                    const db = runner.project_db;
+                    const row = try approval_module.get(db, arena, id) orelse continue;
+                    if (std.mem.eql(u8, row.origin, card.deny_from.items)) {
+                        try card.ids.append(runner.gpa, id);
+                    }
+                }
+            }
+            card.note = true;
+            const left = @max(card.until_ms - now, 1);
+            try runner.queue_dialog_open(.input, approval_module.NOTE_TITLE, &.{}, left);
+        },
+    }
 }
 
 /// The turn ends while its approval is open: the request resolves as cancelled. The
@@ -2545,12 +2874,14 @@ fn audit_answer(decision: protocol.ApprovalDecision) audit.Answer {
 }
 
 /// The host's reply to `request/approval`: the first client answer, with its author. An
-/// error reply cancels the request.
+/// error reply is a client that cannot answer: the request stays open, and
+/// `request/respond` or a stop still ends it.
 fn approval_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
     if (runner.approval_request.items.len == 0) return;
     const id = std.fmt.parseInt(u64, message.id.json, 10) catch return;
     if (id != runner.approval_rpc) return;
-    if (message.@"error" != null or message.result.json.len == 0) {
+    if (message.@"error" != null) return;
+    if (message.result.json.len == 0) {
         _ = try runner.resolve_approval(.cancel, LOCAL_AUTHOR, true);
         return;
     }
@@ -2647,10 +2978,11 @@ fn is_ask_reply(runner: *const Runner, message: envelope.Message) bool {
     return id == runner.ask_rpc;
 }
 
-/// The host's reply to the card's `request/dialog`; an error reply cancels it.
+/// The host's reply to the card's `request/dialog`. An error reply leaves the card open,
+/// as for `request/approval`.
 fn ask_reply(runner: *Runner, arena: std.mem.Allocator, message: envelope.Message) !void {
-    const failed = message.@"error" != null or message.result.json.len == 0;
-    const answer = if (failed) AskAnswer{ .value = null } else ask_answer_of(
+    if (message.@"error" != null) return;
+    const answer = if (message.result.json.len == 0) AskAnswer{ .value = null } else ask_answer_of(
         arena,
         message.result.json,
     ) orelse AskAnswer{ .value = null };
@@ -2938,6 +3270,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
     // Notifications get no reply; a reply answers the runner's own call.
     if (message.kind == .reply) {
         if (runner.is_ask_reply(message)) return runner.ask_reply(arena, message);
+        if (runner.is_queue_card_reply(message)) return runner.queue_card_reply(arena, message);
         return runner.approval_reply(arena, message);
     }
     if (message.kind == .notification) {
@@ -4943,6 +5276,18 @@ fn request_respond(
             );
         };
         const seq = try runner.resolve_ask(arena, answer, caller.author);
+        return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
+    }
+    const card_request = runner.queue_card.request.items;
+    if (card_request.len > 0 and std.mem.eql(u8, params.request, card_request)) {
+        const answer = ask_answer_of(arena, params.decision.json) orelse {
+            return runner.reply_kind(
+                message.id,
+                .invalid_params,
+                "decision: {\"value\": the answer} or {\"cancelled\": true}",
+            );
+        };
+        const seq = try runner.queue_card_answer(arena, answer, caller.author);
         return runner.reply(message.id, protocol.SeqResult{ .seq = seq });
     }
     if (runner.approval_request.items.len == 0 or

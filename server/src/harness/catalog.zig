@@ -51,6 +51,28 @@ pub const Result = struct {
 
 pub const CallId = enum(u32) { _ };
 
+/// The coordination tools' old names (`ymir_*`) and their names now. No old name runs: a call
+/// by one gets RENAMED_REFUSAL, one line that names the tool to call.
+const OLD_NAMES: std.StaticStringMap([]const u8) = .initComptime(.{
+    .{ "ymir_msg", "msg" },
+    .{ "ymir_worker", "worker" },
+    .{ "ymir_plan", "plan" },
+    .{ "ymir_wait", "wait" },
+    .{ "ymir_consult", "consult" },
+    .{ "ymir_claim", "claim" },
+    .{ "ymir_decide", "decide" },
+    .{ "ymir_decisions", "decisions" },
+    .{ "ymir_link", "read_link" },
+});
+
+/// The refusal of a call by an old name: the old name, then the new name twice.
+pub const RENAMED_REFUSAL = "no tool {s}: it is {s} now; call tools.{s}{{...}} in codemode";
+
+/// The name now of an old tool name; null for any other name.
+pub fn new_name(name: []const u8) ?[]const u8 {
+    return OLD_NAMES.get(name);
+}
+
 pub const StartError = error{ OutOfMemory, UnknownTool, TooManyCalls };
 
 pub const BashPurpose = enum(u8) { tool, test_runner, git_query, stack_query };
@@ -58,6 +80,8 @@ pub const BashPurpose = enum(u8) { tool, test_runner, git_query, stack_query };
 pub const StartOptions = struct {
     structured: bool = false,
     bash_purpose: BashPurpose = .tool,
+    /// The call comes from a codemode script, not straight from the model.
+    script: bool = false,
 };
 
 pub const Catalog = struct {
@@ -306,4 +330,23 @@ test "harness catalog: the tool payload stays under its ceilings" {
     ) + agent_module.tool_payload(&@import("../agent/rewind.zig").SCHEMAS);
     try testing.expect(payload <= agent_module.TOOL_PAYLOAD_CEILING);
     try testing.expect(payload <= agent_module.TOOL_PAYLOAD_DEFAULT_CEILING);
+}
+
+test "tool_renamed: every old ymir_* name has its new name; other names have none" {
+    const pairs = [_][2][]const u8{
+        .{ "ymir_msg", "msg" },         .{ "ymir_worker", "worker" },
+        .{ "ymir_plan", "plan" },       .{ "ymir_wait", "wait" },
+        .{ "ymir_consult", "consult" }, .{ "ymir_claim", "claim" },
+        .{ "ymir_decide", "decide" },   .{ "ymir_decisions", "decisions" },
+        .{ "ymir_link", "read_link" },
+    };
+    for (pairs) |pair| try std.testing.expectEqualStrings(pair[1], new_name(pair[0]).?);
+    for ([_][]const u8{ "msg", "read_link", "ymir_", "bash", "" }) |name| {
+        try std.testing.expect(new_name(name) == null);
+    }
+    var buffer: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "no tool ymir_link: it is read_link now; call tools.read_link{...} in codemode",
+        try std.mem.print(&buffer, RENAMED_REFUSAL, .{ "ymir_link", "read_link", "read_link" }),
+    );
 }

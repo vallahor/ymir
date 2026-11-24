@@ -1876,6 +1876,13 @@ test "settings merge: secret_grants: a leading ~/ is the home folder; ~user is a
     try testing.expectEqual(@as(usize, 2), (try secret_grants_of(arena, &stack, home)).len);
 }
 
+test "secret_grants_layers: a relative path is a bad value; a global write is out of scope" {
+    const gpa = testing.allocator;
+    const key = "secret_grants";
+    try testing.expectEqual(WriteCheck.bad_value, try write_check(gpa, .session, key, "[\"rel\"]"));
+    try testing.expectEqual(WriteCheck.scope, try write_check(gpa, .global, key, "[\"/g\"]"));
+}
+
 test "settings merge: a value that fails its check is skipped and the value below stays" {
     const gpa = testing.allocator;
     const stack = stack_of(&.{

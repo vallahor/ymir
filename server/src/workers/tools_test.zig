@@ -1212,3 +1212,72 @@ test "workers tools: start defaults to a managed tree only in a checkout with a 
     );
     try testing.expect(!rig.scheduler.actor.get(2).worktree);
 }
+
+/// The reference text of the coordination tools: one line per tool, name, description and
+/// schema split by tabs.
+const REFERENCE_TOOLS = @embedFile("testdata/coordination_tools.tsv");
+
+fn tool_named(name: []const u8) ?catalog_module.Tool {
+    for (Coordinator.TOOLS) |tool| if (std.mem.eql(u8, tool.name, name)) return tool;
+    return null;
+}
+
+test "coordination tools: each description and schema equals the reference text" {
+    var lines = std.mem.splitScalar(u8, REFERENCE_TOOLS, '\n');
+    var seen: u32 = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var fields = std.mem.splitScalar(u8, line, '\t');
+        const name = fields.next().?;
+        const description = fields.next().?;
+        const schema = fields.next().?;
+        const tool = tool_named(name) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(description, tool.description);
+        try testing.expectEqualStrings(schema, tool.schema_json);
+        seen += 1;
+    }
+    try testing.expectEqual(6, seen);
+}
+
+test "coordination tools: the nested TOOL_CATALOG entry of plan, worker, msg and claim is the direct one" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const got = try rig.go(
+        \\local out = {}
+        \\for _, t in ipairs(TOOL_CATALOG) do
+        \\  if t.name == 'plan' or t.name == 'worker' or t.name == 'msg' or t.name == 'claim' then
+        \\    out[#out + 1] = t.name .. ' ' .. tostring(t.nested) .. ' ' .. t.description
+        \\  end
+        \\end
+        \\return table.concat(out, '\n')
+    );
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(testing.allocator);
+    var seen: u32 = 0;
+    for (Coordinator.TOOLS) |tool| {
+        const Nested = enum { plan, worker, msg, claim };
+        if (std.meta.stringToEnum(Nested, tool.name) == null) continue;
+        if (seen > 0) try want.append(testing.allocator, '\n');
+        try want.print(testing.allocator, "{s} true {s}", .{ tool.name, tool.description });
+        seen += 1;
+    }
+    try testing.expectEqual(4, seen);
+    try testing.expectEqualStrings(want.items, got.text);
+    const worker = tool_named("worker").?;
+    for ([_][]const u8{
+        "git checkout with a commit",
+        "managed worktree",
+        "worktree-include",
+        "With of",
+        "worktree=false",
+        "scheduler owns placement, status and cleanup tracking",
+    }) |phrase| try testing.expect(std.mem.find(u8, worker.description, phrase) != null);
+    for ([_][]const u8{ "/Users/", "/tmp/", "yw_" }) |machine|
+        try testing.expect(std.mem.find(u8, worker.description, machine) == null);
+    try testing.expect(std.mem.find(
+        u8,
+        worker.schema_json,
+        "default true in a git checkout with a commit, false with of",
+    ) != null);
+}

@@ -209,6 +209,11 @@ const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "step_done", "close" }, .{ "plan_create", "create" },
 });
 
+/// Whether `tool` runs shell commands (its class is bash).
+pub fn is_bash(tool: []const u8) bool {
+    return TOOL_CLASSES.get(tool) == .bash;
+}
+
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "ask_user", .free },      .{ "skill", .free },       .{ "db_query", .free },
     .{
@@ -1764,6 +1769,8 @@ test "policy_chain: the ask card and the audit row name the action the rule cove
     );
     const row = (try audit_row(call, &outcome, 1, "", a)).?;
     try testing.expectEqualStrings("exec git commit -m y", row.action);
+    try testing.expectEqual(audit.Decision.ask, row.decision);
+    try testing.expectEqualStrings("ask exec git commit *", row.rule);
 }
 
 test "policy_chain: two denied rules and one ask, the denies first" {
