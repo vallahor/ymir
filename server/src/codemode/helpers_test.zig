@@ -2098,7 +2098,7 @@ test "codemode helpers: the plan verbs check the form before calling coordinatio
     }
 }
 
-test "codemode helpers: an empty mail wait adds no effect row" {
+test "codemode helpers: an empty mail wait keeps its effect row" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2118,7 +2118,8 @@ test "codemode helpers: an empty mail wait adds no effect row" {
         "text(pcall(tools.wait, {timeout = 1})) text(type(TOOL_CATALOG))",
         .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
     );
-    try testing.expectEqualStrings("true\ntable", result.text);
+    try testing.expectEqualStrings("true\ntable\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+        "  1,wait,ok,-\nnet: no file changed\nverified: none in this run", result.text);
     try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
 }
 
