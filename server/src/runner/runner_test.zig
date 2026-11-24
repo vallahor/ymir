@@ -825,6 +825,39 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     try testing.expectEqualStrings("u_b", row[1]);
 }
 
+test "runner: an error reply to request/approval keeps it open; request/respond answers it" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var gate = try ask_gate(fixture);
+    defer gate.deinit();
+    var runner = try approval_runner(fixture, &gate);
+    defer runner.close();
+    try start_turn(&runner, 1);
+    const opened = try fixture.take();
+    defer testing.allocator.free(opened);
+    try testing.expectEqual(@as(usize, 1), count(
+        opened,
+        "\"id\":1,\"method\":\"request/approval\"",
+    ));
+    // A client that cannot answer: the turn still waits on the card.
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\"" ++
+        ":\"method not found\"}}");
+    try run_turn(&runner);
+    try testing.expect(runner.busy());
+    try testing.expect(runner.open_request().len > 0);
+    const waiting = try fixture.take();
+    defer testing.allocator.free(waiting);
+    try testing.expectEqual(@as(usize, 0), count(waiting, "\"type\":\"request.resolved\""));
+    try testing.expectEqual(@as(usize, 0), count(waiting, "fake tool"));
+    try respond(&runner, 2, "once");
+    try run_turn(&runner);
+    const resolved = try fixture.take();
+    defer testing.allocator.free(resolved);
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"decision\":\"once\""));
+    try testing.expect(count(resolved, "fake tool ran: write") >= 1);
+    try testing.expectEqual(@as(usize, 1), count(resolved, "\"type\":\"turn.completed\""));
+}
+
 test "runner: request/respond deny refuses the call; an interrupt cancels an open request" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
