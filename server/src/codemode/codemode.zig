@@ -927,14 +927,20 @@ fn names_catalog(source: []const u8) bool {
     ) != null;
 }
 
-/// True while a policy layer is set: the statements of a streamed run not run yet wait for the
-/// end of the source and its one pre-run check (stream.zig).
+/// True while a policy layer is set: a streamed statement with an effect past a read waits for
+/// the end of the source and its one pre-run check (stream.zig), with the statements after it.
 pub const Hold = struct {
     context: *anyopaque,
     check: *const fn (context: *anyopaque) bool,
-    /// The reads started while the held statements streamed; the run takes their results.
-    reads: *const fn (context: *anyopaque) []Prefetched,
 };
+
+/// The pre-run check refused a streamed script at the end of its arguments after its early
+/// reads ran; with no call run the whole run gives prerun.zig `REFUSED`.
+pub const PRERUN_REFUSED_LATE = "Refused at the end of the streamed arguments: " ++
+    "the earlier read-only calls ran, no effect ran: ";
+/// The same after a policy layer came mid-stream: the statements before it ran, effects too.
+pub const PRERUN_REFUSED_LAYERED = "Refused at the end of the streamed arguments: " ++
+    "the statements before the policy layer ran, the held statements did not run: ";
 
 /// A run whose script streams in. It lives at one address from `stream_run` to `stream_report`:
 /// the run's host points into it.
@@ -944,8 +950,13 @@ pub const Streamed = struct {
     hold: ?Hold,
     /// The tool names of the static check.
     names: []const []const u8,
-    /// The statements not run yet wait for the end of the source.
+    /// A policy layer is set: a statement with an effect past a read waits for the end.
     held: bool = false,
+    /// The first node of the statements not run when the layer came: the pre-run check sees
+    /// the literal calls from it.
+    hold_node: u32 = 0,
+    /// The top-level statements let run so far.
+    ran_statements: u32 = 0,
     /// A batch of statements was let run: the run may have effects.
     ran: bool = false,
     /// The check before the run refused the script at its end.
@@ -970,8 +981,10 @@ pub fn stream_runs_whole(s: *const Streamed) bool {
 
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
 /// top-level statement runs at once, after the static check of its nodes. When `hold` says a
-/// policy layer is set, the statements not run yet wait for the end of the source; then
-/// `options.prerun` checks their literal calls once and they run in order. The runner's texts
+/// policy layer is set, only statements whose calls read run before the end of the source;
+/// the first one with an effect waits with the statements after it. At the end
+/// `options.prerun` checks the literal calls once and the held statements run in order. A
+/// refusal runs none of them. The runner's texts
 /// live in `arena` until `stream_report`.
 pub fn stream_run(
     gpa: Allocator,
@@ -1070,20 +1083,52 @@ fn stream_verdict(
         const hold = s.hold orelse return stream_go(s, batch);
         if (!hold.check(hold.context)) return stream_go(s, batch);
         s.held = true;
+        s.hold_node = batch.first_node;
     }
-    if (!batch.last) return .hold;
+    if (!batch.last) {
+        if (try pending_effects(s, batch)) return .hold;
+        return stream_go(s, batch);
+    }
     if (s.runner.options.stop.load(.acquire)) return .{ .stop = "cancelled" };
     if (s.runner.options.prerun) |check| {
-        const calls = try prerun_module.literal_calls_from(arena, batch.tree, batch.first_node);
+        const calls = try prerun_module.literal_calls_from(arena, batch.tree, s.hold_node);
         const refused = try prerun_refusal(arena, check, calls, s.runner.tools);
-        if (refused.len > 0) {
-            s.runner.failure_head = "refused: the held statements did not run";
-            return .{ .stop = refused };
-        }
+        if (refused.len > 0) return stream_prerun_refused(s, batch.tree.source, refused);
     }
-    const hold = s.hold.?;
-    s.runner.options.prefetched = hold.reads(hold.context);
     return stream_go(s, batch);
+}
+
+/// A statement not run yet has an effect past a read: under a policy layer it waits for the
+/// end of the source, with the statements after it.
+fn pending_effects(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!bool {
+    const all = try failure_module.statements_of(
+        s.runner.arena,
+        batch.tree,
+        batch.statements,
+        s.runner.catalog,
+    );
+    for (all[@min(s.ran_statements, all.len)..]) |st| {
+        if (st.effect == .write) return true;
+    }
+    return false;
+}
+
+/// The pre-run check refused the source at its end. With no effect yet the whole run gives
+/// the refusal (`stream_runs_whole`); else the run stops and names the statements that ran.
+fn stream_prerun_refused(
+    s: *Streamed,
+    source: []const u8,
+    refused: []const u8,
+) value.Error!engine.StreamGate.Verdict {
+    if (!s.runner.stream_effects) {
+        s.refused = true;
+        return .{ .stop = refused };
+    }
+    s.stop_line = source_lines(source);
+    const prefix = prerun_module.REFUSED ++ " ";
+    const why = if (std.mem.startsWith(u8, refused, prefix)) refused[prefix.len..] else refused;
+    const head = if (s.runner.effect_ran) PRERUN_REFUSED_LAYERED else PRERUN_REFUSED_LATE;
+    return .{ .stop = try s.runner.arena.print("{s}{s}", .{ head, why }) };
 }
 
 /// The problem the check before the run finds in the whole source; null: none, or the source
@@ -1149,6 +1194,7 @@ fn stream_go(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!engine.St
         batch.statements,
         runner.catalog,
     );
+    s.ran_statements = @intCast(batch.statements.len);
     return .run;
 }
 

@@ -1923,15 +1923,113 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
         &r.stop,
     );
     try testing.expect(result.is_error);
-    try testing.expect(
-        std.mem.startsWith(
-            u8,
-            result.text,
-            "[refused: the held statements did not run]\n" ++ prerun_module.REFUSED,
-        ),
-    );
+    // The first write ran before the layer: the text does not say that no call ran.
+    const want = "[string \"codemode\"]:3: the streamed run stopped: " ++
+        codemode.PRERUN_REFUSED_LAYERED ++ "its tools.write{...} call.; lines 1-1 ran";
+    try testing.expect(std.mem.find(u8, result.text, want) != null);
+    try testing.expect(std.mem.find(u8, result.text, "no call ran") == null);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+}
+
+fn refuse_deny(
+    _: *anyopaque,
+    arena: std.mem.Allocator,
+    calls: []const prerun_module.LiteralCall,
+) std.mem.Allocator.Error![]const u8 {
+    for (calls) |call| {
+        if (std.mem.find(u8, call.args, "DENY") != null) return arena.print(
+            "{s} its tools.{s}{{...}} call. refused by the test policy",
+            .{ prerun_module.REFUSED, call.name },
+        );
+    }
+    return "";
+}
+
+fn always_layered(_: *anyopaque) bool {
+    return true;
+}
+
+/// Streams `args` in pieces and runs the call; `layered` sets a policy layer with the
+/// `refuse_deny` pre-run check. With `pause` > 0 the stream waits there for the first call.
+fn prerun_stream(
+    r: *Run,
+    args: []const u8,
+    layered: bool,
+    pause: usize,
+) agent_tools.Result {
+    var context: u8 = 0;
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .prerun = if (layered) .{ .context = &context, .check = refuse_deny } else null,
+        .probe = if (layered) .{ .context = &context, .layered = always_layered } else null,
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    if (pause > 0) {
+        stream_in_pieces(tools, "p1", args[0..pause]);
+        r.fake.started.waitUncancelable(testing.io);
+        stream_in_pieces(tools, "p1", args[pause..]);
+    } else {
+        stream_in_pieces(tools, "p1", args);
+    }
+    return tools.run(
+        r.arena.allocator(),
+        .{ .id = "p1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+}
+
+const PRERUN_HEAD = "local a = tools.read{path='first'}\\nstore('k', 1)\\n" ++ WRITE_LINE ++
+    "local b = tools.read{path='second'}\\ntools.bash{command='";
+
+test "codemode stream on: a policy layer runs reads early and checks the whole source at its end" {
+    var refused: Run = .init();
+    defer refused.deinit();
+    const args = "{\"code\":\"" ++ PRERUN_HEAD ++ "DENY'}\"}";
+    const pause = std.mem.find(u8, args, "local b ").? + 8;
+    const late = prerun_stream(&refused, args, true, pause);
+    try testing.expect(late.is_error);
+    // Only the early read ran: the store, the write, the later read and the bash were held.
+    try testing.expectEqual(@as(usize, 1), refused.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"first\"}", refused.fake.calls.items[0]);
+    const want = "[string \"codemode\"]:5: the streamed run stopped: " ++
+        "Refused at the end of the streamed arguments: the earlier read-only calls ran, " ++
+        "no effect ran: its tools.bash{...} call. refused by the test policy; lines 1-1 ran";
+    try testing.expect(std.mem.find(u8, late.text, want) != null);
+    try testing.expect(std.mem.find(u8, late.text, "no call ran") == null);
+
+    // No statement ran before the end: the whole run is refused before any effect.
+    var none: Run = .init();
+    defer none.deinit();
+    const none_args = "{\"code\":\"store('k', 1)\\n" ++ WRITE_LINE ++
+        "tools.bash{command='DENY'}\"}";
+    const early = prerun_stream(&none, none_args, true, 0);
+    try testing.expect(early.is_error);
+    try testing.expectEqual(@as(usize, 0), none.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "Refused before the script ran (no call ran): its tools.bash{...} call. " ++
+            "refused by the test policy",
+        early.text,
+    );
+
+    // A source the check passes: the same run as with no layer.
+    const allowed = "{\"code\":\"" ++ PRERUN_HEAD ++ "ok'}\"}";
+    var checked: Run = .init();
+    defer checked.deinit();
+    const checked_result = prerun_stream(&checked, allowed, true, 0);
+    var plain: Run = .init();
+    defer plain.deinit();
+    const plain_result = prerun_stream(&plain, allowed, false, 0);
+    try testing.expectEqual(@as(usize, 4), plain.fake.calls.items.len);
+    try testing.expectEqual(plain.fake.calls.items.len, checked.fake.calls.items.len);
+    for (plain.fake.calls.items, checked.fake.calls.items) |want_call, got_call| {
+        try testing.expectEqualStrings(want_call, got_call);
+    }
+    try testing.expectEqual(plain_result.is_error, checked_result.is_error);
+    try testing.expectEqualStrings(plain_result.text, checked_result.text);
 }
 
 test "codemode stream on: a local function before a syntax error ran no code" {

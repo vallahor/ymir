@@ -13,8 +13,9 @@
 //!
 //! In `on` mode with no policy layer, each complete top-level statement runs at once, effects
 //! included, on a run thread (codemode.zig `stream_run`); the end of the call takes that run's
-//! result and runs nothing twice. A policy layer, set at the start or later, holds the
-//! statements not run yet until the end of the arguments, with their reads started early.
+//! result and runs nothing twice. A policy layer, set at the start or later, lets only the
+//! statements whose calls read run early: the first one with an effect waits for the end of
+//! the arguments and the one pre-run check, with the statements after it.
 //!
 //! One codemode call while its arguments stream: the decoded script and the reads it started.
 
@@ -525,7 +526,7 @@ fn approval_wait(
 
 fn run_main(stream: *Stream) void {
     const source: Lexer.Source = .{ .context = stream, .more = more, .ended = source_ended };
-    const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
+    const hold: codemode.Hold = .{ .context = stream, .check = held };
     const observer: catalog_module.Observer = .{
         .context = stream,
         .started = record_started,
@@ -666,12 +667,6 @@ fn held(context: *anyopaque) bool {
     return probe.layered(probe.context);
 }
 
-/// Called by the run thread after `ended`: the feeding thread adds no more reads.
-fn held_reads(context: *anyopaque) []codemode.Prefetched {
-    const stream: *Stream = @ptrCast(@alignCast(context));
-    return stream.prefetched.items;
-}
-
 /// The started reads, for codemode's `Options.prefetched`.
 pub fn reads(stream: *Stream) []codemode.Prefetched {
     return stream.prefetched.items;
@@ -725,8 +720,6 @@ fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     }
     // Only this thread writes `code`, in the capacity reserved at the start: it never moves.
     stream.code.appendSliceAssumeCapacity(stream.pending.items);
-    // Under a policy layer the statements wait for the end; their reads start early.
-    if (held(stream)) try stream.prefetch();
     const line_end = if (std.mem.findScalarLast(u8, stream.code.items, '\n')) |i| i + 1 else 0;
     // A resume call waits for its whole arguments: none of it runs here (the call runs
     // whole at its end).
