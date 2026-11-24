@@ -269,7 +269,7 @@ local RESULTS = {
   { "hint_call_field_after", 'text(tools.read{path="src/b.go"}).text' },
   { "hint_return_mid", 'return 1\ntext("x")' },
   { "hint_io", 'io.write("x")' },
-  { "hint_os", 'text(tostring(os.time()))' },
+  { "hint_os", 'text(tostring(os.getenv("YMIR_PARITY_UNSET")))' },
   { "hint_require", 'local m = require("foo")\ntext(tostring(m))' },
   { "hint_for_table", 'for v in {1, 2} do text(v) end' },
   { "hint_lines_index", 'local r = tools.read{path="src/b.go"}\ntext(r.lines[1])' },
