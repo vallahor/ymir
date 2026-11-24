@@ -63,7 +63,8 @@ Each line has its std citations, its use and its pitfall in std-patterns.md, by 
 - When the change is done: `zig build test --summary all`, then `zig fmt` on the changed files.
   Read the first `error:` and its `note:` lines.
 - For `std.c` and OS calls, read the definitions for each target and ABI. Type-check the
-  affected roots for each supported target: check symbol availability, types and sentinels.
+  affected roots for each supported target triple. Record the triples and exits; a cross-build
+  checks types and sentinels, not runtime behavior.
 - Use the default thread stack unless you need a different size. Check the target libc minimum
   and static TLS cost, then spawn and join a thread with that size on the target runtime.
 - Read the source, do not guess. A bug, a crash or an unclear behavior near a call into the
@@ -247,9 +248,10 @@ review commands are in performance-memory.md section 3.
 ### Tests
 
 - Reference every file with tests from a test root, directly or through a `test` block. Prove
-  reachability with a deliberate failure before the fix or a filtered run with the expected count.
+  reachability through the normal build root, not a direct file test. Filter for the new test;
+  require its name and a nonzero pass count, or observe its intended failure before the fix.
 - Run each option-gated test set with its required build flags. Check the run summary for its
-  named tests or expected count; a compile step or a skipped suite is not a pass.
+  suite-specific pass count or named passes. A compile, skip or whole-build count is not proof.
 - Return a named error when a fixture lookup fails, not `orelse unreachable` or `.?`. Run a
   missing-key case and use `expectError` to check that it fails without a panic.
 - Use `std.testing.allocator` (fails on a leak or a double free) and `std.testing.io`.
