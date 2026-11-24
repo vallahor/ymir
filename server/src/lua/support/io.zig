@@ -58,6 +58,8 @@ pub const Io = struct {
     sys: std.Io = undefined,
     /// The process's environment (os.getenv, os.tmpname).
     env: ?*const std.process.Environ.Map = null,
+    /// The host's tools in place of `sys` (codemode), or null.
+    effects: ?Effects = null,
     files: std.ArrayList(File) = .empty,
     open: std.ArrayList(FileId) = .empty, // disk files stored at the end, in open order
     stdin: FileId = undefined,
@@ -122,6 +124,25 @@ pub fn mode_ok(mode: []const u8) bool {
 }
 
 pub const Loaded = union(enum) { data: []const u8, fail: []const u8 };
+
+/// The file effects of a run whose files go through the host's tools (codemode): each one is a
+/// tool call that the run's calls list shows. Null in `Io.effects`: the effects go through `sys`.
+pub const Effects = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+
+    /// A tool call can end the run (stop, a raised failure): the evaluator's errors.
+    pub const Error = error{ LuaError, OutOfMemory, WriteFailed };
+
+    pub const VTable = struct {
+        /// path's exact bytes through the read tool, or the tool's failure text.
+        load: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Error!Loaded,
+    };
+
+    pub fn load(effects: Effects, arena: Allocator, path: []const u8) Error!Loaded {
+        return effects.vtable.load(effects.context, arena, path);
+    }
+};
 
 /// Path's exact bytes (at most FILE_MAX), or why not.
 pub fn load(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!Loaded {

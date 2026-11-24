@@ -25,6 +25,8 @@ const lib = @import("../lua/lib.zig");
 const json = @import("../lua/json.zig");
 const support_json = @import("../lua/support/json.zig");
 const coordination_module = @import("../runner/coordination.zig");
+const support_io = @import("../lua/support/io.zig");
+const lua_load = @import("../lua/load.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
@@ -1504,6 +1506,25 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
+    ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
+    try lua_load.setup_files(ev);
+}
+
+/// The script's file effects: each one is a catalog call that the calls list shows.
+const FILE_EFFECTS: support_io.Effects.VTable = .{ .load = effects_load };
+
+/// path's exact bytes through the read tool (loadfile, dofile, require), or its failure text.
+fn effects_load(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) support_io.Effects.Error!support_io.Loaded {
+    const ev: *Eval = @ptrCast(@alignCast(context));
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    const read = try Link.read(&link, arena, path);
+    if (read.binary) return .{ .fail = "is a binary file" };
+    if (read.err.len > 0) return .{ .fail = read.err };
+    return .{ .data = read.content };
 }
 
 /// s.KEY of a string the string library does not give, or s.lines (Eval.on_string_field):

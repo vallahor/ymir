@@ -305,6 +305,8 @@ local RESULTS = {
   { "load_number_arg", 'local ok, e = pcall(load, 42)\ntext(tostring(ok))\ntext(tostring(e))' },
   { "loadfile_absent", 'local ok, e = pcall(loadfile, "x.lua")\ntext(tostring(ok))\ntext(tostring(e))' },
   { "dofile_absent", 'dofile("x.lua")' },
+  { "require_file", 'tools.write{path="pmod.lua", content="#!/bin/lua\\nreturn {v = 7, name = ...}\\n"}\n' ..
+    'local m = require("pmod")\ntext(m.v .. " " .. m.name .. " " .. tostring(require("pmod") == m))' },
   { "discover_signature_miss", 'text(signature("nope_tool"))' },
   { "discover_contract_miss", 'text(contract("nope_tool"))' },
   { "discover_tool_miss", 'text(tools.nope_tool{})' },

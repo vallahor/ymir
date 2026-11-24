@@ -72,6 +72,20 @@ const Rule = struct {
 
 const RULES = [_]Rule{
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
+    // The modules and the chunk of loadfile, dofile and require.
+    .{
+        .name = "read",
+        .has = "\"./mod.lua\"",
+        .details = "{\"path\":\"./mod.lua\",\"content\":\"#!/bin/lua\\nlocal name, file = ...\\n" ++
+            "return {name = name, file = file}\\n\"}",
+    },
+    .{ .name = "read", .has = "\"./bad.lua\"", .details = "{\"content\":\"return +\\n\"}" },
+    .{ .name = "read", .has = "\"./nope", .text = "no such file", .failed = true },
+    .{
+        .name = "read",
+        .has = "\"lib.lua\"",
+        .details = "{\"content\":\"#!/bin/lua\\ngreet = 'hi'\\nreturn 1, 2\\n\"}",
+    },
     .{ .name = "read", .has = "\"[exit 0]\"", .text = "no such file", .failed = true },
     .{
         .name = "read",
@@ -1070,6 +1084,53 @@ test "codemode helpers: a file helper takes the exact bytes of one raw read, wit
         .{
             .source = "return select(2, pcall(read_all, 'bin.dat'))",
             .text = "[string \"codemode\"]:1: read_all(bin.dat): is a binary file",
+        },
+    });
+}
+
+test "codemode files: loadfile, dofile and require read each file through the read tool" {
+    try expect_cases(&.{
+        .{
+            .source = "return select(2, loadfile('missing'))",
+            .text = "cannot open missing: No such file or directory",
+            .calls = "read {\"path\":\"missing\",\"raw\":true}\n",
+        },
+        .{
+            .source = "return select(2, pcall(dofile, 'missing'))",
+            .text = "cannot open missing: No such file or directory",
+        },
+        .{ .source = "local a, b = dofile('lib.lua') return greet..a..b", .text = "hi12" },
+        .{
+            .source = "local m, f = require('mod') local m2 = require('mod') " ++
+                "return m.name..' '..m.file..' '..f..' '..tostring(m == m2)",
+            .text = "mod ./mod.lua ./mod.lua true",
+            .calls = "read {\"path\":\"./mod.lua\",\"raw\":true}\n",
+        },
+        .{
+            .source = "return select(2, pcall(require, 'nope'))",
+            .text = "module 'nope' not found:\n\tno field package.preload['nope']\n\t" ++
+                "no file './nope.lua'\n\tno file './nope/init.lua'",
+            .calls = "read {\"path\":\"./nope.lua\",\"raw\":true}\n" ++
+                "read {\"path\":\"./nope/init.lua\",\"raw\":true}\n",
+        },
+        .{
+            .source = "return (select(2, pcall(require, 'bad')):match('^[^\\n]*\\n\\t[^:]*:1:'))",
+            .text = "error loading module 'bad' from file './bad.lua':\n\t./bad.lua:1:",
+        },
+        .{
+            .source = "package.preload.p = function(n, d) return n..d end " ++
+                "local v, d = require('p') return v..' '..d..' '..require('p')",
+            .text = "p:preload: :preload: p:preload:",
+        },
+        .{
+            .source = "return select(2, package.searchpath('a.b', 'nope/?.zz;;./nope?'))",
+            .text = "no file 'nope/a/b.zz'\n\tno file './nopea/b'",
+        },
+        .{
+            .source = "return package.path..'|'..package.cpath..'|'..tostring(package.loaded." ++
+                "string == string)..tostring(package.loaded._G == _G)..tostring(package." ++
+                "searchers)",
+            .text = "./?.lua;./?/init.lua||truetruenil",
         },
     });
 }
