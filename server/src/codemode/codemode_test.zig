@@ -2457,6 +2457,20 @@ const AllThere = struct {
     }
 };
 
+test "tool_renamed: tools.ymir_plan raises the new name and calls nothing" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go("tools.ymir_plan{}", r.opts());
+    try testing.expect(r.result.failed);
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(std.mem.find(
+        u8,
+        r.result.text,
+        "no tool ymir_plan: it is plan now; call tools.plan{...} in codemode",
+    ) != null);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode: a stop during the gate's approval wait leaves the call unfinished" {
     const Stopper = struct {
         stop: *std.atomic.Value(bool),

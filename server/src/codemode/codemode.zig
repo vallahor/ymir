@@ -27,6 +27,7 @@ const support_json = @import("../lua/support/json.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const catalog_module = @import("catalog.zig");
+const harness_catalog = @import("../harness/catalog.zig");
 const static_check = @import("static_check.zig");
 const file_helpers = @import("file_helpers.zig");
 const helpers = @import("helpers.zig");
@@ -1584,6 +1585,15 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
     assert(t.kind == .table);
     if (k.kind != .string) return lib.ret1(ev, NIL);
     const name = value.as_str(&ev.o, k);
+    // tools.ymir_plan: a function that raises the refusal with the new name.
+    const old = name_check.unprefixed(name) orelse name;
+    if (harness_catalog.new_name(old) != null) {
+        const f = try lib.builtin(ev, "renamed", tools_renamed);
+        const vals = try ev.arena.alloc(Value, 1);
+        vals[0] = try value.str_copy(&ev.o, ev.arena, old);
+        ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+        return lib.ret1(ev, f);
+    }
     const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
     for (runner_of(ev).tools) |tool| {
         if (std.mem.eql(u8, tool.name, base)) return lib.ret1(
@@ -1592,6 +1602,14 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
         );
     }
     return lib.ret1(ev, NIL);
+}
+
+/// tools.X for an old tool name: raises the one-line refusal that names the new one.
+fn tools_renamed(ev: *Eval, _: []const Value, f: FuncId) LuaFailure![]const Value {
+    const vals = ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f))];
+    const old = value.as_str(&ev.o, vals[0]);
+    const now = harness_catalog.new_name(old).?;
+    return eval.throw(ev, try ev.arena.print(harness_catalog.RENAMED_REFUSAL, .{ old, now, now }));
 }
 
 /// Wrap helpers for outcomes without adding read-only helpers to the effect trace.
@@ -3605,6 +3623,11 @@ fn start_catalog(
     args_json: []const u8,
     structured: bool,
 ) Allocator.Error!CatalogJob {
+    // tools.ymir_plan and the other old names: refused with the new name, before the gate.
+    if (harness_catalog.new_name(name)) |now| return .{ .refused = .{
+        .text = try arena.print(harness_catalog.RENAMED_REFUSAL, .{ name, now, now }),
+        .failed = true,
+    } };
     if (runner.options.gate) |gate| {
         // Time spent waiting for permission is not script execution time.
         const before = runner.clock.mark();

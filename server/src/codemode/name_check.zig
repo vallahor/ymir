@@ -2,7 +2,8 @@
 //! parse tree against the globals the run's setup made. It refuses before any call runs, so no
 //! half-done effects remain. It finds:
 //!   - a call of a global that the globals and the script do not define;
-//!   - a call of `tools.NAME` that is no entry of the tools table and no alias of a tool;
+//!   - a call of `tools.NAME` that is no entry of the tools table, no alias of a tool and no
+//!     old tool name;
 //!   - re.find, re.match, re.gmatch or re.gsub with a literal pattern (and flags) the regex
 //!     engine refuses;
 //!   - `local x = lines(...)` (or string.lines, string.gmatch, re.gmatch), then `#x` or `x[i]`:
@@ -19,6 +20,7 @@ const NodeId = ast_module.NodeId;
 const value = @import("../lua/value.zig");
 const hint_module = @import("hint.zig");
 const regex_call = @import("../regex/call.zig");
+const harness_catalog = @import("../harness/catalog.zig");
 
 /// The end of the check's error: nothing ran.
 pub const PRE_CHECK_NOTE = "no code ran: the check before the run found it";
@@ -279,6 +281,8 @@ fn call_problem(
         if (unprefixed(name)) |base| {
             if (is_tool(base, reach.tool_names)) return null;
         }
+        // tools.ymir_plan: the run raises the refusal that names the new tool.
+        if (harness_catalog.new_name(unprefixed(name) orelse name) != null) return null;
         return try arena.print(
             "[string \"codemode\"]:{d}: attempt to call a nil value (field '{s}')",
             .{ node.line, name },
