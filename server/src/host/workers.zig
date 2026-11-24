@@ -126,6 +126,12 @@ pub const Project = struct {
 
 const RUNNERS: Scheduler.Runners.VTable = .{ .spawn = spawn, .kill = kill };
 
+/// Marks each slot of `table` closed. Only the `open` flag is written: `open` sets the other
+/// fields, so a slot that never opens keeps its pages untouched and out of the host's memory.
+pub fn init_table(table: []Project) void {
+    for (table) |*entry| entry.open = false;
+}
+
 /// Opens the bell and arms the slice timer. Without a bell, the slice alone reads the rows.
 pub fn start(h: *Host) void {
     h.bell = bell_module.open(h.io) catch |err| no_bell: {
@@ -1180,6 +1186,67 @@ fn clip(text: []const u8) []const u8 {
 }
 
 const testing = std.testing;
+
+test "workers table: every slot opens and closes again, and an index past the table does not" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var loop = try host.Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+    var pool = try host.Pool.init(gpa, io, &loop, host.token(.pool_signal, 0, 0, 0), .{
+        .threads = 1,
+        .jobs_max = 4,
+    });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const table = try gpa.alloc(Project, host.PROJECTS_MAX);
+    defer gpa.free(table);
+    init_table(table);
+    var h: Host = undefined;
+    h = .{
+        .gpa = gpa,
+        .io = io,
+        .loop = &loop,
+        .pool = &pool,
+        .config = .{
+            .listen_dir = "",
+            .starter = .{ .context = &h, .vtable = &.{ .start = DeleteReceiver.no_start } },
+            .build = "",
+            .clock = clock.clock(),
+        },
+        .workers = table,
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.arena.deinit();
+    defer h.out.deinit();
+    defer h.projects.deinit(gpa);
+    // The pool ends first: no preparation job is left when the projects close.
+    defer stop(&h);
+    defer pool.deinit();
+    for (0..host.PROJECTS_MAX + 1) |index| {
+        const root = try std.fs.path.join(arena, &.{ base, try arena.print("p{d}", .{index}) });
+        try std.Io.Dir.cwd().createDirPath(io, root);
+        try h.projects.append(gpa, .{ .root = root, .id = try arena.print("id{d}", .{index}) });
+    }
+    for (table) |*slot| try testing.expect(!slot.open);
+    // Each slot opens, closes and opens again, up to the table's limit.
+    for (0..host.PROJECTS_MAX) |index| {
+        try testing.expect(open(&h, @intCast(index), .create));
+        try testing.expect(table[index].open);
+        try testing.expectEqual(@as(u32, @intCast(index)), table[index].index);
+        close(&h, &table[index]);
+        try testing.expect(!table[index].open);
+        try testing.expect(open(&h, @intCast(index), .existing));
+    }
+    // A project past the table has no workers.
+    try testing.expect(!open(&h, host.PROJECTS_MAX, .create));
+}
+
 const DeleteReceiver = struct {
     const gpa = testing.allocator;
     const io = testing.io;
