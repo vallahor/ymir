@@ -987,6 +987,20 @@ fn draw_files(view: *DiffView, ctx: *Context, sizes: Sizes, code_font: i32) Erro
         .clip_x = true,
         .clip_y = true,
     });
+    if (view.count == 0 and ctx.metrics.unit == .pixel) {
+        _ = try ymui.column_begin(ctx, @src(), .{
+            .width = .grow,
+            .height = .grow,
+            .padding = .md,
+            .align_x = .center,
+            .align_y = .center,
+        });
+        _ = try ymui.label(ctx, @src(), "No recorded patches.", .{
+            .color = .faint,
+            .role = .small,
+        });
+        ymui.column_end(ctx);
+    }
     if (view.copied != null and ctx.now_ms >= view.copied_at_ms + COPIED_MS) view.copied = null;
     if (view.copied != null) ctx.wake_at(view.copied_at_ms + COPIED_MS, @src());
     const tint = try view.reveal_tint(ctx);

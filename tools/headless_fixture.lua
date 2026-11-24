@@ -243,6 +243,10 @@ function builders.sidebar_menus(fx)
   session(fx, "aaa", "2026-01-01T10:00:00.000Z", { "user", "alpha one" })
   session(fx, "aab", "2026-01-02T10:00:00.000Z", { "user", "alpha two" })
   session(fx, "bbb", "2026-01-03T10:00:00.000Z", { "user", "beta one" })
+  -- Each fixture session has its own transcript as well as the launch index.
+  for _, s in ipairs(fx.sessions) do
+    write(fx, "sessions/" .. s.id .. ".jsonl", table.concat(s.lines, "\n") .. "\n")
+  end
 end
 
 -- One session of the launch folder, open at the start: a prompt and its answer.
@@ -566,7 +570,8 @@ local USES = {
   sidebar_dots = { "sidebar_dots", "a11y_status", "host_stale", "qa2_bg_events", "qa_agent_exit",
     "vis2_worker_result", "vis3_new", "vis3_sidebar", "reopen_sessions", "settings_leave" },
   worker_menu = { "menu_covers", "dismiss_workers" },
-  sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "sidebar_hide", "wave2_menus",
+  sidebar_menus = { "sidebar_menus", "a11y_keys_tips", "a11y_keys_palette",
+    "sidebar_hide", "wave2_menus",
     "wave3_end_shortcuts", "tooltip" },
   btw = { "btw", "btw_mode", "oracle", "tabs_follow", "queue_images_btw",
     "queue_images_sessions" },

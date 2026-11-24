@@ -184,10 +184,12 @@ pub const Window = struct {
         motion: *Motion,
         status_format: *StatusFormat,
         spacing: *Spacing,
+        ui_font: *i32,
         code_font: *i32,
         themes: *WindowThemes,
         profiles: *WorkerProfiles,
         storage_page: *StoragePage,
+        install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
     ) Error!?Action {
         std.debug.assert(window.shown);
@@ -217,6 +219,7 @@ pub const Window = struct {
         const local_dirty = if (pixel_settings) switch (window.schema_page orelse .general) {
             .appearance => !shadows.* or motion.enabled != motion.system_default or
                 !std.meta.eql(spacing.*, Spacing.DEFAULT) or
+                ui_font.* != Spacing.UI_FONT_DEFAULT or
                 code_font.* != Spacing.CODE_FONT_DEFAULT or
                 themes.selected.get(.interface) != .inherit or
                 themes.selected.get(.code) != .inherit,
@@ -232,6 +235,7 @@ pub const Window = struct {
                     shadows.* = true;
                     motion.enabled = motion.system_default;
                     spacing.* = Spacing.DEFAULT;
+                    ui_font.* = Spacing.UI_FONT_DEFAULT;
                     code_font.* = Spacing.CODE_FONT_DEFAULT;
                     themes.select(.interface, .inherit);
                     themes.select(.code, .inherit);
@@ -250,6 +254,8 @@ pub const Window = struct {
             ctx.refresh(@src());
             return keyed;
         }
+        const page_input_focused = window.schema_page == .skills and
+            install_skills.field != .none and ctx.focus == install_skills.field;
         if (sizes.narrow) {
             // A fixed height: the body is the one box that Clay compresses, to the exact pixel.
             _ = try ymui.row_begin(ctx, @src(), .{
@@ -259,7 +265,7 @@ pub const Window = struct {
                 .padding_y = .xs,
                 .fill = .surface,
             });
-            try window.search_field(ctx, palette, sizes);
+            try window.search_field(ctx, palette, sizes, page_input_focused);
             ymui.row_end(ctx);
         }
         _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
@@ -287,7 +293,7 @@ pub const Window = struct {
                 .padding_top = if (pixel) .none else .sm,
                 .padding_bottom = if (pixel) .toolbar_pad else .sm,
             });
-            try window.search_field(ctx, palette, sizes);
+            try window.search_field(ctx, palette, sizes, page_input_focused);
             ymui.row_end(ctx);
         }
         if (searching and !sizes.narrow) {
@@ -322,10 +328,12 @@ pub const Window = struct {
             motion,
             status_format,
             spacing,
+            ui_font,
             code_font,
             themes,
             profiles,
             storage_page,
+            install_skills,
             pulls,
         );
         if (!window.shown or window.schema_page != .github) pulls.draft.clear();
@@ -412,7 +420,13 @@ pub const Window = struct {
 
     /// The query field: a text input with its edit menu. Escape, the arrows and Enter act on
     /// the results; `/` gives it the focus.
-    fn search_field(window: *Window, ctx: *Context, palette: *Palette, sizes: Sizes) Error!void {
+    fn search_field(
+        window: *Window,
+        ctx: *Context,
+        palette: *Palette,
+        sizes: Sizes,
+        page_input_focused: bool,
+    ) Error!void {
         // The input's id from the last frame: its keys come before the input sees them.
         const id = window.field_menu.field;
         for (ctx.frame_events()) |*event| {
@@ -437,9 +451,11 @@ pub const Window = struct {
                         } else if (focused) {
                             ctx.focus = .none;
                         } else window.close(ctx, palette),
-                        .codepoint => if (!focused and key.codepoint == '/' and id != .none) {
+                        .codepoint => {
+                            if (focused or page_input_focused) continue;
+                            if (key.codepoint != '/' or id == .none) continue;
                             ctx.focus_from_keyboard(id, @src());
-                        } else continue,
+                        },
                         .up, .down, .enter => if (focused) {
                             if (window.len > 0) window.result_key(ctx, palette, key.code);
                         } else continue,
@@ -681,10 +697,12 @@ pub const Window = struct {
         motion: *Motion,
         status_format: *StatusFormat,
         spacing: *Spacing,
+        ui_font: *i32,
         code_font: *i32,
         themes: *WindowThemes,
         profiles: *WorkerProfiles,
         storage_page: *StoragePage,
+        install_skills: *@import("InstallSkills.zig"),
         pulls: *@import("PullRequests.zig"),
     ) Error!?Action {
         const page = window.schema_page orelse {
@@ -721,7 +739,7 @@ pub const Window = struct {
             try reduce_motion_row(ctx, motion);
             const action = try window.schema_rows(ctx, palette, status, page);
             try @import("settings_themes.zig").draw(ctx, &window.select, themes);
-            try @import("spacing_settings.zig").draw(ctx, spacing, code_font);
+            try @import("spacing_settings.zig").draw(ctx, spacing, ui_font, code_font);
             return action;
         }
         if (page == .status_bar and ctx.metrics.unit == .pixel) {
@@ -730,6 +748,10 @@ pub const Window = struct {
         }
         if (page == .storage and ctx.metrics.unit == .pixel) {
             try storage_page.draw(ctx);
+            return null;
+        }
+        if (page == .skills and ctx.metrics.unit == .pixel and install_skills.available) {
+            try install_skills.draw(ctx);
             return null;
         }
         if (page == .workers and ctx.metrics.unit == .pixel) {

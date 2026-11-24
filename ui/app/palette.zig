@@ -151,6 +151,10 @@ pub const Action = union(enum) {
     models,
     /// The command palette's "Settings: PAGE": the Settings window at this page.
     page: Page,
+    toggle_changes,
+    compact,
+    copy_session_path,
+    manage_skills,
 };
 
 pub const Row = struct {
@@ -187,6 +191,9 @@ pub const Palette = struct {
     shown: bool = false,
     from_footer: bool = false,
     level: Level = .settings,
+    workspace_actions_only: bool = false,
+    can_copy_session_path: bool = false,
+    can_install_skills: bool = false,
     /// The index in `schema` of the setting whose level shows.
     setting: u8 = 0,
     /// The levels above the one that shows, the top first.
@@ -476,6 +483,7 @@ pub const Palette = struct {
                 .model, .typed, .toggle, .number, .text, .reset, .model_of, .thinking => null,
             },
             .settings, .themes, .open, .builtin, .insert, .grammars, .models, .page => null,
+            .toggle_changes, .compact, .copy_session_path, .manage_skills => null,
         };
     }
 
@@ -737,34 +745,57 @@ pub const Palette = struct {
             // The filter line is the typed value.
             .edit => return buffer[0..0],
             .command => {
-                buffer[count] = .{ .label = "Model…", .action = .models };
-                count += 1;
-                const options = status.thinking_options();
-                if (options.count() > 1) {
-                    for (std.enums.values(Thinking)) |level_value| {
-                        if (!options.contains(level_value)) continue;
-                        buffer[count] = .{
-                            .label = THINKING_ACTIONS.get(level_value),
-                            .split = "Thinking level".len,
-                            .marked = status.thinking_level() == level_value,
-                            .action = thinking_action(level_value),
-                        };
-                        count += 1;
-                    }
+                if (palette.can_install_skills) {
+                    buffer[count] = .{ .label = "Manage skills…", .action = .manage_skills };
+                    count += 1;
                 }
-                if (status.current[status_file.MODE_SETTING]) |current| {
-                    for (std.enums.values(status_file.Mode)) |mode| {
-                        const index = @backingInt(mode);
-                        buffer[count] = .{
-                            .label = MODE_ACTIONS.get(mode),
-                            .split = "Mode:".len,
-                            .marked = current == index,
-                            .action = mode_action(mode),
-                        };
-                        count += 1;
+                buffer[count] = .{ .label = "Toggle Diff panel", .action = .toggle_changes };
+                count += 1;
+                if (palette.can_copy_session_path) {
+                    buffer[count] = .{
+                        .label = "Copy session path",
+                        .action = .copy_session_path,
+                    };
+                    count += 1;
+                }
+                if (!palette.workspace_actions_only) {
+                    buffer[count] = .{ .label = "Compact context", .action = .compact };
+                    count += 1;
+                    buffer[count] = .{ .label = "Model…", .action = .models };
+                    count += 1;
+                    const options = status.thinking_options();
+                    if (options.count() > 1) {
+                        for (std.enums.values(Thinking)) |level_value| {
+                            if (!options.contains(level_value)) continue;
+                            buffer[count] = .{
+                                .label = THINKING_ACTIONS.get(level_value),
+                                .split = "Thinking level".len,
+                                .marked = status.thinking_level() == level_value,
+                                .action = thinking_action(level_value),
+                            };
+                            count += 1;
+                        }
+                    }
+                    if (status.current[status_file.MODE_SETTING]) |current| {
+                        for (std.enums.values(status_file.Mode)) |mode| {
+                            const index = @backingInt(mode);
+                            buffer[count] = .{
+                                .label = MODE_ACTIONS.get(mode),
+                                .split = "Mode:".len,
+                                .marked = current == index,
+                                .action = mode_action(mode),
+                            };
+                            count += 1;
+                        }
                     }
                 }
                 for (std.enums.values(Page), PAGE_LABELS) |page, label| {
+                    if (palette.workspace_actions_only) {
+                        switch (page) {
+                            .appearance, .github => {},
+                            else => continue,
+                        }
+                    }
                     buffer[count] = .{ .label = label, .split = PAGE_SPLIT, .action = .{
                         .page = page,
                     } };
@@ -958,7 +989,7 @@ pub const Palette = struct {
                 palette.open_models();
                 return null;
             },
-            .page => {
+            .page, .toggle_changes, .compact, .copy_session_path, .manage_skills => {
                 palette.close();
                 return action;
             },

@@ -708,6 +708,13 @@ fn add_gui(
         .filters = test_filters,
     });
     ui_test.dependOn(&b.addRunArtifact(terminal_tests).step);
+    var skill_options = main_options;
+    skill_options.root_source_file = b.path("ui/gui/skill_install.zig");
+    const skill_tests = b.addTest(.{
+        .root_module = b.createModule(skill_options),
+        .filters = test_filters,
+    });
+    ui_test.dependOn(&b.addRunArtifact(skill_tests).step);
     // Exercise SDL event translation and the app together without a window or a host.
     var drop_options = main_options;
     drop_options.root_source_file = b.path("ui/gui/composer_drop_test.zig");

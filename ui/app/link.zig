@@ -283,6 +283,7 @@ fn perform_intent(
         },
         .create => try create(app, client, arena, project),
         .submit => |mode| try submit(app, client, arena, project, mode),
+        .compact => if (app.current()) |id| try compact(client, arena, id),
         .queue_action => |action| try queue_link.act(app, client, arena, action),
         .interrupt => try interrupt(app, client, arena),
         .respond => |answer| try respond(app, client, arena, answer),
@@ -351,6 +352,10 @@ pub fn is_compact(text: []const u8) bool {
     return commands.has(std.mem.trim(u8, text, " \t\r\n"));
 }
 
+fn compact(client: *Client, arena: Allocator, id: []const u8) Error!void {
+    _ = try client.call(arena, .@"context/compact", .{ .session = id });
+}
+
 /// `turn/start` with the composer's text; while a turn runs the server queues it. With no open
 /// session one is made first. A refusal keeps the text and shows the reason.
 fn submit(
@@ -369,7 +374,7 @@ fn submit(
     if (app.composer.shell()) |kind| return exec(app, client, arena, kind, exclude);
     const session = try arena.dupe(u8, app.current().?);
     if (is_compact(app.composer.text())) {
-        _ = client.call(arena, .@"context/compact", .{ .session = session }) catch |err|
+        compact(client, arena, session) catch |err|
             return report(app, client, "context/compact", err);
         app.composer.sent(false);
         return;

@@ -101,7 +101,9 @@ pub fn page_column_begin(ctx: *Context, src: Source, options: PageOptions) Error
         ctx.handle(event, src);
         const down, _ = ymui.scroll.wheel_axes(wheel);
         const rows = ymui.scroll.wheel_rows(&scroll.remainder, down);
-        scroll.offset += @as(f32, @floatFromInt(rows)) * WHEEL_LINES * ctx.metrics.line;
+        // Settings has a continuous page in the GUI. Keep the row step for cell layouts.
+        const lines = if (ctx.metrics.unit == .pixel) 1 else WHEEL_LINES;
+        scroll.offset += @as(f32, @floatFromInt(rows)) * lines * ctx.metrics.line;
     };
     const content = ymui.id.make(viewport, content_src(), .none);
     const view = ctx.box_of(viewport);

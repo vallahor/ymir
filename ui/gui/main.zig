@@ -791,6 +791,8 @@ fn app_loop(
     var terminals: @import("TerminalRuntime.zig") = .{};
     defer terminals.deinit(app.gpa);
     app.terminals.available = @TypeOf(terminals).supported;
+    const home = loop.environ.get("HOME");
+    app.install_skills.available = home != null;
     const frames_max = loop.frames_max;
     var schedule: ymui.renderer.Schedule = .{ .input = true };
     // A frame is due at once: the host or the last intent changed the app.
@@ -803,6 +805,7 @@ fn app_loop(
         if (renderer.frame_delay(schedule, pending != null) == 0) {
             const reason: gui.frame_stats.Reason = pending orelse
                 if (schedule.input) .input else .deadline;
+            @import("session_path.zig").find(app, renderer.io, .{ .project = loop.project_folder });
             const frame = try renderer.draw(ctx, app, loop.report, reason);
             const image_opened = @import("composer_image.zig").open(app, renderer);
             if (app.composer.pick_files) {
@@ -839,8 +842,9 @@ fn app_loop(
             );
             const storage_changed = @import("state_store").Persistence
                 .refresh_storage(renderer.io, app, loop.state_dir);
+            const skill_added = @import("skill_install.zig").perform(app, renderer.io, home);
             pending = if (app.intent != .none or export_request != null or
-                image_opened or files_changed or storage_changed)
+                image_opened or files_changed or storage_changed or skill_added)
                 .intent
             else if (frames_max != null) .forced else null;
             frames += 1;
