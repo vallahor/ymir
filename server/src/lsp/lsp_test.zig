@@ -1540,6 +1540,34 @@ test "lsp check: a missing server adds no lsp line and the file stays uncovered"
     try testing.expectEqual(@as(u32, 0), fixture.servers.count());
 }
 
+test "lsp check: a file outside the workspace gets the diagnostics of its server" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.tmp.dir.createDirPath(testing.io, "out");
+    try fixture.write("out/a.fk", SOURCE);
+    const outside = try std.fs.path.join(
+        arena,
+        &.{ std.fs.path.dirname(fixture.workspace).?, "out", "a.fk" },
+    );
+    try testing.expectEqualStrings(
+        "fake-lsp",
+        (try fixture.client.server_of(arena, &fixture.table, outside)).?,
+    );
+    const text = try check_text(&fixture,
+        \\local ok, report = check{paths={"../out/a.fk"}, expect="any"}
+        \\text(tostring(ok))
+        \\text(report)
+    );
+    try testing.expectEqualStrings(try arena.print("false\n" ++
+        "no check for: {s} (Settings → Code checks, ~/.ymir/checks.json)\n" ++
+        "lsp fake-lsp: 0 errors, 1 warnings, 0 other (push, S s)\n" ++
+        "{s}:2:3: warning: fake warning v1", .{ outside, outside }), text);
+    try testing.expectEqual(@as(u32, 1), fixture.servers.count());
+}
+
 test "lsp check: two marker roots start two servers, one per server id and root" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
