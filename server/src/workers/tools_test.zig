@@ -261,7 +261,10 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    for (Coordinator.TOOLS) |tool| try testing.expect(tool.strict);
+    for (Coordinator.TOOLS) |tool| {
+        const harness = !std.mem.eql(u8, tool.name, "consult");
+        try testing.expectEqual(harness, tool.strict);
+    }
     // `txet` is one swap from the required `text`: the call takes it as text.
     const fixed = try rig.go("return tools.msg{to=\"yw_x\", txet=\"why?\"}");
     try testing.expect(!fixed.failed);
@@ -283,9 +286,42 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
         "return tools.review({verdict=\"approve\", step=1}, {expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(u8, missing.text, "review: text is required") != null);
-    const no_question = try rig.go("return tools.consult({handoff=\"x\"}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, no_question.text, "consult: question is required") != null);
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+}
+
+test "workers tools: consult takes the reference arguments and refuses with the reference texts" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // The schema the model reads: the context values and the field descriptions.
+    const schema = try rig.go("for _, t in ipairs(TOOL_CATALOG) do if t.name == 'consult' then " ++
+        "local p = t.schema.properties return p.context.enum[1]..' '..p.context.enum[2]..' | '.." ++
+        "p.model.description..' | '..tostring(t.strict) end end");
+    try testing.expectEqualStrings(
+        "handoff full | provider/id[:thinking]; default: yours at thinking high | false",
+        schema.text,
+    );
+    // A missing question is an empty one.
+    const no_question = try rig.go("return tools.consult({handoff=\"x\"}, {expect=\"fail\"})");
+    try testing.expectEqualStrings("consult: the question is empty", no_question.text);
+    const bad_context = try rig.go(
+        "return tools.consult({question=\"q\", context=\"all\"}, {expect=\"fail\"})",
+    );
+    try testing.expectEqualStrings(
+        "consult: context is handoff or full, not \"all\"",
+        bad_context.text,
+    );
+    const bad_model = try rig.go(
+        "return tools.consult({question=\"q\", model=\" opus \"}, {expect=\"fail\"})",
+    );
+    try testing.expectEqualStrings("consult: model: \"opus\" is not provider/id", bad_model.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+    // An unknown field is ignored; a given model runs the consultant, trimmed.
+    rig.direct.end = .{ .done = "Yes." };
+    const got = try rig.go("return tools.consult{question=\"q\", extra=1, model=\" a/b \"}");
+    try testing.expect(!got.failed);
+    try testing.expect(std.mem.startsWith(u8, got.text, "Yes.\n\n[consultant "));
+    try testing.expectEqualStrings("a/b", rig.scheduler.actor.get(0).model);
 }
 
 test "workers tools: consult starts a read-only consultant and returns its answer" {

@@ -342,10 +342,11 @@ pub const TOOLS = [_]Tool{
         .name = "consult",
         .description = "Ask a read-only consultant one question; its answer is this call's " ++
             "result. Blocks until it ends or you are stopped. No recursion.",
-        .schema_json = schema_of(Coordinator.ConsultArgs),
+        .schema_json = CONSULT_SCHEMA,
         .effect = .agents,
         .fields = &.{ "question", "handoff", "context", "model" },
-        .strict = true,
+        // Not a harness tool: an unknown field is ignored and a missing question is empty.
+        .strict = false,
     },
     .{
         .name = "query",
@@ -648,7 +649,7 @@ fn dispatch(
             arena,
             try parse(query_module.Args, arena, args_json),
         ),
-        .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
+        .consult => coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json)),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
         .claim => if (coordinator.control.claim_fn) |claim|
             claim(coordinator.control.context, arena, args_json)
@@ -696,8 +697,17 @@ pub const DecisionsArgs = struct {
     offset: i64 = 0,
 };
 
+/// The consult tool's schema, in the bytes the model reads.
+const CONSULT_SCHEMA = "{\"properties\":{\"context\":{\"description\":\"full: it starts from " ++
+    "your context; default handoff\",\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"}," ++
+    "\"handoff\":{\"description\":\"what it needs: decisions, constraints, paths and lines, " ++
+    "what you tried; a few thousand tokens at most\",\"type\":\"string\"},\"model\":" ++
+    "{\"description\":\"provider/id[:thinking]; default: yours at thinking high\",\"type\":" ++
+    "\"string\"},\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]," ++
+    "\"type\":\"object\"}";
+
 const ConsultArgs = struct {
-    question: []const u8,
+    question: []const u8 = "",
     handoff: []const u8 = "",
     context: []const u8 = "",
     model: []const u8 = "",
@@ -730,6 +740,12 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
             "consult: context is handoff or full, not \"{s}\"",
             .{args.context},
         );
+    const model = std.mem.trim(u8, args.model, " \t\r\n");
+    if (model.len > 0 and !requests.valid_model(model)) return coordinator.refuse(
+        arena,
+        "consult: model: {f} is not provider/id",
+        .{std.json.fmt(model, .{})},
+    );
     const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(
         arena,
         "consult: no host to wait on here",
@@ -767,7 +783,8 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
         .cwd = coordinator.caller.cwd,
         .task = task.written(),
         .agent = .consultant,
-        .model = args.model,
+        // No model given: the caller's own.
+        .model = try coordinator.control.start_model(arena, model),
         .policy = coordinator.caller.policy,
         .security = .read_only,
         // A death is the answer's failure, not a resume this wait would not see.
@@ -2032,6 +2049,17 @@ fn parse(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T 
         arena,
         text,
         .{ .ignore_unknown_fields = false, .allocate = .alloc_always },
+    );
+}
+
+/// `parse` for a tool that ignores an unknown field, as the consult tool does.
+fn parse_lenient(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T {
+    const text = if (args_json.len == 0) "{}" else args_json;
+    return std.json.parseFromSliceLeaky(
+        T,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
     );
 }
 
