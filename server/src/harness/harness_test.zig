@@ -151,14 +151,15 @@ test "harness bash: output, exit, time limit and structured details" {
     try testing.expect(std.mem.startsWith(u8, timed.text, "(no output)\n[exit 137 · "));
     try testing.expect(std.mem.find(u8, timed.text, " · timed out after 1 s]\n") != null);
 
-    // 100,000 lines (588,895 bytes): the line cap keeps 500 lines from the head (1,892 bytes)
-    // and 1,500 from the end (9,001 bytes); the cut line names the spill file.
-    const long = fixture.bash(
+    // 100,000 lines (588,895 bytes): the line cap of a direct call keeps 500 lines from the
+    // head (1,892 bytes) and 1,500 from the end (9,001 bytes); the cut line names the spill
+    // file. A script's call keeps the head only (its own test).
+    const long = fixture.bash_as(
         \\{"command":"seq 1 100000"}
-    );
+    , .direct);
     try testing.expect(!long.failed);
     try testing.expect(std.mem.startsWith(u8, long.text, "1\n2\n3\n"));
-    try testing.expect(std.mem.endsWith(u8, long.text, "\n99999\n100000\n"));
+    try testing.expect(std.mem.find(u8, long.text, "\n99999\n100000\n[exit 0 · ") != null);
     const note_start = std.mem.find(
         u8,
         long.text,
@@ -179,7 +180,8 @@ test "harness bash: output, exit, time limit and structured details" {
     );
     defer testing.allocator.free(spilled);
     try testing.expectEqual(@as(usize, 588895), spilled.len);
-    try testing.expectEqual(@as(usize, 2000), std.mem.count(u8, long.text, "\n") - 1);
+    // The kept lines, the cut line and the facts line.
+    try testing.expectEqual(@as(usize, 2000), std.mem.count(u8, long.text, "\n") - 2);
 
     const missing = fixture.bash(
         \\{"timeout":5}
@@ -358,6 +360,59 @@ test "harness bash: a timeout ends with the stack of the stuck process, read bef
         \\{"command":"echo hi","timeout":5}
     );
     try testing.expect(std.mem.find(u8, quick.text, "stack of ") == null);
+}
+
+test "harness bash: a script's call past the cap keeps its head and ends with the cut marker" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const marker = "[ymir: output cut here; this text is incomplete: ";
+    // 6000 lines of 10 bytes and a stderr line: over the line limit, over HEAD_MAX (a spill
+    // file of the process thread).
+    const lines_command =
+        \\{"command":"seq -f 'line %04g' 6000; echo warn >&2","structured":true}
+    ;
+    const big = fixture.bash_as(lines_command, .script);
+    try testing.expect(!big.failed);
+    const at = std.mem.find(u8, big.text, marker).?;
+    try testing.expectEqual(20_000, at);
+    try testing.expect(std.mem.startsWith(u8, big.text, "line 0001\nline 0002\n"));
+    try testing.expect(std.mem.endsWith(u8, big.text[0..at], "line 2000\n"));
+    const details = try std.json.parseFromSlice(std.json.Value, arena, big.details_json, .{});
+    const spill_path = details.value.object.get("spill").?.string;
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{
+        marker,
+        "20,000 of 60,014 bytes, lines 1–2000 of 6002; whole output: ",
+        spill_path,
+        "; read that file, not this text]\n",
+    }), big.text[at..]);
+    try testing.expect(std.mem.find(u8, big.text, "[exit ") == null);
+    try testing.expect(std.mem.find(u8, big.text, "bytes cut") == null);
+    const whole = try Io.Dir.cwd().readFileAlloc(io, spill_path, arena, .limited(1 << 20));
+    try testing.expectEqual(60_014, whole.len);
+    try testing.expect(std.mem.endsWith(u8, whole, "line 6000\n[stderr]\nwarn\n"));
+    // Under HEAD_MAX with too many lines and a failure: the trailer, then the marker last;
+    // the spill file is written here.
+    const failed = fixture.bash_as(
+        \\{"command":"seq -f 'line %04g' 3000; exit 1"}
+    , .script);
+    try testing.expect(failed.failed);
+    const mark_at = std.mem.find(u8, failed.text, marker).?;
+    try testing.expect(std.mem.find(u8, failed.text[20_000..mark_at], "[exit 1 · ") != null);
+    try testing.expect(std.mem.find(u8, failed.text[mark_at..], "20,000 of 30,000 bytes, " ++
+        "lines 1–2000 of 3000; whole output: ") != null);
+    try testing.expect(std.mem.endsWith(u8, failed.text, "; read that file, not this text]\n"));
+    // A direct call keeps the middle cut; a small script call is whole.
+    const direct = fixture.bash_as(lines_command, .direct);
+    try testing.expect(std.mem.find(u8, direct.text, " bytes cut (lines ") != null);
+    try testing.expect(std.mem.find(u8, direct.text, marker) == null);
+    const small = fixture.bash_as(
+        \\{"command":"printf 'a\\nb\\n'"}
+    , .script);
+    try testing.expectEqualStrings("a\nb\n", small.text);
 }
 
 /// The time part of a facts line: `N ms`, `N.N s` or `Nm Ns`.

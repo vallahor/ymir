@@ -163,7 +163,7 @@ pub fn write_thousands(writer: *std.Io.Writer, value: u64) std.Io.Writer.Error!v
 }
 
 /// The offset after the first `count` lines of `text` (its length when it has fewer).
-fn line_end(text: []const u8, count: u64) u64 {
+pub fn line_end(text: []const u8, count: u64) u64 {
     var at: usize = 0;
     var seen: u64 = 0;
     while (seen < count) : (seen += 1) {
