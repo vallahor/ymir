@@ -347,6 +347,24 @@ function builders.mention_nav(fx)
   write(fx, "launch/other.lua", "function same_target() end\n")
 end
 
+-- The files of mention_symbols.txt: Lua and other sources for @path:symbol completion, a
+-- quoted path with a space, nested and non-ASCII folders, and files with no outline.
+function builders.mention_symbols(fx)
+  write(fx, "launch/symbols.lua", "-- function fake_comment() end\n"
+    .. "function actual_name(value) return value end\n"
+    .. "function other_name() return 1 end\n"
+    .. "function ask_refs_parse() end\n"
+    .. "function ask_parse_num() end\n"
+    .. "function ask_parse() end\n")
+  write(fx, "launch/quoted symbols.lua", "function quoted_name() return 2 end\n")
+  write(fx, "launch/src/agent/ask.odin", "package fixture\nask_parse :: proc() {}\n")
+  write(fx, "launch/no_outline.xyz", "fake_name :: proc() {}\n")
+  write(fx, "launch/scoped/nested/target.lua", "function directory_other() end\n"
+    .. "function directory_target() return \"SOURCE_RECOVERABLE\" end\n")
+  write(fx, "launch/scoped/unsupported.xyz", "function directory_wrong() end\n")
+  write(fx, "launch/世界 dir/file.lua", "function unicode_target() end\n")
+end
+
 -- Give the script enough text to use the large-paste path, regardless of where it runs.
 function builders.large_paste(fx, script)
   local folder = path.join(path.dir(path.dir(arg[0])), "ui/gui/testdata/headless")
@@ -577,6 +595,7 @@ local USES = {
   rail_long = { "rail_long" },
   sidebar_fold_height = { "sidebar_fold_height" },
   mention_nav = { "mention_nav" },
+  mention_symbols = { "mention_symbols" },
   large_paste = { "paste_replace", "text_edit_basics" },
   fixture_sessions = { "fixture_sessions" },
   claude_subscription = { "claude_subscription_models", "claude_subscription_kept" },
