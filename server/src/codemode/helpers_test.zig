@@ -508,6 +508,8 @@ const Fake = struct {
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         const result = if (fake.git_root) |root| blk: {
+            // git{blame=} reads the file: the fake gives its exact bytes as read raw=true does.
+            if (std.mem.eql(u8, name, "read")) break :blk try fake.read(root, args_json);
             if (!structured or !std.mem.eql(u8, name, "bash")) return error.UnknownTool;
             const args = std.json.parseFromSliceLeaky(
                 struct { command: []const u8 },
@@ -522,6 +524,30 @@ const Fake = struct {
         } else try answer(fake.arena, name, args_json);
         try fake.results.append(fake.arena, result);
         return id;
+    }
+
+    fn read(fake: *Fake, root: []const u8, args_json: []const u8) error{OutOfMemory}!Result {
+        const args = std.json.parseFromSliceLeaky(
+            struct { path: []const u8, raw: bool },
+            fake.arena,
+            args_json,
+            .{},
+        ) catch return .{ .text = "bad read arguments", .failed = true };
+        const full = try std.fs.path.join(fake.arena, &.{ root, args.path });
+        const content = std.Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            full,
+            fake.arena,
+            .limited(1 << 20),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .text = "no such file", .failed = true },
+        };
+        return .{ .text = "", .details_json = try std.json.Stringify.valueAlloc(
+            fake.arena,
+            .{ .path = args.path, .content = content },
+            .{},
+        ) };
     }
 
     fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
@@ -2983,6 +3009,190 @@ test "codemode helpers: git case 43 reads one private repository through public 
     }
 }
 
+test "codemode helpers: git blame gives runs of one commit for lines and symbols" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const go = "package a\n\n// parse_args reads the flags.\n" ++
+        "func parse_args(argv []string) int {\n\tcount := 0\n\tfor _, arg := range argv {\n" ++
+        "\t\tif arg != \"\" {\n\t\t\tcount += 1\n\t\t}\n\t}\n\treturn count\n}\n\n" ++
+        "func main() {\n\t_ = parse_args([]string{\"-v\", \"x\"})\n}\n";
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.createDirPath(testing.io, "docs");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.go", .data = go });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/b.go",
+        .data = "package a\n\nfunc helper() int {\n\treturn parse_args(nil)\n}\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "docs/notes.md",
+        .data = "# Notes\n\nparse_args takes the flags.\nTODO: more flags\n",
+    });
+    var long: std.ArrayList(u8) = .empty;
+    for (0..405) |i| try long.print(arena, "line {d}\n", .{i + 1});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "long.txt", .data = long.items });
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && git add . && GIT_AUTHOR_DATE=2000-01-01T00:00:00Z " ++
+            "GIT_COMMITTER_DATE=2000-01-01T00:00:00Z git -c user.name=ymir -c " ++
+            "user.email=ymir@example.org commit -qm init && git rev-parse HEAD",
+    );
+    try testing.expect(!init.failed);
+    const hash = init.text[0..7];
+    const run = try arena.print("{s} 2000-01-01 ymir: init", .{hash});
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    const missing = "%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)";
+    const committed = [_]Case{
+        .{
+            .source = "return git{blame={path='src/a.go'}}",
+            .text = try arena.print("blame src/a.go:1-16: 1 commit\nL1-16 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='parse_args'}}",
+            .text = try arena.print(
+                "blame src/a.go:4-12 [function parse_args]: 1 commit\nL4-12 {s}",
+                .{run},
+            ),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='main'}}",
+            .text = try arena.print(
+                "blame src/a.go:14-16 [function main]: 1 commit\nL14-16 {s}",
+                .{run},
+            ),
+        },
+        // A word that no declaration names: its first line, with no kind.
+        .{
+            .source = "return git{blame={path='src/b.go', symbol='parse_args'}}",
+            .text = try arena.print("blame src/b.go:4-4 [parse_args]: 1 commit\nL4-4 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='count'}}",
+            .text = try arena.print("blame src/a.go:5-5 [count]: 1 commit\nL5-5 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='docs/notes.md', symbol='flags'}}",
+            .text = try arena.print(
+                "blame docs/notes.md:3-3 [flags]: 1 commit\nL3-3 {s}",
+                .{run},
+            ),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', from=2, to=3}}",
+            .text = try arena.print("blame src/a.go:2-3: 1 commit\nL2-3 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', from=4}}",
+            .text = try arena.print("blame src/a.go:4-4: 1 commit\nL4-4 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', to=2}}",
+            .text = try arena.print("blame src/a.go:1-2: 1 commit\nL1-2 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', from=2.7, to=3.2}}",
+            .text = try arena.print("blame src/a.go:2-3: 1 commit\nL2-3 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='long.txt'}}",
+            .text = try arena.print(
+                "blame long.txt:1-400: 1 commit [cut: 400 of 405 lines; blame from=401 " ++
+                    "shows more]\nL1-400 {s}",
+                .{run},
+            ),
+        },
+        .{
+            .source = "local b = git_data{blame={path='src/a.go', symbol='parse_args'}}.blame\n" ++
+                "local i = b.items[1]\n" ++
+                "return table.concat({b.path, b.line, b.last, b.total, b.symbol, b.kind, " ++
+                "#b.items, i.path, i.line, i.last, #i.commit, i.author, i.date, i.subject}, '|')",
+            .text = "src/a.go|4|12|9|parse_args|function|1|src/a.go|4|12|7|ymir|2000-01-01|init",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go', symbol='nope'}}))",
+            .text = "blame: \"nope\" is not in src/a.go (git" ++ missing ++ "lame=" ++ missing ++
+                "ath=..., from=, to=} takes lines)",
+        },
+        .{
+            .source = "return select(2, pcall(git, " ++
+                "{blame={path='src/a.go', symbol='parse_args', from=1}}))",
+            .text = "blame: give symbol or from/to, not both",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go'}, log=1}))",
+            .text = "git: blame takes no other field (got log)",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {blame={path='src/a.go'}, log=1}))",
+            .text = "git: blame takes no other field (got log)",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {show='HEAD:src/a.go', log=1}))",
+            .text = "git: show takes only from=, symbols= and dir= (got log)",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='nope.go'}}))",
+            .text = "blame: cannot read nope.go",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go', from=999}}))",
+            .text = "blame: line 999 is outside src/a.go (16 lines)",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go', from=3, to=2}}))",
+            .text = "blame: to 2 is before from 3",
+        },
+        .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "blame: give path" },
+    };
+    for (committed) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Blame case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    const changed = try std.mem.replaceOwned(u8, arena, go, "count := 0", "count := 1");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.go", .data = changed });
+    const uncommitted = [_]Case{
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='parse_args'}}",
+            .text = try arena.print(
+                "blame src/a.go:4-12 [function parse_args]: 2 commits\nL4-4 {s}\n" ++
+                    "L5-5 uncommitted\nL6-12 {s}",
+                .{ run, run },
+            ),
+        },
+        .{
+            .source = "local r = git_data{blame={path='src/a.go', from=5, to=5}}\n" ++
+                "local i = r.blame.items[1]\n" ++
+                "return r.text .. '\\n' .. table.concat({i.commit, i.author, i.date, " ++
+                "i.subject}, '|')",
+            .text = "blame src/a.go:5-5: 1 commit\nL5-5 uncommitted\nuncommitted|||",
+        },
+    };
+    for (uncommitted) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Blame case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+}
+
 test "codemode helpers: a Git range needs a separator" {
     try expect_cases(&.{
         .{
@@ -3321,13 +3531,14 @@ test "codemode helpers: git and git_data run git through bash" {
                 "'\\\\n__ymir_git_end__'\"}\n",
         },
         .{
-            .source = "return git{blame={path='a', from=2, to=4}}",
-            .text = "built",
-            .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n",
+            .source = "return git{blame={path='a.txt', from=2, to=3}}",
+            .text = "blame a.txt:2-3: 0 commits",
+            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" ++
+                "bash {\"command\":\"git blame --porcelain -L 2,3 -- 'a.txt' 2>&1\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {blame={}}))",
-            .text = "git: blame={path, from?, to?} needs a path",
+            .text = "blame: give path",
             .calls = "",
         },
         .{
