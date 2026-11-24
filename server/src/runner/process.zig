@@ -8984,6 +8984,53 @@ test "runner process: library roots protection refuses write, edit and Bash" {
     }
 }
 
+test "hard_lock_roots_file: a copy into the roots file is refused; read and cat stay free" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/.ymir");
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/.ymir/roots.json", .data = "{\"roots\": {}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/x", .data = "changed" });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const refused = [_]PolicyCall{
+        .{ .name = "write", .args_json = "{\"path\":\".ymir/roots.json\",\"content\":\"x\"}" },
+        .{
+            .name = "edit",
+            .args_json = "{\"path\":\".ymir/roots.json\",\"oldText\":\"{\",\"newText\":\"[\"}",
+        },
+        .{ .name = "bash", .arg = "command", .value = "cp x .ymir/roots.json" },
+        .{ .name = "bash", .arg = "command", .value = "echo x > .ymir/roots.json" },
+    };
+    for (refused) |case| {
+        var call = case;
+        call.mode = .full;
+        const result = try run_policy_call(arena, base, "{}", call);
+        errdefer std.debug.print("{s}: {s}\n", .{ call.value, result.output });
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.find(u8, result.output, "library roots file") != null);
+        const bytes = try tmp.dir.readFileAlloc(io, "root/.ymir/roots.json", arena, .limited(32));
+        try testing.expectEqualStrings("{\"roots\": {}}", bytes);
+    }
+    const free = [_]PolicyCall{
+        .{ .name = "read", .arg = "path", .value = ".ymir/roots.json" },
+        .{ .name = "bash", .arg = "command", .value = "cat .ymir/roots.json" },
+    };
+    for (free) |case| {
+        var call = case;
+        call.mode = .full;
+        const result = try run_policy_call(arena, base, "{}", call);
+        errdefer std.debug.print("{s}: {s}\n", .{ call.value, result.output });
+        try testing.expect(!result.is_error);
+        try testing.expect(std.mem.find(u8, result.output, "\"roots\"") != null);
+    }
+}
+
 test "runner process: read-only mode refuses direct and computed bash at dispatch" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -9025,6 +9072,70 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
         try testing.expectEqual(@as(usize, 1), result.audit.len);
         try testing.expect(std.mem.endsWith(u8, result.audit[0], "|bash|deny|mode"));
     }
+}
+
+test "inline_code_dispatch: each refusal category is an error with the gate's text, no details" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const inline_code = @import("../policy/inline_code.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "root");
+    try tmp.dir.createDirPath(testing.io, "home");
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const Case = struct { mode: policy_layers.Mode, command: []const u8, text: []const u8 };
+    const cases = [_]Case{
+        .{
+            .mode = .full,
+            .command = "python3 -c x",
+            .text = inline_code.REFUSAL_HEAD ++ "recognized inline Python (-c)" ++
+                inline_code.REFUSAL_TAIL,
+        },
+        .{ .mode = .full, .command = "sudo false", .text = "Blocked by a hard lock: sudo" },
+        .{
+            .mode = .read_only,
+            .command = "printf forbidden",
+            .text = "Blocked by ymir's read-only mode (the user did not allow it).",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.command});
+        const direct = try run_policy_call(arena, base, "{}", .{
+            .mode = case.mode,
+            .name = "bash",
+            .arg = "command",
+            .value = case.command,
+        });
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = case.command }, .{});
+        const nested = try run_policy_call(arena, base, "{}", .{
+            .mode = case.mode,
+            .value = try std.mem.concat(arena, u8, &.{
+                "return tools.bash(json.decode([==[", args, "]==]))",
+            }),
+        });
+        errdefer std.debug.print("direct: {s}\n", .{direct.output});
+        try testing.expect(direct.is_error);
+        try testing.expect(std.mem.startsWith(u8, direct.output, case.text));
+        try testing.expectEqualStrings("", direct.details);
+        try testing.expectEqual(@as(usize, 1), nested.nested_ends.len);
+        const child = nested.nested_ends[0];
+        try testing.expect(child.is_error);
+        try testing.expectEqualStrings(direct.output, child.output);
+        try testing.expectEqualStrings("", child.details);
+    }
+    // Ordinary output passes through: the tool end holds it.
+    const ordinary = try run_policy_call(arena, base, "{}", .{
+        .mode = .full,
+        .name = "bash",
+        .args_json =
+        \\{"command":"printf 'ordinary output'","timeout":2}
+        ,
+    });
+    try testing.expect(!ordinary.is_error);
+    try testing.expect(std.mem.find(u8, ordinary.output, "ordinary output") != null);
 }
 
 test "runner process: cancellation stops direct and nested bash before their marker writes" {
