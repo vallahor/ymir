@@ -3502,7 +3502,7 @@ fn run_line_write(
     try Scheduler.cost_text(w, tree.cost);
     try w.writeAll(" (excludes summaries and keepwarm)");
     try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
-        run.turns, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,
+        run.calls, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,
     });
     if (run.stalled) try w.writeAll(" · stalled");
     if (run.state == .sleeping) {
@@ -5482,7 +5482,7 @@ test "worker status: the run's line, next, cleanup and worktree; a wait that tim
         .state = .sleeping,
         .wait_kind = .message,
         .wait_arg = "yw_w",
-        .turns = 1,
+        .calls = 1,
         .input = 3,
         .output = 2,
     }, "s_1", "");
