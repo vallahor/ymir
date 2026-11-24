@@ -401,6 +401,7 @@ pub fn finish(
         .failed = call.failed,
         .refused = call.refused,
         .structured = call.structured,
+        .created_plan = call.created_plan,
     };
     return .{
         .text = try arena.dupe(u8, result.text),

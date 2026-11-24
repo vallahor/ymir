@@ -589,6 +589,26 @@ test "workers tools: plan with a create action shows the outline" {
     try testing.expect(!created.failed);
 }
 
+test "workers tools: plan create keeps its guide data after streaming" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const Stream = @import("../codemode/stream.zig");
+    const stream = try Stream.create(
+        testing.allocator,
+        testing.io,
+        rig.coord.catalog(),
+        .{ .mode = .on },
+    );
+    defer stream.destroy();
+    const code = "text(tools.plan{action='create',title='t',steps={{title='s',accept={}}}})";
+    try stream.feed("{\"code\":\"" ++ code ++ "\"}");
+    const result = (try stream.finish(rig.arena.allocator(), code, &rig.stop)).?;
+    try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", result.text);
+    try testing.expectEqual(1, result.nested.len);
+    try testing.expectEqual(1, result.nested[0].created_plan);
+}
+
 test "workers tools: plan, close and review keep the acceptance gate" {
     var rig: Rig = undefined;
     try rig.init();
