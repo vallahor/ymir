@@ -583,6 +583,24 @@ test "workspace trust: a saved host grants no trust for another root" {
     try testing.expectEqual(0, separate.hosts.?.len);
 }
 
+test "workspace trust: an alias preserves delimiters and a bogus marker is not a repository" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const name = "not:git;named";
+    try fixture.tmp.dir.createDirPath(testing.io, name ++ "/sub");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = name ++ "/.git", .data = "not Git" });
+    try fixture.tmp.dir.symLink(testing.io, name ++ "/sub", "alias", .{ .is_directory = true });
+    const plain = try fixture.path(arena, name ++ "/sub");
+    try testing.expectEqualStrings(plain, try tree_root(arena, testing.io, try fixture.path(arena, "alias")));
+    const repo = try fixture.path(arena, "repo");
+    try fixture.tmp.dir.symLink(testing.io, "repo/sub", "git-alias", .{ .is_directory = true });
+    try testing.expectEqualStrings(repo, try tree_root(arena, testing.io, try fixture.path(arena, "git-alias")));
+}
+
 test "workspace trust: a linked worktree is its own root" {
     if (IS_WINDOWS) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -882,6 +900,48 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
         try testing.expectEqualStrings("", result.stdout);
         const after = try fixture.tmp.dir.readFileAlloc(io, "state/" ++ STORE_FILE, arena, .limited(1024 * 1024));
         try testing.expectEqualSlices(u8, before, after);
+    }
+}
+
+test "workspace trust flags: the dispatched parser selects the store, not script data" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const state = try fixture.path(arena, "state");
+    const flag = try fixture.path(arena, "flagged");
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", fixture.base);
+    try env.put(paths.STATE_ENV, state);
+    try env.put("TMPDIR", fixture.base);
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "empty.lua", .data = "" });
+    for ([_][]const []const u8{
+        &.{ binary, "--trust-save", "repo", "script", "empty.lua", "--state", flag },
+        &.{ binary, "--trust-save", "other", "plugin", "inspect", "--root", "repo", "--state", state, "--state", flag },
+    }, [_][]const u8{ "repo", "other" }) |argv, name| {
+        const child = try std.process.run(arena, io, .{
+            .argv = argv,
+            .environ_map = &env,
+            .cwd = .{ .path = fixture.base },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+        });
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, child.term);
+        const tree = try fixture.path(arena, name);
+        try testing.expectEqualStrings(try arena.print("ymir-server: trusted {s}\n", .{tree}), child.stderr);
+    }
+    const env_store = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const flag_store = try fixture.path(arena, "flagged/" ++ STORE_FILE);
+    for ([_][]const u8{ "repo", "other" }, 0..) |name, i| {
+        const tree = try fixture.path(arena, name);
+        try testing.expectEqual(i == 0, (try check(arena, io, env_store, tree, .{})).trusted);
+        try testing.expectEqual(i == 1, (try check(arena, io, flag_store, tree, .{})).trusted);
     }
 }
 
