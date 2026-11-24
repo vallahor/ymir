@@ -367,6 +367,8 @@ pub const StreamGate = struct {
         statements: []const ast.NodeId,
         /// No statement comes after these.
         last: bool,
+        /// The source has ended: `tree.source` is all of it.
+        ended: bool,
     };
 
     pub const Verdict = union(enum) {
@@ -472,6 +474,7 @@ fn stream_main(
                 .first_node = first_node,
                 .statements = p.stream_statements(),
                 .last = last,
+                .ended = p.lx.source == null,
             };
             const verdict: StreamGate.Verdict = if (gate) |g| try g.check(
                 g.context,

@@ -916,6 +916,8 @@ pub const Streamed = struct {
     ran: bool = false,
     /// The check before the run refused the script at its end.
     refused: bool = false,
+    /// The whole source came and the check before the run saw all of it.
+    whole_checked: bool = false,
     /// The run stopped at a check: the lines of the source then, the line its error names.
     /// 0: no such stop.
     stop_line: u32 = 0,
@@ -1004,6 +1006,14 @@ fn stream_verdict(
     batch: engine.StreamGate.Batch,
 ) value.Error!engine.StreamGate.Verdict {
     const arena = s.runner.arena;
+    // The whole source came: the check before the run sees all its statements before the
+    // next one runs.
+    if (batch.ended and !s.whole_checked) {
+        s.whole_checked = true;
+        if (try whole_problem(s, batch)) |problem| {
+            return stream_refused(s, batch.tree.source, problem);
+        }
+    }
     if (try static_check.check_from(
         arena,
         batch.tree,
@@ -1040,6 +1050,17 @@ fn stream_verdict(
     const hold = s.hold.?;
     s.runner.options.prefetched = hold.reads(hold.context);
     return stream_go(s, batch);
+}
+
+/// The problem the check before the run finds in the whole source; null: none, or the source
+/// does not parse (the stream reports its syntax error).
+fn whole_problem(s: *Streamed, batch: engine.StreamGate.Batch) value.Error!?[]const u8 {
+    const arena = s.runner.arena;
+    var parser: Parser = undefined;
+    parser.init(arena);
+    defer parser.deinit();
+    if (!try parser.parse(batch.tree.source, .{})) return null;
+    return name_check.check(arena, &parser.ast, &batch.ev.o, batch.ev.globals, s.names);
 }
 
 /// The check before the run refused the script at its end. With no effect yet the whole run

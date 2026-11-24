@@ -512,7 +512,7 @@ fn check_gate(
 }
 
 fn run_main(stream: *Stream) void {
-    const source: Lexer.Source = .{ .context = stream, .more = more };
+    const source: Lexer.Source = .{ .context = stream, .more = more, .ended = source_ended };
     const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
     const observer: catalog_module.Observer = .{
         .context = stream,
@@ -638,6 +638,14 @@ fn more(context: *anyopaque, known: usize) []const u8 {
         stream.changed.waitUncancelable(io, &stream.mutex);
     }
     return stream.run_text[0..stream.published];
+}
+
+/// The `len` bytes of the source are all of it: the arguments ended and all were given.
+fn source_ended(context: *anyopaque, len: usize) bool {
+    const stream: *Stream = @ptrCast(@alignCast(context));
+    stream.mutex.lockUncancelable(stream.io);
+    defer stream.mutex.unlock(stream.io);
+    return stream.ended and len == stream.published;
 }
 
 fn held(context: *anyopaque) bool {

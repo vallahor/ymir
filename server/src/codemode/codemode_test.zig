@@ -1895,6 +1895,8 @@ test "codemode stream on: a stop with no effect yet runs the call whole" {
         .{ .code = "local x = 1\\nx += 1\\n", .head = "[syntax error: no code ran]\n" },
         // The check before the run refuses the end: no code ran.
         .{ .code = "local y = 1\\nmissingz()\\n", .head = "[script error]\n" },
+        // The whole source came before the write ran: the check sees the last line first.
+        .{ .code = WRITE_LINE ++ "missingz()", .head = "[script error]\n" },
     };
     for (cases) |case| {
         var r: Run = .init();
