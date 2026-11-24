@@ -106,6 +106,13 @@ const Range = struct { start: u32 = 0, count: u32 = 0 };
 /// Where a holder sends a worker's ask that its own policy allows (`escalate` entries).
 pub const EscalateTo = enum { user, parent_model };
 
+/// In ask mode, which bash calls that run in the OS sandbox skip the card (`sandbox_bash`):
+/// none, the read-only commands, or all.
+pub const SandboxBash = enum { ask, read, all };
+
+/// The network of sandboxed shells (`sandbox_net`).
+pub const SandboxNet = enum { off, localhost, allowlist, on };
+
 /// One `escalate` entry: `rule` holds its `match` pattern and its `why`.
 pub const Escalation = struct { rule: Rule, to: EscalateTo };
 
@@ -136,6 +143,10 @@ pub const Policy = struct {
     languages: ?languages.Table = null,
     /// The configured user file is only writable by the user. Lives in the policy arena.
     library_roots_file: []const u8 = "",
+    /// The `sandbox_bash` setting in force.
+    sandbox_bash: SandboxBash = .all,
+    /// The `sandbox_net` setting in force.
+    sandbox_net: SandboxNet = .allowlist,
 
     /// Reads the policy of each layer. `layers_json[i]` is the `policy` JSON text of
     /// `action.TEXT_LAYERS[i]` (global, project shared, project local, session, worker
