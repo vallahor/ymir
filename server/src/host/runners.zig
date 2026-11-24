@@ -56,7 +56,7 @@ pub const Backlog = struct { client: Ref, line: []u8 };
 pub const Runner = struct {
     state: State = .free,
     gen: u32 = 0,
-    fd: Fd = -1,
+    fd: Fd = host.FD_NONE,
     session: []u8 = &.{},
     project: u32 = 0,
     reader: frame.LineReader = undefined,
@@ -920,7 +920,7 @@ pub fn gone(h: *Host, slot: u32, why_default: []const u8, exited: bool) void {
         .{err},
     );
     fd_module.close(entry.fd);
-    entry.fd = -1;
+    entry.fd = host.FD_NONE;
     entry.reader.deinit(h.gpa);
     entry.outbox.deinit(h.gpa);
     h.gpa.free(entry.failed);

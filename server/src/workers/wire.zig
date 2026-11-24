@@ -4,7 +4,8 @@
 //! reads after the process exits:
 //! `{"type":"end","status":"completed"|"interrupted"|"failed","text":TEXT,"usage":USAGE}`.
 //! USAGE: `{input,output,cache_read,cache_write,cost,calls}`; in the end line, the model calls
-//! that no usage line carried.
+//! that no usage line carried. A focus signal of its agent goes out at once as
+//! `{"type":"ymir_drift","signal":SIGNAL,"level":N,"text":TEXT}`; an empty signal: back on task.
 
 const std = @import("std");
 const codec = @import("../wire/codec.zig");
@@ -13,6 +14,38 @@ const ProviderEnd = @import("../providers/transport.zig").Ended;
 
 pub const TYPE_END = "end";
 pub const TYPE_USAGE = "usage";
+pub const TYPE_DRIFT = "ymir_drift";
+const DRIFT_HEAD = "{\"type\":\"" ++ TYPE_DRIFT ++ "\"";
+/// The longest drift line the host parses: a signal text and a task anchor of at most 300
+/// bytes, escaped.
+const DRIFT_LINE_BYTES_MAX = 4096;
+
+/// A focus signal of the agent; `signal` none: the drift ended.
+pub const Drift = struct {
+    signal: run_module.Drift = .none,
+    level: u8 = 0,
+    text: []const u8 = "",
+};
+
+pub fn write_drift(out: *std.Io.Writer, drift: Drift) std.Io.Writer.Error!void {
+    try out.writeAll(DRIFT_HEAD ++ ",\"signal\":\"");
+    if (drift.signal != .none) try out.writeAll(@tagName(drift.signal));
+    try out.print("\",\"level\":{d},\"text\":", .{drift.level});
+    try codec.write_string(out, drift.text);
+    try out.writeAll("}\n");
+}
+
+/// The drift of a drift line, its text in `buffer`; null: `line` is another line.
+fn parse_drift(line: []const u8, buffer: []u8) ?Drift {
+    if (!std.mem.startsWith(u8, line, DRIFT_HEAD) or line.len > DRIFT_LINE_BYTES_MAX) return null;
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    return std.json.parseFromSliceLeaky(
+        Drift,
+        fixed.allocator(),
+        line,
+        .{ .ignore_unknown_fields = true },
+    ) catch null;
+}
 const TOOL_HEAD = "{\"type\":\"active_tool\"";
 pub const TOOL_NAME_BYTES_MAX = 128;
 pub const TOOL_TAIL_BYTES_MAX = 600;
@@ -119,8 +152,9 @@ pub fn parse_usage(line: []const u8) ?run_module.Usage {
     return parsed.usage;
 }
 
-/// Takes the usage lines out of the complete lines of `data`, in order, to `sink.call(usage)`.
-/// Keeps the most recent complete tool snapshot and the other complete lines, then the
+/// Takes the usage lines out of the complete lines of `data`, in order, to `sink.call(usage)`,
+/// and the drift lines to `sink.drift(drift)` (its text lives until the next line). Keeps
+/// the most recent complete tool snapshot and the other complete lines, then the
 /// partial line. `skip`: the first line is only the end of a line too long to keep.
 /// Returns the length of the bytes kept.
 pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usize {
@@ -129,6 +163,7 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
     var at: usize = 0;
     var tool_at: usize = 0;
     var tool_len: usize = 0;
+    var drift_buffer: [2 * DRIFT_LINE_BYTES_MAX]u8 = undefined;
     // Each pass takes one line: `complete` bounds the passes.
     while (at < complete) {
         const line_end = (std.mem.findScalarPos(
@@ -145,6 +180,10 @@ pub fn take_usage(comptime Sink: type, data: []u8, skip: *bool, sink: Sink) usiz
         }
         if (parse_usage(line[0 .. line.len - 1])) |usage| {
             sink.call(usage);
+            continue;
+        }
+        if (parse_drift(line[0 .. line.len - 1], &drift_buffer)) |drift| {
+            sink.drift(drift);
             continue;
         }
         if (is_tool_line(line)) {
@@ -239,6 +278,7 @@ test "workers wire: the end line goes out and comes back; other lines are skippe
 test "workers wire: only the last complete tool snapshot stays for the exit" {
     const Sink = struct {
         fn call(_: @This(), _: run_module.Usage) void {}
+        fn drift(_: @This(), _: Drift) void {}
     };
     var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
     defer scratch.deinit();
@@ -264,20 +304,32 @@ test "workers wire: only the last complete tool snapshot stays for the exit" {
     try testing.expect(last_tool(arena, cleared[0..take_usage(Sink, cleared, &skip, .{})]) == null);
 }
 
-test "workers wire: usage lines go to the sink in order; other lines and a partial line stay" {
+test "workers wire: usage and drift lines go to the sink in order; other lines and a partial line stay" {
     var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
     defer buffer.deinit();
     try write_usage(&buffer.writer, .{ .input = 10, .output = 2, .cost = 0.5, .calls = 1 });
     try buffer.writer.writeAll("noise\n");
     try write_usage(&buffer.writer, .{ .input = 20, .cache_read = 4, .calls = 2 });
+    try write_drift(&buffer.writer, .{ .signal = .off_brief, .level = 2, .text = "a \"b\"." });
+    try write_drift(&buffer.writer, .{});
     try write_end(&buffer.writer, .{ .status = .completed, .text = "done" });
     try buffer.writer.writeAll("{\"type\":\"usa");
     const Sink = struct {
         calls: [4]run_module.Usage = undefined,
         count: u32 = 0,
+        drifts: [2]Drift = undefined,
+        texts: [2][16]u8 = undefined,
+        drift_count: u32 = 0,
         fn call(sink: *@This(), usage: run_module.Usage) void {
             sink.calls[sink.count] = usage;
             sink.count += 1;
+        }
+        fn drift(sink: *@This(), drift_line: Drift) void {
+            const text = sink.texts[sink.drift_count][0..drift_line.text.len];
+            @memcpy(text, drift_line.text);
+            sink.drifts[sink.drift_count] = drift_line;
+            sink.drifts[sink.drift_count].text = text;
+            sink.drift_count += 1;
         }
     };
     var sink: Sink = .{};
@@ -293,6 +345,12 @@ test "workers wire: usage lines go to the sink in order; other lines and a parti
         run_module.Usage{ .input = 20, .cache_read = 4, .calls = 2 },
         sink.calls[1],
     );
+    // The drift lines go to the sink too: a signal, then the end of the drift.
+    try testing.expectEqual(@as(u32, 2), sink.drift_count);
+    try testing.expectEqual(run_module.Drift.off_brief, sink.drifts[0].signal);
+    try testing.expectEqual(@as(u8, 2), sink.drifts[0].level);
+    try testing.expectEqualStrings("a \"b\".", sink.drifts[0].text);
+    try testing.expectEqual(run_module.Drift.none, sink.drifts[1].signal);
     try testing.expectEqualStrings("noise\n{\"type\":\"end\",\"status\":\"completed\",\"text\":" ++
         "\"done\",\"usage\":" ++
         "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n" ++

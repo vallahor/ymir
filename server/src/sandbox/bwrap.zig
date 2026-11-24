@@ -15,6 +15,14 @@ const profile_module = @import("profile.zig");
 const Profile = profile_module;
 
 pub const BWRAP = "/usr/bin/bwrap";
+/// The start of every wrapped argv: the read-only root, a fresh `/dev` and a fresh `/proc`.
+const BASE = [_][]const u8{ BWRAP, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc" };
+/// The argv of the detection probe: the base and the namespaces of every wrap. bwrap can be
+/// present and still fail here: user namespaces off, or a `/proc` that cannot be mounted (a
+/// container that masks parts of its own `/proc`).
+pub const PROBE_ARGV = BASE ++ [_][]const u8{
+    "--unshare-net", "--unshare-pid", "--die-with-parent", "--", "/bin/true",
+};
 /// The text a write under a read-only bind gives.
 pub const REFUSED = "Read-only file system";
 
@@ -64,10 +72,7 @@ pub fn wrap(
     relay_exe: []const u8,
 ) error{OutOfMemory}![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    try out.appendSlice(
-        arena,
-        &.{ BWRAP, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc" },
-    );
+    try out.appendSlice(arena, &BASE);
     for (profile.write_roots) |root| try bind(arena, &out, probe, "--bind", root);
     for (profile.own) |tree| try bind(arena, &out, probe, "--bind", tree);
     for (profile.mount_guards) |rule|

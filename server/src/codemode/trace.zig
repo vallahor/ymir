@@ -48,6 +48,7 @@ pub const ENTRIES: std.EnumSet(Helper) = .initMany(
         .plan,
         .start,
         .done,
+        .report,
         .close,
         .review,
         .msg,

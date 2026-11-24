@@ -46,6 +46,7 @@ test {
     _ = backlog;
     _ = risk_review;
     _ = git_facts;
+    _ = @import("progress.zig");
     _ = Bell;
     _ = run;
     _ = Actor;

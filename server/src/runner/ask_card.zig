@@ -18,7 +18,6 @@ const sqlite = @import("../store/sqlite.zig");
 const ymir_db = @import("../store/ymir_db.zig");
 const backlog = @import("../workers/backlog.zig");
 const guard = @import("../sandbox/guard.zig");
-const Procs = @import("../harness/procs.zig");
 const home_secrets = @import("../platform/secrets.zig");
 
 /// The title prefix that tells a client the select is ask_user's card.
@@ -284,15 +283,15 @@ const WORKER_NOTE = "a worker cannot allow it: ask your supervisor (msg); its ow
 
 /// The grant on deny of a hidden path that a sandbox-refused bash command's output names: the
 /// user's select card (GRANT_OPTIONS), whose answer the runner writes to the session's or the
-/// project's `secret_grants`; then `procs` stops hiding the path for the next command. A Deny
-/// holds for the session (no second card). A worker gets no card: it asks its supervisor.
+/// project's `secret_grants`, in force before it answers: the next shell does not hide the
+/// path, and a revoke there hides it again. A Deny holds for the session (no second card). A
+/// worker gets no card: it asks its supervisor.
 /// Must not move while the harness holds its `hook`.
 pub const GrantCard = struct {
     gpa: Allocator,
     io: std.Io,
     /// Null: a worker; it gets WORKER_NOTE and no card.
     card: ?*Card,
-    procs: *Procs,
     wait_ms_max: i64 = WAIT_MS_MAX,
     mutex: std.Io.Mutex = .init,
     /// The paths the user denied in this session, in `gpa`, under `mutex`.
@@ -386,10 +385,9 @@ pub const GrantCard = struct {
             .dismissed, .stopped, .timed_out => .deny,
         };
         switch (answer) {
-            .session, .project => {
-                if (try grant.procs.allow_hidden(path)) return null;
-                return NOT_SAVED;
-            },
+            // The runner wrote the grant and put it in force (the shells' set and the
+            // locks) before it answered.
+            .session, .project => return null,
             .not_saved => return NOT_SAVED,
             .deny => {
                 try grant.remember_denied(path);

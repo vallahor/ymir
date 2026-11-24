@@ -208,6 +208,7 @@ const HELPER_TOOLS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "worker_start", "worker_start" },
     .{ "consult", "consult" },
     .{ "done", "done" },
+    .{ "report", "report" },
     .{ "git", "git_state" },
     .{ "git_data", "git_state" },
     .{ "replace_all", "replace_all" },

@@ -163,8 +163,7 @@ pub const Msg = union(enum) {
     tick,
     /// A check of the run's tree ended (cleanup.zig). `from`: the cleanup state as the
     /// check began; a run that changed since then keeps its new state.
-    cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8, ask_parent: bool =
-        false },
+    cleaned: struct { run: u32, from: Cleanup, cleanup: Cleanup, why: []const u8 },
     /// The parent or a person decided a cleanup that waits (checked: cleanup.refusal).
     cleanup_decide: struct { run: u32, how: run_module.CleanupHow },
     /// The runner reported a model call (or the calls since its last report).
@@ -173,6 +172,9 @@ pub const Msg = union(enum) {
     /// its process and it sleeps until a resume or a `release`; `release` wakes a held run.
     /// `reason` goes in its `error`.
     limit: struct { run: u32, act: LimitAct, reason: []const u8 },
+    /// The runner's agent reported a focus signal at `level`, or none: back on its task.
+    /// `text` names the signal and the task.
+    drift: struct { run: u32, signal: run_module.Drift, level: u8, text: []const u8 = "" },
 };
 
 pub const Exit = struct {
@@ -205,16 +207,21 @@ pub const Effect = union(enum) {
     /// The run's turn ended without `report{}` and it got the nudge: tell the parent now,
     /// with its last text (its end notice follows after the nudged turn).
     nudge_notice: u32,
-    /// Ask the parent to approve the run's cleanup (its `cleanup_why` says what waits).
-    cleanup_ask: u32,
     /// Publish a usage event with the run's and its tree's totals (and its last call).
     usage: struct { run: u32, point: UsagePoint },
+    /// Tell the parent the run drifts past twice a focus limit; `text` is the message's.
+    drift_notice: struct { run: u32, text: []const u8 },
 };
+
+/// The active time one tick adds at most (ms): a stalled host loop does not count.
+const TICK_ACTIVE_MS_MAX: i64 = 10_000;
 
 pub const Entry = struct {
     run: Run,
     preparing: bool = false,
     retained_ready: bool = false,
+    /// The wall time its active time was last counted; 0: not since its start.
+    tick_ms: i64 = 0,
     /// The last model call the runner reported.
     last_call: run_module.Usage = .{},
     /// The last row write of the run did not reach project.db: the scheduler writes the row
@@ -223,6 +230,23 @@ pub const Entry = struct {
     /// The run's full last answer whose write did not reach project.db (owned by the actor's
     /// `gpa`): the scheduler writes it with the row on a later tick. Null: nothing waits.
     answer_unsaved: ?[]u8 = null,
+    /// What the run's last update to clients showed; null: none went out.
+    shown: ?Shown = null,
+};
+
+/// The fields of a run that its update to clients (`worker.updated`) shows.
+pub const Shown = struct {
+    state: State,
+    plan: @FieldType(Run, "plan"),
+    step: @FieldType(Run, "step"),
+    usage: run_module.Usage,
+
+    pub fn of(run: *const Run) Shown {
+        var usage = run.usage();
+        // The update carries the tokens and the cost, not the call count.
+        usage.calls = 0;
+        return .{ .state = run.state, .plan = run.plan, .step = run.step, .usage = usage };
+    }
 };
 
 pub const Effects = struct {
@@ -270,6 +294,20 @@ pub fn find(actor: *const Actor, id: []const u8) ?u32 {
 
 pub fn get(actor: *Actor, index: u32) *Run {
     return &actor.entries.items[index].run;
+}
+
+/// Adds the time since its last count to each running run's active time, at most
+/// `TICK_ACTIVE_MS_MAX` per count. The scheduler counts at each tick and after each other
+/// message, as often as the reference ticks its running runs.
+pub fn count_active(actor: *Actor, now_ms: i64) void {
+    for (actor.entries.items) |*entry| {
+        const run = &entry.run;
+        if (run.state != .running) continue;
+        if (entry.tick_ms > 0 and now_ms > entry.tick_ms) {
+            run.active_ms += @min(now_ms - entry.tick_ms, TICK_ACTIVE_MS_MAX);
+        }
+        entry.tick_ms = now_ms;
+    }
 }
 
 /// Takes one message at wall time `now_ms` and appends its effects to `out`.
@@ -329,6 +367,16 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             if (run.state.terminal()) return;
             if (run.state == .running) try out.add(.{ .kill = f.run });
             try actor.end(f.run, .failed, .start, f.@"error", now_ms, out);
+        },
+        .drift => |d| {
+            const run = actor.get(d.run);
+            if (run.drift == d.signal and run.drift_level == d.level) return;
+            run.drift = d.signal;
+            run.drift_level = if (d.signal == .none) 0 else d.level;
+            try out.add(.{ .persist = d.run });
+            if (d.signal != .none and d.level >= 2) {
+                try out.add(.{ .drift_notice = .{ .run = d.run, .text = d.text } });
+            }
         },
         .turn_ended => |t| {
             if (t.usage.calls > 0) try actor.add_call(t.run, t.usage, out);
@@ -431,6 +479,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             try actor.wake_parent(t.run, out);
         },
         .tick => {
+            actor.count_active(now_ms);
             for (actor.entries.items, 0..) |*entry, index| {
                 const run = &entry.run;
                 if (run.retry_at != 0) {
@@ -468,10 +517,6 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             if (!run.state.terminal() or run.cleanup != c.from) return;
             run.cleanup = c.cleanup;
             try run.set(actor.gpa, "cleanup_why", c.why);
-            if (c.ask_parent) {
-                run.cleanup_asks += 1;
-                try out.add(.{ .cleanup_ask = c.run });
-            }
             try out.add(.{ .persist = c.run });
         },
         .cleanup_decide => |d| {
@@ -979,6 +1024,8 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         if (run.worktree and !retained and run.wt_path.len == 0) {
             entry.preparing = true;
             try out.add(.{ .prepare = index });
+            // The row shows the git work to its readers.
+            try out.add(.{ .persist = index });
             continue;
         }
         const session = actor.session_of(index);
@@ -1002,12 +1049,17 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         if (retained and !entry.retained_ready) {
             entry.preparing = true;
             try out.add(.{ .prepare = index });
+            try out.add(.{ .persist = index });
             continue;
         }
         entry.retained_ready = false;
         run.held = .none;
         run.state = .running;
+        // A new process: its focus counters start again.
+        run.drift = .none;
+        run.drift_level = 0;
         run.started_ms = now_ms;
+        entry.tick_ms = now_ms;
         run.attempts += 1;
         running += 1;
         try out.add(.{ .persist = index });
@@ -1083,16 +1135,15 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
     try testing.expectEqual(Cleanup.waiting, f.actor.get(a).cleanup);
     try testing.expectEqualStrings("cleanup pending: the run ended", f.actor.get(a).cleanup_why);
     try testing.expectEqual(Cleanup.none, f.actor.get(b).cleanup);
-    // A check that asks the parent counts the ask.
+    // A check that waits for approval only sets the why: no ask to the parent is counted.
     try f.send(.{ .cleaned = .{
         .run = a,
         .from = .waiting,
         .cleanup = .waiting,
         .why = "cleanup waits for approval: x",
-        .ask_parent = true,
     } });
-    try testing.expect(f.has(.{ .cleanup_ask = a }));
-    try testing.expectEqual(@as(u32, 1), f.actor.get(a).cleanup_asks);
+    try testing.expectEqualStrings("cleanup waits for approval: x", f.actor.get(a).cleanup_why);
+    try testing.expectEqual(@as(u32, 0), f.actor.get(a).cleanup_asks);
     // A check that began before a decision is dropped.
     try f.send(.{ .cleanup_decide = .{ .run = a, .how = .approve } });
     try testing.expectEqualStrings("approved: cleaning up", f.actor.get(a).cleanup_why);
@@ -1101,10 +1152,8 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
         .from = .waiting,
         .cleanup = .waiting,
         .why = "cleanup waits for approval: x",
-        .ask_parent = true,
     } });
     try testing.expectEqual(Cleanup.approved, f.actor.get(a).cleanup);
-    try testing.expect(!f.has(.{ .cleanup_ask = a }));
     // A retry spends the asks; keep ends the cleanup.
     try f.send(.{ .cleanup_decide = .{ .run = a, .how = .retry } });
     try testing.expectEqual(run_module.CLEANUP_ASKS, f.actor.get(a).cleanup_asks);
@@ -1365,6 +1414,28 @@ test "workers actor: a changed login file advances the retry but a stale file do
     try testing.expectEqual(1, worker.retries.counts[@backingInt(EndCause.login)]);
     try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
     try testing.expectEqual(run_module.Retries{}, worker.retries);
+}
+
+test "workers actor: active time adds the ticks of every attempt, at most 10 s per tick" {
+    var f = Fixture.init(.{ .nudge_report = false });
+    defer f.deinit();
+    const index = try f.admit("yw_active", "sup:s1", .{});
+    const run = f.actor.get(index);
+    try testing.expectEqual(.running, run.state);
+    f.now_ms += 4_000;
+    try f.send(.tick);
+    try testing.expectEqual(4_000, run.active_ms);
+    f.now_ms += 60_000;
+    try f.send(.tick);
+    try testing.expectEqual(14_000, run.active_ms);
+    try f.send(.{ .turn_ended = .{ .run = index, .end = .{ .failed = .{ .cause = .connection } } } });
+    f.now_ms = run.retry_at;
+    try f.send(.tick);
+    try testing.expectEqual(.running, run.state);
+    try testing.expectEqual(14_000, run.active_ms);
+    f.now_ms += 2_000;
+    try f.send(.tick);
+    try testing.expectEqual(16_000, run.active_ms);
 }
 
 test "workers actor: host loss spends its own retries and does not spend the crash window" {

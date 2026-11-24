@@ -88,8 +88,6 @@ pub const Op = struct {
     report: []const u8 = "",
     /// A failure's locations in the file of `loc`, one path:line per line.
     locs: []const u8 = "",
-    /// A runner run: each run writes its own log, so no two runs are the same verification.
-    fresh: bool = false,
 };
 
 /// The last operation's signal: it picks the composite.
@@ -230,7 +228,7 @@ pub const State = struct {
                 try state.set(&state.report, if (op.failed) op.report else "");
                 if (op.declared and std.mem.startsWith(u8, op.call, "tests{"))
                     try state.set(&state.tests_call, op.call);
-                const same = !op.fresh and eql(state.fail_key, op.key);
+                const same = eql(state.fail_key, op.key);
                 if (op.failed) {
                     const hard = same and state.fixed and eql(state.fail_loc, op.loc);
                     // The same failure after a fix in the same file at another line: the
@@ -466,7 +464,7 @@ pub fn op_of(
             .key = try arena.print("{s} {s}", .{ name, args_json }),
             .text = args_json,
             .scope = try without_cwd(arena, cwd, args_json),
-            .call = try lua_call(arena, name, args_json),
+            .call = try runner_call(arena, name, args_json),
         },
         .gate => {
             // A job still running verifies nothing yet.
@@ -488,6 +486,35 @@ pub fn op_of(
 /// A check call as Lua, check{paths={"src/a"}}; empty when the arguments are not JSON.
 pub fn check_call(arena: Allocator, args_json: []const u8) error{OutOfMemory}![]const u8 {
     return lua_call(arena, "check", args_json);
+}
+
+/// A tests{} or headless{} call as Lua: its packages or scripts, then its names, each only
+/// when not empty; empty when the arguments are not JSON.
+fn runner_call(
+    arena: Allocator,
+    name: []const u8,
+    args_json: []const u8,
+) error{OutOfMemory}![]const u8 {
+    const value = std.json.parseFromSliceLeaky(Value, arena, args_json, .{}) catch return "";
+    if (value != .object) return "";
+    const items = if (std.mem.eql(u8, name, "headless")) "scripts" else "packages";
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    var written: u32 = 0;
+    w.print("{s}{{", .{name}) catch return error.OutOfMemory;
+    for ([_][]const u8{ items, "names" }) |key| {
+        const list = value.object.get(key) orelse continue;
+        if (list != .array or list.array.items.len == 0) continue;
+        if (written > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.print("{s}=", .{key}) catch return error.OutOfMemory;
+        write_lua(arena, w, list, 0) catch |err| switch (err) {
+            error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
+            error.TooDeep => return "",
+        };
+        written += 1;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    return out.written();
 }
 
 /// A helper call as Lua, NAME{...}; empty when the arguments are not JSON.

@@ -92,6 +92,7 @@ pub const Helper = enum {
     step_done,
     wait_workers,
     done,
+    report,
     decide,
     decisions,
     ask_user,
@@ -125,6 +126,7 @@ pub const COORDINATION = [_]Helper{
     .step_done,
     .wait_workers,
     .done,
+    .report,
     .decide,
     .ask_user,
     .consult,
@@ -519,7 +521,16 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
-        .returns = "{status, summary, checks, issues, not_checked, git, line, text}",
+        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
+            "dirty, no_changes, at, line, red_green}",
+    },
+    // A worker's result: the same call as done{}, under the name the report nudge gives.
+    .report = .{
+        .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
+        .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
+            "not_checked?}",
+        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
+            "dirty, no_changes, at, line, red_green}",
     },
     .decide = .{
         .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },
@@ -797,6 +808,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .step_done = null,
     .wait_workers = null,
     .done = null,
+    .report = null,
     .decide = null,
     .decisions = null,
     .ask_user = null,
@@ -3609,9 +3621,15 @@ fn run_runner(
             .{ .emit_null_optional_fields = false },
         );
         const kept = ran.failures[0..@min(ran.failures.len, GUIDE_FAILURES_MAX)];
+        // The record replaces the runner's bash call: a failed run keeps that call's text,
+        // where the guide finds the failure's place.
+        const output = if (value.truthy(try get_field(ev, b, "ok")))
+            ""
+        else
+            try text_of(ev, try get_field(ev, b, "text"));
         const report_json = try std.json.Stringify.valueAlloc(
             arena,
-            .{ .ok = ran.ok, .failures = kept, .command = command },
+            .{ .ok = ran.ok, .failures = kept, .command = command, .output = output },
             .{},
         );
         try amend(ev, 1, @tagName(kind), args_json, report_json, !ran.ok);

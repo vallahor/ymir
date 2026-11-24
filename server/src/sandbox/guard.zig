@@ -240,6 +240,26 @@ pub fn detect(gpa: std.mem.Allocator, io: std.Io, kind: Kind) Guard {
         .bwrap => {
             if (!file_exists(io, bwrap.BWRAP))
                 return .{ .kind = kind, .available = false, .why = bwrap.BWRAP ++ " is missing" };
+            // A bwrap that cannot make a sandbox makes the guard unavailable: the session then
+            // reports the sandbox as missing and refuses sandboxed commands, instead of
+            // failing each one with bwrap's own error.
+            const probe = run_once(gpa, io, &bwrap.PROBE_ARGV, PROBE_TIMEOUT_MS) catch
+                return .{
+                    .kind = kind,
+                    .available = false,
+                    .why = "the sandbox probe could not run",
+                };
+            defer gpa.free(probe.stdout);
+            defer gpa.free(probe.stderr);
+            if (!probe.term.success()) {
+                std.log.warn("sandbox: the bwrap probe failed: {s}", .{probe.stderr});
+                return .{
+                    .kind = kind,
+                    .available = false,
+                    .why = "bwrap cannot make a sandbox here " ++
+                        "(user namespaces or the /proc mount are refused)",
+                };
+            }
             return .{ .kind = kind, .available = true, .io = io };
         },
         .passthrough => return .{

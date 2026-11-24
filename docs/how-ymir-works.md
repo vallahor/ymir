@@ -570,22 +570,21 @@ the end (`server/src/workers/risk_review.zig`).
   pending.
 - The scheduler's `NoticeHook` holds the end notice of a done run whose review is pending or running. The host's
   loop then starts the reviewer: a read-only, temporary `reviewer` child of the worker in its checkout, on
-  `review_model`. Unset, the reviewer takes the next model of the worker's provider after the worker's own in the
-  agent's model list, wrapping around; when the provider lists no other model it takes the worker's own, and the
-  notice says so. Its brief names the reasons and the reviewed range `git diff FORK HEAD`, with HEAD read again
-  when the reviewer starts. Its usage counts in the worker's subtree; its own end mail is marked read.
-- The host reads the checkout's HEAD (and the `--stat` of a moved head) on its pool, never on its loop: at most 4
-  reads run at once per project (`HEAD_READS_MAX`). A review whose read runs, or waits for a free read, stays
-  pending; the read's end moves it on at once. A slow git delays only its own review, never a reply.
+  `review_model`. Unset, the reviewer takes the model of the Workers' reviewer route (`YMIR_WORKERS`) when it is
+  not a Claude model, else the worker's own model. Its brief names the reasons and the reviewed range
+  `git diff FORK HEAD`, with the HEAD of `done{}`. Its usage counts in the worker's subtree; its own end mail is
+  marked read.
+- The host reads the checkout's HEAD on its pool when the review ends, never on its loop: at most 4 reads run at
+  once per project (`HEAD_READS_MAX`). A review whose read runs, or waits for a free read, stays held; the read's
+  end moves it on at once. A slow git delays only its own review, never a reply.
 - The reviewer's answer, trimmed and cut at 6000 bytes on a character, is the verdict. A reviewer that ends with no
   answer gives `review failed: the reviewer ended (...)`; one that runs past `review_timeout` minutes (default 15)
   is cancelled and gives `review failed: timed out after N min`. In each case the held notice goes, with
-  "Risk review (reasons) by model:" (", round N of 3" from the second round) and the verdict after the
-  "Result:" line, before the answer. The cleanup ask names the reviewed head.
-- When the head of the checkout moved while the reviewer ran, the verdict covers an older head: the review is
-  pending again and the next round starts on the new head, at most 3 rounds (`ROUNDS_MAX`). A head that moved after
-  the last round adds "Risk review covers OLD; the branch moved to NEW after it: review again before merging"
-  (8 hex digits each), and the notice is urgent.
+  "Risk review (reasons) by model:" and the verdict after the "Result:" line, before the answer. The cleanup ask
+  names the reviewed head.
+- One review covers the head of `done{}`. When the head of the checkout moved after it, the notice adds
+  "Risk review covers OLD; the branch moved to NEW after it: review again before merging" (8 hex digits each), and
+  the notice is urgent.
 - While the review runs, the parent's `wait{}` on the worker says "Its work is done; its risk review is running."
   A `wait{}` with ids ends only when the held notice goes, and returns the verdict with the end notice. A resume
   of the worker clears the review: its next `done{}` classifies again. A cancel of the worker while its notice is
@@ -603,8 +602,8 @@ A reviewer never stops the end: every outcome releases the notice. Tests:
 `server/src/workers/risk_review.zig` "risk review: a cancel of a held worker stops its reviewer and sends the notice at once",
 `server/src/workers/risk_review.zig` "risk review: a held notice survives a host restart; the review goes on and releases it",
 `server/src/workers/risk_review.zig` "risk review: a crash between the held notice and its told mark sends the notice once after a restart",
-`server/src/workers/risk_review.zig` "risk review: the reviewer's model is the next listed model of the worker's provider, else the worker's own",
-`server/src/workers/risk_review.zig` "risk review: a head that moves during a round starts the next one; after the last the notice says review again",
+`server/src/workers/risk_review.zig` "risk review: the reviewer's model is the reviewer route's model unless it is a Claude model, else the worker's own",
+`server/src/workers/risk_review.zig` "risk review: a head that moves during the review: the notice says review again and is urgent",
 `server/src/workers/risk_review.zig` "risk review: a slow head read holds only its review; the step does not wait, and at most 4 reads run",
 `server/src/runner/coordination.zig` "risk review: wait{} on a held worker ends only at the release and gives the verdict" and
 `server/src/runner/coordination.zig` "risk review: wait{} on a done worker says its review runs; a finished review follows its answer".
@@ -748,7 +747,10 @@ stops, holds or asks to confirm a start.
 
 **End notice.** When a run ends, its parent gets one mail row from `ymir`:
 ``[ymir_worker completed|cancelled|FAILED] **agent** (runId `id`, exit N)``, a usage line, then the run's full last
-answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.zig:end_text`). A session's own
+answer, which the scheduler keeps on the run row (`server/src/workers/scheduler.zig:end_text`). Before the answer
+come the open steps of the run's plan step and of the newest plan the run made, one line each
+(`P3.1 Build: blocked (no key); acceptance 1 unchecked, 0 failed`), and a line that the snapshot is status only
+(`server/src/workers/progress.zig:terminal_text`). A session's own
 workers report to `sup:<session>`. A run that monitors it gets `[ymir down] <id> (<agent>) ended: <state> — <error>`.
 The scheduler has one hold point for this notice (`NoticeHook`): a hook can hold it, and the parent hears nothing
 until the scheduler releases it.
@@ -758,8 +760,7 @@ the HEAD commit, the branch, the base (the branch of the main checkout), the com
 base, and the count of uncommitted files (`server/src/workers/git_facts.zig:read`). Each fact is one git command
 with a 10 s timeout and a 1 MiB output limit; a fact that git does not give stays unknown, and `done{}` goes on.
 The result line gets the short commit and `uncommitted` (`pass · 3f2a1b0c · 1 check ok · uncommitted`), the
-`done{}` details get `git`, the run row keeps them (`report_git`), and the end notice gets a line
-`Git: branch ymir/w · head 3f2a1b0c · 2 ahead, 0 behind main · 1 uncommitted file`. A checkout with no commit
+`done{}` details get `git`, and the run row keeps them (`report_git`). A checkout with no commit
 since the base and no uncommitted file has no changes: a pass needs no checks, the line says
 `no changes; no checks needed`, and no risk review runs. Tests:
 `server/src/workers/git_facts.zig` "git facts: a worktree with 2 commits and one uncommitted file; the main checkout; no repository",
@@ -774,10 +775,10 @@ missing file goes in a notice that the run's first prompt shows, and the run sta
 **Cleanup.** The cleanup state is apart from the run state: `waiting`, `asked`, `approved`, `done` or `deleted`
 (`server/src/workers/run.zig:Cleanup`). When a run with a tree ends, its cleanup waits. A cleaner on the host pool
 checks the tree (`server/src/workers/cleanup.zig:Cleaner`). A tree whose branch is merged into the base goes. If
-not, the parent gets `[ymir cleanup] ...` mail, at most twice, and decides with a `cleanup` request (`approve`,
-`keep` or `retry`); then a person decides. An approved tree with files in it waits for a person. Git never forces,
-and the removal is verified before the run is saved (`server/src/workers/cleanup.zig:remove`). A resume sets the
-asks back to 0.
+not, its `cleanup_why` says that it waits for approval (no mail goes to the parent), and the parent decides with a
+`cleanup` request (`approve`, `keep` or `retry`). A retry spends the asks; then a person decides. An approved tree
+with files in it waits for a person. Git never forces, and the removal is verified before the run is saved
+(`server/src/workers/cleanup.zig:remove`). A resume sets the asks back to 0.
 
 **The pinned binary.** A worker runs the host's own build: `<workers dir>/bin/<build id>/<binary>`, a hard link of
 the host's binary, or a copy on another volume (`server/src/workers/pin.zig:pin`). A rebuild that replaces the binary
@@ -794,7 +795,10 @@ line gets an urgent mail when the path is its own. A run's end lets its claims g
 (`server/src/workers/bus.zig:Bus.release`).
 
 **Status.** Clients see a phase (`queued`, `running`, `idle`, `blocked`, `done`, `failed`) and a reason in it,
-computed from the run row and the host's facts (`server/src/workers/status.zig:status_of`).
+computed from the run row and the host's facts (`server/src/workers/status.zig:status_of`). A worker's agent
+sends each focus level it crosses as a `drift` line (`server/src/agent/focus.zig`): the run shows
+`running: drifting (signal)` until a round with no signal past its level; at the second level the parent gets an
+urgent `[ymir focus]` mail.
 
 **Plans and acceptance.** Plans live in `STATE/planner.db` (`server/src/workers/planner.zig:set_step`). A plan has
 up to 8 steps; each step has acceptance criteria. The store enforces the rules, not the model:
