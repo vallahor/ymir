@@ -455,7 +455,7 @@ test "ymui field: a disabled input with text settles" {
     try testing.expectEqual(null, frame.refresh);
 }
 
-test "ymui field: two densities preserve the inset, frame, placeholder and IME anchor" {
+test "ymui field: the side inset scales without moving the vertical inset or IME anchor" {
     const Screen = struct {
         focused: bool,
         buffer: *text_input.TextBuffer,
@@ -501,7 +501,7 @@ test "ymui field: two densities preserve the inset, frame, placeholder and IME a
             .text => |ink| {
                 try testing.expectEqualStrings("Hint", rest.bytes(ink.text));
                 try testing.expectEqual(theme.rgba(.faint_text), ink.color);
-                try testing.expectEqual(6, (cmd.box.x - box.x) * density);
+                try testing.expectEqual(6 * density, (cmd.box.x - box.x) * density);
                 try testing.expectEqual(6, (cmd.box.y - box.y) * density);
                 label_count += 1;
             },

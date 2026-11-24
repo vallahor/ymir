@@ -759,11 +759,8 @@ fn draw_input(
     const label_height = ctx.label_size(label_type, " ").height;
     const line_height = @max(options.min_line_height, label_height);
     const padding_y = if (options.embedded) options.embedded_padding else .text_pad;
-    // Keep the side inset when the value is revealed. The border and line height do not move.
-    const padding_x = if (!options.embedded and options.presentation != .plain)
-        .password_pad
-    else
-        padding_y;
+    // A single-line field keeps its side inset in logical points. Its line height does not move.
+    const padding_x = if (options.embedded or options.multiline) padding_y else .field_side_pad;
     const border: metrics.BorderKind = if (options.embedded) .none else .hairline;
     const inset_x: f32 = @floatFromInt(element.box_padding(&ctx.metrics, padding_x, border));
     const inset_y: f32 = @floatFromInt(element.box_padding(&ctx.metrics, padding_y, border));

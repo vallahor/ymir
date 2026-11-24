@@ -32,7 +32,7 @@ test "ymui gallery: the golden frame in cells" {
 }
 
 test "ymui gallery: the golden frame in pixels" {
-    // The field inset is 6 physical pixels, so density 2 has its own record.
+    // Vertical field insets use physical pixels; side insets use logical points.
     try expect_golden(pixel_metrics, @embedFile("testdata/gallery_pixels.txt"));
     const golden_2x = @embedFile("testdata/gallery_pixels_2x.txt");
     try expect_golden(pixel_metrics.with_density(2), golden_2x);
