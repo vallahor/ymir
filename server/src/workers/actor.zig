@@ -18,6 +18,8 @@ const WaitKind = run_module.WaitKind;
 const Cleanup = run_module.Cleanup;
 const CleanupWhy = run_module.CleanupWhy;
 const report_expected = @import("status.zig").report_expected;
+const resume_note = @import("resume_note.zig");
+const Tool = @import("wire.zig").Tool;
 
 gpa: std.mem.Allocator,
 config: Config,
@@ -137,7 +139,8 @@ pub const Msg = union(enum) {
     /// The runner went away before its turn ended. Code -1 means the status is unknown.
     /// The end cause comes from the raw reason, before the exit code goes into the notice.
     exited: Exit,
-    cancel: struct { run: u32 },
+    /// `reason`: the run's error (who cancelled it); empty: none.
+    cancel: struct { run: u32, reason: []const u8 = "" },
     /// A person pauses a live run: its process ends and it sleeps until a resume.
     pause: struct { run: u32 },
     /// The parent (or a person) sends a run text: a done or sleeping run starts again.
@@ -340,7 +343,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
             const run = actor.get(c.run);
             if (run.state.terminal() and run.retry_at == 0) return;
             if (run.state == .running) try out.add(.{ .kill = c.run });
-            try actor.end(c.run, .cancelled, .cancelled, "", now_ms, out);
+            try actor.end(c.run, .cancelled, .cancelled, c.reason, now_ms, out);
         },
         .pause => |p| {
             const run = actor.get(p.run);
@@ -371,6 +374,14 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     if (run.state != .done and run.state != .sleeping) {
                         if (!needs_retained_check(run)) return;
                     }
+                    // The resume starts from what the host knows of the end.
+                    if (run.state.terminal()) {
+                        const cut: Tool = if (run.state == .died)
+                            .{ .name = run.note_tool, .output = run.note_tail }
+                        else
+                            .{};
+                        try actor.note_set(run, run.state, run.cause, run.@"error", cut);
+                    } else try run.set(actor.gpa, "note", "");
                     if (needs_retained_check(run)) try run.set(actor.gpa, "error", "");
                     try run.set(actor.gpa, "resume_text", r.text);
                     run.resume_task = true;
@@ -426,6 +437,7 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                     const login_changed = run.cause == .login and
                         actor.login_at_ms > run.ended_ms and actor.login_at_ms <= now_ms;
                     if (now_ms >= run.retry_at or login_changed) {
+                        try actor.note_set(run, run.state, run.cause, run.@"error", .{});
                         try actor.retry_run(@intCast(index), run.cause, out);
                     }
                     continue;
@@ -511,6 +523,7 @@ fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effec
             {
                 run.nudged = true;
                 try run.set(actor.gpa, "resume_text", NUDGE_TEXT);
+                try run.set(actor.gpa, "note", "");
                 run.resume_task = false;
                 actor.requeue(index);
                 try out.add(.{ .persist = index });
@@ -609,6 +622,12 @@ fn died(
     const why = exit.why;
     const code = exit.code;
     const cause = run_module.cause_of_death(why);
+    const message = if (why.len > 0)
+        try actor.gpa.print("the agent exited (code {d}) before finishing: {s}", .{ code, why })
+    else
+        try actor.gpa.print("the agent exited (code {d}) before finishing", .{code});
+    defer actor.gpa.free(message);
+    const cut = exit.tool orelse Tool{};
     if (run.resume_text.len == 0) {
         if (exit.tool) |tool| {
             const tail = trim_tool_output(tool.output);
@@ -628,6 +647,7 @@ fn died(
         if (cause == .host_restart and (run.restart == .transient or exit.held_review)) {
             const spent = run.retries.counts[@backingInt(cause)];
             if (run_module.retry_delay_ms(cause, spent) != null) {
+                try actor.note_set(run, .died, cause, message, cut);
                 try actor.retry_run(index, cause, out);
                 return;
             }
@@ -638,6 +658,7 @@ fn died(
             }
             if (run.window_n < actor.config.restart_max) {
                 if (run.resume_text.len == 0) try run.set(actor.gpa, "resume_text", RETRY_TEXT);
+                try actor.note_set(run, .died, cause, message, cut);
                 run.window_n += 1;
                 run.restarts += 1;
                 run.cause = cause;
@@ -647,12 +668,27 @@ fn died(
             }
         }
     }
-    const message = if (why.len > 0)
-        try actor.gpa.print("the agent exited (code {d}) before finishing: {s}", .{ code, why })
-    else
-        try actor.gpa.print("the agent exited (code {d}) before finishing", .{code});
-    defer actor.gpa.free(message);
+    // A later resume of the dead run tells the cut output too.
+    try run.set(actor.gpa, "note_tool", cut.name);
+    try run.set(actor.gpa, "note_tail", cut.output);
     try actor.end(index, .died, cause, message, now_ms, out);
+}
+
+/// Sets the head of the resume note for an end in `state`, and the tool call `cut` that a
+/// death cut (an empty name: none).
+fn note_set(
+    actor: *Actor,
+    run: *Run,
+    state: State,
+    cause: EndCause,
+    message: []const u8,
+    cut: Tool,
+) Error!void {
+    const note = try resume_note.head(actor.gpa, state, cause, message);
+    actor.gpa.free(run.note);
+    run.note = note;
+    try run.set(actor.gpa, "note_tool", cut.name);
+    try run.set(actor.gpa, "note_tail", cut.output);
 }
 
 /// Trim the Unicode whitespace around the worker's output, without changing its contents.
@@ -743,6 +779,7 @@ fn wake(actor: *Actor, index: u32, why: Wake, out: *Effects) Error!void {
     const text = try why.text(actor.gpa);
     defer actor.gpa.free(text);
     try run.set(actor.gpa, "resume_text", text);
+    try run.set(actor.gpa, "note", "");
     run.resume_task = false;
     actor.requeue(index);
     try out.add(.{ .persist = index });

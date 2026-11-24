@@ -643,7 +643,9 @@ const AgentTools = struct {
         out.appendAssumeCapacity(model_tools.extra(.scout));
         assert(last.len == 1);
         var codemode_schema = last[0];
-        if (agent_tools.codemode_text.len > 0) codemode_schema.description = agent_tools.codemode_text;
+        if (agent_tools.codemode_text.len > 0) {
+            codemode_schema.description = agent_tools.codemode_text;
+        }
         out.appendAssumeCapacity(codemode_schema);
         out.appendAssumeCapacity(model_tools.extra(.check));
         out.appendAssumeCapacity(model_tools.extra(.lsp));

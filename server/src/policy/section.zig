@@ -130,6 +130,14 @@ const Lines = struct {
         }
         return false;
     }
+
+    /// The rule at `position` in its layer's source order (the storage order differs).
+    fn at(list: []const rules.Rule, position: u32) *const rules.Rule {
+        for (list) |*rule| {
+            if (rule.source_position == position) return rule;
+        }
+        unreachable;
+    }
 };
 
 /// Writes the block; nothing when no effective deny or ask rule applies or the block is off.

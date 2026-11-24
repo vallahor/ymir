@@ -462,7 +462,7 @@ test "running worker steer reaches the next provider request" {
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
+        .workers = .init(gpa, io, clock.clock(), sender.db, sender.planner_db, "yw_steer"),
         .focus = .{
             .state = .init(gpa, .worker, clock.clock().wall_ms()),
             .clock = clock.clock(),
@@ -543,7 +543,7 @@ test "busy session mail joins the next provider request; its calls stay unread" 
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, clock.clock(), db, planner_db, "sup:s_1"),
+        .workers = .init(gpa, io, clock.clock(), db, planner_db, "sup:s_1"),
     };
     defer sources.deinit();
     var h: Harness = undefined;
@@ -597,7 +597,7 @@ test "busy worker mail joins the next provider request: its parent's first; call
     var sources: NoteSources = .{
         .project_hints = .{ .io = io, .root = "" },
         .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
-        .workers = .init(gpa, clock.clock(), db, planner_db, "yw_w"),
+        .workers = .init(gpa, io, clock.clock(), db, planner_db, "yw_w"),
     };
     defer sources.deinit();
     var h: Harness = undefined;
@@ -625,6 +625,95 @@ test "busy worker mail joins the next provider request: its parent's first; call
     try testing.expect(std.mem.find(u8, h.server.bodies.items[0], "also read b") == null);
     try testing.expect(std.mem.find(u8, body, "which db?") == null);
     try testing.expectEqual(1, try worker_db.mail_unread(db, "yw_w"));
+}
+
+/// A tool whose run mails the parent `sup:s_1` the host's end notices of its worker.
+const EndNoticeTool = struct {
+    db: @import("../workers/db.zig").Db,
+
+    fn run(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        _: tools_module.Call,
+        _: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        const worker_db = @import("../workers/db.zig");
+        const self: *EndNoticeTool = @ptrCast(@alignCast(context));
+        for ([_][]const u8{ NO_REPORT_NOTICE, COMPLETED_NOTICE }) |text| {
+            _ = worker_db.mail_send(
+                self.db,
+                .{ .sender = "ymir", .recipient = "sup:s_1", .text = text },
+                10_000,
+            ) catch return .{ .text = "could not mail", .is_error = true };
+        }
+        return .{ .text = "waited" };
+    }
+};
+
+// The two end notices of a fake-provider capture of a worker that ended without report{}
+// (a0301b53d), its run id replaced.
+const NO_REPORT_NOTICE = "[ymir_worker no_report] **worker** (runId `yw_1`) report file\n\n" ++
+    "Status: queued: report_nudge\nIts turn ended without report{}; the host asked it once to " ++
+    "call report{}. Next: wait for its end (it comes next), or steer or cancel it.\n\n" ++
+    "Last text:\nDone.";
+const COMPLETED_NOTICE = "[ymir_worker completed] **worker** (runId `yw_1`, exit 0) report " ++
+    "file · attempt 2\nUsage: 2 turns, 22 tokens, 0 s active; answer cost own: cost unknown; " ++
+    "subtree: cost unknown (excludes summaries and keepwarm)\n\nStatus: idle: no_report " ++
+    "(nudged once)\nNext: read its answer; resume it with text that asks for report{}, or " ++
+    "accept the answer\n\nDone.\n\nDone.";
+
+test "agent mail: a worker's end notices reach the busy parent's next request as one message" {
+    const Coordination = @import("../runner/coordination.zig");
+    const NoteSources = @import("../runner/note_sources.zig");
+    const worker_db = @import("../workers/db.zig");
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "done" } },
+    };
+    var clock: FakeClock = .{ .wall = 10_000 };
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var parent: Coordination = undefined;
+    try parent.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+    });
+    defer parent.deinit();
+    var sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, "/p"),
+        .workers = .init(gpa, io, clock.clock(), parent.db, parent.planner_db, "sup:s_1"),
+    };
+    defer sources.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.notes = sources.sources();
+    var tool: EndNoticeTool = .{ .db = parent.db };
+    h.native.tools = .{ .context = &tool, .vtable = &.{
+        .schemas = SteerTool.schemas,
+        .lane = TestTools.lane,
+        .run = EndNoticeTool.run,
+    } };
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "PARITY-GO" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualStrings(
+        "PARITY-GO",
+        try last_user_text(arena, h.server.bodies.items[0]),
+    );
+    try testing.expectEqualStrings(
+        NO_REPORT_NOTICE ++ "\n\n" ++ COMPLETED_NOTICE,
+        try last_user_text(arena, h.server.bodies.items[1]),
+    );
+    try testing.expectEqual(0, try worker_db.mail_unread(parent.db, "sup:s_1"));
 }
 
 const TWO_CALLS =
@@ -1404,6 +1493,42 @@ test "agent core: a denied ask gives the gate's mode or rule text, else the defa
             asked ++ "result the user denied it (error)\nstart\ndelta c\nend c\ndone\n",
         out.written(),
     );
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
+test "agent core: a stop during an approval refuses the call with the mode text and the guide" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{
+                .call_id = call.id,
+                .what = "ls",
+                .refused = "Blocked by ymir's ask mode (the user did not allow it).",
+            } };
+        }
+    };
+    const replies = [_]fake.Reply{.{ .script = .{ .tool = "ls" } }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.gate = .{ .check_fn = Gate.check };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    // No answer: the pull returns at the card, and the stop ends the wait.
+    try pull(&h.native, &out, null);
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqualStrings(
+        "Blocked by ymir's ask mode (the user did not allow it).\n" ++ NO_CHANGE_GUIDE,
+        results[0].tool_result.parts[0].text,
+    );
+    try testing.expect(results[0].tool_result.is_error);
     try testing.expectEqualStrings("", t.runs.items);
     try h.finish();
 }
@@ -5778,6 +5903,26 @@ test "agent history log: a reopened session's first request carries the earlier 
     const first = std.mem.find(u8, body, "first question") orelse return error.TestUnexpectedResult;
     const answer = std.mem.find(u8, body, "first answer") orelse return error.TestUnexpectedResult;
     try testing.expect(first < answer and answer < std.mem.find(u8, body, "second question").?);
+}
+
+test "agent history log: a call that did not finish gets its missing result in the next request" {
+    var log: MemoryLog = .{};
+    defer log.deinit();
+    const before = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "first answer" } },
+    };
+    testing.allocator.free(try run_session(&log, &before, &.{.{ .prompt = "first question" }}));
+    // The process died while the call ran: its result and the answer are not in the log.
+    const cut = for (log.rows.items, 0..) |row, index| {
+        if (std.mem.find(u8, row, "\"role\":\"toolResult\"") != null) break index;
+    } else return error.TestUnexpectedResult;
+    for (log.rows.items[cut..]) |row| testing.allocator.free(row);
+    log.rows.shrinkRetainingCapacity(cut);
+    const after = [_]fake.Reply{.{ .script = .{ .text = "second answer" } }};
+    const body = try run_session(&log, &after, &.{.{ .prompt = "second question" }});
+    defer testing.allocator.free(body);
+    try testing.expectEqual(1, std.mem.count(u8, body, "(no result: the call did not finish)"));
 }
 
 test "agent history log: the stored policy notice is in the reopened request once" {

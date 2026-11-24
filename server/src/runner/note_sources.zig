@@ -16,6 +16,7 @@ const worker_db = @import("../workers/db.zig");
 const Clock = @import("../clock.zig").Clock;
 const FocusState = @import("../agent/focus.zig");
 const SESSION_PREFIX = @import("../workers/actor.zig").SESSION_PREFIX;
+const notice = @import("../agent/notice.zig");
 
 project_hints: project_notes.Source,
 lesson_hints: Hints,
@@ -38,6 +39,7 @@ pub const Focus = struct {
 /// The workers' rows of an agent with coordination: project.db, planner.db and its push state.
 pub const Workers = struct {
     gpa: Allocator,
+    io: std.Io,
     clock: Clock,
     db: sqlite.Db,
     planner_db: sqlite.Db,
@@ -45,6 +47,7 @@ pub const Workers = struct {
 
     pub fn init(
         gpa: Allocator,
+        io: std.Io,
         clock: Clock,
         db: sqlite.Db,
         planner_db: sqlite.Db,
@@ -52,6 +55,7 @@ pub const Workers = struct {
     ) Workers {
         return .{
             .gpa = gpa,
+            .io = io,
             .clock = clock,
             .db = db,
             .planner_db = planner_db,
@@ -145,8 +149,8 @@ const MAIL_MAX = 64;
 fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const []const u8 {
     const workers = if (from(context).workers) |*workers| workers else return &.{};
     const me = workers.push.me;
-    return mail_notices(arena, workers.db, me) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    return mail_notices(arena, workers.io, workers.db, me) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
         else => |other| {
             std.log.warn("the agent's mail was not read: {t}", .{other});
             return &.{};
@@ -154,30 +158,81 @@ fn take_mail(context: *anyopaque, arena: Allocator) Allocator.Error![]const []co
     };
 }
 
-/// An allocating writer fails only when its allocation fails.
+/// Each group of mail is one delivery (`mail_delivery`): the parent's, then the rest.
 fn mail_notices(
     arena: Allocator,
+    io: std.Io,
     db: sqlite.Db,
     me: []const u8,
-) (worker_db.Error || std.Io.Writer.Error)![]const []const u8 {
+) (worker_db.Error || Allocator.Error)![]const []const u8 {
     const parent = if (std.mem.startsWith(u8, me, SESSION_PREFIX))
         ""
     else
         try worker_db.run_parent(db, arena, me) orelse "";
     const mail = try worker_db.notice_take(db, arena, me, MAIL_MAX);
     if (mail.len == 0) return &.{};
-    var from_parent: std.Io.Writer.Allocating = .init(arena);
-    var rest: std.Io.Writer.Allocating = .init(arena);
-    for (mail) |*message| {
+    var from_parent: std.ArrayList(worker_db.Mail) = try .initCapacity(arena, mail.len);
+    var rest: std.ArrayList(worker_db.Mail) = try .initCapacity(arena, mail.len);
+    for (mail) |message| {
         const parent_mail = parent.len > 0 and std.mem.eql(u8, message.sender, parent);
-        const text = if (parent_mail) &from_parent else &rest;
-        if (text.written().len > 0) try text.writer.writeAll("\n\n");
-        try message.write_notice(&text.writer);
+        if (parent_mail) {
+            from_parent.appendAssumeCapacity(message);
+        } else {
+            rest.appendAssumeCapacity(message);
+        }
     }
     var texts: std.ArrayList([]const u8) = try .initCapacity(arena, 2);
-    if (from_parent.written().len > 0) texts.appendAssumeCapacity(from_parent.written());
-    if (rest.written().len > 0) texts.appendAssumeCapacity(rest.written());
+    for ([_][]const worker_db.Mail{ from_parent.items, rest.items }) |group| {
+        if (group.len > 0) texts.appendAssumeCapacity(try mail_delivery(arena, io, group));
+    }
     return texts.items;
+}
+/// One delivery of mail as the model reads it, "\n\n" between the mails: the host's own
+/// notices as they are, other mail under its `#ID from SENDER` head. When a mail holds
+/// notice-like text that the host did not write, the head line of each host notice gets a
+/// nonce and the intro line ends the text. "" when there is no mail.
+pub fn mail_delivery(
+    arena: Allocator,
+    io: std.Io,
+    mails: []const worker_db.Mail,
+) Allocator.Error![]const u8 {
+    if (mails.len == 0) return "";
+    var quoted = false;
+    for (mails) |*mail| {
+        const body = if (own_mail(mail)) after_head(mail.text) else mail.text;
+        if (notice.like(body)) quoted = true;
+    }
+    var nonce_buffer: [notice.NONCE_LEN]u8 = undefined;
+    const nonce = if (quoted) notice.make(io, &nonce_buffer) else "";
+    var text: std.Io.Writer.Allocating = .init(arena);
+    const w = &text.writer;
+    for (mails, 0..) |*mail, index| {
+        if (index > 0) w.writeAll("\n\n") catch return error.OutOfMemory;
+        if (!own_mail(mail)) {
+            mail.write_prompt(w) catch return error.OutOfMemory;
+        } else if (quoted) {
+            const head_end = mail.text.len - after_head(mail.text).len;
+            const head = std.mem.trimEnd(u8, mail.text[0..head_end], "\n");
+            w.writeAll(try notice.tag(arena, head, nonce)) catch return error.OutOfMemory;
+            w.writeAll(mail.text[head.len..]) catch return error.OutOfMemory;
+        } else {
+            w.writeAll(mail.text) catch return error.OutOfMemory;
+        }
+    }
+    if (quoted) {
+        w.print("\n\n{s}", .{try notice.intro(arena, nonce)}) catch return error.OutOfMemory;
+    }
+    return text.written();
+}
+
+fn own_mail(mail: *const worker_db.Mail) bool {
+    return std.mem.eql(u8, mail.sender, worker_db.SENDER_YMIR);
+}
+
+/// The text after the first line; "" when there is one line.
+fn after_head(text: []const u8) []const u8 {
+    const end = std.mem.findScalar(u8, text, '\n') orelse return "";
+    return text[end + 1 ..];
 }
 
 fn fold_anchor(context: *anyopaque) []const u8 {
@@ -230,7 +285,14 @@ test "note sources: with workers the sleep hint counts the live children and the
     var note_sources: NoteSources = .{
         .project_hints = .{ .io = testing.io, .root = "/nowhere" },
         .lesson_hints = .init(testing.allocator, testing.io, clock.clock(), null, "/nowhere"),
-        .workers = .init(testing.allocator, clock.clock(), db, planner_db, "sup:s_1"),
+        .workers = .init(
+            testing.allocator,
+            testing.io,
+            clock.clock(),
+            db,
+            planner_db,
+            "sup:s_1",
+        ),
     };
     defer note_sources.deinit();
     const agent_sources = note_sources.sources();

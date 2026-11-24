@@ -1865,7 +1865,8 @@ fn request_of(
     reminder: ?Continuation,
 ) error{OutOfMemory}!types.Request {
     const view = try native.context_view(arena, true);
-    const projected = if (native.history.has_fold) try fold.pair_calls(arena, view) else view;
+    // Every call gets its result: a run that stopped mid-call left one without.
+    const projected = try fold.pair_calls(arena, view);
     const messages = if (reminder) |reason| messages: {
         const with_reminder = try arena.alloc(types.Message, projected.len + 1);
         @memcpy(with_reminder[0..projected.len], projected);
@@ -2176,7 +2177,11 @@ fn request_answer(
         return .ended;
     }
     if (extra.text.len > 0) {
-        sent.system.tail = try std.mem.concat(arena, u8, &.{ sent.system.tail, "\n\n", extra.text });
+        sent.system.tail = try std.mem.concat(
+            arena,
+            u8,
+            &.{ sent.system.tail, "\n\n", extra.text },
+        );
     }
     const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
@@ -2732,14 +2737,18 @@ fn write_request_context(
     try w.writeAll("\",\"messages\":[");
     var first = true;
     for (sent.messages, 0..) |message, index| {
-        const rows = try transcript.rows_of(arena, message, calls_before(sent.messages, index), .{}, 0);
+        const before = calls_before(sent.messages, index);
+        const rows = try transcript.rows_of(arena, message, before, .{}, 0);
         for (rows) |row| {
             if (!first) try w.writeByte(',');
             first = false;
             try w.writeAll(row);
         }
     }
-    try w.print("],\"message_count\":{d},\"fold_count\":{d}}}", .{ sent.messages.len, native.folds });
+    try w.print(
+        "],\"message_count\":{d},\"fold_count\":{d}}}",
+        .{ sent.messages.len, native.folds },
+    );
 }
 
 // Tool batches
@@ -2934,7 +2943,11 @@ fn run_batch(native: *Native) TurnError!bool {
     const explored = for (texts) |text| {
         if (std.mem.find(u8, text, explore.HEAD) != null) break true;
     } else false;
-    const batch_stopped = native.stopped();
+    // A stop that ended an approval wait ran nothing: the refusals get the guide, as a deny.
+    const not_refused = for (slots[0..count_calls]) |slot| {
+        if (!slot.refused) break true;
+    } else false;
+    const batch_stopped = native.stopped() and not_refused;
     const guide_line = if (batch_stopped) "" else try native.guide.turn(
         arena,
         context,
@@ -3363,8 +3376,8 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
         .ask => |approval| {
             // The gate's texts last only until its next check: keep the refusal.
             const refused = try arena.dupe(u8, approval.refused);
+            // A stop during the wait refuses the call, as a deny: the user did not allow it.
             if (try native.wait_approval(approval)) return true;
-            if (native.stopped()) return false;
             slot.result = .{ .text = refused, .is_error = true };
             slot.refused = true;
             return false;

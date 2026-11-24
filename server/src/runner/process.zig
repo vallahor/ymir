@@ -83,6 +83,7 @@ const worker_db = @import("../workers/db.zig");
 const worker_wire = @import("../workers/wire.zig");
 const limit_module = @import("../workers/limit.zig");
 const worker_run_module = @import("../workers/run.zig");
+const resume_note = @import("../workers/resume_note.zig");
 const WorkerRun = worker_run_module.Run;
 const WorkerAgent = worker_run_module.Agent;
 const Status = @import("../workers/status.zig");
@@ -240,16 +241,27 @@ fn worker_run_of(arena: std.mem.Allocator, root: []const u8, id: []const u8) !?W
     return null;
 }
 
-/// A worker's prompt: what woke or resumed it (else its task), then its unread mail, which
-/// is taken (marked read) here. Mail that cannot be read stays for the next turn.
-fn worker_prompt(arena: std.mem.Allocator, root: []const u8, run_row: WorkerRun) ![]const u8 {
+/// A worker's prompt: what woke or resumed it (else its task) with the resume note `note`,
+/// then its unread mail, which is taken (marked read) here. Mail that cannot be read stays for
+/// the next turn.
+fn worker_prompt(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    run_row: WorkerRun,
+    note: []const u8,
+) ![]const u8 {
     const first = run_row.resume_text.len == 0;
     const task = if (first and run_row.wt_notice.len > 0)
         try arena.print("{s}\n\n" ++ WORKTREE_NOTICE_PREFIX ++
             "{s}", .{ run_row.task, run_row.wt_notice })
     else
         run_row.task;
-    const head = if (first) task else run_row.resume_text;
+    const head = if (first)
+        task
+    else if (note.len > 0)
+        try arena.print("{s}\n\n{s}", .{ run_row.resume_text, note })
+    else
+        run_row.resume_text;
     const path = try paths.project_file(arena, paths.Os.native, root, .project_db);
     const path_z = try arena.dupeSentinel(u8, path, 0);
     var refusal: store.Refusal = undefined;
@@ -952,6 +964,7 @@ pub fn run(
     defer note_sources.deinit();
     if (coordinated) note_sources.workers = .init(
         gpa,
+        io,
         system_clock.clock(),
         coordination.db,
         coordination.planner_db,
@@ -1079,6 +1092,7 @@ pub fn run(
     models.keys = &keys;
     models.chatgpt = &chatgpt;
     models.claude_login = &claude_login;
+    models.worker = worker_run != null;
     models.worker_model = worker_model;
     models.tools = session_catalog.tools();
     models.catalog = &session_catalog;
@@ -1303,7 +1317,11 @@ pub fn run(
     if (worker_run) |run_row| {
         models.set_wake(.{ .context = &loop, .function = wake_loop });
         defer models.halt();
-        const first_prompt = try worker_prompt(arena, root, run_row);
+        const note = if (run_row.resume_text.len > 0 and run_row.note.len > 0)
+            try resume_note.text(arena, io, &run_row, log)
+        else
+            "";
+        const first_prompt = try worker_prompt(arena, root, run_row, note);
         if (run_row.resume_text.len == 0) {
             const start_context = @import("../workers/start_context.zig");
             const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
@@ -1429,6 +1447,7 @@ fn worker_turn(
     // An agent wrote the task: a text that only the user may send is refused.
     try line.writer.writeAll("},\"author\":{\"id\":\"" ++ Runner.AGENT_VIA ++
         "\",\"name\":\"\",\"via\":\"" ++ Runner.AGENT_VIA ++ "\"}}}");
+    const failed_before = runner.failed_calls;
     try runner.handle_line(line.written());
     var events: [EVENTS_MAX]Loop.Event = undefined;
     var sent: u32 = 0;
@@ -1455,6 +1474,9 @@ fn worker_turn(
         else => {},
     };
     try send_calls(runner, &sent, out);
+    // A call that ended in an error is a turn of the run too: the end notice counts it.
+    const failed = runner.failed_calls - failed_before;
+    if (failed > 0) try worker_wire.write_usage(out, .{ .calls = failed });
     const end: worker_wire.End = switch (runner.last_status) {
         .completed => .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
@@ -1826,6 +1848,30 @@ fn no_model_text(
         },
     }
     return text.written();
+}
+
+/// The failure text of a worker's turn that no model can run, in one line: the parent model
+/// reads it in the end notice, so it names the cause and not the client's controls.
+fn worker_no_model_text(
+    arena: std.mem.Allocator,
+    reason: NoModel,
+    full: []const u8,
+    descriptor: ?descriptor_module.Descriptor,
+) error{OutOfMemory}![]const u8 {
+    std.debug.assert(reason != .claude_code);
+    const slash = std.mem.findScalar(u8, full, '/');
+    if (reason == .no_key) {
+        const found = descriptor.?;
+        const name = if (found.name.len > 0) found.name else found.id;
+        return arena.print("no key for {s}: connect it in Settings → Providers", .{name});
+    }
+    if (reason == .no_provider) {
+        if (slash) |at| {
+            return arena.print("ymir has no client for provider \"{s}\"", .{full[0..at]});
+        }
+    }
+    return "no model is set up: add an API key or sign in in Settings → Providers, then " ++
+        "pick a model";
 }
 
 /// The environment of a custom provider: `YMIR_PROVIDER_<NAME>_URL`, `_KEY` and `_MODELS` (a
@@ -2323,6 +2369,8 @@ const Models = struct {
     env: *const std.process.Environ.Map,
     /// `--backend fake`: the fake agent answers with any model set.
     fake_only: bool,
+    /// A worker's runner: a failure text goes to its parent model in the end notice.
+    worker: bool = false,
     worker_model: []const u8 = "",
     /// The native agent's config without its model.
     base: Native.Config,
@@ -2638,13 +2686,24 @@ const Models = struct {
             provider_available(models.fold_plugins, config.descriptor.id) and can_use(config)
         else
             false;
-        const guide: []u8 = if (usable) &.{} else try models.gpa.dupe(u8, try no_model_text(
-            next_arena.allocator(),
-            no_model_of(full, found),
-            full,
-            if (found) |config| config.descriptor.key_env else "",
-            models.env,
-        ));
+        const reason = no_model_of(full, found);
+        const guide: []u8 = if (usable)
+            &.{}
+        else if (models.worker and reason != .claude_code)
+            try models.gpa.dupe(u8, try worker_no_model_text(
+                next_arena.allocator(),
+                reason,
+                full,
+                if (found) |config| config.descriptor else null,
+            ))
+        else
+            try models.gpa.dupe(u8, try no_model_text(
+                next_arena.allocator(),
+                reason,
+                full,
+                if (found) |config| config.descriptor.key_env else "",
+                models.env,
+            ));
         const fallback = if (usable) try models.handoff_route(
             next_arena.allocator(),
             entries,
@@ -4125,6 +4184,12 @@ fn test_worker_provider_turn(
     defer arena_state.deinit();
     const line = worker_wire.find_end(arena_state.allocator(), out.written()).?;
     try testing.expectEqual(.failed, line.status);
+    // Each failed request is a turn of the run: one usage line counts them before the end.
+    const failed_calls: u32 = if (case.cause == .quota) 1 else 5;
+    const usage = try arena_state.allocator().print("{{\"type\":\"usage\",\"usage\":{{" ++
+        "\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0," ++
+        "\"calls\":{d}}}}}\n", .{failed_calls});
+    try testing.expectStringStartsWith(out.written(), usage);
     const ended = line.provider_end orelse return error.MissingProviderEnd;
     if (case.cause == .quota) {
         try testing.expectEqual(.quota, ended.class);
@@ -4623,11 +4688,13 @@ test "runner process: the model in force picks the agent and its provider model"
     try testing.expectEqualStrings("nowhere/x", try agent.selected(testing.allocator));
 }
 
-/// The text of the failure that ends the next turn of `models`; each line fits 80 columns.
+/// The text of the failure that ends the next turn of `models`; for a client each line fits
+/// 80 columns, a worker's one line goes to its parent model.
 fn guide_of(models: *Models) ![]const u8 {
     const agent = models.agent();
     try agent.prompt(.{ .text = "hello" });
     const text = agent.next().?.failure.text;
+    if (models.worker) return text;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| try std.testing.expect(line.len <= 80);
     return text;
@@ -4687,6 +4754,26 @@ test "runner process: a turn with no usable model fails with the next step, and 
     try testing.expect(std.mem.find(u8, claude, "claude must be on PATH") != null);
 
     // A key in the environment: the guide of no model names it, and its model runs natively.
+    // A worker's guide is one line for its parent model.
+    models.worker = true;
+    try agent.select_model("");
+    try testing.expectEqualStrings("no model is set up: add an API key or sign in in " ++
+        "Settings → Providers, then pick a model", try guide_of(&models));
+    try agent.select_model("sonnet");
+    try testing.expectEqualStrings("no model is set up: add an API key or sign in in " ++
+        "Settings → Providers, then pick a model", try guide_of(&models));
+    try agent.select_model("nowhere/x");
+    try testing.expectEqualStrings(
+        "ymir has no client for provider \"nowhere\"",
+        try guide_of(&models),
+    );
+    try agent.select_model("anthropic/claude-x");
+    try testing.expectEqualStrings(
+        "no key for Anthropic: connect it in Settings → Providers",
+        try guide_of(&models),
+    );
+    models.worker = false;
+
     try env.put("ANTHROPIC_API_KEY", "fake-key");
     try env.put("OPENAI_API_KEY", "fake-key");
     try agent.select_model("");
@@ -5967,7 +6054,7 @@ test "runner process: consult first input carries handoff and only full restores
         native.log = log.log();
 
         // This scope tests the task/history handoff, not workspace evidence or tools.
-        const input = try worker_prompt(arena, root, consultant);
+        const input = try worker_prompt(arena, root, consultant, "");
         try testing.expectEqualStrings(consultant.task, input);
         var loop = try Loop.init(gpa, io, clock.clock(), .{});
         defer loop.deinit();
@@ -6034,7 +6121,10 @@ fn seed_consult_test_history(arena: std.mem.Allocator, target: sqlite.Db) !void 
 
 test "runner process: the next provider request gets the crash resume text" {
     try expect_worker_resume_request(.crash, "You were interrupted (your process stopped). " ++
-        "Go on with the task from where you were; do not redo finished steps.");
+        "Go on with the task from where you were; do not redo finished steps.\n\n" ++
+        "[resume note] Your last run ended: died (crash): the agent exited (code 7) before " ++
+        "finishing.\nCheck these claims on the worktree before you go on; do not redo finished " ++
+        "work.");
 }
 
 test "runner process: the next provider request gets the report nudge" {
@@ -6072,7 +6162,9 @@ fn expect_worker_resume_request(kind: enum { crash, report }, expected: []const 
         .crash => .{ .exited = .{ .run = 0, .code = 7 } },
         .report => .{ .turn_ended = .{ .run = 0, .end = .{ .done = "Done." } } },
     }, 1_001, &effects);
-    const resume_prompt = try worker_prompt(arena, root, actor.get(0).*);
+    const row = actor.get(0);
+    const note = if (row.note.len > 0) try resume_note.text(arena, io, row, .none) else "";
+    const resume_prompt = try worker_prompt(arena, root, row.*, note);
 
     const replies = [_]fake.Reply{.{ .script = .{ .text = "resumed" } }};
     var provider = try fake.Server.init(io, 0, &replies);
@@ -6499,7 +6591,10 @@ test "runner process: first request gets receiver git; resumed request gets the 
         "You were interrupted (your process stopped). " ++
             "Go on with the task from where you were; do not redo finished steps. " ++
             "Your last command (bash) was interrupted when your process died; " ++
-            "its output so far: first\nlast line. It was not run again.",
+            "its output so far: first\nlast line. It was not run again.\n\n" ++
+            "[resume note] Your last run ended: died (crash): the agent exited (code -1) " ++
+            "before finishing.\n- Last tool call: bash; its output ended: last line.\n" ++
+            "Check these claims on the worktree before you go on; do not redo finished work.",
         message.content,
     );
 }
@@ -7379,10 +7474,13 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     try testing.expect(!output.failed);
     // An ended child answers at once with the first line of its answer. A live child, named:
     // the unread mail ends the wait at once. wait{mail=true} takes the mail; then no mail
-    // comes: nil and the text. An empty wait leaves no effect row.
-    try testing.expectEqualStrings("done all good|yw_c2 running 1 mail came while you waited: " ++
-        "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(3, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-"), output.text);
+    // comes: nil and the text. Each wait{} keeps its effect row.
+    try testing.expectEqualStrings(
+        "done all good|yw_c2 running 1 mail came while you waited: " ++
+            "read it with wait{mail=true}|#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
+            comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-"),
+        output.text,
+    );
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
@@ -9211,7 +9309,10 @@ fn expect_model_request(
             .credential = .{ .secret = "fixture-only" },
             .model = "m",
             .session = if (worker) REQUEST_WORKER else "s_request",
-            .head = if (worker) prompt.head_of(.worker, outcome_pieces.DEFAULT) else prompt.HEAD_MAIN,
+            .head = if (worker)
+                prompt.head_of(.worker, outcome_pieces.DEFAULT)
+            else
+                prompt.HEAD_MAIN,
             .parts = .{
                 .cwd = launch,
                 .project_root = if (worker) launch else root,
@@ -9229,7 +9330,7 @@ fn expect_model_request(
         const agent = native.agent();
         if (worker) {
             const row: WorkerRun = .{ .id = REQUEST_WORKER, .task = "Inspect the fixture file." };
-            const brief = try worker_prompt(arena, root, row);
+            const brief = try worker_prompt(arena, root, row, "");
             const git = try @import("../workers/start_git.zig").notice(arena, io, launch);
             const notice = try worker_start_notice(arena, brief, row, &catalog.codemode, null, git);
             try agent.send_notice(.{ .text = notice, .literal = true });
@@ -9347,7 +9448,13 @@ fn request_worker_checkout(
     const commands: []const []const []const u8 = &.{
         &.{ "init", "-q", "--template=", "-b", "main" },
         &.{ "add", "-A" },
-        &.{ "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false", "commit", "-qm", "Set up the fixture" },
+        &.{
+            "-c",                 "user.name=Fixture",
+            "-c",                 "user.email=fixture@example.test",
+            "-c",                 "commit.gpgsign=false",
+            "commit",             "-qm",
+            "Set up the fixture",
+        },
         &.{ "worktree", "add", "-q", "-b", "ymir/" ++ REQUEST_WORKER, checkout, "HEAD" },
     };
     const prefix = &.{

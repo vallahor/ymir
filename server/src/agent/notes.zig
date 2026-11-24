@@ -76,6 +76,7 @@ pub const Sources = struct {
         fold_anchor: *const fn (context: *anyopaque) []const u8 = none_anchor,
 
         const TakeSteers = *const fn (*anyopaque, Allocator) Allocator.Error![]const []const u8;
+
     };
 
     pub const none: Sources = .{

@@ -225,10 +225,14 @@ fn end_text_write(
         ),
     };
     if (run.group.len != 0) try w.print("\n\nGroup \"{s}\" ({t}).", .{ run.group, run.strategy });
-    const active_s = if (run.state == .died and run.started_ms == 0) 0 else @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
+    const active_s = if (run.started_ms == 0)
+        0
+    else
+        @divTrunc(@max(run.ended_ms - run.started_ms, 0), 1000);
+    // A turn here is one model call: a turn with a tool call and its answer counts 2.
     try w.print(
         "\nUsage: {d} turns, {d} tokens, {d} s active; answer cost own: ",
-        .{ run.turns, subtree.input + subtree.output, active_s },
+        .{ run.calls, subtree.input + subtree.output, active_s },
     );
     try cost_text(w, run.cost);
     try w.writeAll("; subtree: ");
@@ -427,9 +431,10 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     // The full last answer goes on the row before the end notice reads it.
     // A failed write keeps the answer for a later tick (`answer_put`): the run still takes
     // the message.
-    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(
+    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.turn_answer_put(
         msg.turn_ended.run,
         msg.turn_ended.end.done,
+        nudged_turn(scheduler.actor.get(msg.turn_ended.run)),
     );
     var effects: Effects = .{};
     try scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects);
@@ -472,13 +477,15 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
         // A programmer error: the other messages go through `send`.
         else => unreachable,
     };
+    const nudged = nudged_turn(scheduler.actor.get(index));
     var effects: Effects = .{};
     scheduler.actor.receive(msg, scheduler.clock.wall_ms(), &effects) catch |err| {
         std.log.warn("workers: the end of run {d} was not fully taken: {t}", .{ index, err });
     };
-    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.answer_put(
+    if (msg == .turn_ended and msg.turn_ended.end == .done) scheduler.turn_answer_put(
         index,
         msg.turn_ended.end.done,
+        nudged,
     );
     for (effects.slice()) |effect| {
         scheduler.run_effect(effect) catch |err| {
@@ -519,6 +526,30 @@ fn answer_put(scheduler: *Scheduler, index: u32, answer: []const u8) void {
         std.log.warn("workers: the answer of run {s} is lost: {t}", .{ entry.run.id, err });
         return;
     };
+}
+
+/// Whether the running turn of `run` is the one the report nudge started.
+fn nudged_turn(run: *const Run) bool {
+    if (run.state != .running or !run.nudged) return false;
+    return std.mem.eql(u8, run.resume_text, actor_module.NUDGE_TEXT);
+}
+
+/// Writes the answer of a turn of `index`. The turn that the report nudge started adds its
+/// text to the answer of the turn before it: the parent reads both.
+fn turn_answer_put(scheduler: *Scheduler, index: u32, text: []const u8, nudged: bool) void {
+    if (!nudged) return scheduler.answer_put(index, text);
+    const gpa = scheduler.gpa;
+    const read = scheduler.answer_read(gpa, index) catch |err| read: {
+        std.log.warn("workers: the answer of run {d} was not read: {t}", .{ index, err });
+        break :read null;
+    };
+    const before = read orelse return scheduler.answer_put(index, text);
+    defer gpa.free(before);
+    if (before.len == 0) return scheduler.answer_put(index, text);
+    const joined = gpa.print("{s}\n\n{s}", .{ before, text }) catch
+        return scheduler.answer_put(index, text);
+    defer gpa.free(joined);
+    scheduler.answer_put(index, joined);
 }
 
 /// The full last answer of `index` (owned by `gpa`): the kept one whose write failed, else
@@ -1274,7 +1305,12 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
         .run = p,
         .end = .{ .wait = .{ .kind = .worker, .arg = "yw_c" } },
     } });
-    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "child result" } } });
+    // Two model calls in the turn: a tool call, then the answer.
+    try s.send(.{ .turn_ended = .{
+        .run = c,
+        .end = .{ .done = "child result" },
+        .usage = .{ .calls = 2 },
+    } });
     // The parent heard the end: its wait ended and a new runner started from its session.
     try testing.expectEqual(run_module.State.running, s.actor.get(p).state);
     try testing.expectEqualStrings("yw_p", rig.runners.spawned.items[2]);
@@ -1284,7 +1320,7 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
-        "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+        "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
         "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
 }
 
@@ -1451,13 +1487,37 @@ test "workers scheduler: a turn without report tells the parent its last text, t
     const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
     defer db_module.Mail.free_all(testing.allocator, mails);
     try testing.expectEqual(@as(usize, 1), mails.len);
-    try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa" ++
-        " · attempt 2\nUsage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; " ++
-        "subtree: cost unknown (excludes summaries and keepwarm)\n\nStatus: idle: no_report " ++
-        "(nudged once)\nNext: read its answer; resume it with text that asks for report{}, or " ++
-        "accept the answer\n\nok", mails[0].text);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        mails[0].text,
+        "[ymir_worker completed] **worker** (runId `yw_w`, exit 0) wa",
+    ));
+    // The status leads, then the answers of both turns.
+    try testing.expect(std.mem.endsWith(
+        u8,
+        mails[0].text,
+        "(excludes summaries and keepwarm)\n\nStatus: idle: no_report (nudged once)\nNext: " ++
+            "read its answer; resume it with text that asks for report{}, or accept the " ++
+            "answer\n\nREPORT ALPHA\n\n\nok",
+    ));
     // The parent must act on it.
     try testing.expect(mails[0].urgent);
+}
+
+test "workers scheduler: a cancelled run's notice names who cancelled it and its status" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    try s.send(.{ .cancel = .{ .run = c, .reason = "cancelled by sup:s1" } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expectEqualStrings("[ymir_worker cancelled] **worker** (runId `yw_c`, exit 1) " ++
+        "(cancelled: cancelled by sup:s1)\nUsage: 0 turns, 0 tokens, 0 s active; answer cost " ++
+        "own: cost unknown; subtree: cost unknown (excludes summaries and keepwarm)\n\n" ++
+        "Status: failed: cancelled\n\n", mails[0].text);
 }
 
 test "workers scheduler: a start whose row is not written ends failed with cause start; nothing leaks" {

@@ -28,6 +28,9 @@ pub const NO_MATCH = "no test matched";
 /// The frames of a failure's stack that a parser keeps at most.
 pub const FRAMES_MAX: u32 = 16;
 
+/// The frames that log_frames reads from a failure's log at most.
+pub const LOG_FRAMES_MAX: u32 = 8;
+
 /// One frame of a failure's stack: where it ran and the function.
 pub const Frame = struct {
     path: []const u8,
@@ -1024,6 +1027,126 @@ fn first_line(message: []const u8) []const u8 {
 }
 
 const testing = std.testing;
+
+/// The locations in a failure's log, in order and once each, at most LOG_FRAMES_MAX:
+/// "[file.odin:12:name()]", "path(12:5)", "path:12[:5]" and `File "x.py", line 12, in f`. The
+/// paths are as printed; the symbol is the printed function, if any. A path without a file
+/// extension (a time, a ratio) is no frame.
+pub fn log_frames(arena: Allocator, log: []const u8) Allocator.Error![]const Frame {
+    var out: std.ArrayList(Frame) = .empty;
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        if (out.items.len == LOG_FRAMES_MAX) break;
+        if (std.mem.find(u8, line, "File \"")) |i| {
+            const rest = line[i + "File \"".len ..];
+            const quote = std.mem.findScalar(u8, rest, '"') orelse continue;
+            if (quote == 0) continue;
+            const after = rest[quote + 1 ..];
+            const at = std.mem.find(u8, after, "line ") orelse continue;
+            var symbol: []const u8 = "";
+            if (std.mem.find(u8, after, ", in ")) |k| {
+                symbol = std.mem.trim(u8, after[k + ", in ".len ..], &std.ascii.whitespace);
+            }
+            try add_frame(arena, &out, .{
+                .path = rest[0..quote],
+                .line = leading_number(after[at + "line ".len ..]).value,
+                .symbol = symbol,
+            });
+            continue;
+        }
+        var words = std.mem.tokenizeAny(u8, line, &std.ascii.whitespace);
+        while (words.next()) |word| {
+            var t = std.mem.trimEnd(u8, std.mem.trim(u8, word, "[]\"'`,;"), ":");
+            // path(12:5)
+            if (std.mem.findScalar(u8, t, '(')) |open| {
+                if (open > 0 and std.mem.endsWith(u8, t, ")")) {
+                    const inner = t[open + 1 .. t.len - 1];
+                    const n = leading_number(inner);
+                    if (n.len > 0 and n.len < inner.len and inner[n.len] == ':') {
+                        try add_frame(arena, &out, .{ .path = t[0..open], .line = n.value });
+                        continue;
+                    }
+                }
+            }
+            t = std.mem.trim(u8, t, "()");
+            const colon = std.mem.findScalar(u8, t, ':') orelse continue;
+            if (colon == 0) continue;
+            const rest = t[colon + 1 ..];
+            const n = leading_number(rest);
+            if (n.len == 0) continue;
+            var frame: Frame = .{ .path = t[0..colon], .line = n.value };
+            if (n.len < rest.len and rest[n.len] == ':') {
+                const more = rest[n.len + 1 ..];
+                if (leading_number(more).len == 0) {
+                    frame.symbol = if (std.mem.endsWith(u8, more, "()"))
+                        more[0 .. more.len - 2]
+                    else
+                        more;
+                }
+            }
+            try add_frame(arena, &out, frame);
+        }
+    }
+    return out.items;
+}
+
+fn add_frame(arena: Allocator, out: *std.ArrayList(Frame), frame: Frame) Allocator.Error!void {
+    if (out.items.len == LOG_FRAMES_MAX or frame.line == 0 or !has_extension(frame.path)) return;
+    for (out.items) |x| {
+        if (x.line == frame.line and std.mem.eql(u8, x.path, frame.path)) return;
+    }
+    try out.append(arena, frame);
+}
+
+/// The digits that start `text` as a number (0 when too big) and their count.
+fn leading_number(text: []const u8) struct { value: u32, len: usize } {
+    var end: usize = 0;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    return .{ .value = std.fmt.parseInt(u32, text[0..end], 10) catch 0, .len = end };
+}
+
+/// Whether `path` ends in a file extension: "a.odin", "src/x.go"; not "2026-11-11 09", "1.5".
+fn has_extension(path: []const u8) bool {
+    const dot = std.mem.findScalarLast(u8, path, '.') orelse return false;
+    const start = if (std.mem.findScalarLast(u8, path, '/')) |slash| slash + 1 else 0;
+    if (dot <= start or std.mem.findAny(u8, path, " \t") != null) return false;
+    const extension = path[dot + 1 ..];
+    if (extension.len == 0 or extension.len > 5 or !std.ascii.isAlphabetic(extension[0])) {
+        return false;
+    }
+    for (extension) |byte| if (!std.ascii.isAlphanumeric(byte)) return false;
+    return true;
+}
+
+test "test_report: the frame forms of a log, once each, in order; a time or a ratio is none" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const log =
+        \\[FATAL] --- [2026-11-11 09:33:43] [zz_probe_test.odin:25:test_zz_probe_assert()] probe
+        \\/root/src/a/b.odin(12:5) Index 5 is out of range 0..<3
+        \\    at render (src/web/app.js:40:7)
+        \\  /home/u/x/y.go:88 +0x1d
+        \\  File "tests/t_x.py", line 30, in test_bad
+        \\    a_test.go:7: mismatch
+        \\[zz_probe_test.odin:25:test_zz_probe_assert()] again
+        \\took 1.5 s, 3:4 ratio
+    ;
+    const frames = try log_frames(arena_state.allocator(), log);
+    const expected = [_]Frame{
+        .{ .path = "zz_probe_test.odin", .line = 25, .symbol = "test_zz_probe_assert" },
+        .{ .path = "/root/src/a/b.odin", .line = 12 },
+        .{ .path = "src/web/app.js", .line = 40 },
+        .{ .path = "/home/u/x/y.go", .line = 88 },
+        .{ .path = "tests/t_x.py", .line = 30, .symbol = "test_bad" },
+        .{ .path = "a_test.go", .line = 7 },
+    };
+    try std.testing.expectEqual(expected.len, frames.len);
+    for (expected, frames) |want, got| {
+        try std.testing.expectEqualStrings(want.path, got.path);
+        try std.testing.expectEqual(want.line, got.line);
+        try std.testing.expectEqualStrings(want.symbol, got.symbol);
+    }
+}
 
 test "test_report lines: an error and an issue line are failures; a warning and a note are not" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

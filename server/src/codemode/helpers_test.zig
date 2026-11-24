@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const codemode = @import("codemode.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const catalog_module = @import("catalog.zig");
 const helpers = @import("helpers.zig");
 const help_module = @import("help.zig");
@@ -46,6 +47,11 @@ const TOOLS = [_]Tool{
         .effect = .read,
         .strict = true,
     },
+};
+
+/// A catalog with a wait tool, as a session's: tools.wait is then its own route.
+const WAIT_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
 };
 
 /// A strict tool: mode is required and has choices; path and limit are behavior fields; offset
@@ -419,6 +425,15 @@ const RULES = [_]Rule{
             "test.check errors (test)\\n\"}",
         .failed = true,
     },
+    .{
+        .name = "bash",
+        .has = "go-runner",
+        .text = "1 failed",
+        .details = "{\"exit\":1,\"state\":\"failed\",\"ms\":5,\"output\":\"=== RUN   " ++
+            "TestCheck\\n    a_test.go:7: mismatch\\n    code.go:2:check()\\n    " ++
+            "code.go:40:far()\\n    gone.go:3:x()\\n--- FAIL: TestCheck (0.00s)\\nFAIL\\n\"}",
+        .failed = true,
+    },
     .{ .name = "bash", .has = "", .text = "built", .details = "{\"exit\":0}" },
 };
 
@@ -469,13 +484,15 @@ const Fake = struct {
     git_root: ?[]const u8 = null,
     calls: std.ArrayList(u8) = .empty,
     results: std.ArrayList(Result) = .empty,
+    tools: []const Tool = &TOOLS,
 
     fn catalog(fake: *Fake) catalog_module.Catalog {
         return .{ .context = fake, .vtable = &.{ .list = list, .start = start, .wait = wait } };
     }
 
-    fn list(_: *anyopaque) []const Tool {
-        return &TOOLS;
+    fn list(context: *anyopaque) []const Tool {
+        const fake: *Fake = @ptrCast(@alignCast(context));
+        return fake.tools;
     }
 
     fn start(
@@ -724,6 +741,177 @@ test "codemode helpers: a tests{} failure lists its stack frames" {
             "\"frames\":[{\"path\":\"/w/src/a.zig\",\"line\":2,\"symbol\":\"check\"}",
         ) != null,
     );
+}
+
+test "codemode helpers: a tests{} run that passed after an edit or write ends with the pass line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['ok-runner'], format: 'lines'}]}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const checks: checks_config.Config = .{
+        .io = testing.io,
+        .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var changed: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const catalog: catalog_module.Catalog = .{
+        .context = &fake,
+        .vtable = &.{ .list = write_tools, .start = Fake.start, .wait = Fake.wait },
+    };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .checks = checks,
+        .outcome_changed = &changed,
+    };
+    // No change in the session yet: no pass line.
+    const before = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", options);
+    try testing.expectEqualStrings("ok 0 tests", before.text);
+    try testing.expect(!changed.load(.acquire));
+    const pass = "ok 0 tests\nPassed after the last change: no further verification of these " ++
+        "files is needed here.";
+    const after = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "tools.write{path='a.txt', content='x'}; text(tests{})",
+        options,
+    );
+    try testing.expectEqualStrings(pass, after.text[0..pass.len]);
+    // The change is the session's: a later script's passing run gets the line too.
+    const later = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", options);
+    try testing.expectEqualStrings(pass, later.text);
+    // Without the pass piece: no line.
+    var off = options;
+    off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.pass));
+    const quiet = try codemode.run(testing.allocator, arena, catalog, "text(tests{})", off);
+    try testing.expectEqualStrings("ok 0 tests", quiet.text);
+}
+
+test "codemode helpers: a failure without frames gets the frames of its log in the project" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['go-runner'], format: 'gotest'}]}",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a_test.go",
+        .data = "package main\n\n\n\n\n\n\n\n\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "code.go",
+        .data = "package main\nfunc check() {}\n",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const options: codemode.Options = .{
+        .stop = &stop,
+        .root = root,
+        .checks = .{
+            .io = testing.io,
+            .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+        },
+    };
+    const source = "return json.encode(tests{}.failures[1].frames)";
+    const r = try codemode.run(testing.allocator, arena, fake.catalog(), source, options);
+    // The assertion, then the code under test with its printed function; a line past the end
+    // of its file and a file not in the project are no frames.
+    try testing.expectEqualStrings(
+        "[{\"line\":7,\"path\":\"a_test.go\"}," ++
+            "{\"line\":2,\"path\":\"code.go\",\"symbol\":\"check\"}]",
+        r.text,
+    );
+    // Without a root: no frames.
+    var no_root = options;
+    no_root.root = "";
+    const bare = try codemode.run(testing.allocator, arena, fake.catalog(), source, no_root);
+    try testing.expectEqualStrings("[]", bare.text);
+    // The failed report ends with the source around its places: the assertion's window
+    // stops at the end of its file, the frame's at the start of its own.
+    const block = "\n  7,TestCheck,mismatch,\n\nSource at the failures:\na_test.go:2-9\n" ++
+        "     2\t\n     3\t\n     4\t\n     5\t\n     6\t\n     7\t\n     8\t\n     9\t\n" ++
+        "code.go:1-2\n     1\tpackage main\n     2\tfunc check() {}";
+    const report = "return tests{}.text";
+    const failed = try codemode.run(testing.allocator, arena, fake.catalog(), report, options);
+    try testing.expect(std.mem.endsWith(u8, failed.text, block));
+    // Without the ctx piece: no source.
+    var off = options;
+    off.outcome = outcome_pieces.DEFAULT.differenceWith(.initOne(.ctx));
+    const quiet = try codemode.run(testing.allocator, arena, fake.catalog(), report, off);
+    try testing.expect(std.mem.endsWith(u8, quiet.text, "\n  7,TestCheck,mismatch,"));
+}
+
+test "codemode helpers: the bash call of a tests{} run gives no hint line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['ok-runner'], format: 'lines'}]}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const checks: checks_config.Config = .{
+        .io = testing.io,
+        .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const catalog: catalog_module.Catalog = .{
+        .context = &fake,
+        .vtable = &.{ .list = Fake.list, .start = Fake.start, .wait = wait_with_nav },
+    };
+    const options: codemode.Options = .{ .stop = &stop, .checks = checks };
+    // The same command outside tests{} gets its hint line.
+    const plain = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "tools.bash{command='ok-runner'}",
+        options,
+    );
+    try testing.expect(std.mem.find(u8, plain.text, "hint: the runner's line") != null);
+    const run = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "tools.bash{command='awk 1'}; text(tests{})",
+        options,
+    );
+    try testing.expect(std.mem.find(u8, run.text, "hint: another line") != null);
+    try testing.expect(std.mem.find(u8, run.text, "hint: the runner's line") == null);
+}
+
+/// The fake's answer with a hint line: the runner's for the "built" answer, else another.
+fn wait_with_nav(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
+    var result = try Fake.wait(context, id, arena);
+    const built = std.mem.eql(u8, result.text, "built");
+    result.nav = if (built) "hint: the runner's line" else "hint: another line";
+    return result;
+}
+
+/// The fake's tools and a write tool.
+const WRITE_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
+};
+
+fn write_tools(_: *anyopaque) []const Tool {
+    return &WRITE_TOOLS;
 }
 
 test "codemode helpers: pick keeps the fields of each item" {
@@ -1513,8 +1701,8 @@ test "library roots: signature shows exact suffixes without changing contracts" 
     try testing.expectEqualStrings("", root_hint.of("bash"));
 }
 
-/// check's false that no outcome field read: the note at the end of the run.
-const CHECK_MISS = "\n\n[outcome] line 1: check failed (expected ok)";
+/// check's false that no outcome field read: the last printed text, before the returned value.
+const CHECK_MISS = "[outcome] line 1: check failed (expected ok)\n\n[returned]\n";
 
 test "codemode helpers: check runs the check tool, the others say they are not available" {
     try expect_cases(&.{
@@ -1531,17 +1719,17 @@ test "codemode helpers: check runs the check tool, the others say they are not a
         .{
             .source = "local ok, t, items = check{paths={'a.zig'}} " ++
                 "return tostring(ok)..' '..t..' '..#items",
-            .text = "false 1 error 1" ++ CHECK_MISS,
+            .text = CHECK_MISS ++ "false 1 error 1",
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
             .source = "local ok = check('a.zig') return tostring(ok)",
-            .text = "false" ++ CHECK_MISS,
+            .text = CHECK_MISS ++ "false",
             .calls = "check {\"paths\":[\"a.zig\"]}\n",
         },
         .{
             .source = "local ok = check{'a.zig', 'b.zig'} return tostring(ok)",
-            .text = "false" ++ CHECK_MISS,
+            .text = CHECK_MISS ++ "false",
             .calls = "check {\"paths\":[\"a.zig\",\"b.zig\"]}\n",
         },
         .{
@@ -2131,7 +2319,7 @@ test "codemode helpers: an empty mail wait adds no effect row" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var fake: Fake = .{ .arena = arena };
+    var fake: Fake = .{ .arena = arena, .tools = &WAIT_TOOLS };
     var desk: Desk = .{ .arena = arena, .wait_timeout = true };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2149,6 +2337,30 @@ test "codemode helpers: an empty mail wait adds no effect row" {
     );
     try testing.expectEqualStrings("true\ntable", result.text);
     try testing.expectEqualStrings("wait {\"seconds\":1}", desk.seen);
+}
+
+test "codemode helpers: the wait global keeps its effect row; tools.wait adds none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena, .tools = &WAIT_TOOLS };
+    var desk: Desk = .{ .arena = arena, .wait_timeout = true };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var workspace: @import("trace.zig").Workspace = .{
+        .io = testing.io,
+        .root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena),
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "text(wait{seconds=2}) text(tools.wait{seconds=1}) text(tostring(tools.wait == wait))",
+        .{ .stop = &stop, .coordination = desk.coordination(), .files = workspace.files() },
+    );
+    try testing.expectEqualStrings("nil\nnil\nfalse\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+        "  1,wait,ok,-\nnet: no file changed\nverified: none in this run", result.text);
 }
 
 test "codemode helpers: tools.wait is the wait helper; tools.read_mail is absent" {
