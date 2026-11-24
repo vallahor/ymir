@@ -700,6 +700,8 @@ const Runner = struct {
         try runner.app.timeline.load(arena, snapshot);
         try runner.app.switch_session(id, kind);
         runner.app.diff_pending = runner.project_patch != null;
+        // As the host's session/read: no model until the session's own lines set one.
+        runner.app.take_setting(.{ .key = "model", .value = .null });
         runner.app.take_setting(.{ .key = "mode", .value = .{ .string = "auto" } });
         runner.app.take_setting(.{ .key = "sandbox", .value = .{ .string = "on" } });
         // Restore the draft after the retained prompts, as a full host snapshot does.

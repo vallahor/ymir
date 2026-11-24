@@ -269,7 +269,14 @@ fn install_queue_snapshot(app: *App, arena: Allocator, snapshot: wire.Snapshot) 
 /// palette's marks. `session/read` gives the agent's model; `settings/read` the other values.
 fn read_session(app: *App, client: *Client, arena: Allocator, id: []const u8) Error!void {
     const read = try client.call(arena, .@"session/read", .{ .session = id });
-    for (read.settings) |setting| app.take_setting(setting);
+    var model_read = false;
+    for (read.settings) |setting| {
+        if (std.mem.eql(u8, setting.key, "model")) model_read = true;
+        app.take_setting(setting);
+    }
+    // session/read leaves the model out when the session has none: the model is known unset,
+    // so the footer offers the picker.
+    if (!model_read) app.take_setting(.{ .key = "model", .value = .null });
     app.status.set_stats(read.stats);
     if (!client.serves(.@"settings/read")) return;
     const keys = &status_file.SETTING_KEYS;
