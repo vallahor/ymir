@@ -1586,3 +1586,99 @@ test "harness: grep names the regex syntax it refuses with the pattern and the r
     try testing.expect(!blind.failed);
     try testing.expect(std.mem.find(u8, blind.text, "KELVIN") != null);
 }
+
+test "harness: grep and find keep a spaced scope; a missing root or a file stays an error" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try put_file(fixture.root, "Case Space/Keep.odin", "syntax.Kind\n.Comment\nsyntax_color\n");
+    try put_file(fixture.root, "Case Space/drop.txt", "syntax_color\n");
+    try put_file(fixture.root, "Other/Outside.odin", "syntax_color\n");
+    const missing = "search path \"missing-root\": Not_Exist; verify the path before searching\n" ++
+        "Nearest folder that exists: .. It has: Case Space/, Other/.";
+    const Case = struct { tool: catalog.Kind, args: []const u8, failed: bool, want: []const u8 };
+    const pattern = "\"pattern\":\"syntax.Kind|\\\\.Comment|syntax_color\",";
+    for ([_]Case{
+        .{
+            .tool = .grep,
+            .args = "{" ++ pattern ++ "\"path\":\"Case Space\",\"glob\":\"*.odin\"," ++
+                "\"expand\":\"none\"}",
+            .failed = false,
+            .want = "Case Space/Keep.odin:1:syntax.Kind\nCase Space/Keep.odin:2:.Comment\n" ++
+                "Case Space/Keep.odin:3:syntax_color\n",
+        },
+        // One file: no name per line.
+        .{
+            .tool = .grep,
+            .args = "{" ++ pattern ++ "\"path\":\"Case Space/Keep.odin\",\"glob\":\"*.odin\"," ++
+                "\"expand\":\"none\"}",
+            .failed = false,
+            .want = "1:syntax.Kind\n2:.Comment\n3:syntax_color\n",
+        },
+        .{
+            .tool = .grep,
+            .args = "{\"pattern\":\"syntax_color\",\"path\":\"Case Space\",\"glob\":\"*.odin\"," ++
+                "\"expand\":\"none\"}",
+            .failed = false,
+            .want = "Case Space/Keep.odin:3:syntax_color\n",
+        },
+        .{
+            .tool = .grep,
+            .args = "{\"pattern\":\"nothing-here\",\"path\":\"Case Space\",\"glob\":\"*.odin\"}",
+            .failed = false,
+            .want = "No matches",
+        },
+        .{
+            .tool = .grep,
+            .args = "{\"pattern\":\"syntax_color\",\"path\":\"Case Space\",\"glob\":\"*.none\"}",
+            .failed = false,
+            .want = "No matches. No file under Case Space matches glob \"*.none\": widen the " ++
+                "glob or drop it.",
+        },
+        .{
+            .tool = .find,
+            .args = "{\"pattern\":\"*.none\",\"path\":\"Case Space\"}",
+            .failed = false,
+            .want = "No files",
+        },
+        // Paths from the base folder, as grep gives them.
+        .{
+            .tool = .find,
+            .args = "{\"pattern\":\"*.odin\",\"path\":\"Case Space\"}",
+            .failed = false,
+            .want = "summary: 1 file in 1 folder\n\"Case Space/\"[1]: Keep.odin\n",
+        },
+        .{
+            .tool = .grep,
+            .args = "{\"pattern\":\"*\",\"path\":\"missing-root\"}",
+            .failed = true,
+            .want = missing,
+        },
+        .{
+            .tool = .find,
+            .args = "{\"pattern\":\"*\",\"path\":\"missing-root\"}",
+            .failed = true,
+            .want = missing,
+        },
+        .{
+            .tool = .find,
+            .args = "{\"pattern\":\"*.odin\",\"path\":\"Case Space/Keep.odin\"}",
+            .failed = true,
+            .want = "find path \"Case Space/Keep.odin\" is not a directory; use its parent " ++
+                "directory and a filename pattern",
+        },
+    }) |case| {
+        const got = fixture.harness.run(
+            arena,
+            case.tool,
+            case.args,
+            false,
+            &fixture.no_stop,
+            .direct,
+        );
+        errdefer std.debug.print("CASE {s}\n---\n{s}\n===\n", .{ case.args, got.text });
+        try testing.expectEqual(case.failed, got.failed);
+        try testing.expectEqualStrings(case.want, got.text);
+    }
+}
