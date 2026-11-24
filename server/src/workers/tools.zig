@@ -26,6 +26,7 @@ const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
+const link = @import("link.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -72,6 +73,7 @@ pub const Name = enum {
     decisions,
     worker,
     ask_user,
+    read_link,
 };
 
 const START_FIELDS = [_][]const u8{
@@ -366,6 +368,14 @@ pub const TOOLS = [_]Tool{
         // Not a harness tool: the card reads each question as it can.
         .strict = false,
     },
+    .{
+        .name = "read_link",
+        .description = link.DESCRIPTION,
+        .schema_json = link.SCHEMA,
+        .effect = .read,
+        .fields = &.{"link"},
+        .strict = true,
+    },
 };
 
 /// The ask_user tool's schema, in the bytes the model reads.
@@ -575,6 +585,7 @@ pub fn call(
         .decisions,
         .worker,
         .ask_user,
+        .read_link,
         => null,
     };
     if (form) |start_form| {
@@ -657,7 +668,14 @@ fn dispatch(
             ask(coordinator.control.context, arena, args_json, coordinator.stop orelse &NO_STOP)
         else
             .{ .text = "ask_user: not available in this server yet", .failed = true },
+        .read_link => link.tool(arena, coordinator.io, try coordinator.runs_dir(arena), args_json),
     };
+}
+
+/// The folder of the worker runs: `runs` beside the project's database.
+fn runs_dir(coordinator: Coordinator, arena: Allocator) Allocator.Error![]const u8 {
+    const folder = std.fs.path.dirname(coordinator.db.filename()) orelse return "";
+    return std.fs.path.join(arena, &.{ folder, "runs" });
 }
 
 /// The stop flag of a call that has none: it never stops.
