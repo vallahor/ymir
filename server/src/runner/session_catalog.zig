@@ -482,7 +482,7 @@ const AgentTools = struct {
     preferred_next: std.atomic.Value(u8) = .init(0),
     /// The tools-only form a tools mode change asks for (`set_tools_only`): 0 none, 1 off, 2 on.
     tools_only_next: std.atomic.Value(u8) = .init(0),
-    /// Holds `codemode_text`.
+    /// Holds `codemode_text` and the project lines for later descriptions.
     texts: std.heap.ArenaAllocator,
 
     const VTABLE: Tools.VTable = .{
@@ -529,9 +529,14 @@ const AgentTools = struct {
     fn describe(agent_tools: *AgentTools, options: description.Options) Allocator.Error!void {
         var next: std.heap.ArenaAllocator = .init(agent_tools.gpa);
         errdefer next.deinit();
+        const arena = next.allocator();
+        var owned = options;
+        const lines = try arena.alloc([]const u8, options.project_lines.len);
+        for (lines, options.project_lines) |*line, source| line.* = try arena.dupe(u8, source);
+        owned.project_lines = lines;
         const previous_text = agent_tools.codemode_text;
         const previous_preferred = agent_tools.bash_preferred;
-        agent_tools.codemode_text = try description.build(next.allocator(), options);
+        agent_tools.codemode_text = try description.build(arena, owned);
         agent_tools.bash_preferred = options.preferred;
         errdefer {
             agent_tools.codemode_text = previous_text;
@@ -545,7 +550,7 @@ const AgentTools = struct {
         } else try agent_tools.make_schemas(&.{});
         agent_tools.texts.deinit();
         agent_tools.texts = next;
-        agent_tools.options = options;
+        agent_tools.options = owned;
     }
 
     /// The preference in force from the next request: any thread.
@@ -1877,18 +1882,21 @@ test "session catalog: a settings change of the preference and a tooling change 
         agent_tools.tools().schemas()[2].description,
     );
     agent_tools.preferred_next.store(0, .release);
-    try agent_tools.describe(.{ .form = .main, .tree_sitter = true });
-    const without_lines = try std.mem.replaceOwned(u8, testing.allocator, main, "\nShell to " ++
-        "codemode in this project:\n  zig build check -> check{}\n  rg PATTERN src -> " ++
-        "tools.grep{pattern=\"PATTERN\",path=\"src\"}", "");
-    defer testing.allocator.free(without_lines);
-    try testing.expectEqualStrings(without_lines, agent_tools.tools().schemas()[2].description);
+    var first = "zig build check -> check{}".*;
+    var second = "rg PATTERN src -> tools.grep{pattern=\"PATTERN\",path=\"src\"}".*;
+    var lines = [_][]const u8{ &first, &second };
+    try agent_tools.describe(.{ .form = .main, .tree_sitter = true, .project_lines = &lines });
+    // The caller can release the project notes before the settings rebuild.
+    @memset(&first, ' ');
+    @memset(&second, ' ');
+    lines = @splat("");
+    try testing.expectEqualStrings(main, agent_tools.tools().schemas()[2].description);
     // The preference off: the next schema read drops the head and bash's line.
     agent_tools.set_preferred(false);
     var sent = agent_tools.tools().schemas();
     try testing.expectEqualStrings(model_tools.harness(.bash).description, sent[0].description);
     try testing.expectEqualStrings(
-        without_lines[std.mem.findScalar(u8, without_lines, '\n').? + 1 ..],
+        main[std.mem.findScalar(u8, main, '\n').? + 1 ..],
         sent[2].description,
     );
     // On again: both come back.
@@ -1896,7 +1904,7 @@ test "session catalog: a settings change of the preference and a tooling change 
     sent = agent_tools.tools().schemas();
     const bash = comptime model_tools.harness(.bash).description;
     try testing.expectEqualStrings(bash ++ " " ++ description.BASH_PREFERENCE, sent[0].description);
-    try testing.expectEqualStrings(without_lines, sent[2].description);
+    try testing.expectEqualStrings(main, sent[2].description);
     // The tooling: no grammar covers a type now, an LSP server does.
     try agent_tools.retool(true, false);
     sent = agent_tools.tools().schemas();
