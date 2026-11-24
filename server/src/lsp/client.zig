@@ -824,15 +824,7 @@ pub const Client = struct {
     fn skipped_folder(workspace: []const u8, path: []const u8, skip: []const []const u8) ?[]const u8 {
         if (skip.len == 0) return null;
         assert(inside(path, workspace));
-        const relative = path[workspace.len..];
-        const parent = std.fs.path.dirname(relative) orelse return null;
-        var parts = std.mem.tokenizeAny(u8, parent, if (IS_WINDOWS) "/\\" else "/");
-        while (parts.next()) |part| {
-            for (skip) |folder| {
-                if (std.mem.eql(u8, part, folder)) return part;
-            }
-        }
-        return null;
+        return config_module.skipped_folder(path[workspace.len..], skip);
     }
 
     fn unavailable(
