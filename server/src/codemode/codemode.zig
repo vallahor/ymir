@@ -380,7 +380,8 @@ const Runner = struct {
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
-    /// A catalog call started or a shared store changed. A cancelled attempt does not count.
+    /// A catalog call started, a text went out or a shared store changed. A cancelled attempt
+    /// does not count.
     stream_effects: bool = false,
     /// The run streamed: its report sees the code only for a syntax error or the check before
     /// the run.
@@ -913,10 +914,22 @@ pub const Streamed = struct {
     held: bool = false,
     /// A batch of statements was let run: the run may have effects.
     ran: bool = false,
+    /// The check before the run refused the script at its end.
+    refused: bool = false,
+    /// The run stopped at a check: the lines of the source then, the line its error names.
+    /// 0: no such stop.
+    stop_line: u32 = 0,
 };
 
 pub fn stream_has_effects(s: *const Streamed) bool {
     return s.runner.stream_effects;
+}
+
+/// The stream ended at a syntax error or at the check before the run, with no effect yet:
+/// the call runs whole, and the whole run reports it as a script that did not run.
+pub fn stream_runs_whole(s: *const Streamed) bool {
+    if (s.runner.stream_effects) return false;
+    return s.end.syntax_error or s.refused;
 }
 
 /// Runs a script whose text grows while it runs (engine.zig `run_streamed`): each complete
@@ -996,24 +1009,18 @@ fn stream_verdict(
         batch.tree,
         batch.first_node,
         s.runner.tools,
-    )) |problems| {
-        s.runner.failure_head = "script error: these statements did not run";
-        return .{ .stop = problems };
+    )) |found| {
+        s.stop_line = source_lines(batch.tree.source);
+        return .{ .stop = try arena.print(
+            "the argument check found {d} problem{s} in the next statement, which did not " ++
+                "run:\n{s}\n",
+            .{ found.count, if (found.count == 1) "" else "s", found.text },
+        ) };
     }
     // A later statement may define a name the check misses: the batch waits for the end.
     if (try name_check.check(arena, batch.tree, &batch.ev.o, batch.ev.globals, s.names)) |problem| {
         if (!batch.last) return .hold;
-        // Statements that made no call left only their output: the run is as if no code ran.
-        if (s.ran and s.runner.calls.items.len == 0 and !s.runner.effect_ran) {
-            s.runner.texts.clearRetainingCapacity();
-            s.runner.console.clearRetainingCapacity();
-            s.ran = false;
-        }
-        if (!s.ran) return .{
-            .stop = try arena.print("{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }),
-        };
-        s.runner.failure_head = "script error: these statements did not run";
-        return .{ .stop = problem };
+        return stream_refused(s, batch.tree.source, problem);
     }
     if (!s.held) {
         const hold = s.hold orelse return stream_go(s, batch);
@@ -1033,6 +1040,49 @@ fn stream_verdict(
     const hold = s.hold.?;
     s.runner.options.prefetched = hold.reads(hold.context);
     return stream_go(s, batch);
+}
+
+/// The check before the run refused the script at its end. With no effect yet the whole run
+/// reports it (`stream_runs_whole`); else the run stops, its hint with the problem.
+fn stream_refused(
+    s: *Streamed,
+    source: []const u8,
+    problem: []const u8,
+) value.Error!engine.StreamGate.Verdict {
+    const arena = s.runner.arena;
+    s.refused = true;
+    if (!s.runner.stream_effects) return .{
+        .stop = try arena.print("{s}\n{s}", .{ problem, name_check.PRE_CHECK_NOTE }),
+    };
+    s.stop_line = source_lines(source);
+    if (std.mem.find(u8, problem, "\nhint: ") != null) return .{ .stop = problem };
+    const names = try tool_names(arena, s.runner.catalog);
+    const hint = try hint_module.hint_for(arena, source, problem, names);
+    if (hint.len == 0) return .{ .stop = problem };
+    return .{ .stop = try arena.print("{s}\nhint: {s}", .{ problem, hint }) };
+}
+
+/// 1 + the line breaks of `source`.
+fn source_lines(source: []const u8) u32 {
+    return @intCast(std.mem.count(u8, source, "\n") + 1);
+}
+
+/// What ran before a streamed run stopped early: the lines of the first and the last
+/// statement that started.
+fn stream_ran(
+    arena: Allocator,
+    source: []const u8,
+    spans: []const @import("../lua/ast.zig").TopSpan,
+    statements: u32,
+    calls: usize,
+) Allocator.Error![]const u8 {
+    const count = @min(statements, spans.len);
+    if (count == 0) return "no statement ran";
+    return arena.print("lines {d}-{d} ran{s}", .{
+        hint_module.line_at(source, @min(spans[0].start, source.len)),
+        hint_module.line_at(source, @min(spans[count - 1].start, source.len)),
+        if (calls > 0) "" else " (no tool call)",
+    });
 }
 
 /// A batch runs: the statements so far, for the outcome gate.
@@ -1066,11 +1116,36 @@ pub fn stream_report(s: *Streamed, arena: Allocator, source: []const u8) Allocat
         if (s.end.statements == 0 or declarations_only) {
             return syntax_refusal(arena, source, body, runner.catalog, runner);
         }
-        runner.failure_head = "syntax error: the statements before it ran";
         const hint = try slip.hint(arena, source);
-        if (hint.len > 0) runner.err = try arena.print("{s}\nhint: {s}", .{ body, hint });
-    } else if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
-        runner.statements = try failure_module.statements(arena, &parser.ast, runner.catalog);
+        const message = if (hint.len > 0)
+            try arena.print("{s}\nhint: {s}", .{ body, hint })
+        else
+            body;
+        runner.err = try arena.print(
+            "{s}\nthe streamed run stopped at this syntax error; {s}",
+            .{ message, try stream_ran(
+                arena,
+                source,
+                runner.top_spans,
+                s.end.statements,
+                runner.calls.items.len,
+            ) },
+        );
+    } else {
+        if (s.stop_line > 0) runner.err = try arena.print(
+            "[string \"codemode\"]:{d}: the streamed run stopped: {s}; {s}",
+            .{ s.stop_line, runner.err, try stream_ran(
+                arena,
+                source,
+                runner.top_spans,
+                s.end.statements,
+                runner.calls.items.len,
+            ) },
+        );
+        if ((s.end.end == .failed or runner.gate_err.len > 0) and parsed) {
+            runner.statements =
+                try failure_module.statements(arena, &parser.ast, runner.catalog);
+        }
     }
     return report(runner, try gate_end(runner, s.end.end), source);
 }
@@ -1159,6 +1234,10 @@ fn host_out(context: *anyopaque, kind: lua_host.Kind, text: []const u8) std.Io.W
     const runner: *Runner = @ptrCast(@alignCast(context));
     // The engine sends errors directly; only normal outputs count against its output budget.
     if (kind != .err) runner.lua_output_bytes += @intCast(text.len + 1);
+    switch (kind) {
+        .text, .console => runner.stream_effects = true,
+        .result, .err => {},
+    }
     keep_out(runner, kind, text) catch {
         runner.write_failed = true;
         return error.WriteFailed;

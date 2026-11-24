@@ -404,6 +404,7 @@ pub fn finish(
     stream.join(same, stop);
     if (stream.run_failed) return error.OutOfMemory;
     if (!same and !codemode.stream_has_effects(&stream.run)) return null;
+    if (same and codemode.stream_runs_whole(&stream.run)) return null;
     if (same and try codemode.repairs_streamed(&stream.run, stream.gpa, arena, code.?)) return null;
     const result = try codemode.stream_report(&stream.run, arena, stream.code.items);
     // Some texts of the report are the run's own: they go with the stream.

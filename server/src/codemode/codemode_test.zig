@@ -1877,11 +1877,52 @@ test "codemode stream on: a syntax error after a statement ran names what ran an
         &r.stop,
     );
     try testing.expect(result.is_error);
-    try testing.expect(
-        std.mem.startsWith(u8, result.text, "[syntax error: the statements before it ran]\n"),
-    );
+    try testing.expect(std.mem.startsWith(u8, result.text, "[script error]\n"));
+    // The write ran: the run names the lines that ran, and quotes no line.
+    try testing.expect(std.mem.find(
+        u8,
+        result.text,
+        "\nthe streamed run stopped at this syntax error; lines 1-1 ran\n",
+    ) != null);
+    try testing.expect(std.mem.find(u8, result.text, "\n>    2 | ") == null);
     try testing.expect(std.mem.endsWith(u8, result.text, "\nalready ran: write b.txt ok"));
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
+}
+
+test "codemode stream on: a stop with no effect yet runs the call whole" {
+    const cases = [_]struct { code: []const u8, head: []const u8 }{
+        // A statement ran with no effect, then a syntax error: the whole run refuses it.
+        .{ .code = "local x = 1\\nx += 1\\n", .head = "[syntax error: no code ran]\n" },
+        // The check before the run refuses the end: no code ran.
+        .{ .code = "local y = 1\\nmissingz()\\n", .head = "[script error]\n" },
+    };
+    for (cases) |case| {
+        var r: Run = .init();
+        defer r.deinit();
+        var tool: AgentTool = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .catalog = r.fake.catalog(),
+        };
+        defer tool.deinit();
+        const tools = tool.tools();
+        const args = try std.mem.concat(
+            r.arena.allocator(),
+            u8,
+            &.{ "{\"code\":\"", case.code, "\"}" },
+        );
+        stream_in_pieces(tools, "w1", args);
+        const result = tools.run(
+            r.arena.allocator(),
+            .{ .id = "w1", .name = "codemode", .args_json = args },
+            &r.stop,
+        );
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.startsWith(u8, result.text, case.head));
+        try testing.expect(std.mem.find(u8, result.text, "no code ran") != null);
+        try testing.expect(std.mem.find(u8, result.text, "the streamed run stopped") == null);
+        try testing.expectEqual(@as(usize, 0), r.fake.calls.items.len);
+    }
 }
 
 test "codemode stream on: an interrupt keeps the effects that ran and runs nothing more" {
@@ -2015,14 +2056,13 @@ test "codemode streamed run: a write runs before the rest arrives; an unknown to
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expect(result.failed);
     try testing.expectEqualStrings(
-        \\one
-        \\
-        \\[script error: these statements did not run]
-        \\[string "codemode"]:3: attempt to call a nil value (field 'nope')
-        \\summary: the script failed at line 3 after 1 call; 1 ok; 0 not run
-        \\calls[1]{n,status,tool,arg:raw}:
-        \\  1,ok,write,b.txt
-    , result.text);
+        "one\n\n[script error]\n[string \"codemode\"]:4: the streamed run stopped: " ++
+            "[string \"codemode\"]:3: attempt to call a nil value (field 'nope')\nhint: there is " ++
+            "no tool \"nope\"; the closest is the helper done: call done{...} without tools.; " ++
+            "lines 1-2 ran\nsummary: the script failed at line 3 after 1 call; 1 ok; 0 not run\n" ++
+            "calls[1]{n,status,tool,arg:raw}:\n  1,ok,write,b.txt",
+        result.text,
+    );
 }
 
 test "codemode streamed run: an unread failure stops before a later statement with effects" {
@@ -2198,22 +2238,23 @@ test "codemode streamed run: the name check waits for the end, then stops the ru
                 "(global 'lenn')\nno code ran: the check before the run found it\nhint: there " ++
                 "is no lenn",
         },
-        // A statement that ran made no call: its output goes and no code ran.
+        // A statement that ran sent a text: an effect, so the run stops and names what ran.
         .{
             .text = "text(type(missingx))\ntext(missingx{})\n",
             .end = "text(type(missingx))\n".len,
             .calls = 0,
-            .want = "[script error]\n[string \"codemode\"]:2: attempt to call a nil value " ++
-                "(global 'missingx')\nno code ran: the check before the run found it\nhint: " ++
-                "there is no missingx",
+            .want = "nil\n\n[script error]\n[string \"codemode\"]:3: the streamed run stopped: " ++
+                "[string \"codemode\"]:2: attempt to call a nil value (global 'missingx')\n" ++
+                "hint: there is no missingx",
         },
         // A write ran: the statements after it did not run.
         .{
             .text = "tools.write{path='b.txt', content='x'}\nlenn()\n",
             .end = 39,
             .calls = 1,
-            .want = "[script error: these statements did not run]\n[string \"codemode\"]:2: " ++
-                "attempt to call a nil value (global 'lenn')\nhint: there is no lenn",
+            .want = "[script error]\n[string \"codemode\"]:3: the streamed run stopped: " ++
+                "[string \"codemode\"]:2: attempt to call a nil value (global 'lenn')\nhint: " ++
+                "there is no lenn",
         },
     };
     for (cases) |c| {
