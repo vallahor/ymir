@@ -893,7 +893,7 @@ fn job_started(
         shells.cancel(id, .kill);
         if (shells.wait(id, stop, KILL_WAIT_NS, false)) _ = try shells.take(id, arena);
         if (start.failed) |failure|
-            return files.fail(arena, "cannot start bash: {t}", .{failure.reason});
+            return files.fail(arena, "cannot start bash: E{s}", .{errno_name(failure)});
         return files.fail(arena, "cannot write the job's output file {s}", .{start.lost_spill});
     }
     const job = try arena.print("b{d}", .{shells.job_number(id)});
@@ -912,6 +912,24 @@ fn job_started(
     if (structured) write_started(&details.writer, job, start.spill) catch
         return error.OutOfMemory;
     return .{ .text = text, .details_json = details.written() };
+}
+
+const StartFailure = @FieldType(@FieldType(Procs.Finished, "end"), "failed_start");
+
+/// The POSIX error of a shell that did not start, with no leading E (`NOENT` of `ENOENT`): its
+/// errno, else, when the start was refused before a system call, the errno of the same cause.
+fn errno_name(failure: StartFailure) []const u8 {
+    if (builtin.os.tag != .windows and failure.code > 0 and failure.code <= std.math.maxInt(u16)) {
+        const errno: std.c.E = @fromBackingInt(@as(u16, @intCast(failure.code)));
+        if (std.enums.tagName(std.c.E, errno)) |name| return name;
+    }
+    return switch (failure.reason) {
+        .not_found => "NOENT",
+        .access_denied => "ACCES",
+        .not_executable => "NOEXEC",
+        .bad_argument => "INVAL",
+        .system_resources => "AGAIN",
+    };
 }
 
 /// The details of a started job: the keys of a job read, with nothing read yet.
@@ -1498,6 +1516,26 @@ test "harness bash: stdout, then [stderr] and stderr; both streams over the cap 
     const note = err_part[std.mem.find(u8, err_part, "(lines ").? + "(lines ".len ..];
     const first = try std.fmt.parseInt(u64, note[0..std.mem.findScalar(u8, note, 0xE2).?], 10);
     try testing.expect(first > lines + 1);
+}
+
+test "harness bash: a shell that did not start names its POSIX error" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Reason = @FieldType(StartFailure, "reason");
+    const Case = struct { reason: Reason, code: u32, name: []const u8 };
+    const E = std.c.E;
+    const cases = [_]Case{
+        .{ .reason = .not_found, .code = @backingInt(E.NOENT), .name = "NOENT" },
+        .{ .reason = .access_denied, .code = @backingInt(E.ACCES), .name = "ACCES" },
+        .{ .reason = .system_resources, .code = @backingInt(E.AGAIN), .name = "AGAIN" },
+        // Refused before a system call: the errno of the same cause.
+        .{ .reason = .access_denied, .code = 0, .name = "ACCES" },
+        .{ .reason = .bad_argument, .code = 0, .name = "INVAL" },
+        .{ .reason = .system_resources, .code = 0, .name = "AGAIN" },
+    };
+    for (cases) |c| {
+        const failure: StartFailure = .{ .reason = c.reason, .code = c.code };
+        try std.testing.expectEqualStrings(c.name, errno_name(failure));
+    }
 }
 
 test "harness bash: a job read's facts line: its state or exit, its time and its file" {
