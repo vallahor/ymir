@@ -698,6 +698,70 @@ test "harness procs: what a command leaves ends with it; one thread's end ends o
     try testing.expect(other.wait(other_job, &no_stop, WAIT_NS, false));
 }
 
+/// The process may already be dead while the system waits to reap the orphan.
+fn sleep_runs(procs: *Procs, arena: std.mem.Allocator, pid: u32) !bool {
+    const check = try arena.print("ps -o stat= -p {d}", .{pid});
+    const reply = try run_in(procs, arena, check);
+    const state = std.mem.trim(u8, reply.output, " \t\n");
+    return state.len != 0 and state[0] != 'Z';
+}
+
+fn left_sleep(fixture: *Fixture, hold_pipe: bool) !u32 {
+    fixture.no_stop = .init(false);
+    const result = try fixture.run(.{
+        .command = if (hold_pipe)
+            "sleep 60 & echo $$ $!; exit 7"
+        else
+            "sleep 60 >/dev/null 2>&1 & echo $$ $!; exit 7",
+        .keep_group = true,
+        .streams = .split,
+    });
+    try testing.expectEqual(@as(u32, 7), result.end.exited);
+    try testing.expectEqual(Procs.Stop.none, result.stop);
+    const line = std.mem.trim(u8, result.output, " \n");
+    const leader, const member = std.mem.cutScalar(u8, line, ' ') orelse
+        return error.TestUnexpectedResult;
+    const pid = try std.fmt.parseInt(u32, member, 10);
+    const arena = fixture.arena_state.allocator();
+    const check = try run_in(&fixture.procs, arena, try arena.print("ps -o pgid= -p {d}", .{pid}));
+    try testing.expectEqualStrings(leader, std.mem.trim(u8, check.output, " \n"));
+    return pid;
+}
+
+test "harness procs: a foreground group survives its shell but not its run" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var first: Fixture = undefined;
+    try first.init();
+    defer first.tmp.cleanup();
+    defer first.arena_state.deinit();
+    var other: Fixture = undefined;
+    try other.init();
+    try start_plain(&other, false);
+    defer other.deinit();
+    const arena = other.arena_state.allocator();
+    const other_pid = try left_sleep(&other, false);
+    var last: ?u32 = null;
+    // Reuse the same owner storage. A stale group from its first run must not
+    // affect a child of the next run, or of the other owner that stays live.
+    for ([_]bool{ true, false }) |warm| {
+        try start_plain(&first, warm);
+        const pid = live: {
+            defer first.procs.deinit();
+            if (warm) try first.wait_warm(1);
+            const member = try left_sleep(&first, warm);
+            if (last) |old| try testing.expect(member != old);
+            try testing.expect(try sleep_runs(&other.procs, arena, member));
+            break :live member;
+        };
+        for (0..100) |_| {
+            if (!try sleep_runs(&other.procs, arena, pid)) break;
+            try testing.io.sleep(.fromMilliseconds(20), .awake);
+        } else return error.TestUnexpectedResult;
+        try testing.expect(try sleep_runs(&other.procs, arena, other_pid));
+        last = pid;
+    }
+}
+
 test "harness procs: a command has no terminal, reads the end of stdin and has its own group" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     for ([_]bool{ true, false }) |warm| {
@@ -762,7 +826,7 @@ test "harness procs: a time limit and a cancel end the command's whole group, an
         const timed = try fixture.run(.{ .command = try arena.print(
             "(sleep 100 >/dev/null 2>&1 & echo $! > '{s}'); sleep 100",
             .{receipt},
-        ), .timeout_ns = 2 * std.time.ns_per_s });
+        ), .keep_group = true, .timeout_ns = 2 * std.time.ns_per_s });
         try testing.expectEqual(Procs.Stop.timeout, timed.stop);
         var bytes: [32]u8 = undefined;
         const timed_pid = try std.fmt.parseInt(
@@ -774,7 +838,7 @@ test "harness procs: a time limit and a cancel end the command's whole group, an
 
         if (warm) try fixture.wait_warm(1);
         const id = try fixture.procs.submit(
-            .{ .command = "(sleep 100 >/dev/null 2>&1 & echo $!); sleep 100" },
+            .{ .command = "(sleep 100 >/dev/null 2>&1 & echo $!); sleep 100", .keep_group = true },
         );
         var peek: Procs.Peek = undefined;
         for (0..500) |_| {

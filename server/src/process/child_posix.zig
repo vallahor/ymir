@@ -28,6 +28,7 @@ pub const State = struct {
     stderr_fd: c.fd_t = -1,
     watch: ?Loop.ProcessWatch = null,
     reaped: bool = true,
+    keep_group: bool = false,
 };
 
 fn errno_now() c.E {
@@ -406,6 +407,101 @@ pub fn resume_stdout(child: *Child) void {
         close_stream(child, child_module.PART_STDOUT);
 }
 
+const linux = std.os.linux;
+const os_tag = @import("builtin").os.tag;
+extern "c" fn waitid(c_int, c_uint, *c.siginfo_t, c_int) c_int;
+extern "c" fn proc_listpids(u32, u32, *anyopaque, c_int) c_int;
+
+/// The loop thread alone holds the right to reap this leader, or holds the kernel's
+/// reference to its group. Neither signal path can address a reused group number.
+pub const Group = union(enum) {
+    leader: c.pid_t,
+    descriptor: c.fd_t,
+
+    const PIDFD_SIGNAL_PROCESS_GROUP = 1 << 2;
+
+    fn signal_fd(fd: c.fd_t, signal: linux.SIG) linux.E {
+        return linux.errno(linux.pidfd_send_signal(fd, signal, null, PIDFD_SIGNAL_PROCESS_GROUP));
+    }
+
+    pub fn empty(group: Group) bool {
+        switch (group) {
+            .descriptor => |fd| return if (os_tag == .linux)
+                signal_fd(fd, @fromBackingInt(0)) == .SRCH
+            else
+                unreachable,
+            .leader => |pid| {
+                if (os_tag != .macos) return false;
+                // Ask for two members: only the owned leader can be ignored. Errors
+                // retain the pin. A final group kill precedes even the empty reap.
+                var members: [2]c.pid_t = undefined;
+                c._errno().* = 0;
+                const bytes = proc_listpids(2, @intCast(pid), &members, @sizeOf(@TypeOf(members)));
+                return (bytes == 0 and c._errno().* == 0) or
+                    (bytes == @sizeOf(c.pid_t) and members[0] == pid);
+            },
+        }
+    }
+
+    pub fn end(group: Group) void {
+        switch (group) {
+            .descriptor => |fd| {
+                if (os_tag != .linux) unreachable;
+                _ = signal_fd(fd, .KILL);
+                fd_module.close(fd);
+            },
+            .leader => |pid| {
+                _ = c.kill(-pid, .KILL);
+                var status: c_int = 0;
+                for (0..1000) |_| {
+                    if (c.waitpid(pid, &status, c.W.NOHANG) >= 0 or errno_now() != .INTR) break;
+                }
+            },
+        }
+    }
+};
+
+/// Called instead of the normal exit handler, only for an opted-in shell with external
+/// stdio. On null the caller still runs the normal handler, unless we recorded the end.
+pub fn take_group(child: *Child) ?Group {
+    if (child.killed or child.os.reaped or child.end != null) return null;
+    const pid = child.os.pid;
+    const flags = switch (os_tag) {
+        .macos => 0x04 | 0x20, // WEXITED | WNOWAIT
+        .linux => linux.W.EXITED | linux.W.NOWAIT,
+        else => return null,
+    };
+    var info: c.siginfo_t = undefined;
+    if (waitid(1, @intCast(pid), &info, flags) < 0) {
+        if (errno_now() == .CHILD) {
+            // There is no longer a wait right. Do not signal this numeric pid.
+            unwatch(child);
+            child.os.reaped = true;
+            child.end = .{ .failed_start = system_failure() };
+        }
+        return null;
+    }
+    if (info.code != 1) return null; // CLD_EXITED: preserve only a normal exit.
+    if (os_tag == .linux) {
+        if (child.os.watch) |watch| {
+            // Since Linux 6.9 the pidfd can signal the group itself, even after reap.
+            if (Group.signal_fd(watch.pidfd, @fromBackingInt(0)) == .SUCCESS) {
+                const fd = c.fcntl(watch.pidfd, c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+                if (fd >= 0) {
+                    reap_blocking(child);
+                    return .{ .descriptor = fd };
+                }
+            }
+        }
+    }
+    const status = if (os_tag == .linux) info.fields.common.second.sigchld.status else info.status;
+    child.end = .{ .exited = @intCast(status) };
+    unwatch(child);
+    // Move the wait right to Group. Child.release must not signal or reap again.
+    child.os = .{};
+    return .{ .leader = pid };
+}
+
 pub fn on_exit(child: *Child) void {
     if (child.os.reaped) return;
     // The program ended; whatever it left in its group would hold the pipes open and outlive
@@ -414,13 +510,17 @@ pub fn on_exit(child: *Child) void {
     reap_blocking(child);
 }
 
-/// Waits for the process (it has ended or was killed) and records how it ended.
-fn reap_blocking(child: *Child) void {
-    if (child.os.reaped) return;
+fn unwatch(child: *Child) void {
     if (child.os.watch) |watch| {
         child.loop.unwatch_process(watch) catch unreachable;
         child.os.watch = null;
     }
+}
+
+/// Waits for the process (it has ended or was killed) and records how it ended.
+fn reap_blocking(child: *Child) void {
+    if (child.os.reaped) return;
+    unwatch(child);
     var status: c_int = 0;
     var attempts: u32 = 0;
     while (attempts < 1000) : (attempts += 1) {

@@ -84,6 +84,8 @@ records: [RECORDS_MAX]JobRecord = @splat(.{}),
 records_next: u32 = 0,
 
 loop: Loop = undefined,
+// Only the loop thread can transfer or release a group.
+groups: [GROUPS_MAX]?Child.Group = @splat(null),
 thread: ?std.Thread = null,
 ready: Io.Event = .unset,
 start_failed: bool = false,
@@ -98,6 +100,7 @@ const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
 pub const SLOTS_MAX: u32 = 16;
 /// The most background jobs at once; the rest of the slots stay for calls.
 pub const JOBS_MAX: u32 = 8;
+const GROUPS_MAX: u32 = 64;
 /// The most profiles one harness keeps warm shells for.
 pub const PROFILES_MAX: u32 = 4;
 /// The ended jobs whose records stay readable; the oldest goes first.
@@ -191,6 +194,8 @@ pub const Request = struct {
     /// A job's output is always merged: its file gets every byte in write order.
     job: bool = false,
     streams: Streams = .merged,
+    /// Keep the foreground shell group until this owner ends. POSIX only.
+    keep_group: bool = false,
     /// A plain child of the server: no sandbox profile, no proxy token, no warm shell. Only
     /// a user's `!!` line asks for it.
     plain: bool = false,
@@ -525,6 +530,7 @@ const Slot = struct {
     phase: Phase = .free,
     profile: u8 = 0,
     job: bool = false,
+    keep_group: bool = false,
     /// See `Request.plain`.
     plain: bool = false,
     job_number: u32 = 0,
@@ -939,6 +945,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.profile = request.profile;
     slot.timeout_ns = request.timeout_ns;
     slot.job = request.job;
+    slot.keep_group = request.keep_group and !request.job;
     if (request.job) assert(request.streams == .merged);
     slot.streams = request.streams;
     slot.plain = plain;
@@ -1294,6 +1301,9 @@ fn thread_main(procs: *Procs) void {
         procs.service();
     }
     for (0..SLOTS_MAX) |index| procs.release(index);
+    if (!IS_WINDOWS) {
+        for (procs.groups) |entry| if (entry) |group| group.end();
+    }
     // A caller still waiting would never wake: release its wait (the contract says none).
     for (&procs.slots) |*slot| slot.done.set(procs.io);
     procs.loop.deinit();
@@ -1324,6 +1334,19 @@ fn dispatch(procs: *Procs, ev: Event) void {
     const slot = &procs.slots[index];
     if (part < process.Child.TOKEN_SPAN) {
         if (slot.child_live and slot.child.owns(ev.token)) {
+            if (!IS_WINDOWS and part == Child.PART_EXIT and slot.child.os.keep_group) {
+                // Order the exit against a cancel posted before this event was serviced.
+                procs.mutex.lockUncancelable(procs.io);
+                if (slot.stop == .none) slot.stop = slot.cancel;
+                procs.mutex.unlock(procs.io);
+                if (slot.stop != .none) slot.child.kill();
+                if (slot.child.take_group()) |group| {
+                    procs.keep_group(group);
+                    // Read the queued bytes, not the next write of a surviving child.
+                    for (std.enums.values(Channel)) |channel| procs.read_channel(index, channel);
+                    procs.close_channels(index);
+                }
+            }
             slot.child.handle(ev);
             // Each Windows pipe event holds one bounded read. Consume it before the next
             // event so even a stream larger than the child's buffer is counted in full.
@@ -1356,6 +1379,21 @@ fn dispatch(procs: *Procs, ev: Event) void {
         }
     }
     procs.check_end(index);
+}
+
+/// If no entry is free, end the new group before its identity can be lost.
+fn keep_group(procs: *Procs, group: Child.Group) void {
+    if (!group.empty()) {
+        for (&procs.groups) |*entry| {
+            if (entry.*) |old| {
+                if (!old.empty()) continue;
+                old.end();
+            }
+            entry.* = group;
+            return;
+        }
+    }
+    group.end();
 }
 
 /// Acts on what callers asked: starts, sends, cancels, releases, and keeps warm shells.
@@ -1652,7 +1690,10 @@ fn send_command(procs: *Procs, index: usize) void {
                 if (send_all(
                     socket,
                     &.{ @tagName(slot.streams), "\x00", slot.command.items, "\x00" },
-                )) break;
+                )) {
+                    slot.child.os.keep_group = slot.keep_group;
+                    break;
+                }
             }
             if (attempt + 1 == SEND_ATTEMPTS_MAX) {
                 // A fresh shell refused the command too: it ends with its own end.
