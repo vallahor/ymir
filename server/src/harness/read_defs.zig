@@ -405,7 +405,12 @@ fn read_form(
         return files.open_error(arena, context, "read", full, err);
     const kind = stat.kind;
     const region = args.int("region");
-    const selection = outline_kinds(args) orelse return files.fail(
+    var unknown: ?[]const u8 = null;
+    const selection = outline_kinds(args, &unknown) orelse return if (unknown) |word| files.fail(
+        arena,
+        "unknown kind \"{s}\"; kinds: " ++ KIND_NAMES,
+        .{word},
+    ) else files.fail(
         arena,
         "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]",
         .{},
@@ -508,14 +513,37 @@ fn read_source(
 const KindSet = std.EnumSet(DefKind);
 const OUTLINE_KINDS = kinds: {
     const tags = std.enums.values(DefKind);
-    var pairs: [tags.len + 1]struct { []const u8, DefKind } = undefined;
-    for (tags, pairs[0..tags.len]) |tag, *pair| pair.* = .{ @tagName(tag), tag };
-    pairs[tags.len] = .{ "proc", .procedure };
+    var pairs: [tags.len]struct { []const u8, DefKind } = undefined;
+    for (tags, &pairs) |tag, *pair| pair.* = .{ @tagName(tag), tag };
     break :kinds std.StaticStringMap(DefKind).initComptime(pairs);
 };
 
-fn outline_kind(s: []const u8) ?DefKind {
-    return OUTLINE_KINDS.get(s);
+/// The other words a model writes for a kind. A function filter also takes procedures.
+const KIND_ALIASES = std.StaticStringMap(DefKind).initComptime(.{
+    .{ "proc", .function },       .{ "procs", .function },  .{ "procedure", .function },
+    .{ "procedures", .function }, .{ "func", .function },   .{ "funcs", .function },
+    .{ "fn", .function },         .{ "def", .function },    .{ "functions", .function },
+    .{ "const", .constant },      .{ "consts", .constant }, .{ "methods", .method },
+});
+
+/// The kinds the error of an unknown kind names.
+const KIND_NAMES = "class, constant, enum, function, interface, macro, method, module, " ++
+    "section, struct, type, union, variable";
+
+/// The kind a word names, in any case, as an alias or as a plural ("classes", "structs").
+fn outline_kind(word: []const u8) ?DefKind {
+    var buffer: [32]u8 = undefined;
+    if (word.len > buffer.len) return null;
+    const lower = std.ascii.lowerString(&buffer, word);
+    if (KIND_ALIASES.get(lower)) |kind| return kind;
+    if (OUTLINE_KINDS.get(lower)) |kind| return kind;
+    if (std.mem.endsWith(u8, lower, "s")) {
+        if (OUTLINE_KINDS.get(lower[0 .. lower.len - 1])) |kind| return kind;
+    }
+    if (std.mem.endsWith(u8, lower, "es")) {
+        if (OUTLINE_KINDS.get(lower[0 .. lower.len - 2])) |kind| return kind;
+    }
+    return null;
 }
 
 const KindSelection = struct {
@@ -531,14 +559,22 @@ const KindSelection = struct {
     }
 };
 
-fn outline_kinds(args: Args) ?KindSelection {
+/// The kinds of a read's `kinds` argument; null for a value that is not a word or a list of
+/// words. An unknown word goes to `unknown`.
+fn outline_kinds(args: Args, unknown: *?[]const u8) ?KindSelection {
     const v = args.get("kinds") orelse return .{};
     var kinds: KindSelection = .{};
     switch (v) {
-        .string => |name| kinds.insert(outline_kind(name) orelse return null),
+        .string => |name| kinds.insert(outline_kind(name) orelse {
+            unknown.* = name;
+            return null;
+        }),
         .array => |list| for (list.items) |item| {
             if (item != .string) return null;
-            kinds.insert(outline_kind(item.string) orelse return null);
+            kinds.insert(outline_kind(item.string) orelse {
+                unknown.* = item.string;
+                return null;
+            });
         },
         else => return null,
     }
@@ -553,7 +589,7 @@ fn keep_kinds(
     if (kinds.count() == 0) return entries;
     var kept: std.ArrayList(Entry) = .empty;
     for (entries) |entry| {
-        if (kinds.contains(entry.kind)) try kept.append(arena, entry);
+        if (kind_wanted(kinds, entry.kind)) try kept.append(arena, entry);
     }
     return kept.items;
 }
@@ -2493,4 +2529,178 @@ test "read defs: grep expand=definition names the matched files refs cannot pars
     try testing.expect(
         std.mem.find(u8, result.details_json, "\"unparsed\":[\"src/notes.txt\"]") != null,
     );
+}
+/// The files of the symbols and kinds reads: Odin, Python, TypeScript, C and a language with
+/// no grammar, in the root, a sub folder and lib/.
+fn put_lang_files(fixture: *Fixture) !void {
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n" ++
+        "}\n\nThing :: struct {}\n");
+    try fixture.put("lib/m.py", "import os\n\n# Doc of top.\ndef top(a):\n    return a\n\n\n" ++
+        "class Box:\n    \"\"\"A box.\"\"\"\n\n    def get(self):\n        return 1\n\n" ++
+        "    def put(self, x):\n        pass\n");
+    try fixture.put("lib/m.ts", "// Doc of add.\nfunction add(a: number, b: number): number {\n" ++
+        "  return a + b;\n}\n\nclass Shape {\n  area(): number {\n    return 0;\n  }\n}\n\n" ++
+        "interface Named {\n  name: string;\n}\n");
+    try fixture.put("lib/m.c", "#include <stdio.h>\n\n// Doc of sum.\nint sum(int a, int b) {\n" ++
+        "\treturn a + b;\n}\n\nstruct point {\n\tint x;\n};\n\nstatic void helper(void) {}\n");
+    try fixture.put("lib/m.swift", "// m\n\nfunc main() {\n\trun()\n}\n\nfunc run() {\n}\n");
+}
+
+test "read defs: symbols, kinds, outline and body across languages, folders and JSON" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try put_lang_files(&fixture);
+    // The cases of the reference whose files have a built-in grammar; C and Python grammars
+    // are downloads, and a file with no grammar has no line-based guess here.
+    const Case = struct { args: []const u8, bad: bool, want: []const []const u8 };
+    const cases = [_]Case{
+        // case 1
+        .{
+            .args = "{\"path\":\"a.odin\",\"symbols\":[\"helper\",\"Thing\"]}",
+            .bad = false,
+            .want = &.{
+                "helper · a.odin:4-6 · 3 lines + 1 doc line\n     3\t// Doc of helper." ++
+                    "\n",
+                "     6\t}\n\nThing · a.odin:8-10 · 3 lines\n     8\tThing :: struct {" ++
+                    "\n",
+            },
+        },
+        // case 5
+        .{
+            .args = "{\"path\":\"lib/m.ts\",\"symbols\":[\"add\",\"Shape.area\"]}",
+            .bad = false,
+            .want = &.{
+                "add · lib/m.ts:2-4 · 3 lines + 1 doc line\n     1\t// Doc of add.\n",
+                "Shape.area · lib/m.ts:7-9 · 3 lines\n     7\t  area(): number {\n",
+            },
+        },
+        // case 6
+        .{
+            .args = "{\"path\":\"lib/m.ts\",\"kinds\":[\"function\",\"class\"],\"body\":true}",
+            .bad = false,
+            .want = &.{
+                "add · lib/m.ts:2-4",
+                "Shape · lib/m.ts:6-10 · 5 lines\n     6\tclass Shape {\n     7\t  area" ++
+                    "(): number {\n",
+            },
+        },
+        // case 7
+        .{
+            .args = "{\"path\":\"lib/m.ts\",\"kinds\":[\"interface\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 1 definition in lib/m.ts (14 lines, typescript)\n",
+                "  12-14,interface,Named\n",
+            },
+        },
+        // case 9
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"kinds\":[\"function\"],\"body\":true}",
+            .bad = false,
+            .want = &.{
+                "sum · lib/m.c:4-6",
+                "helper · lib/m.c:12-12",
+            },
+        },
+        // case 15
+        .{
+            .args = "{\"path\":\"lib\",\"symbols\":[\"nowhere\"]}",
+            .bad = true,
+            .want = &.{
+                "no definition \"nowhere\" in lib (no file holds \"nowhere\")",
+            },
+        },
+        // case 16
+        .{
+            .args = "{\"path\":\"a.odin\",\"kinds\":[\"widget\"],\"outline\":true}",
+            .bad = true,
+            .want = &.{
+                "unknown kind \"widget\"; kinds: class, constant, enum, function, interfa" ++
+                    "ce, macro, method, module, section, struct, type, union, variable",
+            },
+        },
+        // case 17
+        .{
+            .args = "{\"path\":\"a.odin\",\"body\":true}",
+            .bad = false,
+            .want = &.{
+                "helper · a.odin:4-6",
+                "Thing · a.odin:8-10",
+            },
+        },
+        // case 18
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"body\":true}",
+            .bad = false,
+            .want = &.{
+                "top · lib/m.py:4-5",
+                "Box · lib/m.py:8-15",
+            },
+        },
+        // case 19
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"kinds\":[\"functions\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 2 definitions in lib/m.c",
+            },
+        },
+        // case 20
+        .{
+            .args = "{\"path\":\"a.odin\",\"kinds\":[\"procs\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 1 definition in a.odin (10 lines, odin)\n",
+                "  4-6,function,helper\n",
+            },
+        },
+        // case 21
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"kinds\":[\"Classes\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "  8-15,class,Box\n",
+            },
+        },
+        // case 22
+        .{
+            .args = "{\"path\":\"a.odin\",\"symbols\":[\"nope\",\"zilch\"]}",
+            .bad = true,
+            .want = &.{
+                "no definition \"nope\" in a.odin (3 definitions)",
+                "no definition \"zilch\"",
+            },
+        },
+        // case 24
+        .{
+            .args = "{\"path\":\"lib\",\"body\":true}",
+            .bad = true,
+            .want = &.{
+                "is a folder",
+            },
+        },
+        // case 26
+        .{
+            .args = "{\"path\":\".\",\"symbols\":[\"Thing\"],\"json\":true}",
+            .bad = false,
+            .want = &.{
+                "{\"items\":[],\"ambiguous\":[{\"name\":\"Thing\",\"items\":[{\"path\":\"" ++
+                    "a.odin\",\"name\":\"Thing\"",
+            },
+        },
+    };
+    for (cases) |case| {
+        const result = try fixture.call(files.read, case.args, false);
+        errdefer std.debug.print("{s}\n<<{s}>>\n", .{ case.args, result.text });
+        try testing.expectEqual(case.bad, result.failed);
+        var at: usize = 0;
+        for (case.want) |want| {
+            const found = std.mem.find(u8, result.text[at..], want) orelse
+                return error.TestUnexpectedResult;
+            at += found + want.len;
+        }
+    }
 }
