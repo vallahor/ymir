@@ -207,6 +207,11 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
     return error.Timeout;
 }
 
+/// The guide line on the last result of a batch that changed no file.
+const NO_CHANGE_GUIDE = "[ymir guide] No change yet. Next: the remaining reads in one call. " ++
+    "Edit when you can name the place, the existing code it reuses and the done check; for a " ++
+    "question, answer from what you read.";
+
 /// A tool set with one tool per lane; `bash` blocks until the stop flag when `block` is set.
 const TestTools = struct {
     block: bool = false,
@@ -489,8 +494,9 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try h.native.agent().prompt(.{ .text = "list the files" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "tool bash {\"command\":\"ls\"}\nresult ran {\"command\":\"ls\"}\nstart\ndelta " ++
-            "donedone\nend donedone\ndone\n",
+        "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult ran " ++
+            "{\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+            "\nstart\ndelta donedone\nend donedone\ndone\n",
         out.written(),
     );
     try testing.expect(h.native.agent().next() == null);
@@ -579,7 +585,8 @@ test "agent core: the tool's result details go out with its end" {
     try testing.expect(std.mem.find(
         u8,
         out.written(),
-        "result ran {\"command\":\"ls\"} details {\"engine\":\"native\",\"calls\":0}\n",
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++
+            " details {\"engine\":\"native\",\"calls\":0}\n",
     ) != null);
     try h.finish();
 }
@@ -601,9 +608,9 @@ test "agent core: nested script call: a script's call goes out under the call th
     try pull(&h.native, &out, null);
     // The script's call starts and ends inside the call that runs it; its id is the parent's
     // id, "/" and its number.
-    try testing.expect(std.mem.startsWith(u8, out.written(), "tool bash {\"command\":\"ls\"}\nto" ++
-        "ol read {\"path\":\"a\"} in call_fake_1 as call_fake_1/1\nresult alpha\nresult ran " ++
-        "{\"command\":\"ls\"}\n"));
+    try testing.expect(std.mem.startsWith(u8, out.written(), "asked bash {\"command\":\"ls\"}\n" ++
+        "tool bash {\"command\":\"ls\"}\ntool read {\"path\":\"a\"} in call_fake_1 as " ++
+        "call_fake_1/1\nresult alpha\nresult ran {\"command\":\"ls\"}\n"));
     try h.finish();
 }
 
@@ -1020,11 +1027,13 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     try h.native.agent().prompt(.{ .text = "go" });
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings("edit edit bash read ", t.runs.items);
-    // Each call of the batch shows as asked, in call order, before the first one runs.
+    // Each call of the batch shows as asked, then starts, in call order, before the first one
+    // runs; the ends follow in call order.
     try testing.expect(std.mem.startsWith(
         u8,
         out.written(),
-        "asked read {}\nasked edit {}\nasked edit {}\nasked bash {}\ntool edit {}\n",
+        "asked read {}\nasked edit {}\nasked edit {}\nasked bash {}\n" ++
+            "tool read {}\ntool edit {}\ntool edit {}\ntool bash {}\nresult ran {}\n",
     ));
     try testing.expectEqual(@as(u32, 2), t.before);
     try testing.expectEqual(@as(u32, 2), t.after);
@@ -1032,6 +1041,59 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings("r1", results[0].tool_result.call_id);
     try testing.expectEqualStrings("b1", results[3].tool_result.call_id);
+    try h.finish();
+}
+
+test "agent core: a mixed answer publishes and keeps its results in answer order" {
+    const call = "{{\"index\":{d},\"id\":\"{s}\",\"type\":\"function\",\"function\":" ++
+        "{{\"name\":\"{s}\",\"arguments\":\"{{}}\"}}}}";
+    const calls = [_][2][]const u8{
+        .{ "r1", "read" }, .{ "e1", "edit" }, .{ "c1", "codemode" }, .{ "r2", "read" },
+    };
+    var record: std.ArrayList(u8) = .empty;
+    defer record.deinit(testing.allocator);
+    try record.appendSlice(testing.allocator, "data: {\"choices\":[{\"index\":0,\"delta\":" ++
+        "{\"role\":\"assistant\",\"tool_calls\":[");
+    for (calls, 0..) |pair, index| {
+        if (index > 0) try record.append(testing.allocator, ',');
+        try record.print(testing.allocator, call, .{ index, pair[0], pair[1] });
+    }
+    try record.appendSlice(testing.allocator, "]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n");
+    const replies = [_]fake.Reply{
+        .{ .recorded = record.items },
+        .{ .script = .{ .text = "ok" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .with_codemode = true };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    // The edit runs first, the script alone after it, the reads last; each call runs once.
+    try testing.expectEqualStrings("edit codemode read read ", t.runs.items);
+    // One item per call: asked, started and ended, each phase in answer order.
+    const written = out.written();
+    errdefer std.debug.print("output:\n{s}\n", .{written});
+    try testing.expect(std.mem.startsWith(u8, written, "asked read {}\nasked edit {}\n" ++
+        "asked codemode {}\nasked read {}\ntool read {}\ntool edit {}\ntool codemode {}\n" ++
+        "tool read {}\nresult ran {}\nresult ran {}\nresult ran {}\nresult ran {}"));
+    try testing.expect(std.mem.endsWith(u8, written, "\nstart\ndelta ok\nend ok\ndone\n"));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, written, "\nresult "));
+    // The history keeps one result per call in answer order, the text the runner showed.
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqual(calls.len, results.len);
+    for (results, calls) |block, pair| {
+        try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
+        const text = block.tool_result.parts[0].text;
+        try testing.expect(std.mem.find(u8, written, text) != null);
+    }
     try h.finish();
 }
 
@@ -1073,10 +1135,11 @@ test "agent core: the gate denies, asks and the answer lets the call run" {
     try h.native.agent().prompt(.{ .text = "two" });
     try pull(&h.native, &out, true);
     try testing.expectEqualStrings(
-        "tool bash {\"command\":\"ls\"}\nresult Blocked: no shell (error)\nstart\ndelta a\nend " ++
-            "a\ndone\n" ++
-            "tool bash {\"command\":\"ls\"}\napproval run bash?\nresult ran {\"command\":\"ls\"}" ++
-            "\nstart\ndelta b\nend b\ndone\n",
+        "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\nresult Blocked: no " ++
+            "shell\n" ++ NO_CHANGE_GUIDE ++ " (error)\nstart\ndelta a\nend a\ndone\n" ++
+            "asked bash {\"command\":\"ls\"}\ntool bash {\"command\":\"ls\"}\n" ++
+            "approval run bash?\n" ++
+            "result ran {\"command\":\"ls\"}\nstart\ndelta b\nend b\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
@@ -1185,7 +1248,7 @@ test "agent core: approval rejects stale nonces even with the same call id" {
     defer out.deinit();
     try pull(&h.native, &out, null);
     try testing.expectEqualStrings(
-        "result ran {\"command\":\"ls\"}\nstart\ndelta a\nend a\ndone\n",
+        "result ran {\"command\":\"ls\"}\n" ++ NO_CHANGE_GUIDE ++ "\nstart\ndelta a\nend a\ndone\n",
         out.written(),
     );
     try testing.expectEqualStrings("bash ", t.runs.items);
