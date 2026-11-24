@@ -67,7 +67,9 @@ pub const Entry = struct {
 
 /// One file with its lines and definitions.
 const Source = struct {
+    full: []const u8,
     shown: []const u8,
+    data: []const u8,
     lines: []const []const u8,
     entries: []const Entry,
     /// The id of the grammar that read the file; null: the line finder guessed.
@@ -121,7 +123,7 @@ fn to_json(
 
 /// The read call asks for a definition form.
 pub fn wanted(args: Args) bool {
-    if (args.boolean("body") and args.get("kinds") != null) return true;
+    if (args.boolean("body") or args.get("kinds") != null) return true;
     return args.get("symbol") != null or args.get(
         "symbols",
     ) != null or args.boolean("outline") or args.get("region") != null;
@@ -174,7 +176,9 @@ fn source_of(
 ) Allocator.Error!?Source {
     const defs = (try finder.defs(arena, full, data)) orelse return null;
     return .{
+        .full = full,
         .shown = shown,
+        .data = data,
         .lines = try line_finder.split_lines(arena, data),
         .entries = try entries_of(arena, shown, defs, index),
         .language = finder.language(full),
@@ -359,9 +363,15 @@ fn read_form(
         "read: kinds must name definition kinds, as in kinds=[\"function\",\"method\"]",
         .{},
     );
-    const callers = args.boolean("callers");
-    // body=true with kinds: the definitions of those kinds with their lines, as names give.
-    const bodies: KindSet = if (args.boolean("body")) kinds else .empty;
+    const single_symbol = args.string("symbol") != null and args.get("symbols") == null;
+    const shape: Shape = .{
+        .callers = args.boolean("callers"),
+        .callees = single_symbol and args.boolean("callees"),
+        .skeleton = single_symbol and args.boolean("skeleton"),
+        .structured = structured,
+    };
+    const body = args.boolean("body");
+    const bodies: KindSet = if (body) kinds else .empty;
     if (kind == .directory) {
         if (names.len > 0 or bodies.count() > 0) return name_search(
             arena,
@@ -370,10 +380,9 @@ fn read_form(
             full,
             names,
             bodies,
-            callers,
-            structured,
+            shape,
         );
-        if (region != null) return files.fail(arena, "{s} is a folder: region needs a file; " ++
+        if (body or region != null) return files.fail(arena, "{s} is a folder: body and region need a file; " ++
             "outline=true lists its files' definitions, symbol= searches it", .{shown});
         return folder_outline(arena, context, finder, full, kinds, structured);
     }
@@ -393,19 +402,17 @@ fn read_form(
                 "outline or region",
             .{shown},
         );
-    if (names.len > 0 or bodies.count() > 0) {
-        const sources = try arena.dupe(Source, &.{source});
+    if (names.len > 0 or body) {
         return answer(
             arena,
             context,
             finder,
             names,
-            bodies,
-            sources,
+            if (body and kinds.count() == 0 and names.len == 0) .full else bodies,
+            &.{source},
             source.entries,
             shown,
-            callers,
-            structured,
+            shape,
         );
     }
     if (region) |line| return region_answer(arena, source, line, structured);
@@ -469,23 +476,47 @@ fn write_rows(w: *Writer, entries: []const Entry) Writer.Error!void {
 fn outline_file(arena: Allocator, source: Source, structured: bool) Allocator.Error!Result {
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    const count = source.entries.len;
-    w.print("summary: {d} {s} in {s} (", .{ count, if (count == 1)
-        "definition"
-    else
-        "definitions", source.shown }) catch return error.OutOfMemory;
-    if (source.lines.len > 0)
-        w.print("{d} lines, ", .{source.lines.len}) catch return error.OutOfMemory;
-    w.print(
-        "{s})\nshown: all\nsymbols[{d}]{{lines,kind,name}}:\n",
-        .{ source.language orelse NO_GRAMMAR_LABEL, count },
-    ) catch return error.OutOfMemory;
-    write_rows(w, source.entries) catch return error.OutOfMemory;
+    write_outline(w, source, source.lines.len) catch return error.OutOfMemory;
     const details = if (structured) try to_json(
         arena,
         .{ .path = source.shown, .items = try items_of(arena, source.entries) },
     ) else "";
     return .{ .text = out.written(), .details_json = details };
+}
+
+/// A long source read without a range shows its outline when a grammar has definitions.
+pub fn long_outline(
+    arena: Allocator,
+    finder: Finder,
+    full: []const u8,
+    shown: []const u8,
+    data: []const u8,
+) Allocator.Error!?Result {
+    if (finder.language(full) == null) return null;
+    const source = (try source_of(arena, finder, full, shown, data, 0)) orelse return null;
+    if (source.entries.len == 0) return null;
+    var out: Io.Writer.Allocating = .init(arena);
+    out.writer.print(
+        "[{s} is {d} KB, {d} lines: its outline; full=true reads it all, " ++
+            "symbols=[...] the definitions, offset/limit a range]\n",
+        .{ shown, @divFloor(data.len, 1024), source.lines.len },
+    ) catch return error.OutOfMemory;
+    write_outline(&out.writer, source, 0) catch return error.OutOfMemory;
+    return .{ .text = out.written() };
+}
+
+fn write_outline(w: *Writer, source: Source, lines: usize) Writer.Error!void {
+    const count = source.entries.len;
+    try w.print("summary: {d} {s} in {s} (", .{ count, if (count == 1)
+        "definition"
+    else
+        "definitions", source.shown });
+    if (lines > 0) try w.print("{d} lines, ", .{lines});
+    try w.print(
+        "{s})\nshown: all\nsymbols[{d}]{{lines,kind,name}}:\n",
+        .{ source.language orelse NO_GRAMMAR_LABEL, count },
+    );
+    try write_rows(w, source.entries);
 }
 
 fn folder_outline(
@@ -645,8 +676,7 @@ fn name_search(
     full: []const u8,
     names: []const []const u8,
     bodies: KindSet,
-    callers: bool,
-    structured: bool,
+    shape: Shape,
 ) Allocator.Error!Result {
     const walked = try files.walk(arena, context.io, full);
     const prefix = try files.walk_prefix(arena, context, full);
@@ -709,8 +739,7 @@ fn name_search(
         sources.items,
         all.items,
         where.written(),
-        callers,
-        structured,
+        shape,
     );
 }
 
@@ -754,6 +783,13 @@ const Miss = struct {
     partial: bool,
 };
 
+const Shape = struct {
+    callers: bool,
+    callees: bool,
+    skeleton: bool,
+    structured: bool,
+};
+
 fn answer(
     arena: Allocator,
     context: *const files.Context,
@@ -763,8 +799,7 @@ fn answer(
     sources: []const Source,
     all: []const Entry,
     where: []const u8,
-    callers: bool,
-    structured: bool,
+    shape: Shape,
 ) Allocator.Error!Result {
     var picks: std.ArrayList(Pick) = .empty;
     var many: std.ArrayList(Miss) = .empty;
@@ -792,17 +827,25 @@ fn answer(
         }
     }
     const named = picks.items.len;
+    var last_body: ?Entry = null;
     for (all) |entry| {
         if (!kind_wanted(bodies, entry.kind) or has_pick(picks.items, entry)) continue;
+        if (names.len == 0) {
+            if (last_body) |parent| {
+                if (entry.source == parent.source and entry.first >= parent.first and
+                    entry.last <= parent.last) continue;
+            }
+        }
         try picks.append(arena, .{ .entry = entry, .asked = "" });
+        last_body = entry;
     }
-    const caller_list: ?Callers = if (callers and picks.items.len == 1)
+    const caller_list: ?Callers = if (shape.callers and picks.items.len == 1)
         try find_callers(arena, context, finder, picks.items[0].entry.name)
     else
         null;
     if (caller_list != null) assert(picks.items.len == 1);
     assert(named + many.items.len + missing.items.len <= names.len);
-    if (structured)
+    if (shape.structured)
         return answer_json(
             arena,
             sources,
@@ -815,18 +858,147 @@ fn answer(
 
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    write_answer(
-        w,
-        sources,
-        all,
-        picks.items,
-        many.items,
-        missing.items,
-        where,
-    ) catch return error.OutOfMemory;
+    if (shape.skeleton and names.len == 1 and picks.items.len == 1) {
+        const entry = picks.items[0].entry;
+        write_skeleton(w, sources[entry.source], entry) catch return error.OutOfMemory;
+    } else {
+        write_answer(
+            w,
+            sources,
+            all,
+            picks.items,
+            many.items,
+            missing.items,
+            where,
+        ) catch return error.OutOfMemory;
+    }
+    if (shape.callees and names.len == 1 and picks.items.len == 1) {
+        const entry = picks.items[0].entry;
+        try write_callees(w, arena, finder, sources[entry.source], entry);
+    }
     if (caller_list) |found|
         write_callers(w, found, picks.items[0].entry.name) catch return error.OutOfMemory;
     return .{ .text = out.written(), .failed = picks.items.len == 0 and many.items.len == 0 };
+}
+
+const Callee = struct {
+    call: u32,
+    definition: u32,
+
+    fn before(_: void, first: Callee, second: Callee) bool {
+        if (first.call != second.call) return first.call < second.call;
+        return first.definition < second.definition;
+    }
+};
+
+fn write_callees(
+    w: *Writer,
+    arena: Allocator,
+    finder: Finder,
+    source: Source,
+    entry: Entry,
+) Allocator.Error!void {
+    const calls = try finder.calls(arena, source.full, source.data) orelse {
+        w.writeAll("callees unavailable: outline queries do not provide call references; " ++
+            "use a configured LSP for semantic navigation\n") catch return error.OutOfMemory;
+        return;
+    };
+    var first_call: std.StringHashMapUnmanaged(u32) = .empty;
+    for (calls, 0..) |call, index| {
+        if (call.line < entry.first or call.line > entry.last) continue;
+        const at = try first_call.getOrPut(arena, call.name);
+        if (!at.found_existing) at.value_ptr.* = @intCast(index);
+    }
+    var callees: std.ArrayList(Callee) = .empty;
+    for (source.entries, 0..) |candidate, index| {
+        const call = first_call.get(candidate.name) orelse continue;
+        if (candidate.first == entry.first and std.mem.eql(u8, candidate.name, entry.name)) continue;
+        try callees.append(arena, .{ .call = call, .definition = @intCast(index) });
+    }
+    if (callees.items.len == 0) {
+        w.print("calls no definition of {s}\n", .{entry.name}) catch return error.OutOfMemory;
+        return;
+    }
+    std.mem.sort(Callee, callees.items, {}, Callee.before);
+    w.print("calls in {s} ({d}; symbols=[...] reads their bodies):\n", .{
+        source.shown,
+        callees.items.len,
+    }) catch return error.OutOfMemory;
+    for (callees.items) |callee| {
+        const definition = source.entries[callee.definition];
+        w.print("  {d}-{d}  {s}", .{
+            definition.first,
+            definition.last,
+            signature(source.lines, definition.first),
+        }) catch return error.OutOfMemory;
+        if (definition.parent.len > 0) {
+            w.print("  (in {s})", .{definition.parent}) catch return error.OutOfMemory;
+        }
+        w.writeByte('\n') catch return error.OutOfMemory;
+    }
+}
+
+const SKELETON_LINES_MAX = 400;
+
+/// Keep the definition's own lines; show each direct child's declaration instead of its body.
+fn write_skeleton(w: *Writer, source: Source, entry: Entry) Writer.Error!void {
+    try write_head(w, entry);
+    if (source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
+    try w.writeAll(" [skeleton: children by declaration, bodies elided]\n");
+    const last: u32 = @intCast(@min(entry.last, source.lines.len));
+    var line = entry.first - @min(entry.doc, entry.first -| 1);
+    var remaining: u32 = SKELETON_LINES_MAX;
+    var has_child = false;
+    for (source.entries) |child| {
+        if (child.first <= entry.first) continue;
+        if (child.first > last) break;
+        if (child.depth != entry.depth + 1 or !std.mem.eql(u8, child.parent, entry.name)) continue;
+        has_child = true;
+        const first = child.first - @min(child.doc, child.first -| 1);
+        while (line < first and remaining > 0) : (line += 1) {
+            try skeleton_line(w, source, line);
+            remaining -= 1;
+        }
+        if (remaining == 0) return w.print("… cut at {d} lines\n", .{SKELETON_LINES_MAX});
+        const raw = source.lines[child.first - 1];
+        const indent = raw[0 .. raw.len - std.mem.trimStart(u8, raw, " \t").len];
+        try w.print("{d:>6}\t{s}{s}", .{
+            child.first,
+            files.utf8_prefix(indent, files.LINE_BYTES_MAX),
+            signature(source.lines, child.first),
+        });
+        if (child.last > child.first) {
+            try w.writeAll("  … ");
+            try skeleton_range(w, child.first + 1, child.last);
+        }
+        try w.writeByte('\n');
+        remaining -= 1;
+        line = @max(line, child.last + 1);
+    }
+    const end = if (has_child) last else @min(entry.first, last);
+    while (line <= end and remaining > 0) : (line += 1) {
+        try skeleton_line(w, source, line);
+        remaining -= 1;
+    }
+    if (line <= end) try w.print("… cut at {d} lines\n", .{SKELETON_LINES_MAX});
+    if (!has_child and last > entry.first) {
+        try w.writeAll("\t… body elided (");
+        try skeleton_range(w, entry.first + 1, last);
+        try w.writeAll(")\n");
+    }
+}
+
+fn skeleton_line(w: *Writer, source: Source, line: u32) Writer.Error!void {
+    assert(line > 0);
+    assert(line <= source.lines.len);
+    const line_text = source.lines[line - 1];
+    try w.print("{d:>6}\t{s}\n", .{ line, files.utf8_prefix(line_text, files.LINE_BYTES_MAX) });
+}
+
+fn skeleton_range(w: *Writer, first: u32, last: u32) Writer.Error!void {
+    assert(first <= last);
+    if (first == last) return w.print("{d}", .{last});
+    try w.print("{d}-{d}", .{ first, last });
 }
 
 fn has_pick(picks: []const Pick, entry: Entry) bool {
@@ -1568,6 +1740,121 @@ test "read defs: region=N names the innermost definition that holds the line" {
         "S.go · src/a.zig:8-10 · 3 lines\n  fn go() u32\n",
         result.text,
     );
+}
+
+test "read defs: a skeleton keeps a declaration and elides child bodies" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const skeleton = try fixture.call(
+        files.read,
+        \\{"path":"src/a.zig","symbol":"S","skeleton":true}
+    ,
+        false,
+    );
+    try testing.expect(!skeleton.failed);
+    try testing.expectEqualStrings(
+        "S · src/a.zig:7-11 · 5 lines [skeleton: children by declaration, bodies elided]\n" ++
+            "     7\tconst S = struct {\n     8\t    fn go() u32  … 9-10\n    11\t};\n",
+        skeleton.text,
+    );
+    const leaf = try fixture.call(
+        files.read,
+        \\{"path":"src","symbol":"run","skeleton":true,"callees":true}
+    ,
+        false,
+    );
+    try testing.expect(!leaf.failed);
+    try testing.expectEqualStrings(
+        "run · src/a.zig:3-5 · 3 lines [skeleton: children by declaration, bodies elided]\n" ++
+            "     3\tpub fn run(a: u32) u32 {\n\t… body elided (4-5)\n" ++
+            "callees unavailable: outline queries do not provide call references; " ++
+            "use a configured LSP for semantic navigation\n",
+        leaf.text,
+    );
+}
+
+test "read defs: callees list definitions once in first-call order" {
+    const Captures = struct {
+        fn calls(
+            _: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+            _: []const u8,
+        ) Allocator.Error!?[]const finder_module.CallRef {
+            return &.{
+                .{ .line = 1, .byte = 0, .name = "unrelated" },
+                .{ .line = 2, .byte = 25, .name = "go" },
+                .{ .line = 2, .byte = 31, .name = "leaf" },
+                .{ .line = 2, .byte = 39, .name = "go" },
+                .{ .line = 2, .byte = 45, .name = "run" },
+            };
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var vtable = fixture.context.finder.?.vtable.*;
+    vtable.calls = Captures.calls;
+    fixture.context.finder.?.vtable = &vtable;
+    try fixture.put("src/c.zig",
+        \\fn unrelated() void {}
+        \\fn run() void { S.go(); leaf(); S.go(); run(); }
+        \\fn leaf() void {}
+        \\const S = struct {
+        \\    fn go() void {
+        \\        leaf();
+        \\    }
+        \\};
+        \\
+    );
+    const result = try fixture.call(
+        files.read,
+        "{\"path\":\"src/c.zig\",\"symbol\":\"run\",\"callees\":true}",
+        false,
+    );
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings(
+        "run · src/c.zig:2-2 · 1 line\n     2\tfn run() void { S.go(); leaf(); S.go(); run(); }\n" ++
+            "calls in src/c.zig (2; symbols=[...] reads their bodies):\n" ++
+            "  5-7  fn go() void  (in S)\n" ++
+            "  3-3  fn leaf() void {}\n",
+        result.text,
+    );
+}
+
+test "read defs: full reads a long file as lines, and body reads definitions" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var data: std.ArrayList(u8) = .empty;
+    try data.appendSlice(arena, "fn run() u32 {\n    return 17;\n}\n");
+    const comment = "// Use this line to make the source longer than the outline threshold.\n";
+    for (0..512) |_| try data.appendSlice(arena, comment);
+    try fixture.put("src/long.zig", data.items);
+    const outline = try fixture.call(files.read, "{\"path\":\"src/long.zig\"}", false);
+    try testing.expect(!outline.failed);
+    try testing.expect(std.mem.startsWith(u8, outline.text, "[src/long.zig is "));
+    try testing.expect(std.mem.find(u8, outline.text, "full=true reads it all") != null);
+    const full = try fixture.call(files.read, "{\"path\":\"src/long.zig\",\"full\":true}", false);
+    try testing.expect(!full.failed);
+    try testing.expect(std.mem.find(u8, full.text, "return 17;") != null);
+    try testing.expect(std.mem.find(u8, full.text, comment[0 .. comment.len - 1]) != null);
+    const body = try fixture.call(files.read, "{\"path\":\"src/long.zig\",\"body\":true}", false);
+    try testing.expect(!body.failed);
+    try testing.expectEqualStrings(
+        "run · src/long.zig:1-3 · 3 lines\n     1\tfn run() u32 {\n     2\t    return 17;\n     3\t}\n",
+        body.text,
+    );
+    const page = try fixture.call(
+        files.read,
+        \\{"path":"src/long.zig","raw":true,"byte":15,"offset":2,"limit":1}
+    ,
+        true,
+    );
+    try testing.expect(!page.failed);
+    try testing.expect(std.mem.find(u8, page.details_json, "return 17;") != null);
 }
 
 test "read defs: callers=true lists the definitions that call the symbol" {

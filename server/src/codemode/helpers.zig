@@ -3035,10 +3035,13 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
         try report.append(arena, '}');
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");
-    if (tool.strict or std.mem.eql(u8, tool.name, "scout")) {
+    // The read form and return modes describe the call without its provider summary.
+    const ToolInfo = enum { read, scout, plan };
+    const info = std.meta.stringToEnum(ToolInfo, tool.name);
+    if (info == .scout or (tool.strict and info != .read)) {
         try report.print(arena, "\n{s}", .{tool.description});
     }
-    if (std.mem.eql(u8, tool.name, "plan")) try report.appendSlice(arena, help.PLAN_ACTIONS);
+    if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
 }
 
 fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
@@ -3154,7 +3157,10 @@ fn tool_arguments(ev: *Eval, data: TableId, name: []const u8, tool: catalog_modu
     }
     try report.appendSlice(ev.arena, "}\n");
     try put_text(ev, data, "source", source);
-    try put(ev, data, "strict", bool_value(tool.strict));
+    // Read checks fields but ignores unrecognized optional fields with a note.
+    const target = catalog_module.CallName.decode(tool.name);
+    const strict = tool.strict and !(target == .builtin and target.builtin == .read);
+    try put(ev, data, "strict", bool_value(strict));
     try put(ev, data, "types", value.table_value(types));
     try put(ev, data, "variants", value.table_value(variants));
     return true;

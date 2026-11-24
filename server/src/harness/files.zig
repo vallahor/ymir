@@ -31,6 +31,8 @@ const Result = catalog.Result;
 pub const READ_LINES_MAX: u32 = cap.OUT_LINES;
 /// Bytes of line text one read shows; a longer range ends early with a `next:` line.
 pub const READ_TEXT_MAX: usize = cap.READ_CAP;
+/// A larger source file with definitions opens as its outline, unless a range or full is given.
+const READ_OUTLINE_BYTES_MIN: usize = 32 << 10;
 /// A longer line is cut in the text (the structured lines keep it whole).
 pub const LINE_BYTES_MAX: usize = 2000;
 /// The largest file read, edit and write load.
@@ -522,6 +524,14 @@ pub fn read(
         return .{ .text = bytes, .details_json = details };
     }
     if (bytes.len > FILE_BYTES_MAX) return file_error(arena, shown_path, error.FileTooBig);
+    if (bytes.len > READ_OUTLINE_BYTES_MIN and !structured and !args.boolean("full") and
+        args.get("offset") == null and args.get("limit") == null)
+    {
+        if (context.finder) |finder| {
+            if (try read_defs.long_outline(arena, finder, full, shown_path, bytes)) |outline|
+                return outline;
+        }
+    }
 
     // Every line, without its line end; a last line end starts no line.
     var all: std.ArrayList([]const u8) = .empty;

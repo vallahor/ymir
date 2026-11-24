@@ -19,7 +19,13 @@ const READ_SCHEMA =
 ;
 
 const TOOLS = [_]Tool{
-    .{ .name = "read", .description = "Read a file.", .schema_json = READ_SCHEMA, .effect = .read },
+    .{
+        .name = "read",
+        .description = "Read a file.",
+        .schema_json = READ_SCHEMA,
+        .effect = .read,
+        .strict = true,
+    },
     .{ .name = "grep", .description = "", .schema_json = "{}", .effect = .read },
     .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
     .{ .name = "check", .description = "", .schema_json = "{}", .effect = .read },
@@ -1351,6 +1357,13 @@ test "codemode helpers: signature and contract name an unknown tool with the exa
                 "TOOL_CATALOG has their schemas. No tool lists models: " ++
                 "worker_start{model=\"provider/id\"} refuses an unknown id and names the " ++
                 "connected ones. This is a runtime discovery miss; do not replay earlier effects.",
+        },
+        .{
+            .source = "return tostring(contract('read').args.strict) .. ' ' .. " ++
+                "tostring(contract('tools.read').args.strict) .. ' ' .. " ++
+                "tostring(contract('async.read').args.strict) .. ' ' .. " ++
+                "tostring(contract('probe').args.strict)",
+            .text = "false false false true",
         },
         // contract has its own miss texts.
         .{

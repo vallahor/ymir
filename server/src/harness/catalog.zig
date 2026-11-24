@@ -123,35 +123,28 @@ pub const INTERRUPTED = agent_tools.INTERRUPTED;
 pub const TOOLS = [KIND_COUNT]Tool{
     .{
         .name = "read",
-        .description = "Read a text file; every line is numbered. offset: first line (1-based); " ++
-            "limit: lines (at most 2000). raw=true: the exact bytes; with offset, a page of " ++
-            "whole lines (details next and next_byte; byte: where line offset starts). symbol " ++
-            "or symbols: definitions by name (a folder path searches it); outline=true: the " ++
-            "definitions; region=N: the one holding line N; callers=true: who calls symbol.",
+        .description = "Read numbered lines (page with offset/limit). " ++
+            "symbol= one definition (part of a name lists matches); symbols=[...] several; " ++
+            "outline=true lists definitions (a folder: per file); kinds filters, " ++
+            "body=true reads bodies. With symbol=: skeleton=true elides child bodies; " ++
+            "callees/callers=true list what it calls and what calls it. On a file over 32 KB, " ++
+            "full=true reads lines, not its outline.",
         .schema_json = "{\"type\":\"object\"," ++
-            "\"properties\":{\"path\":{\"type\":\"string\"}," ++
-            "\"offset\":{\"type\":\"integer\"}," ++
-            "\"limit\":{\"type\":\"integer\"},\"raw\":{\"type\":\"boolean\"}," ++
-            "\"byte\":{\"type\":\"integer\"},\"symbol\":{\"type\":\"string\"}," ++
+            "\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"file or folder\"}," ++
+            "\"offset\":{\"type\":\"integer\",\"description\":\"1-based\"}," ++
+            "\"limit\":{\"type\":\"integer\"},\"body\":{\"type\":\"boolean\"}," ++
+            "\"symbol\":{\"type\":\"string\",\"description\":\"Foo or Parent.Foo\"}," ++
             "\"symbols\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}," ++
             "\"outline\":{\"type\":\"boolean\"}," ++
-            "\"kinds\":{\"type\":[\"array\",\"string\"]," ++
-            "\"items\":{\"type\":\"string\"}}," ++
-            "\"region\":{\"type\":\"integer\"}," ++
+            "\"kinds\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"function, ...\"}," ++
+            "\"region\":{\"type\":\"integer\",\"description\":\"line N: the definition holding it\"}," ++
+            "\"skeleton\":{\"type\":\"boolean\"},\"callees\":{\"type\":\"boolean\"}," ++
+            "\"full\":{\"type\":\"boolean\",\"description\":\"a file over 32 KB: lines, not outline\"}," ++
             "\"callers\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}",
         .effect = .read,
         .fields = &.{
-            "path",
-            "offset",
-            "limit",
-            "raw",
-            "byte",
-            "symbol",
-            "symbols",
-            "outline",
-            "kinds",
-            "region",
-            "callers",
+            "path", "offset",   "limit",   "symbol",  "symbols", "outline", "kinds", "region",
+            "body", "skeleton", "callees", "callers", "full",
         },
         .path_scoped = true,
     },

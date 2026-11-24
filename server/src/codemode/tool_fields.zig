@@ -158,7 +158,12 @@ pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) 
     const StartTool = enum { start, worker_start };
     const starting = std.meta.stringToEnum(StartTool, name) != null;
     const lenient = intent_tool != .plan and !starting;
-    try check_fields(ev.arena, &fields, schema, lenient, &problems, &taken, &ignored);
+    const Transport = enum { read };
+    const transport_fields: []const []const u8 = if (std.meta.stringToEnum(Transport, name) == .read)
+        &.{ "raw", "byte" }
+    else
+        &.{};
+    try check_fields(ev.arena, &fields, schema, transport_fields, lenient, &problems, &taken, &ignored);
     if (t) |table| try apply(ev, table, &original, &fields);
     const list = if (starting)
         @import("start_fields.zig").TEXT
@@ -229,6 +234,7 @@ fn check_fields(
     arena: Allocator,
     fields: *Fields,
     schema: helpers.SchemaFields,
+    transport_fields: []const []const u8,
     lenient: bool,
     problems: *std.ArrayList([]const u8),
     taken: *std.ArrayList([]const u8),
@@ -237,7 +243,8 @@ fn check_fields(
     var unknown: [FIELDS_MAX][]const u8 = undefined;
     var unknown_count: usize = 0;
     for (fields.items[0..fields.len]) |e| {
-        if (contains(schema.names, e.key)) continue;
+        // The read paging protocol is not part of its model-facing schema.
+        if (contains(schema.names, e.key) or contains(transport_fields, e.key)) continue;
         unknown[unknown_count] = e.key;
         unknown_count += 1;
     }
