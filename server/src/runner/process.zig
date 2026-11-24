@@ -798,6 +798,10 @@ pub fn run(
     defer if (coordinated) coordination.deinit();
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
+    // The coordination actions read the caller's model and the run rows; the gate drops them
+    // before the coordination closes.
+    if (coordinated) gate.runs = coordination.policy_runs();
+    defer gate.runs = .{};
     // A worker has no user: its ask_user{} is refused.
     if (coordinated and worker_run == null) coordination.ask_card = &question_card;
     // A refused bash command names ask_user{} only when the run has it.
