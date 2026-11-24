@@ -133,7 +133,7 @@ pub const Workspace = struct {
 
     fn changed(context: *anyopaque, gpa: Allocator, before: tree_print.Print) Allocator.Error!bool {
         const workspace: *Workspace = @ptrCast(@alignCast(context));
-        return tree_print.changed(gpa, workspace.io, workspace.root, before);
+        return (try tree_print.changed(gpa, workspace.io, workspace.root, before)).changed;
     }
 
     fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing {

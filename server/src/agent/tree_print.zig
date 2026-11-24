@@ -55,12 +55,8 @@ pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemor
     if (from.git) {
         print.base = from.base;
         print.base_len = from.base_len;
-    } else if (try git(arena, io, cwd, &.{ "rev-parse", "--verify", "-q", "HEAD" })) |head| {
-        const id = std.mem.trim(u8, head, " \t\r\n");
-        if (id.len <= BASE_MAX) {
-            @memcpy(print.base[0..id.len], id);
-            print.base_len = @intCast(id.len);
-        }
+    } else {
+        try head_base(arena, io, cwd, &print);
     }
     // Its commit is gone: the print differs from the earlier one.
     const differ = if (print.base_len > 0)
@@ -116,23 +112,54 @@ pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemor
     return print;
 }
 
+/// Sets `print`'s base to HEAD; no commit (or an id past `BASE_MAX`): no base.
+fn head_base(arena: Allocator, io: Io, cwd: []const u8, print: *Print) error{OutOfMemory}!void {
+    print.base_len = 0;
+    const head = try git(arena, io, cwd, &.{ "rev-parse", "--verify", "-q", "HEAD" }) orelse
+        return;
+    const id = std.mem.trim(u8, head, " \t\r\n");
+    if (id.len > BASE_MAX) return;
+    @memcpy(print.base[0..id.len], id);
+    print.base_len = @intCast(id.len);
+}
+
+/// What `changed` found: the answer, and the print `of(cwd, .{})` gives now when the check
+/// took it on its way (null: not taken). A caller keeps that print as its next baseline
+/// instead of a second print of the same tree.
+pub const Change = struct {
+    changed: bool,
+    now: ?Print,
+};
+
 /// The tree changed since `before`. A commit changes no print. A fast-forward (HEAD moves to a
 /// descendant of the base: a merge --ff-only, a pull) brings in commits, not new work: the tree
 /// then compares against the new HEAD.
-pub fn changed(gpa: Allocator, io: Io, cwd: []const u8, before: Print) error{OutOfMemory}!bool {
-    if ((try of(gpa, io, cwd, before)).hash == before.hash) return false;
-    if (!before.git or before.base_len == 0) return true;
-    const now = try of(gpa, io, cwd, .{});
-    if (now.base_len == 0 or std.mem.eql(u8, now.base_id(), before.base_id())) return true;
+pub fn changed(gpa: Allocator, io: Io, cwd: []const u8, before: Print) error{OutOfMemory}!Change {
+    const first = try of(gpa, io, cwd, before);
+    // Not a git print: `of` reads no base from it, so this print is the fresh one.
+    if (!before.git) return .{ .changed = first.hash != before.hash, .now = first };
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (first.hash == before.hash) {
+        // The same tree. It is the fresh print while HEAD is still the base it compares to.
+        var fresh: Print = .{ .git = true };
+        try head_base(arena, io, cwd, &fresh);
+        const same = std.mem.eql(u8, fresh.base_id(), before.base_id());
+        return .{ .changed = false, .now = if (same) first else null };
+    }
+    if (before.base_len == 0) return .{ .changed = true, .now = null };
+    const now = try of(gpa, io, cwd, .{});
+    if (now.base_len == 0 or std.mem.eql(u8, now.base_id(), before.base_id())) {
+        return .{ .changed = true, .now = now };
+    }
     const ancestor = try git(
-        arena_state.allocator(),
+        arena,
         io,
         cwd,
         &.{ "merge-base", "--is-ancestor", before.base_id(), now.base_id() },
     ) != null;
-    return !ancestor or now.hash != before.hash;
+    return .{ .changed = !ancestor or now.hash != before.hash, .now = now };
 }
 
 fn less(_: void, a: []const u8, b: []const u8) bool {
@@ -229,18 +256,51 @@ test "tree print: a shell change, a new file and a removal change the git print;
     const first = try of(testing.allocator, io, cwd, .{});
     try testing.expect(first.git);
     try testing.expect(first.base_len > 0);
-    try testing.expect(!try changed(testing.allocator, io, cwd, first));
+    try testing.expect(!(try changed(testing.allocator, io, cwd, first)).changed);
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "two" });
-    try testing.expect(try changed(testing.allocator, io, cwd, first));
+    try testing.expect((try changed(testing.allocator, io, cwd, first)).changed);
     const second = try of(testing.allocator, io, cwd, first);
     // A commit of the change: the print against the same base stays.
     try run_git(io, cwd, &.{ "commit", "-q", "-a", "-m", "b" });
-    try testing.expect(!try changed(testing.allocator, io, cwd, second));
+    try testing.expect(!(try changed(testing.allocator, io, cwd, second)).changed);
     try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "new" });
-    try testing.expect(try changed(testing.allocator, io, cwd, second));
+    try testing.expect((try changed(testing.allocator, io, cwd, second)).changed);
     const third = try of(testing.allocator, io, cwd, second);
     try tmp.dir.deleteFile(io, "a.txt");
-    try testing.expect(try changed(testing.allocator, io, cwd, third));
+    try testing.expect((try changed(testing.allocator, io, cwd, third)).changed);
+}
+
+test "tree print: an unchanged check gives the fresh print while HEAD stays; a commit gives none" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+    run_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    // No commit yet: no base on either side.
+    const empty = try of(testing.allocator, io, cwd, .{});
+    const unborn = try changed(testing.allocator, io, cwd, empty);
+    try testing.expect(!unborn.changed);
+    try testing.expectEqual(empty, unborn.now.?);
+    try run_git(io, cwd, &.{ "add", "-A" });
+    try run_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
+    const first = try of(testing.allocator, io, cwd, .{});
+    const same = try changed(testing.allocator, io, cwd, first);
+    try testing.expect(!same.changed);
+    try testing.expectEqual(first, same.now.?);
+    // A change: the check's second print is the fresh one.
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "two" });
+    const edited = try changed(testing.allocator, io, cwd, first);
+    try testing.expect(edited.changed);
+    try testing.expectEqual(try of(testing.allocator, io, cwd, .{}), edited.now.?);
+    // A commit of the change: the same print against the old base, but a fresh print has the
+    // new HEAD as its base.
+    const second = try of(testing.allocator, io, cwd, first);
+    try run_git(io, cwd, &.{ "commit", "-q", "-a", "-m", "b" });
+    const committed = try changed(testing.allocator, io, cwd, second);
+    try testing.expect(!committed.changed);
+    try testing.expectEqual(null, committed.now);
 }
 
 test "tree print: outside git the walk sees a new file and leaves hidden folders out" {
