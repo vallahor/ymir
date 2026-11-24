@@ -791,6 +791,44 @@ test "runner coordination: the policy reads the run rows, so a deny rule refuses
     }
 }
 
+test "msg_send_each: msg send to an array sends once per id; a bad id fails its line" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "builder", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_live",
+        .parent = "builder",
+        .state = .running,
+    }, "s_1", null);
+    const send = "{\"action\":\"send\",\"text\":\"go on\",\"to\":";
+    const empty = try coordination.coordinator.call(arena, .msg, send ++ "[]}");
+    try testing.expect(empty.failed);
+    try testing.expectEqualStrings("msg send: to is an empty list", empty.text);
+    const mixed = try coordination.coordinator.call(arena, .msg, send ++ "[\"yw_live\",7]}");
+    try testing.expect(mixed.failed);
+    try testing.expect(std.mem.startsWith(u8, mixed.text, "yw_live: Sent to yw_live:\n#"));
+    try testing.expect(std.mem.endsWith(
+        u8,
+        mixed.text,
+        "\nymir_msg sent shows each state later.\n?: msg send: to must list ids (strings)",
+    ));
+    const one = try coordination.coordinator.call(arena, .msg, send ++ "[\"yw_live\"]}");
+    try testing.expect(!one.failed);
+    try testing.expect(std.mem.startsWith(u8, one.text, "yw_live: Sent to yw_live:\n#"));
+    // A string `to` is one send, with no id prefix.
+    const plain = try coordination.coordinator.call(arena, .msg, send ++ "\"yw_live\"}");
+    try testing.expect(std.mem.startsWith(u8, plain.text, "Sent to yw_live:\n#"));
+}
+
 test "runner coordination: consult requires a question before it checks the caller's role" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};

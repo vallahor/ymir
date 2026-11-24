@@ -478,11 +478,7 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
-    msg_fn: ?*const fn (
-        context: *anyopaque,
-        arena: Allocator,
-        args_json: []const u8,
-    ) Allocator.Error!Result = null,
+    msg_fn: ?MsgFn = null,
 
     worker_fn: ?*const fn (
         context: *anyopaque,
@@ -1529,12 +1525,54 @@ fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const 
                 .send, .call, .reply, .progress, .forward => {},
             }
             if (coordinator.control.msg_fn) |native| {
+                const to = input.object.get("to") orelse .null;
+                if (verb == .send and to == .array) {
+                    return send_each(coordinator, arena, native, input, to.array.items);
+                }
                 return native(coordinator.control.context, arena, args_json);
             }
             return coordinator.refuse(arena, "msg: {t} is not available here", .{verb});
         }
     }
     return coordinator.msg(arena, try std.json.parseFromValueLeaky(MsgArgs, arena, input, .{}));
+}
+
+const MsgFn = *const fn (
+    context: *anyopaque,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!Result;
+
+/// msg send with `to` as an array of ids (a script's siblings()): one send per id, one
+/// `ID: RESULT` line each; it fails when any send failed.
+fn send_each(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    native: MsgFn,
+    input: std.json.Value,
+    ids: []const std.json.Value,
+) CallError!Result {
+    if (ids.len == 0) return .{ .text = "msg send: to is an empty list", .failed = true };
+    var one = input;
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var failed = false;
+    for (ids, 0..) |id, index| {
+        if (index > 0) try text.writer.writeByte('\n');
+        if (id != .string) {
+            try text.writer.writeAll("?: msg send: to must list ids (strings)");
+            failed = true;
+            continue;
+        }
+        try one.object.put(arena, "to", id);
+        const line = try native(
+            coordinator.control.context,
+            arena,
+            try std.json.Stringify.valueAlloc(arena, one, .{}),
+        );
+        try text.writer.print("{s}: {s}", .{ id.string, line.text });
+        if (line.failed) failed = true;
+    }
+    return .{ .text = text.written(), .failed = failed };
 }
 
 /// Take only the caller's unread mail. An oracle can take only the questions it handles.
