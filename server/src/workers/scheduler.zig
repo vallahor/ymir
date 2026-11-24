@@ -135,7 +135,9 @@ pub const Options = struct {
     notice: ?NoticeHook = null,
     ring: ?Ring = null,
     usage: ?UsageSink = null,
-    /// Told after each row write of a run, also a failed one: the run changed in memory.
+    /// Told after a row write of a run, also a failed one, that changes what the update shows
+    /// (`actor.Shown`): the run changed in memory. A write that changes nothing it shows (the
+    /// parent heard of the end) sends no second update.
     updated: ?UpdateSink = null,
     /// The limit plugins. Null: there is none, and nothing stops for usage.
     limit: ?limit_module.Hook = null,
@@ -608,12 +610,19 @@ fn admit(scheduler: *Scheduler, run: Run) Error!void {
     for (effects.slice()) |effect| try scheduler.run_effect(effect);
 }
 
+/// Sends the run's update when what it shows changed since the last one.
+fn publish_change(scheduler: *Scheduler, sink: UpdateSink, index: u32) void {
+    const entry = &scheduler.actor.entries.items[index];
+    const shown: actor_module.Shown = .of(&entry.run);
+    if (entry.shown) |last| if (std.meta.eql(last, shown)) return;
+    entry.shown = shown;
+    sink.publish(&entry.run, scheduler.actor.session_of(index));
+}
+
 fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
     switch (effect) {
         .persist => |index| {
-            defer if (scheduler.options.updated) |sink| {
-                sink.publish(scheduler.actor.get(index), scheduler.actor.session_of(index));
-            };
+            defer if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
             try scheduler.persist(index);
         },
         .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
@@ -1322,6 +1331,46 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
         "Usage: 2 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
         "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+/// The states of the updates that went out, in order.
+const UpdateLog = struct {
+    states: [16]run_module.State = undefined,
+    len: u32 = 0,
+
+    fn sink(log: *UpdateLog) UpdateSink {
+        return .{ .context = log, .publish_fn = publish };
+    }
+
+    fn publish(context: *anyopaque, run: *const Run, _: []const u8) void {
+        const log: *UpdateLog = @ptrCast(@alignCast(context));
+        log.states[log.len] = run.state;
+        log.len += 1;
+    }
+};
+
+test "workers scheduler: a failed run's update goes out once; its told write sends none" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var log: UpdateLog = .{};
+    var s: Scheduler = .init(testing.allocator, rig.t.db, rig.fake_clock.clock(), .{
+        .runners = rig.runners.runners(),
+        .preparer = rig.preparer.preparer(),
+        .updated = log.sink(),
+    });
+    defer s.deinit();
+    const w = try s.start(try new_run("yw_w", "sup:s1", false));
+    try s.send(.{ .usage = .{ .run = w, .call = .{ .calls = 5 } } });
+    try s.send(.{ .turn_ended = .{ .run = w, .end = .{ .failed = .{
+        .cause = .provider,
+        .@"error" = "curl: (7) Failed to connect to 127.0.0.1:9 after 0 ms",
+    } } } });
+    try testing.expect(s.actor.get(w).told);
+    try testing.expectEqualSlices(
+        run_module.State,
+        &.{ .running, .failed },
+        log.states[0..log.len],
+    );
 }
 
 test "workers scheduler: the end notice's subtree cost and tokens add the child runs; own is the run's" {

@@ -223,6 +223,23 @@ pub const Entry = struct {
     /// The run's full last answer whose write did not reach project.db (owned by the actor's
     /// `gpa`): the scheduler writes it with the row on a later tick. Null: nothing waits.
     answer_unsaved: ?[]u8 = null,
+    /// What the run's last update to clients showed; null: none went out.
+    shown: ?Shown = null,
+};
+
+/// The fields of a run that its update to clients (`worker.updated`) shows.
+pub const Shown = struct {
+    state: State,
+    plan: @FieldType(Run, "plan"),
+    step: @FieldType(Run, "step"),
+    usage: run_module.Usage,
+
+    pub fn of(run: *const Run) Shown {
+        var usage = run.usage();
+        // The update carries the tokens and the cost, not the call count.
+        usage.calls = 0;
+        return .{ .state = run.state, .plan = run.plan, .step = run.step, .usage = usage };
+    }
 };
 
 pub const Effects = struct {
