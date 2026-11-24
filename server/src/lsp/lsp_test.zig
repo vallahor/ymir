@@ -1363,7 +1363,8 @@ test "lsp client: a missing server says why in one line, and the line finder ans
     defer fixture.deinit();
     const answer = try fixture.ask(.{ .kind = .definition, .path = "m.lua", .symbol = "alpha" });
     try testing.expectEqual(client_module.Source.finder, answer.source);
-    try expect_contains(answer.reason, "the language server lua-missing is not installed");
+    try expect_contains(answer.reason, "lsp: no language server for m.lua: lua-missing " ++
+        "(ymir-no-such-language-server not found on PATH). Install one");
     try testing.expectEqual(@as(u32, 1), answer.items[0].line);
 }
 
@@ -1596,6 +1597,10 @@ test "lsp check: a tie between servers adds no lsp line until server= keeps one"
         "sub/a.fk:2:3: warning: fake warning v1", text);
 }
 
+/// The bounds after each LSP row detail of a scout references query.
+const BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, 4 requests, " ++
+    "8 targets/request, 4 edges; unqueried relations unknown";
+
 test "lsp scout E01: the semantic deadline gives its own timeout row" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1635,10 +1640,20 @@ test "lsp scout E01: the semantic deadline gives its own timeout row" {
     const syntax = try scout.call(arena,
         \\{"path":"m.lua","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
     , false);
-    try expect_contains(syntax.text, "  [LSP m.lua: unavailable; the language server " ++
-        "lua-missing is not installed (ymir-no-such-language-server is not on PATH); " ++
-        "read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} " ++
-        "after checking Settings → Code checks]\n");
+    const missing = try arena.print(
+        "lsp: no language server for m.lua: lua-missing (ymir-no-such-language-server not " ++
+            "found on PATH). Install one, or add another in {s}/.ymir/checks.json: " ++
+            "{{\"servers\": [{{\"id\": \"<name>\", \"include\": [\"*.lua\"], \"command\": " ++
+            "[\"<program>\"]}}]}}.{s}",
+        .{ std.fs.path.dirname(fixture.workspace).?, BOUNDS },
+    );
+    // The row cuts its detail after 384 bytes.
+    try expect_contains(syntax.text, try std.mem.concat(arena, u8, &.{
+        "  [LSP m.lua: unavailable; ",
+        missing[0..@min(missing.len, 384)],
+        "; read{path=\"m.lua\",outline=true}; retry lsp{action=\"symbols\",path=\"m.lua\"} " ++
+            "after checking Settings → Code checks]\n",
+    }));
     try expect_contains(syntax.text, "  Uses of function alpha");
     // A server that does not answer: 1 s, then `timeout`.
     const clock = fixture.system.clock();
@@ -1650,8 +1665,9 @@ test "lsp scout E01: the semantic deadline gives its own timeout row" {
     const at = std.mem.find(u8, late.text, prefix) orelse return error.TestExpectedEqual;
     const length = std.mem.findScalar(u8, late.text[at..], '\n') orelse late.text.len - at;
     try testing.expectEqualStrings(
-        "  [LSP h.py: timeout; navigation deadline reached; read{path=\"h.py\",outline=true}; " ++
-            "retry lsp{action=\"symbols\",path=\"h.py\"} after checking Settings → Code checks]",
+        "  [LSP h.py: timeout; navigation deadline reached" ++ BOUNDS ++
+            "; read{path=\"h.py\",outline=true}; retry lsp{action=\"symbols\",path=\"h.py\"} " ++
+            "after checking Settings → Code checks]",
         late.text[at..][0..length],
     );
     try testing.expect(clock.monotonic_ns() - started < 3 * std.time.ns_per_s);

@@ -175,7 +175,9 @@ pub const Answer = struct {
     /// Who answered: the language server, the definition finder, or nobody.
     source: Source = .none,
     outcome: Outcome = .answered,
-    /// Unavailable: why no server answers, in a few words.
+    /// Unavailable: the servers that would take the file and what each misses
+    /// (`lsp: no language server for …`); empty when no server would take it.
+    /// Diagnostics: why no server answers, in a few words.
     reason: []const u8 = "",
     /// The file to suggest for syntax-only navigation, on eligible server failures only.
     fallback_path: []const u8 = "",
@@ -802,18 +804,9 @@ pub const Client = struct {
         absence: Absence,
     ) Allocator.Error!Answer {
         const miss = try client.no_installed_text(arena, path, absence);
-        // Keep the short detail used by the semantic receiver for a single missing program.
-        const reason = if (absence.missing.items.len == 1 and absence.skipped.items.len == 0)
-            try arena.print("the language server {s} is not installed ({s} is not on PATH)", .{
-                absence.missing.items[0].server, absence.missing.items[0].detail,
-            })
-        else if (miss.len > 0)
-            miss["lsp: ".len..]
-        else
-            "";
         if (source) |data| {
             if (request.kind == .symbols or (request.kind == .definition and request.symbol.len > 0)) {
-                if (try outline_fallback(arena, request, path, client.shown_path(path), data, reason)) |answer|
+                if (try outline_fallback(arena, request, path, client.shown_path(path), data, miss)) |answer|
                     return answer;
             }
         }
@@ -827,7 +820,7 @@ pub const Client = struct {
                 if (request.path.len > 0) request.path else ".",
             },
         );
-        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = reason };
+        return .{ .text = message, .failed = true, .outcome = .unavailable, .reason = miss };
     }
 
     fn no_installed_text(client: *Client, arena: Allocator, path: []const u8, absence: Absence) Allocator.Error![]const u8 {

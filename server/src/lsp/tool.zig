@@ -139,8 +139,11 @@ pub const LspTool = struct {
             .within_ns = query.SEMANTIC_WAIT_NS,
         });
         if (answer.source == .server and !answer.failed) {
-            if (answer.items.len == 0)
-                return .{ .status = .empty, .detail = "the language server found no references" };
+            if (answer.items.len == 0) return .{
+                .status = .empty,
+                .detail = "no admitted relations in bounded LSP results; not proof of absence" ++
+                    SEMANTIC_BOUNDS,
+            };
             const rows = try arena.alloc(query.SemanticRow, answer.items.len);
             for (answer.items, rows) |item, *row| row.* = .{ .path = item.path, .line = item.line };
             return .{ .status = .confirmed, .rows = rows };
@@ -148,19 +151,31 @@ pub const LspTool = struct {
         // The first line of a fallback or a failure says why the server did not answer.
         const end = std.mem.findScalar(u8, answer.text, '\n') orelse answer.text.len;
         const first = answer.text[0..end];
-        const why = if (answer.reason.len > 0) answer.reason else std.mem.trimEnd(
-            u8,
-            if (std.mem.startsWith(u8, first, "lsp: ")) first["lsp: ".len..] else first,
-            ".",
-        );
+        const why = switch (answer.outcome) {
+            // The servers that would take the file and what each misses, as `lsp` says it.
+            .unavailable => answer.reason,
+            .answered, .failed, .startup, .timeout => if (answer.reason.len > 0)
+                answer.reason
+            else
+                std.mem.trimEnd(
+                    u8,
+                    if (std.mem.startsWith(u8, first, "lsp: ")) first["lsp: ".len..] else first,
+                    ".",
+                ),
+        };
         return .{ .status = switch (answer.outcome) {
             .answered, .failed => .@"error",
             .unavailable => .unavailable,
             .startup => .startup,
             .timeout => .timeout,
-        }, .detail = why };
+        }, .detail = try std.mem.concat(arena, u8, &.{ why, SEMANTIC_BOUNDS }) };
     }
 };
+
+/// The bounds of one scout question to the language server, after each detail that is not a
+/// confirmation. Scout sends one seed and one request, so no target is rejected or omitted.
+const SEMANTIC_BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, " ++
+    "4 requests, 8 targets/request, 4 edges; unqueried relations unknown";
 
 fn failure(text: []const u8) Result {
     return .{ .text = text, .failed = true };
