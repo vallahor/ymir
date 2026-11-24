@@ -91,7 +91,8 @@ pub fn wrap(
     const relay = profile.net.effective() == .allowlist and relay_ready(probe, profile, relay_exe);
     const socket = profile.net.socket;
     if (relay) try out.appendSlice(arena, &.{ "--bind", socket, socket });
-    try out.appendSlice(arena, &.{ "--die-with-parent", "--" });
+    // When the sandbox ends, its PID namespace also ends jobs in other process groups.
+    try out.appendSlice(arena, &.{ "--unshare-pid", "--die-with-parent", "--" });
     if (relay) {
         const ports = try arena.print(
             "{d},{d}",
@@ -186,7 +187,7 @@ test "sandbox bwrap: binds in order, hidden paths, sockets and the network" {
         " --bind /w/proj /w/proj --ro-bind /w/proj/.git/hooks /w/proj/.git/hooks" ++
         " --ro-bind /w/proj/locked /w/proj/locked --tmpfs /w/secret --ro-bind /dev/null /w/token" ++
         " --unsetenv SSH_AUTH_SOCK --ro-bind /dev/null /w/agent.sock" ++
-        " --unshare-net --die-with-parent -- /bin/bash -s", joined);
+        " --unshare-net --unshare-pid --die-with-parent -- /bin/bash -s", joined);
 
     const open: Profile = .{ .write_roots = &.{"/w/proj"}, .net = .{ .mode = .on } };
     const open_argv = try wrap(arena, list.probe(), &open, &.{"/bin/true"}, "/srv/ymir-server");
@@ -206,9 +207,10 @@ test "sandbox bwrap: library roots protection pins parents before read-only file
         .net = .{ .mode = .off },
     };
     const argv = try wrap(arena, list.probe(), &profile, &.{"/bin/true"}, "");
+    const joined = try std.mem.join(arena, " ", argv);
     try testing.expectEqualStrings(BWRAP ++ " --ro-bind / / --dev /dev --proc /proc" ++
         " --bind /w /w --ro-bind /w/.ymir /w/.ymir --ro-bind /w/config.json /w/config.json" ++
-        " --unshare-net --die-with-parent -- /bin/true", try std.mem.join(arena, " ", argv));
+        " --unshare-net --unshare-pid --die-with-parent -- /bin/true", joined);
 }
 
 test "sandbox bwrap: library roots protection leaves files readable and unchanged" {
@@ -227,7 +229,10 @@ test "sandbox bwrap: library roots protection leaves files readable and unchange
 
     // Detection checks the binary. Probe namespace access before testing the profile.
     var probe = try Child.run(gpa, io, clock, .{
-        .argv = &.{ BWRAP, "--ro-bind", "/", "/", "--unshare-net", "--", "/bin/true" },
+        .argv = &.{
+            BWRAP,           "--ro-bind", "/",         "/", "--unshare-net",
+            "--unshare-pid", "--",        "/bin/true",
+        },
         .env = env,
     }, timeout_ns);
     defer probe.deinit(gpa);
@@ -320,7 +325,8 @@ test "sandbox bwrap: an allowlist binds the proxy socket and runs the shell unde
     const joined = try std.mem.join(arena, " ", argv);
     try testing.expectEqualStrings(BWRAP ++
         " --ro-bind / / --dev /dev --proc /proc --bind /w/proj /w/proj" ++
-        " --unshare-net --bind /run/ymir/p.sock /run/ymir/p.sock --die-with-parent --" ++
+        " --unshare-net --bind /run/ymir/p.sock /run/ymir/p.sock" ++
+        " --unshare-pid --die-with-parent --" ++
         " /srv/ymir-server net-relay --socket /run/ymir/p.sock --listen 4100,4101 -- /bin/bash " ++
         "-s", joined);
 
