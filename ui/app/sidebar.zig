@@ -35,7 +35,7 @@ pub const NAME_BYTES_MAX: u32 = 64;
 pub const LINES_MAX: u32 = app_file.SESSIONS_MAX + 3 * PROJECTS_MAX +
     1 + 2 * workers.WORKERS_MAX;
 /// The bytes of a cut title.
-const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
+pub const TEXT_BYTES_MAX = app_file.TITLE_BYTES_MAX + "…".len;
 /// The bytes of a test tag (`session_N`, `project_N`) or of a short number text.
 const TAG_BYTES_MAX = 24;
 

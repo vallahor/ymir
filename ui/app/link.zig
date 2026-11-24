@@ -328,7 +328,8 @@ fn perform_intent(
         .queue_action => |action| try queue_link.act(app, client, arena, action),
         .interrupt => try interrupt(app, client, arena),
         .respond => |answer| try respond(app, client, arena, answer),
-        .remove_skill => |index| try remove_skill(app, client, arena, index),
+        .remove_skill => |index| try set_skill(app, client, arena, index, false),
+        .inject_skill => |index| try set_skill(app, client, arena, index, true),
         .load_diff => try load_diff(app, client, arena),
         .trust => try trust(app, client, arena),
         .palette_load => if (app.current() == null)
@@ -526,15 +527,20 @@ fn respond(app: *App, client: *Client, arena: Allocator, answer: card_file.Answe
     };
 }
 
-/// `skills/set` off for the loaded skill at this palette entry, then the lists again: the
-/// popup shows it as available. A refusal shows its reason.
-fn remove_skill(app: *App, client: *Client, arena: Allocator, index: u32) Error!void {
+/// Change the skill in the session and reload the two lists. A refusal shows its reason.
+fn set_skill(
+    app: *App,
+    client: *Client,
+    arena: Allocator,
+    index: u32,
+    on: bool,
+) Error!void {
     const session = try arena.dupe(u8, app.current() orelse return);
     const entries = app.palette.entries.items;
     if (index >= entries.len or entries[index].kind != .skill) return;
     const label = app.palette.text(entries[index].name);
     const name = try arena.dupe(u8, @import("skills_menu.zig").skill_name(label));
-    const params: wire.SkillsSetParams = .{ .session = session, .name = name, .on = false };
+    const params: wire.SkillsSetParams = .{ .session = session, .name = name, .on = on };
     _ = client.call(arena, .@"skills/set", params) catch |err| switch (err) {
         error.Remote => return app.composer.refused(&client.last_error),
         else => |other| return other,
