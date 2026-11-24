@@ -182,9 +182,10 @@ pub fn read_log(
     var statement = try db.prepare(if (has_bypass) LOG_POLICY ++ LOG_BYPASS ++
         LOG_ORDER else LOG_POLICY ++ LOG_ORDER);
     defer statement.finalize();
-    try statement.bind_int(1, limit);
+    const count = if (limit == 0) READ_LIMIT_DEFAULT else limit;
+    try statement.bind_int(1, count);
     var rows: std.ArrayList(LogRow) = .empty;
-    while (rows.items.len < limit and try statement.step()) {
+    while (rows.items.len < count and try statement.step()) {
         const bypass = statement.column_int(0) == 1;
         const decision: LogDecision = if (bypass)
             .user_bypass
@@ -395,11 +396,19 @@ test "policy log: a new session file has the table; reads are newest first with 
     try testing.expectEqual(2, newest.len);
     try testing.expectEqualStrings("c3", newest[0].call_id);
     try testing.expectEqualStrings("c2", newest[1].call_id);
-    try testing.expectEqual(0, (try read_log(arena, db, 0)).len);
+    try testing.expectEqual(3, (try read_log(arena, db, 0)).len);
     try db.exec("UPDATE policy_event SET at=2 WHERE call_id='c1'");
     try testing.expectEqualStrings("c1", (try read_log(arena, db, 1))[0].call_id);
-    // A read that names no limit gets the default.
-    try testing.expectEqual(3, (try read_log(arena, db, READ_LIMIT_DEFAULT)).len);
+    for (0..READ_LIMIT_DEFAULT) |_| {
+        _ = try write(db, .{
+            .at_ms = 1,
+            .call_id = "more",
+            .tool = "bash",
+            .action = "exec x",
+            .decision = .deny,
+        });
+    }
+    try testing.expectEqual(READ_LIMIT_DEFAULT, (try read_log(arena, db, 0)).len);
 }
 
 test "redact keeps plain text" {
