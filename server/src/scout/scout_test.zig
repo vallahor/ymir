@@ -46,7 +46,8 @@ const MemoryTree = struct {
         context: *anyopaque,
         arena: Allocator,
         path: []const u8,
-    ) Allocator.Error![]const tree_module.Entry {
+        entries_max: u32,
+    ) Allocator.Error!tree_module.Listing {
         const memory: *MemoryTree = @ptrCast(@alignCast(context));
         var out: std.ArrayList(tree_module.Entry) = .empty;
         for (memory.files) |f| {
@@ -56,9 +57,13 @@ const MemoryTree = struct {
             const entry_kind: tree_module.Kind = if (cut == null) .file else .directory;
             var seen = false;
             for (out.items) |e| seen = seen or std.mem.eql(u8, e.name, name);
-            if (!seen) try out.append(arena, .{ .name = name, .kind = entry_kind });
+            if (seen or name.len == 0 or name[0] == '.') continue;
+            if (out.items.len == entries_max) {
+                return .{ .entries = out.items, .examined = entries_max, .cut = true };
+            }
+            try out.append(arena, .{ .name = name, .kind = entry_kind });
         }
-        return out.items;
+        return .{ .entries = out.items, .examined = @intCast(out.items.len) };
     }
 
     fn read(

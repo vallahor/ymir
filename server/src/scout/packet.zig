@@ -303,13 +303,15 @@ pub const PathAliases = struct {
         native_path: []const u8,
     ) Allocator.Error![]const u8 {
         if (aliases.roots.len == 0 or native_path.len == 0) return native_path;
-        const full = if (std.fs.path.isAbsolute(native_path))
+        const absolute = if (std.fs.path.isAbsolute(native_path))
             native_path
         else
             try tree_module.canonical(arena, aliases.checkout, native_path);
+        const full = try tree_module.slash_path(arena, absolute);
         for (aliases.roots) |root| {
-            const relative = LibraryRoots.relative(root.path, full) orelse continue;
-            return arena.print("{s}:{s}", .{ root.name, relative });
+            const prefix = try tree_module.slash_path(arena, root.path);
+            const tail = tree_module.relative(prefix, full) orelse continue;
+            return arena.print("{s}:{s}", .{ root.name, tail });
         }
         return native_path;
     }

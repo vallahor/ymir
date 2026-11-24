@@ -1172,7 +1172,7 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
     try testing.expect(std.mem.find(u8, listing.text, "unavailable: reads ~/.ssh") != null);
 }
 
-test "session catalog: rooted Scout recall checks the receiver's current read policy" {
+test "session catalog: rooted Scout handles use the receiver's current read policy" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1228,7 +1228,7 @@ test "session catalog: rooted Scout recall checks the receiver's current read po
     const initial = try receiver.call(arena,
         \\{"path":"public:","view":"full",
         \\ "queries":[{"id":"body","op":"body","symbol":"library_value"}]}
-    , false);
+    , true);
     try testing.expect(!initial.failed);
     try testing.expect(std.mem.startsWith(u8, initial.text, "Evidence s1-ab (public:)"));
     try testing.expect(std.mem.find(u8, initial.text, old_source) != null);
@@ -1247,6 +1247,47 @@ test "session catalog: rooted Scout recall checks the receiver's current read po
     try testing.expect(std.mem.endsWith(u8, recalled.text, rows));
     try testing.expect(std.mem.find(u8, recalled.text, library) == null);
 
+    const details = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        initial.details_json,
+        .{},
+    );
+    const retention = details.object.get("retention").?.object;
+    const handle = retention.get("result_id").?.string;
+    const target = retention.get("targets").?.array.items[0].object.get("id").?.string;
+    const native_expand = try std.json.Stringify.valueAlloc(arena, .{
+        .path = library,
+        .view = "full",
+        .expand = .{ .result_id = handle, .targets = .{target}, .op = "body" },
+    }, .{});
+    const expanded = try receiver.call(arena, native_expand, false);
+    try testing.expect(!expanded.failed);
+    try testing.expect(std.mem.find(u8, expanded.text, old_source) != null);
+
+    const save = try std.json.Stringify.valueAlloc(arena, .{
+        .path = "public:nested/private.zig",
+        .run = .{"body"},
+        .queries = .{.{ .id = "body", .op = "body", .symbol = "library_value" }},
+    }, .{});
+    const saved = try receiver.call(arena, save, true);
+    try testing.expect(!saved.failed);
+    const registry = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        saved.details_json,
+        .{},
+    );
+    const id = registry.object.get("investigation").?.object.get("id").?.string;
+    const native_file = try tmp.dir.realPathFileAlloc(io, relative_file, arena);
+    const native_listing = try std.json.Stringify.valueAlloc(arena, .{
+        .path = native_file,
+        .investigation_id = id,
+        .run = [0][]const u8{},
+    }, .{});
+    const listed = try receiver.call(arena, native_listing, false);
+    try testing.expect(!listed.failed);
+
     try tmp.dir.writeFile(io, .{ .sub_path = relative_file, .data = "// changed\n" });
     const stale = try receiver.call(arena, recall_args, false);
     try testing.expect(!stale.failed);
@@ -1260,6 +1301,16 @@ test "session catalog: rooted Scout recall checks the receiver's current read po
         \\{"rules":[{"deny":"file.read ~/lib/nested/private.zig"}]}
     }, policy_roots), false);
     try testing.expect(try gate.allows_read(arena, library));
+    try testing.expectEqualStrings("", try gate.scout_read_refusal(arena, native_file));
+    const blocked_expansion = try receiver.call(arena, native_expand, false);
+    try testing.expect(blocked_expansion.failed);
+    try testing.expectEqualStrings(
+        "retained target blocked; rerun discovery",
+        blocked_expansion.text,
+    );
+    const blocked_listing = try receiver.call(arena, native_listing, false);
+    try testing.expect(blocked_listing.failed);
+    try testing.expectEqualStrings("investigation listing blocked", blocked_listing.text);
     const refused = try receiver.call(arena, recall_args, false);
     try testing.expect(refused.failed);
     try testing.expectEqualStrings(
@@ -1268,6 +1319,164 @@ test "session catalog: rooted Scout recall checks the receiver's current read po
     );
     try testing.expect(std.mem.find(u8, refused.text, old_source) == null);
     try testing.expect(std.mem.find(u8, refused.text, library) == null);
+}
+
+const RootedScoutReceiver = struct {
+    roots: @import("../harness/library_roots.zig"),
+    disk: DiskTree,
+    lines: @import("../scout/line_finder.zig").LineFinder = .{},
+
+    fn init(
+        fixture: *RootedScoutReceiver,
+        arena: Allocator,
+        dir: Io.Dir,
+        config: []const u8,
+    ) !void {
+        const io = testing.io;
+        try dir.createDirPath(io, "repo/.ymir");
+        try dir.writeFile(io, .{ .sub_path = "repo/.ymir/roots.json", .data = config });
+        const checkout = try dir.realPathFileAlloc(io, "repo", arena);
+        const root = try dir.openDir(io, "repo", .{});
+        fixture.* = .{
+            .disk = .{ .io = io, .root = root },
+            .roots = .init(testing.allocator, .{ .io = io, .cwd = checkout }),
+        };
+    }
+
+    fn deinit(fixture: *RootedScoutReceiver) void {
+        fixture.disk.root.close(testing.io);
+        fixture.roots.deinit();
+        fixture.* = undefined;
+    }
+
+    fn scout(fixture: *RootedScoutReceiver) scout_tool.Scout {
+        var tree = fixture.disk.tree();
+        tree.checkout = fixture.roots.options.cwd;
+        return .{
+            .io = testing.io,
+            .tree = tree,
+            .finder = fixture.lines.finder(),
+            .store = null,
+            .session = "receiver",
+            .library_roots = &fixture.roots,
+        };
+    }
+};
+
+const ReplaceScoutRoot = struct {
+    dir: Io.Dir,
+    swapped: bool = false,
+
+    fn check(context: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+        const state: *ReplaceScoutRoot = @ptrCast(@alignCast(context));
+        if (state.swapped) return "";
+        const io = testing.io;
+        state.dir.rename("lib", state.dir, "old", io) catch return "cannot move root";
+        state.dir.rename("other", state.dir, "lib", io) catch return "cannot replace root";
+        state.swapped = true;
+        return "";
+    }
+};
+
+const SCOUT_ROOT_REQUEST = "{\"path\":\"public:\",\"view\":\"full\"," ++
+    "\"queries\":[{\"id\":\"body\",\"op\":\"body\",\"symbol\":\"library_value\"}]}";
+
+fn put_scout_root(dir: Io.Dir, name: []const u8, source: []const u8) !void {
+    const io = testing.io;
+    try dir.createDirPath(io, name);
+    const child = try dir.openDir(io, name, .{});
+    defer child.close(io);
+    try child.writeFile(io, .{ .sub_path = "value.zig", .data = source });
+}
+
+test "session catalog: rooted Scout reads the pinned root after replacement" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try put_scout_root(tmp.dir, "lib", "fn library_value() u32 { return 912; }\n");
+    try put_scout_root(tmp.dir, "other", "fn library_value() u32 { return 923; }\n");
+    var fixture: RootedScoutReceiver = undefined;
+    try fixture.init(arena, tmp.dir, "{\"roots\":{\"public\":\"../lib\"}}");
+    defer fixture.deinit();
+    var move: ReplaceScoutRoot = .{ .dir = tmp.dir };
+    fixture.roots.scope = .{ .context = &move, .check = ReplaceScoutRoot.check };
+    var receiver = fixture.scout();
+    const answer = try receiver.call(arena, SCOUT_ROOT_REQUEST, false);
+    try testing.expect(move.swapped);
+    try testing.expect(!answer.failed);
+    try testing.expect(std.mem.find(u8, answer.text, "return 912;") != null);
+    try testing.expect(std.mem.find(u8, answer.text, "return 923;") == null);
+}
+
+test "session catalog: rooted Scout will not traverse a Windows junction" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try put_scout_root(tmp.dir, "lib", "fn library_value() u32 { return 912; }\n");
+    try put_scout_root(tmp.dir, "other", "fn library_value() u32 { return 923; }\n");
+    const io = testing.io;
+    const made = try std.process.run(arena, io, .{
+        .argv = &.{ "cmd.exe", "/d", "/c", "mklink", "/J", "lib\\junction", "other" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } },
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, made.term);
+    // Delete the junction itself before fixture cleanup walks the tree.
+    defer tmp.dir.deleteDir(io, "lib/junction") catch |err| {
+        std.log.warn("Scout junction fixture cleanup: {t}", .{err});
+    };
+    var fixture: RootedScoutReceiver = undefined;
+    try fixture.init(arena, tmp.dir, "{\"roots\":{\"public\":\"../lib\"}}");
+    defer fixture.deinit();
+    var receiver = fixture.scout();
+    var context: u8 = 0;
+    receiver.read_scope = .{ .context = &context, .check = struct {
+        fn allow(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error![]const u8 {
+            return "";
+        }
+    }.allow };
+    const walked = try receiver.call(arena, SCOUT_ROOT_REQUEST, false);
+    try testing.expect(!walked.failed);
+    try testing.expect(std.mem.find(u8, walked.text, "return 912;") != null);
+    try testing.expect(std.mem.find(u8, walked.text, "return 923;") == null);
+    const args = "{\"path\":\"public:junction/value.zig\",\"view\":\"full\"," ++
+        "\"queries\":[{\"id\":\"body\",\"op\":\"body\",\"symbol\":\"library_value\"}]}";
+    const direct = try receiver.call(arena, args, false);
+    try testing.expect(std.mem.find(u8, direct.text, "return 923;") == null);
+}
+
+test "session catalog: rooted Scout reports root diagnostics on query failure once" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture: RootedScoutReceiver = undefined;
+    try put_scout_root(tmp.dir, "lib", "fn library_value() u32 { return 912; }\n");
+    try fixture.init(
+        arena,
+        tmp.dir,
+        "{\"roots\":{\"public\":\"../lib\",\"xx\":{\"sub\":1}}}",
+    );
+    defer fixture.deinit();
+    var receiver = fixture.scout();
+    const invalid = "{\"path\":\"public:\",\"queries\":[]}";
+    const failed = try receiver.call(arena, invalid, false);
+    try testing.expect(failed.failed);
+    const diagnostic = "roots file problem: .ymir/roots.json: field roots.xx.sub";
+    try testing.expect(std.mem.find(u8, failed.text, diagnostic) != null);
+    try testing.expect(std.mem.find(u8, failed.text, "queries must contain") != null);
+    const repeated = try receiver.call(arena, invalid, false);
+    try testing.expect(repeated.failed);
+    try testing.expect(std.mem.find(u8, repeated.text, diagnostic) == null);
 }
 
 /// A catalog of MCP-named tools that answer with their name and arguments.

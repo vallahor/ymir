@@ -19,6 +19,7 @@ pub const Context = struct {
     semantic: ?query.Semantic,
     store: ?*Store,
     session: []const u8,
+    library_roots: []const @import("../harness/library_roots.zig").Root,
 
     fn now(context: *const Context) i64 {
         return std.Io.Timestamp.now(context.io, .awake).toMilliseconds();
@@ -310,11 +311,19 @@ fn save_registry(context: *const Context, arena: Allocator, id: []const u8, enco
         _ = (try store.put(arena, .{
             .session = context.session,
             .investigation = .{ .id = handle, .recipe_json = encoded },
+            .library_rooted = context.library_roots.len > 0,
+            .library_roots = context.library_roots,
         }, context.now())) orelse return .{ "", "investigation evicted; resubmit queries" };
         return .{ handle, "" };
     }
     const store = context.store orelse return .{ "", "query retention unavailable" };
-    if (store.update_recipe(context.session, id, encoded, context.now())) return .{ id, "" };
+    if (try store.update_recipe(
+        context.session,
+        id,
+        encoded,
+        context.library_roots,
+        context.now(),
+    )) return .{ id, "" };
     return .{ "", "investigation expired; resubmit queries" };
 }
 
