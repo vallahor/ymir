@@ -4,6 +4,7 @@ const context = @import("context.zig");
 const command = @import("command.zig");
 const element = @import("element.zig");
 const component = @import("component.zig");
+const buttons = @import("buttons.zig");
 const progress = @import("progress.zig");
 const badge = @import("badge.zig");
 const image = @import("image.zig");
@@ -83,6 +84,7 @@ pub fn attachment(
         .accessible_label = name,
         .semantic = if (options.openable) .button else .group,
         .width = options.width,
+        .align_x = if (compact_card(options)) .center else .start,
         .direction = .column,
         .gap = .sm,
         .padding = if (options.variant == .card) .md else .sm,
@@ -127,6 +129,10 @@ fn media_card(options: AttachmentOptions) bool {
     return options.preview != null or options.kind == .image;
 }
 
+fn compact_card(options: AttachmentOptions) bool {
+    return options.width == .fit and (failed_card(options) or media_card(options));
+}
+
 fn header(
     ctx: *context.Context,
     name: []const u8,
@@ -134,7 +140,7 @@ fn header(
     id: @import("id.zig").Id,
 ) context.Error!Result {
     _ = try element.box_begin(ctx, @src(), .{
-        .width = .grow,
+        .width = if (compact_card(options)) .fit else .grow,
         .gap = .sm,
         .align_y = if (upload_rows(options) or failed_card(options)) .center else .start,
     });
@@ -149,19 +155,30 @@ fn header(
             .tab_index = options.tab_index,
         });
     }
-    if (options.removable) {
-        result.removed = try component.icon_button(ctx, @src(), .close, .{
+    if (options.removable) result.removed = try remove_action(ctx, options);
+    return result;
+}
+
+fn remove_action(ctx: *context.Context, options: AttachmentOptions) context.Error!bool {
+    if (compact_card(options)) {
+        return buttons.icon_only(ctx, @src(), .close, .{
             .tag = "attachment_remove",
             .accessible_label = "Remove attachment",
-            .align_x = if (upload_rows(options) or media_card(options) or failed_card(options))
-                .end
-            else
-                .center,
+            .size = .compact,
             .disabled = options.disabled,
             .tab_index = options.tab_index,
         });
     }
-    return result;
+    return component.icon_button(ctx, @src(), .close, .{
+        .tag = "attachment_remove",
+        .accessible_label = "Remove attachment",
+        .align_x = if (upload_rows(options) or media_card(options) or failed_card(options))
+            .end
+        else
+            .center,
+        .disabled = options.disabled,
+        .tab_index = options.tab_index,
+    });
 }
 
 fn media_and_details(
@@ -171,7 +188,7 @@ fn media_and_details(
     id: @import("id.zig").Id,
 ) context.Error!void {
     _ = try element.box_begin(ctx, @src(), .{
-        .width = .grow,
+        .width = if (compact_card(options)) .fit else .grow,
         .direction = options.axis,
         .align_y = .center,
         .gap = .sm,
@@ -279,7 +296,7 @@ fn details(
     color: command.ColorToken,
     id: @import("id.zig").Id,
 ) context.Error!void {
-    const centered = failed_card(options) and !media_card(options);
+    const centered = failed_card(options) and !media_card(options) and !compact_card(options);
     _ = try element.box_begin(ctx, @src(), .{
         .width = if (centered) .grow else .fit,
         .align_x = if (centered) .center else .start,
