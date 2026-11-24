@@ -996,6 +996,61 @@ test "scout tool: investigation refuses invalid controls, updates and bounds" {
     try expect_refusal(&fixture.scout, arena, try registry_args(arena, handle, "\"run\":[\"body\"],\"json\":true"), "investigation output bound; narrow query limits");
 }
 
+test "scout tool: text and query spell a literal search; a refused alias or from names its fix" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files: []const File = &.{
+        .{ .path = "src/a.zig", .data = "const alias_mark = 1;\n" },
+        .{ .path = "other/b.zig", .data = "const alias_mark = 2;\n" },
+    };
+    const requests = [_][]const u8{
+        \\{"path":"src","queries":[{"id":"h","op":"occurrences","query":"alias_mark"}]}
+        ,
+        \\{"path":"src","queries":[{"id":"h","op":"text","pattern":"alias_mark"}]}
+        ,
+        \\{"path":"src","queries":[{"id":"h","op":"grep","query":"alias_mark",
+        ++
+            \\"pattern":"alias_mark"}]}
+        ,
+    };
+    const first = try run(arena, files, requests[0], .{});
+    try expect_text("h (occurrences): ok; 1 hit in 1 file\n" ++
+        "  \"src/a.zig\"[1]{line,enclosing,text:raw}:\n" ++
+        "    1,alias_mark,const alias_mark = 1;\n", first.text);
+    for (requests[1..]) |request| {
+        try expect_text(first.text, (try run(arena, files, request, .{})).text);
+    }
+    var fixture: Fixture = undefined;
+    fixture.init(files);
+    defer fixture.deinit();
+    const literal = "{\"id\":\"hits\",\"op\":\"occurrences\",\"pattern\":\"literal\"}";
+    const head = "{\"path\":\"src\",\"queries\":[";
+    try check_refusals(&fixture, arena, &.{
+        .{
+            .request = head ++ "{\"id\":\"s\",\"op\":\"symbols\",\"query\":\"x\"}]}",
+            .text = "query is only supported for search/occurrences; use " ++ literal,
+        },
+        .{
+            .request = head ++ "{\"id\":\"s\",\"op\":\"nope\",\"text\":\"x\"}]}",
+            .text = "text is only supported for search/occurrences; use " ++ literal,
+        },
+        .{
+            .request = head ++ "{\"id\":\"h\",\"op\":\"occurrences\",\"query\":\"a\"," ++
+                "\"pattern\":\"b\"}]}",
+            .text = "conflicting pattern, text or query; keep one literal selector, e.g. " ++
+                literal,
+        },
+        .{
+            .request = head ++ "{\"id\":\"b\",\"op\":\"body\",\"from\":\"s\"}]}",
+            .text = "from=\"s\" names no earlier query in this call: from takes the id of a " ++
+                "query " ++
+                "listed before it in the same queries; for an earlier result use " ++
+                "expand={result_id=...,targets={...},op=\"body\"} or repeat its query in this call",
+        },
+    });
+}
+
 test "scout tool: expansion validates controls before source reads" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
