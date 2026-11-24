@@ -774,8 +774,10 @@ pub fn write(
     args: Args,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    const path = args.string("path") orelse return fail(arena, "write needs path", .{});
-    const content = args.string("content") orelse return fail(arena, "write needs content", .{});
+    if (try write_edit_problem(arena, args, .write)) |problem|
+        return fail(arena, "invalid write arguments: {s}", .{problem});
+    const path = args.string("path").?;
+    const content = args.string("content").?;
     if (content.len > FILE_BYTES_MAX)
         return fail(arena, "content is larger than {d} MiB", .{FILE_BYTES_MAX >> 20});
     const full = try resolve(arena, context, path);
@@ -807,6 +809,51 @@ pub fn write(
     return .{ .text = text, .details_json = details };
 }
 
+const WriteEdit = enum { write, edit };
+
+/// The first problem of a write's or an edit's arguments, found before any path or file is
+/// used; null when they are valid. Unknown keys pass, and `edits` wins over the single fields.
+fn write_edit_problem(
+    arena: std.mem.Allocator,
+    args: Args,
+    tool: WriteEdit,
+) error{OutOfMemory}!?[]const u8 {
+    const object = args.object orelse return "arguments must be an object";
+    const path = args.string("path") orelse return "path must be a string";
+    // OS paths are C strings; content and replacement strings stay byte data.
+    if (std.mem.findScalar(u8, path, 0) != null) return "path must not contain NUL bytes";
+    const keys = [_][]const u8{ "oldText", "newText" };
+    switch (tool) {
+        .write => {
+            if (args.string("content") == null) return "content must be a string";
+            return null;
+        },
+        .edit => {},
+    }
+    const edits = object.get("edits") orelse {
+        for (keys) |key| {
+            if (args.string(key) == null) return try arena.print("{s} must be a string", .{key});
+        }
+        return null;
+    };
+    const items = switch (edits) {
+        .array => |array| array.items,
+        else => return "edits must be an array",
+    };
+    if (items.len == 0) return "no edits";
+    for (items, 1..) |item, number| {
+        const one: Args = switch (item) {
+            .object => |item_object| .{ .object = item_object },
+            else => return try arena.print("edit {d} must be an object", .{number}),
+        };
+        for (keys) |key| {
+            if (one.string(key) == null)
+                return try arena.print("edit {d}: {s} must be a string", .{ number, key });
+        }
+    }
+    return null;
+}
+
 /// One replacement; `near`: the line of the wanted match when oldText repeats (0: none).
 const Replacement = struct { old: []const u8, new: []const u8, near: u64 };
 
@@ -835,40 +882,29 @@ fn edit_batch(
     args: Args,
     structured: bool,
 ) error{OutOfMemory}!Result {
-    const path = args.string("path") orelse return fail(arena, "edit needs path", .{});
+    if (try write_edit_problem(arena, args, .edit)) |problem|
+        return fail(arena, "invalid edit arguments: {s}", .{problem});
+    const path = args.string("path").?;
     var replacements: std.ArrayList(Replacement) = .empty;
     if (args.get("edits")) |edits| {
-        const items = switch (edits) {
-            .array => |array| array.items,
-            else => return fail(arena, "edits must be a list of {{oldText, newText}}", .{}),
-        };
+        const items = edits.array.items;
         if (items.len > EDITS_MAX)
             return fail(arena, "at most {d} edits in one call", .{EDITS_MAX});
-        for (items, 1..) |item, number| {
-            const object = switch (item) {
-                .object => |object| object,
-                else => return fail(arena, "edit {d}: needs oldText and newText", .{number}),
-            };
-            const one: Args = .{ .object = object };
-            const old = one.string("oldText") orelse return fail(
-                arena,
-                "edit {d}: needs oldText",
-                .{number},
-            );
-            const new = one.string("newText") orelse return fail(
-                arena,
-                "edit {d}: needs newText",
-                .{number},
-            );
-            try replacements.append(arena, .{ .old = old, .new = new, .near = near_of(one) });
+        for (items) |item| {
+            const one: Args = .{ .object = item.object };
+            try replacements.append(arena, .{
+                .old = one.string("oldText").?,
+                .new = one.string("newText").?,
+                .near = near_of(one),
+            });
         }
+    } else {
+        try replacements.append(arena, .{
+            .old = args.string("oldText").?,
+            .new = args.string("newText").?,
+            .near = near_of(args),
+        });
     }
-    if (args.string("oldText")) |old| {
-        const new = args.string("newText") orelse return fail(arena, "edit needs newText", .{});
-        try replacements.append(arena, .{ .old = old, .new = new, .near = near_of(args) });
-    }
-    if (replacements.items.len == 0)
-        return fail(arena, "edit needs oldText and newText, or edits", .{});
     if (!context.outcome.contains(.near)) for (replacements.items) |*replacement| {
         replacement.near = 0;
     };
@@ -2522,6 +2558,172 @@ test "harness files: write makes folders, edit needs one match" {
     try testing.expectEqualStrings(
         "a = 2\nb = 3\n",
         try fixture.tmp.dir.readFile(testing.io, "d/e/f.txt", &buffer),
+    );
+}
+
+test "harness files: a bad write or edit argument changes no file; empty and NUL texts pass" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const dir = fixture.tmp.dir;
+    const original = "one two three";
+    const Case = struct { tool: *const Fixture.Tool, args: []const u8 };
+    const cases = [_]Case{
+        .{ .tool = write, .args = "null" },
+        .{ .tool = write, .args = "[]" },
+        .{ .tool = write, .args = "false" },
+        .{ .tool = write, .args = "42" },
+        .{ .tool = edit, .args = "[]" },
+        .{ .tool = edit, .args = "false" },
+        .{ .tool = edit, .args = "null" },
+        .{ .tool = write, .args =
+        \\{"path":"keep.txt\u0000other","content":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt\u0000other","oldText":"one","newText":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt\u0000other","edits":[{"oldText":"one","newText":"bad"}]}
+        },
+        .{ .tool = write, .args =
+        \\{"path":"keep.txt"}
+        },
+        .{ .tool = write, .args =
+        \\{"path":"keep.txt","content":null}
+        },
+        .{ .tool = write, .args =
+        \\{"path":"keep.txt","content":42}
+        },
+        .{ .tool = write, .args =
+        \\{"path":"keep.txt","content":false}
+        },
+        .{ .tool = write, .args =
+        \\{"path":null,"content":"bad"}
+        },
+        .{ .tool = write, .args =
+        \\{"path":42,"content":"bad"}
+        },
+        .{ .tool = write, .args =
+        \\{"path":false,"content":"bad"}
+        },
+        .{ .tool = write, .args =
+        \\{"path":"keep.txt","content":[]}
+        },
+        .{ .tool = write, .args =
+        \\{"path":"keep.txt","content":{}}
+        },
+        .{ .tool = write, .args =
+        \\{"content":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":"one"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":"one","newText":null}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":"one","newText":42}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":"one","newText":false}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":42,"newText":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","newText":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":null,"newText":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":false,"newText":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":false,"oldText":"one","newText":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":"one","newText":[]}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","oldText":"one","newText":{}}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","edits":null,"oldText":"one","newText":"bad"}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","edits":{}}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","edits":[]}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","edits":[{"oldText":"one","newText":"ONE"},null]}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","edits":[{"oldText":"one","newText":"ONE"},{"oldText":"two"}]}
+        },
+        .{ .tool = edit, .args =
+        \\{"path":"keep.txt","edits":[{"oldText":"one","newText":"ONE"},
+        \\{"oldText":"two","newText":false}]}
+        },
+    };
+    var buffer: [64]u8 = undefined;
+    for (cases) |case| {
+        try fixture.put("keep.txt", original);
+        const result = try case.tool(
+            fixture.arena_state.allocator(),
+            &fixture.context,
+            Args.parse(fixture.arena_state.allocator(), case.args),
+            false,
+        );
+        try testing.expect(result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "invalid") != null or
+            std.mem.find(u8, result.text, "no edits") != null);
+        try testing.expectEqualStrings(original, try dir.readFile(io, "keep.txt", &buffer));
+    }
+
+    // A bad write makes no target and no parent folder.
+    const absent = try fixture.call(write,
+        \\{"path":"newdir/absent.txt","content":false}
+    , false);
+    try testing.expectEqualStrings(
+        "invalid write arguments: content must be a string",
+        absent.text,
+    );
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(io, "newdir", .{}));
+    // A bad later item fails before the target is read.
+    const later = try fixture.call(edit,
+        \\{"path":"absent.txt","edits":[{"oldText":"one","newText":"ONE"},{"oldText":"two"}]}
+    , false);
+    try testing.expectEqualStrings("invalid edit arguments: edit 2: newText must be a string " ++
+        "Nothing from this call was written to the target file.", later.text);
+
+    // An empty text is a value; unknown keys pass and edits wins over the single fields.
+    const emptied = try fixture.call(edit,
+        \\{"path":"keep.txt","edits":[{"oldText":"one","newText":""}],"newText":null,"extra":true}
+    , false);
+    try testing.expect(!emptied.failed);
+    try testing.expectEqualStrings(" two three", try dir.readFile(io, "keep.txt", &buffer));
+    const cleared = try fixture.call(write,
+        \\{"path":"keep.txt","content":"","extra":true}
+    , false);
+    try testing.expect(!cleared.failed);
+    try testing.expectEqualStrings("", try fixture.tmp.dir.readFile(io, "keep.txt", &buffer));
+    // A NUL is byte data outside the path.
+    const nul = try fixture.call(write,
+        \\{"path":"keep.txt","content":"one\u0000two"}
+    , false);
+    try testing.expect(!nul.failed);
+    try testing.expectEqualStrings("one\x00two", try dir.readFile(io, "keep.txt", &buffer));
+    const nul_edit = try fixture.call(edit,
+        \\{"path":"keep.txt","oldText":"one\u0000two","newText":"three\u0000four"}
+    , false);
+    try testing.expect(!nul_edit.failed);
+    try testing.expectEqualStrings(
+        "three\x00four",
+        try fixture.tmp.dir.readFile(io, "keep.txt", &buffer),
     );
 }
 
