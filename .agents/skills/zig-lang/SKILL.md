@@ -62,6 +62,10 @@ Each line has its std citations, its use and its pitfall in std-patterns.md, by 
 - Iterate with a type check, not a full build: `zig build check` (watch: build-test.md section 1).
 - When the change is done: `zig build test --summary all`, then `zig fmt` on the changed files.
   Read the first `error:` and its `note:` lines.
+- For `std.c` and OS calls, read the definitions for each target and ABI. Type-check the
+  affected roots for each supported target: check symbol availability, types and sentinels.
+- Use the default thread stack unless you need a different size. Check the target libc minimum
+  and static TLS cost, then spawn and join a thread with that size on the target runtime.
 - Read the source, do not guess. A bug, a crash or an unclear behavior near a call into the
   std, a library or a dependency (`zig-pkg/`, the global cache, C headers and sources): read
   the code that the call reaches, then the whole module (its doc comments and its other
@@ -242,6 +246,12 @@ review commands are in performance-memory.md section 3.
 
 ### Tests
 
+- Reference every file with tests from a test root, directly or through a `test` block. Prove
+  reachability with a deliberate failure before the fix or a filtered run with the expected count.
+- Run each option-gated test set with its required build flags. Check the run summary for its
+  named tests or expected count; a compile step or a skipped suite is not a pass.
+- Return a named error when a fixture lookup fails, not `orelse unreachable` or `.?`. Run a
+  missing-key case and use `expectError` to check that it fails without a panic.
 - Use `std.testing.allocator` (fails on a leak or a double free) and `std.testing.io`.
 - `try std.testing.expectEqual(3, actual);`: expected first; a literal takes the type of `actual`.
 - Use `std.testing.expect*`, not `assert`: a release test run does not detect a failed `assert`.

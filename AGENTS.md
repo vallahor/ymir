@@ -40,10 +40,13 @@
   Debug is the default mode because it compiles fastest.
 - When a change is done: its tests once, `zig build test -Dfilter=NAME`.
 - Benchmarks and profiling only: `zig build -Doptimize=ReleaseFast`. A speed claim needs a ReleaseFast measurement.
-- Gate, once before a merge into main: `zig fmt --check --exclude zig-pkg . && zig build test && zig build conformance && zig build doc_check && zig build codemode_parity -Dparity_reference=<reference ymir-server>`.
-  The last step needs the built reference binary and its `fake_provider` next to it.
-  `zig-pkg/` holds the fetched packages (Ghostty and its dependencies): it is not our code, so `zig fmt` skips it.
-  Tests have zero leaks (`std.testing.allocator`).
+- Gate once before merging into main: `zig fmt --check --exclude zig-pkg .` (third-party packages).
+- Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
+- Also run `zig build conformance`, `zig build doc_check`, and the parity step below.
+- Hash both `a0301b53d` binaries; match the [pins](.ymir/local/runs/parity-run-recipe.md).
+- Run `zig build codemode_parity -Dparity_reference=BIN` with the recipe's adjacent `fake_provider`.
+- Give each archive gate lane private `.zig-cache`, `zig-out` and `TMPDIR` paths; compare paths.
+- In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
 
 ## Worktrees and the Zig cache
 
