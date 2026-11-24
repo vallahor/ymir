@@ -1155,3 +1155,58 @@ test "harness check: a full disk on a small RAM volume is a machine problem" {
         full.report,
     );
 }
+
+test "harness: a script's grep, find or ls past the cap ends with the cut marker" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    const arena = fixture.arena_state.allocator();
+    const folder = try std.fs.path.join(arena, &.{ fixture.root, "many" });
+    try Io.Dir.cwd().createDirPath(io, folder);
+    for (0..2100) |index| {
+        // Long names: find lists a folder's names on one line, so its text passes the bytes.
+        const name = try arena.print("f{d:0>4}-a-long-name-for-the-byte-cap.txt", .{index});
+        try Io.Dir.cwd().writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ folder, name }),
+            .data = "hit\n",
+        });
+    }
+    const stop = &fixture.no_stop;
+    const calls = [_]struct { kind: @import("catalog.zig").Kind, args: []const u8 }{
+        .{ .kind = .grep, .args = "{\"pattern\":\"hit\",\"path\":\"many\",\"limit\":5000}" },
+        .{ .kind = .find, .args = "{\"pattern\":\"many/*.txt\",\"limit\":5000}" },
+        .{ .kind = .ls, .args = "{\"path\":\"many\",\"limit\":5000}" },
+    };
+    const mark = "[ymir: output cut here; this text is incomplete: ";
+    for (calls) |call| {
+        const got = fixture.harness.run(arena, call.kind, call.args, false, stop, .script);
+        try testing.expect(!got.failed);
+        try testing.expect(std.mem.endsWith(u8, got.text, "; read that file, not this text]\n"));
+        const at = std.mem.find(u8, got.text, mark) orelse return error.TestUnexpectedResult;
+        try testing.expect(at > 0 and got.text[at - 1] == '\n');
+        try testing.expectEqual(1, std.mem.count(u8, got.text, mark));
+        try testing.expect(std.mem.find(u8, got.text[at..], " bytes, lines 1–") != null);
+        // The spill file holds the whole text; the kept head is its start.
+        const from = (std.mem.find(u8, got.text[at..], "whole output: ") orelse
+            return error.TestUnexpectedResult) + at + "whole output: ".len;
+        const to = std.mem.find(u8, got.text[from..], "; read that file") orelse
+            return error.TestUnexpectedResult;
+        const whole = try Io.Dir.cwd().readFileAlloc(
+            io,
+            got.text[from..][0..to],
+            arena,
+            .limited(1 << 20),
+        );
+        try testing.expect(whole.len > at);
+        // A head cut inside a line gets a line end of its own.
+        try testing.expect(std.mem.startsWith(u8, whole, got.text[0 .. at - 1]));
+        // A direct call is not cut here.
+        const direct = fixture.harness.run(arena, call.kind, call.args, false, stop, .direct);
+        try testing.expect(std.mem.find(u8, direct.text, mark) == null);
+    }
+    // A text within the cap stays whole.
+    const small_args = "{\"path\":\"many\",\"limit\":3}";
+    const small = fixture.harness.run(arena, .ls, small_args, false, stop, .script);
+    try testing.expect(std.mem.find(u8, small.text, mark) == null);
+}
