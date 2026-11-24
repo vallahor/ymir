@@ -1895,16 +1895,6 @@ test "app right pane: a row's buttons copy its path and toggle its section" {
     t.clock_ms += 2000;
     _ = try t.settle(ctx, &app);
     try testing.expectEqual(null, app.diff.copied);
-    // Open requests the file without changing the diff section's expansion.
-    try t.click_tag(ctx, "open_1");
-    _ = try t.settle(ctx, &app);
-    try testing.expect(app.diff.files[1].open);
-    try testing.expectEqual(.files, app.diff.surface);
-    try testing.expectEqual(.read_path, app.take_intent());
-    try testing.expectEqualStrings("ui/app/toasts.zig", app.files.wanted_path().?);
-    app.files.missing();
-    app.diff.surface = .diff;
-    _ = try t.settle(ctx, &app);
     // A click on the row closes its section; the toolbar then still collapses all.
     try t.click_tag(ctx, "file_1");
     _ = try t.settle(ctx, &app);
@@ -1915,6 +1905,14 @@ test "app right pane: a row's buttons copy its path and toggle its section" {
     try t.click_tag(ctx, "all");
     _ = try t.settle(ctx, &app);
     for (app.diff.files[0..app.diff.count]) |file| try testing.expect(file.open);
+
+    // Open requests the file without changing the diff section's expansion.
+    try t.click_tag(ctx, "open_1");
+    _ = try t.settle(ctx, &app);
+    try testing.expect(app.diff.files[1].open);
+    try testing.expectEqual(.files, app.diff.surface);
+    try testing.expectEqual(.read_path, app.take_intent());
+    try testing.expectEqualStrings("ui/app/toasts.zig", app.files.wanted_path().?);
 }
 
 test "app right pane: the toolbar toggles, the file tree and the tab's buttons" {
