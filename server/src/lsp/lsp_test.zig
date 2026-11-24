@@ -1597,6 +1597,54 @@ test "lsp check: a tie between servers adds no lsp line until server= keeps one"
         "sub/a.fk:2:3: warning: fake warning v1", text);
 }
 
+test "lsp scout: several installed servers give no server until lsp keeps one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const executable = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(executable, .{});
+    fixture.table = try languages.merge(arena, &.{try arena.print(
+        \\[{{"id":"zig","lsp":{{"id":"first","markers":["first.json"],"command":[{f},"serve"]}}}},
+        \\ {{"id":"zig-b","extensions":[".zig"],"lsp":{{"id":"second","command":[{f},"serve"]}}}}]
+    , .{ fake, fake })});
+    // A nearer marker would pick the first server for lsp; scout does not compare markers.
+    try fixture.write("ws/first.json", "{}");
+    var lsp_tool: tool_module.LspTool = .{ .client = &fixture.client, .table = &fixture.table };
+    var root = try Io.Dir.cwd().openDir(testing.io, fixture.workspace, .{ .iterate = true });
+    defer root.close(testing.io);
+    var disk: DiskTree = .{ .io = testing.io, .root = root };
+    var finder_state: TreeFinder = .{ .io = testing.io };
+    defer finder_state.deinit();
+    var scout: scout_tool.Scout = .{
+        .io = testing.io,
+        .tree = disk.tree(),
+        .finder = finder_state.finder(),
+        .store = null,
+        .session = "",
+        .semantic = lsp_tool.semantic(),
+    };
+    const request =
+        \\{"path":"z.zig","queries":[{"id":"r","op":"references","symbol":"alpha"}]}
+    ;
+    const refused = try scout.call(arena, request, false);
+    try expect_contains(refused.text, "  [LSP z.zig: unavailable; " ++
+        client_module.SCOUT_AMBIGUOUS ++ BOUNDS ++
+        "; read{path=\"z.zig\",outline=true}; retry lsp{action=\"symbols\"," ++
+        "path=\"z.zig\"} after checking Settings → Code checks]\n");
+    const kept = try fixture.ask(.{
+        .kind = .hover,
+        .path = "z.zig",
+        .line = 1,
+        .symbol = "alpha",
+        .server = "second",
+    });
+    try testing.expect(!kept.failed);
+    const confirmed = try scout.call(arena, request, false);
+    try testing.expect(std.mem.find(u8, confirmed.text, "[LSP ") == null);
+}
+
 /// The bounds after each LSP row detail of a scout references query.
 const BOUNDS = "; rejected targets 0; omitted returned targets 0; bounds: 2 seeds, 4 requests, " ++
     "8 targets/request, 4 edges; unqueried relations unknown";

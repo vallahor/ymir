@@ -137,6 +137,7 @@ pub const LspTool = struct {
             .line = line,
             .symbol = name,
             .within_ns = query.SEMANTIC_WAIT_NS,
+            .route = .scout,
         });
         if (answer.source == .server and !answer.failed) {
             if (answer.items.len == 0) return .{

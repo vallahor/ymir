@@ -140,7 +140,17 @@ pub const Request = struct {
     column: u32 = 0,
     /// Overall wait for this call; 0: no overall deadline.
     within_ns: u64 = 0,
+    /// Who asks; scout compares no root markers.
+    route: Route = .navigate,
 };
+
+/// Who asks the client. With several installed servers for a file and no kept choice,
+/// `navigate` takes the nearest root marker and `scout` gets no server.
+pub const Route = enum { navigate, scout };
+
+/// The scout answer for several installed servers and no kept choice.
+pub const SCOUT_AMBIGUOUS = "multiple installed language servers; scout did not probe root " ++
+    "markers; choose a server with explicit lsp navigation";
 
 /// One row: a place and its text.
 pub const Item = struct {
@@ -312,7 +322,7 @@ pub const Client = struct {
         const absolute = try client.resolve(arena, path) orelse return null;
         client.mutex.lockUncancelable(client.options.io);
         defer client.mutex.unlock(client.options.io);
-        return switch (try client.select_probe(arena, table, absolute, "")) {
+        return switch (try client.select_probe(arena, table, absolute, "", .navigate)) {
             .probe => |probe| probe.config.server,
             .refused, .missing => null,
         };
@@ -376,7 +386,9 @@ pub const Client = struct {
             else => return fail(arena, "lsp: cannot read {s}: {t}", .{ request.path, err }),
         };
         const path = if (absolute.len > 0) absolute else try client.infer_workspace_path(arena, table) orelse return no_workspace_server();
-        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+        const selection =
+            try client.select_probe(arena, table, path, request.server, request.route);
+        const probe = switch (selection) {
             .probe => |selected| selected,
             .refused => |answer| return answer,
             .missing => |absence| {
@@ -668,7 +680,9 @@ pub const Client = struct {
             try client.infer_workspace_path(arena, table) orelse return no_workspace_server()
         else
             absolute;
-        const probe = switch (try client.select_probe(arena, table, path, request.server)) {
+        const selection =
+            try client.select_probe(arena, table, path, request.server, request.route);
+        const probe = switch (selection) {
             .probe => |selected| selected,
             .refused => |answer| return answer,
             .missing => |absence| return client.unavailable(arena, table, request, path, null, absence),
@@ -736,15 +750,14 @@ pub const Client = struct {
         table: *const languages.Table,
         path: []const u8,
         want: []const u8,
+        route: Route,
     ) Allocator.Error!Selection {
         if (want.len > 0) return client.explicit_probe(arena, table, path, want);
         const workspace = client.options.workspace;
         const io = client.options.io;
         const extension = std.fs.path.extension(path);
         const preferred = client.preferences.get(extension) orelse "";
-        var best: ?Probe = null;
-        var nearest: usize = 0;
-        var tied: std.ArrayList([]const u8) = .empty;
+        var installed: std.ArrayList(Probe) = .empty;
         var absence: Absence = .{};
         for (try config_module.candidates(arena, table, path)) |candidate| {
             const config = candidate.config;
@@ -756,9 +769,37 @@ pub const Client = struct {
                 try absence.missing.append(arena, .{ .server = config.server, .detail = config.command[0] });
                 continue;
             };
+            try installed.append(
+                arena,
+                .{ .config = config, .program = program, .root = workspace },
+            );
+        }
+        for (installed.items) |*probe| {
+            if (!std.mem.eql(u8, probe.config.server, preferred)) continue;
+            probe.root = try root_of(arena, io, workspace, path, probe.config.markers);
+            return .{ .probe = probe.* };
+        }
+        if (installed.items.len > 1) switch (route) {
+            .navigate => {},
+            // A kept choice that is not installed here is still the choice.
+            .scout => {
+                if (preferred.len > 0) return client.explicit_probe(arena, table, path, preferred);
+                return .{ .refused = .{
+                    .text = SCOUT_AMBIGUOUS,
+                    .failed = true,
+                    .outcome = .unavailable,
+                    .reason = SCOUT_AMBIGUOUS,
+                } };
+            },
+        };
+        var best: ?Probe = null;
+        var nearest: usize = 0;
+        var tied: std.ArrayList([]const u8) = .empty;
+        for (installed.items) |installed_probe| {
+            var probe = installed_probe;
+            const config = probe.config;
             const marker = try marked_root(arena, io, workspace, path, config.markers);
-            const probe: Probe = .{ .config = config, .program = program, .root = marker orelse workspace };
-            if (std.mem.eql(u8, config.server, preferred)) return .{ .probe = probe };
+            probe.root = marker orelse workspace;
             // All roots are ancestors of the same path. No marker ranks below any marker.
             const marker_rank = if (marker) |dir| dir.len else 0;
             if (best == null or marker_rank > nearest) {
