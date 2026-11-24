@@ -23,6 +23,8 @@ const start_scout = @import("start_scout.zig");
 const git = @import("risk_review.zig").git;
 const query_module = @import("query.zig");
 const approval_module = @import("../policy/approval.zig");
+const age_text = @import("../agent/focus.zig").age_text;
+const clip_utf8 = @import("status_push.zig").clip_utf8;
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -1501,7 +1503,14 @@ fn dispatch_msg(coordinator: *Coordinator, arena: Allocator, args_json: []const 
             if (action != .string) return error.UnexpectedToken;
             const verb = std.meta.stringToEnum(Action, action.string) orelse
                 return error.InvalidEnumTag;
-            if (verb == .read and input.object.count() == 1) return coordinator.read_inbox(arena);
+            switch (verb) {
+                .read => if (input.object.count() == 1) return coordinator.read_inbox(arena),
+                .sent => return coordinator.sent(
+                    arena,
+                    try std.json.parseFromValueLeaky(SentArgs, arena, input, .{}),
+                ),
+                .send, .call, .reply, .progress, .forward => {},
+            }
             if (coordinator.control.msg_fn) |native| {
                 return native(coordinator.control.context, arena, args_json);
             }
@@ -1525,6 +1534,69 @@ fn read_inbox(coordinator: *Coordinator, arena: Allocator) CallError!Result {
         try mail.write_prompt(&text.writer);
     }
     return .{ .text = text.written() };
+}
+
+const SentArgs = struct { action: []const u8, id: i64 = 0 };
+/// msg sent shows this many of the caller's newest messages.
+const SENT_LIST = 20;
+/// The bytes of each text that msg sent shows.
+const SENT_PREVIEW = 60;
+
+/// msg sent: the caller's newest messages (or message `id`) with their delivery states.
+fn sent(coordinator: *Coordinator, arena: Allocator, args: SentArgs) CallError!Result {
+    const me = coordinator.caller.id;
+    const mails = if (args.id != 0) one: {
+        const mail = (try db_module.mail_get(coordinator.db, arena, args.id)) orelse
+            return coordinator.refuse(arena, "msg sent: no message #{d} of yours", .{args.id});
+        if (!std.mem.eql(u8, mail.sender, me))
+            return coordinator.refuse(arena, "msg sent: no message #{d} of yours", .{args.id});
+        break :one try arena.dupe(db_module.Mail, &.{mail});
+    } else try db_module.mail_sent(coordinator.db, arena, me, SENT_LIST);
+    if (mails.len == 0) return .{ .text = "You sent no messages." };
+    const now = coordinator.clock.wall_ms();
+    var text: std.Io.Writer.Allocating = .init(arena);
+    for (mails, 0..) |*mail, index| {
+        const kind = if (mail.call) "call" else if (mail.reply_to != 0) "reply" else "message";
+        try text.writer.print("{s}#{d} {s} to {s}, {s} ago: {s} · ", .{
+            if (index > 0) "\n" else "",
+            mail.id,
+            kind,
+            who_name(mail.recipient),
+            try age_text(arena, @divTrunc(now - mail.at, 1000)),
+            try mail_state_text(coordinator.db, arena, mail),
+        });
+        const line = mail.text[0 .. std.mem.findScalar(u8, mail.text, '\n') orelse mail.text.len];
+        if (line.len <= SENT_PREVIEW) {
+            try text.writer.writeAll(line);
+        } else {
+            try text.writer.print("{s}…", .{clip_utf8(line, SENT_PREVIEW)});
+        }
+    }
+    return .{ .text = text.written() };
+}
+
+/// The delivery state of a sent message as one phrase: "queued", "delivered 40 s after
+/// sending", "answered (#7)", "undeliverable: yw_1 ended (done)".
+fn mail_state_text(
+    db: db_module.Db,
+    arena: Allocator,
+    mail: *const db_module.Mail,
+) CallError![]const u8 {
+    if (mail.failed.len > 0) return arena.print("undeliverable: {s}", .{mail.failed});
+    if (mail.call) if (try db_module.answer_of(db, mail.id)) |answer| {
+        return arena.print("answered (#{d})", .{answer});
+    };
+    if (!mail.read) return "queued";
+    if (mail.delivered_ms <= 0) return "delivered";
+    const seconds = @divTrunc(@max(mail.delivered_ms - mail.at, 0), 1000);
+    if (seconds < 60) return arena.print("delivered {d} s after sending", .{seconds});
+    if (seconds < 3600) {
+        return arena.print("delivered {d} min after sending", .{@divTrunc(seconds, 60)});
+    }
+    return arena.print("delivered {d} h {d} min after sending", .{
+        @divTrunc(seconds, 3600),
+        @mod(@divTrunc(seconds, 60), 60),
+    });
 }
 
 fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Result {
@@ -1585,44 +1657,205 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
         ) };
     }
     const now = coordinator.clock.wall_ms();
-    const mail: db_module.Mail = .{
-        .sender = coordinator.caller.id,
-        .recipient = to,
-        .text = args.text,
-        .call = args.call,
-        .reply_to = args.reply,
-        .urgent = args.urgent,
-    };
-    // An oracle answers only the calls it handles: a newer oracle owns them.
-    const id = if (coordinator.caller.role == .oracle and args.reply != 0)
-        (try db_module.oracle_reply(coordinator.db, mail, coordinator.caller.session, now)) orelse
-            return coordinator.refuse(arena, "msg reply: routed to another handler", .{})
-    else
-        try db_module.mail_send(coordinator.db, mail, now);
-    if (coordinator.ring) |ring| ring(to);
-    // An oracle answers for main: main hears what it answered.
-    if (coordinator.caller.role == .oracle) if (asked) |question| {
-        const notice = try arena.print(
-            ORACLE_PREFIX ++ "While you were busy, your oracle answered #{d} from {s}.\nQ: " ++
-                "{s}\nA: {s}",
-            .{ args.reply, question.sender, question.text, args.text },
-        );
-        _ = try db_module.mail_send(coordinator.db, .{
-            .sender = db_module.SENDER_YMIR,
-            .recipient = coordinator.caller.id,
-            .text = notice,
+    if (args.reply != 0) {
+        const mail: db_module.Mail = .{
+            .sender = coordinator.caller.id,
+            .recipient = to,
+            .text = args.text,
+            .reply_to = args.reply,
+            .urgent = args.urgent,
+        };
+        // An oracle answers only the calls it handles: a newer oracle owns them.
+        if (coordinator.caller.role == .oracle) {
+            const session = coordinator.caller.session;
+            _ = (try db_module.oracle_reply(coordinator.db, mail, session, now)) orelse
+                return coordinator.refuse(arena, "msg reply: routed to another handler", .{});
+        } else {
+            _ = try db_module.mail_send(coordinator.db, mail, now);
+        }
+        if (coordinator.ring) |ring| ring(to);
+        // An oracle answers for main: main hears what it answered.
+        if (coordinator.caller.role == .oracle) if (asked) |question| {
+            const notice = try arena.print(
+                ORACLE_PREFIX ++ "While you were busy, your oracle answered #{d} from {s}.\nQ: " ++
+                    "{s}\nA: {s}",
+                .{ args.reply, question.sender, question.text, args.text },
+            );
+            _ = try db_module.mail_send(coordinator.db, .{
+                .sender = db_module.SENDER_YMIR,
+                .recipient = coordinator.caller.id,
+                .text = notice,
+            }, now);
+            if (coordinator.ring) |ring| ring(coordinator.caller.id);
+        };
+        return text_result(arena, try arena.print("Answered #{d} (to {s}).", .{ args.reply, to }));
+    }
+    const action = if (args.call) "call" else "send";
+    const recipients = try msg_recipients(coordinator.db, arena, coordinator.caller, to);
+    if (recipients.len == 0 or (args.call and recipients.len > 1)) return coordinator.refuse(
+        arena,
+        "msg: nobody to {s} as {f} (\"supervisor\", parent(), a live worker's id or name, " ++
+            "\"*\" or an array of these)",
+        .{ action, std.json.fmt(to, .{}) },
+    );
+    var lines: std.Io.Writer.Allocating = .init(arena);
+    var undeliverable: usize = 0;
+    // A call has one recipient: its id and where it is.
+    var id: i64 = 0;
+    var state: []const u8 = "";
+    for (recipients) |recipient| {
+        if (lines.written().len > 0) try lines.writer.writeByte('\n');
+        // An ended recipient: undeliverable at once, kept with the reason.
+        const dead = try dead_end(coordinator.db, arena, recipient);
+        id = try db_module.mail_send(coordinator.db, .{
+            .sender = coordinator.caller.id,
+            .recipient = recipient,
+            .text = args.text,
+            .call = args.call,
+            .urgent = args.urgent,
+            .read = dead.len > 0,
+            .failed = dead,
         }, now);
-        if (coordinator.ring) |ring| ring(coordinator.caller.id);
-    };
-    const kind: db_module.MailKind = if (args.reply != 0)
-        .reply
-    else if (args.call)
-        .call
-    else
-        .message;
+        if (dead.len > 0) {
+            undeliverable += 1;
+            try lines.writer.print(
+                "#{d} to {s}: undeliverable: {s}.",
+                .{ id, who_name(recipient), dead },
+            );
+            continue;
+        }
+        state = try recipient_wait(coordinator.db, arena, recipient);
+        try lines.writer.print("#{d} to {s}: {s}.", .{ id, who_name(recipient), state });
+        if (coordinator.ring) |ring| ring(recipient);
+        try coordinator.copy_to_supervisor(arena, recipient, id, args, now);
+    }
+    if (undeliverable == recipients.len) {
+        return coordinator.refuse(arena, "msg {s}: {s}", .{ action, lines.written() });
+    }
+    if (args.call) return text_result(arena, try arena.print(
+        "Call #{d} sent to {s} ({s}). Keep working: the answer comes as mail. Only if you " ++
+            "cannot go on without it: wait_mail{{call={d}}}.",
+        .{ id, who_name(recipients[0]), state, id },
+    ));
+    // "Sent to <names>:" comes first: the app reads the recipient from it.
+    var names: std.Io.Writer.Allocating = .init(arena);
+    for (recipients, 0..) |recipient, index| {
+        if (index > 0) try names.writer.writeAll(", ");
+        try names.writer.writeAll(who_name(recipient));
+    }
+    return text_result(arena, try arena.print(
+        "Sent to {s}:\n{s}\nymir_msg sent shows each state later.",
+        .{ names.written(), lines.written() },
+    ));
+}
+
+/// A msg result: its details are its text, as each helper's result table.
+fn text_result(arena: Allocator, text: []const u8) Allocator.Error!Result {
     return .{
-        .text = try arena.print("{t} {d} queued to {s}", .{ kind, id, to }),
-        .details_json = try arena.print("{{\"id\":{d},\"state\":\"queued\"}}", .{id}),
+        .text = text,
+        .details_json = try std.json.Stringify.valueAlloc(arena, .{ .text = text }, .{}),
+    };
+}
+
+/// Main writes to the worker of a supervisor: that supervisor gets a copy, so it is not
+/// surprised. The copy joins its next request and wakes no wait.
+fn copy_to_supervisor(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    recipient: []const u8,
+    id: i64,
+    args: MsgArgs,
+    now: i64,
+) CallError!void {
+    const me = coordinator.caller.id;
+    if (!std.mem.startsWith(u8, me, SESSION_PREFIX)) return;
+    if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return;
+    const supervisor = (try parent_of(coordinator.db, arena, recipient)) orelse return;
+    if (std.mem.eql(u8, supervisor, me)) return;
+    _ = try db_module.mail_send(coordinator.db, .{
+        .sender = db_module.SENDER_YMIR,
+        .recipient = supervisor,
+        .text = try arena.print(db_module.COPY_PREFIX ++ "main {s} your worker {s} (#{d}):\n{s}", .{
+            if (args.call) "asked" else "wrote to",
+            recipient,
+            id,
+            args.text,
+        }),
+    }, now);
+    if (coordinator.ring) |ring| ring(supervisor);
+}
+
+const SESSION_PREFIX = @import("actor.zig").SESSION_PREFIX;
+/// The msg recipient that names everyone in the caller's tree.
+pub const EVERYONE = "*";
+
+/// Who a msg goes to, read: "supervisor" for a session's address.
+fn who_name(to: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, to, SESSION_PREFIX)) "supervisor" else to;
+}
+
+/// The recipients of a msg to `to` (a resolved id or `*`): `*` is the caller's session and
+/// the live runs of its tree, but not the caller.
+pub fn msg_recipients(
+    db: db_module.Db,
+    arena: Allocator,
+    caller: Caller,
+    to: []const u8,
+) db_module.Error![]const []const u8 {
+    if (!std.mem.eql(u8, to, EVERYONE)) return arena.dupe([]const u8, &.{to});
+    var out: std.ArrayList([]const u8) = .empty;
+    const session = try arena.print(SESSION_PREFIX ++ "{s}", .{caller.session});
+    if (!std.mem.eql(u8, session, caller.id)) try out.append(arena, session);
+    var statement = try db.prepare("SELECT id FROM run WHERE supervisor = ?1 AND state IN " ++
+        "('queued', 'running', 'sleeping') ORDER BY created, id LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_text(1, caller.session);
+    try statement.bind_int(2, db_module.ROWS_MAX);
+    while (try statement.step()) {
+        const id = statement.column_text(0);
+        if (std.mem.eql(u8, id, caller.id)) continue;
+        try out.append(arena, try arena.dupe(u8, id));
+    }
+    return out.items;
+}
+
+const RunState = struct { state: run_module.State, wait: run_module.WaitKind };
+
+/// The state and wait of run `id`; a run with no row reads as queued.
+fn run_state(db: db_module.Db, id: []const u8) db_module.Error!RunState {
+    var statement = try db.prepare(
+        "SELECT state, coalesce(json_extract(data, '$.wait_kind'), '') FROM run WHERE id = ?1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return .{ .state = .queued, .wait = .none };
+    return .{
+        .state = std.meta.stringToEnum(run_module.State, statement.column_text(0)) orelse .queued,
+        .wait = std.meta.stringToEnum(run_module.WaitKind, statement.column_text(1)) orelse .none,
+    };
+}
+
+/// Why a msg to `recipient` cannot be delivered now ("": it can): its run ended. A session
+/// never ends.
+fn dead_end(db: db_module.Db, arena: Allocator, recipient: []const u8) CallError![]const u8 {
+    if (std.mem.startsWith(u8, recipient, SESSION_PREFIX)) return "";
+    const run = try run_state(db, recipient);
+    if (!run.state.terminal()) return "";
+    return arena.print("{s} ended ({t})", .{ recipient, run.state });
+}
+
+/// A new message's state for its sender: queued, and where its recipient is.
+fn recipient_wait(db: db_module.Db, arena: Allocator, to: []const u8) CallError![]const u8 {
+    if (std.mem.startsWith(u8, to, SESSION_PREFIX))
+        return "queued; main gets it at its next request, or as a new turn when idle";
+    const run = try run_state(db, to);
+    return switch (run.state) {
+        .running => arena.print("queued; {s} is running: it joins its next request", .{to}),
+        .sleeping => arena.print(
+            "queued; {s} sleeps (waits for {t}): it gets it when it wakes",
+            .{ to, run.wait },
+        ),
+        else => arena.print("queued; {s} is {t}", .{ to, run.state }),
     };
 }
 
@@ -1692,7 +1925,12 @@ pub fn query_place(coordinator: Coordinator) query_module.Place {
 const Call = struct { sender: []const u8, text: []const u8 };
 
 /// The call row `call_id`, if it belongs to the caller: who asked and what.
-fn call_of(db: db_module.Db, arena: Allocator, call_id: i64, recipient: []const u8) db_module.Error!?Call {
+pub fn call_of(
+    db: db_module.Db,
+    arena: Allocator,
+    call_id: i64,
+    recipient: []const u8,
+) db_module.Error!?Call {
     var statement = try db.prepare(
         "SELECT sender, text FROM mail WHERE id = ?1 AND call = 1 AND recipient = ?2",
     );

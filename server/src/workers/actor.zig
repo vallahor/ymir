@@ -488,6 +488,8 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
 fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Error!void {
     const entry = &actor.entries.items[index];
     entry.run.add_usage(call);
+    // A turn is one assistant message: one model call, as the reference's usage_count.
+    entry.run.turns += call.calls;
     entry.last_call = call;
     try out.add(.{ .persist = index });
     try out.add(.{ .usage = .{ .run = index, .point = .call } });
@@ -496,7 +498,6 @@ fn add_call(actor: *Actor, index: u32, call: run_module.Usage, out: *Effects) Er
 fn turn_ended(actor: *Actor, index: u32, turn: TurnEnd, now_ms: i64, out: *Effects) Error!void {
     const run = actor.get(index);
     if (run.state != .running) return;
-    run.turns += 1;
     switch (turn) {
         .done => |text| {
             run.retries = .{};

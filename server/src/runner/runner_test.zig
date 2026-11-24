@@ -4808,7 +4808,7 @@ test "runner: the plugin methods of a runner with no plugins are unsupported" {
     try testing.expect(count(reply, "this runner has no plugins") == 1);
 }
 
-test "runner mail: an idle main takes its mail into a turn; a busy main leaves it" {
+test "runner mail: an idle main takes its mail into a turn; a busy main's watch leaves it" {
     const worker_db = @import("../workers/db.zig");
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -4831,7 +4831,8 @@ test "runner mail: an idle main takes its mail into a turn; a busy main leaves i
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(!main.busy());
-    // Busy: the mail waits.
+    // Busy: the watch starts no turn. The running turn's next request takes the notice
+    // (agent test "busy session mail joins the next provider request").
     try main.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{\"" ++
         "session\":\"s_1\",\"input\":{\"text\":\"refactor\"}}}");
     const notice = try worker_db.mail_send(
@@ -4869,24 +4870,22 @@ test "runner mail: an idle main takes its mail into a turn; a busy main leaves i
         @as(?u32, 0),
         try worker_db.oracle_set(main.project_db, "sup:s_1", "", "o_1"),
     );
-    // Idle: one turn with both rows, in id order; the call says how to answer.
+    // Idle: one turn with both rows, in id order. As in the reference, ymir's notice is its
+    // own text with no mail head; the call says how to answer.
     fixture.clock.advance_ns(std.time.ns_per_s);
     try main.mail_watch();
     try testing.expect(main.busy());
     try testing.expectEqual(@as(u32, 0), try worker_db.mail_unread(main.project_db, "sup:s_1"));
-    var buffer: [128]u8 = undefined;
-    const notice_head = try std.mem.print(
+    try testing.expect(notice < call);
+    var buffer: [160]u8 = undefined;
+    const turn_text = try std.mem.print(
         &buffer,
-        "#{d} from ymir:\\n[ymir_worker completed] wa",
-        .{notice},
-    );
-    try testing.expect(count(fixture.out.written(), notice_head) > 0);
-    const call_head = try std.mem.print(
-        &buffer,
-        "#{d} from yw_a (a call: answer with msg reply id {d}):\\nwhich db?",
+        "\"[ymir_worker completed] wa\\n\\n#{d} from yw_a (a call: answer with msg reply id {d})" ++
+            ":\\nwhich db?\"",
         .{ call, call },
     );
-    try testing.expect(count(fixture.out.written(), call_head) > 0);
+    try testing.expect(count(fixture.out.written(), turn_text) > 0);
+    try testing.expectEqual(0, count(fixture.out.written(), "from ymir"));
     try run_turn(&main);
     // Taken mail is not taken twice.
     fixture.clock.advance_ns(std.time.ns_per_s);

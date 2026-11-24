@@ -181,7 +181,7 @@ fn clip_utf8(text: []const u8, max: usize) []const u8 {
 }
 
 /// "12 s", "4 min", "1 h 5 min", "2 d".
-fn age_text(arena: Allocator, seconds: i64) Allocator.Error![]const u8 {
+pub fn age_text(arena: Allocator, seconds: i64) Allocator.Error![]const u8 {
     const s = @max(seconds, 0);
     if (s < 60) return arena.print("{d} s", .{s});
     if (s < 3600) return arena.print("{d} min", .{@divFloor(s, 60)});

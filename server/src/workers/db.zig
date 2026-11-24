@@ -243,6 +243,8 @@ pub const Mail = struct {
     /// The recipient's runner took the row in. Delivery is not an answer: a call ends only
     /// on a reply row.
     delivered: bool = false,
+    /// When the recipient's runner took the row in (wall ms); 0: not yet.
+    delivered_ms: i64 = 0,
     failed: []const u8 = "",
 
     pub fn kind(mail: *const Mail) MailKind {
@@ -268,6 +270,17 @@ pub const Mail = struct {
         try writer.print(":\n{s}", .{mail.text});
     }
 
+    /// The mail as a part of a session's notice: the host's own mail is its text, other mail
+    /// has its `write_prompt` head.
+    pub fn write_notice(mail: *const Mail, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (mail.kind()) {
+            .notice, .copy => try writer.writeAll(mail.text),
+            .message, .call, .reply, .finding, .decision, .approval => {
+                try mail.write_prompt(writer);
+            },
+        }
+    }
+
     pub fn deinit(mail: *Mail, gpa: std.mem.Allocator) void {
         for ([_][]const u8{
             mail.sender,
@@ -290,8 +303,8 @@ pub const Mail = struct {
 pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     if (mail.hops > HOPS_MAX) return error.Constraint;
     var statement = try db.prepare(
-        \\INSERT INTO mail (at, sender, recipient, text, urgent, call, reply_to, hops, chain, read)
-        \\ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        \\INSERT INTO mail (at, sender, recipient, text, urgent, call, reply_to, hops, chain, read,
+        \\ failed) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
     );
     defer statement.finalize();
     try statement.bind_int(1, now_ms);
@@ -304,12 +317,58 @@ pub fn mail_send(db: Db, mail: Mail, now_ms: i64) Error!i64 {
     try statement.bind_int(8, mail.hops);
     try statement.bind_text(9, mail.chain);
     try statement.bind_int(10, @intFromBool(mail.read));
+    try statement.bind_text(11, mail.failed);
     _ = try statement.step();
     return db.last_insert_rowid();
 }
 
 const MAIL_COLUMNS =
     "id, at, sender, recipient, text, urgent, call, reply_to, read, hops, chain, delivered, failed";
+
+/// Marks a row delivered at the wall time of the database, once: its sender sees how long
+/// the delivery took. The takes have no clock of their own.
+pub const DELIVERED_NOW = "delivered = CASE WHEN delivered = 0 THEN " ++
+    "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) ELSE delivered END";
+
+/// The last `limit` messages that `sender` wrote, oldest first.
+pub fn mail_sent(db: Db, gpa: std.mem.Allocator, sender: []const u8, limit: u32) Error![]Mail {
+    var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE id IN " ++
+        "(SELECT id FROM mail WHERE sender = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id");
+    defer statement.finalize();
+    try statement.bind_text(1, sender);
+    try statement.bind_int(2, @min(limit, ROWS_MAX));
+    var mails: std.ArrayList(Mail) = .empty;
+    errdefer {
+        for (mails.items) |*mail| mail.deinit(gpa);
+        mails.deinit(gpa);
+    }
+    while (try statement.step()) {
+        var mail = try mail_row(&statement, gpa);
+        mails.append(gpa, mail) catch |err| {
+            mail.deinit(gpa);
+            return err;
+        };
+    }
+    return mails.toOwnedSlice(gpa);
+}
+
+/// The mail row `id`; null: none.
+pub fn mail_get(db: Db, gpa: std.mem.Allocator, id: i64) Error!?Mail {
+    var statement = try db.prepare("SELECT " ++ MAIL_COLUMNS ++ " FROM mail WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    if (!try statement.step()) return null;
+    return try mail_row(&statement, gpa);
+}
+
+/// The id of the first answer to call `call_id`; null: none came.
+pub fn answer_of(db: Db, call_id: i64) Error!?i64 {
+    var statement = try db.prepare("SELECT id FROM mail WHERE reply_to = ?1 ORDER BY id LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_int(1, call_id);
+    if (!try statement.step()) return null;
+    return statement.column_int(0);
+}
 
 fn mail_row(statement: *sqlite.Statement, gpa: std.mem.Allocator) error{OutOfMemory}!Mail {
     var mail: Mail = .{
@@ -321,6 +380,7 @@ fn mail_row(statement: *sqlite.Statement, gpa: std.mem.Allocator) error{OutOfMem
         .read = statement.column_int(8) != 0,
         .hops = @intCast(std.math.clamp(statement.column_int(9), 0, std.math.maxInt(u32))),
         .delivered = statement.column_int(11) != 0,
+        .delivered_ms = statement.column_int(11),
     };
     const texts = [_]struct { []const u8, u31 }{ .{ "sender", 2 }, .{
         "recipient",
@@ -342,9 +402,24 @@ pub fn mail_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u
     return take_mail(db, gpa, recipient, limit, .all);
 }
 
+/// The parent of run `id`; null: no such run.
+pub fn run_parent(db: Db, gpa: std.mem.Allocator, id: []const u8) Error!?[]const u8 {
+    var statement = try db.prepare("SELECT parent FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    return try gpa.dupe(u8, statement.column_text(0));
+}
+
+/// Takes the unread rows of `recipient` that are not calls: a busy agent's next request
+/// gets them. Its calls stay unread for the mail watch and the oracle.
+pub fn notice_take(db: Db, gpa: std.mem.Allocator, recipient: []const u8, limit: u32) Error![]Mail {
+    return take_mail(db, gpa, recipient, limit, .no_call);
+}
+
 pub const STEER_PREFIX = "[ymir steer from ";
 const STEER_SQL = "urgent = 1 AND call = 0 AND instr(text, '" ++ STEER_PREFIX ++ "') = 1";
-const MailSelection = enum { all, steer };
+const MailSelection = enum { all, steer, no_call };
 
 /// Waits leave these rows unread. The agent takes them at its next request boundary.
 pub fn steer_pending(db: Db, recipient: []const u8) Error!bool {
@@ -386,6 +461,7 @@ fn take_mail(
             " = 0" ++ (switch (selection) {
             .all => "",
             .steer => " AND " ++ STEER_SQL,
+            .no_call => " AND call = 0",
         }) ++ " ORDER BY urgent DESC, id LIMIT ?2");
         defer statement.finalize();
         try statement.bind_text(1, recipient);
@@ -399,7 +475,8 @@ fn take_mail(
         }
     }
     {
-        var statement = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE id = ?1");
+        var statement = try db.prepare("UPDATE mail SET read = 1, " ++ DELIVERED_NOW ++
+            " WHERE id = ?1");
         defer statement.finalize();
         for (mails.items) |*mail| {
             try statement.bind_int(1, mail.id);
@@ -553,7 +630,7 @@ pub fn reply_take(db: Db, gpa: std.mem.Allocator, call_id: i64) Error!?Mail {
         break :found try mail_row(&statement, gpa);
     };
     errdefer mail.deinit(gpa);
-    var mark = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE id = ?1");
+    var mark = try db.prepare("UPDATE mail SET read = 1, " ++ DELIVERED_NOW ++ " WHERE id = ?1");
     defer mark.finalize();
     try mark.bind_int(1, mail.id);
     _ = try mark.step();
@@ -918,7 +995,8 @@ pub fn oracle_take(
         }
         var put = try db.prepare("INSERT INTO kv (key, value) VALUES ('route:' || ?1, ?2)");
         defer put.finalize();
-        var mark = try db.prepare("UPDATE mail SET read = 1, delivered = 1 WHERE id = ?1");
+        var mark = try db.prepare("UPDATE mail SET read = 1, " ++ DELIVERED_NOW ++
+            " WHERE id = ?1");
         defer mark.finalize();
         for (mails.items) |*mail| {
             try put.bind_int(1, mail.id);

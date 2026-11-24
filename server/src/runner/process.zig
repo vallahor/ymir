@@ -6883,7 +6883,8 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
         \\local b = msg{to='checker', text='why?', call=true}
         \\local c = msg{reply=ASKED, text='project.db'}
         \\local _, e = pcall(msg, {to='yw_9'})
-        \\return a.text .. '|' .. b.text .. '|' .. c.state .. ' ' .. c.text .. '|' .. tostring(e)
+        \\return a.text .. '|' .. b.text .. '|' .. tostring(c.state) .. ' ' .. c.text .. '|'
+        \\  .. tostring(e)
     ;
     const script = try std.mem.replaceOwned(
         u8,
@@ -6895,8 +6896,13 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
     const output = try rig.run(script);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
-    try testing.expectEqualStrings("message 2 queued to sup:s_1|call 3 queued to yw_9|queued " ++
-        "reply 4 queued to yw_2|msg: text is required; fields: to, text, call, reply, urgent" ++
+    // The reference bytes; the details hold only the text, so c.state is nil.
+    try testing.expectEqualStrings("Sent to supervisor:\n#2 to supervisor: queued; main gets it " ++
+        "at its next request, or as a new turn when idle.\nymir_msg sent shows each state " ++
+        "later.|Call #3 sent to yw_9 (queued; yw_9 is running: it joins its next request). " ++
+        "Keep working: the answer comes as mail. Only if you cannot go on without it: " ++
+        "wait_mail{call=3}.|nil Answered #1 (to yw_2).|msg: text is required; fields: to, " ++
+        "text, call, reply, urgent" ++
         comptime trace_tail(
             4,
             "  1,msg,ok,-\n  2,msg,ok,-\n  3,msg,ok,-\n  4,msg,failed,-",

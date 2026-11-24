@@ -1418,6 +1418,7 @@ fn turn(native: *Native) TurnError!TurnResult {
         if (native.stopped()) return .ended;
         try native.take_steers();
         _ = try native.take_supervisor_steers();
+        try native.take_mail();
         if (native.config.model_control) |control| try control.read(control.context, native);
         try native.fold_if_due();
         // Steers admitted during the fold stay queued for the following step.
@@ -1480,6 +1481,16 @@ fn take_supervisor_steers(native: *Native) TurnError!bool {
     const texts = try sources.vtable.take_steers(sources.context, scratch.allocator());
     for (texts) |text| try native.append_user_text(text);
     return texts.len > 0;
+}
+
+/// The agent's mail joins the next request: a notice that came while the turn was busy
+/// costs no request of its own. At the turn's end it waits for the idle mail watch.
+fn take_mail(native: *Native) TurnError!void {
+    var scratch: std.heap.ArenaAllocator = .init(native.gpa);
+    defer scratch.deinit();
+    const sources = native.notes;
+    const texts = try sources.vtable.take_mail(sources.context, scratch.allocator());
+    for (texts) |text| try native.append_user_text(text);
 }
 
 /// Put each queued user steer in its own step before selecting a fold boundary.

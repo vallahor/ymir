@@ -4,6 +4,7 @@ const sqlite = @import("../store/sqlite.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
+const SCHEDULER_ENDPOINT = @import("requests.zig").HOST;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const Writer = std.Io.Writer;
@@ -471,9 +472,13 @@ fn scope(from: From, alias: []const u8, arena: Allocator) Allocator.Error!?[]con
             alias, TREE, alias, TREE,
         }),
         .events, .reports, .checks => try arena.print("{s}.run IN ({s})", .{ alias, TREE }),
-        .mail => try arena.print("({s}.sender IN ({s}) OR {s}.recipient IN ({s}))", .{
-            alias, TREE, alias, TREE,
-        }),
+        // Scheduler request and reply rows use mail for transport, not for messages.
+        .mail => try arena.print(
+            "({0s}.sender IN ({1s}) OR {0s}.recipient IN ({1s}))" ++
+                " AND {0s}.sender <> '" ++ SCHEDULER_ENDPOINT ++ "'" ++
+                " AND {0s}.recipient <> '" ++ SCHEDULER_ENDPOINT ++ "'",
+            .{ alias, TREE },
+        ),
         .plans => try arena.print("{s}.id IN ({s})", .{ alias, PLAN_SCOPE }),
         .steps, .criteria, .entries, .decisions, .plan_runs, .plan_sessions => try arena.print(
             "{s}.plan IN ({s})",

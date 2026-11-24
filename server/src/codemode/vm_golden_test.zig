@@ -953,6 +953,22 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
     try testing.expectEqual(number, passed);
 }
 
+test "codemode vm_golden: an uncaught replace_all read error names the script line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .arena = arena, .tools = try tools_of(arena, "") };
+    var desk: Desk = .{ .fake = &fake };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(),
+        \\text(false)
+        \\text(replace_all{find='x', with='y', paths={'gone.txt'}, dry=true})
+    , golden_options(&stop, &desk));
+    try testing.expect(result.failed);
+    try testing.expect(has(result.text, "[string \"codemode\"]:2: replace_all: gone.txt: no such file"));
+    try testing.expectEqualStrings("read {\"path\":\"gone.txt\",\"raw\":true}\n", fake.calls.items);
+}
+
 test "codemode vm_golden: a missing helper fails the comparison" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

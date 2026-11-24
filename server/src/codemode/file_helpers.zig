@@ -97,6 +97,7 @@ pub const Files = struct {
 /// A helper's end: its error (failed), or its result as JSON.
 pub const Outcome = struct {
     failed: bool = false,
+    read_error: bool = false,
     text: []const u8 = "",
     details_json: []const u8 = "",
 };
@@ -797,7 +798,11 @@ pub fn replace_all(arena: Allocator, files: Files, args: JsonValue) Failure!Outc
         );
         const read = try files.read(arena, path);
         if (read.binary) continue;
-        if (read.err.len > 0) return fail(arena, "replace_all: {s}", .{read.err});
+        if (read.err.len > 0) return .{
+            .failed = true,
+            .read_error = true,
+            .text = try arena.print("replace_all: {s}", .{read.err}),
+        };
         if (read.content.len > READ_WHOLE_MAX) return fail(
             arena,
             "replace_all: {s}",

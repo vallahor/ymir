@@ -1275,8 +1275,27 @@ test "workers scheduler: runs a request; the end notice is mail to the parent" {
     try testing.expectEqualStrings("ymir", mails[0].sender);
     try testing.expectEqual(db_module.MailKind.notice, mails[0].kind());
     try testing.expectEqualStrings("[ymir_worker completed] **worker** (runId `yw_c`, exit 0)\n" ++
-        "Usage: 1 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
+        "Usage: 0 turns, 0 tokens, 0 s active; answer cost own: cost unknown; subtree: cost " ++
         "unknown (excludes summaries and keepwarm)\n\nchild result", mails[0].text);
+}
+
+test "workers scheduler: the end notice counts a turn per assistant message, not per turn end" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    // Two model calls in one turn, as a worker that reads its mail mid-turn.
+    try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 3, .output = 1, .calls = 1 } } });
+    try s.send(.{ .turn_ended = .{
+        .run = c,
+        .end = .{ .done = "c" },
+        .usage = .{ .input = 4, .output = 2, .calls = 1 },
+    } });
+    const mails = try db_module.mail_take(rig.t.db, testing.allocator, "sup:s1", 10);
+    defer db_module.Mail.free_all(testing.allocator, mails);
+    try testing.expectEqual(@as(usize, 1), mails.len);
+    try testing.expect(std.mem.find(u8, mails[0].text, "Usage: 2 turns, 10 tokens,") != null);
 }
 
 test "workers scheduler: the end notice's subtree cost and tokens add the child runs; own is the run's" {

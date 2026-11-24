@@ -2780,7 +2780,13 @@ fn file_helper(
     };
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const outcome = try helper(ev.arena, link.files(), parsed);
-    if (outcome.failed) return raise(ev, outcome.text);
+    if (outcome.failed) {
+        // An uncaught read error names the script call. pcall gets the helper's text.
+        if (outcome.read_error and ev.protected == 0) {
+            return eval.throw_at_caller(ev, outcome.text);
+        }
+        return raise(ev, outcome.text);
+    }
     const result = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, outcome.details_json));
     if (result.kind != .table) return lib.ret1(ev, result);
     return lib.ret1(ev, helpers.text_result(ev, result.u.t));
