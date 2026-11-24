@@ -740,6 +740,57 @@ test "codemode helpers: a tests{} run that passed after an edit or write ends wi
     try testing.expectEqualStrings("ok 0 tests", quiet.text);
 }
 
+test "codemode helpers: the bash call of a tests{} run gives no hint line" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = ".ymir/checks.json",
+        .data = "{runners: [{id: 'tests', run: ['ok-runner'], format: 'lines'}]}",
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const checks: checks_config.Config = .{
+        .io = testing.io,
+        .files = &.{try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" })},
+    };
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena };
+    const catalog: catalog_module.Catalog = .{
+        .context = &fake,
+        .vtable = &.{ .list = Fake.list, .start = Fake.start, .wait = wait_with_nav },
+    };
+    const options: codemode.Options = .{ .stop = &stop, .checks = checks };
+    // The same command outside tests{} gets its hint line.
+    const plain = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "tools.bash{command='ok-runner'}",
+        options,
+    );
+    try testing.expect(std.mem.find(u8, plain.text, "hint: the runner's line") != null);
+    const run = try codemode.run(
+        testing.allocator,
+        arena,
+        catalog,
+        "tools.bash{command='awk 1'}; text(tests{})",
+        options,
+    );
+    try testing.expect(std.mem.find(u8, run.text, "hint: another line") != null);
+    try testing.expect(std.mem.find(u8, run.text, "hint: the runner's line") == null);
+}
+
+/// The fake's answer with a hint line: the runner's for the "built" answer, else another.
+fn wait_with_nav(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
+    var result = try Fake.wait(context, id, arena);
+    const built = std.mem.eql(u8, result.text, "built");
+    result.nav = if (built) "hint: the runner's line" else "hint: another line";
+    return result;
+}
+
 /// The fake's tools and a write tool.
 const WRITE_TOOLS = TOOLS ++ [_]Tool{
     .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },

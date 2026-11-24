@@ -364,6 +364,9 @@ const Runner = struct {
     miss: Miss = .{},
     /// The helpers running inside one another: a helper another helper calls notes no miss.
     helper_depth: u32 = 0,
+    /// The tests{} and headless{} calls in progress: the bash call that runs their runner gets
+    /// no hint lines, as a helper's command with its log in the spill folder gets none.
+    runner_depth: u32 = 0,
     write_failed: bool = false,
     /// A call with an effect started: a read after it does not take a prefetched result.
     effect_ran: bool = false,
@@ -1343,9 +1346,15 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
             t.inner += 1;
         }
     }
+    const runs_runner = if (helper) |h| switch (h) {
+        .tests, .headless => true,
+        else => false,
+    } else false;
+    if (runs_runner) runner.runner_depth += 1;
     runner.helper_depth += 1;
     const result = call(ev, given, inner);
     runner.helper_depth -= 1;
+    if (runs_runner) runner.runner_depth -= 1;
     if (traced) {
         if (runner.trace) |*t| {
             t.inner -= 1;
@@ -2010,7 +2019,7 @@ fn record_nested(
         if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
-    if (result.nav.len > 0) try keep_nav(runner, result.nav);
+    if (result.nav.len > 0 and runner.runner_depth == 0) try keep_nav(runner, result.nav);
     if (runner.options.root.len > 0 and runner.options.notes) {
         if (runner.options.io) |io| try keep_hints(
             runner,
