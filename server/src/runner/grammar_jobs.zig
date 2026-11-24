@@ -164,10 +164,12 @@ pub fn start_install(jobs: *Jobs, ids: []const grammars.Download) error{Busy}!vo
     if (jobs.install_state.load(.acquire) != .idle) return error.Busy;
     @memcpy(jobs.install_ids[0..ids.len], ids);
     jobs.install_count = @intCast(ids.len);
-    for (0..ids.len) |index| {
-        jobs.steps[index].store(.queued, .release);
-        jobs.notes[index] = "";
-        jobs.published[index] = .queued;
+    const steps = jobs.steps[0..ids.len];
+    const notes = jobs.notes[0..ids.len];
+    for (steps, notes, jobs.published[0..ids.len]) |*step, *note, *published| {
+        step.store(.queued, .release);
+        note.* = "";
+        published.* = .queued;
     }
     jobs.install_state.store(.running, .release);
     jobs.install_thread = std.Thread.spawn(.{}, run_install, .{jobs}) catch {
@@ -203,22 +205,25 @@ pub fn mark_installed(jobs: *Jobs, name: []const u8) void {
 
 pub fn step_of(jobs: *const Jobs, index: u32) Step {
     assert(index < jobs.install_count);
-    return jobs.steps[index].load(.acquire);
+    const steps = jobs.steps[0..jobs.install_count];
+    return steps[index].load(.acquire);
 }
 
 fn run_install(jobs: *Jobs) void {
     assert(jobs.install_state.load(.acquire) == .running);
     const store = jobs.store.?;
-    for (jobs.install_ids[0..jobs.install_count], 0..) |download, index| {
+    const count = jobs.install_count;
+    const steps = jobs.steps[0..count];
+    for (jobs.install_ids[0..count], steps, jobs.notes[0..count]) |download, *step, *note| {
         // `destroy` waits: the grammars after the current one stay queued.
         if (jobs.cancel.load(.acquire)) break;
-        jobs.steps[index].store(.running, .release);
+        step.store(.running, .release);
         jobs.wake.call();
         switch (store.install_now(download)) {
-            .installed => jobs.steps[index].store(.installed, .release),
-            .failed => |note| {
-                jobs.notes[index] = note;
-                jobs.steps[index].store(.failed, .release);
+            .installed => step.store(.installed, .release),
+            .failed => |failed| {
+                note.* = failed;
+                step.store(.failed, .release);
             },
         }
         jobs.wake.call();

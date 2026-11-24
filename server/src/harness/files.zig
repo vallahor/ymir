@@ -104,6 +104,11 @@ pub const Context = struct {
     library_scope: ?LibraryRoots.ReadScope = null,
     /// The tool that reads under the root: a grant card names it.
     library_reader: LibraryRoots.ReadScope.Reader = .read,
+    /// The hard read lock for a missing file's recovery search; null: no lock. An empty reason
+    /// admits the folder.
+    read_scope: ?LibraryRoots.ReadScope = null,
+    /// Set by another thread to cancel the call; null: no cancel.
+    stop: ?*const std.atomic.Value(bool) = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
     grep_column: bool = false,
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an
@@ -1083,8 +1088,8 @@ fn less_than(_: void, a: []const u8, b: []const u8) bool {
 }
 
 /// The files under `start` (a folder), depth first in name order, without recursion: the
-/// pending folders are a stack. The `.gitignore` files from `start` down and the
-/// `.git/info/exclude` of `start` apply (search/ignore.zig).
+/// pending folders are a stack. The `.rgignore`, `.ignore` and `.gitignore` files from `start`
+/// down and the `.git/info/exclude` of `start` apply (search/ignore.zig).
 pub fn walk(arena: std.mem.Allocator, io: Io, start: []const u8) error{OutOfMemory}!Walk {
     return walk_until(arena, io, start, start, .{ .io = io }, null) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -1107,7 +1112,7 @@ pub fn walk_for(
 }
 
 /// A folder the walk will open: its path from the start and the ignore rules of its entries.
-const Pending = struct { relative: []const u8, level: Ignore.Level };
+const Pending = struct { relative: []const u8, levels: Ignore.Levels };
 
 /// `a/b`, or one of them when the other is empty.
 fn join_relative(
@@ -1121,8 +1126,8 @@ fn join_relative(
 }
 
 /// `walk` with the ignore rules of `top` (the project root: rg's and fff's top), checked
-/// against `stop` at each folder. A `start` under `top` gets the `.gitignore` files of the
-/// folders between them too; a `start` outside it is its own top.
+/// against `stop` at each folder. A `start` under `top` gets the ignore files of the folders
+/// between them too; a `start` outside it is its own top.
 fn walk_until(
     arena: std.mem.Allocator,
     io: Io,
@@ -1139,10 +1144,13 @@ fn walk_until(
     else
         try std.mem.replaceOwned(u8, arena, under.?, "\\", "/");
     var ignore: Ignore = .{};
-    const level = if (library == null) try ignore.above(arena, io, ignore_top, scope) else .none;
+    const levels = if (library == null)
+        try ignore.above_levels(arena, io, ignore_top, scope)
+    else
+        Ignore.LEVELS_NONE;
     var result: Walk = .{};
     var stack: std.ArrayList(Pending) = .empty;
-    try stack.append(arena, .{ .relative = "", .level = level });
+    try stack.append(arena, .{ .relative = "", .levels = levels });
     var opened: u32 = 0;
     var names: std.ArrayList([]const u8) = .empty;
     var folders: std.ArrayList([]const u8) = .empty;
@@ -1169,7 +1177,7 @@ fn walk_until(
         defer dir.close(io);
         names.clearRetainingCapacity();
         folders.clearRetainingCapacity();
-        var has_ignore_file = false;
+        var ignore_files: std.EnumSet(Ignore.Kind) = .empty;
         var iterator = dir.iterate();
         var entries: u32 = 0;
         while (iterator.next(io) catch |err| walk_end(err)) |entry| : (entries += 1) {
@@ -1182,23 +1190,28 @@ fn walk_until(
             if (entry.kind == .directory) {
                 if (!skipped_folder(name)) try folders.append(arena, name);
             } else {
-                if (std.mem.eql(u8, name, Ignore.FILE_NAME)) has_ignore_file = true;
+                if (Ignore.kind_of_name(name)) |kind| ignore_files.insert(kind);
                 try names.append(arena, name);
             }
         }
         // The folder's path from the ignore top: the base of its own ignore file.
         const from_top = try join_relative(arena, scope, relative);
-        const here = if (library == null and has_ignore_file) try ignore.enter(
-            arena,
-            io,
-            try std.fs.path.join(arena, &.{ full, Ignore.FILE_NAME }),
-            from_top,
-            pending.level,
-        ) else pending.level;
+        var here = pending.levels;
+        if (library == null) {
+            var kinds = ignore_files.iterator();
+            while (kinds.next()) |kind| here.set(kind, try ignore.enter(
+                arena,
+                io,
+                try std.fs.path.join(arena, &.{ full, Ignore.FILE_NAMES.get(kind) }),
+                from_top,
+                pending.levels.get(kind),
+            ));
+        }
+        const ruled = !Ignore.levels_empty(here);
         std.mem.sort([]const u8, names.items, {}, less_than);
         std.mem.sort([]const u8, folders.items, {}, less_than);
         for (names.items) |name| {
-            if (here != .none and ignore.ignored(
+            if (ruled and ignore.ignored_by(
                 here,
                 try join_relative(arena, from_top, name),
                 false,
@@ -1224,7 +1237,7 @@ fn walk_until(
         while (index > 0) {
             index -= 1;
             const name = folders.items[index];
-            if (here != .none and ignore.ignored(
+            if (ruled and ignore.ignored_by(
                 here,
                 try join_relative(arena, from_top, name),
                 true,
@@ -1232,7 +1245,7 @@ fn walk_until(
                 continue;
             try stack.append(
                 arena,
-                .{ .relative = try join_relative(arena, relative, name), .level = here },
+                .{ .relative = try join_relative(arena, relative, name), .levels = here },
             );
         }
     }
@@ -2689,7 +2702,7 @@ fn skipped_folders(
     var queue: std.ArrayList(Pending) = .empty;
     try queue.append(arena, .{
         .relative = "",
-        .level = try ignore.above(arena, io, ignore_top, scope),
+        .levels = try ignore.above_levels(arena, io, ignore_top, scope),
     });
     var names: std.ArrayList([]const u8) = .empty;
     var more: u32 = 0;
@@ -2705,32 +2718,35 @@ fn skipped_folders(
         var dir = Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         folders.clearRetainingCapacity();
-        var has_ignore_file = false;
+        var ignore_files: std.EnumSet(Ignore.Kind) = .empty;
         var iterator = dir.iterate();
         while (left > 0) : (left -= 1) {
             const entry = (iterator.next(io) catch |err| walk_end(err)) orelse break;
             if (entry.kind == .directory) {
                 if (!std.mem.eql(u8, entry.name, ".git"))
                     try folders.append(arena, try arena.dupe(u8, entry.name));
-            } else if (std.mem.eql(u8, entry.name, Ignore.FILE_NAME)) {
-                has_ignore_file = true;
+            } else if (Ignore.kind_of_name(entry.name)) |kind| {
+                ignore_files.insert(kind);
             }
         }
         const from_top = try join_relative(arena, scope, pending.relative);
-        const here = if (has_ignore_file) try ignore.enter(
+        var here = pending.levels;
+        var kinds = ignore_files.iterator();
+        while (kinds.next()) |kind| here.set(kind, try ignore.enter(
             arena,
             io,
-            try std.fs.path.join(arena, &.{ full, Ignore.FILE_NAME }),
+            try std.fs.path.join(arena, &.{ full, Ignore.FILE_NAMES.get(kind) }),
             from_top,
-            pending.level,
-        ) else pending.level;
+            pending.levels.get(kind),
+        ));
+        const ruled = !Ignore.levels_empty(here);
         std.mem.sort([]const u8, folders.items, {}, less_than);
         for (folders.items) |name| {
             const relative = try join_relative(arena, pending.relative, name);
-            const ignored = here != .none and
-                ignore.ignored(here, try join_relative(arena, from_top, name), true);
+            const ignored = ruled and
+                ignore.ignored_by(here, try join_relative(arena, from_top, name), true);
             if (!skipped_folder(name) and !ignored) {
-                try queue.append(arena, .{ .relative = relative, .level = here });
+                try queue.append(arena, .{ .relative = relative, .levels = here });
             } else if (names.items.len < FIND_SKIPPED_SHOWN) {
                 try names.append(arena, relative);
             } else {
@@ -3996,6 +4012,65 @@ test "harness files: grep and find skip the .gitignore'd files on every backend;
         fixture.arena_state.allocator(),
         .limited(64),
     ));
+    // Neither rg nor fff here: the walk's answers above are all this test checks.
+    if (try expect_backends_agree(&fixture, &calls, &walk_texts) == 0) return error.SkipZigTest;
+}
+
+test "harness files: a .rgignore or .ignore rule decides before .gitignore on every backend" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // No line here holds the word the calls grep for.
+    try fixture.put(".gitignore", "*.log\n");
+    try fixture.put(".ignore", "!keep.log\nhidden/\ndrop.txt\n");
+    try fixture.put("src/.ignore", "keep.log\n");
+    try fixture.put("src/.rgignore", "!drop.txt\n");
+    const files = [_]struct { path: []const u8, kept: bool }{
+        .{ .path = "a.log", .kept = false },
+        .{ .path = "keep.log", .kept = true },
+        .{ .path = "drop.txt", .kept = false },
+        .{ .path = "hidden/x.txt", .kept = false },
+        .{ .path = "src/keep.log", .kept = false },
+        .{ .path = "src/drop.txt", .kept = true },
+        .{ .path = "src/main.zig", .kept = true },
+    };
+    for (files) |file| try fixture.put(file.path, "word\n");
+    const calls = [_]ParityCall{
+        .{ .find = false, .args = "{\"pattern\":\"word\",\"expand\":\"none\"}" },
+        .{ .find = false, .args = "{\"pattern\":\"word\",\"path\":\"src\",\"expand\":\"none\"}" },
+        .{ .find = true, .args = "{\"pattern\":\"*\"}" },
+        .{ .find = true, .args = "{\"pattern\":\"*\",\"path\":\"src\"}" },
+    };
+    var walk_texts: [calls.len][]const u8 = undefined;
+    for (calls, &walk_texts) |call, *walk_text| {
+        const result = if (call.find) try fixture.search(
+            find,
+            call.args,
+            false,
+        ) else try fixture.search(grep, call.args, false);
+        walk_text.* = result.text;
+    }
+    try testing.expectEqualStrings(
+        "keep.log:1:word\nsrc/drop.txt:1:word\nsrc/main.zig:1:word\n",
+        walk_texts[0],
+    );
+    try testing.expectEqualStrings("src/drop.txt:1:word\nsrc/main.zig:1:word\n", walk_texts[1]);
+    for (files) |file| {
+        const line = try std.mem.concat(
+            fixture.arena_state.allocator(),
+            u8,
+            &.{ "\n", file.path, ":1:word\n" },
+        );
+        const listed = std.mem.find(u8, try std.mem.concat(
+            fixture.arena_state.allocator(),
+            u8,
+            &.{ "\n", walk_texts[0] },
+        ), line) != null;
+        testing.expectEqual(file.kept, listed) catch |err| {
+            std.debug.print("{s}\n", .{file.path});
+            return err;
+        };
+    }
     // Neither rg nor fff here: the walk's answers above are all this test checks.
     if (try expect_backends_agree(&fixture, &calls, &walk_texts) == 0) return error.SkipZigTest;
 }

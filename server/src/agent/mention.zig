@@ -1035,13 +1035,15 @@ const Fixture = struct {
         context: *anyopaque,
         arena: Allocator,
         args_json: []const u8,
-        _: *u32,
+        source_left: *u32,
     ) Allocator.Error!Read {
         const fixture: *Fixture = @ptrCast(@alignCast(context));
         fixture.reads += 1;
         if (fixture.refusal) |why| return .{ .text = why, .failed = true };
         const args = files.Args.parse(arena, args_json);
-        const result = try files.read(arena, &fixture.context, args, false);
+        // The harness reads a mention with the eager form: exact paths, one byte budget.
+        const read_defs = @import("../harness/read_defs.zig");
+        const result = try read_defs.read_mention(arena, &fixture.context, args, source_left);
         return .{ .text = result.text, .failed = result.failed };
     }
 
@@ -1242,7 +1244,8 @@ test "agent mention: an inline mention gets each body once as literal source" {
     const prompt = "Read @a.zig:first@";
     const expected = try fixture.print("{s}{s}{{\"mention\":\"@a.zig:first@\"," ++
         "\"status\":\"resolved\",\"source\":{{\"items\":[{{\"path\":\"a.zig\",\"name\":" ++
-        "\"first\",\"kind\":\"function\",\"first\":1,\"last\":3,\"depth\":0}}]}}," ++
+        "\"first\",\"kind\":\"function\",\"first\":1,\"last\":3,\"line\":1,\"signature\":" ++
+        "\"fn first() u32\",\"label\":\"fn first\",\"depth\":0}}]}}," ++
         "\"source_bytes\":{d}}}\n{s}", .{ prompt, HEADER, literal.len, literal });
     try testing.expectEqualStrings(expected, try fixture.expand_text(prompt));
     const prompts = [_][]const u8{

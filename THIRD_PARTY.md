@@ -9,7 +9,7 @@ package and its licence, and its table `NOT_LINKED` gives the reason for each pa
 
 ## Shipped in the binaries or beside them
 
-The server builds the pinned JavaScript and TypeScript parsers and embeds their highlight
+The server builds the pinned JavaScript, TypeScript and C parsers and embeds their highlight
 queries. See `server/vendor/tree_sitter/` for the source pins, digests and MIT licences.
 The release includes both licences.
 
@@ -26,11 +26,13 @@ The release includes both licences.
 | tree-sitter-ruby | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-php | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-yaml | tree-sitter-grammars, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-c | tree-sitter, pinned commit (`server/vendor/tree_sitter/c`) | ymir-server | MIT | `server/vendor/tree_sitter/c/LICENSE` |
+| tree-sitter-python | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
+| tree-sitter-json | tree-sitter, pinned commit | ymir-server | MIT | `LICENSE` of the package |
 | tree-sitter-zig | crate 1.1.2 | ymir-server | MIT | `licenses/tree-sitter-zig-LICENSE` (the crate has no licence file) |
 | tree-sitter-d2ca8efb | tree-sitter-grammars, revision `d2ca8efb4487e156a60d5bd6db2598b872629403` in `build.zig.zon` | ymir-server | MIT | `LICENSE` of the package (Amaan Qureshi) |
 | zed-queries-d2ca8efb (highlights and outline for that grammar) | Zed extension v0.3.16 | ymir-server, embedded | MIT | `LICENSE-zed` beside the query files (Mo Nematzadeh) |
 | highlights.scm of the other built-in grammars | `queries/highlights.scm` of the grammar's package above, at its pinned version | ymir-server, embedded (server/src/syntax/grammars.zig) | the licence of its grammar package (MIT) | the licence file of the grammar package, as above |
-| Downloaded highlights (C, Python, JSON) | `DOWNLOADS` pins | Not shipped | MIT | `LICENSE` |
 | SQLite | amalgamation 3.51.0 | ymir-server on Linux and Windows (macOS uses the system library) | public domain | none: the source says the author disclaims copyright |
 | clay | pinned commit | ymir-tui, ymir (the GUI) | zlib | `LICENSE.md` of the package |
 | ghostty (the `ghostty-vt` module) | 1.4.1-dev, pinned commit | ymir-tui; ymir-server on macOS and Linux (the script library's `pty.spawn`) | MIT | `LICENSE` of the package |
