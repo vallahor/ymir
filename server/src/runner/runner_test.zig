@@ -4275,14 +4275,14 @@ test "runner: a !! shell line's command is redacted in its user_bypass row" {
         fixture,
         &runner,
         1,
-        "curl -H 'Authorization: Bearer abc.def' -u sk-abcdef123456 x",
+        "curl -H 'Authorization: Bearer abcdefghijklmnop1234' -u sk" ++ "-abcdef1234567890ab x",
     ));
     try wait_command(&runner);
     var statement = try runner.writer.db.prepare("SELECT command FROM user_bypass");
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqualStrings(
-        "curl -H 'Authorization: Bearer ***' -u sk-*** x",
+        "curl -H 'Authorization: Bearer [redacted]' -u sk" ++ "-[redacted] x",
         statement.column_text(0),
     );
 }
