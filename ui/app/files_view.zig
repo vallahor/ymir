@@ -2,7 +2,6 @@
 const Files = @This();
 const std = @import("std");
 const ymui = @import("ymui");
-const Session = @import("session_views.zig").Id;
 const frame_layout = @import("frame_layout.zig");
 const SourceTarget = @import("markdown.zig").SourceTarget;
 const MarkdownPreview = @import("MarkdownPreview.zig");
@@ -10,8 +9,6 @@ const Tree = @import("FileTree.zig");
 const palette = @import("palette.zig");
 const TREE_ROW_HEIGHT: f32 = 26;
 
-backend: enum { host, local } = .host,
-owner: ?Session = null,
 result: Result = .loading,
 menu: ?Path = null,
 menu_id: ymui.Id = .none,
@@ -40,8 +37,7 @@ comptime {
     std.debug.assert(PATH_BYTES_MAX <= std.math.maxInt(u16));
 }
 const PATH_BYTES_MAX = 16 * 1024;
-pub const SOURCE_BYTES_MAX = 4 << 20;
-const LIMIT_LABEL = std.fmt.comptimePrint("Up to {d} paths", .{PATHS_MAX});
+pub const SOURCE_BYTES_MAX = 64 << 10;
 const LINE_BYTES_MAX = 4096;
 const VISIBLE_ROWS_MAX = 128;
 const REVEAL_MS = 800;
@@ -105,7 +101,6 @@ pub fn wanted_path(files: *const Files) ?[]const u8 {
 }
 
 pub fn open(files: *Files, target: SourceTarget) bool {
-    if (files.backend != .local) return false;
     if (target.path.len == 0 or target.path.len > files.open_bytes.len) return false;
     if (target.line) |line| if (line == 0) return false;
     @memcpy(files.open_bytes[0..target.path.len], target.path);
@@ -202,13 +197,8 @@ pub fn receive_source(
 const Result = union(enum) {
     loading,
     ready: u32,
-    failed: enum { refused, unavailable, too_large },
+    failed: enum { refused, unavailable, too_large, session_required },
 };
-
-pub fn owns(files: *const Files, session: []const u8) bool {
-    const owner = files.owner orelse return false;
-    return std.mem.eql(u8, owner.text(), session);
-}
 
 pub fn receive(files: *Files, paths: []const []const u8) void {
     std.debug.assert(files.result == .loading);
@@ -222,45 +212,26 @@ pub fn receive(files: *Files, paths: []const []const u8) void {
         used += @intCast(name.len);
         files.ends[end] = used;
     }
-    if (files.backend == .local) {
-        if (!files.tree.populate(files.bytes[0..used], files.ends[0 .. paths.len + 1])) return;
-        files.selected = null;
-    }
+    if (!files.tree.populate(files.bytes[0..used], files.ends[0 .. paths.len + 1])) return;
+    files.selected = null;
     files.result = .{ .ready = @intCast(paths.len) };
 }
 
 pub fn draw(files: *Files, ctx: *ymui.Context, width: f32, options: Options) Error!void {
     if (ctx.metrics.unit == .pixel) try frame_layout.body_begin(ctx, @src());
     defer if (ctx.metrics.unit == .pixel) ymui.column_end(ctx);
-    _ = try ymui.column_begin(ctx, @src(), .{
+    const pane = try ymui.column_begin(ctx, @src(), .{
         .tag = "files_view",
         .width = .grow,
         .height = .grow,
-        .padding = .sm,
+        .padding = .md,
+        .padding_y = .sm,
         .gap = .xs,
         .clip_x = true,
         .clip_y = true,
     });
     defer ymui.column_end(ctx);
-    if (files.backend == .host) {
-        const id = options.session orelse {
-            files.owner = null;
-            _ = try ymui.label(ctx, @src(), "Open a session to list project files", .{});
-            return;
-        };
-        if (!files.owns(id)) {
-            files.owner = .of(id);
-            files.result = .loading;
-        }
-    }
     if (files.open_len != 0) return files.draw_preview(ctx, width, options.font);
-    if (files.backend == .host) {
-        if (try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" })) {
-            files.result = .loading;
-            ctx.refresh(@src());
-        }
-        _ = try ymui.label(ctx, @src(), LIMIT_LABEL, .{ .color = .muted });
-    }
     switch (files.result) {
         .loading => _ = try ymui.label(ctx, @src(), "Loading paths…", .{}),
         .failed => |reason| {
@@ -268,32 +239,26 @@ pub fn draw(files: *Files, ctx: *ymui.Context, width: f32, options: Options) Err
                 .refused => "File search refused",
                 .unavailable => "File search unavailable",
                 .too_large => "Path list exceeds display limit",
+                .session_required => "Open a session to list project files",
             };
             _ = try ymui.label(ctx, @src(), message, .{});
         },
         .ready => |count| {
-            if (files.backend == .local) return files.draw_tree(ctx, options);
-            if (count == 0) _ = try ymui.label(ctx, @src(), "No project files found", .{});
-            for (0..count) |i| {
-                const index: Path = @fromBackingInt(@as(u32, @intCast(i)));
-                _ = try ymui.label(ctx, @src(), files.path(index), .{
-                    .key = .{ .number = i },
-                    .wrap = .none,
-                });
-            }
+            if (count == 0) {
+                _ = try ymui.label(ctx, @src(), "No project files found", .{});
+            } else try files.draw_tree(ctx, pane, options);
         },
     }
 }
 
 pub const Options = struct {
-    session: ?[]const u8,
     font: i32,
     focused: bool,
     composer: ymui.Id,
 };
 
-fn draw_tree(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
-    _ = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
+fn draw_tree(files: *Files, ctx: *ymui.Context, pane: ymui.Id, options: Options) Error!void {
+    const controls = try ymui.row_begin(ctx, @src(), .{ .width = .grow, .gap = .sm });
     const typed = try files.filter.input(ctx, "files_filter", "Filter files", null);
     if (typed.changed) ctx.refresh(@src());
     const refresh = try ymui.button(ctx, @src(), "Refresh", .{ .tag = "files_refresh" });
@@ -318,9 +283,10 @@ fn draw_tree(files: *Files, ctx: *ymui.Context, options: Options) Error!void {
     }
     const height = ctx.metrics.line * (TREE_ROW_HEIGHT / 20.0);
     const row_max = if (ctx.metrics.unit == .cell) 1 else height;
-    const area = try ymui.column_begin(ctx, @src(), .{ .width = .grow, .height = .grow });
-    defer ymui.column_end(ctx);
-    const room = if (ctx.box_of(area)) |box| box.height else ctx.metrics.size.height;
+    // Use the pane, not the old list: a short result must not cap the next one.
+    const pane_height = if (ctx.box_of(pane)) |box| box.height else ctx.metrics.size.height;
+    const filter_height = if (ctx.box_of(controls)) |box| box.height else ctx.metrics.line * 2;
+    const room = pane_height - filter_height - 2 * ctx.metrics.gap(.sm) - ctx.metrics.gap(.xs);
     const rows: u16 = @intFromFloat(@max(1, @min(Tree.NODES_MAX, @floor(room / row_max))));
     const selected = if (files.selected) |id| std.mem.findScalar(Tree.Id, visible, id) else null;
     const window = try ymui.scroll.scroll_list_begin(ctx, @src(), @intCast(visible.len), .{
@@ -501,7 +467,6 @@ pub fn draw_finder(files: *Files, ctx: *ymui.Context) Error!void {
     _ = try ymui.label(ctx, @src(), "Files", .{ .color = .strong });
     const typed = try files.finder.input(ctx, "files_find", "Find project files", true);
     try files.draw_matches(ctx, files.finder.text(), typed.submitted, true, .{
-        .session = null,
         .font = 0,
         .focused = false,
         .composer = .none,
@@ -736,13 +701,20 @@ fn draw_line(
     }, .{
         .width = .grow,
         .height = .{ .fixed = pitch },
-        .padding = .xs,
-        .gap = .md,
+        .padding_y = .xs,
     });
     defer ymui.row_end(ctx);
+    const advance = @max(1, ctx.text_advance(.mono, " "));
+    _ = try ymui.box_begin(ctx, @src(), .{ .width = .{ .fixed = advance + 1 } });
+    ymui.box_end(ctx);
+    const digits = std.math.log10_int(files.lines.items.len - 1) + 1;
+    _ = try ymui.row_begin(ctx, @src(), .{
+        .width = .{ .fixed = @as(f32, @floatFromInt(digits + 1)) * advance },
+    });
     var number: [7]u8 = undefined; // At most SOURCE_BYTES_MAX lines.
     const label = std.mem.print(&number, "{d}", .{line + 1}) catch unreachable;
     _ = try ymui.label(ctx, @src(), label, .{ .role = .mono, .color = .muted, .wrap = .none });
+    ymui.row_end(ctx);
     _ = try ymui.label(ctx, @src(), @import("markdown.zig").clip_utf8(text, LINE_BYTES_MAX), .{
         .role = .mono,
         .wrap = .none,

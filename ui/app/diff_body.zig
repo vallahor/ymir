@@ -42,7 +42,7 @@ pub const Geometry = struct {
             .number_pad = if (pixel) 8 * scale else 0,
             .separator = if (pixel) 2 * scale else 1,
             .text_pad = if (pixel) 8 * scale else 1,
-            .number_lead = if (pixel) 8 * scale else 0,
+            .number_lead = if (pixel) @max(8 * scale, advance + 1 - 3 * scale) else 0,
         };
     }
 
@@ -59,6 +59,7 @@ const Hit = struct {
 };
 
 pub const Body = struct {
+    revealed_row: ?u32 = null,
     hits: [VISIBLE_MAX]Hit = undefined,
     count: u16 = 0,
     selection: ?sel.Selection = null,
@@ -284,7 +285,7 @@ pub const Body = struct {
         };
         const source = store.original(i);
         const selected = if (body.selection) |s| s.range(i, @intCast(source.len)) else null;
-        const marked = selected != null and body.selection.?.lines;
+        const marked = body.revealed_row == i or (selected != null and body.selection.?.lines);
         const height: ymui.element.Sizing = .{ .fixed = g.pitch };
         var tag_buf: [24]u8 = undefined;
         const tag = std.mem.print(&tag_buf, "diff_line_{d}", .{i}) catch unreachable;
@@ -344,6 +345,11 @@ pub const Body = struct {
             try code(ctx, line[0..lo], 0, spans, .none);
             try code(ctx, line[lo..hi], lo, spans, if (marked) .none else .text_selection);
             try code(ctx, line[hi..], hi, spans, .none);
+        } else if (row.kind == .gap and row.gap > 0) {
+            var buffer: [32]u8 = undefined;
+            const label = std.mem.print(&buffer, "{d} unmodified lines", .{row.gap}) catch
+                unreachable;
+            _ = try ymui.label(ctx, @src(), label, .{ .role = .small, .color = .faint });
         } else try code(ctx, line, 0, spans, .none);
         ymui.row_end(ctx);
         if (body.count < VISIBLE_MAX and row.kind != .gap and row.kind != .note) {

@@ -112,6 +112,8 @@ pub const Theme = struct {
     diff_add_gutter: ?Rgba = null,
     diff_remove_gutter: ?Rgba = null,
     diff_line_number: ?Rgba = null,
+    /// When unset, a current session uses the focus color.
+    session_current_ink: ?Rgba = null,
     /// When unset, a selected Diff gutter takes the row selection color.
     diff_selection_gutter: ?Rgba = null,
     styles: std.EnumArray(style.StyleId, style.Style) = style.defaults,
@@ -222,6 +224,7 @@ pub const Icon = enum(u8) {
     triangle_alert,
     pencil,
     corner_down_right,
+    diamond,
 
     /// The side of an icon cell at UI scale 1, in logical pixels.
     pub fn pixels(icon: Icon) f32 {
@@ -233,6 +236,7 @@ pub const Icon = enum(u8) {
             .oct_chevron_right,
             .oct_chevron_down,
             .pyramid,
+            .diamond,
             .plus,
             .expand,
             => 14,
@@ -269,6 +273,7 @@ pub const Icon = enum(u8) {
             .oct_search => "⌕",
             .paperclip => "&",
             .pyramid => "△",
+            .diamond => "◇",
             .square => "■",
             .square_pen => "✎",
             .terminal => ">",
