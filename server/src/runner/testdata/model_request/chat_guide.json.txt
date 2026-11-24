@@ -72,4 +72,8 @@ ed files only after those pass. After the last pass, answer.\nlocal r = tests{<t
 ver the changed files>}\ntext(r)\nif r.ok then text(tests{packages={\".\"}}) end\nWhy one call:
  each extra round trip re-reads the whole context. Safe: the edits are already applied; reads ru
 n first; effects run in script order and do not run after a failure; a failure the script does n
-ot read stops what comes after it."}]
+ot read stops what comes after it."},
+{"checks":"{\"gate\":[\"/usr/bin/true\"]}","code":"text(tools.write{path=\"file.txt\",content=\"on
+e\"}); text(gate{wait=2})","guide":"[ymir guide] Done: a declared check that covers the changed
+ files passed after the last edit of file.txt. Next: the steps the request still asks for, then
+ answer; a wider run repeats a passed check and costs a round trip."}]
