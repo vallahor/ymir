@@ -362,6 +362,8 @@ pub const Mode = enum {
 pub const Sink = struct {
     context: *anyopaque,
     function: *const fn (context: *anyopaque, event: Event) void,
+    /// False after the recipient has started work from this answer.
+    can_retry: ?*const fn (context: *anyopaque) bool = null,
 
     fn send(sink: Sink, event: Event) void {
         sink.function(sink.context, event);
@@ -621,10 +623,12 @@ pub fn call(
                 };
                 // A mapped request must not replay a response that has already started.
                 const clean = options.provider == null or outcome.first_frame_ns == 0;
+                const replay_allowed = may_retry and clean and
+                    (if (sink.can_retry) |can_retry| can_retry(sink.context) else true);
                 const step = series.next(
                     failure.class,
                     failure.wait_ms,
-                    may_retry and clean,
+                    replay_allowed,
                     monotonic_ns(io, options),
                     jitter_of(io, options),
                 );

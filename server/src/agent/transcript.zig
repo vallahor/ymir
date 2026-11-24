@@ -78,6 +78,7 @@ pub const Mark = struct {
     context_ratio: ?f64 = null,
     fold_skills: []const types.FoldSkill = &.{},
     answer: ?AnswerUsage = null,
+    at_ms: ?i64 = null,
 };
 
 /// Usage and identity of one provider answer, not the totals of the turn.
@@ -243,6 +244,10 @@ fn write_result(
     try w.writeAll(",\"toolName\":");
     try codec.write_string(w, name);
     try w.writeAll(if (result.is_error) ",\"isError\":true" else ",\"isError\":false");
+    if (result.details.len > 0) {
+        try w.writeAll(",\"details\":");
+        try w.writeAll(result.details);
+    }
     if (result.script_calls > 0) try w.print(",\"ymirScriptCalls\":{d}", .{result.script_calls});
     if (result.file_calls.len > 0) {
         try w.writeAll(",\"ymirFileCalls\":[");
@@ -253,7 +258,7 @@ fn write_result(
         }
         try w.writeByte(']');
     }
-    try write_tail(w, mark, at_ms);
+    try write_tail(w, mark, result.completed_ms orelse at_ms);
 }
 
 fn write_tail(w: *Writer, mark: Mark, at_ms: i64) Writer.Error!void {
@@ -405,6 +410,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
     var blocks: []const Block = &.{};
     var call_id: []const u8 = "";
     var is_error = false;
+    var details: []const u8 = "";
     var script_calls: u32 = 0;
     var file_calls: []const Block = &.{};
     var apart = false;
@@ -429,6 +435,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
             .content => blocks = try reader.content(),
             .tool_call_id => call_id = try reader.string(),
             .is_error => is_error = try reader.boolean(),
+            .details => details = try arena.dupe(u8, try reader.value()),
             .script_calls => script_calls = std.math.cast(u32, try reader.integer()) orelse
                 return reader.fail(.not_integer),
             .file_calls => {
@@ -472,6 +479,7 @@ pub fn parse_row(arena: Allocator, text: []const u8, diagnostics: ?*RowDiagnosti
             .call_id = call_id,
             .parts = parts.items,
             .is_error = is_error,
+            .details = details,
             .script_calls = script_calls,
             .file_calls = file_calls,
         },
@@ -485,6 +493,7 @@ const RowKey = enum {
     content,
     tool_call_id,
     is_error,
+    details,
     apart,
     fold_keep,
     fold_bare,
@@ -500,6 +509,7 @@ const ROW_KEYS = std.StaticStringMap(RowKey).initComptime(.{
     .{ "content", .content },
     .{ "toolCallId", .tool_call_id },
     .{ "isError", .is_error },
+    .{ "details", .details },
     .{ "ymirApart", .apart },
     .{ "ymirFoldKeep", .fold_keep },
     .{ "ymirFoldBare", .fold_bare },
@@ -1048,6 +1058,7 @@ test "agent transcript: a fold can recover codemode call counts and file calls" 
     const result: Message = .{ .role = .user, .blocks = &.{.{ .tool_result = .{
         .call_id = "script",
         .parts = &.{.{ .text = "ok" }},
+        .details = "{\"ms\":42}",
         .script_calls = 3,
         .file_calls = &.{.{ .tool_call = .{
             .id = "",
@@ -1058,6 +1069,7 @@ test "agent transcript: a fold can recover codemode call counts and file calls" 
     const rows = try rows_of(arena, result, null, .{}, 0);
     const read = try parse_row(arena, rows[0], null);
     const loaded = read.blocks[0].tool_result;
+    try testing.expectEqualStrings("{\"ms\":42}", loaded.details);
     try testing.expectEqual(@as(u32, 3), loaded.script_calls);
     try testing.expectEqual(1, loaded.file_calls.len);
     try testing.expectEqualStrings("read", loaded.file_calls[0].tool_call.name);

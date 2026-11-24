@@ -800,9 +800,13 @@ pub fn codemode_stream(
     stack: *const Stack,
     env_value: ?[]const u8,
 ) std.mem.Allocator.Error!StreamMode {
-    if (env_value) |text| {
-        if (std.meta.stringToEnum(StreamMode, text)) |mode| return mode;
-    }
+    const modes = std.StaticStringMap(StreamMode).initComptime(.{
+        .{ "1", .on },
+        .{ "reads", .reads },
+        .{ "0", .off },
+        .{ "off", .off },
+    });
+    if (env_value) |text| if (modes.get(text)) |mode| return mode;
     const merged = try merge(gpa, stack, "codemode_stream");
     // merge gives only one of the table's choices, and they are the mode's tags.
     return std.meta.stringToEnum(StreamMode, plain_string(merged.value.?).?).?;
@@ -1307,6 +1311,10 @@ test "settings merge: codemode stream" {
     try testing.expectEqual(StreamMode.on, try codemode_stream(gpa, &stack, null));
     stack.set(.global, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"reads\"" }} });
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, null));
+    try testing.expectEqual(StreamMode.on, try codemode_stream(gpa, &stack, "1"));
+    try testing.expectEqual(StreamMode.off, try codemode_stream(gpa, &stack, "0"));
+    try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "reads"));
+    try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "on"));
     try testing.expectEqual(StreamMode.off, try codemode_stream(gpa, &stack, "off"));
     try testing.expectEqual(StreamMode.reads, try codemode_stream(gpa, &stack, "fast"));
     stack.set(.session, .{ .members = &.{.{ .key = "codemode_stream", .value = "\"fast\"" }} });

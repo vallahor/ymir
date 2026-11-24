@@ -489,6 +489,7 @@ const AgentTools = struct {
         .lane = lane,
         .run = run,
         .stream = stream,
+        .settle_stream = settle_stream,
         .folded = folded,
         .request = request,
     };
@@ -691,9 +692,20 @@ const AgentTools = struct {
     }
 
     /// Only codemode reads its arguments while they stream; it ignores other names.
-    fn stream(context: *anyopaque, call: tools_module.Call) void {
+    fn stream(context: *anyopaque, call: tools_module.Call) bool {
         const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
-        agent_tools.codemode.tools().stream(call);
+        return agent_tools.codemode.tools().stream(call);
+    }
+
+    fn settle_stream(
+        context: *anyopaque,
+        arena: Allocator,
+        call: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+        accepted: bool,
+    ) ?tools_module.Result {
+        const agent_tools: *AgentTools = @ptrCast(@alignCast(context));
+        return agent_tools.codemode.tools().settle_stream(arena, call, stop, accepted);
     }
 
     fn folded(context: *anyopaque) void {

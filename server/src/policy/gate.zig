@@ -94,7 +94,8 @@ pub fn deinit(gate: *PolicyGate) void {
 }
 
 pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
-    return .{ .context = gate, .check_fn = check_call };
+    // The outer codemode action is free; each nested action meets the policy.
+    return .{ .context = gate, .check_fn = check_call, .codemode_stream = true, .preview_fn = preview_call };
 }
 
 /// The gate of the user's own shell lines: a refusal has no guide line, which is for the
@@ -258,6 +259,27 @@ pub fn scout_read_refusal(
         path,
     );
     return if (reason.len == 0) "" else arena.dupe(u8, reason);
+}
+
+fn preview_call(context: ?*anyopaque, call: agent_module.ToolCall) bool {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch.deinit();
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    const result = check_module.check_call(
+        scratch.allocator(),
+        gate.io,
+        &gate.policy,
+        .{ .tool = call.name, .args = call.args, .id = call.id },
+        gate.session,
+        gate.resolver,
+        list.grants(),
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return false,
+    };
+    return result.decision == .allow;
 }
 
 fn check_call(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
