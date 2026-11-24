@@ -737,6 +737,9 @@ pub fn run(
     );
     defer session_tools.deinit(gpa, io);
     gate.secret_set = &session_tools.secret_set;
+    gate.sandbox_switch = session_tools.sandbox.procs_switch();
+    gate.sandbox_active = sandbox_guard.available and sandbox_guard.kind != .passthrough and
+        !sandbox_guard.nested;
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
     // their tools (the defer of `models` runs first).
     var mcp_stop: std.atomic.Value(bool) = .init(false);

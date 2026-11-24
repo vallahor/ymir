@@ -209,6 +209,11 @@ const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
     .{ "step_done", "close" }, .{ "plan_create", "create" },
 });
 
+/// Whether `tool` runs shell commands (its class is bash).
+pub fn is_bash(tool: []const u8) bool {
+    return TOOL_CLASSES.get(tool) == .bash;
+}
+
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
     .{ "ask_user", .free },      .{ "skill", .free },       .{ "db_query", .free },
     .{
