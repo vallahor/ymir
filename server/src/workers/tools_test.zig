@@ -499,6 +499,17 @@ test "workers tools: start, worker_start and plan steps pass the same policy; th
     try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(2).step);
 }
 
+test "workers tools: plan with a create action shows the outline" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const created = try rig.go(
+        "text(tools.plan{action='create', title='t', steps={{title='s', accept={}}}})",
+    );
+    try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", created.text);
+    try testing.expect(!created.failed);
+}
+
 test "workers tools: plan, close and review keep the acceptance gate" {
     var rig: Rig = undefined;
     try rig.init();

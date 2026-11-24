@@ -71,6 +71,8 @@ pub const Result = struct {
     /// A navigation line for the model ("" none): the run shows it after the script's output,
     /// never in the text the script gets.
     nav: []const u8 = "",
+    /// The id of the plan this call created (0: none).
+    created_plan: i64 = 0,
 };
 
 /// One call a script made, for the agent's guide. The strings live with the result.
@@ -91,6 +93,7 @@ pub const Nested = struct {
     patch: []const u8 = "",
     /// The record was past its byte budget: the patch was not kept.
     patch_omitted: bool = false,
+    created_plan: i64 = 0,
 
     pub const Status = enum { ok, @"error" };
 };

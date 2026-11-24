@@ -92,7 +92,7 @@ pub const TOOLS = [_]Tool{
         .description = "Create a plan, change a step, or show the plan.",
         .schema_json = schema_of(Coordinator.PlanArgs),
         .effect = .agents,
-        .fields = &.{ "title", "summary", "steps", "step", "state", "brief" },
+        .fields = &.{ "action", "title", "summary", "steps", "step", "state", "brief" },
         .strict = true,
     },
     .{
@@ -741,6 +741,9 @@ pub const PlanStart = struct {
 };
 
 const PlanArgs = struct {
+    const Action = enum { create };
+
+    action: ?Action = null,
     title: []const u8 = "",
     summary: []const u8 = "",
     steps: []const StepArg = &.{},
@@ -750,6 +753,13 @@ const PlanArgs = struct {
 };
 
 fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!Result {
+    if (args.action == .create and args.steps.len == 0) {
+        return coordinator.refuse(
+            arena,
+            "plan create needs at least one step (steps={{\"...\"}} or {{{{title=\"...\"}}}}).",
+            .{},
+        );
+    }
     const now = coordinator.clock.wall_ms();
     if (args.steps.len != 0) {
         try coordinator.may_start(arena);
@@ -905,6 +915,7 @@ fn start_steps(
     }
     return .{
         .text = text.written(),
+        .created_plan = id,
         .details_json = try std.json.Stringify.valueAlloc(
             arena,
             items[0..len],
@@ -1373,6 +1384,7 @@ pub const CoordCatalog = struct {
             .text = try arena.dupe(u8, slot.result.text),
             .details_json = try arena.dupe(u8, slot.result.details_json),
             .failed = slot.result.failed,
+            .created_plan = slot.result.created_plan,
         };
     }
 };

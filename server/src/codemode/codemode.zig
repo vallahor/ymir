@@ -2101,6 +2101,7 @@ fn record_nested(
         .structured = call.structured,
         .number = call.number,
         .patch = patch,
+        .created_plan = result.created_plan,
     });
     return result;
 }
@@ -2153,6 +2154,7 @@ fn nested_record(runner: *Runner, call: catalog_module.Nested) Allocator.Error!v
         .number = call.number,
         .patch = try arena.dupe(u8, kept_patch),
         .patch_omitted = kept_patch.len < call.patch.len,
+        .created_plan = call.created_plan,
     });
 }
 
