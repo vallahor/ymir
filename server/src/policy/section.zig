@@ -23,8 +23,8 @@ const INTRO = "This session has a security policy: these rules hold for every ro
     "calls, codemode scripts, helpers, MCP tools). A deny refuses the call, and the refusal is " ++
     "final for that call: the same action in another form is refused too. ";
 const INTRO_ASK = "An ask waits for the user's approval on a card. ";
-const INTRO_ASK_WORKER = "An ask is a deny for a worker: a worker cannot ask the user yet, so " ++
-    "report the block to your parent. ";
+const INTRO_ASK_WORKER = "An ask waits for an approval: a worker cannot ask the user, so your " ++
+    "parent decides (by its policy, or its user's card). ";
 const INTRO_LIMIT =
     "Limit: this is the policy when the session started; a change arrives as a notice.\n";
 
@@ -69,47 +69,91 @@ fn overridden(policy: *const Policy, layer: action.Layer, rule: *const rules.Rul
     return false;
 }
 
+/// Is `rule` of `layer` one of the block's lines: a deny or ask this role can meet that no
+/// more local user-owned rule covers (a narrow layer's rules always count)?
+fn effective(policy: *const Policy, layer: action.Layer, rule: *const rules.Rule) bool {
+    if (rule.decision == .allow or !role_meets(policy.role, rule.kind)) return false;
+    const narrow = !action.is_user_owned(layer) or policy.closed.contains(layer);
+    return narrow or !overridden(policy, layer, rule);
+}
+
+/// The block's lines in order: the effective rules, each line once (a rule whose line an
+/// earlier rule already gives is skipped). Bounded by the policy's rules.
+const Lines = struct {
+    policy: *const Policy,
+    layer_index: u32 = 0,
+    rule_index: u32 = 0,
+
+    fn next(lines: *Lines) ?*const rules.Rule {
+        while (lines.layer_index < action.TEXT_LAYERS.len) {
+            const layer = action.TEXT_LAYERS[lines.layer_index];
+            const list = lines.policy.layer_rules(layer);
+            if (lines.rule_index >= list.len) {
+                lines.layer_index += 1;
+                lines.rule_index = 0;
+                continue;
+            }
+            const rule = &list[lines.rule_index];
+            const before: Lines = .{
+                .policy = lines.policy,
+                .layer_index = lines.layer_index,
+                .rule_index = lines.rule_index,
+            };
+            lines.rule_index += 1;
+            if (!effective(lines.policy, layer, rule)) continue;
+            if (!before.listed(rule)) return rule;
+        }
+        return null;
+    }
+
+    /// Does an effective rule before this position give the same line as `rule`?
+    fn listed(end: Lines, rule: *const rules.Rule) bool {
+        for (action.TEXT_LAYERS[0 .. end.layer_index + 1], 0..) |layer, index| {
+            const list = end.policy.layer_rules(layer);
+            const count = if (index == end.layer_index) end.rule_index else list.len;
+            for (list[0..count]) |*earlier| {
+                if (!std.mem.eql(u8, earlier.text, rule.text)) continue;
+                if (!std.mem.eql(u8, earlier.why, rule.why)) continue;
+                if (effective(end.policy, layer, earlier)) return true;
+            }
+        }
+        return false;
+    }
+};
+
 /// Writes the block; nothing when no effective deny or ask rule applies or the block is off.
+/// The lines go in order while they fit `SECTION_BYTES_MAX`; the first that does not fit
+/// ends the list with the count of the lines left.
 pub fn write(w: *std.Io.Writer, policy: *const Policy, on: bool) std.Io.Writer.Error!void {
     if (!on) return;
     var count: u32 = 0;
+    var counting: Lines = .{ .policy = policy };
+    while (counting.next()) |_| count += 1;
+    if (count == 0) return;
+    try w.writeAll(OPEN);
+    try w.writeAll(INTRO);
+    try w.writeAll(if (policy.role == .main) INTRO_ASK else INTRO_ASK_WORKER);
+    try w.writeAll(INTRO_LIMIT);
     var bytes: u32 = 0;
     var listed: u32 = 0;
-    // Two passes over the rules: the first counts, the second writes within the cap.
-    for ([_]bool{ false, true }) |emit| {
-        if (emit and count == 0) return;
-        if (emit) {
-            try w.writeAll(OPEN);
-            try w.writeAll(INTRO);
-            try w.writeAll(if (policy.role == .main) INTRO_ASK else INTRO_ASK_WORKER);
-            try w.writeAll(INTRO_LIMIT);
+    var lines: Lines = .{ .policy = policy };
+    while (lines.next()) |rule| : (listed += 1) {
+        const line_bytes: u32 = @intCast(rule.text.len + 1 + if (rule.why.len > 0)
+            rule.why.len + 4
+        else
+            0);
+        if (bytes + line_bytes > SECTION_BYTES_MAX) {
+            try w.print(
+                "{d} more rules not listed; a refusal names its rule.\n",
+                .{count - listed},
+            );
+            break;
         }
-        for (action.TEXT_LAYERS) |layer| {
-            const narrow = !action.is_user_owned(layer) or policy.closed.contains(layer);
-            for (policy.layer_rules(layer)) |*rule| {
-                if (rule.decision == .allow or !role_meets(policy.role, rule.kind)) continue;
-                if (!narrow and overridden(policy, layer, rule)) continue;
-                if (!emit) {
-                    count += 1;
-                    continue;
-                }
-                const line_bytes: u32 = @intCast(rule.text.len + 1 + if (rule.why.len > 0)
-                    rule.why.len + 4
-                else
-                    0);
-                if (bytes + line_bytes > SECTION_BYTES_MAX) continue;
-                bytes += line_bytes;
-                listed += 1;
-                try w.writeAll(rule.text);
-                if (rule.why.len > 0) try w.print("  ({s})", .{rule.why});
-                try w.writeByte('\n');
-            }
-        }
+        bytes += line_bytes;
+        try w.writeAll(rule.text);
+        if (rule.why.len > 0) try w.print("  ({s})", .{rule.why});
+        try w.writeByte('\n');
     }
-    if (listed < count) try w.print(
-        "{d} more rules not listed; a refusal names its rule.\n",
-        .{count - listed},
-    );
     try w.writeAll(CLOSE);
 }
 
@@ -230,6 +274,59 @@ test "policy_section: the cap counts the rest" {
     defer testing.allocator.free(block);
     try testing.expect(std.mem.find(u8, block, "more rules not listed") != null);
     try testing.expect(block.len < SECTION_BYTES_MAX + 600);
+}
+
+test "policy_section: the block bytes of each role; a repeated line is listed once" {
+    var policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"exec git push *\",\"why\":\"the parent merges\"}," ++
+            "{\"ask\":\"exec npm publish *\"},{\"allow\":\"file.write notes/**\"}," ++
+            "{\"deny\":\"file.write secret/**\"},{\"deny\":\"spawn * model=*opus*\"}," ++
+            "{\"deny\":\"exec git push *\",\"why\":\"the parent merges\"}]}",
+    }, .{ .workspace = "/p" });
+    defer policy.deinit();
+    const head = "\n<security_policy>\nThis session has a security policy: these rules hold for " ++
+        "every route (direct calls, codemode scripts, helpers, MCP tools). A deny refuses the " ++
+        "call, and the refusal is final for that call: the same action in another form is " ++
+        "refused too. ";
+    const limit = "Limit: this is the policy when the session started; a change arrives as a " ++
+        "notice.\n";
+    const all = "deny exec git push *  (the parent merges)\nask exec npm publish *\n" ++
+        "deny file.write secret/**\ndeny spawn * model=*opus*\n</security_policy>\n";
+    const main_block = try section_of(&policy);
+    defer testing.allocator.free(main_block);
+    try testing.expectEqualStrings(head ++ "An ask waits for the user's approval on a card. " ++
+        limit ++ all, main_block);
+    policy.role = .worker;
+    const worker_block = try section_of(&policy);
+    defer testing.allocator.free(worker_block);
+    const worker_head = head ++ "An ask waits for an approval: a worker cannot ask the user, " ++
+        "so your parent decides (by its policy, or its user's card). ";
+    try testing.expectEqualStrings(worker_head ++ limit ++ all, worker_block);
+    policy.role = .reviewer;
+    const reviewer_block = try section_of(&policy);
+    defer testing.allocator.free(reviewer_block);
+    try testing.expectEqualStrings(worker_head ++ limit ++
+        "deny exec git push *  (the parent merges)\nask exec npm publish *\n" ++
+        "</security_policy>\n", reviewer_block);
+}
+
+test "policy_section: the first line past the cap ends the list; the count holds it" {
+    var json: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer json.deinit();
+    try json.writer.writeAll("{\"rules\":[{\"deny\":\"exec a *\",\"why\":\"");
+    for (0..990) |_| try json.writer.writeByte('x');
+    try json.writer.writeAll("\"},{\"deny\":\"exec b *\",\"why\":\"");
+    for (0..100) |_| try json.writer.writeByte('y');
+    try json.writer.writeAll("\"},{\"deny\":\"exec c *\"}]}");
+    var policy = try Policy.load(testing.allocator, &.{json.written()}, .{ .workspace = "/p" });
+    defer policy.deinit();
+    const block = try section_of(&policy);
+    defer testing.allocator.free(block);
+    try testing.expect(std.mem.find(u8, block, "\ndeny exec a *  (xxx") != null);
+    try testing.expect(std.mem.find(u8, block, "exec b *") == null);
+    try testing.expect(std.mem.find(u8, block, "exec c *") == null);
+    try testing.expect(std.mem.endsWith(u8, block, "x)\n2 more rules not listed; a refusal " ++
+        "names its rule.\n</security_policy>\n"));
 }
 
 test "policy_section_change: a notice only when the block changed" {
