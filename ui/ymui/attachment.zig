@@ -6,6 +6,7 @@ const element = @import("element.zig");
 const component = @import("component.zig");
 const progress = @import("progress.zig");
 const badge = @import("badge.zig");
+const image = @import("image.zig");
 const Key = @import("id.zig").Key;
 
 pub const Kind = enum {
@@ -29,6 +30,23 @@ pub const Kind = enum {
 pub const State = union(enum) { pending, uploading: ?f32, done, failed };
 pub const Variant = enum { chip, card };
 
+/// The renderer owns the image. Cells use the attachment's kind icon instead.
+pub const Preview = struct {
+    source: image.ImageId,
+    source_size: ?@import("metrics.zig").Size = null,
+    alt: []const u8 = "",
+};
+
+/// Optional non-interactive content, in a clipped slot two text lines high.
+pub const Content = struct {
+    draw: *const fn (*context.Context, ContentState) context.Error!void,
+};
+
+pub const ContentState = struct {
+    color: command.ColorToken,
+    state: State,
+};
+
 pub const AttachmentOptions = struct {
     key: Key = .none,
     tag: []const u8 = "",
@@ -36,6 +54,8 @@ pub const AttachmentOptions = struct {
     /// Byte size, when known.
     size: ?u64 = null,
     description: []const u8 = "",
+    preview: ?Preview = null,
+    content: ?Content = null,
     state: State = .done,
     variant: Variant = .chip,
     axis: element.Direction = .row,
@@ -73,8 +93,9 @@ pub fn attachment(
     });
     defer element.box_end(ctx);
     var result = try header(ctx, name, options, id);
+    if (upload_rows(options)) try upload_metadata(ctx, options);
+    if (options.content) |content| try draw_content(ctx, content, options);
     if (options.state == .uploading) {
-        if (upload_rows(options)) try upload_metadata(ctx, options);
         try progress.progress_bar(ctx, @src(), options.state.uploading, .{
             .tag = "attachment_progress",
             .width = .grow,
@@ -143,17 +164,63 @@ fn media_and_details(
     });
     defer element.box_end(ctx);
     const color: command.ColorToken = if (options.disabled) .faint else .muted;
+    try draw_media(ctx, name, options, color);
+    if (upload_rows(options)) {
+        try file_name(ctx, name, options, id);
+    } else {
+        try details(ctx, name, options, color, id);
+    }
+}
+
+fn draw_media(
+    ctx: *context.Context,
+    name: []const u8,
+    options: AttachmentOptions,
+    color: command.ColorToken,
+) context.Error!void {
+    if (ctx.metrics.unit == .pixel) {
+        if (options.preview) |preview| {
+            const line = ctx.metrics.line;
+            const vertical = options.axis == .column;
+            _ = try image.image(ctx, @src(), .{
+                .tag = "attachment_preview",
+                .source = preview.source,
+                .source_size = preview.source_size,
+                .fit = .cover,
+                .alt = if (preview.alt.len != 0) preview.alt else name,
+                .width = line * (if (vertical) @as(f32, 4) else @as(f32, 2)),
+                .height = line * (if (vertical) @as(f32, 3) else @as(f32, 2)),
+                .disabled = options.disabled,
+            });
+            return;
+        }
+    }
     const icon = options.kind.icon();
     _ = try element.label(ctx, @src(), icon.glyph(), .{
         .icon = icon,
         .color = color,
         .wrap = .none,
     });
-    if (upload_rows(options)) {
-        try file_name(ctx, name, options, id);
-    } else {
-        try details(ctx, name, options, color, id);
-    }
+}
+
+fn draw_content(
+    ctx: *context.Context,
+    content: Content,
+    options: AttachmentOptions,
+) context.Error!void {
+    _ = try element.box_begin(ctx, @src(), .{
+        .tag = "attachment_content",
+        .width = .grow,
+        .height = .{ .fixed = ctx.metrics.line * 2 },
+        .direction = .column,
+        .clip_x = true,
+        .clip_y = true,
+    });
+    defer element.box_end(ctx);
+    try content.draw(ctx, .{
+        .color = if (options.disabled) .faint else .text,
+        .state = options.state,
+    });
 }
 
 fn upload_metadata(ctx: *context.Context, options: AttachmentOptions) context.Error!void {
