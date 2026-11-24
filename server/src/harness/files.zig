@@ -1532,6 +1532,19 @@ fn in_skipped_folder(relative: []const u8) bool {
     return false;
 }
 
+/// The order of grep's files and find's paths: by part, so `a/b` comes before `a-b` (`/` sorts
+/// before every other byte), then byte order; as rg --sort path. The reference sorts hits and
+/// paths this way (a0301b53d:src/harness/search.odin:420, grep_format, find_format).
+fn path_less(_: void, a: []const u8, b: []const u8) bool {
+    for (a[0..@min(a.len, b.len)], b[0..@min(a.len, b.len)]) |x, y| {
+        if (x == y) continue;
+        if (x == '/') return true;
+        if (y == '/') return false;
+        return x < y;
+    }
+    return a.len < b.len;
+}
+
 /// The walk's order: at each level the files in name order, then each folder's files.
 fn walk_order(_: void, a: []const u8, b: []const u8) bool {
     var a_rest = a;
@@ -2419,6 +2432,8 @@ pub fn grep(
             error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
         };
         if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
+        // Rows, the limit cut and the spill file follow the file order.
+        std.mem.sort([]const u8, walked.files.items, {}, path_less);
         files = walked.files.items;
         truncated = walked.truncated;
         prefix = try walk_prefix(arena, context, full);
@@ -2730,6 +2745,8 @@ pub fn find(
     };
     if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
     const prefix = try walk_prefix(arena, context, full);
+    // Sorted before the limit: the cut keeps the first paths in this order.
+    std.mem.sort([]const u8, walked.files.items, {}, path_less);
     var paths: std.ArrayList([]const u8) = .empty;
     var total: u64 = 0;
     for (walked.files.items) |file| {
@@ -4092,10 +4109,10 @@ test "harness files: grep and find skip the .gitignore'd files on every backend;
         ) else try fixture.search(grep, call.args, false);
         walk_text.* = result.text;
     }
-    try testing.expectEqualStrings("secret10.txt:1:word\ndocs/a/gen.txt:1:word\nsrc/keep.log:1:w" ++
-        "ord\nsrc/main.zig:1:word\nsrc/build/out.txt:1:word\n", walk_texts[0]);
+    try testing.expectEqualStrings("docs/a/gen.txt:1:word\nsecret10.txt:1:word\nsrc/build/out" ++
+        ".txt:1:word\nsrc/keep.log:1:word\nsrc/main.zig:1:word\n", walk_texts[0]);
     try testing.expectEqualStrings(
-        "src/keep.log:1:word\nsrc/main.zig:1:word\nsrc/build/out.txt:1:word\n",
+        "src/build/out.txt:1:word\nsrc/keep.log:1:word\nsrc/main.zig:1:word\n",
         walk_texts[1],
     );
     const grep_lines = try std.mem.concat(
@@ -4871,8 +4888,8 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
         .{
             .find = false,
             .args = "{\"pattern\":\"word\",\"glob\":\"*\",\"expand\":\"none\"}",
-            .text = "a.log:1:word\n.hidden/c.txt:1:word\n.ymir/settings.json:1:word\n" ++
-                ".ymir/local/project.json:1:word\nbuild/b.txt:1:word\nsrc/.env:1:word\n" ++
+            .text = ".hidden/c.txt:1:word\n.ymir/local/project.json:1:word\n" ++
+                ".ymir/settings.json:1:word\na.log:1:word\nbuild/b.txt:1:word\nsrc/.env:1:word\n" ++
                 "src/main.zig:1:word\n",
         },
         // No glob: the walk's rules alone.
@@ -4897,6 +4914,50 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
     for (matched.files.items) |file| try listed.print(arena, "{s};", .{file});
     try testing.expectEqualStrings(".gitignore;a.log;.hidden/c.txt;.ymir/settings.json;" ++
         "build/b.txt;src/.env;src/main.zig;", listed.items);
+}
+
+test "harness files: grep rows and find paths sort by part, before the limit cuts them" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_][]const u8{ "z.txt", "a-b.txt", "a/c/d.txt", "a/b.txt" }) |path|
+        try fixture.put(path, "word\n");
+    const cases = [_]struct { find: bool, args: []const u8, text: []const u8 }{
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"expand\":\"none\"}",
+            .text = "a/b.txt:1:word\na/c/d.txt:1:word\na-b.txt:1:word\nz.txt:1:word\n",
+        },
+        .{
+            .find = false,
+            .args = "{\"pattern\":\"word\",\"expand\":\"none\",\"limit\":2}",
+            .text = "[cut: 2 of 4 lines shown; the last line says more]\na/b.txt:1:word\n" ++
+                "a/c/d.txt:1:word\n[2 more lines: 2 of 4 lines shown (4 matching lines in 4 " ++
+                "files); narrow the pattern or the path, or raise limit]\n",
+        },
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"*.txt\"}",
+            .text = "summary: 4 files in 3 folders\n\"a/\"[1]: b.txt\n\"a/c/\"[1]: d.txt\n" ++
+                "\"./\"[2]: a-b.txt,z.txt\n",
+        },
+        .{
+            .find = true,
+            .args = "{\"pattern\":\"*.txt\",\"limit\":3}",
+            .text = "summary: 4 files in 3 folders\nshown: 3 of 4 files (limit=4 shows all)\n" ++
+                "\"a/\"[1]: b.txt\n\"a/c/\"[1]: d.txt\n\"./\"[1]: a-b.txt\n",
+        },
+    };
+    for (cases) |case| {
+        const result = if (case.find)
+            try fixture.search(find, case.args, false)
+        else
+            try fixture.search(grep, case.args, false);
+        testing.expectEqualStrings(case.text, result.text) catch |err| {
+            std.debug.print("args {s}\n", .{case.args});
+            return err;
+        };
+    }
 }
 
 test "harness files: a grep on a path that moved names the same name elsewhere in the checkout" {
