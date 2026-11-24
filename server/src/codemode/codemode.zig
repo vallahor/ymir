@@ -1933,6 +1933,8 @@ fn begin_nested(
     );
     // A write and an edit always make their details: the record keeps their patch.
     const job = try start_catalog(runner, ev.arena, name, args_json, structured or target.is_patch());
+    // A stop that ended the gate's approval wait: the call stays unfinished, the run stops.
+    if (runner.gate_refused and runner.options.stop.load(.acquire)) try eval.check_stop(ev, 0);
     runner.observed = number;
     return .{
         .job = job,

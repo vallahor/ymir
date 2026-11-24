@@ -1337,6 +1337,42 @@ test "agent core: a denied ask gives the gate's mode or rule text, else the defa
     try h.finish();
 }
 
+test "agent core: a stop during an approval refuses the call with the mode text and the guide" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{
+                .call_id = call.id,
+                .what = "ls",
+                .refused = "Blocked by ymir's ask mode (the user did not allow it).",
+            } };
+        }
+    };
+    const replies = [_]fake.Reply{.{ .script = .{ .tool = "ls" } }};
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.gate = .{ .check_fn = Gate.check };
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    // No answer: the pull returns at the card, and the stop ends the wait.
+    try pull(&h.native, &out, null);
+    try testing.expect(agent.abort());
+    try testing.expect(agent.next() == null);
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqualStrings(
+        "Blocked by ymir's ask mode (the user did not allow it).\n" ++ NO_CHANGE_GUIDE,
+        results[0].tool_result.parts[0].text,
+    );
+    try testing.expect(results[0].tool_result.is_error);
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: a worker's batch posts every ask before it waits for any; the calls run after" {
     const Gate = struct {
         log: std.ArrayList(u8) = .empty,

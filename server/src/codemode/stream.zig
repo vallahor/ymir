@@ -504,12 +504,24 @@ fn check_gate(
     while (!stream.ended) stream.changed.waitUncancelable(stream.io, &stream.mutex);
     stream.mutex.unlock(stream.io);
     if (stream.stop.load(.acquire)) return "interrupted";
-    return stream.config.gate.nested_refusal(
-        arena,
-        call,
-        stream.config.approval,
-        &stream.approval_denied,
-    );
+    const waiter: ?seam.ApprovalWait = if (stream.config.approval != null)
+        .{ .context = stream, .wait = approval_wait }
+    else
+        null;
+    return stream.config.gate.nested_refusal(arena, call, waiter, &stream.approval_denied);
+}
+
+/// The owner's approval wait. A stop that ends it stops the run at once, not after the next
+/// forward of the turn's stop: the call that waited stays unfinished.
+fn approval_wait(
+    context: *anyopaque,
+    approval: seam.Approval,
+) Allocator.Error!seam.ApprovalWait.Outcome {
+    const stream: *Stream = @ptrCast(@alignCast(context));
+    const owner = stream.config.approval.?;
+    const outcome = try owner.wait(owner.context, approval);
+    if (outcome == .stopped) stream.stop.store(true, .release);
+    return outcome;
 }
 
 fn run_main(stream: *Stream) void {

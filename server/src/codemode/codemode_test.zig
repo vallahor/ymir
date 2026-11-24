@@ -2239,6 +2239,37 @@ const AllThere = struct {
     }
 };
 
+test "codemode: a stop during the gate's approval wait leaves the call unfinished" {
+    const Stopper = struct {
+        stop: *std.atomic.Value(bool),
+        fn check(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            _: []const u8,
+        ) std.mem.Allocator.Error![]const u8 {
+            const stopper: *@This() = @ptrCast(@alignCast(context));
+            stopper.stop.store(true, .release);
+            return "interrupted";
+        }
+    };
+    var r: Run = .init();
+    defer r.deinit();
+    var all: AllThere = .{};
+    var stopper: Stopper = .{ .stop = &r.stop };
+    var o = r.opts();
+    o.files = all.files();
+    o.gate = .{ .context = &stopper, .check = Stopper.check };
+    try r.go("tools.write{path='made.txt', content='x'}", o);
+    try testing.expect(r.result.failed);
+    try testing.expectEqualStrings(
+        "[stopped]\ncancelled\n\ntrace[1]{line,call,outcome,effect:raw}:\n" ++
+            "  1,write made.txt,not finished,-\nnet: no file changed\nverified: none in this run",
+        r.result.text,
+    );
+    try testing.expectEqual(0, r.fake.calls.items.len);
+}
+
 test "codemode notes: a script that rewrote 2 existing files whole gets the replace_all note once per session" {
     var r: Run = .init();
     defer r.deinit();

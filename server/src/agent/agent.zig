@@ -2731,7 +2731,11 @@ fn run_batch(native: *Native) TurnError!bool {
     const explored = for (texts) |text| {
         if (std.mem.find(u8, text, explore.HEAD) != null) break true;
     } else false;
-    const batch_stopped = native.stopped();
+    // A stop that ended an approval wait ran nothing: the refusals get the guide, as a deny.
+    const not_refused = for (slots[0..count_calls]) |slot| {
+        if (!slot.refused) break true;
+    } else false;
+    const batch_stopped = native.stopped() and not_refused;
     const guide_line = if (batch_stopped) "" else try native.guide.turn(
         arena,
         context,
@@ -3159,8 +3163,8 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
         .ask => |approval| {
             // The gate's texts last only until its next check: keep the refusal.
             const refused = try arena.dupe(u8, approval.refused);
+            // A stop during the wait refuses the call, as a deny: the user did not allow it.
             if (try native.wait_approval(approval)) return true;
-            if (native.stopped()) return false;
             slot.result = .{ .text = refused, .is_error = true };
             slot.refused = true;
             return false;
