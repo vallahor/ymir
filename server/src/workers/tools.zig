@@ -1041,7 +1041,10 @@ fn check_start_step(
     return null;
 }
 
-fn worktree_base(coordinator: *Coordinator, arena: Allocator) Allocator.Error!?[]const u8 {
+pub fn worktree_base(
+    coordinator: *Coordinator,
+    arena: Allocator,
+) Allocator.Error!?[]const u8 {
     const io = coordinator.io orelse return null;
     const output = (try git(
         arena,

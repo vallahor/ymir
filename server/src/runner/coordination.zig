@@ -36,6 +36,7 @@ const red_green_run = @import("red_green_run.zig");
 const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
 const agent_module = @import("agent.zig");
+const policy_check = @import("../policy/check.zig");
 
 gpa: Allocator,
 io: std.Io,
@@ -708,6 +709,88 @@ fn consult(
     } });
 }
 
+test "runner coordination: the policy reads the run rows, so a deny rule refuses a resume" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "builder", .session = "s_1", .cwd = "/p" },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_r",
+        .parent = "builder",
+        .name = "checker",
+        .agent = .reviewer,
+        .model = "p/claude-opus-4",
+        .worktree = true,
+        .state = .done,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_live",
+        .parent = "builder",
+        .model = "p/claude-opus-4",
+        .state = .running,
+    }, "s_1", null);
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_other",
+        .parent = "owner",
+        .model = "p/claude-opus-4",
+        .state = .done,
+    }, "s_1", null);
+    const runs = coordination.policy_runs();
+    const vtable = runs.vtable.?;
+    // By id and by the name of the caller's child.
+    for ([_][]const u8{ "yw_r", "checker" }) |name| {
+        const found = (try vtable.run(runs.context, arena, name)).?;
+        try testing.expectEqualStrings("yw_r", found.id);
+        try testing.expectEqual(run_module.Agent.reviewer, found.agent);
+        try testing.expectEqualStrings("p/claude-opus-4", found.model);
+        try testing.expect(found.worktree);
+        try testing.expectEqual(run_module.State.done, found.state);
+        try testing.expect(found.child);
+    }
+    try testing.expect(!(try vtable.run(runs.context, arena, "yw_other")).?.child);
+    try testing.expectEqual(null, try vtable.run(runs.context, arena, "yw_none"));
+    // No agent: no model of the caller.
+    try testing.expectEqualStrings("", try vtable.caller_model(runs.context, arena));
+
+    var policy = try policy_check.Policy.load(
+        gpa,
+        &.{"{\"rules\":[{\"deny\":\"spawn * model=*opus*\"}]}"},
+        .{ .home = "/h", .workspace = "/p" },
+    );
+    defer policy.deinit();
+    const Case = struct { tool: []const u8, args: []const u8, deny: bool };
+    const cases = [_]Case{
+        .{ .tool = "worker", .args = "{\"action\":\"resume\",\"id\":\"yw_r\"}", .deny = true },
+        .{ .tool = "msg", .args = "{\"to\":\"yw_r\",\"text\":\"go on\"}", .deny = true },
+        .{ .tool = "msg", .args = "{\"to\":\"yw_live\",\"text\":\"go on\"}", .deny = false },
+        .{ .tool = "msg", .args = "{\"to\":\"yw_other\",\"text\":\"go on\"}", .deny = false },
+        .{
+            .tool = "worker",
+            .args = "{\"action\":\"model\",\"id\":\"yw_live\",\"model\":\"p/claude-opus-4\"}",
+            .deny = false,
+        },
+    };
+    for (cases) |case| {
+        const outcome = try policy_check.check(
+            arena,
+            &policy,
+            .{ .tool = case.tool, .args = case.args, .runs = runs },
+            .worker,
+            .{},
+            .{},
+        );
+        try testing.expectEqual(case.deny, outcome.decision == .deny);
+    }
+}
+
 test "runner coordination: consult requires a question before it checks the caller's role" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
@@ -767,6 +850,71 @@ fn start_model(context: *anyopaque, arena: Allocator) Allocator.Error![]const u8
     if (stats.provider.len > 0 and stats.model.len > 0)
         return arena.print("{s}/{s}", .{ stats.provider, stats.model });
     return agent.selected(arena);
+}
+
+/// What the policy check reads for the coordination actions of this caller's calls: its
+/// model, its worktree default and the run rows.
+pub fn policy_runs(coordination: *Coordination) policy_check.Runs {
+    return .{ .context = coordination, .vtable = &POLICY_RUNS };
+}
+
+const POLICY_RUNS: policy_check.Runs.VTable = .{
+    .caller_model = policy_caller_model,
+    .worktree_default = policy_worktree_default,
+    .run = policy_run,
+};
+
+fn policy_caller_model(context: ?*anyopaque, arena: Allocator) Allocator.Error![]const u8 {
+    return start_model(context.?, arena);
+}
+
+fn policy_worktree_default(context: ?*anyopaque, arena: Allocator) Allocator.Error!bool {
+    const coordination: *Coordination = @ptrCast(@alignCast(context.?));
+    return try coordination.coordinator.worktree_base(arena) != null;
+}
+
+fn policy_run(
+    context: ?*anyopaque,
+    arena: Allocator,
+    name: []const u8,
+) Allocator.Error!?policy_check.RunFacts {
+    const coordination: *Coordination = @ptrCast(@alignCast(context.?));
+    return coordination.run_facts(arena, name) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => |rest| {
+            // The tool reads the same rows: it finds no run either.
+            std.log.warn("coordination: the run {s} did not read: {t}", .{ name, rest });
+            return null;
+        },
+    };
+}
+
+/// Run `name` (an id, or the name of the caller's child) as the policy check reads it.
+fn run_facts(
+    coordination: *Coordination,
+    arena: Allocator,
+    name: []const u8,
+) !?policy_check.RunFacts {
+    var statement = try coordination.db.prepare("SELECT id, state, data, parent = ?2 FROM run " ++
+        "WHERE id = ?1 OR (name = ?1 AND parent = ?2) ORDER BY id = ?1 DESC, created DESC " ++
+        "LIMIT 1");
+    defer statement.finalize();
+    try statement.bind_text(1, name);
+    try statement.bind_text(2, coordination.coordinator.caller.id);
+    if (!try statement.step()) return null;
+    const state = std.meta.stringToEnum(
+        run_module.State,
+        statement.column_text(1),
+    ) orelse return error.BadRow;
+    const run = try run_module.Run.decode(arena, statement.column_text(2));
+    return .{
+        .id = try arena.dupe(u8, statement.column_text(0)),
+        .agent = run.agent,
+        .model = run.model,
+        .worktree = run.worktree,
+        .state = state,
+        .child = statement.column_int(3) == 1,
+    };
 }
 
 /// start{task, step?, of?, scout or scout_skip, name?, ...}: starts a worker run; without a

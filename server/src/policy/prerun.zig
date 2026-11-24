@@ -250,6 +250,7 @@ pub fn prerun(
     session: check_module.Session,
     resolver: check_module.Resolver,
     grants: check_module.Grants,
+    runs: check_module.Runs,
     call_id: []const u8,
     guided: ?Guided,
 ) Error!Prerun {
@@ -259,7 +260,12 @@ pub fn prerun(
     var seen: std.ArrayList([]const u8) = .empty;
     for (calls) |literal| {
         const tool = tool_of(literal) orelse continue;
-        const call: check_module.Call = .{ .tool = tool, .args = literal.args, .id = call_id };
+        const call: check_module.Call = .{
+            .tool = tool,
+            .args = literal.args,
+            .id = call_id,
+            .runs = runs,
+        };
         // The same entry as the per-call gate: the inline-code refusal comes first.
         const outcome =
             try check_module.check_call(arena, io, policy, call, session, resolver, grants);
@@ -479,7 +485,7 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     );
     defer policy.deinit();
     const main =
-        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1", null);
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
     try testing.expectEqual(@as(usize, 2), main.refused.len);
     try testing.expect(std.mem.startsWith(u8, main.text, REFUSED));
     try testing.expect(std.mem.find(
@@ -491,14 +497,24 @@ test "policy_prerun: every refused literal call, named at once, rules once" {
     const first = std.mem.find(u8, main.text, "docs are generated").?;
     try testing.expect(std.mem.find(u8, main.text[first + 1 ..], "docs are generated") == null);
     // A worker's ask waits for its answer when the call runs: no pre-run refusal.
-    const worker =
-        try prerun(arena.allocator(), testing.io, &policy, calls, .worker, .{}, .{}, "c1", null);
+    const worker = try prerun(
+        arena.allocator(),
+        testing.io,
+        &policy,
+        calls,
+        .worker,
+        .{},
+        .{},
+        .{},
+        "c1",
+        null,
+    );
     try testing.expectEqual(@as(usize, 2), worker.refused.len);
     // No deny: the script runs.
     var open = try Policy.load(testing.allocator, &.{}, .{ .workspace = "/p" });
     defer open.deinit();
     const opened =
-        try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, "c1", null);
+        try prerun(arena.allocator(), testing.io, &open, calls, .main, .{}, .{}, .{}, "c1", null);
     try testing.expectEqualStrings("", opened.text);
 }
 
@@ -571,6 +587,7 @@ test "policy_prerun: one audit row per refused call" {
         .main,
         .{},
         .{},
+        .{},
         "script-1",
         null,
     );
@@ -605,7 +622,7 @@ test "policy_prerun: every refused call and every deny rule of a chain" {
         "{\"deny\":\"exec chmod *\"},{\"deny\":\"file.write docs/**\"}]}"}, .{ .workspace = "/p" });
     defer policy.deinit();
     const result =
-        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, "c1", null);
+        try prerun(arena.allocator(), testing.io, &policy, calls, .main, .{}, .{}, .{}, "c1", null);
     try testing.expectEqual(@as(usize, 3), result.refused.len);
     try testing.expect(std.mem.find(
         u8,
