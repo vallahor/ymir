@@ -1016,7 +1016,7 @@ fn policy_notice(native: *Native, arena: Allocator) TurnError!void {
     native.policy_known.clearRetainingCapacity();
     try native.policy_known.appendSlice(native.gpa, now);
     try native.save(false);
-    try native.append_user_text(change);
+    try native.history.append_text(.user, change);
     // The stored notice comes back with the history; a reopened agent knows the block in
     // force from its first request, so the notice is never sent twice.
     try native.save(true);
