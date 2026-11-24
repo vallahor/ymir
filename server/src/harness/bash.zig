@@ -35,8 +35,12 @@ const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
 pub const NO_BASH = "no bash on this machine; use tools.pwsh";
 const KILL_REASON = "the call asked to kill the job";
 /// `user`: a user's shell line (`command/exec`). The item keeps the output as the command
-/// wrote it: absolute paths, the direct cut, and the trailer only when it failed.
+/// wrote it: absolute paths, the direct cut and then USER_CUT when it is cut; no trailer, as the
+/// exit code is a field of the item.
 pub const Presentation = enum { direct, script, user };
+
+/// The last line of a user's shell line whose output is cut.
+pub const USER_CUT = "[truncated]";
 
 /// What a call's details hold.
 pub const DetailsWant = struct {
@@ -687,17 +691,25 @@ fn command_end(
     var details_facts = facts;
     if (facts.code != 0 and both_shown.ptr != both.ptr)
         details_facts.errors = try bash_known.error_lines(arena, both);
-    const plain = presentation != .direct and !facts.failed();
+    const trailer = switch (presentation) {
+        .direct => true,
+        .script => facts.failed(),
+        .user => false,
+    };
+    const line_end = shown.text.len > 0 and shown.text[shown.text.len - 1] != '\n';
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
     writer.writeAll(shown.text) catch return error.OutOfMemory;
-    if (!plain) {
-        if (shown.text.len > 0 and shown.text[shown.text.len - 1] != '\n')
-            writer.writeByte('\n') catch return error.OutOfMemory;
+    if (trailer) {
+        if (line_end) writer.writeByte('\n') catch return error.OutOfMemory;
         bash_facts.write_trailer(writer, facts) catch return error.OutOfMemory;
     }
     // The marker of a script's cut ends the text, after the trailer.
     if (script) |cut| writer.writeAll(cut.mark) catch return error.OutOfMemory;
+    if (presentation == .user and preview.cut) {
+        if (line_end) writer.writeByte('\n') catch return error.OutOfMemory;
+        writer.writeAll(USER_CUT) catch return error.OutOfMemory;
+    }
     const details = if (want.structured)
         try details_of(arena, finished, details_facts, preview, presentation, want.output)
     else
@@ -971,7 +983,7 @@ fn wait_foreground(
 
 /// A user's shell line (`command/exec`) that ended, as its item keeps it.
 pub const UserEnd = struct {
-    /// The text the bash tool gives: the output within the tool cap, then the end.
+    /// The output within the tool cap, then USER_CUT when it is cut.
     text: []const u8,
     /// Null: the command did not exit by itself.
     exit: ?u32,

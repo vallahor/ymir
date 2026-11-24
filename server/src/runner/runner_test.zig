@@ -4785,6 +4785,44 @@ test "runner: the next turn's prompt has each ended shell line first, but not on
     try testing.expectEqual(@as(usize, 0), count(next, "echo seen"));
 }
 
+test "runner: a shell line's exit code and cut mark follow its output in item and prompt" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var system: @import("../clock.zig").SystemClock = .init(testing.io);
+    var procs: Procs = undefined;
+    try start_shells(fixture, &procs, &system);
+    defer procs.deinit();
+    var gate = try mode_gate(fixture, .full);
+    defer gate.deinit();
+    var runner = try shell_runner(fixture, &procs, &gate);
+    defer runner.close();
+    testing.allocator.free(try exec(fixture, &runner, 1, "printf out; exit 3"));
+    try wait_command(&runner);
+    const failed = try fixture.take();
+    defer testing.allocator.free(failed);
+    // The item has the output with no trailer; the code is its own field.
+    try testing.expectEqual(@as(usize, 1), count(failed, "\"output\":\"out\",\"exit\":3}"));
+    testing.allocator.free(try exec(fixture, &runner, 2, "seq 1 200000"));
+    try wait_command(&runner);
+    const cut = try fixture.take();
+    defer testing.allocator.free(cut);
+    try testing.expectEqual(@as(usize, 1), count(cut, "200000\\n[truncated]\",\"exit\":0}"));
+    try start_turn(&runner, 3);
+    const turn = try fixture.take();
+    defer testing.allocator.free(turn);
+    // A code other than 0 is a line after the output.
+    try testing.expect(count(
+        turn,
+        "fake reply: [the user ran a shell line]\\n$ printf out; exit 3\\nout\\n" ++
+            "Command exited with code 3\\n\\n[the user ran a shell line]\\n" ++
+            "$ seq 1 200000\\n1\\n2\\n",
+    ) >= 1);
+    // A cut output ends with the cut mark; exit 0 adds no line.
+    try testing.expect(count(turn, "199999\\n200000\\n[truncated]\\n\\ngo") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(turn, "[exit "));
+}
+
 test "runner: excluded shell commands stay in history but not in the provider request" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fake = @import("../providers/fake.zig");
