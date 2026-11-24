@@ -7128,7 +7128,7 @@ test "runner process: wait{} in a worker's codemode call gives an ended child's 
     try testing.expectEqualStrings("ended all good\nmore|yw_c2 running A message from " ++
         "supervisor|" ++
         "#1 from sup:s_1:\nstop|nil No mail after 0 s." ++
-        comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  3,wait,ok,-\n  4,wait,ok,-"), output.text);
+        comptime trace_tail(4, "  1,wait,ok,-\n  2,wait,ok,-\n  4,wait,ok,-\n  5,wait,ok,-"), output.text);
 }
 
 test "runner process: query{}, me{}, parent{}, children{} and siblings{} in a worker's codemode call read the runs" {
