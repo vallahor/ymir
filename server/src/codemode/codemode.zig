@@ -2857,8 +2857,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     }
     const untimed_from = runner.clock.untimed_mark();
     try drain_handles(runner, runner.handles.len);
-    const native_wait = waits and runner.options.coordination != null and
-        runner.catalog.find("worker") != null;
+    const native_wait = waits and if (runner.options.coordination) |link| link.native_wait else false;
     const result = if (native_wait)
         try call_wait_tools(ev, runner, call_json)
     else if (runner.options.coordination) |link|
