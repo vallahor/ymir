@@ -10,6 +10,7 @@ const Io = std.Io;
 const Harness = @import("harness.zig");
 const catalog = @import("catalog.zig");
 const outcome = @import("outcome.zig");
+const cap_module = @import("cap.zig");
 const bash_module = @import("bash.zig");
 const agent_tools = @import("agent_tools.zig");
 const tools_module = @import("../agent/tools.zig");
@@ -2168,4 +2169,55 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
         }
     }
     try testing.expectEqual(0, failed);
+}
+
+test "harness: a script's grep past the cap names its spill file; a read stops at the read cap" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var big: std.Io.Writer.Allocating = .init(arena);
+    for (1..5001) |line| try big.writer.print("{d:0>9}\n", .{line});
+    try put_file(fixture.root, "big.txt", big.written());
+    const grep = fixture.harness.run(
+        arena,
+        .grep,
+        "{\"pattern\":\"0\",\"path\":\"big.txt\",\"limit\":10000}",
+        false,
+        &fixture.no_stop,
+        .script,
+    );
+    try testing.expect(!grep.failed);
+    try testing.expect(grep.text.len < cap_module.CAP + 300);
+    const end = "; read that file, not this text]\n";
+    try testing.expect(std.mem.endsWith(u8, grep.text, end));
+    const named = std.mem.findLast(u8, grep.text, "whole output: ").?;
+    const spill = grep.text[named + "whole output: ".len .. grep.text.len - end.len];
+    const whole = try Io.Dir.cwd().readFileAlloc(testing.io, spill, arena, .unlimited);
+    try testing.expect(std.mem.count(u8, whole, "\n") >= 5000);
+    const read = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"big.txt\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(read.text.len <= cap_module.READ_CAP + 200);
+    try testing.expect(std.mem.find(u8, read.text, " of 5000\ntext[") != null);
+    const limited = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"big.txt\",\"limit\":2000}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(limited.text.len <= cap_module.READ_CAP + 200);
+    try testing.expect(std.mem.find(u8, limited.text, "\nlines: 1-2000 of 5000\n") != null);
+    const last = limited.text[limited.text.len - 100 ..];
+    if (std.mem.find(u8, last, "limit") != null) {
+        std.debug.print("READ END\n{s}\n", .{last});
+        return error.TestUnexpectedResult;
+    }
 }
