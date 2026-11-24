@@ -4624,7 +4624,7 @@ fn first_word(s: []const u8) ?[]const u8 {
 
 const Step = struct { name: []const u8, command: []const u8, seconds: Value };
 
-/// One step of steps: "command", {name, command}, {command} or {name=, run= or command=}.
+/// One step of steps: "command", {name, command}, {command} or {name=, command=, run= or cmd=}.
 fn step_of(ev: *Eval, s: Value) Allocator.Error!?Step {
     if (s.kind == .string) {
         const command = try text_of(ev, s);
@@ -4637,7 +4637,9 @@ fn step_of(ev: *Eval, s: Value) Allocator.Error!?Step {
     if (!is_table(ev, s)) return null;
     const t = s.u.t;
     var name = either(get(ev, t, "name"), at(ev, t, 1));
-    var command = either(either(get(ev, t, "run"), get(ev, t, "command")), at(ev, t, 2));
+    // The reference order: command, run, cmd, then the second value.
+    const named = either(either(get(ev, t, "command"), get(ev, t, "run")), get(ev, t, "cmd"));
+    var command = either(named, at(ev, t, 2));
     var command_text = try text_of(ev, command);
     var name_text = try text_of(ev, name);
     if (command.kind == .nil and at(ev, t, 2).kind == .nil and at(ev, t, 1).kind == .string) {

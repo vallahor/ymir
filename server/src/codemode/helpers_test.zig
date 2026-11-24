@@ -1799,6 +1799,13 @@ test "codemode helpers: steps runs each command until one fails" {
             .source = "return tostring(steps{{name='n', run='make'}})",
             .text = "steps: ok (1 steps)\nn ok · exit 0 · ?",
         },
+        // cmd= is a command too; command= comes before run= and cmd=.
+        .{
+            .source = "return tostring(steps{{name='n', cmd='make'}, " ++
+                "{name='m', cmd='a', run='b', command='make lint'}})",
+            .text = "steps: ok (2 steps)\nn ok · exit 0 · ?\nm ok · exit 0 · ?",
+            .calls = "bash {\"command\":\"make\"}\nbash {\"command\":\"make lint\"}\n",
+        },
         .{ .source = "return select(2, pcall(steps, {}))", .text = STEPS_USAGE },
         .{
             .source = "local s = {'make', zzz=1} return select(2, pcall(steps, s))",
