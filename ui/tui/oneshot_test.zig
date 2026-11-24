@@ -443,8 +443,8 @@ test "one-shot invocation trust: a warm host trusts only the fresh session" {
         });
         const session = created.session.id;
         const read = try client.call(arena, .@"session/read", .{ .session = session });
+        for (read.settings) |setting| try testing.expect(!std.mem.eql(u8, setting.key, key));
         const state = for (read.settings) |setting| {
-            try testing.expect(!std.mem.eql(u8, setting.key, key));
             if (std.mem.eql(u8, setting.key, "x-ymir/state")) break setting.value;
         } else return error.MissingState;
         const trust = state.object.get("workspaceTrust") orelse return error.MissingTrust;

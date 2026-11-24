@@ -1369,7 +1369,9 @@ pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
         "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":",
     );
     try codec.write_string(runner.out, runner.session_id);
-    try runner.out.print(",\"last_seq\":{d}}}}}\n", .{runner.writer.last_seq});
+    try runner.out.print(",\"last_seq\":{d},\"trusted\":{}}}}}\n", .{
+        runner.writer.last_seq, runner.untrusted_root == null,
+    });
 }
 
 // Events
@@ -4108,6 +4110,9 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         )),
     };
     runner.untrusted_root = null;
+    if (was_untrusted) try runner.out.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":{}}\n",
+    );
     runner.trust_hosts = try dupe_all(
         runner.settings_arena.allocator(),
         recorded.hosts orelse &.{},

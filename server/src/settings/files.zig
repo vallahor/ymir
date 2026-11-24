@@ -199,12 +199,34 @@ pub fn value_errors(
     out: *std.ArrayList([]const u8),
 ) std.mem.Allocator.Error!void {
     for (values.members) |entry| {
-        if (table.is_own_key(entry.key)) continue;
+        if (table.is_own_key(entry.key) and
+            std.meta.stringToEnum(table.CreateKey, entry.key) == null) continue;
         // A layer's values are compact JSON already: only a known setting's value needs its check.
         const value: ?[]const u8 = if (table.find(entry.key) != null) entry.value else null;
         const check = try layers.write_check(arena, layer, entry.key, value);
         if (check == .ok) continue;
         try out.append(arena, try refusal_text(arena, path, layer, entry.key, check));
+    }
+}
+
+test "workspace trust: files refuse the create-only key in every layer" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var temp = testing.tmpDir(.{});
+    defer temp.cleanup();
+    const path = "settings.json";
+    const key = @tagName(table.CreateKey.@"x-ymir/invocation-trust-root");
+    try put_file(temp.dir, path, "{\"" ++ key ++ "\":\"/tree\"}");
+    const file = try read_layer(arena, testing.io, temp.dir, path);
+    for ([_]Layer{ .global, .project_shared, .project, .session }) |layer| {
+        var errors: std.ArrayList([]const u8) = .empty;
+        try value_errors(arena, path, layer, file.values, &errors);
+        try testing.expectEqual(1, errors.items.len);
+        try testing.expectEqualStrings(try arena.print(
+            "settings.json: the {s} layer may not set \"{s}\"",
+            .{ layer.name(), key },
+        ), errors.items[0]);
     }
 }
 

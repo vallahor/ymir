@@ -79,7 +79,7 @@ pub const Runner = struct {
     failed: []u8 = &.{},
     backlog: std.ArrayList(Backlog) = .empty,
     backlog_bytes: u32 = 0,
-    invocation_trust: bool = false,
+    workspace_trusted: bool = false,
     has_process: bool = false,
     child: process.Child = undefined,
     ready_timer: ?TimerId = null,
@@ -187,7 +187,7 @@ pub fn start_session(h: *Host, index: u32, session: []const u8, backend: ?host.B
     entry.state = .live;
     entry.fd = started.fd;
     entry.session = session_copy;
-    entry.invocation_trust = grant != null;
+    entry.workspace_trusted = false;
     entry.project = index;
     entry.reader = reader;
     entry.outbox = .init(RUNNER_OUT_BYTES);
@@ -303,7 +303,7 @@ fn send(h: *Host, slot: u32, line: []const u8) bool {
 }
 
 /// The notifications a runner sends to the host.
-const RunnerNote = enum { @"runner/ready", @"runner/failed", @"runner/oracle", event };
+const RunnerNote = enum { @"runner/trusted", @"runner/ready", @"runner/failed", @"runner/oracle", event };
 
 comptime {
     std.debug.assert(std.mem.eql(
@@ -340,7 +340,15 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     // Null: a request for the clients.
     const note = std.meta.stringToEnum(RunnerNote, method);
     if (note == .@"runner/ready") {
-        if (!entry.ready) runner_ready(h, slot);
+        if (!entry.ready) {
+            const params = host.object_members(list, "params", &params_buffer);
+            if (members_module.find(params, "trusted")) |bit| entry.workspace_trusted = bit.kind == .true;
+            runner_ready(h, slot);
+        }
+        return;
+    }
+    if (note == .@"runner/trusted") {
+        if (entry.ready) entry.workspace_trusted = true;
         return;
     }
     if (note == .@"runner/failed") {
