@@ -2753,7 +2753,12 @@ const WhereDef = struct {
 /// outside every definition. max: the definitions listed (20 by default).
 fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
-    const t = try structure_args(c, lib.arg(args, 0));
+    // where("text") is where{text="text"}.
+    const given = lib.arg(args, 0);
+    const t = try structure_args(
+        c,
+        if (given.kind == .string) try wrapped(ev, given, "text", null) else given,
+    );
     const needle = try c.required(t, "text");
     if (needle.kind != .string or needle.n == 0) return c.fail(WHERE_TEXT_ERROR);
     const max_value = get(ev, t, "max");

@@ -1396,6 +1396,8 @@ test "codemode helpers: where groups the hits by their definitions, bodies when 
                 "structured=true gives all)",
         },
         .{ .source = "return tostring(where{text='none'})", .text = "No matches" },
+        // where("text") is where{text="text"}.
+        .{ .source = "return tostring(where('none'))", .text = "No matches" },
         .{
             .source = "return select(2, pcall(where, {text=''}))",
             .text = "where{text=\"no such file\", path=\"src\"}: text is the literal text to find",
