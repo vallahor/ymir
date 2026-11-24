@@ -7359,6 +7359,31 @@ test "runner process: done{} in a worker's codemode call checks the result as re
         "is not one." ++ comptime trace_tail(1, "  1,done,failed,-"), main_output.text);
 }
 
+test "runner process: report{} in a worker's codemode call files the result as done{} does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    // No host serves the requests here: the report request row is written, then the wait ends.
+    rig.coordination.reply_timeout_ms = 100;
+    const output = try rig.run(
+        "return select(2, pcall(report, {status='issues', summary='half', issues={'slow'}}))",
+    );
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    try testing.expectEqualStrings("report{}: the host did not take the result (NoReply); " ++
+        "call done{} again." ++ comptime trace_tail(1, "  1,report,failed,-"), output.text);
+    var statement = try rig.coordination.db.prepare(
+        "SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1",
+    );
+    defer statement.finalize();
+    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
+    try testing.expect(try statement.step());
+    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
+    try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"issues\"") != null);
+    try testing.expect(!try statement.step());
+}
+
 test "runner process: the runner reads and writes the client ymir.db at version 4" {
     try test_client_turn(false);
 }

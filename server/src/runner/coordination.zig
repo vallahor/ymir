@@ -236,7 +236,7 @@ fn helper_call(
         .worker => coordination.worker(arena, args_json),
         .workers => coordination.worker_facts(arena, .workers, .find, args_json),
         .brief_of, .worker_activity => coordination.worker_look(arena, helper, args_json),
-        .done => coordination.done(arena, args_json, stop),
+        .done, .report => coordination.done(arena, helper, args_json, stop),
         .decide => coordination.decide(arena, args_json),
         .ask_user => coordination.ask_user(arena, args_json, stop),
         .consult => coordination.consult(arena, args_json, stop),
@@ -2286,6 +2286,7 @@ const ResultCheck = struct { cmd: []const u8, exit: i64 };
 fn done(
     coordination: *Coordination,
     arena: Allocator,
+    helper: helpers_module.Helper,
     args_json: []const u8,
     stop: *const std.atomic.Value(bool),
 ) Allocator.Error!catalog_module.Result {
@@ -2297,7 +2298,7 @@ fn done(
         .worker, .reviewer, .consultant => {},
     }
     const args = parse_args(DoneArgs, arena, args_json) catch |err|
-        return bad_args(arena, .done, err);
+        return bad_args(arena, helper, err);
     const word = std.mem.trim(u8, args.status, " \t\r\n");
     const status = STATUS_WORDS.get(std.ascii.lowerString(
         try arena.alloc(u8, word.len),

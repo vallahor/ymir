@@ -2930,7 +2930,8 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
     if (result.failed) {
-        const form = helper == .done and std.mem.find(u8, result.text, " Form: ") != null;
+        const form = (helper == .done or helper == .report) and
+            std.mem.find(u8, result.text, " Form: ") != null;
         return if (form) eval.throw_at_caller(ev, result.text) else eval.throw(ev, result.text);
     }
     // A wait that took mail gives its text; the run's result shows it when the output does not.
@@ -2939,7 +2940,9 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         runner.arena,
         try runner.arena.dupe(u8, result.text),
     );
-    if (helper == .done) runner.filed = try filed_line(runner.arena, result.details_json);
+    if (helper == .done or helper == .report) {
+        runner.filed = try filed_line(runner.arena, result.details_json);
+    }
     if (helper == .claim) return claim_result(ev, result);
     if (helper == .workers or helper == .worker) {
         const payload = if (result.details_json.len == 0) NIL else try json.decode(
