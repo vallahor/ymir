@@ -2942,6 +2942,16 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     );
     if (helper == .done or helper == .report) {
         runner.filed = try filed_line(runner.arena, result.details_json);
+        // The result table; tostring gives its line, as the reference marks done{} and report{}.
+        const details = try json.decode(
+            ev,
+            try value.str_copy(&ev.o, ev.arena, result.details_json),
+        );
+        if (details.kind != .table) return lib.ret1(ev, details);
+        _ = helpers.text_result(ev, details.u.t);
+        const key = try value.str_copy(&ev.o, ev.arena, "line");
+        ev.o.tables.items(.text_key)[@backingInt(details.u.t)] = value.str_of(key);
+        return lib.ret1(ev, details);
     }
     if (helper == .claim) return claim_result(ev, result);
     if (helper == .workers or helper == .worker) {

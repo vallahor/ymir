@@ -518,14 +518,16 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
         .usage = "done{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
-        .returns = "{status, summary, checks, issues, not_checked, git, line, text}",
+        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
+            "dirty, no_changes, at, line, red_green}",
     },
     // A worker's result: the same call as done{}, under the name the report nudge gives.
     .report = .{
         .fields = &.{ "status", "summary", "text", "checks", "issues", "not_checked", "red_green" },
         .usage = "report{status=\"pass\"|\"issues\"|\"blocked\", summary, checks?, issues?, " ++
             "not_checked?}",
-        .returns = "{status, summary, checks, issues, not_checked, git, line, text}",
+        .returns = "{status, summary, checks, issues, not_checked, sha, branch, base, ahead, " ++
+            "dirty, no_changes, at, line, red_green}",
     },
     .decide = .{
         .fields = &.{ "what", "why", "evidence", "result", "step", "plan", "id" },

@@ -2412,17 +2412,8 @@ fn done(
     const me = coordination.coordinator.caller.id;
     db_module.result_put(coordination.db, me, at_ms, data) catch |err|
         std.log.warn("workers: the result of {s} was not saved: {t}", .{ me, err });
-    return .{ .text = line, .details_json = try std.json.Stringify.valueAlloc(arena, .{
-        .status = @tagName(status),
-        .summary = summary,
-        .checks = checks.items,
-        .issues = lists[0],
-        .not_checked = lists[1],
-        .git = git,
-        .line = line,
-        .text = line,
-        .red_green = evidence,
-    }, .{}) };
+    // The model gets the saved result table, as the reference returns it.
+    return .{ .text = line, .details_json = data };
 }
 
 fn record_test(
@@ -4830,15 +4821,30 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
     const short = git_facts.short(facts.head);
     const line = try arena.print("pass · {s} · 1 check ok · uncommitted", .{short});
     try testing.expectEqualStrings(line, result.text);
-    const Details = struct { git: git_facts.GitFacts };
+    // The model's result table has the fields of the saved result, in its order.
+    const Details = struct {
+        sha: []const u8,
+        branch: []const u8,
+        base: []const u8,
+        ahead: u32,
+        dirty: bool,
+    };
     const loose: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     const details = try std.json.parseFromSliceLeaky(Details, arena, result.details_json, loose);
-    try testing.expectEqualStrings(facts.head, details.git.head);
-    try testing.expectEqualStrings("ymir/w", details.git.branch);
-    try testing.expectEqualStrings("main", details.git.base);
-    try testing.expectEqual(2, details.git.ahead.?);
-    try testing.expectEqual(0, details.git.behind.?);
-    try testing.expectEqual(1, details.git.dirty.?);
+    try testing.expectEqualStrings(facts.head, details.sha);
+    try testing.expectEqualStrings("ymir/w", details.branch);
+    try testing.expectEqualStrings("main", details.base);
+    try testing.expectEqual(2, details.ahead);
+    try testing.expect(details.dirty);
+    const fields = try std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{});
+    const names = [_][]const u8{
+        "status", "summary", "checks", "issues",     "not_checked", "sha",  "branch",
+        "base",   "ahead",   "dirty",  "no_changes", "at",          "line", "red_green",
+    };
+    try testing.expectEqual(names.len, fields.object.count());
+    for (names, fields.object.keys()) |want_name, got_name| {
+        try testing.expectEqualStrings(want_name, got_name);
+    }
 
     // The run row keeps the facts.
     const run = host.scheduler.actor.get(c);
@@ -4900,14 +4906,16 @@ test "runner coordination: done{} gives git facts and red-green evidence to the 
             host.stop.store(true, .release);
             report_thread.join();
         }
+        // report{}'s table reads as its line; it has the git facts and no git table.
         break :filed try call_codemode(provider_tool, arena, &stop,
-            \\done{status="issues", red_green={"pkg.regression", {name="pkg.recorded",package="pkg"}, "pkg.new", "pkg.other", "pkg.limit"}}
+            \\local r = report{status="issues", red_green={"pkg.regression", {name="pkg.recorded",package="pkg"}, "pkg.new", "pkg.other", "pkg.limit"}}
+            \\return tostring(r) .. '|' .. tostring(r.git) .. '|' .. tostring(r.line:find(r.sha:sub(1, 8), 1, true) ~= nil)
         );
     };
     errdefer std.debug.print("report receiver: {s}\n", .{report.text});
     try testing.expect(!report.is_error);
     const want = try arena.print("issues · {s} · no checks · uncommitted · red_green: 2 verified, 2 not_red_at_base, 1 could_not_run", .{history.head});
-    try expect_result_line(report.text, try arena.print("report filed: {s}", .{want}));
+    try expect_result_line(report.text, try arena.print("{s}|nil|true", .{want}));
 
     const after_trees = (try risk_review.git(arena, io, tree, &.{ "worktree", "list", "--porcelain" })) orelse
         return error.GitFailed;
