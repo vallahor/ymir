@@ -96,6 +96,8 @@ pub const Intent = union(enum) {
     respond: card_file.Answer,
     /// The loaded skill at this palette entry leaves the session: `skills/set` off.
     remove_skill: u32,
+    /// The available skill at this palette entry enters the session: `skills/set` on.
+    inject_skill: u32,
     /// Load the palette's lists: `commands/list` and `model/list`.
     palette_load,
     /// The palette's choice: `settings/write` at the scope of its key.
@@ -1097,9 +1099,7 @@ pub const App = struct {
         } else if (app.files.finder_shown) {
             // The file finder takes its input when it draws.
         } else if (app.palette.shown) {
-            if (app.palette.take_keys(ctx, &app.status)) |action| {
-                try app.palette_action(ctx, action);
-            }
+            try app.palette_keys(ctx);
         } else {
             const finding = app.current() != null and !app.panel_maxed and !app.skills.shown and
                 try timeline_view.Find.keys(&app.view, ctx, &app.focus);
@@ -1130,11 +1130,7 @@ pub const App = struct {
             }
             if (!finding) try app.take_keys(ctx);
             // The menu opened the navigation: it takes the keys of this frame that came after.
-            if (app.palette.shown) {
-                if (app.palette.take_keys(ctx, &app.status)) |action| {
-                    try app.palette_action(ctx, action);
-                }
-            }
+            if (app.palette.shown) try app.palette_keys(ctx);
         }
         app.show_theme(ctx);
         // A key of this frame may have changed the card's mode.
@@ -1147,7 +1143,8 @@ pub const App = struct {
             .grammars
         else if (app.palette.shown)
             .palette
-        else if (app.skills_shown() and app.status.more.card == .none)
+        else if (app.skills_shown() and
+            app.status.more.card == .none and !app.status.more.requested)
             .skills
         else if (app.composer.field_menu.open)
             .none
@@ -1387,14 +1384,18 @@ pub const App = struct {
     /// The "Skills (N)" button of a client that has no skill rows in its `/` menu, while the
     /// open session has a skill. It asks for the session's lists once, for N.
     fn skills_button(app: *App) ?status_file.SkillsButton {
-        if (app.palette.skill_rows or app.current() == null) return null;
+        if (app.palette.skill_rows) return null;
         if (!app.palette.loaded) {
-            app.ask(.palette_load);
+            if (app.current() != null) app.ask(.palette_load);
             return null;
         }
         const loaded = skills_menu_file.skill_count(&app.palette, true);
         if (loaded + skills_menu_file.skill_count(&app.palette, false) == 0) return null;
-        return .{ .loaded = loaded, .open = app.skills.shown };
+        const more = &app.status.more;
+        return .{
+            .loaded = loaded,
+            .open = app.skills.shown and more.card == .none and !more.requested,
+        };
     }
 
     /// The open More bar takes its keys and the presses outside it.
@@ -1424,7 +1425,12 @@ pub const App = struct {
     /// after a key waits until the list took its keys (`keys_taken`): a key can open a modal
     /// that takes the press.
     fn skills_dismiss(app: *App, ctx: *Context, keys_taken: bool) void {
-        const card = ctx.box_of(app.skills_card) orelse return;
+        const id = if (ctx.metrics.unit == .pixel and app.popup_style == .modal)
+            app.skills.card
+        else
+            app.skills_card;
+        const card = ctx.box_of(id) orelse return;
+        const sub = ctx.box_of(app.skills.sub_card);
         for (ctx.frame_events()) |event| {
             if (event.handled) continue;
             const mouse = switch (event.data) {
@@ -1433,6 +1439,7 @@ pub const App = struct {
                 else => continue,
             };
             if (mouse.action != .press or card.contains(mouse.position)) continue;
+            if (sub) |box| if (box.contains(mouse.position)) continue;
             ctx.drop_presses(@src());
             app.skills.close();
             ctx.refresh(@src());
@@ -1460,6 +1467,7 @@ pub const App = struct {
     ) Allocator.Error!void {
         ctx.refresh(@src());
         if (choice == .remove) return app.ask(.{ .remove_skill = choice.remove });
+        if (choice == .inject) return app.ask(.{ .inject_skill = choice.inject });
         app.skills.close();
         app.status.more.close();
         switch (choice) {
@@ -1480,7 +1488,7 @@ pub const App = struct {
             .manage => if (app.install_skills.available and ctx.metrics.unit == .pixel) {
                 app.show_settings_window(ctx, .skills);
             } else app.palette.open_settings(),
-            .remove => unreachable,
+            .remove, .inject => unreachable,
         }
     }
 
@@ -1802,14 +1810,12 @@ pub const App = struct {
             (center.popup == .none or center.popup == .skills);
         const availability: ?status_file.StatusMore.Skills = if (!eligible)
             null
-        else if (app.current() == null or app.palette.skill_rows)
-            .empty
-        else if (!app.palette.loaded)
+        else if (button != null)
+            .ready
+        else if (app.current() != null and !app.palette.loaded and !app.palette.skill_rows)
             .loading
-        else if (button == null)
-            .empty
         else
-            .ready;
+            .empty;
         const pixels = ctx.metrics.unit == .pixel;
         var width = center.width;
         if (pixels) {
@@ -1841,12 +1847,25 @@ pub const App = struct {
                 ctx.refresh(@src());
             },
         }
-        if (action == .opened or app.status.more.card != .none) {
-            if (try app.status.more.draw_bar(
+        if (availability) |more| {
+            try app.draw_more(ctx, action, more, if (button) |b| b.loaded else 0);
+        }
+    }
+
+    fn draw_more(
+        app: *App,
+        ctx: *Context,
+        action: status_file.StatusMore.Action,
+        availability: status_file.StatusMore.Skills,
+        loaded: u32,
+    ) Error!void {
+        const menu = &app.status.more;
+        if (action == .opened or menu.requested or menu.card != .none) {
+            if (try menu.draw_bar(
                 ctx,
                 app.status.row_id,
-                availability.?,
-                if (button) |b| b.loaded else 0,
+                availability,
+                loaded,
                 &app.skills,
                 &app.palette,
             )) |choice| switch (choice) {
@@ -1942,7 +1961,7 @@ pub const App = struct {
             },
             .settings, .themes, .grammars, .open, .chosen, .models, .page => unreachable,
             .toggle_changes, .compact, .copy_session_path => unreachable,
-            .manage_skills, .skills_menu => unreachable,
+            .manage_skills, .skills_menu, .session => unreachable,
         }
         _ = app.menu.follow(app.composer.text());
     }
@@ -1970,6 +1989,21 @@ pub const App = struct {
             }
             return;
         }
+        if (popup == .skills and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+            const id = ctx.find_tag("status_skills") orelse {
+                app.skills.close();
+                return;
+            };
+            const chip = ctx.box_of(id) orelse {
+                ctx.refresh(@src());
+                return;
+            };
+            const status = ctx.box_of(app.status.row_id) orelse return;
+            if (try app.skills.draw_anchored(ctx, &app.palette, chip, status)) |choice| {
+                try app.skills_choice(ctx, choice);
+            }
+            return;
+        }
         var options: ymui.layer.LayerOptions = switch (popup) {
             .none => return,
             .grammars => if (app.grammars.notice())
@@ -1986,6 +2020,8 @@ pub const App = struct {
         if (popup == .menu and ctx.metrics.unit == .pixel and app.popup_style == .modal) {
             app.menu.place(ctx, &app.palette, &app.status, &options);
         }
+        const command = popup == .palette and app.window_command(ctx);
+        if (command) palette_file.Palette.place_command(ctx, &options);
         options.card.tag = @tagName(popup);
         const card_id = switch (app.popup_style) {
             .modal => try ymui.layer_begin(ctx, @src(), options),
@@ -2006,9 +2042,11 @@ pub const App = struct {
                 if (try app.grammars.draw(ctx)) |answer| app.grammar_answer(answer);
             },
             .palette => {
-                if (try app.palette.draw(ctx, &app.status)) |action| {
-                    try app.palette_action(ctx, action);
-                }
+                const choice = if (command)
+                    try app.palette.draw_command(app, ctx)
+                else
+                    try app.palette.draw(ctx, &app.status);
+                if (choice) |action| try app.palette_action(ctx, action);
             },
             .menu => if (try app.menu.draw(ctx, &app.palette, &app.status)) |choice| {
                 try app.menu_choice(ctx, choice);
@@ -2128,7 +2166,7 @@ pub const App = struct {
     ) void {
         const workspace_page = page == .github or page == .appearance or
             (page == .skills and app.install_skills.available);
-        if (!workspace_page and (app.current() == null or app.active_worker_tab() != null)) {
+        if (!workspace_page and app.active_worker_tab() != null) {
             app.composer.set_notice(.info, "Open a main session to change its settings", .{});
         } else {
             app.palette.close();
@@ -2152,12 +2190,29 @@ pub const App = struct {
         ctx.refresh(@src());
     }
 
+    fn window_command(app: *const App, ctx: *const Context) bool {
+        return app.palette.level == .command and app.popup_style == .modal and
+            ctx.metrics.unit == .pixel;
+    }
+
+    fn palette_keys(app: *App, ctx: *Context) Error!void {
+        if (app.window_command(ctx)) {
+            app.palette.command_keys(app, ctx);
+        } else if (app.palette.take_keys(ctx, &app.status)) |action| {
+            try app.palette_action(ctx, action);
+        }
+    }
+
     fn palette_action(app: *App, ctx: *Context, action: palette_file.Action) Error!void {
         switch (action) {
+            .session => |index| app.ask(.{ .open = index }),
             .chosen => |chosen| app.ask(.{ .write_setting = chosen }),
             .page => |page| app.show_settings_window(ctx, page),
             .manage_skills => app.show_settings_window(ctx, .skills),
             .skills_menu => {
+                if (ctx.metrics.unit == .pixel and app.popup_style == .modal) {
+                    app.status.more.requested = true;
+                }
                 app.skills.open();
                 app.focus = .composer;
                 ctx.refresh(@src());

@@ -12,6 +12,7 @@
 -- YMIR_HEADLESS_ROOT. A fixture run can name a new direct child of /tmp with that variable.
 --
 -- YMIR_VIEW_COMPARE=1 compares retained views with immediate output and reports totals.
+-- YMIR_HEADLESS_OFFLINE=1 runs macOS fixtures with IP denied and UNIX sockets in the test root.
 --
 -- SKIP: one line per script, `NAME: reason`; `#` lines are comments. Every skipped script needs
 -- a reason.
@@ -61,6 +62,7 @@ local READY_MS = 10000
 local VIEW_COMPARE = env.get("YMIR_VIEW_COMPARE") == "1"
 local view_totals = { 0, 0, 0, 0 }
 local REAL = env.get("YMIR_HEADLESS_REAL") == "1"
+local OFFLINE = env.get("YMIR_HEADLESS_OFFLINE") == "1"
 local SERVER = absolute(env.get("YMIR_SERVER") or path.join(path.dir(gui), "ymir-server"))
 -- The fixture builders (`tools/headless_fixture.lua`): a script with one starts in its
 -- BASE/launch with `--fixture BASE/fixture.jsonl`.
@@ -245,6 +247,21 @@ local function suite_name(name)
   return (name:gsub("%.txt$", "")), file
 end
 
+-- Use the physical path of the private root. Seatbelt matches the UNIX socket path, not IP.
+local offline_profile
+local function check_offline()
+  assert(system == "Darwin" and not REAL, "offline mode needs macOS fixtures")
+  assert(root:match("^/private/tmp/[%w_.-]+$"), "refuse unsafe offline root: " .. root)
+  offline_profile = '(version 1) (allow default) (deny network*)\n' ..
+    '(allow network-bind network-inbound (local unix-socket (subpath "' .. root .. '")))\n' ..
+    '(allow network-outbound (remote unix-socket (subpath "' .. root .. '")))'
+  local probe = proc.run({ "/usr/bin/env", "-i", "/usr/bin/sandbox-exec", "-p", offline_profile,
+    "/usr/bin/nc", "-n", "-v", "-z", "-G", "1", "127.0.0.1", "9" }, { timeout = 5 })
+  assert(probe.exit == 1 and (probe.stderr or ""):find("Operation not permitted", 1, true),
+    "offline mode did not deny the IP connect: " .. tostring(probe.stderr))
+  print("IP connect denied; UNIX sockets allowed in " .. root)
+end
+
 -- A clean environment: only these variables.
 local function clean(argv, vars)
   local out = { "/usr/bin/env", "-i", "PATH=" .. PATH }
@@ -254,6 +271,11 @@ local function clean(argv, vars)
     "YMIR_PROVIDER_FAKE_MODELS", "YMIR_MODEL", "YMIR_HEADLESS_REAL", "YMIR_HEADLESS_FILES",
     "YMIR_VIEW_COMPARE", "YMIR_GITHUB_FAKE" }) do
     if vars[name] then out[#out + 1] = name .. "=" .. vars[name] end
+  end
+  if offline_profile then
+    out[#out + 1] = "/usr/bin/sandbox-exec"
+    out[#out + 1] = "-p"
+    out[#out + 1] = offline_profile
   end
   for _, a in ipairs(argv) do out[#out + 1] = a end
   return out
@@ -636,6 +658,7 @@ end
 
 local function body()
   make_root() -- No nested script, including a fixture builder, runs before the guard.
+  if OFFLINE then check_offline() end
   local skips = read_skips()
   local names = {}
   local named = #arg > 1
