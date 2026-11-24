@@ -2297,13 +2297,15 @@ test "codemode helpers: git case 43 reads one private repository through public 
     var fake: Fake = .{ .arena = arena, .git_root = root };
     for ([_]Case{
         .{ .source = "return git()", .text = clean },
-        .{ .source = "return git(false)", .text = clean },        .{
+        .{ .source = "return git(false)", .text = clean },
+        .{
             .source = "return select(2, pcall(git, {dir='x'}))",
             .text = try arena.print(
                 "git status failed in {s}/x (exit 128): not a git repository?",
                 .{root},
             ),
-        },        .{
+        },
+        .{
             .source = "return select(2, pcall(git_data, {dir='x'}))",
             .text = try arena.print(
                 "git status failed in {s}/x (exit 128): not a git repository?",
@@ -2812,8 +2814,10 @@ test "codemode helpers: search, lessons and lesson check their fields; with no c
                 "in, limit, k, n",
         },
         .{
-            .source = "return select(2, pcall(search, {query='x', zz=1}))",
-            .text = "search: unknown field zz; fields: query, q, text, in, limit, k, n",
+            .source = "return select(2, pcall(search, {zz=1}))",
+            .text = "search: query is required (q= and text= work too); fields: query, q, text, " ++
+                "in, limit, k, n",
+            .calls = "",
         },
         .{
             .source = "return select(2, pcall(lessons, 'about'))",
@@ -2860,6 +2864,11 @@ test "codemode helpers: search, lessons and lesson send their shaped arguments t
             .seen = "search {\"in\":[\"lessons\"],\"limit\":3,\"query\":\"x\"}",
         },
         .{ .source = "return search('q').id", .text = "3", .seen = "search {\"query\":\"q\"}" },
+        .{
+            .source = "return search{query='x', zz=1}.text",
+            .text = "(ignored unknown field zz; fields: query, q, text, in, limit, k, n)\nsent",
+            .seen = "search {\"query\":\"x\"}",
+        },
         // lessons: a string is about, a number id; path= is file, a number since= days
         .{ .source = "return lessons('w')", .text = "sent", .seen = "lessons {\"about\":\"w\"}" },
         .{
