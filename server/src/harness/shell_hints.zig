@@ -615,6 +615,50 @@ test "shell hints: the habits a result covers" {
     try testing.expectEqual(@as(usize, 0), quiet.written.len);
 }
 
+test "shell hints: the reference's habit cases and the files a command writes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Case = struct { command: []const u8, logs: []const []const u8, want: Habit };
+    const b_log: []const []const u8 = &.{"/tmp/b.log"};
+    const cases = [_]Case{
+        .{
+            .command = "./build.sh > /tmp/b.log 2>&1; tail -30 /tmp/b.log",
+            .logs = &.{},
+            .want = .log_file,
+        },
+        .{
+            .command = "make >/tmp/m.txt 2>&1 && grep -n error /tmp/m.txt",
+            .logs = &.{},
+            .want = .log_file,
+        },
+        .{ .command = "tail -50 /tmp/b.log", .logs = b_log, .want = .log_file },
+        .{ .command = "cat \"/tmp/b.log\" | head", .logs = b_log, .want = .log_file },
+        .{ .command = "make test 2>&1 | tail -20", .logs = &.{}, .want = .pipe_tail },
+        .{ .command = "go test ./... ; echo \"exit=$?\"", .logs = &.{}, .want = .echo_exit },
+        .{ .command = "cmd; echo ${PIPESTATUS[0]}", .logs = &.{}, .want = .echo_exit },
+        .{ .command = "tail -50 /tmp/other.log", .logs = b_log, .want = .none },
+        .{ .command = "make > /dev/null 2>&1; echo done", .logs = &.{}, .want = .none },
+        .{ .command = "echo hi >&2", .logs = &.{}, .want = .none },
+        .{ .command = "git log | head -5", .logs = &.{}, .want = .none },
+        .{ .command = "echo $? > /tmp/rc", .logs = &.{}, .want = .none },
+        .{ .command = "grep -rn foo src | tail -3", .logs = &.{}, .want = .none },
+    };
+    for (cases) |case| {
+        const found = try habit_of(arena, case.command, case.logs);
+        testing.expectEqual(case.want, found.habit) catch |err| {
+            std.debug.print("command: {s}\n", .{case.command});
+            return err;
+        };
+    }
+    const mixed_command = "a > /tmp/x.log; b >> out.txt 2>&1; c &>both; d 2>/dev/null";
+    const mixed = try habit_of(arena, mixed_command, &.{});
+    try testing.expectEqual(3, mixed.written.len);
+    try testing.expectEqualStrings("/tmp/x.log", mixed.written[0]);
+    try testing.expectEqualStrings("out.txt", mixed.written[1]);
+    try testing.expectEqualStrings("both", mixed.written[2]);
+}
+
 test "shell hints: a '>' in quoted text writes no file, also when the quote spans words" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
