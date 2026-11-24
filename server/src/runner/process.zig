@@ -9446,6 +9446,123 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
     try testing.expectEqualStrings("call_fake_1/1|bash|deny|mode", nested.audit[0]);
 }
 
+test "runner process: staged edits and replace_all previews keep the disk when they fail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const Case = struct {
+        code: []const u8,
+        read_only: bool = false,
+        want: []const u8,
+        disk: []const u8,
+        failed: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
+                "{oldText='a = 2',newText='a = 3'}}}",
+            .want = "",
+            .disk = "a = 3\n",
+            .failed = false,
+        },
+        .{
+            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
+                "{oldText='missing',newText='a = 3'}}}",
+            .want = "Nothing from this call was written",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
+                "{oldText='a = 2',newText='a = 3'}}}",
+            .read_only = true,
+            .want = "read-only",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "local r=replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3'," ++
+                "dry=true}; assert(r.total==2 and #r.files==2 and not r.written); " ++
+                "assert(r.files[1].path=='a.txt' and r.files[1].count==1); text(r.text)",
+            .want = "dry run: 2 replacements in 2 files",
+            .disk = "a = 1\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=3}",
+            .want = "No file was written",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find='a = 1',with='a = 3',expect=1}",
+            .want = "",
+            .disk = "a = 3\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=2}",
+            .read_only = true,
+            .want = "read-only",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        // $N and ${N} are captures as %N; $$ is a $; a $N past the pattern's groups or a
+        // named one writes nothing.
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = 1]=],with='$1 = 3'," ++
+                "regex=true,expect=1}",
+            .want = "",
+            .disk = "a = 3\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = (\\d)]=]," ++
+                "with='${1}$$ = %2$2',regex=true,expect=1}",
+            .want = "",
+            .disk = "a$ = 11\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[\\w = 1]=],with='$1 = 3',regex=true}",
+            .want = "with uses $1 but find has 0 capture groups\nNo file was written.",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = 1]=],with='${name} = 3'," ++
+                "regex=true}",
+            .want = "with has ${name}: a capture is $1-$9",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+    };
+    for (cases, 0..) |case, index| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(testing.io, "root");
+        try tmp.dir.createDirPath(testing.io, "home");
+        for ([_][]const u8{ "root/a.txt", "root/b.txt" }) |name| {
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "a = 1\n" });
+        }
+        const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+        const called = try run_policy_call(arena, base, "{}", .{
+            .mode = if (case.read_only) .read_only else null,
+            .value = case.code,
+        });
+        errdefer std.debug.print("case {d}: {s}\ngot: {s}\n", .{ index, case.code, called.output });
+        try testing.expectEqual(case.failed, called.is_error);
+        try testing.expect(std.mem.find(u8, called.output, case.want) != null);
+        for ([_][]const u8{ "root/a.txt", "root/b.txt" }) |name| {
+            const data = try tmp.dir.readFileAlloc(testing.io, name, arena, .limited(64));
+            const want = if (std.mem.eql(u8, name, "root/a.txt")) case.disk else "a = 1\n";
+            try testing.expectEqualStrings(want, data);
+        }
+    }
+}
+
 test "inline_code_dispatch: each refusal category is an error with the gate's text, no details" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

@@ -1116,6 +1116,90 @@ test "tests helper: named tests count when the runner printed no count; none ran
     try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
 }
 
+test "codemode find and ls: file names that look like result marks stay paths in every form" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"No files.txt":"text\n","[notes].txt":"text\n","[cut: notes].txt":"text\n",
+        \\ "No files":"text\n"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\for _,name in ipairs({'find','ls'}) do
+        \\  for _,structured in ipairs({false,true}) do
+        \\    local args={path='.'}; if name=='find' then args.pattern='*' end
+        \\    local r=tools[name](args,{structured=structured})
+        \\    assert(r.total==#r.items and r.shown==#r.items and not r.truncated,tostring(r))
+        \\    local found={}; for _,p in ipairs(r.items) do found[p]=true end
+        \\    for _,p in ipairs({'No files.txt','[notes].txt','[cut: notes].txt','No files'}) do
+        \\      assert(found[p],p..': '..tostring(r))
+        \\    end
+        \\  end
+        \\end
+        \\return 'ok'
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    if (got.is_error or !std.mem.startsWith(u8, got.text, "ok")) {
+        std.debug.print("got: {s}\n", .{got.text});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "description: Edit and check keeps the edit and runs the test only on a pass" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const desc = @import("../codemode/description.zig").DESC_HEAD;
+    const label = "Edit and check: ";
+    var example: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, desc, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, label)) example = line[label.len..];
+    }
+    try testing.expect(example.len > 0);
+    // Only the fixture path, the claim (tested apart) and the project test command change.
+    var code = try std.mem.replaceOwned(u8, arena, example, "src/a.c", "src/a.fixture");
+    code = try std.mem.replaceOwned(u8, arena, code, "claim{paths={p}}; ", "");
+    code = try std.mem.replaceOwned(u8, arena, code, "<test>", "printf tested > tested");
+    // The example ends the chunk on a failed check: it runs in a function, then the disk shows.
+    const script = try arena.print(
+        \\(function() {s} end)()
+        \\text(read_all("src/a.fixture"))
+        \\text("tested=" .. tostring((pcall(read_all, "tested"))))
+    , .{code});
+    for ([_]bool{ true, false }) |pass| {
+        var tree: std.json.ObjectMap = .empty;
+        try tree.put(arena, ".ymir/checks.json", .{ .string = "{checks:[{id:'fixture-check'," ++
+            " include:['*.fixture'], run:['cat','check-result'], per:'root'}]}" });
+        try tree.put(arena, "src/a.fixture", .{ .string = "a = 1\n" });
+        try tree.put(arena, "check-result", .{
+            .string = if (pass) "" else "src/a.fixture:1:1: error: fixture failure\n",
+        });
+        const got = try run_case(arena, tree, script, "/usr/bin:/bin:/usr/sbin:/sbin");
+        errdefer std.debug.print("pass={}\ngot: {s}\n", .{ pass, got.text });
+        try testing.expect(!got.is_error);
+        try testing.expect(std.mem.find(u8, got.text, "fixture-check") != null);
+        try testing.expectEqual(!pass, std.mem.find(u8, got.text, "fixture failure") != null);
+        // A failed check does not roll back the edit, and it skips the test command.
+        try testing.expect(std.mem.find(u8, got.text, "a = 3\n") != null);
+        const tested = if (pass) "tested=true" else "tested=false";
+        try testing.expect(std.mem.find(u8, got.text, tested) != null);
+        // Reading items from check's first value: both correction clauses, no older advice.
+        const misuse = try run_case(arena, tree,
+            \\local out=check{paths={"src/a.fixture"}}; text(out.items)
+        , "/usr/bin:/bin:/usr/sbin:/sbin");
+        errdefer std.debug.print("misuse: {s}\n", .{misuse.text});
+        try testing.expect(misuse.is_error);
+        const clauses = [_][]const u8{
+            "check{...} returns ok, report, items",
+            "report is text, not a table",
+        };
+        for (clauses) |clause| try testing.expect(std.mem.find(u8, misuse.text, clause) != null);
+        try testing.expect(std.mem.find(u8, misuse.text, "out.items: the diagnostics") == null);
+    }
+}
+
 test "write_edit_string_validation: a wrong write or edit argument names its field" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
