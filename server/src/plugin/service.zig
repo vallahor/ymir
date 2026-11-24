@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Plugin = @import("invoke.zig");
 const provider_transport = @import("../providers/transport.zig");
+const websocket = @import("websocket.zig");
 
 pub const VERSION: i64 = 1;
 pub const REQUESTS_MAX: u32 = 16;
@@ -117,16 +118,47 @@ pub const Send = struct {
     usage_body_bytes_max: ?u32 = null,
 };
 
+/// One WebSocket exchange as the transport runs it.
+pub const WebSocket = struct {
+    /// The descriptor's origin: the transport connects there only.
+    origin: []const u8,
+    path: []const u8,
+    /// `Bearer <credential>` as the Authorization header, or empty to omit it.
+    authorization: []const u8,
+    messages: []const []const u8,
+    receive: u32,
+    /// Bounds the whole exchange, the connect included.
+    timeout_ms: u32,
+    /// Set: the exchange ends with `error.Cancelled`.
+    stop: ?*const std.atomic.Value(bool),
+};
+
 /// Sends one request and reads its whole response. A 3xx is a response: it is not followed.
+/// `exchange_fn` runs one WebSocket exchange and gives the text messages received.
 pub const Transport = struct {
     context: *anyopaque,
     send_fn: *const fn (context: *anyopaque, arena: Allocator, send: Send) Error!Response,
+    exchange_fn: *const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        socket: WebSocket,
+    ) WebSocketError![]const []const u8,
+
+    pub const WebSocketError = websocket.Error;
 
     /// `Setup`: the request could not be built, before any byte went out.
     pub const Error = error{ OutOfMemory, Setup, Transport, Timeout, Limit };
 
     pub fn send(transport: Transport, arena: Allocator, request: Send) Error!Response {
         return transport.send_fn(transport.context, arena, request);
+    }
+
+    pub fn exchange(
+        transport: Transport,
+        arena: Allocator,
+        socket: WebSocket,
+    ) WebSocketError![]const []const u8 {
+        return transport.exchange_fn(transport.context, arena, socket);
     }
 };
 
@@ -596,7 +628,60 @@ pub const HttpTransport = struct {
     }
 
     pub fn transport(http: *HttpTransport) Transport {
-        return .{ .context = http, .send_fn = send };
+        return .{ .context = http, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    /// Connects, then runs the exchange on the connection. The connection never goes back to
+    /// the pool: after the upgrade it speaks WebSocket.
+    fn exchange(
+        context: *anyopaque,
+        arena: Allocator,
+        socket: WebSocket,
+    ) Transport.WebSocketError![]const []const u8 {
+        const http: *HttpTransport = @ptrCast(@alignCast(context));
+        const client = &http.client;
+        const io = client.io;
+        assert(socket.origin.len <= BASE_BYTES_MAX);
+        var guard: websocket.Watch = .{ .stop = socket.stop, .timeout_ms = socket.timeout_ms };
+        var watch_future = io.concurrent(
+            websocket.Watch.run,
+            .{ &guard, io },
+        ) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => return error.Setup,
+        };
+        defer watch_future.cancel(io);
+        const connection = switch (provider_transport.connect_bounded(
+            client,
+            &http.detached,
+            &http.lookups,
+            socket.origin,
+            &guard.abort,
+            socket.timeout_ms,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return guard.failure(error.Transport),
+        }) {
+            .connection => |connection| connection,
+            .cancelled => return guard.failure(error.Timeout),
+            .failed => |err| return switch (err) {
+                error.Timeout => error.Timeout,
+                error.ConcurrencyUnavailable => error.Setup,
+                else => guard.failure(error.Transport),
+            },
+        };
+        guard.abort.attach(io, connection.stream_reader.stream);
+        defer {
+            guard.abort.detach(io);
+            connection.closing = true;
+            client.connection_pool.release(connection, io);
+        }
+        return websocket.run(arena, io, connection, .{
+            .host = websocket.host_of(socket.origin),
+            .path = socket.path,
+            .authorization = socket.authorization,
+            .messages = socket.messages,
+            .receive = socket.receive,
+        }, &guard);
     }
 
     fn send(context: *anyopaque, arena: Allocator, request: Send) Transport.Error!Response {
@@ -897,7 +982,15 @@ const FakeTransport = struct {
     sent: u32 = 0,
 
     fn transport(fake: *FakeTransport) Transport {
-        return .{ .context = fake, .send_fn = send };
+        return .{ .context = fake, .send_fn = send, .exchange_fn = exchange };
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: Allocator,
+        _: WebSocket,
+    ) Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
     }
 
     fn send(context: *anyopaque, _: Allocator, _: Send) Transport.Error!Response {

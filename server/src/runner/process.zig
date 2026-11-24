@@ -4305,6 +4305,14 @@ const CatalogReceiver = struct {
     calls: u8 = 0,
     valid: bool = true,
 
+    fn exchange(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: plugin.service.WebSocket,
+    ) plugin.service.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
+    }
+
     fn send(
         context: *anyopaque,
         _: std.mem.Allocator,
@@ -4346,7 +4354,11 @@ test "provider catalog: model/list uses the enabled native catalog and keeps the
         .plugins_dir = try std.fs.path.join(arena, &.{ root, "plugins" }),
         .store_path = try std.fs.path.join(arena, &.{ root, "plugins.db" }),
         .services = .{
-            .transport = .{ .context = &receiver, .send_fn = CatalogReceiver.send },
+            .transport = .{
+                .context = &receiver,
+                .send_fn = CatalogReceiver.send,
+                .exchange_fn = CatalogReceiver.exchange,
+            },
             .credentials = .of_environ(&env),
         },
     });

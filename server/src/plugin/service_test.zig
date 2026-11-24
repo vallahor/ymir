@@ -204,7 +204,7 @@ const Fixture = struct {
             .store_path = try std.fs.path.join(arena, &.{ base, "state", "plugins.db" }),
             .root = base,
             .services = .{
-                .transport = .{ .context = fixture, .send_fn = send },
+                .transport = .{ .context = fixture, .send_fn = send, .exchange_fn = exchange },
                 .credentials = .{ .context = &fixture.credential, .get_fn = credential_get },
             },
         });
@@ -263,6 +263,14 @@ const Fixture = struct {
                 .service = .{ .base = BASE, .key_env = KEY_ENV },
             } }},
         }}, null);
+    }
+
+    fn exchange(
+        _: *anyopaque,
+        _: Allocator,
+        _: service.WebSocket,
+    ) service.Transport.WebSocketError![]const []const u8 {
+        return error.Transport;
     }
 
     fn send(

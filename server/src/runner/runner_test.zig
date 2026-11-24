@@ -2912,13 +2912,22 @@ const FakeUsagePlugin = struct {
     fn destroy(_: ?*anyopaque) callconv(.c) void {}
 };
 
+/// Usage reads send no WebSocket exchange.
+fn no_exchange(
+    _: *anyopaque,
+    _: std.mem.Allocator,
+    _: usage_http.WebSocket,
+) usage_http.Transport.WebSocketError![]const []const u8 {
+    return error.Transport;
+}
+
 const FakeUsageHttp = struct {
     sends: u32 = 0,
     reload: ?*UsageHost = null,
     response: usage_http.Response = .{ .status = 200, .body = "{\"value\":0}" },
 
     fn transport(fake: *FakeUsageHttp) usage_http.Transport {
-        return .{ .context = fake, .send_fn = send_request };
+        return .{ .context = fake, .send_fn = send_request, .exchange_fn = no_exchange };
     }
 
     fn send_request(
@@ -3112,7 +3121,7 @@ const LoopbackUsage = struct {
     }
 
     fn transport(loop: *LoopbackUsage) usage_http.Transport {
-        return .{ .context = loop, .send_fn = send_request };
+        return .{ .context = loop, .send_fn = send_request, .exchange_fn = no_exchange };
     }
 
     fn send_request(
