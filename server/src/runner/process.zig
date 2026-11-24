@@ -7071,6 +7071,85 @@ test "runner process: guide bytes match the receiver captures" {
     }
 }
 
+// The bash a git{}, git_data{} or stacks{} helper runs is no verification: after an edit the
+// guide still names the changed file, as in the reference request.
+test "runner process: guide skips the bash of the git and stacks helpers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const changed = "[ymir guide] Changed since the last verification: src/a.go. Next, one " ++
+        "call that verifies and reads a failure in the same script:\n" ++
+        "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
+        "if not r.ok then text(r); text(tools.read{path=\"src/a.go\", " ++
+        "offset=<first failing line - 5>, limit=11}) end\n" ++
+        "Why one call: each extra round trip re-reads the whole context. Safe: the edits are " ++
+        "already applied; reads run first; effects run in script order and do not run after a " ++
+        "failure; a failure the script does not read stops what comes after it.";
+    const edit =
+        \\tools.edit{path="src/a.go", oldText="count := 0", newText="count := 1"}
+        \\
+    ;
+    const Case = struct { code: []const u8, guide: []const u8 };
+    const cases = [_]Case{
+        .{ .code = "text(git{})", .guide = "[ymir guide] No change yet. Next: the remaining " ++
+            "reads in one call. Edit when you can name the place, the existing code it reuses " ++
+            "and the done check; for a question, answer from what you read." },
+        .{ .code = edit ++ "text(git{})", .guide = changed },
+        .{ .code = edit ++ "text(git_data{}.text)", .guide = changed },
+        .{ .code = edit ++ "text(git{blame={path=\"src/a.go\", from=5}})", .guide = changed },
+        .{
+            .code = edit ++ "local ok, e = pcall(stacks, {pid=1})\ntext(tostring(e))",
+            .guide = changed,
+        },
+    };
+    const Message = struct {
+        role: enum { system, user, assistant, tool },
+        content: ?[]const u8 = null,
+    };
+    const Body = struct { messages: []const Message };
+    for (cases) |case| {
+        var rig: CoordinationRig = undefined;
+        try rig.init(.{ .id = "s_guide", .agent = .worker });
+        defer rig.deinit();
+        rig.coordination.coordinator.caller.role = .main;
+        rig.bash = "/bin/bash";
+        const arena = rig.arena_state.allocator();
+        try rig.tmp.dir.createDirPath(testing.io, "root/src");
+        try rig.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "root/src/a.go",
+            .data = "package a\n\nfunc f() int {\n\tcount := 0\n\treturn count\n}\n",
+        });
+        const setup = try std.process.run(arena, testing.io, .{
+            .argv = &.{
+                "/usr/bin/env",                           "-i",
+                "PATH=/usr/bin:/bin",                     "GIT_CONFIG_NOSYSTEM=1",
+                try arena.print("HOME={s}", .{rig.home}), "/bin/sh",
+                "-c",
+                "git init -q && git add -A && " ++
+                    "git -c user.name=F -c user.email=f@e commit -q -m init",
+            },
+            .cwd = .{ .path = rig.root },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
+        });
+        if (!setup.term.success()) return error.SkipZigTest;
+        var results: [1]CoordinationRig.Output = undefined;
+        var bodies: []const []const u8 = undefined;
+        try rig.run_scripts_capture(&.{case.code}, &results, &bodies);
+        try testing.expectEqual(2, bodies.len);
+        const body = try std.json.parseFromSliceLeaky(Body, arena, bodies[1], .{
+            .ignore_unknown_fields = true,
+        });
+        const message = body.messages[body.messages.len - 1];
+        try testing.expectEqual(.tool, message.role);
+        const result = message.content orelse return error.TestUnexpectedResult;
+        const at = std.mem.find(u8, result, "\n[ymir guide]") orelse {
+            std.debug.print("guide missing for {s}:\n{s}\n", .{ case.code, result });
+            return error.TestUnexpectedResult;
+        };
+        errdefer std.debug.print("result of {s}:\n{s}\n", .{ case.code, result[0..at] });
+        try testing.expectEqualStrings(case.guide, result[at + 1 ..]);
+    }
+}
+
 test "runner process: store and load share values across scripts in only one session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;

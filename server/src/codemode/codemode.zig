@@ -2105,7 +2105,9 @@ const NestedCall = struct {
     run: u32,
     number: u32,
     traced: ?u32,
-    hide_unchanged_trace: bool,
+    /// A bash call that a helper runs for its own query (git, stacks): its trace row hides
+    /// when it changed nothing, and the guide's record does not keep it, so it is no verification.
+    helper_query: bool,
     change: ?u32,
     untimed_from: i64,
     refused: bool,
@@ -2206,7 +2208,7 @@ fn begin_nested(
         .expect = expect,
         .number = number,
         .traced = traced,
-        .hide_unchanged_trace = target == .builtin and target.builtin == .bash and
+        .helper_query = target == .builtin and target.builtin == .bash and
             switch (runner.bash_purpose) {
                 .git_query, .stack_query => true,
                 .tool, .test_runner => false,
@@ -2421,7 +2423,7 @@ fn record_nested(
     if (call.traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
-        if (call.hide_unchanged_trace) t.hide_unchanged(i);
+        if (call.helper_query) t.hide_unchanged(i);
         // A helper's own calls take no expect of the script: their failure is a failure.
         if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
     }
@@ -2462,6 +2464,7 @@ fn record_nested(
         try details_patch(arena, result.details_json)
     else
         "";
+    if (call.helper_query) return result;
     const kept_text = if (result.failed or searched) result.text else "";
     try nested_record(runner, .{
         .name = owned_name,
