@@ -1278,7 +1278,7 @@ test "host: pre-session project settings and catalog before create" {
         .build = "test",
         .state_root = state,
         .settings_file = global,
-        .trust_roots = root,
+        .trust_roots = .{ .list = root },
         .worker_env = env,
         .ready = Ready.on_ready,
         .ready_context = &ready,

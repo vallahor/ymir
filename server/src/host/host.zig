@@ -203,7 +203,7 @@ pub const Config = struct {
     state_root: []const u8 = "",
     settings_file: []const u8 = "",
     /// The same process-only trust roots that the host passes on to its runners.
-    trust_roots: []const u8 = "",
+    trust_roots: @import("../settings/trust.zig").ProcessRoots = .{},
     /// The client author's name (USER).
     user: []const u8 = "local",
     /// Event bytes queued for one client before it resyncs.

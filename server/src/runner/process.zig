@@ -3617,7 +3617,7 @@ fn workspace_trust_of(
         io,
         store_path,
         folder,
-        environ_map.get(trust.ENV) orelse "",
+        .from_env(environ_map),
     );
     if (!answer.trusted and answer.root.len > 0) {
         // An older store at this exact path has no current schema. A different unreadable
@@ -10015,7 +10015,7 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         root,
         launch,
         base,
-        try trust.check(arena, testing.io, store_path, launch, ""),
+        try trust.check(arena, testing.io, store_path, launch, .{}),
     );
     var tail: std.Io.Writer.Allocating = .init(arena);
     try prompt.write_tail(&tail.writer, .{
@@ -10043,7 +10043,7 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         root,
         launch,
         base,
-        try trust.check(arena, testing.io, store_path, launch, ""),
+        try trust.check(arena, testing.io, store_path, launch, .{}),
     );
     tail.clearRetainingCapacity();
     try prompt.write_tail(&tail.writer, .{
@@ -10081,14 +10081,14 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         testing.io,
         store_path,
         trust_folder(true, root, worktree),
-        "",
+        .{},
     )).trusted);
     try testing.expect(!(try trust.check(
         arena,
         testing.io,
         store_path,
         trust_folder(false, root, worktree),
-        "",
+        .{},
     )).trusted);
 }
 

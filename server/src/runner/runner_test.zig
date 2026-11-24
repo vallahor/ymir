@@ -3836,7 +3836,7 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
         testing.io,
         store_path,
         fixture.root,
-        "",
+        .{},
     )).trusted);
 
     const after = try send(fixture, &runner, read);

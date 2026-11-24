@@ -417,7 +417,8 @@ A worker takes the trust of its project's root.
 | Way to trust | Scope | Stored |
 |---|---|---|
 | `/ymir-trust` in a session (idle only) | the session's tree, from now on | `<state>/trust.db` |
-| `ymir-server --trust DIR [COMMAND...]` | DIR's tree, before COMMAND runs | `<state>/trust.db` of COMMAND's `--state` |
+| `ymir-server --trust DIR [COMMAND...]` | DIR's tree for this process | nothing |
+| `ymir-server --trust-save DIR [COMMAND...]` | DIR's tree from now on | `<state>/trust.db` |
 | `YMIR_TRUST_ROOTS` (roots joined by `:`, Windows `;`) | this process and the processes it starts | nothing |
 
 `<state>/trust.db` is a consent store (`server/src/settings/trust.zig:trust`). The server opens it only when

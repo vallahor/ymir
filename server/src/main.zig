@@ -13,7 +13,8 @@ const USAGE =
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server update --check
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
-    \\       ymir-server --trust DIR [COMMAND...]
+    \\       ymir-server --trust DIR [command...]       (trust the working tree for this process)
+    \\       ymir-server --trust-save DIR [command...]  (save trust for the working tree)
     \\
 ;
 
@@ -30,6 +31,7 @@ const Command = enum {
     update,
     @"--version",
     @"--trust",
+    @"--trust-save",
 };
 
 pub fn main(os_init: std.process.Init) !u8 {
@@ -62,15 +64,16 @@ pub fn main(os_init: std.process.Init) !u8 {
         });
         return 1;
     }
-    // `--trust DIR` first records DIR's working tree as trusted, then runs the command, if any.
     var first: usize = 1;
-    if (command == .@"--trust") {
-        const code = try ymir_server.settings.trust.run(init, args[2..], err);
+    if (command == .@"--trust" or command == .@"--trust-save") {
+        const scope: ymir_server.settings.trust.Scope =
+            if (command == .@"--trust") .process else .save;
+        const code = try ymir_server.settings.trust.run(init, scope, args[2..], err);
         if (code != 0 or args.len == 3) return code;
         first = 3;
         command = if (args.len > first) std.meta.stringToEnum(Command, args[first]) else null;
     }
-    if (command == null or command == .@"--trust" or
+    if (command == null or command == .@"--trust" or command == .@"--trust-save" or
         (command == .@"--version" and args.len != first + 1))
     {
         try out.writeAll(USAGE);
@@ -79,7 +82,7 @@ pub fn main(os_init: std.process.Init) !u8 {
     const rest = args[first + 1 ..];
     const providers = ymir_server.providers.cli;
     switch (command.?) {
-        .@"--trust" => unreachable,
+        .@"--trust", .@"--trust-save" => unreachable,
         .script => return ymir_server.script.run(init, rest, out, err),
         .@"fake-provider" => return providers.fake_provider(init, rest, out, err),
         .@"provider-check" => return providers.provider_check(init, rest, out, err),

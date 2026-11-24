@@ -689,10 +689,10 @@ tree's text as data. The user trusts a tree in one of three ways:
 - the `/ymir-trust` command (`server/src/runner/runner.zig:Runner`): the session then loads the tree's files, and
   the next request has its instructions. The idle claude child ends; the next one reads all of Claude's setting
   sources;
-- `ymir-server --trust DIR [COMMAND...]` before a command;
+- `ymir-server --trust DIR [COMMAND...]` for this process, or `--trust-save DIR` to save the decision;
 - `YMIR_TRUST_ROOTS`, for one process and the processes that it starts.
 
-The first two write a row of `<state>/trust.db`, a consent store that only its user can read. Any failure of the
+Only `/ymir-trust` and `--trust-save` write a row of `<state>/trust.db`, a consent store that only its user can read. Any failure of the
 store gives an untrusted tree: the check fails closed. Only a user's act writes a row; there is no "known before"
 rule. `session/read` shows the trust in `x-ymir/state` as `workspaceTrust` (`root` and `trusted`).
 

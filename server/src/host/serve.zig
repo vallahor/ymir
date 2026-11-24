@@ -252,7 +252,7 @@ pub fn run(
         .home = home_real,
         .state_root = state_real,
         .settings_file = layout.settings_file,
-        .trust_roots = init.environ_map.get(trust.ENV) orelse "",
+        .trust_roots = .from_env(init.environ_map),
         .user = init.environ_map.get("USER") orelse "local",
         .out_limit = out_limit,
         .idle_exit_ns = idle_ns,
