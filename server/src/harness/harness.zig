@@ -250,7 +250,7 @@ fn run_prepared(
             harness.shells(),
             &harness.spill,
             args,
-            structured,
+            .{ .structured = structured, .output = options.helper },
             stop,
             presentation,
             if (options.bash_purpose == .tool) harness.sandbox_lines else null,

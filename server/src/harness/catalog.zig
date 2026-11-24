@@ -82,6 +82,9 @@ pub const StartOptions = struct {
     bash_purpose: BashPurpose = .tool,
     /// The call comes from a codemode script, not straight from the model.
     script: bool = false,
+    /// A codemode helper's own call (git, tail, procs, tests, ...): a bash call's details also
+    /// keep `output`, the command's output with no trailer, which the helper reads.
+    helper: bool = false,
 };
 
 pub const Catalog = struct {
