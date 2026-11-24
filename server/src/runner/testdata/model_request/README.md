@@ -16,3 +16,5 @@ both tool modes from the same private tree. The launch directory is `h/repo/src`
 The tree has a user rule, a parent rule, a preferred project rule, a shadowed rule,
 a duplicate rule, one Lua file, and one installed skill. The test asserts all request
 bytes, including JSON field order and placement of the skill catalog and tooling block.
+`chat_context` adds one trusted plugin with a `before_request` context hook. Its text
+comes after the whole system prompt, including the tooling block.

@@ -28,6 +28,7 @@ const adapter = @import("../providers/adapter.zig");
 pub const Login = @import("login.zig");
 const chat = @import("../providers/chat.zig");
 const protocol = @import("../wire/protocol.zig");
+const codec = @import("../wire/codec.zig");
 const OwnedInput = @import("../runner/OwnedInput.zig");
 const Descriptor = @import("../providers/descriptor.zig").Descriptor;
 const Clock = @import("../clock.zig").Clock;
@@ -1978,7 +1979,21 @@ fn request_answer(
     native.capture_row.store(native.last_row, .release);
     try native.policy_notice(arena);
     try native.tooling_notice(arena, pin);
-    const sent = try native.request_of(arena, pin, reminder);
+    var sent = try native.request_of(arena, pin, reminder);
+    const extra = try native.request_context(arena, &sent);
+    if (extra.is_error) {
+        call.set_error(extra.text);
+        try native.push_text(.failure, extra.text);
+        native.wake.call();
+        return .ended;
+    }
+    if (extra.text.len > 0) {
+        sent.system.tail = try std.mem.concat(
+            arena,
+            u8,
+            &.{ sent.system.tail, "\n\n", extra.text },
+        );
+    }
     const estimated = fold.tokens(sent.messages);
     try native.keep_payload(arena, &sent);
     call.prepare_end_ns = native.clock.monotonic_ns();
@@ -2467,6 +2482,48 @@ fn fold_hook(
         .conversation = text[start..],
     }, .{});
     return host.fold_context(arena, phase, input);
+}
+
+fn request_context(
+    native: *Native,
+    arena: Allocator,
+    sent: *const types.Request,
+) Allocator.Error!@import("../plugin/invoke.zig").Outcome {
+    const empty: @import("../plugin/invoke.zig").Outcome = .{ .is_error = false, .text = "" };
+    const host = native.fold_plugins orelse return empty;
+    if (!host.has_context_hook(.before_request)) return empty;
+    var out: Writer.Allocating = .init(arena);
+    native.write_request_context(arena, &out.writer, sent) catch return error.OutOfMemory;
+    return host.invoke_context(arena, .before_request, out.written());
+}
+
+fn write_request_context(
+    native: *Native,
+    arena: Allocator,
+    w: *Writer,
+    sent: *const types.Request,
+) (Allocator.Error || Writer.Error)!void {
+    const model = try arena.print("{s}/{s}", .{ native.config.descriptor.id, native.config.model });
+    try w.writeAll("{\"hook\":\"before_request\",\"model\":");
+    try codec.write_string(w, model);
+    try w.writeAll(",\"system\":\"");
+    try codec.write_string_inner(w, sent.system.head);
+    try codec.write_string_inner(w, sent.system.tail);
+    try w.writeAll("\",\"messages\":[");
+    var first = true;
+    for (sent.messages, 0..) |message, index| {
+        const before = calls_before(sent.messages, index);
+        const rows = try transcript.rows_of(arena, message, before, .{}, 0);
+        for (rows) |row| {
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.writeAll(row);
+        }
+    }
+    try w.print(
+        "],\"message_count\":{d},\"fold_count\":{d}}}",
+        .{ sent.messages.len, native.folds },
+    );
 }
 
 // Tool batches

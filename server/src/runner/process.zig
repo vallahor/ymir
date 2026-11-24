@@ -7912,22 +7912,31 @@ test "bench request: all instructions and tools equal the capture" {
 }
 
 test "bench request: all chat bytes after instruction and skill discovery" {
-    try expect_model_request(.all, .chat, @embedFile("testdata/model_request/chat_all.json.txt"));
+    const capture = @embedFile("testdata/model_request/chat_all.json.txt");
+    try expect_model_request(.all, .chat, capture, .none);
 }
 
 test "bench request: codemode chat bytes after instruction and skill discovery" {
     const capture = @embedFile("testdata/model_request/chat_codemode.json.txt");
-    try expect_model_request(.codemode, .chat, capture);
+    try expect_model_request(.codemode, .chat, capture, .none);
 }
 
+test "bench request: chat bytes with a plugin system contribution" {
+    const capture = @embedFile("testdata/model_request/chat_context.json.txt");
+    try expect_model_request(.all, .chat, capture, .context);
+}
+
+const RequestPlugin = enum { none, context };
+
 fn expect_bench_request(mode: tools_module.Mode, capture: []const u8) !void {
-    try expect_model_request(mode, .responses, capture);
+    try expect_model_request(mode, .responses, capture, .none);
 }
 
 fn expect_model_request(
     mode: tools_module.Mode,
     wire: descriptor_module.Wire,
     capture: []const u8,
+    extension: RequestPlugin,
 ) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -8024,6 +8033,14 @@ fn expect_model_request(
     const code_tooling = try catalog.tooling_block(arena, launch);
     try catalog.describe(.{ .form = .main, .tools_only = tools_mode == .codemode });
 
+    var host: ?plugin.Host = if (extension == .none) null else try .init(gpa, io, .{
+        .plugins_dir = try std.fs.path.join(arena, &.{ base, "plugins" }),
+        .store_path = try std.fs.path.join(arena, &.{ base, "plugins.db" }),
+        .root = root,
+    });
+    defer if (host) |*active| active.deinit();
+    if (host) |*active| try setup_request_plugin(arena, io, tmp.dir, base, active);
+
     const fake = @import("../providers/fake.zig");
     const response = "event: response.output_text.delta\ndata: " ++
         "{\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n" ++
@@ -8062,13 +8079,17 @@ fn expect_model_request(
         });
         defer native.deinit();
         native.tools = catalog.tools();
+        native.fold_plugins = if (host) |*active| active else null;
         try native.set_tooling_block(code_tooling);
         const agent = native.agent();
         try agent.prompt(.{ .text = if (wire == .chat) "PARITY-GO" else "Reply with Done." });
         for (0..5000) |_| {
             switch (agent.next() orelse return error.TestUnexpectedResult) {
                 .done => break,
-                .failure => return error.TestUnexpectedResult,
+                .failure => |failure| {
+                    std.debug.print("request fixture failed: {s}\n", .{failure.text});
+                    return error.TestUnexpectedResult;
+                },
                 .pending => try io.sleep(.fromMilliseconds(1), .awake),
                 else => {},
             }
@@ -8086,6 +8107,35 @@ fn expect_model_request(
     const got = try std.json.parseFromSliceLeaky(Body, arena, actual, options);
     try testing.expectEqualStrings(want.instructions, got.instructions);
     try testing.expectEqualStrings(try request_tools(expected), try request_tools(actual));
+}
+
+fn setup_request_plugin(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    base: []const u8,
+    host: *plugin.Host,
+) !void {
+    try dir.createDirPath(io, "source");
+    try dir.writeFile(io, .{ .sub_path = "source/plugin.json", .data =
+        \\{"id":"probe","version":"1","contract":1,"experimental":true,
+        \\"runtime":"lua","entry":"plugin.lua","roles":"server"}
+    });
+    try dir.writeFile(io, .{ .sub_path = "source/plugin.lua", .data =
+        \\return function(operation, input)
+        \\  if operation == "register" then return '[{"kind":"context","id":"before_request"}]' end
+        \\  assert(operation == "context.before_request")
+        \\  local req = ymir.json.decode(input)
+        \\  assert(req.hook == 'before_request' and req.model == 'fixture/m')
+        \\  assert(req.message_count == 1 and req.fold_count == 0)
+        \\  assert(#req.system > 1000 and req.messages[1].content[1].text == 'PARITY-GO')
+        \\  return ymir.json.encode({append_system = "\nFixture context.\n"})
+        \\end
+    });
+    try host.install(arena, try std.fs.path.join(arena, &.{ base, "source" }), null);
+    try host.set(arena, "probe", .trust, null);
+    try host.set(arena, "probe", .enable, null);
+    try host.reload(arena, null);
 }
 
 const WriteRequestTreeError = std.Io.Dir.CreateDirPathError || std.Io.Dir.WriteFileError;
