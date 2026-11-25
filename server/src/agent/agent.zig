@@ -3200,7 +3200,29 @@ const ScriptCalls = struct {
     }
 
     fn observer(calls: *ScriptCalls) tools_module.Observer {
-        return .{ .context = calls, .started = started, .ended = ended };
+        return .{ .context = calls, .started = started, .ended = ended, .status = child_status };
+    }
+
+    fn child_status(
+        context: *anyopaque,
+        arena: Allocator,
+        number: u32,
+    ) ?tools_module.Observer.Status {
+        const calls: *ScriptCalls = @ptrCast(@alignCast(context));
+        // The catalog job can run on another thread. Bind its id before start, in memory
+        // owned until after wait; the job must not retain the stack observer or its buffer.
+        const parts = .{ calls.parent, number };
+        if (std.fmt.count("{s}/{d}", parts) > SCRIPT_CALL_ID_MAX) return null;
+        const id = arena.print("{s}/{d}", parts) catch |err| {
+            calls.drop(number, err);
+            return null;
+        };
+        const status = arena.create(ToolStatus) catch |err| {
+            calls.drop(number, err);
+            return null;
+        };
+        status.* = .{ .native = calls.native, .call_id = id };
+        return .{ .context = status, .publish = ToolStatus.publish };
     }
 
     fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {

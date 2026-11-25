@@ -3690,6 +3690,12 @@ fn start_catalog(
             .bash_purpose = runner.bash_purpose,
             .script = true,
             .helper = runner.helper_call,
+            .status = status: {
+                if (harness_catalog.kind_of(name) != .bash) break :status null;
+                const observer = runner.options.observer orelse break :status null;
+                const bind = observer.status orelse break :status null;
+                break :status bind(observer.context, runner.arena, runner.observed + 1);
+            },
         },
         runner.options.stop,
     ) catch |e| switch (e) {

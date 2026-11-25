@@ -5509,6 +5509,20 @@ test "agent core: metrics: fake prompt to first event and to completion" {
 }
 
 test "runner: foreground bash publishes live status" {
+    try foreground_status(.direct);
+}
+
+test "runner: foreground bash publishes status on the nested item" {
+    try foreground_status(.nested);
+}
+
+test "runner: foreground bash does not replay status for a held nested item" {
+    try foreground_status(.held);
+}
+
+const StatusRoute = enum { direct, nested, held };
+
+fn foreground_status(route: StatusRoute) !void {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -5518,6 +5532,15 @@ test "runner: foreground bash publishes live status" {
     defer gpa.free(root);
     const home = try gpa.print("HOME={s}", .{root});
     defer gpa.free(home);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // The status owner lasts for the test process, not just this tmpDir.
+    const temp = std.fs.path.dirname(root) orelse return error.NoTestTemp;
+    const env: []const []const u8 = &.{ "PATH=/usr/bin:/bin", home, try arena.print(
+        "TMPDIR={s}",
+        .{temp},
+    ) };
     var system: @import("../clock.zig").SystemClock = .init(io);
     var tools: @import("../harness/harness.zig") = undefined;
     try tools.init(.{
@@ -5528,7 +5551,7 @@ test "runner: foreground bash publishes live status" {
         .profiles = &.{null},
         .root = root,
         .home = root,
-        .env = &.{ "PATH=/usr/bin:/bin", home },
+        .env = env,
         .spill_dir = root,
         .bash = "/bin/bash",
         .warm = false,
@@ -5539,13 +5562,47 @@ test "runner: foreground bash publishes live status" {
     const command = "echo 'phase one' > \"$YMIR_TOOL_STATUS\" || exit 1; " ++
         "for ((i=0;i<500;i++)); do test -f release && { echo released; exit 0; }; " ++
         "sleep 0.02; done; exit 1";
+    const native_tools = @import("../harness/agent_tools.zig").of(&tools);
+    var mcp_set = try @import("../mcp/tools.zig").Set.build(arena, native_tools, &.{});
+    var session_tools: @import("../runner/session_catalog.zig").SessionCatalog = undefined;
+    try session_tools.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system.clock(),
+        .harness = &tools,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+        .env = env,
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .session = "s_test",
+        .stream_mode = if (route == .held) .on else .off,
+    });
+    defer session_tools.deinit();
+    // A held call ends before its child item opens. Give it time to write live status.
+    const shell = if (route == .held)
+        "echo 'phase one' > \"$YMIR_TOOL_STATUS\" || exit 1; sleep 0.5; echo released"
+    else
+        command;
+    const script = try arena.print(
+        "tools.ls{{path='.'}}; return tools.bash{{command=[=[{s}]=]}}",
+        .{shell},
+    );
     var h: Harness = undefined;
     try h.start(&.{
-        .{ .script = .{ .tool = command } },
+        .{ .script = if (route == .direct) .{ .tool = command } else .{
+            .tool = script,
+            .tool_name = "codemode",
+            .tool_arg = "code",
+        } },
         .{ .script = .{ .text = "done" } },
     }, false);
     defer h.close();
-    h.native.tools = @import("../harness/agent_tools.zig").of(&tools);
+    h.native.config.parts.cwd = root;
+    h.native.tools = if (route == .direct) native_tools else session_tools.tools();
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     var runner = try Runner.open(gpa, io, &out.writer, .{
@@ -5571,8 +5628,17 @@ test "runner: foreground bash publishes live status" {
         try runner.step();
         const event = out.written()[start..];
         if (!released and std.mem.find(u8, event, "\"status_text\":\"phase one\"") != null) {
-            try testing.expectEqual(1, runner.open_tools.items.len);
-            const tool = runner.open_tools.items[0];
+            try testing.expect(route != .held);
+            const open = runner.open_tools.items;
+            const nested = route == .nested;
+            try testing.expectEqual(@as(usize, if (nested) 2 else 1), open.len);
+            const tool = open[open.len - 1];
+            if (nested) {
+                try testing.expectEqualStrings("codemode", open[0].name);
+                try testing.expectEqualStrings(open[0].item, tool.parent);
+                const child_id = try arena.print("{s}/2", .{open[0].call_id});
+                try testing.expectEqualStrings(child_id, tool.call_id);
+            }
             try testing.expectEqualStrings("bash", tool.name);
             try testing.expect(!tool.pending);
             const envelope = try gpa.print(
@@ -5591,7 +5657,11 @@ test "runner: foreground bash publishes live status" {
             released = true;
         }
     }
-    try testing.expect(released);
+    try testing.expectEqual(route != .held, released);
+    if (route == .held) {
+        try testing.expect(std.mem.find(u8, out.written(), "\"status_text\":") == null);
+        try testing.expect(std.mem.find(u8, out.written(), "\"parent\":") != null);
+    }
     try testing.expect(!runner.busy());
     try testing.expect(std.mem.find(u8, out.written(), "\"output\":\"released") != null);
 }
