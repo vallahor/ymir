@@ -712,19 +712,30 @@ pub fn resolve_following_path(
         const parent = std.fs.path.dirname(head) orelse return error.PathUnresolved;
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         if (std.Io.Dir.readLinkAbsolute(io, head, &buffer)) |n| {
-            if (hops == 8) return error.PathUnresolved;
-            hops += 1;
-            head = try std.fs.path.resolveAlloc(arena, &.{ parent, buffer[0..n] });
+            if (try link_target(arena, parent, buffer[0..n])) |target| {
+                if (hops == 8) return error.PathUnresolved;
+                hops += 1;
+                head = target;
+                continue;
+            }
         } else |err| switch (err) {
-            error.AccessDenied, error.FileNotFound, error.NotLink, error.NotDir => {
-                if (err == error.AccessDenied) unchecked_tail = true;
-                rest = try std.fs.path.join(arena, &.{ std.fs.path.basename(head), rest });
-                head = parent;
-            },
+            error.AccessDenied => unchecked_tail = true,
+            error.FileNotFound, error.NotLink, error.NotDir => {},
             else => return error.PathUnresolved,
         }
+        rest = try std.fs.path.join(arena, &.{ std.fs.path.basename(head), rest });
+        head = parent;
     }
     return error.PathUnresolved;
+}
+
+fn link_target(
+    arena: std.mem.Allocator,
+    parent: []const u8,
+    target: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (target.len == 0) return null;
+    return try std.fs.path.resolveAlloc(arena, &.{ parent, target });
 }
 
 fn grant_path(
@@ -794,6 +805,12 @@ fn refresh_denials(
 }
 
 const testing = std.testing;
+
+test "sandbox resolver ignores an empty readlink result" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    try testing.expect(try link_target(state.allocator(), "/parent", "") == null);
+}
 
 test "sandbox resolver refuses a link cycle and a path beyond its depth limit" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
