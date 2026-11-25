@@ -348,7 +348,13 @@ test "an error line names its definition with a signature brief" {
         "int i, int j, int k, int l, int z)";
     var state: State = .{};
     try state.definitions.put(arena, "/w/a.c", &.{
-        .{ .name = "main", .kind = .function, .first = 1, .last = 1, .signature = "int main(void)" },
+        .{
+            .name = "main",
+            .kind = .function,
+            .first = 1,
+            .last = 1,
+            .signature = "int main(void)",
+        },
         .{ .name = "bare", .kind = .function, .first = 2, .last = 2, .signature = "bare" },
         .{ .name = "long_one", .kind = .function, .first = 3, .last = 3, .signature = long },
     });
