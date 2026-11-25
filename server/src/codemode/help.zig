@@ -406,7 +406,6 @@ pub const SIGNATURES = std.StaticStringMap([]const u8).initComptime(.{
     .{ "load", "load(key:string) -> the value store(key, value) kept, or nil. Not Lua's load: there " ++
         "is no code loading." },
     .{ "outcome", "outcome() -> {ms, exit?, killed?, ...} | nil: the facts of the last finished call." },
-    .{ "parallel", "parallel is gone: call tools directly; independent calls already run in parallel." },
     .{ "lines", "lines(path:string) -> iterator of line:string, n:integer: for l, n in lines(path) " ++
         "do ... end over a file of any size (a text with newlines: its lines). Not " ++
         "string.lines." },

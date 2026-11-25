@@ -18,7 +18,7 @@ pub const HELPERS = [_][]const u8{
     "children",     "siblings", "workers",   "worker_activity", "brief_of",
     "report",       "db",       "query",     "transcript",      "read_all",
     "read_json",    "jsonl",    "lines",     "replace_all",     "edit_files",
-    "signature",    "outcome",  "await",     "parallel",        "fmt",
+    "signature",    "outcome",  "await",     "fmt",
 };
 
 /// The longest name the edit distance compares; a longer one is near no name.
@@ -1030,7 +1030,7 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
             "stacks, tail, wait_for, procs, search, wait_mail, wait_workers, plan_create, " ++
             "worker_start, decision, step_done, me, parent, children, siblings, workers, " ++
             "worker_activity, brief_of, report, db, query, transcript, read_all, read_json, " ++
-            "jsonl, lines, replace_all, edit_files, signature, outcome, await, parallel, fmt; " ++
+            "jsonl, lines, replace_all, edit_files, signature, outcome, await, fmt; " ++
             "tools.NAME{...} calls a tool (ALL_TOOLS lists them).",
         try hint(
             arena,

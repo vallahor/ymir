@@ -1050,146 +1050,71 @@ test "codemode: nested script call: the observer sees each call start and end, n
     );
 }
 
-test "codemode parallel: snapshot the callbacks, start reads together, and wait before an effect" {
+test "codemode: parallel is an unknown name: a call gives the unknown-name result" {
     var r: Run = .init();
     defer r.deinit();
-    var observed: Observed = .{};
-    defer observed.lines.deinit(testing.allocator);
-    var options = r.opts();
-    options.observer = observed.observer();
-    try r.go(
-        \\local begin = rawget(_G, "async")
-        \\local order, callbacks = "", {}
-        \\callbacks[3] = function()
-        \\  order = order .. "3"
-        \\  return begin.write{path="c"}
-        \\end
-        \\callbacks[2] = function()
-        \\  order = order .. "2"
-        \\  return begin.read{path="b"}
-        \\end
-        \\callbacks[1] = function(...)
-        \\  assert(select("#", ...) == 0)
-        \\  assert(type(_G.parallel) == "function" and type(tools.parallel) == "nil")
-        \\  order = order .. "1"
-        \\  callbacks[2] = nil
-        \\  return begin.read{path="a"}, "ignored"
-        \\end
-        \\local result = parallel(callbacks)
-        \\assert(order == "123" and #result == 3)
-        \\return table.concat(result, "\n")
-    , options);
-    try testing.expect(!r.result.failed);
-    const calls = [_][]const u8{
-        "read {\"path\":\"a\"}", "read {\"path\":\"b\"}", "write {\"path\":\"c\"}",
-    };
-    try testing.expectEqualStrings(try std.mem.join(r.arena.allocator(), "\n", &calls), r.result.text);
-    try testing.expectEqual(calls.len, r.result.nested.len);
-    try testing.expectEqual(calls.len, r.fake.calls.items.len);
-    for (calls, r.fake.calls.items, r.result.nested, 1..) |want, got, nested, number| {
-        try testing.expectEqualStrings(want, got);
-        try testing.expectEqual(number, nested.number);
-        try testing.expectEqualStrings(want[nested.name.len + 1 ..], nested.args_json);
-    }
+    // A direct call fails in the check before the run, as the call of any unknown global.
+    try r.go("parallel({function() return tools.read{path=\"a\"} end})", r.opts());
+    try testing.expect(r.result.failed);
     try testing.expectEqualStrings(
-        \\start 1 read {"path":"a"}
-        \\start 2 read {"path":"b"}
-        \\end 1 read {"path":"a"} []
-        \\end 2 read {"path":"b"} []
-        \\start 3 write {"path":"c"}
-        \\end 3 write {"path":"c"} [{"n":1}]
-        \\
-    , observed.lines.items);
+        "[script error]\n[string \"codemode\"]:1: " ++
+            "attempt to call a nil value (global 'parallel')\n" ++
+            "no code ran: the check before the run found it\nhint: there is no parallel: the " ++
+            "helpers are text, print, store, load, around, outline, region, refs, where, " ++
+            "claim, check, tests, headless, steps, gate, git, git_data, stacks, tail, " ++
+            "wait_for, procs, search, wait_mail, wait_workers, plan_create, worker_start, " ++
+            "decision, step_done, me, parent, children, siblings, workers, worker_activity, " ++
+            "brief_of, report, db, query, transcript, read_all, read_json, jsonl, lines, " ++
+            "replace_all, edit_files, signature, outcome, await, fmt; tools.NAME{...} calls a " ++
+            "tool (ALL_TOOLS lists them).\n" ++
+            ">    1 | parallel({function() return tools.read{path=\"a\"} end})",
+        r.result.text,
+    );
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    // The same call of any other unknown name gives the same text, apart from the name.
+    const text = try r.arena.allocator().dupe(u8, r.result.text);
+    try r.go("zzz_unknown({function() return tools.read{path=\"a\"} end})", r.opts());
+    const unknown = try std.mem.replaceOwned(
+        u8,
+        r.arena.allocator(),
+        r.result.text,
+        "zzz_unknown",
+        "parallel",
+    );
+    try testing.expectEqualStrings(unknown, text);
 }
 
-test "codemode parallel: refuse a bad list, a duplicate and a handle taken by an inner call" {
+test "codemode: parallel is an unknown name: a call through a local fails at the call" {
     var r: Run = .init();
     defer r.deinit();
-    try r.go(
-        \\local dense = 'parallel requires a dense callback list'
-        \\local distinct = 'parallel callback must return a distinct live tool handle'
-        \\local function no_run() tools.write{path='not-run'} end
-        \\for _, bad in ipairs({{no_run, false}, {[1]=no_run, [3]=no_run},
-        \\                     {no_run, extra=no_run}, {[0]=no_run}, {[1.5]=no_run}}) do
-        \\  local ok, err = pcall(parallel, bad)
-        \\  assert(not ok and err == dense)
-        \\end
-        \\local begin = rawget(_G, "async")
-        \\local h = begin.read{path='one'}
-        \\local function take() return h end
-        \\local ok, err = pcall(parallel, {take, take, no_run})
-        \\assert(not ok and err == distinct)
-        \\local function inner() return parallel{take}[1] end
-        \\assert(inner() == 'read {"path":"one"}')
-        \\ok, err = pcall(parallel, {take})
-        \\assert(not ok and err == distinct)
-        \\local function fail() error('callback error', 0) end
-        \\local function start() return begin.read{path='two'} end
-        \\ok, err = pcall(parallel, {start, fail, no_run})
-        \\assert(not ok and err == 'callback error')
-        \\return json.encode(parallel{})
-    , r.opts());
-    try testing.expectEqualStrings("[]", r.result.text);
-    try testing.expect(!r.result.failed);
-    try testing.expectEqual(2, r.result.nested.len);
-    try testing.expectEqual(2, r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {\"path\":\"one\"}", r.fake.calls.items[0]);
-    try testing.expectEqualStrings("read {\"path\":\"two\"}", r.fake.calls.items[1]);
-    try testing.expectEqual(2, r.result.nested[1].number);
-}
-
-test "codemode parallel: a failed read raises at the join and skips a later effect" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go(
-        \\local begin = rawget(_G, "async")
-        \\parallel{
-        \\  function() return begin.read{path='a', fail=true} end,
-        \\  function() return begin.read{path='b'} end,
-        \\}
-        \\tools.write{path='not-run'}
-    , r.opts());
+    // The check sees no call of the global; the run fails at the call: the global is nil.
+    try r.go("local p = parallel\np({function() return tools.read{path=\"a\"} end})", r.opts());
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "read {\"fail\":true,\"path\":\"a\"}") != null);
-    try testing.expectEqual(2, r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {\"fail\":true,\"path\":\"a\"}", r.fake.calls.items[0]);
-    try testing.expectEqualStrings("read {\"path\":\"b\"}", r.fake.calls.items[1]);
-}
-
-test "codemode parallel: results follow callback order even when calls start in a different order" {
-    var r: Run = .init();
-    defer r.deinit();
-    try r.go(
-        \\local begin = rawget(_G, "async")
-        \\local a = begin.read{path='a'}
-        \\local b = begin.read({path='b'}, {structured=true})
-        \\local result = parallel{function() return b end, function() return a end}
-        \\assert(result[1].text == 'read {"path":"b"}')
-        \\return result[2]
-    , r.opts());
-    try testing.expectEqualStrings("read {\"path\":\"a\"}", r.result.text);
-    try testing.expect(!r.result.failed);
-    try testing.expectEqual(2, r.result.nested.len);
-    try testing.expectEqualStrings("{\"path\":\"a\"}", r.result.nested[0].args_json);
-    try testing.expectEqualStrings("{\"path\":\"b\"}", r.result.nested[1].args_json);
-}
-
-test "codemode parallel: pending calls count toward the run limit" {
-    var r: Run = .init();
-    defer r.deinit();
-    var options = r.opts();
-    options.calls_max = 1;
-    try r.go(
-        \\local begin = rawget(_G, "async")
-        \\parallel{
-        \\  function() return begin.read{path='a'} end,
-        \\  function() return begin.read{path='b'} end,
-        \\}
-    , options);
+    try testing.expectEqualStrings(
+        "[script error]\n[string \"codemode\"]:2: attempt to call a nil value (local 'p')\n" ++
+            "p is nil: set at line 1 to parallel\nparallel is nil: never set in this script\n" ++
+            ">    2 | p({function() return tools.read{path=\"a\"} end})\n       | ^",
+        r.result.text,
+    );
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    // With _G the script gets no check before the run: the call fails as the call of any
+    // other unknown name. The other name has the same length, so the marks line up.
+    const source = "text(type(parallel), type(tools.parallel), type(_G.parallel)) " ++
+        "text(json.encode(parallel{}))";
+    try r.go(source, r.opts());
     try testing.expect(r.result.failed);
-    try testing.expect(std.mem.find(u8, r.result.text, "tool call limit (1)") != null);
-    try testing.expectEqual(1, r.fake.calls.items.len);
-    try testing.expectEqualStrings("read {\"path\":\"a\"}", r.fake.calls.items[0]);
+    const text = try r.arena.allocator().dupe(u8, r.result.text);
+    try testing.expectEqual(0, r.fake.calls.items.len);
+    const other = try std.mem.replaceOwned(u8, r.arena.allocator(), source, "parallel", "zzz_unkn");
+    try r.go(other, r.opts());
+    const unknown = try std.mem.replaceOwned(
+        u8,
+        r.arena.allocator(),
+        r.result.text,
+        "zzz_unkn",
+        "parallel",
+    );
+    try testing.expectEqualStrings(unknown, text);
 }
 
 test "codemode: the script's time limit stops the run and names the calls that ran" {

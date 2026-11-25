@@ -1387,7 +1387,6 @@ fn setup(ev: *Eval) LuaFailure!void {
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
-    try lib.set_fn(ev, ev.globals, "parallel", lua_parallel);
     for (runner.tools, 0..) |tool, index| {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
@@ -1618,7 +1617,6 @@ fn tools_renamed(ev: *Eval, _: []const Value, f: FuncId) LuaFailure![]const Valu
 fn entry_helpers(ev: *Eval, table: TableId) LuaFailure!void {
     const enabled = runner_of(ev).options.outcome.contains(.expect);
     for (std.enums.values(helpers.Helper)) |helper| {
-        if (helper == .parallel) continue;
         if (enabled or Trace.ENTRIES.contains(helper)) {
             try bind_entry(ev, table, @tagName(helper));
         }
@@ -2250,10 +2248,6 @@ const ToolHandle = struct {
     state: union(enum) { waiting, ready: Result, taken } = .waiting,
 };
 
-const HandleId = enum(u32) { none = 0, _ };
-const DENSE_CALLBACKS = "parallel requires a dense callback list";
-const DISTINCT_HANDLE = "parallel callback must return a distinct live tool handle";
-
 fn begin_handle(
     ev: *Eval,
     runner: *Runner,
@@ -2317,90 +2311,6 @@ fn drain_handles(runner: *Runner, end: usize) Allocator.Error!void {
         state.* = .{ .ready = ready };
     }
     if (runner.write_failed) return error.OutOfMemory;
-}
-
-fn live_handle(ev: *const Eval, runner: *const Runner, handle: Value) ?HandleId {
-    if (handle.kind != .table) return null;
-    const index = @backingInt(handle.u.t);
-    if (ev.o.tables.items(.meta)[index] != .handle) return null;
-    const id = ev.o.tables.items(.handle)[index];
-    if (id == 0 or id > runner.handles.len) return null;
-    if (runner.handles.items(.table)[id - 1] != handle.u.t) return null;
-    if (runner.handles.items(.state)[id - 1] == .taken) return null;
-    return @fromBackingInt(id);
-}
-
-fn await_handle(ev: *Eval, runner: *Runner, handle: HandleId) LuaFailure!Value {
-    const id = @backingInt(handle);
-    try drain_handles(runner, id);
-    try eval.check_stop(ev, 0);
-    const index = id - 1;
-    const state = &runner.handles.items(.state)[index];
-    const result = switch (state.*) {
-        .ready => |ready| ready,
-        .waiting, .taken => return eval.throw(ev, "await requires a tool handle"),
-    };
-    state.* = .taken;
-    runner.handle_result_bytes -= result.text.len + result.details_json.len;
-    const call = runner.handles.items(.call)[index];
-    const form = runner.handles.items(.form)[index];
-    runner.last_details = result.details_json;
-    const results = try give_result(ev, runner, call.name, result, form);
-    if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
-        if (call.change) |change| try attach_revert(ev, results[0], change);
-    }
-    return lib.arg(results, 0);
-}
-
-/// Snapshot the raw list before running any callback, even if a later callback is invalid.
-fn parallel_callbacks(ev: *Eval, list: Value) LuaFailure![]const FuncId {
-    if (list.kind != .table or list.u.t == ev.json_null) return eval.throw(ev, DENSE_CALLBACKS);
-    const index = @backingInt(list.u.t);
-    const entries_max = ev.o.tables.items(.arr)[index].items.len +
-        ev.o.tables.items(.keys)[index].items.len;
-    var key = NIL;
-    var count: usize = 0;
-    var last: i64 = 0;
-    for (0..entries_max) |_| {
-        const entry = value.table_next(&ev.o, list.u.t, key).?;
-        if (entry.k.kind == .nil) break;
-        key = entry.k;
-        if (key.kind != .int or key.u.i < 1 or entry.v.kind != .function) {
-            return eval.throw(ev, DENSE_CALLBACKS);
-        }
-        count += 1;
-        last = @max(last, key.u.i);
-    }
-    if (count != last) return eval.throw(ev, DENSE_CALLBACKS);
-    const callbacks = try ev.arena.alloc(FuncId, count);
-    for (callbacks, 1..) |*callback, i| {
-        const item = value.raw_get(&ev.o, list.u.t, value.int_value(@intCast(i)));
-        assert(item.kind == .function);
-        callback.* = item.u.func;
-    }
-    return callbacks;
-}
-
-fn lua_parallel(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Value {
-    const callbacks = try parallel_callbacks(ev, lib.arg(args, 0));
-    const runner = runner_of(ev);
-    const handles = try ev.arena.alloc(HandleId, callbacks.len);
-    var seen: std.AutoHashMapUnmanaged(HandleId, void) = .empty;
-    defer seen.deinit(ev.arena);
-    for (callbacks, handles) |callback, *handle| {
-        try eval.tick(ev, 0);
-        const results = try eval.call_function(ev, callback, &.{});
-        handle.* = live_handle(ev, runner, lib.arg(results, 0)) orelse
-            return eval.throw(ev, DISTINCT_HANDLE);
-        const slot = try seen.getOrPut(ev.arena, handle.*);
-        if (slot.found_existing) return eval.throw(ev, DISTINCT_HANDLE);
-    }
-    const out = try value.new_table(&ev.o, ev.arena, handles.len, .array);
-    for (handles, 1..) |handle, i| {
-        const result = try await_handle(ev, runner, handle);
-        try value.raw_set(&ev.o, ev.arena, out, value.int_value(@intCast(i)), result);
-    }
-    return lib.ret1(ev, value.table_value(out));
 }
 
 fn record_nested(
