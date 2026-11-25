@@ -2057,31 +2057,35 @@ fn kind_wanted(bodies: KindSet, kind: DefKind) bool {
     return kind == .procedure and bodies.contains(.function);
 }
 
-/// The lines of one definition with its doc comment, each as `%6d\t` and the text, until
-/// `budget` bytes of line text; the last line shown.
-fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Error!u32 {
+/// The head and the lines of one definition with its doc comment, each line as `%6d\t` and the
+/// text; a line starts only while the text written so far is at most `budget` bytes. Returns
+/// the bytes written.
+fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Error!usize {
+    var count: Io.Writer.Discarding = .init(&.{});
+    try write_body_head(&count.writer, source, pick);
+    try write_body_head(w, source, pick);
     const entry = pick.entry;
-    try write_head(w, entry);
-    if (pick.asked.len > 0) try w.print("  [no exact \"{s}\"]", .{pick.asked});
-    if (source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
-    try w.writeByte('\n');
     const first = entry.first - @min(entry.doc, entry.first -| 1);
     const end: u32 = @intCast(@min(entry.last, source.lines.len));
     var last = first -| 1;
-    var used: usize = 0;
     while (last < end) {
-        const length = @min(source.lines[last].len, files.LINE_BYTES_MAX);
-        if (last >= first and used + length > budget) break;
-        used += length;
+        if (count.fullCount() > budget) break;
         last += 1;
+        try write_body_line(&count.writer, source.lines[last - 1], last);
+        try write_body_line(w, source.lines[last - 1], last);
     }
-    if (last >= first) assert(last <= end);
-    var line = first;
-    while (line <= last) : (line += 1) {
-        try write_body_line(w, source.lines[line - 1], line);
+    if (last < end) {
+        try write_body_cut(&count.writer, first, last, end);
+        try write_body_cut(w, first, last, end);
     }
-    if (last < end) try write_body_cut(w, first, last, end);
-    return last;
+    return @intCast(count.fullCount());
+}
+
+fn write_body_head(w: *Writer, source: Source, pick: Pick) Writer.Error!void {
+    try write_head(w, pick.entry);
+    if (pick.asked.len > 0) try w.print("  [no exact \"{s}\"]", .{pick.asked});
+    if (source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
+    try w.writeByte('\n');
 }
 
 fn write_body_line(w: *Writer, raw: []const u8, line: u32) Writer.Error!void {
@@ -2127,16 +2131,20 @@ fn write_answer(
 ) Writer.Error!void {
     var used: usize = 0;
     var cut = picks.len;
+    // The first body is cut at the cap; a later one goes whole, or with the rest to the list.
     for (picks, 0..) |pick, index| {
-        const entry = pick.entry;
-        const lines_bytes = body_bytes(sources[entry.source], entry);
-        if (index > 0 and used + lines_bytes > files.READ_TEXT_MAX) {
-            cut = index;
-            break;
+        const source = sources[pick.entry.source];
+        if (index > 0) {
+            var count: Io.Writer.Discarding = .init(&.{});
+            const bytes = try write_body(&count.writer, source, pick, std.math.maxInt(usize));
+            if (used + bytes > files.READ_TEXT_MAX) {
+                cut = index;
+                break;
+            }
+            try w.writeByte('\n');
         }
-        if (index > 0) try w.writeByte('\n');
-        _ = try write_body(w, sources[entry.source], pick, files.READ_TEXT_MAX);
-        used += lines_bytes;
+        const budget = if (index == 0) files.READ_TEXT_MAX else std.math.maxInt(usize);
+        used += try write_body(w, source, pick, budget);
     }
     if (cut < picks.len) {
         try w.print(
@@ -2193,15 +2201,6 @@ fn guessed_only(sources: []const Source) bool {
         if (source.language != null) return false;
     }
     return true;
-}
-
-fn body_bytes(source: Source, entry: Entry) usize {
-    var total: usize = 0;
-    const end = @min(entry.last, source.lines.len);
-    var line = entry.first;
-    while (line >= 1 and line <= end) : (line += 1)
-        total += @min(source.lines[line - 1].len, files.LINE_BYTES_MAX) + 8;
-    return total;
 }
 
 fn answer_json(
@@ -4475,4 +4474,20 @@ test "read defs: a decorated definition starts at its decorator, a doc comment s
     const cached = try fixture.call(files.read, "{\"path\":\"b.py\",\"symbol\":\"cached\"}", false);
     try testing.expect(std.mem.startsWith(u8, cached.text, "cached · b.py:3-5 · 3 lines\n" ++
         "     3\t@functools.cache\n"));
+}
+
+test "read defs: a symbol read stops at the 50 KB cap after the line that crosses it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    try data.appendSlice(testing.allocator, "\n\ndef huge():\n");
+    for (0..2000) |_|
+        try data.appendSlice(testing.allocator, "    x = 'padding padding padding padding padding'\n");
+    try fixture.put("big.py", data.items);
+    const result = try fixture.call(files.read, "{\"path\":\"big.py\",\"symbol\":\"huge\"}", false);
+    try testing.expect(std.mem.endsWith(u8, result.text, "\n   901\t    x = 'padding padding " ++
+        "padding padding padding'\n[cut at the 50 KB read cap: lines 3-901 shown, 1102 of 2001 " ++
+        "left out; read on with offset=902]\n"));
 }
