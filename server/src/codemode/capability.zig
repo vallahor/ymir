@@ -40,7 +40,7 @@ pub const Profile = struct {
     /// Real paths and the folder display; null: paths stay as they are written.
     io: ?std.Io = null,
     /// The profile bash gets now; null: no hide list and no write trees.
-    sandbox: ?*const SandboxProfile = null,
+    sandbox: ?SandboxProfile = null,
     /// The OS sandbox setting is on: writes only where the profile lets bash write.
     on: bool = false,
     /// The session's secrets and grants, with `home`; an empty home: no secret check.

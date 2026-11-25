@@ -3387,7 +3387,7 @@ const SessionTools = struct {
         return .{
             .cwd = session_tools.harness.procs.root,
             .io = session_tools.sandbox.io,
-            .sandbox = if (session_tools.profiles[0]) |*profile| profile else null,
+            .sandbox = session_tools.profiles[0],
             .on = session_tools.sandbox.procs_switch().on(),
             .policy = policy,
         };

@@ -3847,7 +3847,7 @@ test "codemode io: a secret path and a write outside the write roots are refused
     var fixture: CapFixture = .{ .profile = .{
         .cwd = work,
         .io = testing.io,
-        .sandbox = &sandbox,
+        .sandbox = sandbox,
         .on = true,
         .policy = .{ .home = home },
     } };
@@ -3923,7 +3923,7 @@ test "codemode io: rename checks the child of a destination folder" {
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const child = try tmp.dir.realPathFileAlloc(io, "dest/item", arena);
     const sandbox: SandboxProfile = .{ .hide = &.{.{ .path = child, .tree = false }} };
-    var fixture: CapFixture = .{ .profile = .{ .cwd = cwd, .io = io, .sandbox = &sandbox } };
+    var fixture: CapFixture = .{ .profile = .{ .cwd = cwd, .io = io, .sandbox = sandbox } };
     var fake: Fake = .{ .arena = arena };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "local ok, why, n=os.rename('item','dest'); " ++
@@ -3958,7 +3958,7 @@ test "codemode io: a dangling link and an unresolved effect path start no write"
     var fixture: CapFixture = .{ .profile = .{
         .cwd = work,
         .io = io,
-        .sandbox = &sandbox,
+        .sandbox = sandbox,
         .on = true,
     } };
     var fake: Fake = .{ .arena = arena };
