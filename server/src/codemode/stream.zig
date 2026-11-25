@@ -722,6 +722,14 @@ fn held(context: *anyopaque) bool {
     return probe.layered(probe.context);
 }
 
+/// `on` mode, after `finish`: the pre-run refusal of the streamed run when `code` is its
+/// script, for codemode's `Options.prerun_known`; null: none.
+pub fn prerun_refused(stream: *const Stream, code: []const u8) ?[]const u8 {
+    if (stream.config.mode != .on or !stream.matches(code)) return null;
+    const text = stream.run.prerun_refused;
+    return if (text.len > 0) text else null;
+}
+
 /// The started reads, for codemode's `Options.prefetched`.
 pub fn reads(stream: *Stream) []codemode.Prefetched {
     return stream.prefetched.items;

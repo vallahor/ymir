@@ -175,6 +175,10 @@ pub const Options = struct {
     /// The reads started while the arguments streamed. Their results are taken, not waited
     /// for twice; the slice lives as long as the run.
     prefetched: []Prefetched = &.{},
+    /// The refusal of the pre-run check that the streamed run of this source already made
+    /// (`Streamed.prerun_refused`): the run reports it and does not check again, so each
+    /// refused call keeps one audit row. Null: the run checks.
+    prerun_known: ?[]const u8 = null,
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
     /// The bytes of one result the script may take (JOB_BYTES).
@@ -653,8 +657,11 @@ fn run_parsed(
         );
     }
     if (options.prerun) |check| {
-        const calls = try prerun_module.literal_calls(arena, &parser.ast);
-        const refused = try prerun_refusal(arena, check, calls, tools);
+        // The stream's text lives in the stream's memory, which ends before the result.
+        const refused = if (options.prerun_known) |known| try arena.dupe(u8, known) else checked: {
+            const calls = try prerun_module.literal_calls(arena, &parser.ast);
+            break :checked try prerun_refusal(arena, check, calls, tools);
+        };
         if (refused.len > 0) return read_ahead(
             arena,
             try refusal(arena, "", refused, source.len),
@@ -968,6 +975,8 @@ pub const Streamed = struct {
     ran: bool = false,
     /// The check before the run refused the script at its end.
     refused: bool = false,
+    /// The pre-run check's refusal at the end, with no effect yet ("": none).
+    prerun_refused: []const u8 = "",
     /// The whole source came and the check before the run saw all of it.
     whole_checked: bool = false,
     /// The run stopped at a check: the lines of the source then, the line its error names.
@@ -1129,6 +1138,7 @@ fn stream_prerun_refused(
 ) value.Error!engine.StreamGate.Verdict {
     if (!s.runner.stream_effects) {
         s.refused = true;
+        s.prerun_refused = refused;
         return .{ .stop = refused };
     }
     s.stop_line = source_lines(source);

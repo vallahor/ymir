@@ -452,6 +452,7 @@ fn run(
         .checks = tool.checks,
         .log_dir = tool.log_dir,
         .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
+        .prerun_known = if (streamed) |slot| slot.stream.?.prerun_refused(args.code) else null,
         .files = tool.files(),
         .root = tool.root(),
         .notes = tool.notes,
