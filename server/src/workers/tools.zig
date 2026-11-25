@@ -3086,7 +3086,11 @@ pub const CoordCatalog = struct {
         const inner_tools = inner.list();
         const all = try gpa.alloc(Tool, inner_tools.len + TOOLS.len);
         @memcpy(all[0..inner_tools.len], inner_tools);
-        @memcpy(all[inner_tools.len..], &TOOLS);
+        const coordination_tools = all[inner_tools.len..];
+        @memcpy(coordination_tools, &TOOLS);
+        const wait_index = @backingInt(Name.wait);
+        comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
+        coordination_tools[wait_index].listed = coordinator.worker_caller();
         var out: CoordCatalog = .{
             .gpa = gpa,
             .inner = inner,

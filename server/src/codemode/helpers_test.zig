@@ -2704,6 +2704,58 @@ test "codemode helpers: gate, tests, headless and transcript take the reference 
     }
 }
 
+test "codemode helpers: the caller selects the tools.wait binding" {
+    const Coordination = @import("../runner/coordination.zig");
+    var clock: @import("../clock.zig").FakeClock = .{};
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var inner: Fake = .{ .arena = arena, .tools = &.{} };
+    var stop: std.atomic.Value(bool) = .init(false);
+    for ([_]bool{ false, true }) |worker| {
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, testing.io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{
+                .id = if (worker) "yw_test" else "sup:s1",
+                .role = if (worker) .worker else .main,
+                .session = "s1",
+                .cwd = "/p",
+            },
+        });
+        defer coordination.deinit();
+        const catalog = try coordination.catalog(inner.catalog());
+        const options: codemode.Options = .{
+            .stop = &stop,
+            .coordination = coordination.helpers(),
+        };
+        const missing = "worker: no worker absent";
+        const script = "return select(2, pcall(tools.wait, " ++
+            "{['for']=false, ids={'absent'}, seconds=0}))";
+        const result = try codemode.run(gpa, arena, catalog, script, options);
+        const expected = if (worker) "wait: the arguments are not JSON" else missing;
+        try testing.expectEqualStrings(expected, result.text);
+        for ([_][]const u8{ "wait", "tools.read_mail" }) |name| {
+            const source = try arena.print("return select(2, pcall({s}, " ++
+                "{{ids={{'absent'}}, seconds=0}}))", .{name});
+            const helper = try codemode.run(gpa, arena, catalog, source, options);
+            try testing.expectEqualStrings(missing, helper.text);
+        }
+        try testing.expect(coordination.turn_wait() == null);
+        if (worker) {
+            const valid = "return tools.wait{['for']='message', arg='sender'}";
+            const turn = try codemode.run(gpa, arena, catalog, valid, options);
+            const waiting = "Waiting: your turn ends here; you go on when it comes.";
+            try testing.expectEqualStrings(waiting, turn.text);
+            const pending = coordination.turn_wait() orelse return error.TestNoWait;
+            try testing.expectEqual(.message, pending.kind);
+            try testing.expectEqualStrings("sender", pending.arg);
+        }
+    }
+}
+
 test "codemode helpers: tools.wait and tools.read_mail route ids to wait_workers, else to wait" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
