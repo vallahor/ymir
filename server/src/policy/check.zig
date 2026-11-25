@@ -2447,6 +2447,9 @@ test "one check: the shells' writable trees and the tool caches are never secret
     const folder_owner_only: std.Io.File.Permissions = .fromMode(0o700);
     try tmp.dir.setFilePermissions(io, "home/.cache/tool", folder_owner_only, .{});
     try tmp.dir.setFilePermissions(io, "home/.priv", folder_owner_only, .{});
+    // A umask of 077 would make the file owner-only too: the folder must be the secret.
+    const file_open: std.Io.File.Permissions = .fromMode(0o644);
+    try tmp.dir.setFilePermissions(io, "home/.priv/b.txt", file_open, .{});
     const home = try tmp.dir.realPathFileAlloc(io, "home", a);
     const cwd = try std.fs.path.join(a, &.{ home, "proj" });
     const cached = try std.fs.path.join(a, &.{ home, ".cache", "tool", "k" });
