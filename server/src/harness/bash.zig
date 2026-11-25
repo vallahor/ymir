@@ -811,6 +811,21 @@ fn write_started(
     try writer.writeByte('}');
 }
 
+/// The export of the session's scratch folder before a bash call's command; "" when there
+/// is none or it cannot be made. The folder is made at each call: a command may remove it.
+fn scratch_export(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    scratch: []const u8,
+) error{OutOfMemory}![]const u8 {
+    if (scratch.len == 0) return "";
+    // A folder that cannot be made (a file is there, no access) is not exported.
+    std.Io.Dir.cwd().createDirPath(io, scratch) catch return "";
+    return try arena.print("export YMIR_SCRATCH='{s}'; ", .{
+        try std.mem.replaceOwned(u8, arena, scratch, "'", "'\\''"),
+    });
+}
+
 /// The bash tool. `procs` is null when the machine has no bash.
 pub fn run(
     arena: std.mem.Allocator,
@@ -887,12 +902,16 @@ pub fn run(
         shells.status_owner,
     );
     defer call.close(shells.io);
-    const export_line = if (call.path.len != 0) try arena.print(
+    const status_line = if (call.path.len != 0) try arena.print(
         "export YMIR_TOOL_STATUS='{s}'; ",
         .{
             try std.mem.replaceOwned(u8, arena, call.path, "'", "'\\''"),
         },
     ) else "";
+    const export_line = try std.mem.concat(arena, u8, &.{
+        status_line,
+        try scratch_export(arena, shells.io, shells.scratch),
+    });
     const started = std.Io.Timestamp.now(changed.io, .real);
     const id = shells.submit(.{
         .status_export = export_line,
@@ -1377,6 +1396,33 @@ test "harness bash: the exit line names the folder the command ended in when it 
     finished.cwd = "/r";
     const at_base = facts_of(finished, limit, "/r", false);
     try testing.expectEqual(@as(?[]const u8, null), at_base.ended_in);
+}
+
+test "harness bash: the scratch folder is made and exported before the command" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try testing.expectEqualStrings("", try scratch_export(arena, io, ""));
+    const scratch = try std.fs.path.join(arena, &.{ root, ".ymir/local/tmp/w'1" });
+    const line = try scratch_export(arena, io, scratch);
+    const quoted = try std.mem.replaceOwned(u8, arena, scratch, "'", "'\\''");
+    try testing.expectEqualStrings(
+        try arena.print("export YMIR_SCRATCH='{s}'; ", .{quoted}),
+        line,
+    );
+    var made = try std.Io.Dir.cwd().openDir(io, scratch, .{});
+    made.close(io);
+    // The second call finds the folder.
+    try testing.expectEqualStrings(line, try scratch_export(arena, io, scratch));
+    // A file in its place: no export.
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    const file = try std.fs.path.join(arena, &.{ root, "file" });
+    try testing.expectEqualStrings("", try scratch_export(arena, io, file));
 }
 
 test "harness bash: a stopped command whose shell was replaced has an unknown exit" {

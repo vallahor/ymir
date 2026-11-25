@@ -70,6 +70,8 @@ secret_set: ?*home_secrets.Set = null,
 /// The set's generation that the warm shells hide; under `mutex`.
 secret_generation: u32 = 0,
 spill_dir: []const u8,
+/// See `Options.scratch`.
+scratch: []const u8 = "",
 spill_run: u64,
 spill_number: u64 = 0,
 secrets: ?*secret_mask.Known,
@@ -1245,6 +1247,8 @@ pub const Options = struct {
     spill_dir: []const u8,
     /// A number in the spill file names that keeps runs apart.
     spill_run: u64 = 0,
+    /// The session's scratch folder, exported to each bash call as `YMIR_SCRATCH`; "": none.
+    scratch: []const u8 = "",
     /// The secret values masked in each spill file besides the shapes; null: the shapes only.
     /// Must outlive the thread.
     secrets: ?*secret_mask.Known = null,
@@ -1293,6 +1297,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
             env_value(options.env, "TMPDIR") orelse "/tmp"),
         .env_memory = .init(options.gpa),
         .spill_dir = options.spill_dir,
+        .scratch = options.scratch,
         .records_dir = options.records_dir,
         .spill_run = options.spill_run,
         .secrets = options.secrets,
