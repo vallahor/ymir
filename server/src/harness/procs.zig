@@ -1403,7 +1403,7 @@ fn start_shell(procs: *Procs, index: usize) void {
         };
         if (base.source != null) slot.launch_key = profile_copy.key();
         // Out of memory keeps every hidden path hidden.
-        profile_copy.hide = procs.hide_of(arena, base.hide) catch base.hide;
+        profile_copy.hide = procs.hide_of(arena, profile_copy.hide) catch profile_copy.hide;
         if (procs.proxy) |proxy| {
             if (base.net.mode == .allowlist and base.net.http_port != 0) {
                 if (proxy.add_token(procs.io)) |added| {
