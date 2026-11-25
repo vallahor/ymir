@@ -151,6 +151,8 @@ fn to_json(
 /// The read call asks for a definition form.
 pub fn wanted(args: Args) bool {
     if (args.boolean("body") or args.get("kinds") != null) return true;
+    if (args.boolean("skeleton") or args.boolean("callees") or args.boolean("callers"))
+        return true;
     return args.get("symbol") != null or args.get(
         "symbols",
     ) != null or args.boolean("outline") or args.get("region") != null;
@@ -287,28 +289,55 @@ const Found = struct {
     partial: bool,
 };
 
-/// The definitions named `symbol` (`Parent.Name` names the parent too); none: the names that
-/// hold it.
+/// The passes of `find`, in order: the first one with a hit answers.
+const FindPass = enum { exact, any_case, parent_exact, parent_any_case, heading };
+
+/// The definitions named `symbol` ("Name", or "Parent.Name" when Name alone has none): exact,
+/// else in any case, else by the heading text without inline Markdown. None: the names that
+/// hold the name in any case (and whose parent holds the Parent), `partial` when some do.
 fn find(arena: Allocator, all: []const Entry, symbol: []const u8) Allocator.Error!Found {
     var at: std.ArrayList(u32) = .empty;
     const dot = std.mem.findScalarLast(u8, symbol, '.');
-    for (all, 0..) |entry, index| {
-        const hit = if (dot) |d|
-            std.mem.eql(
-                u8,
-                entry.name,
-                symbol[d + 1 ..],
-            ) and std.mem.eql(u8, entry.parent, symbol[0..d])
-        else
-            std.mem.eql(u8, entry.name, symbol);
-        if (hit) try at.append(arena, @intCast(index));
+    for (std.enums.values(FindPass)) |pass| {
+        switch (pass) {
+            .exact, .any_case => for (all, 0..) |entry, index| {
+                if (same_name(entry.name, symbol, pass == .any_case))
+                    try at.append(arena, @intCast(index));
+            },
+            .parent_exact, .parent_any_case => {
+                const d = dot orelse continue;
+                if (d == 0) continue;
+                const fold = pass == .parent_any_case;
+                for (all, 0..) |entry, index| {
+                    if (!same_name(entry.name, symbol[d + 1 ..], fold)) continue;
+                    if (!same_name(entry.parent, symbol[0..d], fold)) continue;
+                    try at.append(arena, @intCast(index));
+                }
+            },
+            .heading => {
+                const query = try plain_name(arena, symbol);
+                if (query.len > 0) for (all, 0..) |entry, index| {
+                    if (std.ascii.eqlIgnoreCase(try plain_name(arena, entry.name), query))
+                        try at.append(arena, @intCast(index));
+                };
+            },
+        }
+        if (at.items.len > 0) return .{ .at = at.items, .partial = false };
     }
-    if (at.items.len > 0) return .{ .at = at.items, .partial = false };
-    const bare = bare_of(symbol);
+    const name = try plain_name(arena, if (dot) |d| symbol[d + 1 ..] else symbol);
+    const parent = if (dot) |d| symbol[0..d] else "";
+    if (name.len == 0) return .{ .at = at.items, .partial = false };
     for (all, 0..) |entry, index| {
-        if (std.mem.find(u8, entry.name, bare) != null) try at.append(arena, @intCast(index));
+        const entry_name = try plain_name(arena, entry.name);
+        if (std.ascii.findIgnoreCase(entry_name, name) == null) continue;
+        if (parent.len > 0 and std.ascii.findIgnoreCase(entry.parent, parent) == null) continue;
+        try at.append(arena, @intCast(index));
     }
-    return .{ .at = at.items, .partial = true };
+    return .{ .at = at.items, .partial = at.items.len > 0 };
+}
+
+fn same_name(a: []const u8, b: []const u8, fold: bool) bool {
+    return if (fold) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
 /// Names close to `symbol` (its part after the last `.`, in any case), closest first: an edit
@@ -555,7 +584,8 @@ fn read_answer(
     if (try files.is_binary(arena, data))
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
     // An outline shows the type of a member variable from its label.
-    const metadata = source_left != null or structured or args.boolean("outline");
+    const outline_answer = names.len == 0 and !body and region == null;
+    const metadata = source_left != null or structured or outline_answer;
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
     if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
@@ -945,7 +975,7 @@ fn region_answer(
     const w = &out.writer;
     if (found) |entry| {
         write_head(w, entry) catch return error.OutOfMemory;
-        w.print("{s}\n  {s}\n", .{ if (source.language == null)
+        w.print("{s}\n  {s}", .{ if (source.language == null)
             NO_GRAMMAR_NOTE
         else
             "", signature(
@@ -954,12 +984,12 @@ fn region_answer(
         ) }) catch return error.OutOfMemory;
     } else if (source.language == null) {
         w.print(
-            "{s}:{d} is outside the line-based guesses; absence is not established\n",
+            "{s}:{d} is outside the line-based guesses; absence is not established",
             .{ source.shown, at },
         ) catch return error.OutOfMemory;
     } else {
         w.print(
-            "{s}:{d} is outside every definition ({d} in the file; outline=true lists them)\n",
+            "{s}:{d} is outside every definition ({d} in the file; outline=true lists them)",
             .{ source.shown, at, source.entries.len },
         ) catch return error.OutOfMemory;
     }
@@ -1040,6 +1070,13 @@ fn name_search(
         tree,
         false,
     );
+    // The first file with definitions from line-based guesses gives the hint and the details.
+    for (sources.items) |source| {
+        if (source.language != null or source.entries.len == 0) continue;
+        const support = try outline_support(arena, source.full);
+        result = try with_support(arena, result, support, shape.structured, bare);
+        break;
+    }
     // The text notes the guesses; a JSON payload keeps its shape.
     if (guessed) |guess| {
         if (!bare and !result.failed and result.text.len > 0) result.text = try arena.print(
@@ -1634,7 +1671,7 @@ fn recovered_answer(
 ) Allocator.Error!Result {
     if (structured) return answer_json(arena, sources, all, picks, many, missing, null);
     var out: Io.Writer.Allocating = .init(arena);
-    write_answer(&out.writer, sources, all, picks, many, missing, where, false) catch
+    write_answer(&out.writer, sources, all, picks, many, missing, where, false, true) catch
         return error.OutOfMemory;
     const failed = picks.len == 0 and many.len == 0;
     const text = out.written();
@@ -1880,6 +1917,7 @@ fn answer(
             missing.items,
             where,
             guessed,
+            !shape.tree,
         ) catch return error.OutOfMemory;
     }
     if (shape.callees and names.len == 1 and picks.items.len == 1) {
@@ -2027,31 +2065,41 @@ fn kind_wanted(bodies: KindSet, kind: DefKind) bool {
     return kind == .procedure and bodies.contains(.function);
 }
 
-/// The lines of one definition with its doc comment, each as `%6d\t` and the text, until
-/// `budget` bytes of line text; the last line shown.
-fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Error!u32 {
+/// The head and the lines of one definition with its doc comment, each line as `%6d\t` and the
+/// text; a line starts only while the text written so far is at most `budget` bytes. Returns
+/// the bytes written.
+fn write_body(
+    w: *Writer,
+    source: Source,
+    pick: Pick,
+    note: bool,
+    budget: usize,
+) Writer.Error!usize {
+    var count: Io.Writer.Discarding = .init(&.{});
+    try write_body_head(&count.writer, source, pick, note);
+    try write_body_head(w, source, pick, note);
     const entry = pick.entry;
-    try write_head(w, entry);
-    if (pick.asked.len > 0) try w.print("  [no exact \"{s}\"]", .{pick.asked});
-    if (source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
-    try w.writeByte('\n');
     const first = entry.first - @min(entry.doc, entry.first -| 1);
     const end: u32 = @intCast(@min(entry.last, source.lines.len));
     var last = first -| 1;
-    var used: usize = 0;
     while (last < end) {
-        const length = @min(source.lines[last].len, files.LINE_BYTES_MAX);
-        if (last >= first and used + length > budget) break;
-        used += length;
+        if (count.fullCount() > budget) break;
         last += 1;
+        try write_body_line(&count.writer, source.lines[last - 1], last);
+        try write_body_line(w, source.lines[last - 1], last);
     }
-    if (last >= first) assert(last <= end);
-    var line = first;
-    while (line <= last) : (line += 1) {
-        try write_body_line(w, source.lines[line - 1], line);
+    if (last < end) {
+        try write_body_cut(&count.writer, first, last, end);
+        try write_body_cut(w, first, last, end);
     }
-    if (last < end) try write_body_cut(w, first, last, end);
-    return last;
+    return @intCast(count.fullCount());
+}
+
+fn write_body_head(w: *Writer, source: Source, pick: Pick, note: bool) Writer.Error!void {
+    try write_head(w, pick.entry);
+    if (pick.asked.len > 0) try w.print("  [no exact \"{s}\"]", .{pick.asked});
+    if (note and source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
+    try w.writeByte('\n');
 }
 
 fn write_body_line(w: *Writer, raw: []const u8, line: u32) Writer.Error!void {
@@ -2094,19 +2142,26 @@ fn write_answer(
     where: []const u8,
     /// The one source was guessed by lines: a missing name is not resolved, not absent.
     guessed: bool,
+    /// A body of line-based guesses says so in its head (not in a folder search).
+    note: bool,
 ) Writer.Error!void {
     var used: usize = 0;
     var cut = picks.len;
+    // The first body is cut at the cap; a later one goes whole, or with the rest to the list.
     for (picks, 0..) |pick, index| {
-        const entry = pick.entry;
-        const lines_bytes = body_bytes(sources[entry.source], entry);
-        if (index > 0 and used + lines_bytes > files.READ_TEXT_MAX) {
-            cut = index;
-            break;
+        const source = sources[pick.entry.source];
+        if (index > 0) {
+            var count: Io.Writer.Discarding = .init(&.{});
+            const bytes =
+                try write_body(&count.writer, source, pick, note, std.math.maxInt(usize));
+            if (used + bytes > files.READ_TEXT_MAX) {
+                cut = index;
+                break;
+            }
+            try w.writeByte('\n');
         }
-        if (index > 0) try w.writeByte('\n');
-        _ = try write_body(w, sources[entry.source], pick, files.READ_TEXT_MAX);
-        used += lines_bytes;
+        const budget = if (index == 0) files.READ_TEXT_MAX else std.math.maxInt(usize);
+        used += try write_body(w, source, pick, note, budget);
     }
     if (cut < picks.len) {
         try w.print(
@@ -2163,15 +2218,6 @@ fn guessed_only(sources: []const Source) bool {
         if (source.language != null) return false;
     }
     return true;
-}
-
-fn body_bytes(source: Source, entry: Entry) usize {
-    var total: usize = 0;
-    const end = @min(entry.last, source.lines.len);
-    var line = entry.first;
-    while (line >= 1 and line <= end) : (line += 1)
-        total += @min(source.lines[line - 1].len, files.LINE_BYTES_MAX) + 8;
-    return total;
 }
 
 fn answer_json(
@@ -2946,7 +2992,7 @@ test "read defs: region=N names the innermost definition that holds the line" {
     defer fixture.deinit();
     const result = try fixture.call(files.read, "{\"path\":\"src/a.zig\",\"region\":9}", false);
     try testing.expectEqualStrings(
-        "S.go · src/a.zig:8-10 · 3 lines\n  fn go() u32\n",
+        "S.go · src/a.zig:8-10 · 3 lines\n  fn go() u32",
         result.text,
     );
 }
@@ -4371,4 +4417,128 @@ test "read defs: a member variable's outline row carries its type in a type colu
         "\"a.odin\"[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n  8-10,struct,Thing,\n" ++
         "  9-9,variable,x,int\n\"sub/b.odin\"[3]:\n  3-5,function,helper_two,\n" ++
         "  4-4,function,inner,\n  7-7,struct,Thing,\n", folder.text);
+}
+
+test "read defs: a symbol matches its name in any case, a name with two definitions lists both" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n" ++
+        "}\n\nThing :: struct {}\n");
+    const upper = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"HELPER\"}", false);
+    try testing.expect(!upper.failed);
+    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
+        "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
+        "     5\t\treturn n * 2\n     6\t}\n", upper.text);
+    const lower = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"thing\"}", false);
+    try testing.expect(!lower.failed);
+    try testing.expectEqualStrings("2 definitions of \"thing\"; name one with Parent.Name or " ++
+        "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", lower.text);
+    const exact = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"Thing\"}", false);
+    try testing.expectEqualStrings("2 definitions of \"Thing\"; name one with Parent.Name or " ++
+        "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", exact.text);
+    const part = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"elp\"}", false);
+    try testing.expect(std.mem.startsWith(u8, part.text, "helper · a.odin:4-6 · 3 lines + " ++
+        "1 doc line  [no exact \"elp\"]\n     3\t"));
+    const held = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"help\"}", false);
+    try testing.expect(std.mem.startsWith(u8, held.text, "no definition named \"help\"; 2 names " ++
+        "hold it (symbol= one of them):\nhelper (function) a.odin:4-6\n" ++
+        "helper_two (function) sub/b.odin:3-5\n"));
+}
+
+test "read defs: skeleton=true without a symbol reads the outline" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    const outline = try fixture.call(files.read, "{\"path\":\"a.odin\",\"skeleton\":true}", false);
+    try testing.expect(!outline.failed);
+    try testing.expectEqualStrings("summary: 3 definitions in a.odin (10 lines, odin)\n" ++
+        "shown: all\nsymbols[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n" ++
+        "  8-10,struct,Thing,\n  9-9,variable,x,int\n", outline.text);
+}
+
+test "read defs: a region read ends at the signature, with no newline after it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    const inside = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":5}", false);
+    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
+        "  helper :: proc(n: int) -> int", inside.text);
+    const outside = try fixture.call(files.read, "{\"path\":\"a.odin\",\"region\":7}", false);
+    try testing.expectEqualStrings("a.odin:7 is outside every definition (3 in the file; " ++
+        "outline=true lists them)", outside.text);
+}
+
+test "read defs: a decorated definition starts at its decorator, a doc comment stays apart" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package a\n\n// Doc.\n@(private)\nhidden :: proc() {\n}\n");
+    try fixture.put("b.py", "import functools\n\n@functools.cache\ndef cached(x):\n    return x\n");
+    const odin = try fixture.call(files.read, "{\"path\":\"a.odin\",\"outline\":true}", false);
+    try testing.expect(std.mem.find(u8, odin.text, "\n  4-6,function,hidden\n") != null);
+    const hidden = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"hidden\"}", false);
+    try testing.expect(std.mem.startsWith(u8, hidden.text, "hidden · a.odin:4-6 · 3 lines + " ++
+        "1 doc line\n     3\t// Doc.\n"));
+    const python = try fixture.call(files.read, "{\"path\":\"b.py\",\"outline\":true}", false);
+    try testing.expect(std.mem.find(u8, python.text, "\n  3-5,function,cached\n") != null);
+    const cached = try fixture.call(files.read, "{\"path\":\"b.py\",\"symbol\":\"cached\"}", false);
+    try testing.expect(std.mem.startsWith(u8, cached.text, "cached · b.py:3-5 · 3 lines\n" ++
+        "     3\t@functools.cache\n"));
+}
+
+test "read defs: a symbol read stops at the 50 KB cap after the line that crosses it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+    try data.appendSlice(testing.allocator, "\n\ndef huge():\n");
+    for (0..2000) |_|
+        try data.appendSlice(testing.allocator, "    x = 'padding padding padding padding padding'\n");
+    try fixture.put("big.py", data.items);
+    const result = try fixture.call(files.read, "{\"path\":\"big.py\",\"symbol\":\"huge\"}", false);
+    try testing.expect(std.mem.endsWith(u8, result.text, "\n   901\t    x = 'padding padding " ++
+        "padding padding padding'\n[cut at the 50 KB read cap: lines 3-901 shown, 1102 of 2001 " ++
+        "left out; read on with offset=902]\n"));
+    data.clearRetainingCapacity();
+    try data.appendSlice(testing.allocator, "package big\n\nhuge :: proc() {\n");
+    for (0..2000) |_|
+        try data.appendSlice(testing.allocator, "\tx := \"padding padding padding padding padding\"\n");
+    try data.appendSlice(testing.allocator, "}\n");
+    try fixture.put("big.odin", data.items);
+    const odin = try fixture.call(files.read, "{\"path\":\"big.odin\",\"symbol\":\"huge\"}", false);
+    try testing.expect(std.mem.endsWith(u8, odin.text, "\n[cut at the 50 KB read cap: lines " ++
+        "3-933 shown, 1071 of 2002 left out; read on with offset=934]\n"));
+}
+
+test "read defs: a folder symbol found in a file without a grammar ends with the grammar hint" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("guessed/a_test.swift", "// needle is used here\n");
+    try fixture.put("guessed/b.swift", "func needle() {}\n");
+    const hint = "hint: swift grammar is not installed; fix: ask the user to press Install for " ++
+        "swift on the grammar notice above the composer; line-based guesses do not establish " ++
+        "symbol absence";
+    const note = "(note: incomplete symbol search: candidate guessed/a_test.swift has only " ++
+        "line-based guesses; symbol absence is not established; swift grammar is not " ++
+        "installed; fix: ask the user to press Install for swift on the grammar notice above " ++
+        "the composer; line-based guesses do not establish symbol absence; other definitions " ++
+        "may be missed)";
+    const expected = "needle · guessed/b.swift:1-1 · 1 line\n     1\tfunc needle() {}\n\n" ++
+        hint ++ "\n" ++ note;
+    for ([_][]const u8{
+        "{\"path\":\"guessed\",\"symbol\":\"needle\"}",
+        "{\"path\":\"guessed\",\"symbols\":[\"needle\"]}",
+    }) |args| {
+        const result = try fixture.call(files.read, args, false);
+        try testing.expectEqualStrings(expected, result.text);
+    }
 }
