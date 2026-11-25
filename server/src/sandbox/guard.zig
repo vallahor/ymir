@@ -690,6 +690,7 @@ fn refused_word(
     const absolute = try std.fs.path.resolve(arena, &.{ cwd, word });
     const real = profile_module.real_path_lenient(arena, io, absolute) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.PathUnresolved => return "",
         error.NotAbsolute => absolute,
     };
     for (profile.hide) |item| {

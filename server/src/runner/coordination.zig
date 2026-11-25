@@ -3849,11 +3849,11 @@ fn path_display(
     // when their real paths are.
     const real_root = profile.real_path_lenient(arena, io, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAbsolute => return full,
+        error.NotAbsolute, error.PathUnresolved => return full,
     };
     const real_full = profile.real_path_lenient(arena, io, full) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAbsolute => return full,
+        error.NotAbsolute, error.PathUnresolved => return full,
     };
     return path_under(real_root, real_full) orelse full;
 }

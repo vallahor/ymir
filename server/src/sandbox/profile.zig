@@ -235,7 +235,7 @@ const DEPTH_MAX = 64;
 /// The most linked worktrees whose `config.worktree` stays read-only.
 const WORKTREES_MAX = 64;
 
-pub const BuildError = error{ OutOfMemory, TooManyEntries };
+pub const BuildError = error{ OutOfMemory, TooManyEntries, PathUnresolved };
 
 /// A profile from the session's trees and the policy: every path resolved, the shared temp
 /// folders and caches added, git's hooks and config kept read-only inside a writable `.git`,
@@ -247,6 +247,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     for (inputs.write) |root| {
         const real = real_path_lenient(arena, io, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.PathUnresolved => return error.PathUnresolved,
             error.NotAbsolute => continue,
         };
         try append_unique(arena, &write, real);
@@ -262,6 +263,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             }
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.PathUnresolved => return error.PathUnresolved,
             error.NotAbsolute => {},
         }
     }
@@ -273,6 +275,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     if (inputs.home.len > 0) {
         home = real_path_lenient(arena, io, inputs.home) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.PathUnresolved => return error.PathUnresolved,
             error.NotAbsolute => "",
         };
         if (home.len > 0) {
@@ -597,23 +600,39 @@ pub fn real_path_lenient(
     arena: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-) error{ OutOfMemory, NotAbsolute }![]const u8 {
+) error{ OutOfMemory, NotAbsolute, PathUnresolved }![]const u8 {
     if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
-    var head: []const u8 = path;
-    var depth: u32 = 0;
-    while (depth < DEPTH_MAX) : (depth += 1) {
+    var head = path;
+    var rest: []const u8 = "";
+    var hops: u8 = 0;
+    for (0..DEPTH_MAX) |_| {
         if (paths.real_path(arena, io, head)) |real| {
-            assert(head.len <= path.len);
-            const rest = std.mem.trimStart(u8, path[head.len..], "/\\");
             if (rest.len == 0) return real;
             return std.fs.path.join(arena, &.{ real, rest });
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {},
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => {},
+            else => return error.PathUnresolved,
         }
-        head = std.fs.path.dirname(head) orelse break;
+        const parent = std.fs.path.dirname(head) orelse return error.PathUnresolved;
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.readLinkAbsolute(io, head, &buffer)) |n| {
+            if (hops == 8) return error.PathUnresolved;
+            hops += 1;
+            const target = buffer[0..n];
+            head = if (std.fs.path.isAbsolute(target))
+                try arena.dupe(u8, target)
+            else
+                try std.fs.path.join(arena, &.{ parent, target });
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotLink, error.NotDir => {
+                rest = try std.fs.path.join(arena, &.{ std.fs.path.basename(head), rest });
+                head = parent;
+            },
+            else => return error.PathUnresolved,
+        }
     }
-    return arena.dupe(u8, path);
+    return error.PathUnresolved;
 }
 
 fn real_path_lenient_abs(
@@ -624,11 +643,28 @@ fn real_path_lenient_abs(
     return real_path_lenient(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A relative path stays as given: it matches nothing, and the code check holds.
+        error.PathUnresolved => return error.PathUnresolved,
         error.NotAbsolute => return arena.dupe(u8, path),
     };
 }
 
 const testing = std.testing;
+
+test "sandbox resolver refuses a link cycle and a path beyond its depth limit" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const link = try std.fs.path.join(arena, &.{ base, "link" });
+    try tmp.dir.symLink(testing.io, "link", "link", .{});
+    try testing.expectError(error.PathUnresolved, real_path_lenient(arena, testing.io, link));
+    var path = base;
+    for (0..DEPTH_MAX) |_| path = try std.fs.path.join(arena, &.{ path, "missing" });
+    try testing.expectError(error.PathUnresolved, real_path_lenient(arena, testing.io, path));
+}
 
 test "sandbox profile: a deny glob becomes a tree only when the tree is the rule" {
     try testing.expectEqualStrings("/p/locked", glob_tree("/p/locked/**", false).?);

@@ -114,6 +114,31 @@ fn refused(output: *const process.Child.Output) bool {
     ) != null;
 }
 
+test "sandbox macos: resolve the agent link before the listener starts" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try testing.expect(try f.init());
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    try f.tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+    try f.tmp.dir.symLink(testing.io, "agent", "root/link", .{});
+    const p = try Profile.build(arena, testing.io, .{
+        .write = &.{f.root},
+        .sockets_deny = &.{try std.fs.path.join(arena, &.{ f.root, "link" })},
+        .net = .{ .mode = .on },
+    });
+    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ f.root, "agent" }), p.sockets_deny[0]);
+    const unix = @import("../loop/unix_socket.zig");
+    const fd = try unix.listen(try arena.print(".zig-cache/tmp/{s}/root/agent", .{f.tmp.sub_path}));
+    defer @import("../loop/fd.zig").close(fd);
+    var output = try f.bash(&p, "/usr/bin/perl -MSocket -e '" ++
+        "socket(S, AF_UNIX, SOCK_STREAM, 0) or die $!; " ++
+        "connect(S, sockaddr_un(\"link\")) and exit 1; exit($!{EPERM} ? 0 : 2)'");
+    defer output.deinit(testing.allocator);
+    try testing.expect(output.end.success());
+    try testing.expect(try unix.accept(fd) == null);
+}
+
 test "sandbox macos: writes stay in the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;
