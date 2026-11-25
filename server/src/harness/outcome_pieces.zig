@@ -40,7 +40,7 @@ pub const PASS_LINE = "Passed after the last change: no further verification of 
     "is needed here.";
 
 /// The bench's switch of the pieces: a comma list of words in order. A piece name turns it on,
-/// "-piece" turns it off (a list that starts with one starts from the default pieces),
+/// "-piece" turns it off (the set starts empty, also for a list that starts with "-piece"),
 /// "default" adds the default pieces, "all" every piece, "none" clears the set. Unset or empty:
 /// the default pieces. An unknown word is ignored.
 pub const ENV = "YMIR_OUTCOME";
@@ -59,17 +59,16 @@ const Word = enum { none, default, all };
 
 /// The pieces of a `YMIR_OUTCOME` value; null: unset.
 pub fn pieces_of(value: ?[]const u8) Pieces {
-    const text = std.mem.trim(u8, value orelse "", " \t");
+    const text = std.mem.trim(u8, value orelse "", &std.ascii.whitespace);
     if (text.len == 0) return DEFAULT;
     var on: Pieces = .empty;
     var words = std.mem.splitScalar(u8, text, ',');
     var count: u32 = 0;
     while (words.next()) |raw| : (count += 1) {
         if (count == WORDS_MAX) break;
-        var word = std.mem.trim(u8, raw, " \t");
+        var word = std.mem.trim(u8, raw, &std.ascii.whitespace);
         const off = std.mem.startsWith(u8, word, "-");
         if (off) word = word[1..];
-        if (off and count == 0) on = DEFAULT;
         const piece = std.meta.stringToEnum(Piece, word);
         const kind = std.meta.stringToEnum(Word, word);
         if (piece == null and kind == null) continue;
@@ -103,11 +102,32 @@ test "outcome pieces: the words of YMIR_OUTCOME in order" {
     try testing.expect(pieces_of("default,resume").eql(DEFAULT));
     const no_resume = DEFAULT.differenceWith(.initMany(&.{ .@"resume", .composite }));
     try testing.expect(pieces_of("default,-resume,-composite").eql(no_resume));
-    try testing.expect(pieces_of("-guide").eql(DEFAULT.differenceWith(.initOne(.guide))));
     try testing.expect(pieces_of("expect, order").eql(.initMany(&.{ .expect, .order })));
     try testing.expect(pieces_of("all,none,trace").eql(.initOne(.trace)));
     try testing.expect(pieces_of("nope").eql(.empty));
     try testing.expect(!revert_on(.empty));
     try testing.expect(revert_on(DEFAULT));
     try testing.expect(revert_on(.initOne(.revert)));
+}
+
+test "outcome pieces: a leading -piece starts from the empty set" {
+    const no_guide = DEFAULT.differenceWith(.initOne(.guide));
+    const cases = [_]struct { value: []const u8, want: Pieces }{
+        .{ .value = "-guide", .want = .empty },
+        .{ .value = "-guide,-trace", .want = .empty },
+        .{ .value = "default,-guide", .want = no_guide },
+        .{ .value = "guide", .want = .initOne(.guide) },
+        .{ .value = "-guide,trace", .want = .initOne(.trace) },
+        .{ .value = "", .want = DEFAULT },
+        .{ .value = "nosuch", .want = .empty },
+        .{ .value = "dedupe", .want = .initOne(.dedupe) },
+        .{ .value = "-composite", .want = .empty },
+        .{ .value = "all,-dedupe,-revert", .want = DEFAULT },
+        .{ .value = "none,resume", .want = .initOne(.@"resume") },
+        .{ .value = "-none,expect", .want = .initOne(.expect) },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("YMIR_OUTCOME={s}\n", .{case.value});
+        try testing.expect(pieces_of(case.value).eql(case.want));
+    }
 }
