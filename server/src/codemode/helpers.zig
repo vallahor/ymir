@@ -6306,6 +6306,8 @@ fn git_alone(c: Call, t: TableId, allowed: []const []const u8, what: []const u8)
 }
 
 const git_report = @import("git_report.zig");
+const git_run = @import("../git/run.zig");
+const codemode = @import("codemode.zig");
 const decl_lines = @import("decl_lines.zig");
 
 const git_audit = @import("git_audit.zig");
@@ -6949,6 +6951,52 @@ fn git_history_records(
     });
 }
 
+/// A git field that is a string; any other value is "".
+fn git_text(ev: *Eval, t: TableId, name: []const u8) []const u8 {
+    const v = get(ev, t, name);
+    return if (v.kind == .string) value.as_str(&ev.o, v) else "";
+}
+
+/// A git field that is a number, cut to an integer; any other value is 0.
+fn git_int(ev: *Eval, t: TableId, name: []const u8) i64 {
+    const v = get(ev, t, name);
+    return switch (v.kind) {
+        .int => v.u.i,
+        .float => if (std.math.isFinite(v.u.f) and @abs(v.u.f) < 1e15)
+            @intFromFloat(v.u.f)
+        else
+            0,
+        else => 0,
+    };
+}
+
+/// The non-empty strings of a git list field: a list of strings or one string.
+fn git_list(ev: *Eval, t: TableId, name: []const u8) LuaFailure![]const []const u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    try strings_into(ev, &all, get(ev, t, name));
+    var count: usize = 0;
+    for (all.items) |s| {
+        if (s.len == 0) continue;
+        all.items[count] = s;
+        count += 1;
+    }
+    return all.items[0..count];
+}
+
+/// Every form but blame, audit and symbols: one call of the host tool git_state with the
+/// checked fields. git{} gives the field text of its JSON result; git_data{} the decoded table.
+fn git_tool(c: Call, t: TableId) LuaFailure![]const Value {
+    const ev = c.ev;
+    const r = try c.call_tool("git_state", value.table_value(t), true);
+    const text = try text_of(ev, try get_field(ev, r, "text"));
+    if (!value.truthy(try get_field(ev, r, "ok"))) return c.fail(text);
+    const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, text));
+    if (!is_table(ev, decoded)) return lib.ret1(ev, decoded);
+    // As every data helper: text() of the table shows its text.
+    if (c.helper == .git_data) return lib.ret1(ev, text_result(ev, decoded.u.t));
+    return lib.ret1(ev, try get_field(ev, decoded, "text"));
+}
+
 /// git{...} gives text; git_data{...} also exposes the report's records.
 fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
@@ -6968,9 +7016,18 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     }
     names.items.len = name_count;
     const blame = get(ev, t, "blame");
-    if (get(ev, t, "show").kind != .string and is_table(ev, blame)) {
+    const show = get(ev, t, "show");
+    if (show.kind == .string and !git_flag(ev, t, "symbols")) return git_tool(c, t);
+    if (show.kind != .string and is_table(ev, blame)) {
+        const args_json = try json.encode(ev, &.{value.table_value(t)});
+        if (try codemode.git_gate(ev, args_json)) |why| return c.fail(why);
         try git_alone(c, t, &.{ "blame", "dir" }, "blame takes no other field");
         return git_blame(c, t, blame.u.t);
+    }
+    if (get(ev, t, "show").kind != .string and !git_flag(ev, t, "audit") and
+        !git_flag(ev, t, "symbols"))
+    {
+        return git_tool(c, t);
     }
     const command = try git_command(c, t, names.items.len > 0);
     const bash_args = try new_table(ev);
@@ -7060,6 +7117,10 @@ const BlameRun = struct {
 const BLAME_MAX = 400;
 /// Commits whose porcelain header one blame keeps: at most one per blamed line.
 const BLAME_COMMITS_MAX = BLAME_MAX;
+/// Bytes of `git blame --porcelain` output one blame reads.
+const BLAME_BYTES = 8 << 20;
+/// Bytes of git's words about a failed blame.
+const BLAME_ERROR_MAX = 4096;
 
 /// A whole number of a blame field: an integer, a float cut to its whole part, else 0.
 fn blame_number(ev: *Eval, fields: TableId, key: []const u8) i64 {
@@ -7094,24 +7155,31 @@ fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0) lines.items.len -= 1;
     if (lines.items.len == 0) return c.failf("blame: {s} is empty", .{path});
     const range = try blame_range(c, fields, path, lines.items);
-    const g = if (dir.len == 0) "git" else try arena.print("git -C {s}", .{try quote(arena, dir)});
-    const command = try arena.print("{s} blame --porcelain -L {d},{d} -- {s} 2>&1", .{
-        g, range.from, range.to, try quote(arena, path),
-    });
-    const bash_args = try new_table(ev);
-    try put_text(ev, bash_args, "command", command);
-    const r = try c.call_tool_with("bash", value.table_value(bash_args), .git_query);
-    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
-    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
-    if (!value.truthy(try get_field(ev, r, "ok"))) {
-        const exit = try get_field(ev, r, "exit");
-        if (exit.kind != .int) return c.fail(try text_of(ev, try get_field(ev, r, "text")));
+    var git = switch (try codemode.git_direct(ev, dir)) {
+        .git => |git| git,
+        .refused => |why| return c.fail(why),
+    };
+    git.cap = BLAME_BYTES;
+    const lines_arg = try arena.print("{d},{d}", .{ range.from, range.to });
+    const argv = [_][]const u8{ "blame", "--porcelain", "-L", lines_arg, "--", path };
+    var started = try git.start(arena, &argv);
+    const r = try git.wait(arena, &started);
+    if (!r.success) {
+        // The first run drops stderr, where git says why: once more with it, on failure only.
+        const words = try git_run.run_with_errors(
+            arena,
+            git.io,
+            git.env,
+            git.dir,
+            &argv,
+            BLAME_ERROR_MAX,
+        );
+        const why = std.mem.trim(u8, words, " \t\r\n");
         return c.failf("blame: git blame failed (exit {d}): {s}", .{
-            exit.u.i, std.mem.trim(u8, output, " \t\r\n"),
+            r.code, if (why.len > 0) why else std.mem.trim(u8, r.output, " \t\r\n"),
         });
     }
-    if (value.truthy(try get_field(ev, r, "truncated"))) return git_incomplete(c);
-    const runs = try blame_parse(arena, output);
+    const runs = try blame_parse(arena, r.output);
     const text = try blame_text(arena, path, range, runs);
     if (c.helper != .git_data) return lib.ret1(ev, try value.str_copy(&ev.o, arena, text));
     const out = try new_table(ev);

@@ -55,6 +55,8 @@ const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
 const Finder = @import("../scout/finder.zig");
+const git_report = @import("git_report.zig");
+const git_run = @import("../git/run.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -1558,6 +1560,46 @@ fn host_store(
 
 fn runner_of(ev: *Eval) *Runner {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
+}
+
+/// git{} and git_data{}: one gate check of tool git_state with the call's fields; the refusal
+/// text, or null when the call may go on.
+pub fn git_gate(ev: *Eval, args_json: []const u8) LuaFailure!?[]const u8 {
+    const runner = runner_of(ev);
+    try eval.check_stop(ev, 0);
+    const gate = runner.options.gate orelse return null;
+    // Time spent waiting for permission is not script execution time.
+    const before = runner.clock.mark();
+    const refused = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
+    runner.clock.add_gate_wait(before);
+    if (refused.len == 0) return null;
+    runner.gate_refused = true;
+    return refused;
+}
+
+pub const GitPlace = union(enum) { git: git_report.DirectGit, refused: []const u8 };
+
+/// Direct git launches in the session's folder, or in `dir` (absolute, or under the session's
+/// folder), with the run's environment cleaned for git.
+pub fn git_direct(ev: *Eval, dir: []const u8) LuaFailure!GitPlace {
+    const runner = runner_of(ev);
+    const io = runner.options.io orelse return .{ .refused = "git: not available in this run" };
+    const parent = if (runner.options.env) |*env| env else {
+        return .{ .refused = "git: not available in this run" };
+    };
+    const cwd = runner.options.root;
+    if (cwd.len == 0 and (dir.len == 0 or dir[0] != '/')) {
+        return .{ .refused = "git: not available in this run" };
+    }
+    const folder = if (dir.len == 0)
+        cwd
+    else if (dir[0] == '/')
+        dir
+    else
+        try std.mem.concat(ev.arena, u8, &.{ cwd, "/", dir });
+    const env = try ev.arena.create(std.process.Environ.Map);
+    env.* = try git_run.environment(ev.arena, parent);
+    return .{ .git = .{ .io = io, .env = env, .dir = folder } };
 }
 
 // ---- the tools table

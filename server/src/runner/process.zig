@@ -9555,7 +9555,12 @@ fn run_policy_call(
     });
     defer session_catalog.deinit();
 
-    session_catalog.codemode.env = try codemode_run.capture_env(arena, call.runner_env);
+    // A session runner always has its process environment; without one from the test, codemode
+    // gets the fixed environment the shell gets above.
+    var fixed_env: std.process.Environ.Map = .init(arena);
+    try fixed_env.put("PATH", "/usr/bin:/bin");
+    const runner_env = call.runner_env orelse &fixed_env;
+    session_catalog.codemode.env = try codemode_run.capture_env(arena, runner_env);
     if (call.stopped or call.direct) {
         const stop: std.atomic.Value(bool) = .init(call.stopped);
         const result = session_catalog.tools().run(arena, .{

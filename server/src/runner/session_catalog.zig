@@ -47,6 +47,7 @@ const Stream = @import("../codemode/stream.zig");
 const checks_config = @import("../codemode/checks_config.zig");
 const Check = @import("../checks/Check.zig");
 const CheckCatalog = @import("CheckCatalog.zig");
+const GitStateCatalog = @import("../git/StateCatalog.zig");
 const prerun_module = @import("../policy/prerun.zig");
 const PolicyGate = @import("../policy/gate.zig");
 const ask_card = @import("ask_card.zig");
@@ -128,6 +129,7 @@ pub const SessionCatalog = struct {
     lsp_catalog: lsp_tool.LspCatalog,
     check: Check,
     check_catalog: CheckCatalog,
+    git_state_catalog: GitStateCatalog,
     mcp_catalog: McpCatalog,
     plugin_catalog: PluginCatalog,
     codemode: AgentTool,
@@ -256,7 +258,15 @@ pub const SessionCatalog = struct {
             &session.harness.admission,
         );
         errdefer session.check_catalog.deinit();
-        session.mcp_catalog = try .init(gpa, session.check_catalog.catalog(), inputs.mcp_set);
+        session.git_state_catalog = try .init(
+            gpa,
+            io,
+            session.check_catalog.catalog(),
+            inputs.root,
+            &session.codemode.env,
+        );
+        errdefer session.git_state_catalog.deinit();
+        session.mcp_catalog = try .init(gpa, session.git_state_catalog.catalog(), inputs.mcp_set);
         errdefer session.mcp_catalog.deinit();
         assert(inputs.mcp_set.entries.len <= mcp.tools.TOTAL_TOOLS_MAX);
         const mcp_count: u32 = @intCast(inputs.mcp_set.entries.len);
@@ -379,6 +389,7 @@ pub const SessionCatalog = struct {
         session.codemode.deinit();
         session.plugin_catalog.deinit();
         session.mcp_catalog.deinit();
+        session.git_state_catalog.deinit();
         session.check_catalog.deinit();
         session.lsp_catalog.deinit();
         session.scout_catalog.deinit();
@@ -1339,12 +1350,17 @@ fn gate_net_rule(context: *anyopaque, host: []const u8, port: u16) net.RuleDecis
 
 const testing = std.testing;
 
+test {
+    _ = GitStateCatalog;
+}
+
 test "session catalog: each catalog layer marks its call ids with its own bit" {
     // The coordination catalog wraps the lsp catalog, and the lsp catalog wraps the harness
     // view: a shared bit sends one layer's call to another layer's slots.
     const bits = [_]u32{
         scout_tool.SCOUT_BIT,
         HarnessView.REFUSED_BIT,
+        GitStateCatalog.STATE_BIT,
         MCP_BIT,
         PLUGIN_BIT,
         lsp_tool.LSP_BIT,
