@@ -2919,6 +2919,7 @@ fn native_worker(
             legacy.cancel = action == .cancel;
             legacy.brief = action == .brief;
             if (action == .model) {
+                legacy.model = "";
                 if (input.object.get("model")) |item| {
                     if (item == .string) legacy.model = item.string;
                 }
@@ -3010,14 +3011,21 @@ fn worker(
             "worker: id is required: worker{id=" ++ "\"yw_...\", cancel=true}",
         .failed = true,
     };
+    const act_model = !args.cancel and args.model != null;
+    const Thinking = @import("../agent/thinking.zig").Level;
+    const level: ?Thinking = if (args.effort) |effort| Thinking.parse(effort) orelse return .{
+        .text = Coordinator.EFFORT_ERROR,
+        .failed = true,
+    } else null;
+    if (level != null and !act_model) return .{
+        .text = "worker: effort is only valid on start and model",
+        .failed = true,
+    };
     if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{
         .text = "worker cancel: a consultant starts and commands no workers",
         .failed = true,
     };
-    const act_model = !args.cancel and (args.model != null or args.effort != null);
-    const Thinking = @import("../agent/thinking.zig").Level;
     var model: []const u8 = "";
-    var level: ?Thinking = null;
     if (act_model) {
         switch (coordination.coordinator.caller.role) {
             .consultant, .oracle => return .{
@@ -3025,12 +3033,6 @@ fn worker(
                 .failed = true,
             },
             .main, .worker, .reviewer => {},
-        }
-        if (args.effort) |effort| {
-            level = Thinking.parse(effort) orelse return .{
-                .text = Coordinator.EFFORT_ERROR,
-                .failed = true,
-            };
         }
         if (args.model) |given| {
             model = std.mem.trim(u8, given, " \t\r\n");
@@ -4188,6 +4190,12 @@ test "runner coordination: done takes precedence over a missing plan" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(plan, {plan=99, step=1, state='done'}))
     , "plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state=\"done\".");
+}
+
+test "runner coordination: effort alone does not select a model change" {
+    try expect_coordination_refusal(.consultant,
+        \\return select(2, pcall(worker, {id='absent', effort='low'}))
+    , "worker: effort is only valid on start and model");
 }
 
 test "runner coordination: tools.worker_look and proc_stack give the reference text" {
