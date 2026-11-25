@@ -577,6 +577,8 @@ fn command_end(
         finished.total = finished.output.len;
     }
     if (finished.stop == .interrupt) return interrupted();
+    if (finished.group_full) return files.fail(arena, "bash ended the new background processes: " ++
+        "this run already keeps 64 live process groups", .{});
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
     const streams = try Streams.read(arena, spill, kind, finished);
     const script = if (presentation == .script)

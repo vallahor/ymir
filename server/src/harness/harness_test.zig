@@ -629,6 +629,26 @@ test "harness bash: a short stderr spill keeps the same clean cut" {
     }
 }
 
+test "harness bash: the 65th live group reports why its service ended" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const args = "{\"command\":\"sleep 300 & echo $!\"}";
+    for (0..64) |_| {
+        const kept = fixture.bash(args);
+        try testing.expect(!kept.failed);
+        const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, kept.text, "\n"), 10);
+        try testing.expectEqual(0, std.c.kill(pid, @fromBackingInt(0)));
+    }
+    for ([_]bash_module.Presentation{ .script, .direct }) |mode| {
+        const full = fixture.bash_as(args, mode);
+        try testing.expect(full.failed);
+        try testing.expectEqualStrings("bash ended the new background processes: " ++
+            "this run already keeps 64 live process groups", full.text);
+    }
+}
+
 test "harness bash: a full shell pool runs a fresh command until EOF" {
     try skip_windows();
     var fixture: Fixture = undefined;

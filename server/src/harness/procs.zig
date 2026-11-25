@@ -656,6 +656,7 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
 const Slot = struct {
     group_file: ?group_records.Record = null,
     eof_group: ?Child.Group = null,
+    group_full: bool = false,
     add_stderr: bool = false,
     direct: bool = false,
     fresh: bool = false,
@@ -784,6 +785,7 @@ pub const Stream = struct {
 
 /// What a finished command left. Texts are in the arena of `take`.
 pub const Finished = struct {
+    group_full: bool = false,
     fresh: bool = false,
     end: End,
     stop: outcome.Stop,
@@ -1094,6 +1096,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
         if (idle.phase == .warm and (idle.profile != request.profile or idle.plain != plain))
             idle.phase = .releasing;
     }
+    slot.group_full = false;
     slot.add_stderr = request.add_stderr;
     slot.direct = request.direct;
     slot.profile = request.profile;
@@ -1281,6 +1284,7 @@ pub fn result_with_notice(
     const out = try output.stream(arena);
     return .{
         .end = slot.end_of(),
+        .group_full = slot.group_full,
         .fresh = slot.fresh,
         .stop = slot.stop,
         .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
@@ -1572,7 +1576,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
                         if (slot.stop != .none) procs.end_eof_group(slot);
                     } else {
                         for (std.enums.values(Channel)) |ch| procs.read_channel(index, ch);
-                        _ = procs.keep_group(group, slot.group_file);
+                        slot.group_full = !procs.keep_group(group, slot.group_file);
                         procs.retire_channels(slot);
                         slot.group_file = null;
                         procs.close_channels(index);
@@ -1620,7 +1624,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
 }
 
 /// If no entry is free, end the new group before its identity can be lost.
-fn keep_group(procs: *Procs, group: Child.Group, file: ?group_records.Record) ?usize {
+fn keep_group(procs: *Procs, group: Child.Group, file: ?group_records.Record) bool {
     if (!group.empty()) {
         var count: u32 = 0;
         for (procs.groups) |entry| count += @intFromBool(entry != null);
@@ -1638,11 +1642,13 @@ fn keep_group(procs: *Procs, group: Child.Group, file: ?group_records.Record) ?u
             if (file) |record| group_records.remember(procs.io, procs.records_dir, record);
             entry.* = group;
             procs.group_files[i] = file;
-            return i;
+            return true;
         }
+        procs.end_recorded(group, file);
+        return false;
     }
     procs.end_recorded(group, file);
-    return null;
+    return true;
 }
 
 fn end_recorded(procs: *Procs, group: Child.Group, file: ?group_records.Record) void {
@@ -2136,7 +2142,7 @@ fn check_end(procs: *Procs, index: usize) void {
             procs.mutex.unlock(procs.io);
             if (!IS_WINDOWS) if (slot.eof_group) |group| {
                 if (slot.stop == .none) {
-                    _ = procs.keep_group(group, slot.group_file);
+                    slot.group_full = !procs.keep_group(group, slot.group_file);
                 } else procs.end_recorded(group, slot.group_file);
                 slot.eof_group = null;
                 slot.group_file = null;
