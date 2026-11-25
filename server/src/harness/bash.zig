@@ -819,7 +819,41 @@ pub fn run(
     changed: *ChangedFiles,
     known: bash_known.Context,
 ) error{OutOfMemory}!Result {
-    const shells = procs orelse return files.fail(arena, NO_BASH, .{});
+    const shells = procs orelse {
+        const job: []const u8 = args.string("job") orelse "";
+        if (args.boolean("background") or job.len > 0)
+            return files.fail(arena, NO_BASH, .{});
+        const command = args.string("command") orelse "";
+        const unavailable: Procs.Finished = .{
+            .end = .{ .failed_start = .{ .reason = .not_found, .code = 0 } },
+            .stop = .none,
+            .machine = .none,
+            .missing = .empty,
+            .output = "",
+            .head = "",
+            .total = 0,
+            .newlines = 0,
+            .cut = false,
+            .err = .{},
+            .spill = "",
+            .cwd = "",
+            .ms = 0,
+        };
+        return command_end(
+            arena,
+            spill,
+            "out",
+            command,
+            unavailable,
+            .of(args, command),
+            want,
+            "",
+            presentation,
+            &.{},
+            null,
+            "",
+        );
+    };
     const structured = want.structured;
     // A job is named by its id, a string: any other value names none.
     const job = args.string("job") orelse "";

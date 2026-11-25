@@ -741,6 +741,26 @@ test "harness bash: a full shell pool runs a fresh command until EOF" {
     }
 }
 
+test "harness bash: an unconfigured shell gives the foreground failure facts" {
+    var fixture: Fixture = undefined;
+    try fixture.init_shell("");
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    for ([_]bash_module.Presentation{ .direct, .script }) |mode| {
+        const result = fixture.bash_as("{\"command\":\"echo unreachable\"}", mode);
+        try testing.expect(result.failed);
+        const failure = "cannot start bash: ENOENT";
+        try testing.expectEqualStrings(failure ++ "\n[exit -1 · 0 ms]\n", result.text);
+        const json = result.details_json;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+        const facts = value.object;
+        try testing.expectEqual(-1, facts.get("exit").?.integer);
+        try testing.expectEqual(@as(i64, failure.len), facts.get("stdout_bytes").?.integer);
+        try testing.expect(!facts.get("warm").?.bool);
+        if (mode == .script) try testing.expectEqualStrings(failure, facts.get("tail").?.string);
+    }
+}
+
 test "harness bash: a missing shell reports the spawn error" {
     try skip_windows();
     var fixture: Fixture = undefined;
