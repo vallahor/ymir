@@ -3421,7 +3421,8 @@ pub fn find(
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path" })) |failed| return failed;
-    const limit = search_limit(args, FIND_SHOWN_DEFAULT, SHOWN_MAX) orelse
+    // The listing is bounded by WALK_FILES_MAX, so an explicit limit is not cut.
+    const limit = search_limit(args, FIND_SHOWN_DEFAULT, std.math.maxInt(u32)) orelse
         return fail(arena, LIMIT_INVALID, .{});
     const pattern = args.string("pattern") orelse "";
     if (pattern.len == 0) return fail(arena, "pattern is empty", .{});
@@ -6735,7 +6736,12 @@ test "harness files: find cuts 500 files at an explicit limit of 300 on every ba
     defer fixture.deinit();
     try expect_find_lists(&fixture, "n500", 500, 300);
 }
-
+test "harness files: find lists 5001 files at an explicit limit of 5001 on every backend" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_find_lists(&fixture, "n5001", 5001, 5001);
+}
 
 test "harness files: a grep on a path that moved names the same name elsewhere in the checkout" {
     var fixture: Fixture = undefined;
