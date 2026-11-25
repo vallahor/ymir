@@ -22,7 +22,7 @@ if path.sep == "\\" then
 end
 
 local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult",
-  "parentstart", "startpolicy", "oracle", "helpers", "group_cancel", "group_stop" }
+  "parentstart", "startpolicy", "oracle", "helpers", "group_cancel", "group_stop", "group_restart" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -504,7 +504,7 @@ end
 
 -- A real worker returns from the first foreground bash with a live service. Only then
 -- can the second call publish its PID. Keep the worker in its provider turn at the stop.
-local function group_end(home, project, stop_host)
+local function group_end(home, project, stop_host, crash)
   local script = [==[
     tools.bash{command=[[
       (trap 'echo term > group.term; exit 0' TERM
@@ -546,7 +546,55 @@ local function group_end(home, project, stop_host)
       return false
     end
     assert(running() and not fs.exists(receipt), "service ended before the stop")
-    if stop_host then
+    local saved, ping, reply, other
+    if crash then
+      ping, reply = path.join(project, "other.ping"), path.join(project, "other.reply")
+      guard(home, ping, reply)
+      other = owned_spawn(append(clean(home), "/bin/sh", "-c",
+        "echo ready; for i in $(seq 1 400); do " ..
+        "if test -f other.ping; then echo pong >other.reply; exit; fi; sleep .05; done"), project)
+      assert(other:read_line(5000) == "ready", "unrelated service did not start")
+      local records = path.join(home, "s", "procs")
+      guard(home, records)
+      local owner
+      for _, name in ipairs(assert(fs.list(records))) do
+        local candidate = name:match("^o(%d+)%.%d+%-g%d+%.%d+$")
+        if candidate then
+          local file = path.join(records, name)
+          guard(home, file)
+          if (fs.read(file) or ""):match("^" .. pid .. "%.%d+\n$") then
+            assert(not owner, "two owners claim the same service")
+            owner, saved = candidate, file
+          end
+        end
+      end
+      assert(owner and saved, "no record for this service")
+      local function signal(target, sig)
+        assert(proc.run(append(clean(home), "/bin/kill", sig, tostring(target)),
+          { cwd = project, timeout = 2 }).ok, "failed to signal the fixture")
+      end
+      -- The stopped host cannot reap its child or sweep the record before the restart.
+      signal(host.pid, "-STOP")
+      local identity = proc.run(append(clean(home), "/bin/ps", "-ww", "-p", owner,
+        "-o", "ppid=", "-o", "command="), { cwd = project, timeout = 2 })
+      local pins = path.join(project, ".ymir", "local", "bin")
+      guard(home, pins)
+      local names = assert(fs.list(pins))
+      assert(#names == 1, "expected a single private worker pin")
+      local exe = path.join(pins, names[1], "ymir-server")
+      guard(home, exe)
+      assert(proc.run(append(clean(home), "/usr/bin/cmp", "-s", bin, exe),
+        { cwd = project, timeout = 5 }).ok, "worker pin differs from the tested binary")
+      local args = exe .. " --run --worker --session " .. run .. " --cwd " .. project
+      assert(identity.ok and tonumber(identity.stdout:match("^%s*(%d+)")) == host.pid
+        and identity.stdout:find(args, 1, true),
+        "record does not name this host's worker runner")
+      signal(owner, "-KILL")
+      signal(host.pid, "-KILL")
+      host:wait(5000)
+      assert(running() and fs.exists(saved), "service or record went before restart")
+      host, socket = host_start(home, url)
+    elseif stop_host then
       assert(proc.run(append(clean(home), "/bin/kill", "-TERM", tostring(host.pid)),
         { cwd = project, timeout = 2 }).ok, "could not stop the host")
       assert(host:wait(10000) == 0, "host did not exit cleanly")
@@ -558,6 +606,11 @@ local function group_end(home, project, stop_host)
     while running() and time.now() < deadline do time.sleep(0.05) end
     assert(not running(), "service survived " .. (stop_host and "host stop" or "worker cancel"))
     assert(fs.read(receipt) == "term\n", "service did not receive TERM")
+    if saved then
+      assert(not fs.exists(saved), "record left after confirmed exit")
+      assert(fs.write(ping, "ping\n"))
+      assert(other:wait(5000) == 0 and fs.read(reply) == "pong\n", "unrelated service was lost")
+    end
   end)
   -- The baseline leaks this service. Release only this fixture's process, never a reused PID.
   assert(fs.write(release, "release\n"))
@@ -977,6 +1030,7 @@ local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, appro
   cleanup = case_cleanup, consult = case_consult,
   group_cancel = function(h, p) group_end(h, p, false) end,
   group_stop = function(h, p) group_end(h, p, true) end,
+  group_restart = function(h, p) group_end(h, p, false, true) end,
   parentstart = case_parentstart, startpolicy = case_startpolicy, oracle = case_oracle, helpers = case_helpers }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end

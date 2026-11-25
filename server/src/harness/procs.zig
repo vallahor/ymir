@@ -1635,6 +1635,7 @@ fn keep_group(procs: *Procs, group: Child.Group, file: ?group_records.Record) ?u
         }
         for (&procs.groups, 0..) |*entry, i| {
             if (entry.* != null) continue;
+            if (file) |record| group_records.remember(procs.io, procs.records_dir, record);
             entry.* = group;
             procs.group_files[i] = file;
             return i;

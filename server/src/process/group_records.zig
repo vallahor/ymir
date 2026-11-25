@@ -119,33 +119,39 @@ extern "c" fn proc_listallpids(*anyopaque, c_int) c_int;
 extern "c" fn getpgid(i32) i32;
 extern "c" fn getsid(i32) i32;
 
-fn matches(io: Io, r: Record, pid: i32) ?life.Ident {
-    if (pid <= 1 or pid == std.c.getpid()) return null;
-    const id = life.identify(io, pid) orelse return null;
-    if (id.start < r.leader.start) return null;
+fn belongs(r: Record, pid: i32) ?bool {
+    if (pid <= 1 or pid == std.c.getpid()) return false;
     const group = switch (r.kind) {
         .s => getsid(pid),
         .g => getpgid(pid),
     };
-    return if (group == r.leader.pid) id else null;
+    if (group < 0) return if (std.posix.errno(-1) == .SRCH) false else null;
+    return group == r.leader.pid;
 }
 
-fn members(io: Io, r: Record, out: *[MEMBERS_MAX]life.Ident) ?usize {
-    if (life.identify(io, r.leader.pid)) |leader| {
-        if (leader.start != r.leader.start) return 0;
-    }
+/// Ignore a process only if it is outside this group or is known to have gone.
+fn collect(io: Io, r: Record, pid: i32, out: []life.Ident, count: *usize) bool {
+    if (!(belongs(r, pid) orelse return false)) return true;
+    const id = life.identify(io, pid) orelse {
+        return std.c.kill(pid, @fromBackingInt(0)) < 0 and std.posix.errno(-1) == .SRCH;
+    };
+    if (id.start < r.leader.start or count.* == out.len) return false;
+    out[count.*] = id;
+    count.* += 1;
+    return true;
+}
+
+fn members(io: Io, r: Record, skip_leader: bool, out: []life.Ident) ?usize {
     var count: usize = 0;
     switch (builtin.os.tag) {
         .macos => {
             var pids: [PIDS_MAX]i32 = undefined;
             const got = proc_listallpids(&pids, @sizeOf(@TypeOf(pids)));
-            if (got <= 0) return null;
-            for (pids[0..@min(@as(usize, @intCast(got)), pids.len)]) |pid| {
-                out[count] = matches(io, r, pid) orelse continue;
-                count += 1;
-                if (count == out.len) break;
+            if (got <= 0 or got >= pids.len) return null;
+            for (pids[0..@intCast(got)]) |pid| {
+                if (skip_leader and pid == r.leader.pid) continue;
+                if (!collect(io, r, pid, out, &count)) return null;
             }
-            if (count == 0 and got >= PIDS_MAX) return null;
         },
         .linux => {
             var proc = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return null;
@@ -154,31 +160,75 @@ fn members(io: Io, r: Record, out: *[MEMBERS_MAX]life.Ident) ?usize {
             for (0..4 * PIDS_MAX) |_| {
                 const item = (it.next(io) catch return null) orelse break;
                 const pid = std.fmt.parseInt(i32, item.name, 10) catch continue;
-                out[count] = matches(io, r, pid) orelse continue;
-                count += 1;
-                if (count == out.len) break;
-            } else if (count == 0) return null;
+                if (skip_leader and pid == r.leader.pid) continue;
+                if (!collect(io, r, pid, out, &count)) return null;
+            } else return null;
         },
         else => return null,
     }
     return count;
 }
 
-fn end(io: Io, r: Record) bool {
-    // TERM once. Give members two seconds, then retry KILL three times and confirm exit.
+/// The caller still holds the unreaped leader. Save a member while the group number is pinned.
+pub fn remember(io: Io, dir: []const u8, r: Record) void {
+    var buf: [MEMBERS_MAX]life.Ident = undefined;
+    const n = members(io, r, true, &buf) orelse return;
+    if (n == 0) return;
+    var oldest = buf[0];
+    for (buf[1..n]) |id| if (id.start < oldest.start) {
+        oldest = id;
+    };
+    var folder = open(io, dir, false) orelse return;
+    defer folder.close(io);
+    var name: [NAME_MAX]u8 = undefined;
+    var file = folder.createFileAtomic(io, r.name(&name), .{
+        .replace = true,
+        .permissions = .fromMode(0o600),
+    }) catch return;
+    defer file.deinit(io);
+    var data: [NAME_MAX]u8 = undefined;
+    const line = std.mem.print(&data, "{d}.{d}\n", .{ oldest.pid, oldest.start }) catch unreachable;
+    file.file.writeStreamingAll(io, line) catch return;
+    file.replace(io) catch return;
+}
+
+fn recorded_member(io: Io, folder: Io.Dir, name: []const u8) ?life.Ident {
+    const file = folder.openFile(io, name, .{ .follow_symlinks = false }) catch return null;
+    defer file.close(io);
+    var data: [NAME_MAX]u8 = undefined;
+    const n = file.readPositionalAll(io, &data, 0) catch return null;
+    if (n == 0 or n == data.len or data[n - 1] != '\n') return null;
+    return ident(data[0 .. n - 1]);
+}
+
+fn same(a: life.Ident, b: life.Ident) bool {
+    return a.pid == b.pid and a.start != 0 and a.start == b.start;
+}
+
+fn end(io: Io, r: Record, witness: ?life.Ident) bool {
     var buf: [MEMBERS_MAX]life.Ident = undefined;
     const start = Io.Timestamp.now(io, .awake);
     var kills: u8 = 0;
     for (0..105) |i| {
-        const n = members(io, r, &buf) orelse return false;
+        const leader = life.identify(io, r.leader.pid);
+        if (leader) |live| {
+            if (!same(live, r.leader)) return true;
+        } else if (std.c.kill(r.leader.pid, @fromBackingInt(0)) == 0 or
+            std.posix.errno(-1) != .SRCH) return false;
+        const n = members(io, r, false, &buf) orelse return false;
         if (n == 0) return true;
+        const anchor = leader orelse witness orelse return false;
+        for (buf[0..n]) |id| {
+            if (same(id, anchor)) break;
+        } else return false;
         const escalate = start.untilNow(io, .awake).toMilliseconds() >= 2000;
         if (kills == 3) return false;
         if (i == 0 or escalate) {
             if (escalate) kills += 1;
             for (buf[0..n]) |id| {
-                const now = matches(io, r, id.pid) orelse continue;
-                if (now.start == id.start) _ = std.c.kill(id.pid, if (escalate) .KILL else .TERM);
+                if (!life.alive(io, anchor) or !(belongs(r, anchor.pid) orelse false)) return false;
+                if (!life.alive(io, id) or !(belongs(r, id.pid) orelse false)) continue;
+                _ = std.c.kill(id.pid, if (escalate) .KILL else .TERM);
             }
         }
         io.sleep(.fromMilliseconds(20), .awake) catch return false;
@@ -203,7 +253,7 @@ pub fn sweep(io: Io, dir: []const u8) void {
             if (std.c.kill(r.owner.pid, @fromBackingInt(0)) == 0) continue;
             if (std.posix.errno(-1) != .SRCH) continue;
         }
-        if (end(io, r)) unlink(io, folder, entry.name);
+        if (end(io, r, recorded_member(io, folder, entry.name))) unlink(io, folder, entry.name);
     }
 }
 
@@ -241,6 +291,44 @@ test "group records: a live owner and a reused leader are not signalled" {
     try testing.expect(life.alive(io, active.leader));
     active.remove(io, dir);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, active.name(&name), .{}));
+}
+
+test "group records: a leaderless number without a saved member is not proof" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const script = "(for ((i=0;i<400;i++)); do test -f finish && exit; sleep .02; done) & " ++
+        "echo $! >member; for ((i=0;i<400;i++)); do test -f exit && exit 0; sleep .02; done";
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/bash", "-c", script },
+        .pgid = 0,
+        .environ_map = &env,
+        .cwd = .{ .dir = tmp.dir },
+    });
+    defer child.kill(io);
+    const actual = try register(io, dir, child.id.?);
+    defer actual.remove(io, dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "exit", .data = "" });
+    try testing.expectEqual(0, (try child.wait(io)).exited);
+    defer tmp.dir.writeFile(io, .{ .sub_path = "finish", .data = "" }) catch unreachable;
+    var buf: [NAME_MAX]u8 = undefined;
+    const line = try tmp.dir.readFile(io, "member", &buf);
+    const member = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, line, "\n"), 10);
+    const live = life.identify(io, member) orelse return error.TestUnexpectedResult;
+    var stale = actual;
+    stale.owner.start += 1;
+    stale.leader.start -= 1;
+    const file = try tmp.dir.createFile(io, stale.name(&buf), .{ .exclusive = true });
+    file.close(io);
+    sweep(io, dir);
+    try testing.expect(life.alive(io, live));
+    _ = try tmp.dir.statFile(io, stale.name(&buf), .{});
 }
 
 test "group records: reject missing starts, unsafe pids and old records" {
