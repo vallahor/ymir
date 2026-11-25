@@ -525,8 +525,15 @@ fn shell_context(frame_metrics: ymui.Metrics) !void {
                 (event.author orelse return error.MissingAuthor).via,
             );
         }
-        const end = try next_event(&app, &client, arena, .@"item.completed");
-        const item = try std.json.parseFromValueLeaky(wire.Item, arena, end.data, decode);
+        // Each approval has its own request item; it completes before the tool item.
+        var request_done = false;
+        const item = while (true) {
+            const end = try next_event(&app, &client, arena, .@"item.completed");
+            const next = try std.json.parseFromValueLeaky(wire.Item, arena, end.data, decode);
+            if (next.kind != .request) break next;
+            request_done = true;
+        };
+        try testing.expectEqual(!case.bypass(), request_done);
         try testing.expectEqual(.command, item.kind);
         const data = try std.json.parseFromValueLeaky(wire.CommandData, arena, item.data, decode);
         try testing.expectEqualStrings(case.command(), data.command);
