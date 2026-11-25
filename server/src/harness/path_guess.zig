@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const files = @import("files.zig");
 
 /// Candidates listed when a missing path matches several files.
 const LISTED_MAX: usize = 5;
@@ -34,10 +35,11 @@ pub const Guess = union(enum) {
 /// the project gets no guess.
 pub fn guess(
     arena: std.mem.Allocator,
-    io: Io,
-    cwd: []const u8,
+    context: *const files.Context,
     path: []const u8,
 ) error{OutOfMemory}!Guess {
+    const cwd = context.root;
+    const io = context.io;
     const trimmed = std.mem.trim(u8, path, " \t\r\n\x0b\x0c");
     if (trimmed.len == 0 or std.mem.eql(u8, trimmed, ".")) return .none;
     if (std.mem.startsWith(u8, trimmed, "~") or std.mem.startsWith(u8, trimmed, ".."))
@@ -60,8 +62,9 @@ pub fn guess(
     };
     for (bases) |base| {
         const candidate = try std.fs.path.resolveAlloc(arena, &.{ base, relative });
-        if (exists(io, candidate) and try in_project(arena, io, root, candidate))
-            return .{ .found = candidate };
+        if (exists(io, candidate) and try in_project(arena, io, root, candidate)) {
+            if (try files.guess_admits(arena, context, candidate)) return .{ .found = candidate };
+        }
     }
     // Suffix matches first ("x/y.zig" ends a path), else the bare name's matches.
     var matches: Matches = .{
@@ -75,7 +78,8 @@ pub fn guess(
         matches.by_name.items;
     var hits: std.ArrayList([]const u8) = .empty;
     for (pool) |hit| {
-        if (try in_project(arena, io, root, hit)) try hits.append(arena, hit);
+        if (!try in_project(arena, io, root, hit)) continue;
+        if (try files.guess_admits(arena, context, hit)) try hits.append(arena, hit);
     }
     if (hits.items.len == 1 and
         (matches.by_tail.items.len > 0 or std.mem.findScalar(u8, relative, '/') == null))

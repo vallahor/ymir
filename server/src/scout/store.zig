@@ -523,3 +523,117 @@ test "scout store: ids carry the tag, the session is checked, the oldest goes fi
         try store.put(arena, .{ .session = "s1", .text = "" }, 0),
     );
 }
+
+fn test_target(id: []const u8, recipe_json: []const u8) Target {
+    return .{ .id = id, .path = "/tree/a", .recipe_json = recipe_json, .version = 1 };
+}
+
+fn test_retain(
+    store: *Store,
+    arena: Allocator,
+    id: []const u8,
+    targets: []const Target,
+    at: i64,
+) Allocator.Error!void {
+    const record: Record = .{ .session = "s", .result_id = id, .targets = targets };
+    _ = (try store.put(arena, record, at)).?;
+}
+
+fn test_select(
+    store: *Store,
+    arena: Allocator,
+    session: []const u8,
+    id: []const u8,
+    target: []const u8,
+    at: i64,
+) Allocator.Error!Selected {
+    return store.select_targets(arena, session, id, &.{target}, at);
+}
+
+test "scout store: evidence-only records never evict a retained result with targets" {
+    var store: Store = .init(std.testing.allocator, "ab".*);
+    defer store.deinit();
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try test_retain(&store, arena, "scout:r:1", &.{test_target("scout:r:1:t1", "q")}, 1000);
+    for (0..3 * RESULTS_MAX) |_| {
+        const evidence: Record = .{ .session = "s", .scope = "src", .text = "text" };
+        _ = (try store.put_evidence(arena, evidence, 2000)).?;
+    }
+    const selected = try test_select(&store, arena, "s", "scout:r:1", "scout:r:1:t1", 3000);
+    try std.testing.expect(selected == .targets);
+    try std.testing.expectEqual(1, selected.targets.len);
+    try std.testing.expectEqualStrings("/tree/a", selected.targets[0].path);
+}
+
+test "scout store: target selection checks the store, session, root, ids and expiry" {
+    var store: Store = .init(std.testing.allocator, "ab".*);
+    defer store.deinit();
+    var other: Store = .init(std.testing.allocator, "cd".*);
+    defer other.deinit();
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    store.root = "/tree";
+    other.root = "/tree";
+    var targets = [_]Target{
+        test_target("scout:x:1:t1", "selected a"),
+        test_target("scout:x:1:t2", "unrelated b"),
+    };
+    targets[1].path = "/tree/b";
+    targets[1].version = 2;
+    try test_retain(&store, arena, "scout:x:1", &targets, 0);
+    try test_retain(&other, arena, "scout:y:1", &.{test_target("scout:y:1:t1", "a")}, 0);
+    // A handle of another store is unknown here.
+    try std.testing.expect(try test_select(&store, arena, "s", "scout:y:1", "scout:y:1:t1", 0) ==
+        .expired);
+    const got = try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", 0);
+    try std.testing.expect(got == .targets);
+    try std.testing.expectEqual(1, got.targets.len);
+    try std.testing.expectEqualStrings("selected a", got.targets[0].recipe_json);
+    try std.testing.expectEqual(1, got.targets[0].version);
+    try std.testing.expect(try test_select(&store, arena, "o", "scout:x:1", "scout:x:1:t1", 0) ==
+        .foreign);
+    store.root = "/other";
+    try std.testing.expect(try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", 0) ==
+        .foreign);
+    store.root = "/tree";
+    try std.testing.expect(try test_select(&store, arena, "s", "scout:x:1", "unknown", 0) ==
+        .unknown);
+    const twice: []const []const u8 = &.{ "scout:x:1:t1", "scout:x:1:t1" };
+    try std.testing.expect(try store.select_targets(arena, "s", "scout:x:1", twice, 0) ==
+        .duplicate);
+    try std.testing.expect(try test_select(&store, arena, "s", "", "scout:x:1:t1", 0) == .expired);
+    // The last moment before the TTL still selects; the TTL itself expires.
+    const ttl = REGISTRY_TTL_MS;
+    const last = try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", ttl - 1);
+    try std.testing.expect(last == .targets);
+    const expired = try test_select(&store, arena, "s", "scout:x:1", "scout:x:1:t1", ttl);
+    try std.testing.expect(expired == .expired);
+    // The returned copy stays valid after the record expires.
+    try std.testing.expectEqualStrings("selected a", got.targets[0].recipe_json);
+}
+
+test "scout store: a full store evicts the oldest retained result and refuses too many targets" {
+    var store: Store = .init(std.testing.allocator, "ab".*);
+    defer store.deinit();
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try test_retain(&store, arena, "scout:f:1", &.{test_target("scout:f:1:t1", "a")}, 0);
+    for (0..RESULTS_MAX) |index| {
+        const id = try arena.print("scout:n:{d}", .{index});
+        const target = try arena.print("{s}:t1", .{id});
+        const at: i64 = @intCast((index + 1) * 1000);
+        try test_retain(&store, arena, id, &.{test_target(target, "a")}, at);
+    }
+    const old = try test_select(&store, arena, "s", "scout:f:1", "scout:f:1:t1", 60_000);
+    try std.testing.expect(old == .expired);
+    const newest = try test_select(&store, arena, "s", "scout:n:15", "scout:n:15:t1", 60_000);
+    try std.testing.expect(newest == .targets);
+    var many: [TARGETS_MAX + 1]Target = undefined;
+    for (&many) |*target| target.* = test_target("t", "a");
+    const record: Record = .{ .session = "s", .result_id = "scout:m:1", .targets = &many };
+    try std.testing.expectEqual(@as(?[]const u8, null), try store.put(arena, record, 0));
+}

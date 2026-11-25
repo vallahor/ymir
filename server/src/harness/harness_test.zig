@@ -10,6 +10,7 @@ const Io = std.Io;
 const Harness = @import("harness.zig");
 const catalog = @import("catalog.zig");
 const outcome = @import("outcome.zig");
+const cap_module = @import("cap.zig");
 const bash_module = @import("bash.zig");
 const agent_tools = @import("agent_tools.zig");
 const tools_module = @import("../agent/tools.zig");
@@ -1323,9 +1324,11 @@ test "harness: a script's grep, find or ls past the cap ends with the cut marker
         try testing.expect(whole.len > at);
         // A head cut inside a line gets a line end of its own.
         try testing.expect(std.mem.startsWith(u8, whole, got.text[0 .. at - 1]));
-        // A direct call is not cut here.
+        // A direct call keeps the head and ends with the cut line, not the script marker.
         const direct = fixture.harness.run(arena, call.kind, call.args, false, stop, .direct);
         try testing.expect(std.mem.find(u8, direct.text, mark) == null);
+        try testing.expect(direct.text.len < 50 * 1024 + 300);
+        try testing.expect(std.mem.endsWith(u8, direct.text, " — read/grep it]\n"));
     }
     // A text within the cap stays whole.
     const small_args = "{\"path\":\"many\",\"limit\":3}";
@@ -1558,19 +1561,20 @@ test "harness: grep names the regex syntax it refuses with the pattern and the r
         );
         try testing.expect(got.failed);
         try testing.expectStringStartsWith(got.text, unsupported ++ "\"aaaa");
-        // A script's call is cut here; a direct call is cut later, by the tool's cap.
+        // Both calls are cut here: the spill file keeps the whole refusal.
         const note = "whole output: ";
-        const whole = if (std.mem.find(u8, got.text, note)) |found| whole: {
-            try testing.expectEqual(bash_module.Presentation.script, presentation);
-            const at = found + note.len;
-            const path_end = std.mem.findScalarPos(u8, got.text, at, ';').?;
-            break :whole try Io.Dir.cwd().readFileAlloc(
-                testing.io,
-                got.text[at..path_end],
-                arena,
-                .limited(1 << 18),
-            );
-        } else got.text;
+        const at = (std.mem.find(u8, got.text, note) orelse
+            return error.TestUnexpectedResult) + note.len;
+        const path_end = switch (presentation) {
+            .script => std.mem.findPos(u8, got.text, at, "; read that file").?,
+            else => std.mem.findPos(u8, got.text, at, " — read/grep it]\n").?,
+        };
+        const whole = try Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            got.text[at..path_end],
+            arena,
+            .limited(1 << 18),
+        );
         try testing.expectStringStartsWith(whole, unsupported ++ "\"aaaa");
         try testing.expectStringEndsWith(whole, "\": too many classes and escapes" ++ rewrite);
     }
@@ -2253,6 +2257,36 @@ test "harness: a missing read shows the path relative in each read mode" {
     try testing.expectEqual(0, failed);
 }
 
+test "harness: path guesses do not replace a piece path or name a refused candidate" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try put_file(fixture.root, "src/only.txt", "unique text\n");
+    const piece = fixture.harness.run(arena, .read,
+        \\{"path":"only.txt","whole":true,"byte":0,"bytes":true}
+    , false, &fixture.no_stop, .direct);
+    try testing.expect(piece.failed);
+    try testing.expect(std.mem.startsWith(u8, piece.text, "cannot read only.txt: Not_Exist"));
+    fixture.harness.context.search_scope = .{ .context = &fixture, .check = struct {
+        fn check(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            path: []const u8,
+        ) error{OutOfMemory}![]const u8 {
+            return if (std.mem.endsWith(u8, path, "/src/only.txt")) "denied" else "";
+        }
+    }.check };
+    inline for (.{ catalog.Kind.read, .grep, .find, .edit }) |kind| {
+        const result = fixture.harness.run(arena, kind,
+            \\{"path":"only.txt","pattern":"unique","oldText":"a","newText":"b"}
+        , false, &fixture.no_stop, .direct);
+        try testing.expect(result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "src/only.txt") == null);
+        try testing.expect(std.mem.find(u8, result.text, "unique text") == null);
+    }
+}
+
 test "harness: a moved path lists its candidates, reads its one match and edit names it" {
     try skip_windows();
     var fixture: Fixture = undefined;
@@ -2380,10 +2414,30 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     const root = fixture.root;
+    // With rg installed the default find skips scratch. A builtin positive glob can enter it.
+    try fixture.harness.search.configure(.{
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (fixture.harness.search.rg == null) return error.SkipZigTest;
     try put_file(root, ".ymir/local/.gitignore", "*\n");
     try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
     try put_file(root, "src/a.odin", "package a\n");
     try put_file(root, ".ymir/local/project.json", "{}");
+    try testing.expectEqual(.fff, fixture.harness.search.order.load(.acquire));
+    const default = fixture.harness.run(
+        arena,
+        .find,
+        "{\"pattern\":\"*\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
+        default.text,
+    );
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", default.details_json);
+    fixture.harness.search.set_order(.rg);
     const Case = struct { tool: catalog.Kind, args: []const u8 };
     var failed: u32 = 0;
     for ([_]Case{
@@ -2404,4 +2458,53 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
         }
     }
     try testing.expectEqual(0, failed);
+}
+
+test "harness: a grep past the cap names its spill file; a read stops at the read cap" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var big: std.Io.Writer.Allocating = .init(arena);
+    for (1..5001) |line| try big.writer.print("{d:0>9}\n", .{line});
+    try put_file(fixture.root, "big.txt", big.written());
+    const args = "{\"pattern\":\"0\",\"path\":\"big.txt\",\"limit\":10000}";
+    const ends = [_][]const u8{ " — read/grep it]\n", "; read that file, not this text]\n" };
+    for ([_]bash_module.Presentation{ .direct, .script }, ends) |presentation, end| {
+        const grep = fixture.harness.run(arena, .grep, args, false, &fixture.no_stop, presentation);
+        try testing.expect(!grep.failed);
+        try testing.expect(grep.text.len < cap_module.CAP + 300);
+        try testing.expect(std.mem.endsWith(u8, grep.text, end));
+        const named = std.mem.findLast(u8, grep.text, "whole output: ").?;
+        const spill = grep.text[named + "whole output: ".len .. grep.text.len - end.len];
+        const whole = try Io.Dir.cwd().readFileAlloc(testing.io, spill, arena, .unlimited);
+        try testing.expect(std.mem.count(u8, whole, "\n") >= 5000);
+        // The head only: the kept text is the start of the whole text.
+        try testing.expect(std.mem.startsWith(u8, whole, grep.text[0..named][0..1000]));
+    }
+    const read = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"big.txt\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(read.text.len <= cap_module.READ_CAP + 200);
+    try testing.expect(std.mem.find(u8, read.text, " of 5000\ntext[") != null);
+    const limited = fixture.harness.run(
+        arena,
+        .read,
+        "{\"path\":\"big.txt\",\"limit\":2000}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(limited.text.len <= cap_module.READ_CAP + 200);
+    try testing.expect(std.mem.find(u8, limited.text, "\nlines: 1-2000 of 5000\n") != null);
+    const last = limited.text[limited.text.len - 100 ..];
+    if (std.mem.find(u8, last, "limit") != null) {
+        std.debug.print("READ END\n{s}\n", .{last});
+        return error.TestUnexpectedResult;
+    }
 }

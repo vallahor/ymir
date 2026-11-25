@@ -323,6 +323,51 @@ pub fn allows_read(
     );
 }
 
+/// Negative rg globs for a search rooted inside the workspace. Null means the decision needs
+/// file metadata, a grant, or layer precedence which a negative glob cannot represent.
+pub fn search_excludes(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    root: []const u8,
+) std.mem.Allocator.Error!?[]const []const u8 {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const policy = &gate.policy;
+    if (!secrets_module.inside(root, policy.roots.workspace)) return null;
+    if (policy.closed.count() != 0) return null;
+    var exclusions: std.ArrayList([]const u8) = .empty;
+    var allow = false;
+    var deny = false;
+    for (policy.rules) |rule| {
+        if (rule.kind != .file_read) continue;
+        const end = rule.glob_start + rule.glob_count;
+        for (policy.globs[rule.glob_start..end]) |glob| {
+            const head = std.mem.trimEnd(u8, glob.text[0..glob.head], "/");
+            if (head.len != 0 and !secrets_module.inside(root, head) and
+                !secrets_module.inside(head, root)) continue;
+            switch (rule.decision) {
+                .ask => return null,
+                .allow => allow = true,
+                .deny => {
+                    if (rule.layer != .floor) deny = true;
+                    const path = if (secrets_module.inside(glob.text, root))
+                        std.mem.trimStart(u8, glob.text[root.len..], "/")
+                    else if (std.mem.startsWith(u8, glob.text, "**/"))
+                        glob.text
+                    else
+                        return null;
+                    if (path.len == 0 or std.mem.findAny(u8, path, "|{}[]?!\\") != null)
+                        return null;
+                    try exclusions.append(arena, try arena.print("!/{s}", .{path}));
+                },
+            }
+        }
+    }
+    // An allow in another layer can shadow a deny. Only the full check can settle it.
+    if (allow and deny) return null;
+    return exclusions.items;
+}
+
 /// A Scout scan does not ask or write an audit row for each path it visits.
 /// If a hard lock refuses the path, Scout supplies its own result prefix.
 pub fn scout_read_refusal(

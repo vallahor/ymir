@@ -791,7 +791,9 @@ fn folder_outline(
     structured: bool,
     bare: bool,
 ) Allocator.Error!Result {
-    const walked = try files.walk_for(arena, context, full);
+    const walked = try files.walk_matching(arena, context, full, "**/*");
+    if (walked.failure) |failure| return failure;
+    if (walked.unlisted) |unlisted| return files.unlisted_failure(arena, unlisted);
     const prefix = try files.walk_prefix(arena, context, full);
     var shown_files: std.ArrayList([]const Entry) = .empty;
     var all: std.ArrayList(Entry) = .empty;
@@ -799,12 +801,13 @@ fn folder_outline(
     // The code files read, and all the code files under the folder (more when a cap cut the list).
     var read_count: usize = 0;
     var code_total: usize = 0;
-    // Path order, before the caps.
-    std.mem.sort([]const u8, walked.files.items, {}, less_path);
-    for (walked.files.items, 0..) |relative, index| {
+    // Find shows at most 5000 candidates. Sort those paths before the outline caps.
+    const candidates = walked.files.items[0..@min(5000, walked.files.items.len)];
+    std.mem.sort([]const u8, candidates, {}, less_path);
+    for (candidates, 0..) |relative, index| {
         if (read_count >= OUTLINE_FILES_MAX or bytes > files.READ_TEXT_MAX) {
             code_total = read_count;
-            for (walked.files.items[index..]) |rest| {
+            for (candidates[index..]) |rest| {
                 if (finder.knows(rest)) code_total += 1;
             }
             break;

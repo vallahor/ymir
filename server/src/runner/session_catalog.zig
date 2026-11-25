@@ -293,6 +293,11 @@ pub const SessionCatalog = struct {
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
         // A missing file's recovery search passes the same hard lock as grep.
+        inputs.harness.context.policy_gate = inputs.policy;
+        inputs.harness.context.search_scope = if (inputs.policy) |gate| .{
+            .context = gate,
+            .check = search_read_refusal,
+        } else null;
         inputs.harness.context.read_scope = if (inputs.policy) |gate| .{
             .context = gate,
             .check = scout_read_refusal,
@@ -302,6 +307,8 @@ pub const SessionCatalog = struct {
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
         session.harness.context.finder = null;
+        session.harness.context.policy_gate = null;
+        session.harness.context.search_scope = null;
         session.harness.context.read_scope = null;
         session.file_types_arena.deinit();
         session.probe.deinit();
@@ -1173,6 +1180,15 @@ const PolicyHooks = struct {
         return hooks.gate.layered();
     }
 };
+
+fn search_read_refusal(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return if (try gate.allows_read(arena, path)) "" else "read refused";
+}
 
 fn scout_read_refusal(
     context: *anyopaque,

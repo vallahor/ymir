@@ -15,6 +15,9 @@ const File = struct { path: []const u8, data: []const u8 };
 const MemoryTree = struct {
     files: []const File,
     reads: u32 = 0,
+    // An edit that lands right after the next read of its file: the read keeps the old text.
+    edit: ?*File = null,
+    edit_data: []const u8 = "",
 
     const VTABLE: tree_module.Tree.VTable = .{ .kind = kind, .list = list, .read = read };
 
@@ -57,7 +60,7 @@ const MemoryTree = struct {
             const entry_kind: tree_module.Kind = if (cut == null) .file else .directory;
             var seen = false;
             for (out.items) |e| seen = seen or std.mem.eql(u8, e.name, name);
-            if (seen or name.len == 0 or name[0] == '.') continue;
+            if (seen or name.len == 0) continue;
             if (out.items.len == entries_max) {
                 return .{ .entries = out.items, .examined = entries_max, .cut = true };
             }
@@ -74,10 +77,15 @@ const MemoryTree = struct {
     ) Allocator.Error!tree_module.Read {
         _ = arena;
         const memory: *MemoryTree = @ptrCast(@alignCast(context));
-        memory.reads += 1;
         for (memory.files) |f| {
             if (!std.mem.eql(u8, f.path, path)) continue;
+            // A probe for a missing file (an ignore file) reads no source.
+            memory.reads += 1;
             if (f.data.len > bytes_max) return .{ .too_big = true };
+            if (memory.edit) |file| if (std.mem.eql(u8, file.path, path)) {
+                file.data = memory.edit_data;
+                memory.edit = null;
+            };
             return .{ .data = f.data };
         }
         return .{ .missing = true };
@@ -267,6 +275,31 @@ test "scout query: occurrences hide test files and hidden folders, and name the 
         \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"test"}]}
     , .{});
     try testing.expectEqual(@as(usize, 0), named.result.packet.queries.items[0].tests.items.len);
+}
+
+test "scout query: an occurrence line drops one CR before its LF and keeps the others" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const out = try run(state.allocator(), &.{.{
+        .path = "a.txt",
+        .data = "ab ab ab\nab\r\nxab\r\r\n\nab\rab\r",
+    }},
+        \\{"path":".","view":"full","queries":[{"id":"h","op":"occurrences","pattern":"ab"}]}
+    , .{});
+    const q = out.result.packet.queries.items[0];
+    try testing.expectEqual(@as(u32, 4), q.hits);
+    const ranges = q.groups.items[0].ranges.items;
+    try testing.expectEqual(@as(usize, 4), ranges.len);
+    const want = [_]struct { line: u32, text: []const u8 }{
+        .{ .line = 1, .text = "ab ab ab" },
+        .{ .line = 2, .text = "ab" },
+        .{ .line = 3, .text = "xab\r" },
+        .{ .line = 5, .text = "ab\rab" },
+    };
+    for (want, ranges) |expected, range| {
+        try testing.expectEqual(expected.line, range.first);
+        try testing.expectEqualStrings(expected.text, range.text);
+    }
 }
 
 test "scout query: a literal hit in a doc comment names the declaration below it" {
@@ -473,15 +506,177 @@ test "scout query: orient shows folders, files and the head of a readme; files m
         \\{"path":".","queries":[{"id":"o","op":"orient"},{"id":"f","op":"files","pattern":"util"}]}
     , .{});
     const o = out.result.packet.queries.items[0];
-    try testing.expectEqualStrings("README.md", o.groups.items[0].path);
+    // The scanned folder comes first, as in the reference scan.
+    try testing.expectEqualStrings(".", o.groups.items[0].path);
+    try testing.expectEqualStrings("README.md", o.groups.items[1].path);
     try testing.expectEqualStrings(
-        "# Demo\n\nA small project.",
-        o.groups.items[0].ranges.items[0].text,
+        "# Demo\n\nA small project.\n",
+        o.groups.items[1].ranges.items[0].text,
     );
     for (o.groups.items) |g| try testing.expect(!std.mem.startsWith(u8, g.path, ".git"));
     const f = out.result.packet.queries.items[1];
     try testing.expectEqual(@as(usize, 2), f.groups.items.len);
     try testing.expectEqual(@as(u32, 4), f.searched);
+}
+
+test "scout query: ignore files leave paths out and draw on the source bound" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{ .path = ".git/HEAD", .data = "ref: refs/heads/main\n" },
+        .{ .path = ".git/info/exclude", .data = "excluded.py\n" },
+        .{ .path = ".gitignore", .data = "hidden.py\ngen/\n" },
+        .{ .path = ".ignore", .data = "other.py\n" },
+        .{ .path = ".rgignore", .data = "rg.py\n" },
+        .{ .path = "sub/.gitignore", .data = "local.py\n" },
+        .{ .path = "hidden.py", .data = "x = 1\n" },
+        .{ .path = "excluded.py", .data = "x = 1\n" },
+        .{ .path = "other.py", .data = "x = 1\n" },
+        .{ .path = "rg.py", .data = "x = 1\n" },
+        .{ .path = "visible.py", .data = "x = 1\n" },
+        .{ .path = "gen/out.py", .data = "x = 1\n" },
+        .{ .path = "node_modules/x.py", .data = "x = 1\n" },
+        .{ .path = ".hidden/h.py", .data = "x = 1\n" },
+        .{ .path = "sub/local.py", .data = "x = 1\n" },
+        .{ .path = "sub/keep.py", .data = "x = 1\n" },
+    };
+    const request =
+        \\{"path":".","queries":[{"id":"h","op":"occurrences","pattern":"x = 1"}]}
+    ;
+    const out = try run(arena, &files, request, .{});
+    const q = out.result.packet.queries.items[0];
+    try testing.expect(!q.partial);
+    var listed: std.ArrayList(u8) = .empty;
+    for (q.groups.items) |g| try listed.print(arena, "{s};", .{g.path});
+    // Depth first: a folder's files come before the next name of its parent.
+    try testing.expectEqualStrings("sub/keep.py;visible.py;", listed.items);
+    // A path under the scanned folder takes the rules of the folders above it.
+    const scoped = try run(arena, &files,
+        \\{"path":"sub","queries":[{"id":"h","op":"occurrences","pattern":"x = 1"}]}
+    , .{});
+    const sub = scoped.result.packet.queries.items[0];
+    try testing.expectEqual(@as(usize, 1), sub.groups.items.len);
+    try testing.expectEqualStrings("sub/keep.py", sub.groups.items[0].path);
+    // The ignore files draw on the source bound: one that does not fit makes the scan partial.
+    const small = try run(arena, &files, request, .{ .source_bytes_max = 8 });
+    try testing.expect(small.result.packet.queries.items[0].partial);
+}
+
+test "scout catalog: advertise the query controls in the pinned schema" {
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    var empty: EmptyCatalog = .{};
+    var catalog = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
+    defer catalog.deinit();
+    const list = catalog.catalog().list();
+    const advertised = list[list.len - 1];
+    const expected = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"s" ++
+        "tring\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":" ++
+        "\"string\"}},\"queries\":{\"type\":\"array\",\"items\":{\"t" ++
+        "ype\":\"object\"}},\"view\":{\"enum\":[\"compact\",\"full\"" ++
+        "]},\"investigation_id\":{\"type\":\"string\"},\"run\":{\"" ++
+        "type\":\"array\",\"items\":{\"type\":\"string\"}},\"expand" ++
+        "\":{\"type\":\"object\"},\"recall\":{\"type\":\"string\"},\"" ++
+        "pattern\":{\"type\":\"string\"},\"symbol\":{\"type\":\"str" ++
+        "ing\"},\"watch\":{\"type\":\"boolean\"}}}";
+    try testing.expectEqualStrings(expected, advertised.schema_json);
+    try testing.expectEqualStrings("scout", advertised.name);
+    const description = "Named id/op queries. Nothing known yet: path=\".\" first. run saves an " ++
+        "investigation_id; expand={result_id,targets,op}; recall=\"s3-ab\" reprints a result. " ++
+        "IDs are session-local; structured=true gives data. signature('scout'): ops, recipes.";
+    try testing.expectEqualStrings(description, advertised.description);
+    const fields = [_][]const u8{
+        "path",   "paths",  "queries", "view",   "investigation_id", "run",
+        "expand", "recall", "pattern", "symbol", "watch",
+    };
+    try testing.expectEqual(fields.len, advertised.fields.len);
+    for (fields, advertised.fields) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "scout query: hidden file roots follow the folder visibility rules" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    for ([_][]const u8{ "", "!.hidden.py\n" }, 0..) |rule, kept| {
+        const files = [_]File{
+            .{ .path = "src/.ignore", .data = rule },
+            .{ .path = "src/.hidden.py", .data = "hit\n" },
+        };
+        for ([_][]const u8{ "src", "src/.hidden.py" }) |root| {
+            const request = try state.allocator().print(
+                "{{\"path\":{f},\"queries\":[{{\"id\":\"q\"," ++
+                    "\"op\":\"occurrences\",\"pattern\":\"hit\"}}]}}",
+                .{std.json.fmt(root, .{})},
+            );
+            const result = try run(state.allocator(), &files, request, .{});
+            try testing.expectEqual(kept, result.result.packet.queries.items[0].groups.items.len);
+        }
+    }
+}
+
+test "scout query: explicit file roots apply ignores and missing roots are partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const files = [_]File{
+        .{ .path = "src/.ignore", .data = "omit.py\n" },
+        .{ .path = "src/omit.py", .data = "hit\n" },
+    };
+    const ignored = try run(state.allocator(), &files,
+        \\{"path":"src/omit.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
+    , .{});
+    try testing.expectEqual(0, ignored.result.packet.queries.items[0].groups.items.len);
+    const missing = try run(state.allocator(), &files,
+        \\{"path":"src/gone.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
+    , .{});
+    try testing.expect(missing.result.packet.queries.items[0].partial);
+}
+
+test "scout tool: a common control folder outside the checkout makes the scan partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "wk/meta");
+    try tmp.dir.createDirPath(io, "common/info");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wk/.git", .data = "gitdir: meta\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wk/meta/commondir", .data = "../../common\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "common/info/exclude", .data = "visible.py\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wk/visible.py", .data = "needle\n" });
+    const root = try tmp.dir.openDir(io, "wk", .{});
+    defer root.close(io);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = root };
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.tree = disk.tree();
+    const result = try fixture.scout.call(state.allocator(),
+        \\{"path":".","queries":[{"id":"q","op":"occurrences","pattern":"needle"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "partial;") != null);
+    try testing.expect(std.mem.find(u8, result.text, "visible.py") != null);
+}
+
+test "scout query: a linked worktree takes excludes from its common folder" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const files = [_]File{
+        .{ .path = "wk/.git", .data = "gitdir: ../.meta/worktrees/wk\n" },
+        .{ .path = ".meta/worktrees/wk/commondir", .data = "../..\n" },
+        .{ .path = ".meta/info/exclude", .data = "omit.py\n" },
+        .{ .path = "wk/omit.py", .data = "hit\n" },
+        .{ .path = "wk/keep.py", .data = "hit\n" },
+    };
+    const request =
+        \\{"path":"wk","queries":[{"id":"h","op":"occurrences","pattern":"hit"}]}
+    ;
+    const out = try run(state.allocator(), &files, request, .{});
+    const hits = out.result.packet.queries.items[0];
+    try testing.expect(!hits.partial);
+    try testing.expectEqual(1, hits.groups.items.len);
+    try testing.expectEqualStrings("wk/keep.py", hits.groups.items[0].path);
 }
 
 test "scout query: bounds stop a scan, mark it partial and name the bound" {
@@ -601,6 +796,10 @@ test "scout tool: a result starts with its recall id; recall checks the session 
         "Evidence s1-ab recalled, not rerun (scope: src; stored 0 min ago).\nSource: unchanged " ++
             "since (1 file checked).\nb (body): ok\n",
     );
+    // A structured codemode call adds json=true; recall still answers with the stored text.
+    const structured = try scout.call(arena, "{\"json\":true,\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!structured.failed);
+    try testing.expect(std.mem.find(u8, structured.text, "return twice(3);") != null);
     files[2].data = "pub fn twice(n: u32) u32 {\n    return n + n;\n}\n";
     const stale = try scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
     try testing.expect(
@@ -757,6 +956,53 @@ test "scout tool: read scope stop hides denied paths and does not offer a rerun"
         result.text,
     );
     try testing.expectEqual(0, fixture.memory.reads);
+}
+
+test "scout tool: a denied ignore file is not read and stops the scan as partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/.ignore", .data = "secret.zig\n" },
+        .{ .path = "src/main.zig", .data = "const word = 1;\n" },
+    });
+    defer fixture.deinit();
+    var denied: Denied = .{ .path = "/checkout/src/.ignore" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const result = try fixture.scout.call(state.allocator(),
+        \\{"path":"src","queries":[{"id":"o","op":"occurrences","pattern":"word"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        result.text,
+        "o (occurrences): ok; partial; 1 hit so far in 1 file\n  Stopped: read scope;",
+    ) != null);
+    // Only main.zig is read: the denied ignore file is not.
+    try testing.expectEqual(1, fixture.memory.reads);
+}
+
+test "scout tool: a linked ignore file leaves the visible hit and marks the scan partial" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules", .data = "visible.py\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "visible.py", .data = "needle\n" });
+    try tmp.dir.symLink(io, "rules", ".ignore", .{});
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.tree = disk.tree();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const result = try fixture.scout.call(state.allocator(),
+        \\{"path":".","queries":[{"id":"o","op":"occurrences","pattern":"needle"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "o (occurrences): ok; partial;") != null);
+    try testing.expect(std.mem.find(u8, result.text, "visible.py") != null);
 }
 
 const DISCOVER =
@@ -1121,6 +1367,75 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
     });
 }
 
+test "scout tool: plain orient prints the README head with its cited range" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "README.md", .data = "# target\n" }});
+    defer fixture.deinit();
+    const result = try fixture.scout.call(state.allocator(), "{}", false);
+    try testing.expect(!result.failed);
+    const expected = "orientation (orient): ok\n  .\n" ++
+        "  README.md\n    :1-2\n```\n1: # target\n```\n";
+    try testing.expect(std.mem.find(u8, result.text, expected) != null);
+}
+
+test "scout tool: a plain scout runs one orient, symbols or occurrences query" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const inventory = "scout depth, offset, limit, mode, watch=true and an external path " ++
+        "without symbol or pattern need the inventory listing, which is not available; use " ++
+        "queries: tools.scout{path=\"src\",queries={{id=\"o\",op=\"orient\"}}}";
+    try check_refusals(&fixture, arena, &.{
+        .{
+            .request = "{\"symbol\":\"a\",\"pattern\":\"b\"}",
+            .text = "use queries to combine symbol and pattern",
+        },
+        .{ .request = "{\"path\":\"src\",\"depth\":2}", .text = inventory },
+        .{ .request = "{\"offset\":0}", .text = inventory },
+        .{ .request = "{\"limit\":5}", .text = inventory },
+        .{ .request = "{\"mode\":\"tree\"}", .text = inventory },
+        .{ .request = "{\"watch\":true}", .text = inventory },
+        .{ .request = "{\"path\":\"/elsewhere\"}", .text = inventory },
+        // With symbol or pattern the call is composed: watch=true is refused there.
+        .{
+            .request = "{\"symbol\":\"helper\",\"watch\":true}",
+            .text = "composed scout watch=true is unsupported",
+        },
+    });
+    // watch=false on a composed call stops after admission: no folder or file is read.
+    const stopped = try fixture.scout.call(
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}],\"watch\":false}",
+        false,
+    );
+    try testing.expect(!stopped.failed);
+    try expect_text("scout watch stopped", stopped.text);
+    try testing.expectEqual(0, fixture.memory.reads);
+    const Case = struct { request: []const u8, header: []const u8 };
+    for ([_]Case{
+        .{ .request = "{\"path\":\"src\"}", .header = "orientation (orient): ok" },
+        // No path: the project root.
+        .{ .request = "{}", .header = "orientation (orient): ok" },
+        .{ .request = "{\"symbol\":\"helper\"}", .header = "symbols (symbols): ok" },
+        .{
+            .request = "{\"path\":\"src\",\"pattern\":\"twice\"}",
+            .header = "occurrences (occurrences): ok",
+        },
+    }) |case| {
+        const result = try fixture.scout.call(arena, case.request, false);
+        try testing.expect(!result.failed);
+        if (std.mem.find(u8, result.text, case.header) == null) {
+            std.debug.print("Missing: {s}\nTool result:\n{s}\n", .{ case.header, result.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "scout tool: expansion checks ownership, roots, target access and version" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -1290,6 +1605,11 @@ test "scout tool: recall keeps its text after the retained target expires" {
         recalled.text,
     );
     try testing.expectEqual(0, fixture.memory.reads);
+    // A clone does not carry the handles either: the receiver gets the same notice.
+    const got = try fixture.store.get(arena, "test", short, fixture.scout.now_ms());
+    var clone: std.Io.Writer.Allocating = .init(arena);
+    try fixture.scout.receive_clone(&clone.writer, arena, got.record, null);
+    try testing.expect(std.mem.find(u8, clone.written(), "Expired: handle " ++ handle) != null);
 }
 
 test "scout tool: recall checks access beyond the hash limit" {
@@ -1359,6 +1679,16 @@ test "scout tool: recall checks directory citations without hashing them" {
     , false);
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, "nested") != null);
+    // The listed file was not read by the query: it is hashed at store time, not stored stale.
+    const fresh = try fixture.scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!fresh.failed);
+    try testing.expect(std.mem.find(u8, fresh.text, "changed or unreadable") == null);
+    const got = try fixture.store.get(arena, "test", "s1-ab", fixture.scout.now_ms());
+    var clone: std.Io.Writer.Allocating = .init(arena);
+    try fixture.scout.receive_clone(&clone.writer, arena, got.record, null);
+    try testing.expect(std.mem.find(u8, clone.written(), "clone of parent s1-ab") != null);
+    try testing.expect(std.mem.find(u8, clone.written(), "changed or unreadable") == null);
+    fixture.memory.reads = 0;
     denied.path = "/checkout/src/nested";
     try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "recall blocked: private source");
     try testing.expectEqual(0, fixture.memory.reads);
@@ -1381,4 +1711,29 @@ test "scout tool: no recall id when a cited path cannot fit" {
     try testing.expect(std.mem.find(u8, result.text, path) != null);
     try expect_text("", (try object(arena, result.details_json)).get("recall").?.string);
     try expect_refusal(&fixture.scout, arena, "{\"recall\":\"s1-ab\"}", "unknown or expired scout id; rerun the query");
+}
+
+test "scout tool: recall compares with the text the query read, not the file at store time" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const before = "pub fn alpha() u32 {\n    return 7;\n}\n";
+    var files = [_]File{.{ .path = "src/a.zig", .data = before }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    // The edit lands between the query's read and the stored evidence.
+    fixture.memory.edit = &files[0];
+    fixture.memory.edit_data = "pub fn alpha() u32 {\n    return 8;\n}\n";
+    const first = try fixture.scout.call(arena,
+        \\{"path":"src","queries":[{"id":"o","op":"occurrences","pattern":"return 7"}]}
+    , false);
+    try testing.expect(!first.failed);
+    try testing.expect(fixture.memory.edit == null);
+    try testing.expect(std.mem.find(u8, first.text, "return 7") != null);
+    const recalled = try fixture.scout.call(arena, "{\"recall\":\"s1-ab\"}", false);
+    try testing.expect(!recalled.failed);
+    try testing.expect(
+        std.mem.find(u8, recalled.text, "Source: changed or unreadable since: src/a.zig") != null,
+    );
 }

@@ -205,6 +205,7 @@ fn run_prepared(
     var scoped = harness.context;
     defer if (scoped.library_handle) |handle| handle.close(scoped.io);
     scoped.stop = stop;
+    scoped.guess_kind = kind;
     if (dispatch.used.items.len > 0) {
         const root = dispatch.used.items[0];
         scoped.library_root = root.path;
@@ -229,6 +230,7 @@ fn run_prepared(
         }
     }
     scoped.spill = &harness.spill;
+    scoped.searcher = if (scoped.library_root == null) &harness.search else null;
     const context = &scoped;
     // A path that is not there: the project file it most likely names. A read-only tool takes
     // the one match and says so; edit fails with it; several matches are listed.
@@ -281,15 +283,21 @@ fn run_prepared(
             try harness.library_roots.learn_command(arena, command, result.text);
         if (options.bash_purpose == .tool) result.nav = try harness.bash_hint(arena, args, result.failed);
     }
-    // A script's grep, find or ls past the cap keeps its head and ends with the cut marker,
-    // which names the spill file with the whole text. A read keeps its own limits.
+    // A grep, find or ls past the cap keeps its head; the spill file has the whole text. A
+    // script's call ends with the cut marker; any other call gets the cut line, which names
+    // that file. With no spill file the line names none. A read keeps its own limits.
     switch (kind) {
-        .grep, .find, .ls => if (presentation == .script) {
+        .grep, .find, .ls => {
             const size: cap.Size = .of_text(result.text);
             if (size.over()) {
                 const path = try harness.spill.write(arena, @tagName(kind), result.text) orelse "";
-                const cut = (try cap.script_cut(arena, result.text, size, path)).?;
-                result.text = try std.mem.concat(arena, u8, &.{ cut.kept, cut.mark });
+                result.text = switch (presentation) {
+                    .script => script: {
+                        const cut = (try cap.script_cut(arena, result.text, size, path)).?;
+                        break :script try std.mem.concat(arena, u8, &.{ cut.kept, cut.mark });
+                    },
+                    .direct, .user => try head_cut(arena, result.text, path),
+                };
             }
         },
         .read, .write, .edit, .bash => {},
@@ -298,11 +306,22 @@ fn run_prepared(
     return dispatch.with_problems(arena, result);
 }
 
+/// An ordered list past the cap: the head only, as its first rows rank first, then the cut
+/// line that names `spill` (none when empty).
+fn head_cut(arena: std.mem.Allocator, text: []const u8, spill: []const u8) error{
+    OutOfMemory,
+}![]const u8 {
+    const kept = (try cap.cut(arena, .of_text(text), cap.CAP, cap.CAP, cap.OUT_LINES, spill, 0)).?;
+    assert(kept.tail.len == 0);
+    return std.mem.concat(arena, u8, &.{ kept.head, kept.note });
+}
+
 /// The tools whose missing path is guessed. A read with symbols searches for them instead.
 fn guesses(kind: catalog.Kind, args: files.Args) bool {
     return switch (kind) {
         .grep, .find, .edit => true,
         .read => recovers: {
+            if (args.boolean("whole") and args.get("byte") != null) break :recovers false;
             if (args.string("symbol")) |symbol| {
                 if (std.mem.trim(u8, symbol, " \t\r\n").len > 0) break :recovers false;
             }
@@ -333,7 +352,7 @@ fn guess_missing(
     const full = try files.resolve(arena, context, path);
     if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| return .keep else |_| {}
     const shown = files.display(context, full);
-    return switch (try path_guess.guess(arena, context.io, context.root, path)) {
+    return switch (try path_guess.guess(arena, context, path)) {
         .none => .keep,
         .several => |several| .{ .failed = try files.fail(
             arena,
