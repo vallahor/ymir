@@ -167,7 +167,9 @@ test "model tools: edit one global model and keep every other row" {
     try testing.expectEqual(Mode.codemode, settings.mode(other.name()).?);
     rows = try apply(arena, rows, .{ .model = .{ .target = first, .mode = null } });
     settings.take_models(rows);
+    try testing.expectEqual(1, settings.count);
     try testing.expectEqual(null, settings.mode(first.name()));
+    try testing.expectEqual(Mode.codemode, settings.mode(first.name()) orelse settings.default);
     try testing.expectEqual(Mode.codemode, settings.mode(other.name()).?);
     rows = try apply(arena, rows, .{ .model = .{ .target = other, .mode = null } });
     try testing.expectEqual(wire.Value.null, rows);
