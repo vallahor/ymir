@@ -1,7 +1,6 @@
 //! A foreground shell's one-line progress file. It is separate from both output streams.
 const std = @import("std");
 const builtin = @import("builtin");
-const private = @import("../store/private.zig");
 const win32 = @import("../loop/win32.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
@@ -14,7 +13,9 @@ const PERIOD_NS = 200 * std.time.ns_per_ms;
 
 var mutex: Io.Mutex = .init;
 var owner_buffer: [4096]u8 = undefined;
-var owner_path: []const u8 = "";
+var process_owner: Owner = .{};
+const SWEEP_ENTRIES_MAX = 512;
+const CLOSE_ENTRIES_MAX = 64;
 
 pub const Observer = struct {
     context: *anyopaque,
@@ -47,80 +48,205 @@ fn dead(number: u32) bool {
     return std.c.errno(std.c.kill(@intCast(number), @fromBackingInt(0))) == .SRCH;
 }
 
-fn remove(dir: Dir, io: Io, name: []const u8) void {
-    dir.deleteTree(io, name) catch |err| std.log.debug("status cleanup: {t}", .{err});
+const Identity = struct { device: u64, inode: u128 };
+const Metadata = struct { id: Identity, private: bool, trusted_base: bool };
+
+// All three checks describe the open directory, not a second lookup of its pathname.
+fn metadata(dir: Dir) ?Metadata {
+    if (WINDOWS) {
+        const FileIdInfo = extern struct { volume: u64, id: [16]u8 };
+        var info: FileIdInfo = undefined;
+        const file_id_info_class = 18;
+        if (win32.GetFileInformationByHandleEx(
+            dir.handle,
+            file_id_info_class,
+            &info,
+            @sizeOf(FileIdInfo),
+        ) == 0) return null;
+        // No POSIX ownership proof. Never use this to authorize a stale-owner sweep.
+        return .{
+            .id = .{ .device = info.volume, .inode = @bitCast(info.id) },
+            .private = false,
+            .trusted_base = true,
+        };
+    }
+    const id: Identity, const uid: u32, const mode: u32 = if (builtin.os.tag == .linux) blk: {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        const mask: linux.STATX = .{ .UID = true, .MODE = true, .INO = true };
+        if (std.c.statx(dir.handle, "", linux.AT.EMPTY_PATH, mask, &st) != 0) return null;
+        if (!st.mask.UID or !st.mask.MODE or !st.mask.INO) return null;
+        break :blk .{ .{
+            .device = (@as(u64, st.dev_major) << 32) | st.dev_minor,
+            .inode = st.ino,
+        }, st.uid, st.mode };
+    } else blk: {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(dir.handle, ".", &st, 0) != 0) return null;
+        break :blk .{ .{ .device = @as(u32, @bitCast(st.dev)), .inode = st.ino }, st.uid, st.mode };
+    };
+    const mine = uid == std.c.getuid();
+    return .{
+        .id = id,
+        .private = mine and mode & 0o077 == 0,
+        .trusted_base = (mine or uid == 0) and (mode & 0o022 == 0 or mode & 0o1000 != 0),
+    };
 }
 
-fn sweep(io: Io, base: []const u8) void {
-    var dir = Dir.cwd().openDir(io, base, .{ .iterate = true }) catch return;
-    defer dir.close(io);
+fn matches(io: Io, parent: Dir, name: []const u8, held: Dir) bool {
+    const current = parent.openDir(io, name, .{ .follow_symlinks = false }) catch return false;
+    defer current.close(io);
+    const a = metadata(current) orelse return false;
+    const b = metadata(held) orelse return false;
+    return std.meta.eql(a.id, b.id);
+}
+
+fn remove_empty(io: Io, parent: Dir, name: []const u8, held: Dir) void {
+    if (!matches(io, parent, name, held)) return;
+    // rmdir cannot descend into a replacement, even across a last-instant rename.
+    parent.deleteDir(io, name) catch |err| std.log.debug("status rmdir: {t}", .{err});
+}
+
+fn unlink_leaf(io: Io, dir: Dir, name: []const u8) void {
+    dir.deleteFile(io, name) catch |err| std.log.debug("status unlink: {t}", .{err});
+}
+
+fn clear_files(io: Io, dir: Dir, remaining: *usize) void {
     var it = dir.iterate();
-    while (it.next(io) catch return) |entry| {
-        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, PREFIX)) continue;
-        const owner, _ = std.mem.cutScalar(u8, entry.name[PREFIX.len..], '-') orelse continue;
-        if (!dead(std.fmt.parseInt(u32, owner, 10) catch continue)) continue;
-        if (!WINDOWS) {
-            var buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const path = std.mem.printSentinel(&buffer, "{s}/{s}", .{ base, entry.name }, 0) catch
-                continue;
-            if (!private.own_closed_folder(path)) continue;
-        }
-        remove(dir, io, entry.name);
+    while (remaining.* != 0) {
+        remaining.* -= 1;
+        const entry = (it.next(io) catch return) orelse return;
+        if (entry.kind != .directory) unlink_leaf(io, dir, entry.name);
     }
 }
 
-/// One private owner folder for the process, including its warm and fresh shells.
-pub fn init(io: Io, temp: []const u8) []const u8 {
+fn sweep(io: Io, base: Dir, limit: usize) void {
+    if (WINDOWS) return;
+    var remaining = limit;
+    var it = base.iterate();
+    while (remaining != 0) {
+        remaining -= 1;
+        const entry = (it.next(io) catch return) orelse return;
+        if (entry.kind != .directory or !std.mem.startsWith(u8, entry.name, PREFIX)) continue;
+        const owner, const suffix = std.mem.cutScalar(u8, entry.name[PREFIX.len..], '-') orelse
+            continue;
+        if (!uuid_name(suffix) or !dead(std.fmt.parseInt(u32, owner, 10) catch continue)) continue;
+        const options: Dir.OpenOptions = .{ .follow_symlinks = false, .iterate = true };
+        const dir = base.openDir(io, entry.name, options) catch continue;
+        defer dir.close(io);
+        if (!(metadata(dir) orelse continue).private) continue;
+        var calls = dir.iterate();
+        while (remaining != 0) {
+            remaining -= 1;
+            const child = (calls.next(io) catch break) orelse break;
+            if (child.kind != .directory) {
+                unlink_leaf(io, dir, child.name);
+                continue;
+            }
+            if (!std.mem.startsWith(u8, child.name, "call-") or !uuid_name(child.name[5..]))
+                continue;
+            const call = dir.openDir(io, child.name, options) catch continue;
+            defer call.close(io);
+            if (!(metadata(call) orelse continue).private) continue;
+            clear_files(io, call, &remaining);
+            remove_empty(io, dir, child.name, call);
+        }
+        remove_empty(io, base, entry.name, dir);
+    }
+}
+
+fn uuid_name(name: []const u8) bool {
+    if (name.len != 36 or name[14] != '4') return false;
+    for (name, 0..) |c, i| switch (i) {
+        8, 13, 18, 23 => if (c != '-') return false,
+        19 => if (std.mem.findScalar(u8, "89ab", c) == null) return false,
+        else => if (!std.ascii.isHex(c)) return false,
+    };
+    return true;
+}
+
+/// Borrowed process-lifetime handles. The string is only for export to the shell.
+pub const Owner = struct {
+    base: ?Dir = null,
+    dir: ?Dir = null,
+    path: []const u8 = "",
+
+    fn create(io: Io, temp: []const u8, buffer: []u8) Owner {
+        if (!std.fs.path.isAbsolute(temp)) return .{};
+        const id = uuid(io) orelse return .{};
+        const path = std.mem.print(buffer, "{s}{c}" ++ PREFIX ++ "{d}-{s}", .{
+            std.mem.trimEnd(u8, temp, if (WINDOWS) "/\\" else "/"), std.fs.path.sep, pid(), id,
+        }) catch return .{};
+        const name = std.fs.path.basename(path);
+        const base = Dir.cwd().openDir(io, temp, .{ .iterate = true }) catch return .{};
+        var keep = false;
+        defer if (!keep) base.close(io);
+        if (!(metadata(base) orelse return .{}).trusted_base) return .{};
+        base.createDir(io, name, DIR_MODE) catch return .{};
+        const dir = base.openDir(io, name, .{ .follow_symlinks = false }) catch return .{};
+        defer if (!keep) dir.close(io);
+        if (!WINDOWS and !(metadata(dir) orelse return .{}).private) return .{};
+        if (!matches(io, .cwd(), path, dir)) return .{};
+        keep = true;
+        return .{ .base = base, .dir = dir, .path = path };
+    }
+};
+
+pub fn init(io: Io, temp: []const u8) Owner {
     mutex.lockUncancelable(io);
-    defer mutex.unlock(io);
-    if (owner_path.len != 0) return owner_path;
-    if (!std.fs.path.isAbsolute(temp)) return "";
-    sweep(io, temp);
-    const id = uuid(io) orelse return "";
-    const base = std.mem.trimEnd(u8, temp, if (WINDOWS) "/\\" else "/");
-    const path = std.mem.print(&owner_buffer, "{s}{c}" ++ PREFIX ++ "{d}-{s}", .{
-        base, std.fs.path.sep, pid(), id,
-    }) catch return "";
-    Dir.cwd().createDir(io, path, DIR_MODE) catch return "";
-    owner_path = path;
-    return path;
+    const fresh = process_owner.dir == null;
+    if (fresh) process_owner = Owner.create(io, temp, &owner_buffer);
+    const owner = process_owner;
+    mutex.unlock(io);
+    if (fresh) if (owner.base) |base| sweep(io, base, SWEEP_ENTRIES_MAX);
+    return owner;
 }
 
 pub const Call = struct {
     path: []const u8 = "",
+    parent: ?Dir = null,
     dir: ?Dir = null,
     last: [LINE_MAX]u8 = undefined,
     last_len: usize = 0,
     next_ns: u64 = 0,
 
-    pub fn open(arena: std.mem.Allocator, io: Io, owner: []const u8) error{OutOfMemory}!Call {
-        if (owner.len == 0) return .{};
+    pub fn open(arena: std.mem.Allocator, io: Io, owner: Owner) error{OutOfMemory}!Call {
+        const parent = owner.dir orelse return .{};
+        if (!matches(io, .cwd(), owner.path, parent)) return .{};
         const dir_id = uuid(io) orelse return .{};
         const file_id = uuid(io) orelse return .{};
-        const folder = try arena.print("{s}{c}call-{s}", .{ owner, std.fs.path.sep, dir_id });
+        const folder = try arena.print("call-{s}", .{dir_id});
         const name = try arena.print("status-{s}", .{file_id});
-        const path = try std.fs.path.join(arena, &.{ folder, name });
-        Dir.cwd().createDir(io, folder, DIR_MODE) catch return .{};
-        var dir = Dir.cwd().openDir(io, folder, .{ .follow_symlinks = false }) catch {
-            remove(.cwd(), io, folder);
-            return .{};
-        };
+        const path = try std.fs.path.join(arena, &.{ owner.path, folder, name });
+        parent.createDir(io, folder, DIR_MODE) catch return .{};
+        const dir = parent.openDir(io, folder, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch return .{};
+        var keep = false;
+        defer if (!keep) dir.close(io);
+        if (!WINDOWS and !(metadata(dir) orelse return .{}).private) return .{};
+        if (!matches(io, .cwd(), std.fs.path.dirname(path).?, dir)) return .{};
         const options: Dir.CreateFileOptions = .{ .exclusive = true, .permissions = FILE_MODE };
         const file = dir.createFile(io, name, options) catch {
-            dir.close(io);
-            remove(.cwd(), io, folder);
+            remove_empty(io, parent, folder, dir);
             return .{};
         };
         file.close(io);
-        return .{ .path = path, .dir = dir };
+        keep = true;
+        return .{ .path = path, .parent = parent, .dir = dir };
     }
 
     pub fn close(call: *Call, io: Io) void {
-        if (call.dir) |dir| {
-            dir.close(io);
-            remove(.cwd(), io, std.fs.path.dirname(call.path).?);
-            call.dir = null;
-        }
+        const dir = call.dir orelse return;
+        defer dir.close(io);
+        call.dir = null;
+        // Always unlink the advertised leaf, even when siblings exceed the cleanup budget.
+        unlink_leaf(io, dir, std.fs.path.basename(call.path));
+        var remaining: usize = CLOSE_ENTRIES_MAX;
+        clear_files(io, dir, &remaining);
+        const folder = std.fs.path.basename(std.fs.path.dirname(call.path).?);
+        remove_empty(io, call.parent.?, folder, dir);
     }
 
     /// Reopen the name for each read: a writer can replace its file with a rename.
@@ -153,7 +279,7 @@ test "bash tool status: poll sends only a changed first line, at most 2048 bytes
     defer memory.deinit();
     const arena = memory.allocator();
     const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
-    var call = try Call.open(arena, io, base);
+    var call = try Call.open(arena, io, .{ .dir = tmp.dir, .path = base });
     defer call.close(io);
     try testing.expect(call.path.len > 0);
     const Seen = struct {
@@ -186,24 +312,60 @@ test "bash tool status: poll sends only a changed first line, at most 2048 bytes
     try testing.expectEqualStrings(long[0..LINE_MAX], seen.bytes[0..seen.len]);
 }
 
+test "bash tool status: close keeps a swapped owner's sentinel" {
+    if (WINDOWS) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var owner_buffer_local: [4096]u8 = undefined;
+    const owner = Owner.create(io, base, &owner_buffer_local);
+    const held = owner.dir orelse return error.MissingOwner;
+    defer held.close(io);
+    defer owner.base.?.close(io);
+    var call = try Call.open(arena, io, owner);
+    defer call.close(io);
+    const folder = std.fs.path.dirname(call.path) orelse return error.MissingCall;
+    try tmp.dir.rename(std.fs.path.basename(owner.path), tmp.dir, "original", io);
+    try Dir.cwd().createDirPath(io, folder);
+    try Dir.cwd().writeFile(io, .{ .sub_path = call.path, .data = "replacement" });
+    const refused = try Call.open(arena, io, owner);
+    try std.testing.expect(refused.dir == null);
+    call.close(io);
+    const contents = try Dir.cwd().readFileAlloc(io, call.path, arena, .limited(32));
+    try std.testing.expectEqualStrings("replacement", contents);
+    const original = try std.fs.path.join(arena, &.{ "original", std.fs.path.basename(folder) });
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, original, .{}));
+}
+
 test "bash tool status: sweep removes only private directories of dead owners" {
     if (WINDOWS) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
-    defer testing.allocator.free(base);
-    const gone = PREFIX ++ "2147483647-dead";
+    const base = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer base.close(io);
+    const suffix = "9e54dc9e-777d-4305-a962-57017c8879f5";
+    const gone = PREFIX ++ "2147483647-" ++ suffix;
     const unknown = PREFIX ++ "not-a-pid";
-    const shared = PREFIX ++ "2147483647-shared";
+    const shared = PREFIX ++ "2147483647-40c6a75f-2333-4fc3-a979-2f8a816986af";
     var buffer: [80]u8 = undefined;
-    const live = try std.mem.print(&buffer, PREFIX ++ "{d}-live", .{pid()});
+    const live = try std.mem.print(&buffer, PREFIX ++ "{d}-{s}", .{ pid(), suffix });
     for ([_][]const u8{ gone, live, unknown, shared }) |name|
         try tmp.dir.createDir(io, name, DIR_MODE);
     try tmp.dir.setFilePermissions(io, shared, .fromMode(0o755), .{});
-    try tmp.dir.writeFile(io, .{ .sub_path = gone ++ "/status.leftover", .data = "late" });
-    sweep(io, base);
+    const call = gone ++ "/call-" ++ suffix;
+    const leftover = call ++ "/status.leftover";
+    try tmp.dir.createDir(io, call, DIR_MODE);
+    try tmp.dir.writeFile(io, .{ .sub_path = leftover, .data = "late" });
+    // With one entry left even the first candidate cannot consume a subtree of work.
+    sweep(io, base, 1);
+    try tmp.dir.access(io, leftover, .{});
+    sweep(io, base, SWEEP_ENTRIES_MAX);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, gone, .{}));
     for ([_][]const u8{ live, unknown, shared }) |name| try tmp.dir.access(io, name, .{});
 }

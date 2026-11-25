@@ -51,7 +51,7 @@ profiles: []const ?Profile,
 /// once) and outlives this thread.
 proxy: ?*Proxy,
 root: []const u8,
-status_owner: []const u8,
+status_owner: status.Owner,
 records_dir: []const u8,
 /// Read by the process thread only; `set_env` hands a new one through `env_next`.
 env: []const []const u8,
