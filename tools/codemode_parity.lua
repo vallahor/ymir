@@ -236,6 +236,9 @@ local function bash_data(command, limit)
     'text(json.encode(r))'
 end
 local RESULTS = {
+  { "git_data_no_upstream", 'local r=git_data{}; ' ..
+    'text(r.branch.." "..tostring(r.ahead).." "..tostring(r.behind))',
+    { want = { "main -1 -1" } } },
   { "bash_data_job", 'local opt={structured=true}; ' ..
     'local b=tools.bash({command="printf yes",background=true},opt); ' ..
     'assert(b.job==b.metadata.job and b.exit==-1 and b.state=="running"); ' ..

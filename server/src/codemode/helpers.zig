@@ -6428,6 +6428,7 @@ fn git_worktree(
     hunks: bool,
     files: bool,
     symbols: bool,
+    upstream_counts: bool,
 ) Allocator.Error![]const u8 {
     var cmd: std.ArrayList(u8) = .empty;
     try cmd.print(
@@ -6443,6 +6444,9 @@ fn git_worktree(
                 " && printf '%s\\n' \"$fork\" && {s} rev-list --left-right --count {s}...HEAD",
             .{ g, q, g, q },
         );
+    } else if (upstream_counts) {
+        try cmd.print(arena, " && {{ {s} rev-list --left-right --count '@{{upstream}}...HEAD'" ++
+            " 2>/dev/null || :; }}", .{g});
     }
     const sep = git_report.NEXT;
     const diff = if (base != null) "\"$fork\"" else "HEAD";
@@ -6627,6 +6631,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             hunks,
             files,
             symbols,
+            c.helper == .git_data,
         );
         if (dir.kind != .string) return worktree;
         return std.mem.concat(arena, u8, &.{ try git_directory_check(ev, dir, g), worktree });
@@ -7058,9 +7063,14 @@ fn git_answer(
         else
             commits.len;
         const sep = git_report.BREAK;
+        var head_lines = std.mem.tokenizeScalar(u8, header, '\n');
+        _ = head_lines.next();
+        const head_id = head_lines.next() orelse return git_incomplete(c);
+        const end_id = @intFromPtr(head_id.ptr) - @intFromPtr(header.ptr) + head_id.len;
+        const shown_header = if (base.len == 0) header[0..end_id] else header;
         const work = try std.mem.concat(ev.arena, u8, &.{
-            header, sep,  status, sep,   if (files) "" else commits[0..log_end],
-            sep,    diff, sep,    check, end,
+            shown_header, sep,  status, sep,   if (files) "" else commits[0..log_end],
+            sep,          diff, sep,    check, end,
         });
         report = try git_worktree_text(c, work, base, false, file_log);
     } else if (out != null or files) {
@@ -7241,14 +7251,20 @@ fn git_data_header(
     var lines = std.mem.tokenizeScalar(u8, header, '\n');
     try put_text(ev, out, "branch", lines.next() orelse return git_incomplete(c));
     try put_text(ev, out, "head", lines.next() orelse return git_incomplete(c));
-    if (base.len == 0) return "HEAD";
-    const fork = lines.next() orelse return git_incomplete(c);
-    const counts = lines.next() orelse return git_incomplete(c);
+    const fork = if (base.len == 0) "HEAD" else lines.next() orelse return git_incomplete(c);
+    const counts = lines.next() orelse {
+        if (base.len != 0) return git_incomplete(c);
+        try put(ev, out, "ahead", value.int_value(-1));
+        try put(ev, out, "behind", value.int_value(-1));
+        return fork;
+    };
     var words = std.mem.tokenizeAny(u8, counts, " \t");
     const behind = words.next() orelse return git_incomplete(c);
     const ahead = words.next() orelse return git_incomplete(c);
-    try put_text(ev, out, "base", base);
-    try put_text(ev, out, "fork", fork);
+    if (base.len > 0) {
+        try put_text(ev, out, "base", base);
+        try put_text(ev, out, "fork", fork);
+    }
     try put(ev, out, "ahead", try git_number(c, ahead));
     try put(ev, out, "behind", try git_number(c, behind));
     return fork;

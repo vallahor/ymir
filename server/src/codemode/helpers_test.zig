@@ -3363,6 +3363,14 @@ test "codemode helpers: git rejects invalid fields before bash" {
     }
 }
 
+test "codemode helpers: git data reports counts without an upstream" {
+    try expect_cases(&.{.{
+        .source = "local r=git_data{}; return r.branch..' '..tostring(r.ahead)..' '.." ++
+            "tostring(r.behind)",
+        .text = "main -1 -1",
+    }});
+}
+
 test "codemode helpers: git and git_data run git through bash" {
     try expect_cases(&.{
         // no fields, nil or false: the uncommitted work against HEAD
