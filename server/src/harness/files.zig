@@ -7154,7 +7154,7 @@ test "read: a limit below 1 shows no line, a limit over the default shows more" 
         .{ .data = "a", .total = 1 },
     };
     const pages = [_][]const u8{
-        "\"offset\":-1,\"limit\":-1", "\"offset\":-1,\"limit\":0", "\"offset\":1,\"limit\":-1",
+        "\"offset\":-1,\"limit\":-1", "\"offset\":-1,\"limit\":0",  "\"offset\":1,\"limit\":-1",
         "\"offset\":1,\"limit\":0",   "\"offset\":1,\"limit\":0.5", "\"offset\":1,\"limit\":-0.5",
     };
     const arena = fixture.arena_state.allocator();
