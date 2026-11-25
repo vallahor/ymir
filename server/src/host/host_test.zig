@@ -1586,6 +1586,68 @@ test "workspace trust: only a local client at a level that permits the admin met
     try testing.expect(grant.stub.granted.load(.acquire));
 }
 
+test "workspace trust: a granted session ends with the connection that created it, however it ends; a reopen is untrusted" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var grant: GrantHost = undefined;
+    try grant.start(arena);
+    defer grant.stop();
+    var line: [1024]u8 = undefined;
+    const keyed = try grant.create_params(arena, true);
+
+    // A lost create reply: the connection ends before the client reads it.
+    var lost = try grant.connect("drive");
+    try write_request(&lost, &line, 2, "session/create", keyed);
+    const first = try grant.started(1);
+    defer host.fd_module.close(first.fd);
+    try testing.expect(grant.stub.granted.load(.acquire));
+    host.fd_module.close(lost.fd);
+    try testing.expect(runner_closed(first.fd));
+
+    // An error before the unsubscribe: the subscribed connection ends with no session/close.
+    var failed = try grant.connect("drive");
+    const created = try send_request(&failed, &line, 2, "session/create", keyed);
+    const session = (try codec.decode(protocol.SessionIdResult, arena, try result_of(created), null)).session;
+    const second = try grant.started(2);
+    defer host.fd_module.close(second.fd);
+    const subscribe = try arena.print("{{\"session\":\"{s}\",\"snapshot\":\"none\"}}", .{session});
+    try write_request(&failed, &line, 3, "session/subscribe", subscribe);
+    host.fd_module.close(failed.fd);
+    try testing.expect(runner_closed(second.fd));
+
+    // A killed print process: the kernel closes its socket.
+    var killed = try grant.connect("drive");
+    _ = try result_of(try send_request(&killed, &line, 2, "session/create", keyed));
+    const third = try grant.started(3);
+    defer host.fd_module.close(third.fd);
+    host.fd_module.close(killed.fd);
+    try testing.expect(runner_closed(third.fd));
+
+    // A session that no grant made does not belong to its connection.
+    var plain_client = try grant.connect("drive");
+    _ = try result_of(try send_request(&plain_client, &line, 2, "session/create", try grant.create_params(arena, false)));
+    const plain = try grant.started(4);
+    defer host.fd_module.close(plain.fd);
+    try testing.expect(!grant.stub.granted.load(.acquire));
+    host.fd_module.close(plain_client.fd);
+    try testing.expect(!runner_closed(plain.fd));
+
+    // A reopen of a granted session starts a runner without the grant. The stub runner made
+    // no session.db: the test makes the one a runner makes.
+    const db = try session_module.db_path(arena, grant.root, session);
+    var writer = try session_module.Writer.open(testing.allocator, testing.io, db, session, 1);
+    writer.close();
+    var other = try grant.connect("drive");
+    defer host.fd_module.close(other.fd);
+    const input = try arena.print("{{\"session\":\"{s}\",\"input\":{{\"text\":\"again\"}}}}", .{session});
+    try write_request(&other, &line, 2, "turn/start", input);
+    const reopened = try grant.started(5);
+    defer host.fd_module.close(reopened.fd);
+    try testing.expect(!grant.stub.granted.load(.acquire));
+}
+
 fn expect_setting(
     arena: std.mem.Allocator,
     reply: []const u8,

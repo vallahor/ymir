@@ -82,6 +82,9 @@ pub const Runner = struct {
     backlog: std.ArrayList(Backlog) = .empty,
     backlog_bytes: u32 = 0,
     workspace_trusted: bool = false,
+    /// The client whose session/create granted this session with the create key: the runner
+    /// ends when that connection ends, and a reopen gets no grant.
+    lease: ?Ref = null,
     /// The `net_allow` hosts that the trust accepted, as the runner sent them: a JSON list, or
     /// `null` for every host; empty: none. The session's workers get them.
     trust_hosts: []u8 = &.{},

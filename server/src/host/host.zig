@@ -912,6 +912,14 @@ pub fn client_close(h: *Host, slot: u32) void {
         .outbox = live.outbox,
         .device = live.device,
     };
+    // A session that the create key granted belongs to this connection: it ends with it,
+    // however the connection ends (a close, an error, a lost reply, a killed client).
+    for (h.runners, 0..) |*runner, runner_slot| {
+        if (runner.state != .live) continue;
+        const owner = runner.lease orelse continue;
+        if (owner.slot != slot or owner.gen != live.gen) continue;
+        end_session(h, @intCast(runner_slot), "the connection that created the session closed");
+    }
 }
 
 /// The most device-name bytes a closed slot keeps allocated.
@@ -1633,6 +1641,7 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
             reply_error(h, ref, id, .internal, "the session runner did not start");
             return;
         };
+        if (explicit != null) h.runners[slot].lease = ref;
         session_index.created(
             h,
             @intCast(index),
@@ -1722,24 +1731,7 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
             return;
         }
     }
-    work.snapshot_invalidate(h, session, null);
-    const runner = &h.runners[slot];
-    // Still starting: nothing of it to end in order.
-    if (!runner.ready and runner.has_process) runner.child.kill();
-    var asks = h.asks.valueIterator();
-    while (asks.next()) |ask_entry| {
-        if (ask_entry.resolved or !std.mem.eql(u8, ask_entry.session, session)) continue;
-        // The runner's own request.resolved goes nowhere now: the clients that show the
-        // request learn it here.
-        const w = h.begin();
-        write_cancelled(h, w, session, ask_entry.id) catch continue;
-        for (ask_entry.sent.items) |sent| push_line(h, sent, h.written());
-    }
-    runners.gone(h, slot, "the session was closed", false);
-    for (h.clients, 0..) |*other, other_slot| {
-        if (!other.live) continue;
-        _ = remove_sub(h, @intCast(other_slot), session);
-    }
+    end_session(h, slot, "the session was closed");
     reply_raw(h, ref, id, .result, "{\"closed\":true,\"ended\":true}");
 }
 
@@ -1754,6 +1746,42 @@ fn may_grant(h: *Host, ref: Ref) bool {
             .drive, .admin => true,
         },
     };
+}
+
+/// Ends the runner of a session in order: the socket closes first, and `runners.gone` kills
+/// the process after the reap grace. Every client loses the session's subscription.
+fn end_session(h: *Host, slot: u32, why: []const u8) void {
+    const runner = &h.runners[slot];
+    const session = runner.session;
+    work.snapshot_invalidate(h, session, null);
+    // Still starting: nothing of it to end in order.
+    if (!runner.ready and runner.has_process) runner.child.kill();
+    var asks = h.asks.valueIterator();
+    while (asks.next()) |ask_entry| {
+        if (ask_entry.resolved or !std.mem.eql(u8, ask_entry.session, session)) continue;
+        // The runner's own request.resolved goes nowhere now: the clients that show the
+        // request learn it here.
+        const w = h.begin();
+        write_cancelled(h, w, session, ask_entry.id) catch continue;
+        for (ask_entry.sent.items) |sent| push_line(h, sent, h.written());
+    }
+    // The subscribers get the runner's last status first; `gone` can free the session text.
+    const copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
+        error.OutOfMemory => {
+            unsubscribe_all(h, session);
+            return runners.gone(h, slot, why, false);
+        },
+    };
+    defer h.gpa.free(copy);
+    runners.gone(h, slot, why, false);
+    unsubscribe_all(h, copy);
+}
+
+fn unsubscribe_all(h: *Host, session: []const u8) void {
+    for (h.clients, 0..) |*other, other_slot| {
+        if (!other.live) continue;
+        _ = remove_sub(h, @intCast(other_slot), session);
+    }
 }
 
 fn write_cancelled(
