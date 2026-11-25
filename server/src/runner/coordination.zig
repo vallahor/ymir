@@ -1268,22 +1268,34 @@ fn start(
     if (try start_fields.unknown(arena, .coordination, args_json)) |refusal| {
         return .{ .text = refusal, .failed = true };
     }
-    const args = parse_args(StartArgs, arena, args_json) catch |err|
+    const fields = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .start, err);
+    if (fields != .object) return bad_args(arena, .start, error.UnexpectedToken);
     if (coordination.coordinator.caller.role == .consultant) return .{
         .text = "worker start: a consultant starts and commands no workers",
         .failed = true,
     };
     if (coordination.coordinator.caller.role == .reviewer)
         return .{ .text = REVIEWER_STARTS, .failed = true };
-    const task = args.task orelse return .{
+    const task_required: catalog_module.Result = .{
         .text = "start: task is required: start{task=\"...\", step=N, scout_skip=\"...\"}",
         .failed = true,
     };
-    if (args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
+    // The task and the name are checked before the field types, as the reference does.
+    if (!fields.object.contains("task")) return task_required;
+    const name: []const u8 = if (fields.object.get("name")) |field| switch (field) {
+        .string => |text| text,
+        else => "",
+    } else "";
+    if (!fields.object.contains("step") and std.mem.trim(u8, name, " \t\r\n").len == 0)
         return .{ .text = "start: name is required without step=. Think of a short name (2-5 " ++
             "words) that describes the task: " ++
             "start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}", .failed = true };
+    const args = std.json.parseFromValueLeaky(StartArgs, arena, fields, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| return bad_args(arena, .start, err);
+    const task = args.task orelse return task_required;
     if (args.step != 0)
         coordination.use_plan(args.plan) catch |err| return failed(arena, "start", err);
     const result = try coordination.forward(arena, .{ .start = .{
@@ -1985,13 +1997,23 @@ fn review(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!catalog_module.Result {
-    const args = parse_args(ReviewArgs, arena, args_json) catch |err|
+    const fields = parse_args(std.json.Value, arena, args_json) catch |err|
         return bad_args(arena, .review, err);
-    const verdict = std.meta.stringToEnum(Verdict, args.verdict) orelse return .{
+    if (fields != .object) return bad_args(arena, .review, error.UnexpectedToken);
+    // The verdict is checked before the field types, as the reference does.
+    const word: []const u8 = if (fields.object.get("verdict")) |field| switch (field) {
+        .string => |text| text,
+        else => "",
+    } else "";
+    const verdict = std.meta.stringToEnum(Verdict, word) orelse return .{
         .text = "review: verdict is \"approve\" or \"changes\": " ++
             "review{verdict=\"approve\", text=\"...\", step=N}",
         .failed = true,
     };
+    const args = std.json.parseFromValueLeaky(ReviewArgs, arena, fields, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| return bad_args(arena, .review, err);
     if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
     coordination.use_plan(args.plan) catch |err| return failed(arena, "review", err);
     if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
@@ -4182,6 +4204,20 @@ test "runner coordination: reference plan_create takes a string step" {
     try expect_coordination_refusal(.main,
         \\return select(2, pcall(plan_create, {title = "parity", steps = {"one"}}))
     , "1");
+}
+
+test "runner coordination: reference start checks the name before the task type" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(start, {task = {}}))
+    , "start: name is required without step=. Think of a short name (2-5 words) that " ++
+        "describes the task: start{task=\"...\", name=\"fix login timeout\", scout_skip=\"...\"}");
+}
+
+test "runner coordination: reference review checks the verdict before its type" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(review, {verdict = {}}))
+    , "review: verdict is \"approve\" or \"changes\": " ++
+        "review{verdict=\"approve\", text=\"...\", step=N}");
 }
 
 test "runner coordination: oracle refusal precedes start skills" {
