@@ -2323,6 +2323,16 @@ fn request_answer(
             if (next.progress) try native.history.append_text(.assistant, collect.text.items);
         },
         .batch => {
+            // The hook preserves call order and IDs. Only the mapped name and the final
+            // argument bytes can differ from the first call that opened the stream.
+            if (collect.early) {
+                const first = collect.calls[0];
+                if (!std.mem.eql(u8, first.name, CODEMODE_NAME) or collect.mismatch or
+                    !std.mem.eql(u8, first.args.?, collect.pushed.items))
+                {
+                    _ = collect.cut_stream();
+                }
+            }
             const blocks = mapped_blocks orelse try collect.blocks(arena);
             if (blocks.len > 0) {
                 try native.history.append(.{ .role = .assistant, .blocks = blocks });
@@ -2330,8 +2340,8 @@ fn request_answer(
             }
             if (collect.early) {
                 // The answer ends after its streamed run, not before its tool batch.
-                const args = if (collect.mismatch) "" else collect.calls[0].args.?;
-                _ = native.tools.settle_stream(arena, collect.stream_call(args), &native.stop, true);
+                const call_args = collect.stream_call(collect.calls[0].args.?);
+                _ = native.tools.settle_stream(arena, call_args, &native.stop, true);
             }
         },
     }

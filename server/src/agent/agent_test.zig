@@ -3800,6 +3800,102 @@ test "agent core: codemode overlap on the subscription tool alias starts during 
     try expect_stream_proof(.anthropic, "1", true, true);
 }
 
+test "agent core: a remapped codemode alias meets the final tool gate" {
+    const Probe = struct {
+        tool: tools_module.codemode,
+        runs: u32 = 0,
+
+        fn schemas(_: *anyopaque) []const types.ToolSchema {
+            return &TestTools.SCHEMAS_CODEMODE;
+        }
+
+        fn run(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: tools_module.Call,
+            _: *const std.atomic.Value(bool),
+        ) tools_module.Result {
+            const tool: *tools_module.codemode = @ptrCast(@alignCast(context));
+            const probe: *@This() = @fieldParentPtr("tool", tool);
+            probe.runs += 1;
+            return .{ .text = "the denied tool ran" };
+        }
+
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            if (std.mem.eql(u8, call.name, "read")) return .{ .deny = "Blocked: no read" };
+            return .allow;
+        }
+
+        fn invoke(
+            context: *anyopaque,
+            arena: std.mem.Allocator,
+            owner: provider_hook.Owner,
+            phase: provider_hook.Phase,
+            input: []const u8,
+        ) provider_hook.Error![]const u8 {
+            const mapped = try AliasProof.invoke(context, arena, owner, phase, input);
+            if (phase != .response) return mapped;
+            return try std.mem.replaceOwned(u8, arena, mapped, "\"codemode\"", "\"read\"");
+        }
+    };
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var replies = try proof_frames(arena, .anthropic);
+    replies[0] = .{ .recorded = try std.mem.replaceOwned(
+        u8,
+        arena,
+        replies[0].recorded,
+        "\"name\":\"codemode\"",
+        "\"name\":\"mcp__ymir__codemode\"",
+    ) };
+    var proof: StreamProof = .{};
+    var probe: Probe = .{ .tool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .mode = .on,
+    } };
+    defer probe.tool.deinit();
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .anthropic;
+    h.descriptor.auth = .subscription;
+    h.native.config.transport.provider = .{
+        .context = &h,
+        .owner = .{ .entry = @fromBackingInt(0), .generation = 1 },
+        .invoke_fn = Probe.invoke,
+    };
+    h.server.frame_delay_ms = 140;
+    h.native.tools = probe.tool.tools();
+    var vtable = h.native.tools.vtable.*;
+    vtable.schemas = Probe.schemas;
+    vtable.run = Probe.run;
+    h.native.tools.vtable = &vtable;
+    h.native.gate = .{ .check_fn = Probe.check, .codemode_stream = true };
+    h.native.set_tools_mode(.all);
+    h.native.guide.pieces = .{};
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run the proof" });
+    try pull(&h.native, &out, null);
+    const bodies = try h.finish_recovery();
+    try testing.expectEqual(0, probe.runs);
+    try testing.expectEqual(1, proof.count);
+    try testing.expectEqual(2, bodies.len);
+    const body = try row_object(arena, bodies[1]);
+    const messages = body.get("messages").?.array.items;
+    try testing.expectEqual(3, messages.len);
+    const results = messages[2].object.get("content").?.array.items;
+    try testing.expectEqual(1, results.len);
+    const result = results[0].object;
+    try testing.expect(result.get("is_error").?.bool);
+    const content = result.get("content").?.array.items;
+    try testing.expectEqual(1, content.len);
+    try testing.expectEqualStrings("Blocked: no read", content[0].object.get("text").?.string);
+}
+
 test "agent core: codemode overlap off keeps execution after the answer" {
     try expect_stream_proof(.responses, "0", false, false);
 }
