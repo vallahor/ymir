@@ -6,7 +6,6 @@
 const InstallTools = @This();
 
 const std = @import("std");
-const SandboxSwitch = @import("../harness/procs.zig").SandboxSwitch;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -25,10 +24,6 @@ gpa: Allocator,
 io: Io,
 clock: Clock,
 guard: guard_module.Guard,
-/// The session's sandbox profile; null: the user turned the sandbox off, and the compile
-/// runs as it is.
-profile: ?*const Profile,
-setting: ?SandboxSwitch = null,
 /// The environment of the processes.
 env: []const []const u8,
 /// The PATH the compilers are looked for in.
@@ -68,14 +63,8 @@ pub const NetRules = struct {
     decide: *const fn (context: *anyopaque, host: []const u8, port: u16) net.RuleDecision,
 };
 
-const COMPILER_VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
-
 pub fn network(tools: *InstallTools) installer.Network {
     return .{ .context = tools, .fetch = fetch };
-}
-
-pub fn compiler(tools: *InstallTools) installer.Compiler {
-    return .{ .context = tools, .vtable = &COMPILER_VTABLE };
 }
 
 /// The refusal line of a download from `url`; null: the session's network allows its host.
@@ -132,19 +121,18 @@ fn fetch(
     return check_output(arena, &output, "curl", FETCH_TOTAL_S, diagnostics);
 }
 
-fn found(context: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool {
-    const tools: *InstallTools = @ptrCast(@alignCast(context));
+pub fn found(tools: *InstallTools, arena: Allocator, program: []const u8) Allocator.Error!bool {
     return try lsp_config.find_program(arena, tools.io, tools.path_env, program) != null;
 }
 
-fn run(
-    context: *anyopaque,
+pub fn run(
+    tools: *InstallTools,
     arena: Allocator,
     argv: []const []const u8,
     writable: []const u8,
     diagnostics: ?*installer.ToolDiagnostics,
+    selected: ?*const Profile,
 ) installer.ToolCallError!void {
-    const tools: *InstallTools = @ptrCast(@alignCast(context));
     const cwd = Io.Dir.cwd();
     const build = try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER });
     cwd.createDirPath(tools.io, build) catch |err| return failed(
@@ -164,7 +152,6 @@ fn run(
             .{ writable, err },
         ), error.NotRun),
     };
-    const selected = SandboxSwitch.at_launch(tools.setting, tools.profile);
     const profile = if (selected) |base| try compile_profile(arena, base, real) else null;
     var missing: guard_module.Capabilities = .empty;
     var output = guard_module.run(tools.gpa, tools.io, tools.clock, &tools.guard, .{
@@ -332,7 +319,6 @@ test "syntax install tools: a download is one curl with the fetch limits, to an 
         .io = testing.io,
         .clock = undefined,
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .env = &.{},
         .path_env = "",
     };
@@ -376,7 +362,6 @@ test "syntax install tools: a net policy rule decides a download host before the
         .io = testing.io,
         .clock = undefined,
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .env = &.{},
         .path_env = "",
         .allowlist = &list,
@@ -475,21 +460,19 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
         .io = io,
         .clock = system.clock(),
         .guard = seatbelt,
-        .profile = &session,
         .env = &.{try arena.print("PATH={s}", .{path_env})},
         .path_env = path_env,
     };
-    const host_cc = tools.compiler();
-    try testing.expect(try host_cc.vtable.found(host_cc.context, arena, "zig"));
+    try testing.expect(try tools.found(arena, "zig"));
     const library = try std.fs.path.join(arena, &.{ writable, "grammar.dylib" });
-    try host_cc.vtable.run(host_cc.context, arena, &.{
+    try tools.run(arena, &.{
         "zig",
         "cc",
         "-shared",
         "-o",
         library,
         parser,
-    }, writable, null);
+    }, writable, null, &session);
     Io.Dir.cwd().access(io, library, .{}) catch return error.TestExpectedLibrary;
     // The caches went to the build folder, which is gone.
     try testing.expectError(
@@ -498,12 +481,12 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     );
     // An output outside the writable folder (the workspace) is refused.
     const outside = try std.fs.path.join(arena, &.{ work, "grammar.dylib" });
-    try testing.expectError(error.Failed, host_cc.vtable.run(
-        host_cc.context,
+    try testing.expectError(error.Failed, tools.run(
         arena,
         &.{ "zig", "cc", "-shared", "-o", outside, parser },
         writable,
         null,
+        &session,
     ));
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, outside, .{}));
 }

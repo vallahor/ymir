@@ -5238,7 +5238,7 @@ fn test_report_catalog(
         .env = env,
         .path_env = "/usr/bin:/bin",
         .guard = guard,
-        .profile = null,
+        .admission = .{ .base = null },
         .session = "s_c",
         .coordination = coordination,
         .stream_mode = .off,

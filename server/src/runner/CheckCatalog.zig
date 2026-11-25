@@ -18,6 +18,7 @@ pub const CHECK_BIT: u32 = 1 << 24;
 gpa: Allocator,
 inner: Catalog,
 tool: *Check,
+admission: *const Admission,
 tools: []const Tool,
 slots: [PENDING_MAX]Slot,
 
@@ -29,7 +30,14 @@ const Slot = struct {
 
 const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
-pub fn init(gpa: Allocator, inner: Catalog, tool: *Check) Allocator.Error!CheckCatalog {
+const Admission = @import("../harness/procs.zig").ChildAdmission;
+
+pub fn init(
+    gpa: Allocator,
+    inner: Catalog,
+    tool: *Check,
+    admission: *const Admission,
+) Allocator.Error!CheckCatalog {
     const inner_tools = inner.list();
     const tools = try gpa.alloc(Tool, inner_tools.len + 1);
     @memcpy(tools[0..inner_tools.len], inner_tools);
@@ -38,6 +46,7 @@ pub fn init(gpa: Allocator, inner: Catalog, tool: *Check) Allocator.Error!CheckC
         .gpa = gpa,
         .inner = inner,
         .tool = tool,
+        .admission = admission,
         .tools = tools,
         .slots = undefined,
     };
@@ -79,7 +88,13 @@ fn start(
         slot.result = if (stop.load(.acquire))
             .{ .text = "interrupted", .failed = true }
         else
-            try check_catalog.tool.call(slot.memory.allocator(), args_json, options.structured, stop);
+            try check_catalog.tool.call(
+                slot.memory.allocator(),
+                args_json,
+                options.structured,
+                stop,
+                check_catalog.admission,
+            );
         slot.used = true;
         return @fromBackingInt(CHECK_BIT | @as(u32, @intCast(index)));
     }

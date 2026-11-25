@@ -294,7 +294,8 @@ test "sandbox macos: derived own trees select a recovered hide" {
     const base = try Profile.build(arena, io, inputs);
     inputs.own = &.{f.home};
     const other = try Profile.build(arena, io, inputs);
-    const compile = try @import("../syntax/install_tools.zig").compile_profile(arena, &base, f.root);
+    const install = @import("../syntax/install_tools.zig");
+    const compile = try install.compile_profile(arena, &base, f.root);
     const child = @import("../runner/claude_settings.zig").sandbox_profile(other, &.{f.root});
     try testing.expectError(error.PathUnresolved, compile.for_launch(arena));
     try f.tmp.dir.deleteFile(io, "root/file");

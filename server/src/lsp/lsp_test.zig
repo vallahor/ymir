@@ -109,7 +109,6 @@ const Fixture = struct {
             .io = io,
             .clock = fixture.system.clock(),
             .guard = PLAIN,
-            .profile = null,
             .env = try arena.dupe([]const u8, &.{
                 "PATH=/usr/bin:/bin",
                 try arena.print("HOME={s}", .{base}),
@@ -120,6 +119,7 @@ const Fixture = struct {
             .io = io,
             .clock = fixture.system.clock(),
             .servers = &fixture.servers,
+            .admission = &.{ .base = null },
             .workspace = fixture.workspace,
             .path_env = "/usr/bin:/bin",
             .fallback = fixture.line_finder.finder(),
@@ -179,6 +179,7 @@ const Fixture = struct {
             .io = testing.io,
             .clock = fixture.system.clock(),
             .servers = &fixture.servers,
+            .admission = &.{ .base = null },
             .workspace = try std.fs.path.join(arena, &.{ base, folder }),
             .path_env = "/usr/bin:/bin",
             .fallback = fixture.line_finder.finder(),
@@ -1182,6 +1183,7 @@ test "lsp client: the timeouts and diagnostics waits of the doc, and no idle tim
         .io = testing.io,
         .clock = undefined,
         .servers = undefined,
+        .admission = &.{ .base = null },
         .workspace = "/",
         .path_env = "",
     };
@@ -1511,12 +1513,16 @@ fn run_check_script(fixture: *Fixture, script: []const u8) !codemode.Result {
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = PLAIN,
-        .profile = null,
         .gate = .none,
         .checks = &config,
         .lsp_tool = &lsp_tool,
     };
-    var check_catalog = try CheckCatalog.init(testing.allocator, lsp_catalog.catalog(), &check);
+    var check_catalog = try CheckCatalog.init(
+        testing.allocator,
+        lsp_catalog.catalog(),
+        &check,
+        &.{ .base = null },
+    );
     defer check_catalog.deinit();
     var stop: std.atomic.Value(bool) = .init(false);
     return codemode.run(

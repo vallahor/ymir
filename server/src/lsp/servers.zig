@@ -32,8 +32,6 @@ gpa: std.mem.Allocator,
 io: Io,
 clock: Clock,
 guard: Guard,
-profile: ?*const Profile,
-setting: ?Procs.SandboxSwitch,
 env: []const []const u8,
 accepted: Capabilities,
 self_exe: []const u8,
@@ -89,9 +87,6 @@ pub const Options = struct {
     io: Io,
     clock: Clock,
     guard: Guard,
-    /// The sandbox profile; null: the sandbox is off. Must outlive the thread.
-    profile: ?*const Profile,
-    setting: ?Procs.SandboxSwitch = null,
     /// The environment every server gets (the sandbox keeps the keys its profile allows).
     env: []const []const u8,
     /// The missing sandbox capabilities the user accepted.
@@ -106,6 +101,7 @@ const Slot = struct {
     /// Set by the caller of `launch`, valid while it waits.
     argv: []const []const u8 = &.{},
     cwd: []const u8 = "",
+    profile: ?*const Profile = null,
     // Shared under the mutex.
     end: ?End = null,
     failure: ?Failure = null,
@@ -123,8 +119,6 @@ pub fn start(servers: *Servers, options: Options) error{ SystemResources, OutOfM
         .io = options.io,
         .clock = options.clock,
         .guard = options.guard,
-        .profile = options.profile,
-        .setting = options.setting,
         .env = options.env,
         .accepted = options.accepted,
         .self_exe = options.self_exe,
@@ -174,7 +168,12 @@ fn unlock(servers: *Servers) void {
 
 /// Starts a server and waits for the start. `argv` and `cwd` need to live only during the
 /// call.
-pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Launched {
+pub fn launch(
+    servers: *Servers,
+    argv: []const []const u8,
+    cwd: []const u8,
+    profile: ?*const Profile,
+) Launched {
     if (IS_WINDOWS) return .{ .failure = .unsupported };
     assert(argv.len > 0);
     const stopped: Launched = .{ .failure = .{ .start = .{
@@ -187,7 +186,7 @@ pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Laun
         if (servers.quit) return stopped;
         for (&servers.slots, 0..) |*slot, index| {
             if (slot.phase != .free) continue;
-            slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd };
+            slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd, .profile = profile };
             servers.wake_locked();
             break :blk index;
         }
@@ -361,7 +360,7 @@ fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
     defer fd_module.close(pair[1]);
     var missing: Capabilities = .empty;
     const prepared = guard_module.prepare(arena, &servers.guard, .{
-        .profile = Procs.SandboxSwitch.at_launch(servers.setting, servers.profile),
+        .profile = slot.profile,
         .options = .{
             .argv = slot.argv,
             .env = servers.env,

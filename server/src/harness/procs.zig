@@ -691,13 +691,20 @@ pub const SandboxSwitch = struct {
     context: *anyopaque,
     on_fn: *const fn (context: *anyopaque) bool,
 
-    pub fn at_launch(setting: ?SandboxSwitch, base: ?*const Profile) ?*const Profile {
-        if (setting) |live| if (!live.on()) return null;
-        return base;
-    }
-
     pub fn on(switch_: SandboxSwitch) bool {
         return switch_.on_fn(switch_.context);
+    }
+};
+
+/// Session-owned admission for requests that can start a tool child.
+pub const ChildAdmission = struct {
+    base: ?*const Profile,
+    setting: ?SandboxSwitch = null,
+
+    pub fn select(owner: ChildAdmission) ?*const Profile {
+        // A request admitted OFF stays OFF even if the switch changes before spawn.
+        if (owner.setting) |live| if (!live.on()) return null;
+        return owner.base;
     }
 };
 

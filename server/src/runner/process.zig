@@ -897,8 +897,7 @@ pub fn run(
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .guard = session_tools.guard,
-        .profile = if (session_tools.profiles[0]) |*profile| profile else null,
-        .setting = session_tools.sandbox.procs_switch(),
+        .admission = session_tools.catalog_admission(),
         .net_mode = session_tools.net_mode,
         .allowlist = &session_tools.allowlist,
         .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
@@ -3367,6 +3366,13 @@ const SessionTools = struct {
 
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
     /// null when the switch is off.
+    fn catalog_admission(session_tools: *SessionTools) Procs.ChildAdmission {
+        return .{
+            .base = if (session_tools.profiles[0]) |*base| base else null,
+            .setting = session_tools.sandbox.procs_switch(),
+        };
+    }
+
     fn start_profile(session_tools: *SessionTools) ?Profile {
         return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
     }
@@ -4566,7 +4572,7 @@ test "runner process: settings write and clear switch the live roots file" {
         .env = &.{},
         .path_env = "",
         .guard = guard,
-        .profile = null,
+        .admission = .{ .base = null },
         .session = "s_1",
         .policy = &gate,
     });
@@ -5801,7 +5807,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
+        .admission = .{ .base = null },
         .session = "s_1",
     });
     defer session_catalog.deinit();
@@ -5978,7 +5984,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
+        .admission = .{ .base = null },
         .session = "yw_1",
     });
     defer session_catalog.deinit();
@@ -7086,7 +7092,7 @@ const CoordinationRig = struct {
             .env = &.{"PATH=/usr/bin:/bin"},
             .path_env = "/usr/bin:/bin",
             .guard = .{ .kind = .passthrough, .available = false },
-            .profile = null,
+            .admission = .{ .base = null },
             .session = rig.session_id,
             .coordination = &rig.coordination,
             .checks = checks,
@@ -8567,7 +8573,7 @@ fn run_policy_call(
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
+        .admission = .{ .base = null },
         .session = "s_1",
         .policy = &gate,
     });
@@ -8959,17 +8965,16 @@ test "sandbox tools retain an inaccessible deny when the switch is off for catal
         .env = &.{try arena.print("HOME={s}", .{home})},
         .path_env = "/usr/bin:/bin",
         .guard = tools.guard,
-        .profile = &tools.profiles[0].?,
-        .setting = tools.sandbox.procs_switch(),
+        .admission = tools.catalog_admission(),
         .session = "fixture",
         .checks = .{ .files = &.{try arena.print("{s}/checks.json", .{base})} },
     });
     defer catalog.deinit();
     const command = &.{"/usr/bin/true"};
-    const compiler = catalog.install.compiler();
+    const compiler = catalog.store.compiler;
     const stop: std.atomic.Value(bool) = .init(false);
     const args = "{\"path\":\"input\"}";
-    const started = catalog.servers.launch(command, root);
+    const started = catalog.client.launch_server(command, root);
     try testing.expect(started == .server);
     const end = catalog.servers.wait_end(started.server.id, .{ .duration = .{
         .raw = .fromSeconds(10),
@@ -8978,12 +8983,13 @@ test "sandbox tools retain an inaccessible deny when the switch is off for catal
     catalog.servers.free(started.server.id);
     try testing.expect(end.success());
     try compiler.vtable.run(compiler.context, arena, command, root, null);
-    const checked = try catalog.check.call(arena, args, false, &stop);
+    const checks = catalog.check_catalog.catalog();
+    const checked = try checks.wait(try checks.start("check", args, false, &stop), arena);
     try testing.expect(!checked.failed);
     try tmp.dir.access(io, "root/checked", .{});
 
     try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"sandbox\":\"on\"}" });
-    const refused = catalog.servers.launch(command, root);
+    const refused = catalog.client.launch_server(command, root);
     try testing.expect(refused == .failure and refused.failure == .start);
     try testing.expectEqual(.access_denied, refused.failure.start.reason);
     try testing.expectEqual(0, refused.failure.start.code);
@@ -8996,7 +9002,7 @@ test "sandbox tools retain an inaccessible deny when the switch is off for catal
         &diagnostic,
     ));
     try testing.expectEqualStrings("the compiler did not run: PathUnresolved", diagnostic.line);
-    const blocked = try catalog.check.call(arena, args, false, &stop);
+    const blocked = try checks.wait(try checks.start("check", args, false, &stop), arena);
     try testing.expect(blocked.failed);
     const failure = "the sandbox cannot start the checker";
     try testing.expect(std.mem.find(u8, blocked.text, failure) != null);
@@ -9950,7 +9956,7 @@ fn expect_model_request(
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = guard,
-        .profile = null,
+        .admission = .{ .base = null },
         .session = "s_request",
         .plugins = if (host) |*active| active else null,
     });
