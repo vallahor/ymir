@@ -443,7 +443,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
         "out of memory",
     );
     defer gpa.free(h.workers);
-    for (h.workers) |*entry| entry.* = .{};
+    workers.init_table(h.workers);
     h.worker_procs = gpa.alloc(workers.Proc, workers.PROCS_MAX) catch return fail(
         config.error_out,
         "out of memory",

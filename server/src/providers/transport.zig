@@ -583,13 +583,24 @@ pub fn call(
         const mapped = retained.mapped orelse first: {
             var buffer: [adapter.HEADERS_MAX]adapter.Header = undefined;
             const headers = try adapter.headers(arena, &buffer, &sent, &target, credential);
-            const first = try provider_hook.request(link, arena, .{
+            const first = provider_hook.request(link, arena, .{
                 .url = url,
                 .headers = headers,
                 .body = body,
                 .model = sent.model,
                 .credential = credential.secret,
-            });
+            }) catch |err| switch (err) {
+                // The provider API refuses it: fail at once, with no send and no retry.
+                error.RequestTooLarge => {
+                    var outcome: Outcome = .{};
+                    try fail(arena, sink, &outcome, .{
+                        .class = .permanent,
+                        .message = provider_hook.REQUEST_TOO_LARGE,
+                    }, .{ .class = .permanent }, wall_ms(io, options));
+                    return outcome;
+                },
+                else => |other| return other,
+            };
             retained.secret = credential.secret;
             retained.mapped = first;
             break :first first;

@@ -584,6 +584,8 @@ fn hint_search(
         if (field(args, "expand") != null or bool_of(args, "body")) continue;
         const pattern = text_of(args, "pattern");
         if (!literal(pattern)) continue;
+        // A structured result shows items, not the lines in the internal grep report.
+        if (call.structured) continue;
         const hits = hits_of(call.text) orelse continue;
         if (hits.hits > HITS_MAX or (hits.files < 2 and hits.hits < SEARCH_HITS_MIN) or
             query_count == FILES_MAX) continue;
@@ -1565,6 +1567,59 @@ test "guide: Search fires once for a literal grep with hits to read and no read"
     try testing.expectEqual(@as(u8, 1), guide.fired.get(.search));
 }
 
+test "guide: Search uses summary thresholds and skips a batch that reads code" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ctx: Context = .{ .io = testing.io };
+    const grep: Call = .{
+        .name = "grep",
+        .args = "{\"pattern\":\"retry\",\"path\":\"src\"}",
+        .text = "summary: 5 occurrences of retry in 3 files\n",
+    };
+    var other = grep;
+    other.args = "{\"pattern\":\"send_all\",\"path\":\"src/net\"}";
+    other.text = "summary: 3 occurrences of send_all in 1 file\n";
+    const two = try guide.hint_search(a, ctx, &.{ grep, other }, false);
+    try testing.expect(std.mem.startsWith(u8, two, "Hits in 4 files"));
+    try testing.expect(std.mem.endsWith(u8, two, "from=\"h2\"}},view=\"full\"})"));
+    for ([_][]const u8{ "read", "scout", "lsp" }) |name| {
+        const reads = [_]Call{ grep, .{ .name = name } };
+        try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &reads, false));
+    }
+    for ([_][]const u8{ "2 occurrences in 1 file", "41 occurrences in 9 files" }) |summary| {
+        other.text = try a.print("summary: {s}\n", .{summary});
+        try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{other}, false));
+    }
+    other = grep;
+    other.args = "{\"pattern\":\"retry\",\"expand\":\"definition\"}";
+    try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{other}, false));
+    try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{grep}, true));
+    try guide.track(ctx, .{ .name = "scout" });
+    try testing.expectEqualStrings("", try guide.hint_search(a, ctx, &.{grep}, false));
+}
+
+test "guide: a nested structured grep leaves the phase line in place" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const grep: Call = .{
+        .name = "grep",
+        .args = "{\"pattern\":\"func\",\"path\":\"src\"}",
+        .text = "summary: 3 occurrences of func in 2 files\n",
+        .structured = true,
+    };
+    const script: Call = .{ .name = "codemode", .args = "{}", .nested = &.{grep} };
+    const line = try guide.turn(arena.allocator(), .{ .io = testing.io }, &.{script}, false);
+    try testing.expectEqualStrings(PREFIX ++ "No change yet. Next: the remaining reads in one " ++
+        "call. Edit when you can name the place, the existing code it reuses and the done " ++
+        "check; for a question, answer from what you read.", line);
+    try testing.expectEqual(0, guide.fired.get(.search));
+}
+
 test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
@@ -2102,6 +2157,30 @@ test "guide: a file a shell command changed is a change; the same tree again is 
     try test_git(io, cwd, &.{ "commit", "-q", "-m", "b" });
     _ = try guide.turn(arena.allocator(), context, &make, false);
     try testing.expectEqual(phase_module.Phase.checked, guide.phase.phase);
+}
+
+test "guide: an external save after the first script baseline appears in this result" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    test_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try test_git(io, cwd, &.{ "add", "-A" });
+    try test_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    try guide.begin(io, cwd);
+    const script = [_]Call{.{ .name = "bash", .args = "{\"command\":\"make\"}" }};
+    // The editor saves after the first script ends and before the guide publishes its result.
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "out" });
+    const after: Context = .{ .io = io, .cwd = cwd };
+    const first = try guide.turn(arena.allocator(), after, &script, false);
+    try testing.expect(std.mem.startsWith(u8, first, PREFIX ++
+        "Changed since the last verification: files a command changed. Next,"));
+    try testing.expectEqual(try tree_print.of(testing.allocator, io, cwd, .{}), guide.print.?);
 }
 
 test "guide: a failed check that stopped a kept run keeps the line's head; the resume line gets C1" {

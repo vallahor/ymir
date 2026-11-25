@@ -254,6 +254,36 @@ pub const TrustSink = struct {
     }
 };
 
+/// Where the runner reads the session's parts outside it again (reload_settings{}): the
+/// skills at once, the MCP servers when it calls `mcp` at the start of the next turn. `none`
+/// reloads neither.
+pub const ReloadSink = struct {
+    context: ?*anyopaque = null,
+    skills_fn: ?*const fn (
+        context: ?*anyopaque,
+        work: []const u8,
+    ) error{OutOfMemory}!SkillCounts = null,
+    mcp_fn: ?*const fn (context: ?*anyopaque) error{OutOfMemory}!void = null,
+
+    pub const none: ReloadSink = .{};
+
+    /// The count of skills before and after a reload.
+    pub const SkillCounts = struct { before: u32, after: u32 };
+
+    /// Finds the skills of `work` (empty: none of the tree) and of the home again; the agent
+    /// sees the new list from its next request.
+    pub fn skills(sink: ReloadSink, work: []const u8) error{OutOfMemory}!SkillCounts {
+        const skills_fn = sink.skills_fn orelse return .{ .before = 0, .after = 0 };
+        return skills_fn(sink.context, work);
+    }
+
+    /// Stops the MCP servers and starts the trusted and enabled ones again; the agent is idle.
+    pub fn mcp(sink: ReloadSink) error{OutOfMemory}!void {
+        const mcp_fn = sink.mcp_fn orelse return;
+        return mcp_fn(sink.context);
+    }
+};
+
 /// Where the runner moves a claude-code session to ymir's agent: before the session's first
 /// turn, when the user picks a Claude subscription model. `none`: the session cannot move (a
 /// worker run or an oracle).
@@ -435,6 +465,9 @@ pub const ApprovalKey = struct {
     nonce: ApprovalNonce = .none,
 };
 
+/// The most bytes of the user's note on a deny that the model gets.
+pub const NOTE_BYTES_MAX = 4096;
+
 /// The policy's answer to a tool call. The texts are valid until the next check.
 pub const GateResult = union(enum) {
     allow,
@@ -566,6 +599,10 @@ pub const Agent = struct {
         next: *const fn (context: *anyopaque) ?Output,
         /// The user's answer to the open approval of `call_id`. The turn goes on.
         answer: *const fn (context: *anyopaque, key: ApprovalKey, allow: bool) void,
+        /// The user's deny of the open approval with a note for the model (1 to
+        /// NOTE_BYTES_MAX bytes). Null: the agent shows no note, and `deny` answers no.
+        deny_note: ?*const fn (context: *anyopaque, key: ApprovalKey, note: []const u8) void =
+            null,
         /// The model, the window and the token counts so far.
         stats: *const fn (context: *anyopaque) Stats,
         /// The model of the next turn: the `model` setting in force as `provider/id`, empty
@@ -632,6 +669,15 @@ pub const Agent = struct {
 
     pub fn answer(agent: Agent, key: ApprovalKey, allow: bool) void {
         agent.vtable.answer(agent.context, key, allow);
+    }
+
+    /// The user's deny of the open approval, with the note for the model (empty: none).
+    pub fn deny(agent: Agent, key: ApprovalKey, note: []const u8) void {
+        assert(note.len <= NOTE_BYTES_MAX);
+        if (note.len > 0) {
+            if (agent.vtable.deny_note) |deny_note| return deny_note(agent.context, key, note);
+        }
+        agent.vtable.answer(agent.context, key, false);
     }
 
     pub fn compact(agent: Agent, arena: std.mem.Allocator) error{OutOfMemory}!Compact {
@@ -772,6 +818,7 @@ pub const FakeAgent = struct {
         .abort = abort,
         .next = next,
         .answer = answer,
+        .deny_note = deny_note,
         .stats = stats,
         .select_model = select_model,
         .capture = capture,
@@ -855,6 +902,15 @@ pub const FakeAgent = struct {
             fake.set_text(REFUSED_PREFIX, USER_DENIED) catch return fake.fail_answer();
         }
         fake.state = .start;
+    }
+
+    /// A deny with a note: the refusal ends with the note.
+    fn deny_note(context: *anyopaque, key: ApprovalKey, note: []const u8) void {
+        const fake = from(context);
+        answer(context, key, false);
+        if (fake.state != .start) return;
+        fake.reply.appendSlice(fake.gpa, ": ") catch return fake.fail_answer();
+        fake.reply.appendSlice(fake.gpa, note) catch return fake.fail_answer();
     }
 
     fn fail_answer(fake: *FakeAgent) void {

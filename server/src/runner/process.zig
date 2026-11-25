@@ -31,6 +31,7 @@ const safe_root = @import("safe_root");
 const sqlite = @import("../store/sqlite.zig");
 const MessageLog = @import("message_log.zig");
 const SkillSession = @import("skill_session.zig");
+const ReloadSlot = @import("reload_slot.zig").Slot;
 const skill_catalog = @import("skills.zig");
 const policy_section = @import("../policy/section.zig");
 const session = @import("../session/session.zig");
@@ -692,7 +693,10 @@ pub fn run(
     // outlives the agent (its defer runs after the one of `models`).
     const shell_env = try env_of(arena, init.environ_map);
     var sandbox_guard = guard_module.detect(gpa, io, .native());
-    try guard_module.add_ps(&sandbox_guard, arena, gpa, io, folders.home);
+    // This runner owns the stable task state. Join after the last tool releases its guard.
+    var ps_copy = try guard_module.PsCopy.init(&sandbox_guard, arena, gpa, io, folders.home);
+    try ps_copy.start(&sandbox_guard);
+    defer ps_copy.deinit();
     // The known secret values, masked in each tool result of both agents and in each spill
     // file; built again before each batch. They outlive the tools and the agents.
     var secrets: SecretSources = .{
@@ -743,26 +747,22 @@ pub fn run(
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
     // their tools (the defer of `models` runs first).
     var mcp_stop: std.atomic.Value(bool) = .init(false);
-    const mcp_servers = start_mcp(gpa, io, system_clock.clock(), arena, .{
-        .layout = &layout,
-        .os = os,
-        .root = root,
-        .environ = shell_env,
-        .session_tools = &session_tools,
-    }, &mcp_stop) catch |err| no_mcp: {
-        std.log.warn("mcp: no MCP server starts: {t}", .{err});
-        break :no_mcp null;
+    var mcp_live: McpLive = .{
+        .gpa = gpa,
+        .io = io,
+        .clock = system_clock.clock(),
+        .inputs = .{
+            .layout = &layout,
+            .os = os,
+            .root = root,
+            .environ = shell_env,
+            .session_tools = &session_tools,
+        },
+        .stop = &mcp_stop,
+        .memory = .init(gpa),
     };
-    defer if (mcp_servers) |servers| {
-        servers.deinit();
-        gpa.destroy(servers);
-    };
-    var mcp_set: mcp.tools.Set = try .build(
-        arena,
-        session_tools.tools(),
-        if (mcp_servers) |servers| try servers.listed(arena) else &.{},
-    );
-    for (mcp_set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
+    defer mcp_live.deinit();
+    try mcp_live.open();
     // The plugins the user trusted and enabled for this root. They outlive the catalog and
     // the runner, which call them.
     const built_in = try arena.alloc([]const u8, descriptor_module.BUILT_IN.len);
@@ -873,6 +873,11 @@ pub fn run(
     );
     var skills: SkillSession = .init(gpa, io, installed_skills);
     defer skills.deinit();
+    // The agent's reload_settings{} call: the runner's loop runs it.
+    var reload_slot: ReloadSlot = .init(gpa, io);
+    defer reload_slot.deinit();
+    // The plugin swap and the MCP swap take turns with the catalogs' lists.
+    mcp_live.host = &plugins;
     if (coordinated) {
         coordination.coordinator.skills = &skills;
         try coordination.coordinator.workers_routes(
@@ -888,7 +893,7 @@ pub fn run(
         .io = io,
         .clock = system_clock.clock(),
         .harness = &session_tools.harness,
-        .mcp_set = &mcp_set,
+        .mcp_set = &mcp_live.set,
         .gate = gate.agent_gate(),
         // A worker's source and scout recalls describe its checkout, not the project root.
         .root = roots.workspace,
@@ -904,6 +909,7 @@ pub fn run(
         .plugins = &plugins,
         .coordination = if (coordinated) &coordination else null,
         .skills = &skills,
+        .reload = &reload_slot,
         .stream_mode = try settings_layers.codemode_stream(
             arena,
             &loaded.stack,
@@ -1211,6 +1217,15 @@ pub fn run(
         .sandbox = &session_tools.sandbox,
         .claude = &claude_agent,
     };
+    var reload_feed: ReloadFeed = .{
+        .io = io,
+        .home = folders.home,
+        .skills = &skills,
+        .models = &models,
+        .mcp = &mcp_live,
+        .memory = .init(gpa),
+    };
+    defer reload_feed.memory.deinit();
     var account_usage: AccountUsage = .{
         .gpa = gpa,
         .clock = system_clock.clock(),
@@ -1233,6 +1248,7 @@ pub fn run(
         .grants = gate.grant_sink(),
         .policy = policy_feed.sink(),
         .trust = trust_feed.sink(),
+        .reload = reload_feed.sink(),
         .db_path = session_db,
         .worker = worker_run != null,
         .plugins = &plugins,
@@ -1330,6 +1346,7 @@ pub fn run(
         _ = try skills.flush(arena, log, system_clock.clock().wall_ms());
     }
     runner.skills = &skills;
+    runner.reload_slot = &reload_slot;
     if (coordinated) runner.coordinator = &coordination.coordinator;
     models.set_log(log);
     runner.keys = &keys;
@@ -1386,6 +1403,7 @@ pub fn run(
     try input.start(gpa);
     models.set_wake(.{ .context = &loop, .function = wake_loop });
     question_card.wake = .{ .context = &loop, .function = wake_loop };
+    reload_slot.wake = .{ .context = &loop, .function = wake_loop };
     runner.ask_card = &question_card;
     runner.find_wake = .{ .context = &loop, .function = wake_loop };
     // Before the loop goes: a find or a grammar job's thread posts to it at its end.
@@ -1429,6 +1447,7 @@ pub fn run(
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
+        try runner.reload_poll();
         try runner.find_poll();
         try runner.grammar_poll();
         runner.oracle_check() catch |err| switch (err) {
@@ -1489,6 +1508,7 @@ fn worker_turn(
             error.OutOfMemory, error.WriteFailed => return err,
             else => {},
         };
+        try runner.reload_poll();
         try send_calls(runner, &sent, out);
         if (drift) |lines| try lines.send(runner.io, out);
         if (runner.busy()) try tool_snapshot.send(runner, out);
@@ -3008,6 +3028,127 @@ const Models = struct {
     /// The setting or `YMIR_MODEL` of the last `select`, also when no agent can run it.
     fn vt_selected(context: *anyopaque) []const u8 {
         return from(context).selected.items;
+    }
+};
+
+/// The session's MCP servers and their tool set. reload_settings{} starts the servers again
+/// at the next turn's start (`restart`): the set keeps its place, and its new generation tells
+/// the catalogs to list its tools again.
+const McpLive = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    clock: Clock,
+    inputs: McpInputs,
+    stop: *const std.atomic.Value(bool),
+    /// The plugins host: the catalogs list the tools under its mutex, so the set changes
+    /// under it too. Null: no lock (before the host opens).
+    host: ?*plugin.Host = null,
+    servers: ?*mcp.Servers = null,
+    set: mcp.tools.Set = .{ .inner = .none, .schemas = &.{}, .entries = &.{}, .refused = &.{} },
+    /// Holds `set` and the configs of `servers`.
+    memory: std.heap.ArenaAllocator,
+
+    fn open(live: *McpLive) error{OutOfMemory}!void {
+        std.debug.assert(live.servers == null);
+        live.servers = live.start(live.memory.allocator());
+        live.set = try live.build(live.memory.allocator(), live.servers);
+    }
+
+    fn deinit(live: *McpLive) void {
+        live.close();
+        live.memory.deinit();
+        live.* = undefined;
+    }
+
+    fn close(live: *McpLive) void {
+        const servers = live.servers orelse return;
+        servers.deinit();
+        live.gpa.destroy(servers);
+        live.servers = null;
+    }
+
+    /// The trusted and enabled servers now; null: none, or they did not start (logged).
+    fn start(live: *McpLive, arena: std.mem.Allocator) ?*mcp.Servers {
+        return start_mcp(live.gpa, live.io, live.clock, arena, live.inputs, live.stop) catch |err|
+            {
+                std.log.warn("mcp: no MCP server starts: {t}", .{err});
+                return null;
+            };
+    }
+
+    fn build(
+        live: *McpLive,
+        arena: std.mem.Allocator,
+        servers: ?*mcp.Servers,
+    ) error{OutOfMemory}!mcp.tools.Set {
+        const listed = if (servers) |running| try running.listed(arena) else &.{};
+        const set: mcp.tools.Set = try .build(arena, live.inputs.session_tools.tools(), listed);
+        for (set.refused) |line| std.log.warn("mcp: a tool is left out: {s}", .{line});
+        return set;
+    }
+
+    /// Stops the servers and starts the trusted and enabled ones again. The agent is idle: no
+    /// call holds a server or the old set.
+    fn restart(live: *McpLive) error{OutOfMemory}!void {
+        live.close();
+        var memory: std.heap.ArenaAllocator = .init(live.gpa);
+        errdefer memory.deinit();
+        const servers = live.start(memory.allocator());
+        errdefer if (servers) |running| {
+            running.deinit();
+            live.gpa.destroy(running);
+        };
+        var set = try live.build(memory.allocator(), servers);
+        set.generation = live.set.generation +% 1;
+        errdefer comptime unreachable;
+        if (live.host) |host| host.mutex.lockUncancelable(host.io);
+        live.set = set;
+        if (live.host) |host| host.mutex.unlock(host.io);
+        live.servers = servers;
+        live.memory.deinit();
+        live.memory = memory;
+    }
+};
+
+/// reload_settings{} outside the runner: the skills and their prompt part at once, the MCP
+/// servers when the runner asks at the next turn's start.
+const ReloadFeed = struct {
+    io: std.Io,
+    home: []const u8,
+    skills: *SkillSession,
+    models: *Models,
+    mcp: *McpLive,
+    /// Holds each skill list and its prompt part: the agent may still read an older one, so
+    /// none is freed before the session ends. A reload is rare: the user or the agent asks.
+    memory: std.heap.ArenaAllocator,
+
+    fn sink(feed: *ReloadFeed) agent_module.ReloadSink {
+        return .{ .context = feed, .skills_fn = skills_again, .mcp_fn = mcp_again };
+    }
+
+    fn skills_again(
+        context: ?*anyopaque,
+        work: []const u8,
+    ) error{OutOfMemory}!agent_module.ReloadSink.SkillCounts {
+        const feed: *ReloadFeed = @ptrCast(@alignCast(context.?));
+        const arena = feed.memory.allocator();
+        const before = feed.skills.entries.len;
+        const entries = skill_catalog.discover(arena, feed.io, work, feed.home) catch |err|
+            switch (err) {
+                error.OutOfMemory, error.CatalogFull => return error.OutOfMemory,
+            };
+        const catalog = try skill_catalog.prompt(arena, entries);
+        errdefer comptime unreachable;
+        feed.skills.set_entries(entries);
+        var parts = feed.models.base.parts;
+        parts.skills = catalog;
+        feed.models.set_parts(parts);
+        return .{ .before = @intCast(before), .after = @intCast(entries.len) };
+    }
+
+    fn mcp_again(context: ?*anyopaque) error{OutOfMemory}!void {
+        const feed: *ReloadFeed = @ptrCast(@alignCast(context.?));
+        return feed.mcp.restart();
     }
 };
 
@@ -8346,9 +8487,9 @@ test "runner process: a worker records a plan decision, reads prior answers and 
             "source_day=today project=current-cwd session=\"s_0\" key=\"db\" " ++
             "question_bytes=15 answer_bytes=6\nQ: \"Which database?\"\nA: \"SQLite\"\n" ++
             "|Original unavailable, wrong project, changed identity, or invalid UTF-8 byte " ++
-            "offset.|ask_user: no questions|ask_user: the questions could not be read (each " ++
-            "needs question and options or a kind)|ask_user: this run has no user card; a " ++
-            "worker asks its parent: msg{{call=true, text=...}}",
+            "offset.|ask_user: no questions|ask_user: this run has no user card; a worker " ++
+            "asks its parent: msg{{call=true, text=...}}|ask_user: this run has no user card; " ++
+            "a worker asks its parent: msg{{call=true, text=...}}",
         .{today},
     );
     try testing.expectEqualStrings(

@@ -755,8 +755,10 @@ fn invoke_provider(
         },
     };
     const name = try arena.print("provider.{s}.{s}", .{ provider.id, operation });
-    const outcome = try host.active[active].as_plugin().invoke(arena, name, input);
-    if (outcome.is_error or outcome.text.len > Plugin.PAYLOAD_BYTES_MAX)
+    const payload = provider_hook.payload_of(phase);
+    const plugin = host.active[active].as_plugin();
+    const outcome = try plugin.invoke_payload(arena, name, input, payload);
+    if (outcome.is_error or outcome.text.len > payload.bytes_max())
         return error.ProviderHookRefused;
     return outcome.text;
 }
@@ -1820,6 +1822,163 @@ test "plugin host: a tool reports the native call result and never reads an inva
     const valid = try host.call_tool(arena, "plugin__demo__result", "6", .{});
     try testing.expect(!valid.is_error);
     try testing.expectEqualStrings("{}", valid.text);
+}
+
+/// A native request hook: the body it returns is the built body with one more field, padded
+/// with spaces to `pad_to` bytes.
+const ProviderTest = struct {
+    const Native = @import("native_plugin.zig");
+    const MARK = "{\"mapped\":true,";
+    var pad_to: usize = 0;
+
+    const api: Native.Api = .{
+        .struct_size = @sizeOf(Native.Api),
+        .abi_major = Native.ABI_MAJOR,
+        .abi_minor = Native.ABI_MINOR,
+        .contract_major = Native.CONTRACT_MAJOR,
+        .create = NativeTest.create,
+        .invoke = invoke,
+        .destroy = NativeTest.destroy,
+    };
+
+    fn entry(_: u32, _: u32) callconv(.c) ?*const Native.Api {
+        return &api;
+    }
+
+    fn invoke(
+        _: ?*anyopaque,
+        _: Native.String,
+        input: Native.String,
+        _: Native.String,
+        emit: @import("ymir_plugin_h").ymir_plugin_emit,
+        receiver: ?*anyopaque,
+    ) callconv(.c) i32 {
+        const gpa = testing.allocator;
+        const Built = struct { url: []const u8, body: []const u8 };
+        const parsed = std.json.parseFromSlice(Built, gpa, input.data[0..@intCast(input.len)], .{
+            .ignore_unknown_fields = true,
+        }) catch return 1;
+        defer parsed.deinit();
+        const rest = parsed.value.body[1..];
+        const body = gpa.alloc(u8, @max(pad_to, MARK.len + rest.len)) catch return 1;
+        defer gpa.free(body);
+        @memcpy(body[0..MARK.len], MARK);
+        @memcpy(body[MARK.len..][0..rest.len], rest);
+        @memset(body[MARK.len + rest.len ..], ' ');
+        const Header = struct { name: []const u8, value: []const u8 };
+        const output = std.json.Stringify.valueAlloc(gpa, .{
+            .url = parsed.value.url,
+            .headers = &[_]Header{},
+            .body = body,
+        }, .{}) catch return 1;
+        defer gpa.free(output);
+        emit.?(receiver, 0, .{ .data = output.ptr, .len = output.len });
+        return 0;
+    }
+};
+
+test "plugin host: a native request hook maps a body over 1 MiB and refuses one over 32 MiB" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    {
+        const packages = try host.gpa.alloc(Package, 1);
+        errdefer host.gpa.free(packages);
+        var native: ProviderTest.Native = undefined;
+        try native.start(host.gpa, ProviderTest.entry, "{}", null);
+        packages[0] = .{
+            .arena = .init(host.gpa),
+            .manifest = .{
+                .id = "demo",
+                .version = "1",
+                .runtime = .native,
+                .entry = "unused",
+                .roles = .server,
+            },
+            .runtime = .{ .native = native },
+        };
+        host.active = packages;
+    }
+    try host.registry.publish(arena, &.{.{
+        .plugin = "demo",
+        .descriptors = &.{.{ .provider = .{
+            .id = "big",
+            .wire = .anthropic,
+            .base = "http://x",
+            .hook = .response,
+        } }},
+    }}, null);
+    const link = host.provider_link(0);
+    const limit = Plugin.REQUEST_BODY_BYTES_MAX;
+    var built: @import("custom_wire.zig").Built = .{
+        .url = "https://x/v1/messages",
+        .headers = &.{},
+        .body = "{}",
+        .model = "m",
+        .credential = "k",
+    };
+    // 3 MiB, 12 MiB and a body that the plugin grows to the limit itself pass.
+    for ([_]u32{ 3 << 20, 12 << 20, limit - (ProviderTest.MARK.len - 1) }) |size| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const body = try memory.allocator().alloc(u8, size);
+        @memset(body, 'a');
+        body[0] = '{';
+        built.body = body;
+        const mapped = try provider_hook.request(link, memory.allocator(), built);
+        if (size > 12 << 20) try testing.expectEqual(limit, mapped.body.len);
+        try testing.expectEqual(size - 1 + ProviderTest.MARK.len, mapped.body.len);
+        try testing.expect(std.mem.startsWith(u8, mapped.body, ProviderTest.MARK));
+        try testing.expect(std.mem.eql(u8, body[1..], mapped.body[ProviderTest.MARK.len..]));
+    }
+    // A built body over the limit does not reach the plugin.
+    const over = try arena.alloc(u8, limit + 1);
+    @memset(over, 'a');
+    over[0] = '{';
+    built.body = over;
+    try testing.expectError(error.RequestTooLarge, provider_hook.request(link, arena, built));
+    // A body over the limit from the plugin is refused too.
+    built.body = "{}";
+    ProviderTest.pad_to = limit + 1;
+    defer ProviderTest.pad_to = 0;
+    try testing.expectError(error.RequestTooLarge, provider_hook.request(link, arena, built));
+}
+
+test "plugin host: a response hook gets an answer over 1 MiB" {
+    const Fake = struct {
+        input_bytes: usize = 0,
+
+        fn invoke(
+            context: *anyopaque,
+            _: Allocator,
+            _: provider_hook.Owner,
+            phase: provider_hook.Phase,
+            input: []const u8,
+        ) provider_hook.Error![]const u8 {
+            const fake: *@This() = @ptrCast(@alignCast(context));
+            if (phase != .response) return error.ProviderHookRefused;
+            fake.input_bytes = input.len;
+            return "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}]}";
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try arena.alloc(u8, 2 << 20);
+    @memset(text, 'a');
+    var blocks = [_]@import("../providers/types.zig").Block{.{ .text = text }};
+    var fake: Fake = .{};
+    const link: provider_hook.Link = .{
+        .context = &fake,
+        .owner = .{ .entry = @fromBackingInt(0), .generation = 0 },
+        .invoke_fn = Fake.invoke,
+    };
+    try provider_hook.response(link, arena, &blocks, &.{});
+    try testing.expect(fake.input_bytes > text.len);
 }
 
 test "plugin host: inspect lists the consent and makes no consent store" {
