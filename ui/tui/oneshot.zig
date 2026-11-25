@@ -706,12 +706,12 @@ fn close_created(client: *const Client, arena: Allocator, session: []const u8) v
     closer.deadline = deadline;
     var done: std.Io.Event = .unset;
     // A connect can block (a full listen queue): the close runs as its own task, and the
-    // deadline cancels it.
+    // deadline cancels it. With no task the close is skipped: it is best effort, and a call
+    // here could block with no deadline.
     var task = io.concurrent(
         close_on,
         .{ &closer, arena, client.socket_path(), session, &done },
-    ) catch
-        return close_on(&closer, arena, client.socket_path(), session, &done);
+    ) catch return;
     done.waitTimeout(io, deadline) catch |err| switch (err) {
         error.Timeout, error.Canceled => {},
     };
