@@ -342,7 +342,21 @@ pub fn search_excludes(
         if (rule.kind != .file_read) continue;
         const end = rule.glob_start + rule.glob_count;
         for (policy.globs[rule.glob_start..end]) |glob| {
-            const head = std.mem.trimEnd(u8, glob.text[0..glob.head], "/");
+            const head = std.mem.trimEnd(u8, glob.text[0..glob.head], "/"); // A candidate glob cannot prevent rg from loading an ignore file.
+            if (rule.decision != .allow) {
+                const leaf = std.fs.path.basename(glob.text);
+                for ([_][]const u8{ ".ignore", ".gitignore", ".rgignore", ".git/info/exclude" }) |control| {
+                    if (!rules_module.glob_match(leaf, std.fs.path.basename(control))) continue;
+                    if (head.len == 0 or secrets_module.inside(head, root) or
+                        secrets_module.inside(root, head)) return null;
+                    // An ignore file above a nested search root also controls traversal.
+                    var parent = std.fs.path.dirname(root);
+                    while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+                        if (glob.match(try std.fs.path.join(arena, &.{ dir, control })))
+                            return null;
+                    }
+                }
+            }
             if (head.len != 0 and !secrets_module.inside(root, head) and
                 !secrets_module.inside(head, root)) continue;
             switch (rule.decision) {

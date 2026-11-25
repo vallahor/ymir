@@ -4549,6 +4549,41 @@ test "harness files: a floor-only directory grep tries fff then launches rg once
     try testing.expect(searcher.fff_state == .absent);
 }
 
+test "harness files: grep admits ignore inputs before applying them" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.context.root;
+    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{
+        \\{"rules":[{"deny":"file.read @workspace/src/.ignore"}]}
+    }, .{ .project = root, .workspace = root });
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    fixture.context.policy_gate = &gate;
+    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
+    try fixture.put("src/.ignore", "hit.txt\n");
+    try fixture.put("src/hit.txt", "123\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, root);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .rg,
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (searcher.rg == null) return error.SkipZigTest;
+    const args = Args.parse(arena,
+        \\{"path":"src","pattern":"123","expand":"none"}
+    );
+    const search: Search = .{ .searcher = &searcher, .stop = .{ .io = testing.io } };
+    const with = try grep(arena, &fixture.context, args, false, search);
+    try testing.expectEqualStrings("src/hit.txt:1:123\n", with.text);
+    try fixture.tmp.dir.deleteFile(testing.io, "src/.ignore");
+    const without = try grep(arena, &fixture.context, args, false, search);
+    try testing.expectEqualStrings(without.text, with.text);
+}
+
 test "harness files: a refused rg hit changes no count" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
