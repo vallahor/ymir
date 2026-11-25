@@ -594,8 +594,9 @@ pub fn run(
         try paths.run_file(arena, os, root, .session, session_id);
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
     // Read before Git resolves the tree, as at a trust (`TrustFeed.trusted`).
-    const launch_mark = try tree_mark(arena, io, launch);
+    const launch_read = try tree_mark(arena, io, launch);
     const launch_root = try launch_tree(arena, io, launch);
+    const launch_mark = mark_at_root(launch_read, launch_root);
     const decided = try session_trust(arena, io, &layout, init.environ_map, folders.home, .{
         .worker = worker_run != null,
         .root = root,
@@ -2278,9 +2279,10 @@ const TrustFeed = struct {
         // The store recorded one tree: the project's and the launch folder's must both be
         // trusted before the files of either reach the agent. Both trees are resolved again:
         // the launch folder can be another tree than at the start. The mark is read before Git
-        // resolves the tree: a change between the two reads shows at the next request.
-        const mark = try tree_mark(feed.arena, feed.io, feed.launch);
+        // resolves the tree, and it counts only when it names the root that Git resolved.
+        const mark_read = try tree_mark(feed.arena, feed.io, feed.launch);
         const launch_root = try launch_tree(feed.arena, feed.io, feed.launch);
+        const mark = mark_at_root(mark_read, launch_root);
         const answer = try saved_trust(
             feed.arena,
             feed.io,
@@ -2350,7 +2352,7 @@ const PartsFeed = struct {
     launch: []const u8,
     /// The working-tree root of `launch` (`launch` when it did not resolve).
     launch_root: []const u8,
-    /// The mark of `launch_root` at the start; null: it did not read.
+    /// The mark of `launch_root` at the start; null: it did not read or named another tree.
     start_mark: ?TreeMark,
     home: []const u8,
     /// The trust when the session started.
@@ -2359,8 +2361,8 @@ const PartsFeed = struct {
     trusted: std.atomic.Value(bool) = .init(false),
     /// The launch folder's tree that the trust admitted: written before `trusted`.
     admitted_root: []const u8 = "",
-    /// The mark of `admitted_root` at the trust; null: it did not read. Written before
-    /// `trusted`.
+    /// The mark of `admitted_root` at the trust; null: it did not read or named another tree.
+    /// Written before `trusted`.
     admitted_mark: ?TreeMark = null,
     /// A request did not read the launch tree's mark: no later request loads the tree's files
     /// until the next trust, so each request gives the same prompt.
@@ -4020,6 +4022,15 @@ fn tree_mark(
 fn mark_of(io: std.Io, root: []const u8, git: ?EntryId) ?TreeMark {
     const folder = (entry_id(io, root) catch return null) orelse return null;
     return .{ .root = root, .folder = folder, .git = git };
+}
+
+/// The mark when it names `root`, the tree that Git resolved after the mark was read; else
+/// null, which admits no file of the tree. A `.git` entry renamed away while Git resolves and
+/// renamed back (the inode stays) leaves the mark of another tree next to the resolved root.
+fn mark_at_root(mark: ?TreeMark, root: []const u8) ?TreeMark {
+    const read = mark orelse return null;
+    if (!paths.equal(.native, read.root, root)) return null;
+    return read;
 }
 
 /// The identity of the entry at `path`; null: there is no entry.
@@ -11433,6 +11444,66 @@ test "runner process: the requests of a trusted session start no process and kee
     }
     try testing.expectEqual(0, TestSpawns.count);
     try testing.expect(std.mem.find(u8, first, "TRUSTED-RULES-512") != null);
+}
+
+test "runner process: a mark of another tree than the resolved root admits no file of either" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "OUTER-RULES-318" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "NESTED-RULES-627" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    try test_git_init(arena, root);
+    try test_git_init(arena, launch);
+    // The mark reads the nested tree. Then its `.git` is renamed away, Git resolves the outer
+    // tree, and the `.git` is renamed back with the same inode: each later mark is the same.
+    const read = (try tree_mark(arena, io, launch)) orelse return error.TestMarkUnread;
+    try testing.expectEqualStrings(launch, read.root);
+    const mark = mark_at_root(read, root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    // At the start of a trusted session, and at a trust during an untrusted one.
+    var start_feed: PartsFeed = .{
+        .io = io,
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = root,
+        .start_mark = mark,
+        .home = "",
+        .answer = .{ .trusted = true, .root = root },
+    };
+    var grant_feed: PartsFeed = .{
+        .io = io,
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = launch,
+        .start_mark = null,
+        .home = "",
+        .answer = .{ .trusted = false, .root = root },
+    };
+    grant_feed.admitted_root = root;
+    grant_feed.admitted_mark = mark;
+    grant_feed.trusted.store(true, .release);
+    for ([_]*PartsFeed{ &start_feed, &grant_feed }) |parts_feed| {
+        const source = parts_feed.source();
+        for (0..3) |_| {
+            var request: prompt.Parts = .{ .cwd = launch, .date = "2026-11-22" };
+            try source.fresh_fn(source.context, arena, &request);
+            var written: std.Io.Writer.Allocating = .init(arena);
+            try prompt.write_tail(&written.writer, request);
+            const tail = written.written();
+            try testing.expect(std.mem.find(u8, tail, "NESTED-RULES-627") == null);
+            try testing.expect(std.mem.find(u8, tail, "OUTER-RULES-318") == null);
+        }
+    }
 }
 
 const HandoffProcess = struct {
