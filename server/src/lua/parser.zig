@@ -173,6 +173,76 @@ const Resolved = struct {
     index: i32 = 0,
 };
 
+/// One owner supplies the same backing allocator and serializes access to its idle arenas.
+/// A checked-out parser is private to its run. Only allocation capacity goes back.
+pub const Pool = struct {
+    const idle_max = 4;
+    const retained_bytes_max = 64 * 1024;
+    idle: [idle_max]std.heap.ArenaAllocator.State = undefined,
+    count: u8 = 0,
+
+    pub fn take(pool: *Pool, gpa: Allocator, parser: *Parser) void {
+        parser.init(gpa);
+        if (pool.count == 0) return;
+        pool.count -= 1;
+        parser.arena_state.state = pool.idle[pool.count];
+        pool.idle[pool.count] = undefined;
+    }
+
+    pub fn give(pool: *Pool, parser: *Parser) void {
+        if (pool.count == idle_max) return parser.deinit();
+        if (!parser.arena_state.reset(.{ .retain_with_limit = retained_bytes_max })) {
+            return parser.deinit();
+        }
+        pool.idle[pool.count] = parser.arena_state.state;
+        pool.count += 1;
+        parser.* = undefined;
+    }
+
+    pub fn deinit(pool: *Pool, gpa: Allocator) void {
+        assert(pool.count <= idle_max);
+        for (pool.idle[0..pool.count]) |state| state.promote(gpa).deinit();
+        pool.* = undefined;
+    }
+};
+
+test "lua parser pool reuses storage without names from the previous run" {
+    const testing = std.testing;
+    var pool: Pool = .{};
+    defer pool.deinit(testing.allocator);
+    var parser: Parser = undefined;
+    pool.take(testing.allocator, &parser);
+    // Preheat a single block so its first node array has the same address on reuse.
+    _ = try parser.arena.alloc(u8, Pool.retained_bytes_max / 2);
+    try testing.expect(try parser.parse("local first = 1", .{}));
+    const name_count = parser.ast.names.items.len;
+    try testing.expectEqualStrings("first", parser.ast.names.items[name_count - 1].text);
+    const address = @intFromPtr(parser.ast.nodes.bytes);
+    pool.give(&parser);
+    try testing.expectEqual(1, pool.count);
+    pool.take(testing.allocator, &parser);
+    defer pool.give(&parser);
+    try testing.expect(try parser.parse("local other = 2", .{}));
+    try testing.expectEqual(address, @intFromPtr(parser.ast.nodes.bytes));
+    try testing.expectEqualStrings("local other = 2", parser.ast.source);
+    try testing.expectEqual(name_count, parser.ast.names.items.len);
+    try testing.expectEqualStrings("other", parser.ast.names.items[name_count - 1].text);
+
+    // A large run must not pin its peak. Excess idle arenas go back to the allocator.
+    const leases_max = Pool.idle_max + 1;
+    var leases: [leases_max]Parser = undefined;
+    for (&leases) |*lease| {
+        pool.take(testing.allocator, lease);
+        _ = try lease.arena.alloc(u8, Pool.retained_bytes_max * 2);
+    }
+    for (&leases) |*lease| pool.give(lease);
+    try testing.expectEqual(Pool.idle_max, pool.count);
+    for (pool.idle) |state| {
+        try testing.expect(state.promote(testing.allocator).queryCapacity() <=
+            Pool.retained_bytes_max);
+    }
+}
+
 pub fn init(p: *Parser, gpa: Allocator) void {
     p.* = undefined;
     p.arena_state = .init(gpa);

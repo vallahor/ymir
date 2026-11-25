@@ -179,15 +179,45 @@ pub fn write_string(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!voi
 /// Writes the escaped bytes of a JSON string without its quotes, so one string can be written
 /// from several parts.
 pub fn write_string_inner(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    return quote_inner(true, w, text);
+}
+
+fn plain_end(comptime vector: bool, bytes: []const u8) usize {
+    const bytes_max = bytes.len;
+    const lanes = 16;
+    const Bytes = @Vector(lanes, u8);
+    var index: usize = 0;
+    if (vector) {
+        while (bytes_max - index >= lanes) : (index += lanes) {
+            const block: Bytes = bytes[index..][0..lanes].*;
+            const control: u16 = @bitCast(block < @as(Bytes, @splat(0x20)));
+            const high: u16 = @bitCast(block >= @as(Bytes, @splat(0x80)));
+            const quote: u16 = @bitCast(block == @as(Bytes, @splat('"')));
+            const slash: u16 = @bitCast(block == @as(Bytes, @splat('\\')));
+            const special = control | high | quote | slash;
+            const mask: @Vector(lanes, bool) = @bitCast(special);
+            if (std.simd.firstTrue(mask)) |at| return index + at;
+        }
+    }
+    while (index < bytes_max) : (index += 1) {
+        const c = bytes[index];
+        if (c < 0x20 or c >= 0x80 or c == '"' or c == '\\') break;
+    }
+    return index;
+}
+
+fn quote_inner(
+    comptime vector: bool,
+    w: *std.Io.Writer,
+    text: []const u8,
+) std.Io.Writer.Error!void {
     const hex = "0123456789abcdef";
     var start: usize = 0;
     var index: usize = 0;
     while (index < text.len) {
+        index += plain_end(vector, text[index..]);
+        if (index == text.len) break;
         const c = text[index];
-        if (c >= 0x20 and c != '"' and c != '\\' and c < 0x80) {
-            index += 1;
-            continue;
-        }
         var width: usize = 1;
         var code_point: u21 = c;
         if (c >= 0x80) {
@@ -833,4 +863,37 @@ test "codec: decode then encode gives the same bytes" {
         "\"a\":[]}}";
     const item = try decode(Item, arena_state.allocator(), text, null);
     try expect_encoded(text, item);
+}
+test "wire quote matches the scalar scan" {
+    const length_max = 80;
+    const alignment_max = 16;
+    const byte_max = 256;
+    var bytes: [length_max + alignment_max]u8 align(alignment_max) = undefined;
+    var random = std.Random.DefaultPrng.init(0x423795);
+    for (0..alignment_max) |offset| {
+        for (0..length_max + 1) |length| {
+            const sample = bytes[offset..][0..length];
+            random.random().bytes(sample);
+            try compare_quotes(sample);
+            if (length == 0) continue;
+            @memset(sample, 'X');
+            for (0..byte_max) |byte| {
+                const at = byte % length;
+                sample[at] = @intCast(byte);
+                try compare_quotes(sample);
+                sample[at] = 'X';
+            }
+        }
+    }
+}
+
+fn compare_quotes(sample: []const u8) !void {
+    const escaped_bytes_max = 80 * 6;
+    var expected: [escaped_bytes_max]u8 = undefined;
+    var actual: [escaped_bytes_max]u8 = undefined;
+    var scalar: std.Io.Writer = .fixed(&expected);
+    var vector: std.Io.Writer = .fixed(&actual);
+    try quote_inner(false, &scalar, sample);
+    try write_string_inner(&vector, sample);
+    try testing.expectEqualSlices(u8, scalar.buffered(), vector.buffered());
 }
