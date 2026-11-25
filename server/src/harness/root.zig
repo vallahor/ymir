@@ -17,11 +17,13 @@ pub const shell_hints = @import("shell_hints.zig");
 pub const Harness = @import("harness.zig");
 
 test {
+    _ = Harness;
     _ = catalog;
     _ = model_text;
     _ = files;
     _ = read_defs;
     _ = @import("defs_cache.zig");
+    _ = @import("file_cache.zig");
     _ = outcome;
     _ = outcome_pieces;
     _ = cap;

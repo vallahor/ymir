@@ -94,6 +94,7 @@ pub const Search = struct {
 const PolicyGate = @import("../policy/gate.zig");
 
 pub const Context = struct {
+    file_lease: @import("file_cache.zig").Lease = .none,
     io: Io,
     /// The working folder: an absolute path without a trailing separator.
     root: []const u8,
@@ -510,6 +511,9 @@ fn image_refusal(
     context: *const Context,
     full: []const u8,
     shown_path: []const u8,
+    hit: *?[]u8,
+    stamp: *?Stamp,
+    max: usize,
 ) error{OutOfMemory}!?Result {
     const file = open_read(arena, context, full) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -519,8 +523,17 @@ fn image_refusal(
     var head: [16]u8 = undefined;
     var buffer: [64]u8 = undefined;
     var reader = file.reader(context.io, &buffer);
-    const count = reader.interface.readSliceShort(&head) catch return null;
-    const image = ImageType.of(head[0..count]) orelse return null;
+    if (context.file_lease != .none and max > 0) {
+        if (file.stat(context.io)) |stat| {
+            hit.* = try context.file_lease.bytes(context.io, arena, full, stat, max);
+            if (hit.* != null) stamp.* = Stamp.from_stat(stat);
+        } else |_| {}
+    }
+    const prefix = if (hit.*) |data| data[0..@min(data.len, head.len)] else blk: {
+        const count = reader.interface.readSliceShort(&head) catch return null;
+        break :blk head[0..count];
+    };
+    const image = ImageType.of(prefix) orelse return null;
     const size: u64 = if (file.stat(context.io)) |stat| stat.size else |_| 0;
     return .{
         .text = try arena.print("{s} is an image ({s}, {d} bytes), not text. Look at a headless " ++
@@ -557,23 +570,86 @@ fn load_stamped(
     max: usize,
     stamp: ?*?Stamp,
 ) LoadError![]u8 {
-    if (stamp == null and context.library_root == null)
+    const direct = stamp == null and context.library_root == null;
+    if (direct and context.file_lease == .none)
         return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
-    const file = try open_read(arena, context, full);
+    const file = if (direct)
+        try Io.Dir.cwd().openFile(context.io, full, .{
+            .allow_directory = @import("builtin").os.tag != .windows,
+        })
+    else
+        try open_read(arena, context, full);
     defer file.close(context.io);
-    const before = if (stamp != null) file.stat(context.io) catch null else null;
+    return load_opened(arena, context, full, file, max, stamp);
+}
+
+fn load_opened(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    file: Io.File,
+    max: usize,
+    stamp: ?*?Stamp,
+) LoadError![]u8 {
+    const before = file.stat(context.io) catch null;
+    if (before) |stat| {
+        if (try context.file_lease.bytes(context.io, arena, full, stat, max)) |data| {
+            if (stamp) |out| out.* = Stamp.from_stat(stat);
+            return data;
+        }
+    }
     var reader = file.reader(context.io, &.{});
     const bytes = reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
-        error.ReadFailed => return error.InputOutput,
+        error.ReadFailed => return reader.err.?,
         else => |other| return other,
     };
     if (before) |first| {
         const after = file.stat(context.io) catch return bytes;
         if (first.kind == .file and first.size == bytes.len and first.inode == after.inode and
             first.size == after.size and first.mtime.nanoseconds == after.mtime.nanoseconds and
-            first.ctime.nanoseconds == after.ctime.nanoseconds) stamp.?.* = Stamp.from_stat(first);
+            first.ctime.nanoseconds == after.ctime.nanoseconds)
+        {
+            if (stamp) |out| out.* = Stamp.from_stat(first);
+            context.file_lease.remember(context.io, full, first, after, bytes);
+        }
     }
     return bytes;
+}
+
+/// Walk to the admitted canonical name without following links. If the open yields a
+/// different object, do not use the search backend's records for this path either.
+fn load_search(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    real: []const u8,
+    stamp: *?Stamp,
+) (LoadError || error{WrongObject})![]u8 {
+    if (context.library_root != null)
+        return load_stamped(arena, context, full, GREP_FILE_BYTES_MAX, stamp);
+    const dir = std.fs.path.dirname(real) orelse return error.WrongObject;
+    const parent = confine.open_absolute_dir(context.io, dir) catch return error.WrongObject;
+    defer parent.close(context.io);
+    const entry = confine.open_child(context.io, parent, std.fs.path.basename(real)) catch |err|
+        switch (err) {
+            error.Skipped => return error.WrongObject,
+            else => return confine_error(err),
+        };
+    const file = switch (entry) {
+        .file => |file| file,
+        .folder => |folder| {
+            folder.close(context.io);
+            return error.WrongObject;
+        },
+    };
+    defer file.close(context.io);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = file.realPath(context.io, &buffer) catch return error.WrongObject;
+    checked_path(arena, buffer[0..len], real) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.WrongObject,
+    };
+    return load_opened(arena, context, full, file, GREP_FILE_BYTES_MAX, stamp);
 }
 
 fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8) LoadError!void {
@@ -774,11 +850,16 @@ pub fn read(
     if (read_defs.wanted(args)) return read_defs.read(arena, context, args, structured);
     const full = try resolve(arena, context, path);
     const shown_path = try display_read(arena, context, full);
+    const raw = args.boolean("raw");
+    const max = if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX;
+    var hit: ?[]u8 = null;
+    var stamp: ?Stamp = null;
     // read_all and its kin (whole with byte) take the bytes of any file, an image too.
     if (!(args.boolean("whole") and args.get("byte") != null)) {
-        if (try image_refusal(arena, context, full, shown_path)) |refusal| return refusal;
+        const probe_max = if (raw and args.int("offset") != null) 0 else max;
+        if (try image_refusal(arena, context, full, shown_path, &hit, &stamp, probe_max)) |refusal|
+            return refusal;
     }
-    const raw = args.boolean("raw");
     if (raw) {
         if (args.int("offset")) |offset| {
             const first: u64 = if (offset < 1) 1 else @intCast(offset);
@@ -798,11 +879,15 @@ pub fn read(
         const at: u64 = @intCast(@max(0, args.int("byte") orelse 0));
         return read_piece(arena, context, full, shown_path, at, args.boolean("bytes"));
     }
-    var stamp: ?Stamp = null;
     const ranged = args.int("offset") != null or args.int("limit") != null;
     const with_nav = ranged and !structured and !raw;
-    const max = if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX;
-    const bytes = load_stamped(arena, context, full, max, if (with_nav) &stamp else null) catch |err| switch (err) {
+    const bytes = hit orelse load_stamped(
+        arena,
+        context,
+        full,
+        max,
+        if (with_nav) &stamp else null,
+    ) catch |err| switch (err) {
         error.StreamTooLong, error.FileTooBig => return if (raw)
             raw_too_big(arena, context, full, shown_path)
         else
@@ -1373,14 +1458,24 @@ fn search_admits(
     context: *const Context,
     full: []const u8,
 ) error{OutOfMemory}!bool {
-    if (rules.env_file(full)) return false;
+    return try search_path(arena, context, full) != null;
+}
+
+fn search_path(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (rules.env_file(full)) return null;
     const real = Io.Dir.cwd().realPathFileAlloc(context.io, full, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+        else => return null,
     };
-    if (rules.env_file(real) or is_link(context.io, full)) return false;
-    const scope = context.search_scope orelse context.library_scope orelse return true;
-    return (try scope.check(scope.context, arena, real)).len == 0;
+    if (rules.env_file(real) or is_link(context.io, full)) return null;
+    if (context.search_scope orelse context.library_scope) |scope| {
+        if ((try scope.check(scope.context, arena, real)).len > 0) return null;
+    }
+    return real;
 }
 
 fn listing_stopped(
@@ -2991,11 +3086,12 @@ pub fn grep(
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
-        if (!try search_admits(scratch, context, file_full)) continue;
+        const real = try search_path(scratch, context, file_full) orelse continue;
         var stamp: ?Stamp = null;
-        const loaded = load_stamped(scratch, context, file_full, GREP_FILE_BYTES_MAX, &stamp);
+        const loaded = load_search(scratch, context, file_full, real, &stamp);
         const records = if (route == .rg) route.rg.get(file).?.items else null;
         const data = loaded catch |err| switch (err) {
+            error.WrongObject => continue,
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => if (records != null) "" else continue,
             else => |cause| if (records != null) "" else {
@@ -3668,6 +3764,21 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
         "src is a folder, not a file: list it with ls{path=...} or find{pattern=\"dir/**/*.ext\"}",
         folder.text,
     );
+}
+
+test "harness files: a ranged folder read keeps the folder refusal" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/parser.zig", "");
+    for ([_][]const u8{ "\"offset\":1", "\"limit\":1" }) |selector| {
+        const arena = fixture.arena_state.allocator();
+        const args = try arena.print("{{\"path\":\"src\",{s}}}", .{selector});
+        const folder = try fixture.call(read, args, false);
+        try testing.expect(folder.failed);
+        try testing.expectEqualStrings("src is a folder, not a file: list it with ls{path=...} " ++
+            "or find{pattern=\"dir/**/*.ext\"}", folder.text);
+    }
 }
 
 test "harness files: a raw read with offset gives a page of whole lines and the next page's line" {
@@ -4712,6 +4823,29 @@ test "harness files: a refused rg hit changes no count" {
     const without = try grep(arena, &fixture.context, args, true, search);
     try testing.expectEqualStrings(without.text, with.text);
     try testing.expectEqualStrings(without.details_json, with.details_json);
+}
+
+test "harness files: grep rejects a handle that does not match the admitted path" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/a.zig", "const marker = 123;\n");
+    const args = "{\"path\":\"src/a.zig\",\"pattern\":\"marker\",\"expand\":\"definition\"}";
+    const cold = try fixture.search(grep, args, true);
+    try testing.expect(std.mem.find(u8, cold.text, "marker") != null);
+    const Probe = struct {
+        fn path(_: ?*anyopaque, _: Io.File, buffer: []u8) Io.File.RealPathError!usize {
+            const actual = "/other/file.zig";
+            @memcpy(buffer[0..actual.len], actual);
+            return actual.len;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.fileRealPath = Probe.path;
+    fixture.context.io.vtable = &vtable;
+    const held = try fixture.search(grep, args, true);
+    try testing.expect(std.mem.find(u8, held.text, "const marker") == null);
+    try testing.expect(std.mem.find(u8, held.details_json, "const marker") == null);
 }
 
 test "harness files: searches omit a refused descendant and keep the admitted sibling" {
