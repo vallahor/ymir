@@ -97,6 +97,8 @@ pub const Result = struct {
     text: []const u8,
     /// The structured fields as one JSON object ("": none).
     details_json: []const u8 = "",
+    /// The result of the call's wire item when it is not `details_json` ("": the same).
+    wire_details: []const u8 = "",
     failed: bool = false,
     /// The grep result includes a read-only outline of its hits.
     outline_read: bool = false,
