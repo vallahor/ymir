@@ -541,7 +541,12 @@ fn facts_of(
         return facts;
     }
     if (stop != .none) {
-        facts.code = bash_facts.EXIT_KILLED;
+        // A shell that wrote no markers within the grace after the kill was replaced (or it
+        // died): the command's exit is unknown.
+        facts.code = switch (finished.end) {
+            .signaled, .crashed => bash_facts.EXIT_UNKNOWN,
+            .exited, .failed_start => bash_facts.EXIT_KILLED,
+        };
         return facts;
     }
     switch (finished.end) {
@@ -1372,6 +1377,21 @@ test "harness bash: the exit line names the folder the command ended in when it 
     finished.cwd = "/r";
     const at_base = facts_of(finished, limit, "/r", false);
     try testing.expectEqual(@as(?[]const u8, null), at_base.ended_in);
+}
+
+test "harness bash: a stopped command whose shell was replaced has an unknown exit" {
+    const testing = std.testing;
+    const limit: Limit = .{ .seconds = 1 };
+    var finished = split_finished("", "", "");
+    finished.stop = .timeout;
+    // The shell wrote its markers after the kill: the job's exit.
+    finished.end = .{ .exited = 137 };
+    try testing.expectEqual(bash_facts.EXIT_KILLED, facts_of(finished, limit, "/r", true).code);
+    // No markers within the grace: the shell was killed and replaced.
+    finished.end = .{ .signaled = 9 };
+    try testing.expectEqual(bash_facts.EXIT_UNKNOWN, facts_of(finished, limit, "/r", true).code);
+    finished.stop = .interrupt;
+    try testing.expectEqual(bash_facts.EXIT_UNKNOWN, facts_of(finished, limit, "/r", true).code);
 }
 
 test "harness bash: stderr keeps up to a quarter of the cap; a stream's unused share goes to the other" {
