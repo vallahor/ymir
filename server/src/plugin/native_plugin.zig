@@ -259,20 +259,32 @@ fn invoke_erased(
     arena: Allocator,
     operation: []const u8,
     input: []const u8,
+    payload: Plugin.Payload,
 ) Allocator.Error!Outcome {
     const native: *NativePlugin = @ptrCast(@alignCast(context));
-    return native.invoke(arena, operation, input);
+    return native.invoke_payload(arena, operation, input, payload);
 }
 
-/// One call. The plugin emits exactly once; zero or two emits, a nonzero return or an
-/// output over the limit fail the call. The caller calls one instance at a time.
+/// One call with the standard limit.
 pub fn invoke(
     native: *const NativePlugin,
     arena: Allocator,
     operation: []const u8,
     input: []const u8,
 ) Allocator.Error!Outcome {
-    var sink: Sink = .{ .arena = arena };
+    return native.invoke_payload(arena, operation, input, .standard);
+}
+
+/// One call. The plugin emits exactly once; zero or two emits, a nonzero return or an
+/// output over the limit of `payload` fail the call. The caller calls one instance at a time.
+pub fn invoke_payload(
+    native: *const NativePlugin,
+    arena: Allocator,
+    operation: []const u8,
+    input: []const u8,
+    payload: Plugin.Payload,
+) Allocator.Error!Outcome {
+    var sink: Sink = .{ .arena = arena, .bytes_max = payload.bytes_max() };
     const code = native.api.invoke.?(native.context, string_of(
         operation,
     ), string_of(input), string_of(native.config), emit, &sink);
@@ -302,6 +314,8 @@ fn string_of(text: []const u8) String {
 /// What one invoke emitted: the first emit is kept, every emit is counted.
 const Sink = struct {
     arena: Allocator,
+    /// The most bytes of the emitted text.
+    bytes_max: u32,
     count: u32 = 0,
     text: []const u8 = "",
     error_text: []const u8 = "",
@@ -313,7 +327,7 @@ fn emit(context: ?*anyopaque, is_error: i32, text: String) callconv(.c) void {
     const sink: *Sink = @ptrCast(@alignCast(context.?));
     sink.count +|= 1;
     if (sink.count != 1) return;
-    if (text.len > Plugin.PAYLOAD_BYTES_MAX or (text.len != 0 and text.data == null)) {
+    if (text.len > sink.bytes_max or (text.len != 0 and text.data == null)) {
         sink.invalid_result = true;
         return;
     }
