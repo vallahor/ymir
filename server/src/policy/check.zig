@@ -791,6 +791,31 @@ pub fn scout_read_lock(
     return "";
 }
 
+/// The real paths that a read check compares its target with. A search resolves them once for
+/// all the paths of one call (`read_roots`); they live in that call's arena and die with it.
+pub const ReadRoots = struct {
+    home: []const u8,
+    /// Null: the policy has no account home.
+    account: ?[]const u8,
+    /// The session's trees (workspace, project, temp folder): never secret to the check.
+    trees: []const []const u8,
+};
+
+/// The roots of `allows_read_in` as `allows_canonical_read` resolves them for one target.
+pub fn read_roots(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+) Error!ReadRoots {
+    const home = try resolver.resolve(arena, policy.roots.home);
+    const trees = try resolved_trees(arena, policy, resolver);
+    const account = if (policy.roots.account_home.len == 0)
+        null
+    else
+        try resolver.resolve(arena, policy.roots.account_home);
+    return .{ .home = home, .account = account, .trees = trees };
+}
+
 /// Check the exact path a background read will open. Do not parse or rewrite the target.
 pub fn allows_canonical_read(
     arena: std.mem.Allocator,
@@ -799,12 +824,23 @@ pub fn allows_canonical_read(
     resolver: Resolver,
     grants: Grants,
 ) Error!bool {
+    const roots = try read_roots(arena, policy, resolver);
+    return allows_read_in(arena, policy, target, resolver, &roots, grants);
+}
+
+/// `allows_canonical_read` with the roots that `read_roots` resolved earlier in the same call.
+pub fn allows_read_in(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    target: []const u8,
+    resolver: Resolver,
+    roots: *const ReadRoots,
+    grants: Grants,
+) Error!bool {
     const item: Action = .{ .kind = .file_read, .target = target };
-    const home = try resolver.resolve(arena, policy.roots.home);
-    const scope = try secret_scope(arena, policy, resolver, home);
-    if (try path_lock(arena, home, .read, item, &scope) != null) return false;
-    if (policy.roots.account_home.len > 0) {
-        const account = try resolver.resolve(arena, policy.roots.account_home);
+    const scope = try scope_of(arena, resolver, roots.home, roots.trees);
+    if (try path_lock(arena, roots.home, .read, item, &scope) != null) return false;
+    if (roots.account) |account| {
         if (try path_lock(arena, account, .read, item, null) != null) return false;
     }
     return switch (policy.decide(item).decision) {
@@ -1023,11 +1059,32 @@ fn secret_scope(
     resolver: Resolver,
     home: []const u8,
 ) Error!SecretScope {
-    var keep: std.ArrayList([]const u8) = .empty;
+    return scope_of(arena, resolver, home, try resolved_trees(arena, policy, resolver));
+}
+
+/// The real paths of the session's trees: the workspace, the project and the temp folder.
+fn resolved_trees(
+    arena: std.mem.Allocator,
+    policy: *const Policy,
+    resolver: Resolver,
+) Error![]const []const u8 {
+    var trees: std.ArrayList([]const u8) = .empty;
     const roots = policy.roots;
     for ([_][]const u8{ roots.workspace, roots.project, roots.tmp }) |tree| {
-        if (tree.len != 0) try keep.append(arena, try resolver.resolve(arena, tree));
+        if (tree.len != 0) try trees.append(arena, try resolver.resolve(arena, tree));
     }
+    return trees.items;
+}
+
+/// `secret_scope` with the trees resolved already.
+fn scope_of(
+    arena: std.mem.Allocator,
+    resolver: Resolver,
+    home: []const u8,
+    trees: []const []const u8,
+) Error!SecretScope {
+    var keep: std.ArrayList([]const u8) = .empty;
+    try keep.appendSlice(arena, trees);
     try keep.appendSlice(arena, resolver.secrets.keep);
     var found = resolver.secrets;
     found.home = home;

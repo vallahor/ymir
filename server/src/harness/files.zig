@@ -623,19 +623,21 @@ const SearchOpenError = LoadError || error{WrongObject};
 fn open_search(
     arena: std.mem.Allocator,
     context: *const Context,
+    roots: ?*const PolicyGate.ReadRoots,
     full: []const u8,
     held: *SearchParent,
 ) SearchOpenError!Io.File {
     if (context.library_root != null) {
-        _ = try search_path(arena, context, full) orelse return error.WrongObject;
+        _ = try search_path(arena, context, roots, full) orelse return error.WrongObject;
         return open_read(arena, context, full);
     }
     const dir = std.fs.path.dirname(full) orelse return error.WrongObject;
     // A no-follow child of this canonical parent can only be admitted under its own name.
     const real = if (held.has(dir)) blk: {
-        if (!try canonical_search_admits(arena, context, full)) return error.WrongObject;
+        if (!try canonical_search_admits(arena, context, roots, full))
+            return error.WrongObject;
         break :blk full;
-    } else try search_path(arena, context, full) orelse return error.WrongObject;
+    } else try search_path(arena, context, roots, full) orelse return error.WrongObject;
     const canonical = std.fs.path.dirname(real) orelse return error.WrongObject;
     if (!held.has(canonical)) {
         held.close(context.io);
@@ -1475,6 +1477,8 @@ fn list_matching(
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return result,
                 };
+                const found = try search_roots(arena, context);
+                const roots = if (found) |*memo| memo else null;
                 var paths = std.mem.splitScalar(u8, bytes, 0);
                 while (paths.next()) |path| {
                     const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
@@ -1483,7 +1487,8 @@ fn list_matching(
                         .backend = .rg,
                         .failure = try listing_stopped(arena, .rg, err),
                     };
-                    if (!try listed_admits(arena, context, start, real_start, name)) continue;
+                    if (!try listed_admits(arena, context, roots, start, real_start, name))
+                        continue;
                     if (result.files.items.len >= WALK_FILES_MAX) {
                         result.truncated = true;
                         break;
@@ -1511,6 +1516,7 @@ fn list_matching(
 fn entry_admits(
     arena: std.mem.Allocator,
     context: *const Context,
+    roots: ?*const PolicyGate.ReadRoots,
     full: []const u8,
     real_start: ?[]const u8,
     relative: []const u8,
@@ -1518,11 +1524,12 @@ fn entry_admits(
 ) error{OutOfMemory}!bool {
     switch (entry.kind) {
         .sym_link => return false,
-        .unknown => return search_admits(
+        .unknown => return try search_path(
             arena,
             context,
+            roots,
             try std.fs.path.join(arena, &.{ full, entry.name }),
-        ),
+        ) != null,
         else => {},
     }
     const base = real_start orelse return false;
@@ -1530,7 +1537,7 @@ fn entry_admits(
         try std.fs.path.join(arena, &.{ base, entry.name })
     else
         try std.fs.path.join(arena, &.{ base, relative, entry.name });
-    return canonical_search_admits(arena, context, real);
+    return canonical_search_admits(arena, context, roots, real);
 }
 
 /// `search_admits` for a file that rg listed under `start`, whose real path is `real_start`:
@@ -1538,6 +1545,7 @@ fn entry_admits(
 fn listed_admits(
     arena: std.mem.Allocator,
     context: *const Context,
+    roots: ?*const PolicyGate.ReadRoots,
     start: []const u8,
     real_start: []const u8,
     name: []const u8,
@@ -1547,7 +1555,7 @@ fn listed_admits(
     const stat = Io.Dir.cwd().statFile(context.io, full, .{ .follow_symlinks = false }) catch
         return false;
     if (stat.kind == .sym_link) return false;
-    return canonical_search_admits(arena, context, try std.fs.path.join(arena, &.{
+    return canonical_search_admits(arena, context, roots, try std.fs.path.join(arena, &.{
         real_start, name,
     }));
 }
@@ -1557,12 +1565,13 @@ fn search_admits(
     context: *const Context,
     full: []const u8,
 ) error{OutOfMemory}!bool {
-    return try search_path(arena, context, full) != null;
+    return try search_path(arena, context, null, full) != null;
 }
 
 fn search_path(
     arena: std.mem.Allocator,
     context: *const Context,
+    roots: ?*const PolicyGate.ReadRoots,
     full: []const u8,
 ) error{OutOfMemory}!?[]const u8 {
     if (rules.env_file(full)) return null;
@@ -1571,17 +1580,35 @@ fn search_path(
         else => return null,
     };
     if (is_link(context.io, full)) return null;
-    if (!try canonical_search_admits(arena, context, real)) return null;
+    if (!try canonical_search_admits(arena, context, roots, real)) return null;
     return real;
 }
 
+/// The policy roots for the checks of one search call, resolved once: the search scope is the
+/// gate's read check (the session wires both from one gate, session_catalog.zig:318-322).
+/// Null: no gate, or a scope of its own, which checks each path itself. The roots live in the
+/// call's arena; the next call resolves them again.
+fn search_roots(
+    arena: std.mem.Allocator,
+    context: *const Context,
+) error{OutOfMemory}!?PolicyGate.ReadRoots {
+    const gate = context.policy_gate orelse return null;
+    const scope = context.search_scope orelse return null;
+    if (scope.context != @as(*anyopaque, gate)) return null;
+    return try gate.read_roots(arena);
+}
+
+/// The scope check of the real path `real`; `roots` (from `search_roots`) saves the gate the
+/// lookup of its roots for each path.
 fn canonical_search_admits(
     arena: std.mem.Allocator,
     context: *const Context,
+    roots: ?*const PolicyGate.ReadRoots,
     real: []const u8,
 ) error{OutOfMemory}!bool {
     if (rules.env_file(real)) return false;
     if (context.search_scope orelse context.library_scope) |scope| {
+        if (roots) |memo| return context.policy_gate.?.allows_read_in(arena, memo, real);
         if ((try scope.check(scope.context, arena, real)).len > 0) return false;
     }
     return true;
@@ -1712,6 +1739,8 @@ fn walk_until(
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
+    const found = if (access) |context| try search_roots(arena, context) else null;
+    const roots = if (found) |*memo| memo else null;
     var stack: std.ArrayList(Pending) = .empty;
     try stack.append(arena, .{ .relative = "", .rules = outer });
     var opened: u32 = 0;
@@ -1757,7 +1786,7 @@ fn walk_until(
             if (std.mem.eql(u8, entry.name, ".git")) git_here = true;
             if (rules.env_file(entry.name)) continue;
             if (access) |context| {
-                if (!try entry_admits(arena, context, full, real_start, relative, entry))
+                if (!try entry_admits(arena, context, roots, full, real_start, relative, entry))
                     continue;
             }
             if (library != null and entry.kind != .directory and entry.kind != .file) continue;
@@ -3084,10 +3113,12 @@ pub fn grep(
     };
     var parent: SearchParent = .{};
     defer parent.close(context.io);
+    const found = try search_roots(arena, context);
+    const roots = if (found) |*memo| memo else null;
     var probed: ?Io.File = null;
     defer if (probed) |file| file.close(context.io);
     if (kind != .directory) {
-        if (open_search(arena, context, full, &parent)) |file| {
+        if (open_search(arena, context, roots, full, &parent)) |file| {
             probed = file;
             var probe: [64 << 10]u8 = undefined;
             const bytes = file.readPositionalAll(context.io, &probe, 0) catch 0;
@@ -3236,8 +3267,8 @@ pub fn grep(
         const scratch = scratch_state.allocator();
         var stamp: ?Stamp = null;
         const loaded: SearchOpenError![]u8 = blk: {
-            const opened = probed orelse open_search(scratch, context, file_full, &parent) catch |e|
-                break :blk e;
+            const opened = probed orelse
+                open_search(scratch, context, roots, file_full, &parent) catch |e| break :blk e;
             defer if (probed == null) opened.close(context.io);
             break :blk load_opened(
                 scratch,
@@ -5712,6 +5743,195 @@ test "harness files: rg deadline after EOF and folder listing failures reach the
     const canceled = try fixture.call(read, args, false);
     try testing.expect(canceled.failed);
     try testing.expectEqualStrings(catalog.INTERRUPTED, canceled.text);
+}
+
+/// The results of the three routes that check each listed path: walk grep, walk find, rg find.
+const RouteResults = struct { walk_grep: Result, walk_find: Result, rg_find: Result };
+
+fn route_results(
+    fixture: *Fixture,
+    searcher: *Searcher,
+    grep_json: []const u8,
+    find_json: []const u8,
+) !RouteResults {
+    const arena = fixture.arena_state.allocator();
+    const io = fixture.context.io;
+    const walk_only: Search = .{ .stop = .{ .io = io } };
+    const rg: Search = .{ .searcher = searcher, .stop = .after_ms(io, null, 5000) };
+    const find_args = Args.parse(arena, find_json);
+    const grep_args = Args.parse(arena, grep_json);
+    return .{
+        .walk_grep = try grep(arena, &fixture.context, grep_args, false, walk_only),
+        .walk_find = try find(arena, &fixture.context, find_args, false, walk_only),
+        .rg_find = try find(arena, &fixture.context, find_args, false, rg),
+    };
+}
+
+/// No route shows a byte of a file it must leave out.
+fn expect_no_hidden_bytes(results: RouteResults) !void {
+    const words = [_][]const u8{ "OUTSIDE", "DENIED", "ENVBYTE", "out_link", "deny", "loop" };
+    for ([_]Result{ results.walk_grep, results.walk_find, results.rg_find }) |result| {
+        for (words) |word| try testing.expect(std.mem.find(u8, result.text, word) == null);
+        try testing.expect(std.mem.find(u8, result.text, ".env") == null);
+    }
+    try testing.expectEqualStrings("{\"search\":\"odin\"}", results.walk_find.details_json);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", results.rg_find.details_json);
+}
+
+test "harness files: search routes leave out links, denied files and link loops" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const root = fixture.context.root;
+    var outside = testing.tmpDir(.{});
+    defer outside.cleanup();
+    try outside.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "needle OUTSIDE\n" });
+    var outside_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const outside_root = outside_buffer[0..try outside.dir.realPath(io, &outside_buffer)];
+    const outside_file = try std.fs.path.join(arena, &.{ outside_root, "outside.txt" });
+    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{
+        \\{"rules":[{"deny":"file.read @workspace/**/deny*.txt"}]}
+    }, .{ .project = root, .workspace = root });
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    fixture.context.policy_gate = &gate;
+    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
+    try fixture.put("src/ok.txt", "needle ok\n");
+    try fixture.put("src/deny.txt", "needle DENIED\n");
+    try fixture.put("src/.env", "needle ENVBYTE\n");
+    try fixture.put("src/swap.txt", "needle swap\n");
+    // A link to a file outside the root, a link to a denied file, a folder link loop.
+    try fixture.tmp.dir.symLink(io, outside_file, "src/out_link.txt", .{});
+    try fixture.tmp.dir.symLink(io, "deny.txt", "src/deny_link.txt", .{});
+    try fixture.tmp.dir.symLink(io, ".", "src/loop", .{});
+    var searcher: Searcher = .init(testing.allocator, io, root);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .rg,
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (searcher.rg == null) return error.SkipZigTest;
+    const grep_json =
+        \\{"path":"src","pattern":"needle","glob":"*","expand":"none"}
+    ;
+    const find_json =
+        \\{"path":"src","pattern":"*"}
+    ;
+    const first = try route_results(&fixture, &searcher, grep_json, find_json);
+    try expect_no_hidden_bytes(first);
+    try testing.expectEqualStrings(
+        "src/ok.txt:1:needle ok\nsrc/swap.txt:1:needle swap\n",
+        first.walk_grep.text,
+    );
+    const both = "summary: 2 files in 1 folder\n\"src/\"[2]: ok.txt,swap.txt\n";
+    try testing.expectEqualStrings(both, first.walk_find.text);
+    try testing.expectEqualStrings(both, first.rg_find.text);
+    // A file replaced by a link between two calls: the second call admits it again or not.
+    try fixture.tmp.dir.deleteFile(io, "src/swap.txt");
+    try fixture.tmp.dir.symLink(io, outside_file, "src/swap.txt", .{});
+    const second = try route_results(&fixture, &searcher, grep_json, find_json);
+    try expect_no_hidden_bytes(second);
+    try testing.expect(std.mem.find(u8, second.walk_grep.text, "swap") == null);
+    try testing.expectEqualStrings("src/ok.txt:1:needle ok\n", second.walk_grep.text);
+    const one = "summary: 1 file in 1 folder\n\"src/\"[1]: ok.txt\n";
+    try testing.expectEqualStrings(one, second.walk_find.text);
+    try testing.expectEqualStrings(one, second.rg_find.text);
+    // Only left-out files match: the skip text of each route.
+    const none = try route_results(
+        &fixture,
+        &searcher,
+        "{\"path\":\"src\",\"pattern\":\"DENIED\",\"glob\":\"*\",\"expand\":\"none\"}",
+        "{\"path\":\"src\",\"pattern\":\"deny*\"}",
+    );
+    try testing.expectEqualStrings("No matches", none.walk_grep.text);
+    try testing.expectEqualStrings("No files", none.walk_find.text);
+    try testing.expectEqualStrings("No files", none.rg_find.text);
+}
+
+test "harness files: a search resolves the policy roots once per call" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const Probe = struct {
+        threadlocal var paths: u32 = 0;
+
+        fn path(p: ?*anyopaque, f: Io.File, buf: []u8) Io.File.RealPathError!usize {
+            paths += 1;
+            return testing.io.vtable.fileRealPath(p, f, buf);
+        }
+
+        fn name_path(
+            p: ?*anyopaque,
+            d: Io.Dir,
+            name: []const u8,
+            buf: []u8,
+        ) Io.Dir.RealPathFileError!usize {
+            paths += 1;
+            return testing.io.vtable.dirRealPathFile(p, d, name, buf);
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.fileRealPath = Probe.path;
+    vtable.dirRealPathFile = Probe.name_path;
+    fixture.context.io.vtable = &vtable;
+    const io = fixture.context.io;
+    const root = fixture.context.root;
+    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{}, .{
+        .project = root,
+        .workspace = root,
+    });
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var gate: PolicyGate = .init(testing.allocator, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    fixture.context.policy_gate = &gate;
+    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
+    var searcher: Searcher = .init(testing.allocator, testing.io, root);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .rg,
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (searcher.rg == null) return error.SkipZigTest;
+    const counts = [_]u32{ 2, 6 };
+    var resolved: [counts.len][3]u32 = undefined;
+    for (counts, &resolved) |count, *calls| {
+        for (0..count) |n| try fixture.put(try arena.print("c{d}/f{d}.txt", .{ count, n }), "x\n");
+        const grep_json = try arena.print(
+            \\{{"path":"c{d}","pattern":"x","expand":"none"}}
+        , .{count});
+        const find_json = try arena.print(
+            \\{{"path":"c{d}","pattern":"*.txt"}}
+        , .{count});
+        const walk_only: Search = .{ .stop = .{ .io = io } };
+        const rg: Search = .{ .searcher = &searcher, .stop = .after_ms(io, null, 5000) };
+        const Route = struct {
+            tool: *const Fixture.SearchTool,
+            args: []const u8,
+            search: Search,
+        };
+        const routes = [_]Route{
+            .{ .tool = grep, .args = grep_json, .search = walk_only },
+            .{ .tool = find, .args = find_json, .search = walk_only },
+            .{ .tool = find, .args = find_json, .search = rg },
+        };
+        for (routes, calls) |route, *paths| {
+            Probe.paths = 0;
+            const args = Args.parse(arena, route.args);
+            const result = try route.tool(arena, &fixture.context, args, false, route.search);
+            try testing.expect(!result.failed);
+            paths.* = Probe.paths;
+        }
+    }
+    // The walk grep keeps one real path per opened file: its fd against the checked path.
+    try testing.expectEqual(resolved[0][0] + 4, resolved[1][0]);
+    try testing.expectEqual(resolved[0][1], resolved[1][1]);
+    try testing.expectEqual(resolved[0][2], resolved[1][2]);
 }
 
 test "harness files: find resolves no real path per file that rg lists" {
