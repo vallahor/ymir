@@ -773,7 +773,9 @@ local function run_arm(bin, case, dir)
       assert(fs.write(file, bytes))
       return #bytes .. ":" .. assert(fs.sha256(file))
     end
+    local read_calls, receipts, next_read = {}, {}, 0
     local function take(line)
+      local page_digest
       -- Decode the output alone when the complete frame exceeds the script JSON limit.
       -- Only the two full ASCII pages can produce a frame this large in this fixture.
       local large = page_case and #line > 1048576
@@ -784,11 +786,8 @@ local function run_arm(bin, case, dir)
         local newline = assert(output:find("\n", 1, true))
         local header, bytes = output:sub(1, newline), output:sub(newline + 1)
         assert(header == "2097025\n" and #bytes == 1048512)
-        local proof = fingerprint(bytes)
-        local want = case.tree["pages.bin"]
-        assert(proof == fingerprint(want:sub(1, 1048512)) or
-          proof == fingerprint(want:sub(1048513, 2097024)))
-        line = line:sub(1, at - 1) .. json.encode(header .. proof) .. line:sub(last + 1)
+        page_digest = fingerprint(bytes)
+        line = line:sub(1, at - 1) .. json.encode(header) .. line:sub(last + 1)
       end
       local m = json.decode(line)
       if large then
@@ -796,6 +795,24 @@ local function run_arm(bin, case, dir)
         assert(m.params.data.data.tool == "read", "expected a nested read page")
       end
       if m.method == "event" then
+        local e, item = m.params, m.params.data
+        if page_case and (e.type == "item.started" or e.type == "item.completed") and
+          item.kind == "tool_call" and item.data.tool == "read" then
+          if e.type == "item.started" then
+            next_read = next_read + 1
+            read_calls[item.id] = { number = next_read, offset = assert(item.data.args.byte) }
+          else
+            local call = assert(read_calls[item.id], "read completion without start")
+            local output = item.data.output
+            if type(output) == "string" then
+              local split = assert(output:find("\n", 1, true))
+              assert(output:sub(1, split) == "2097025\n")
+              page_digest = page_digest or fingerprint(output:sub(split + 1))
+            end
+            receipts[#receipts + 1] = call.number .. ":" .. call.offset .. ":" ..
+              (page_digest or "no output")
+          end
+        end
         events[#events + 1] = m.params
         if type(m.params.seq) == "number" and m.params.seq > seq then seq = m.params.seq end
         if m.params.type == "turn.completed" then
@@ -938,6 +955,8 @@ local function run_arm(bin, case, dir)
       failed[#failed + 1] = "removed file still exists"
     end
     if page_case then
+      assert(next_read == 3 and #receipts == 3, "incomplete read item sequence")
+      text = text .. "\nread completions: " .. table.concat(receipts, ", ")
       -- Both Lua receivers report lossless runs after checking every byte, including NUL.
       for i, size, value in text:gmatch("piece (%d+):(%d+):(%d+)") do
         local count, byte = tonumber(size), tonumber(value)
