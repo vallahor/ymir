@@ -255,7 +255,6 @@ const MSG_DESCRIPTION =
     " your supervisor when you cannot decide; text is your note. sent: your last messages and" ++
     " their states (queued, delivered, answered, undeliverable); id: one.";
 
-
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
 /// before the call (codemode/tool_fields.zig).
