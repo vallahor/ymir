@@ -1387,20 +1387,8 @@ pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
     try runner.out.print(",\"last_seq\":{d},\"trusted\":{},\"hosts\":", .{
         runner.writer.last_seq, runner.untrusted_root == null,
     });
-    try write_hosts(runner.out, runner.trust_hosts);
+    try trust_module.write_hosts(runner.out, runner.trust_hosts);
     try runner.out.writeAll("}}\n");
-}
-
-/// The accepted `net_allow` hosts as JSON: a list, or null for every host. The host passes
-/// them on to the session's workers.
-fn write_hosts(out: *std.Io.Writer, hosts: ?[]const []const u8) std.Io.Writer.Error!void {
-    const list = hosts orelse return out.writeAll("null");
-    try out.writeByte('[');
-    for (list, 0..) |name, index| {
-        if (index > 0) try out.writeByte(',');
-        try codec.write_string(out, name);
-    }
-    try out.writeByte(']');
 }
 
 // Events
@@ -4263,7 +4251,7 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     try runner.out.writeAll(
         "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":{\"hosts\":",
     );
-    try write_hosts(runner.out, runner.trust_hosts);
+    try trust_module.write_hosts(runner.out, runner.trust_hosts);
     try runner.out.writeAll("}}\n");
     if (checks_files.len > 0) {
         const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);

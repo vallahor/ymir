@@ -10500,6 +10500,68 @@ test "workspace trust: a session with a private state keeps the HOME consent's h
     try testing.expectEqual(@as(usize, 0), (try worker_hosts(arena, &env)).?.len);
 }
 
+test "workspace trust: an over-budget saved host list is refused whole at each receiver" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "state");
+    // Under the count, over the bytes: 200 hosts of 400 bytes each.
+    var file: std.Io.Writer.Allocating = .init(arena);
+    try file.writer.writeAll("{\"net_allow\":[");
+    for (0..200) |i| {
+        if (i > 0) try file.writer.writeByte(',');
+        try file.writer.print("\"{d:0>400}\"", .{i});
+    }
+    try file.writer.writeAll("]}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/settings.json", .data = file.written() });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    try test_git_init(arena, root);
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    const store_path = try std.fs.path.joinZ(arena, &.{ layout.root, trust.STORE_FILE });
+    // The trust reads the tree's list: over the bytes, it records no host.
+    const recorded = try trust.trust(arena, io, store_path, root, 1);
+    try testing.expectEqual(@as(usize, 0), recorded.hosts.?.len);
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    // The same list saved, then one host over the count: the pre-session read, the parent's
+    // note that the host keeps and the worker's read each give no host.
+    var over_bytes: std.Io.Writer.Allocating = .init(arena);
+    for (0..200) |i| try over_bytes.writer.print(
+        "INSERT INTO trusted_host (root, host) VALUES ('{s}', '{d:0>400}');",
+        .{ root, i },
+    );
+    var over_count: std.Io.Writer.Allocating = .init(arena);
+    try over_count.writer.writeAll("DELETE FROM trusted_host;");
+    const layers = @import("../settings/layers.zig");
+    for (0..layers.SHARED_HOSTS_MAX + 1) |i| try over_count.writer.print(
+        "INSERT INTO trusted_host (root, host) VALUES ('{s}', 'h{d}');",
+        .{ root, i },
+    );
+    for ([_][]const u8{ over_bytes.written(), over_count.written() }) |rows| {
+        try test_trust_store(store_path, try arena.dupeSentinel(u8, rows, 0));
+        const answer = try workspace_trust_of(arena, io, &layout, &env, base, root);
+        try testing.expect(answer.trusted);
+        try testing.expectEqual(@as(usize, 0), answer.hosts.?.len);
+        var note: std.Io.Writer.Allocating = .init(arena);
+        try trust.write_hosts(&note.writer, answer.hosts);
+        try testing.expectEqualStrings("[]", note.written());
+        const kept = try trust.decode_hosts(arena, note.written());
+        try testing.expectEqual(@as(usize, 0), kept.?.len);
+        try env.put("YMIR_TRUST_HOSTS", note.written());
+        try testing.expectEqual(@as(usize, 0), (try worker_hosts(arena, &env)).?.len);
+    }
+}
+
 /// Makes `folder` a new Git repository, so its working-tree root is itself.
 fn test_git_init(arena: std.mem.Allocator, folder: []const u8) !void {
     var env: std.process.Environ.Map = .init(arena);

@@ -39,6 +39,7 @@ const private = @import("../store/private.zig");
 const paths = @import("../platform/paths.zig");
 const files = @import("files.zig");
 const layers = @import("layers.zig");
+const codec = @import("../wire/codec.zig");
 const SystemClock = @import("../clock.zig").SystemClock;
 
 const assert = std.debug.assert;
@@ -245,8 +246,8 @@ fn trust_root(
     return .{ .trusted = true, .root = root, .hosts = hosts };
 }
 
-/// The `net_allow` hosts of the shared settings file of the tree at `root`, at most
-/// `layers.SHARED_HOSTS_MAX`; none when the file is missing, does not parse or has no list.
+/// The `net_allow` hosts of the shared settings file of the tree at `root`, in the bounds of
+/// `bounded_hosts`; none when the file is missing, does not parse or has no list.
 pub fn shared_hosts(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -267,7 +268,7 @@ pub fn shared_hosts(
         error.OutOfMemory => return error.OutOfMemory,
         else => return &.{},
     };
-    return hosts[0..@min(hosts.len, layers.SHARED_HOSTS_MAX)];
+    return bounded_hosts(hosts);
 }
 
 /// An immutable SQLite connection ignores the WAL. Do not grant from that view if it
@@ -356,11 +357,12 @@ fn stored(
     var rows = try db.prepare("SELECT host FROM trusted_host WHERE root = ?1 ORDER BY host");
     defer rows.finalize();
     try rows.bind_text(1, root);
-    while (hosts.items.len < layers.SHARED_HOSTS_MAX and try rows.step()) {
+    // One row over the count is enough to refuse the list.
+    while (hosts.items.len <= layers.SHARED_HOSTS_MAX and try rows.step()) {
         try hosts.append(arena, try arena.dupe(u8, rows.column_text(0)));
     }
     if (!checkpointed(io, path_z)) return error.Busy;
-    return .{ .trusted = true, .root = root, .hosts = hosts.items };
+    return .{ .trusted = true, .root = root, .hosts = bounded_hosts(hosts.items) };
 }
 
 /// Read only explicit consent in the HOME store, through the same reader as the primary
@@ -409,6 +411,29 @@ pub fn effective(
 /// The most bytes of an accepted-host list as JSON text: `YMIR_TRUST_HOSTS` and the `hosts`
 /// of a runner's trust note.
 pub const HOSTS_BYTES_MAX: u32 = 64 * 1024;
+
+/// `hosts` when its JSON text (`write_hosts`) is in the bounds of `decode_hosts`, else none.
+/// A list over a bound is refused whole, as a worker refuses its parent's list. A cut list
+/// would be a part that the user did not see as such. Each reader applies this before it keeps
+/// the list, so the session, its parent's note and its workers get the same list.
+fn bounded_hosts(hosts: []const []const u8) []const []const u8 {
+    if (hosts.len > layers.SHARED_HOSTS_MAX) return &.{};
+    var counter: std.Io.Writer.Discarding = .init(&.{});
+    write_hosts(&counter.writer, hosts) catch unreachable;
+    return if (counter.fullCount() > HOSTS_BYTES_MAX) &.{} else hosts;
+}
+
+/// The accepted `net_allow` hosts as JSON: a list, or null for every host. The host passes
+/// them on to the session's workers.
+pub fn write_hosts(out: *std.Io.Writer, hosts: ?[]const []const u8) std.Io.Writer.Error!void {
+    const list = hosts orelse return out.writeAll("null");
+    try out.writeByte('[');
+    for (list, 0..) |name, index| {
+        if (index > 0) try out.writeByte(',');
+        try codec.write_string(out, name);
+    }
+    try out.writeByte(']');
+}
 
 /// An accepted-host list as JSON text: `null` (every host) or a list of at most
 /// `layers.SHARED_HOSTS_MAX` strings in at most `HOSTS_BYTES_MAX` bytes. The bounds are
