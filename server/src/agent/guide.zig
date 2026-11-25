@@ -178,9 +178,6 @@ pub const Context = struct {
     /// The batch's result texts, one per call: a failed check that stopped a kept run gets
     /// the C1 fix in its resume line here.
     results: [][]const u8 = &.{},
-    /// The baseline print was taken after the batch's only call ended: no call of the batch
-    /// ran since, so `turn` keeps it as the next baseline without a second print.
-    baseline_after: bool = false,
 };
 
 pub fn init(gpa: Allocator) Guide {
@@ -244,12 +241,9 @@ pub fn turn(
     // Off: the batch still gives its outcome to the effort escalation.
     if (!guide.pieces.contains(.guide)) return "";
     if (guide.print) |before| {
-        if (!context.baseline_after) {
-            const now = try guide.shell_change(&ops, arena, context, before);
-            // The next batch's baseline, this batch's changes in it: the check's own print
-            // when it took the same one.
-            guide.print = now orelse try tree_print.of(guide.gpa, context.io, context.cwd, .{});
-        }
+        try guide.shell_change(&ops, arena, context, before);
+        // The next batch's baseline, this batch's changes in it.
+        guide.print = try tree_print.of(guide.gpa, context.io, context.cwd, .{});
     }
     state.declared = declared(context);
     state.expect = guide.pieces.contains(.expect);
@@ -330,15 +324,10 @@ pub fn hints(
 
 /// A file change no edit explains. In git it is a change a command made: after the last
 /// call that may make one. Outside git a build's outputs change the files too: before the
-/// first such call, so a run that passes still verifies. Gives the print of the tree now when
-/// the check took it (`tree_print.Change.now`); null: none taken.
-fn shell_change(
-    guide: *Guide,
-    ops: *std.ArrayList(phase_module.Op),
-    arena: Allocator,
-    context: Context,
-    before: tree_print.Print,
-) error{OutOfMemory}!?tree_print.Print {
+/// first such call, so a run that passes still verifies.
+fn shell_change(guide: *Guide, ops: *std.ArrayList(
+    phase_module.Op,
+), arena: Allocator, context: Context, before: tree_print.Print) error{OutOfMemory}!void {
     var mutated = false;
     var first_shell: ?usize = null;
     var last_shell: ?usize = null;
@@ -348,13 +337,10 @@ fn shell_change(
         if (first_shell == null) first_shell = index;
         last_shell = index;
     }
-    const last = last_shell orelse return null;
-    if (mutated) return null;
-    const change = try tree_print.changed(guide.gpa, context.io, context.cwd, before);
-    if (!change.changed) return change.now;
+    const last = last_shell orelse return;
+    if (mutated or !try tree_print.changed(guide.gpa, context.io, context.cwd, before)) return;
     const at = if (before.git) last + 1 else first_shell.?;
     try ops.insert(arena, at, .{ .kind = .mutation });
-    return change.now;
 }
 
 const Lines = struct { hint: []const u8, edits: []const u8 };
@@ -2118,7 +2104,7 @@ test "guide: a file a shell command changed is a change; the same tree again is 
     try testing.expectEqual(phase_module.Phase.checked, guide.phase.phase);
 }
 
-test "guide: a baseline taken after the batch's only call stays; a later change shows next" {
+test "guide: an external save after the first script baseline appears in this result" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2132,19 +2118,14 @@ test "guide: a baseline taken after the batch's only call stays; a later change 
     var guide: Guide = .init(testing.allocator);
     defer guide.deinit();
     try guide.begin(io, cwd);
-    const kept = guide.print.?;
     const script = [_]Call{.{ .name = "bash", .args = "{\"command\":\"make\"}" }};
-    // A file changes after the baseline: the batch keeps its baseline unchecked.
+    // The editor saves after the first script ends and before the guide publishes its result.
     try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "out" });
-    const after: Context = .{ .io = io, .cwd = cwd, .baseline_after = true };
+    const after: Context = .{ .io = io, .cwd = cwd };
     const first = try guide.turn(arena.allocator(), after, &script, false);
-    try testing.expect(std.mem.find(u8, first, "files a command changed") == null);
-    try testing.expectEqual(kept, guide.print.?);
-    // The next batch with a command compares against it: the change shows there.
-    const context: Context = .{ .io = io, .cwd = cwd };
-    const next = try guide.turn(arena.allocator(), context, &script, false);
-    try testing.expect(std.mem.startsWith(u8, next, PREFIX ++
+    try testing.expect(std.mem.startsWith(u8, first, PREFIX ++
         "Changed since the last verification: files a command changed. Next,"));
+    try testing.expectEqual(try tree_print.of(testing.allocator, io, cwd, .{}), guide.print.?);
 }
 
 test "guide: a failed check that stopped a kept run keeps the line's head; the resume line gets C1" {

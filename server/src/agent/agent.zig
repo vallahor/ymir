@@ -2869,7 +2869,6 @@ fn run_batch(native: *Native) TurnError!bool {
     }
     // The tree before the batch: a change no edit explains shows after it.
     const first_batch = native.guide.print == null;
-    var baseline_after = false;
     try native.guide.begin(native.io, native.config.parts.cwd);
     // A long round keeps the cache warm; its pings end with the round, before its results.
     native.ping_round_start(slots[0..count_calls]);
@@ -2911,7 +2910,6 @@ fn run_batch(native: *Native) TurnError!bool {
                     // batch baseline, but its explicit edits still count from its call rows.
                     native.guide.print = null;
                     try native.guide.begin(native.io, native.config.parts.cwd);
-                    baseline_after = count_calls == 1;
                 }
             },
             .reads => try native.run_reads(slots[0..count_calls], order),
@@ -2953,7 +2951,6 @@ fn run_batch(native: *Native) TurnError!bool {
         .answer = answer.items,
         .revert = offers_revert(native.tools.schemas()),
         .results = texts,
-        .baseline_after = baseline_after,
     };
     // A result with the explore block holds the next script: the guide adds no hint.
     const explored = for (texts) |text| {
