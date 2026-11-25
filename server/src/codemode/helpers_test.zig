@@ -126,6 +126,14 @@ test "codemode os: exit closes dirty files and ends even a protected call" {
     }
 }
 
+test "codemode files: require uses the installed io and os tables without reads" {
+    try expect_cases(&.{.{
+        .source = "return require('io') == io and require('os') == os",
+        .text = "true",
+        .calls = "",
+    }});
+}
+
 const RULES = [_]Rule{
     .{
         .name = "bash",

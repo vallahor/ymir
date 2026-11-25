@@ -1530,10 +1530,11 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
-    try lua_load.setup_files(ev);
     // io and os: each effect is a tool call after its capability check (support/io.zig).
     try io_lib.setup(ev);
     try os_lib.setup(ev);
+    // Seed package.loaded with the installed tables, including io and os.
+    try lua_load.setup_files(ev);
     ev.at_end = io_lib.end;
 }
 
