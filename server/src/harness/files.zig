@@ -111,6 +111,7 @@ pub const Context = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
     grep_column: bool = false,
+    searcher: ?*Searcher = null,
     /// The outcome pieces on (`YMIR_OUTCOME`): edit takes near=LINE with `near` and applies an
     /// item written against the original file with `staged`.
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
@@ -1131,8 +1132,7 @@ pub fn walk_for(
 }
 
 /// The files find lists under `start` (a folder) for `pattern`: the walk with the pattern as an
-/// override (`Override`), `.git` and `.ymir/local` out. A negated pattern (`!...`) is no
-/// override: the plain walk.
+/// override. Both routes omit `.git`; only rg omits `.ymir/local`.
 pub fn walk_matching(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -1141,13 +1141,46 @@ pub fn walk_matching(
 ) std.mem.Allocator.Error!Walk {
     const library: ?*const Context = if (context.library_root == null) null else context;
     const top = if (library == null) context.root else start;
-    const override = override_of(pattern, .find);
-    const stop: Stop = .{ .io = context.io };
+    const stop: Stop = .after_ms(context.io, context.stop, SEARCH_MS_MAX);
+    if (library == null) if (context.searcher) |searcher| {
+        const output = searcher.rg_paths(arena, start, pattern, stop) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled, error.Timeout => return .{ .truncated = true },
+        };
+        if (output) |answer| switch (answer) {
+            .failure => return .{ .unlisted = .{ .path = start, .cause = error.AccessDenied } },
+            .bytes => |bytes| {
+                var result: Walk = .{ .backend = .rg };
+                var paths = std.mem.splitScalar(u8, bytes, 0);
+                while (paths.next()) |path| {
+                    const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+                    if (!safe_search_path(name)) continue;
+                    if (result.files.items.len >= WALK_FILES_MAX) {
+                        result.truncated = true;
+                        break;
+                    }
+                    try result.files.append(arena, name);
+                }
+                std.mem.sort([]const u8, result.files.items, {}, path_less);
+                return result;
+            },
+        };
+    };
+    const override = override_of(pattern, .grep);
     return walk_until(arena, context.io, top, start, stop, library, override) catch |err|
         switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled, error.Timeout => unreachable,
         };
+}
+
+fn safe_search_path(path: []const u8) bool {
+    if (path.len == 0 or std.fs.path.isAbsolute(path)) return false;
+    var parts = std.fs.path.componentIterator(path);
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part.name, "..")) return false;
+    }
+    return true;
 }
 
 /// A find pattern or a grep glob that is not negated works as an rg `-g` override: a file it
@@ -4939,7 +4972,7 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
     var listed: std.ArrayList(u8) = .empty;
     for (matched.files.items) |file| try listed.print(arena, "{s};", .{file});
     try testing.expectEqualStrings(".gitignore;a.log;.hidden/c.txt;.ymir/settings.json;" ++
-        "build/b.txt;src/.env;src/main.zig;", listed.items);
+        ".ymir/local/project.json;build/b.txt;src/.env;src/main.zig;", listed.items);
 }
 
 test "harness files: grep rows and find paths sort by part, before the limit cuts them" {

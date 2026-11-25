@@ -228,6 +228,7 @@ fn run_prepared(
         }
     }
     scoped.spill = &harness.spill;
+    scoped.searcher = if (scoped.library_root == null) &harness.search else null;
     const context = &scoped;
     const search: files.Search = .{
         .searcher = if (scoped.library_root == null) &harness.search else null,

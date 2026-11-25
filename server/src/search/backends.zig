@@ -502,6 +502,80 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
 
 // rg ---------------------------------------------------------------------------------------
 
+const Output = union(enum) { bytes: []const u8, failure: []const u8 };
+
+/// Null means that rg did not start. A search error is an answer, not a fallback.
+fn rg_output(
+    searcher: *Searcher,
+    arena: Allocator,
+    cwd: []const u8,
+    argv: []const []const u8,
+    stop: Stop,
+) Error!?Output {
+    try stop.check();
+    const io = searcher.io;
+    var child = std.process.spawn(io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    }) catch return null;
+    defer child.kill(io);
+    var buffer: Io.File.MultiReader.Buffer(2) = undefined;
+    var multi: Io.File.MultiReader = undefined;
+    multi.init(arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+    defer multi.deinit();
+    for (0..RG_READS_MAX) |_| {
+        try stop.check();
+        const ms: i64 = @intCast(stop.left_ms(RG_READ_MS));
+        multi.fill(4096, .{ .duration = .{
+            .raw = .fromMilliseconds(ms),
+            .clock = .awake,
+        } }) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.Timeout => continue,
+            error.Canceled => return error.Canceled,
+            else => return .{ .failure = "search failed: could not read rg output" },
+        };
+        if (multi.reader(0).buffered().len + multi.reader(1).buffered().len > RG_OUTPUT_BYTES_MAX)
+            return .{ .failure = "search failed: rg output exceeded the byte limit" };
+    } else return error.Timeout;
+    multi.checkAnyError() catch return .{ .failure = "search failed: could not read rg output" };
+    const term = child.wait(io) catch return .{ .failure = "search failed: rg did not finish" };
+    if (term != .exited) return .{ .failure = "search failed: rg did not finish" };
+    if (term.exited <= 1) return .{ .bytes = try multi.toOwnedSlice(0) };
+    const errors = std.mem.trim(u8, multi.reader(1).buffered(), " \r\n\t");
+    const prefix = try arena.print("{s}: ", .{std.fs.path.basename(argv[0])});
+    var message: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, errors, '\n');
+    while (lines.next()) |line| {
+        if (message.items.len > 0) try message.append(arena, '\n');
+        const part = if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else line;
+        try message.appendSlice(arena, part[0..@min(part.len, 2048 - message.items.len)]);
+        if (message.items.len >= 2048) break;
+    }
+    return .{ .failure = try arena.print("search failed (exit {d}): {s}", .{
+        term.exited, message.items,
+    }) };
+}
+
+pub fn rg_paths(
+    searcher: *Searcher,
+    arena: Allocator,
+    cwd: []const u8,
+    pattern: []const u8,
+    stop: Stop,
+) Error!?Output {
+    if (searcher.order.load(.acquire) == .builtin) return null;
+    const program = searcher.rg orelse return null;
+    return searcher.rg_output(arena, cwd, &.{
+        program, "--no-config", "--files", "--null", "--color", "never",
+        "-g",    pattern,       "-g",      "!.git",  "-g",      "!.ymir/local",
+        ".",
+    }, stop);
+}
+
 fn by_rg(
     searcher: *Searcher,
     arena: Allocator,
