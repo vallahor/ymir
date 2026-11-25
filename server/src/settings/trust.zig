@@ -568,6 +568,9 @@ fn prepare_save(
         if (!std.mem.eql(u8, ancestor, resolved[0..n])) return error.LinkedFolder;
         break;
     } else return error.UnsafeFolder;
+    // The existing chain must pass the folder policy before any descendant is made: a refused
+    // save leaves no new folder behind.
+    if (!private.safe_folders(ancestor)) return error.UnsafeFolder;
     if (cwd.statFile(io, state, .{ .follow_symlinks = false })) |stat| {
         if (stat.kind == .sym_link) return error.LinkedFolder;
         if (stat.kind != .directory) return error.UnsafeFolder;
@@ -982,6 +985,25 @@ test "workspace trust: a read, a save and /ymir-trust refuse a store under a fol
     try testing.expectEqualStrings("ymir-server --trust-save: Workspace trust user directory " ++
         "ownership or permissions are unsafe\n", err.written());
     try testing.expectEqualStrings(before, try folder_snapshot(arena, state));
+}
+
+test "workspace trust: an unsafe ancestor refuses the save before any folder is made" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    try fixture.tmp.dir.createDirPath(io, "open");
+    const open = try fixture.path(arena, "open");
+    const open_z = try arena.dupeSentinel(u8, open, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(open_z, 0o775));
+    defer _ = std.c.chmod(open_z, 0o755);
+    const store_path = try fixture.path(arena, "open/a/state/" ++ STORE_FILE);
+    const repo = try fixture.path(arena, "repo");
+    try testing.expectError(error.Unsafe, trust(arena, io, store_path, repo, 1));
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.statFile(io, "open/a", .{}));
 }
 
 test "workspace trust: an unsafe store is untrusted, fails closed and is not written" {
