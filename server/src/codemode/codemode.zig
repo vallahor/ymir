@@ -1572,8 +1572,16 @@ fn effects_store(
         .{ .path = path, .content = content },
         .{},
     );
-    const effect = link.effect_of("write");
-    const result = try nested_call(ev, link.runner, "write", args, false, effect, .ok);
+    const effect = link.effect_of(.write);
+    const result = try nested_call(
+        ev,
+        link.runner,
+        .{ .builtin = .write },
+        args,
+        false,
+        effect,
+        .ok,
+    );
     return if (result.failed) result.text else "";
 }
 
@@ -1617,8 +1625,8 @@ fn effects_process(
     const ev: *Eval = @ptrCast(@alignCast(context));
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
-    const effect = link.effect_of("bash");
-    const result = try nested_call(ev, link.runner, "bash", args, true, effect, .ok);
+    const effect = link.effect_of(.bash);
+    const result = try nested_call(ev, link.runner, .{ .builtin = .bash }, args, true, effect, .ok);
     const Details = struct { exit: ?u32 = null };
     const details = std.json.parseFromSliceLeaky(
         Details,
@@ -1772,7 +1780,15 @@ fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Valu
 /// A recent plain result's call made again, as data: a second call of the tool.
 fn structured_again(ev: *Eval, runner: *Runner, call: recent_text.Call) LuaFailure!Value {
     const tool = runner.tools[call.index];
-    const result = try nested_call(ev, runner, tool.name, call.args_json, true, tool.effect, .ok);
+    const result = try nested_call(
+        ev,
+        runner,
+        .decode(tool.name),
+        call.args_json,
+        true,
+        tool.effect,
+        .ok,
+    );
     const out = try give_result(ev, runner, tool.name, result, .{ .structured = true });
     return lib.arg(out, 0);
 }
@@ -2279,7 +2295,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     const result = try nested_call(
         ev,
         runner,
-        tool.name,
+        .decode(tool.name),
         args_json,
         form.structured,
         tool.effect,
@@ -2359,7 +2375,7 @@ const CatalogJob = union(enum) { started: catalog_module.CallId, refused: Result
 
 const NestedCall = struct {
     job: CatalogJob,
-    name: []const u8,
+    target: catalog_module.CallName,
     args_json: []const u8,
     path: []const u8,
     effect: catalog_module.Effect,
@@ -2379,17 +2395,17 @@ const NestedCall = struct {
 fn nested_call(
     ev: *Eval,
     runner: *Runner,
-    name: []const u8,
+    target: catalog_module.CallName,
     args_json: []const u8,
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!Result {
     if (effect != .read) try drain_handles(runner, runner.handles.len);
-    const call = try begin_nested(ev, runner, name, args_json, structured, effect, expect);
+    const call = try begin_nested(ev, runner, target, args_json, structured, effect, expect);
     runner.job_arg_peak = @max(
         runner.job_arg_peak,
-        runner.handle_arg_bytes + name.len + args_json.len,
+        runner.handle_arg_bytes + target.spelling().len + args_json.len,
     );
     // A read can start alongside earlier reads. Record completions in dispatch order.
     const drained = drain_handles(runner, runner.handles.len);
@@ -2404,12 +2420,13 @@ fn nested_call(
 fn begin_nested(
     ev: *Eval,
     runner: *Runner,
-    name: []const u8,
+    target: catalog_module.CallName,
     args_json: []const u8,
     structured: bool,
     effect: catalog_module.Effect,
     expect: Expect,
 ) LuaFailure!NestedCall {
+    const name = target.spelling();
     if (effect != .read) {
         try refuse_after_read_error(ev, runner);
         runner.effect_ran = true;
@@ -2429,7 +2446,6 @@ fn begin_nested(
         runner.stop_at = try stop_position(runner, name, args_json);
     }
     try eval.check_stop(ev, 0);
-    const target = catalog_module.CallName.decode(name);
     switch (target) {
         .builtin => |kind| switch (kind) {
             .bash => try runner.clock.cover(ev.arena, args_json),
@@ -2467,7 +2483,7 @@ fn begin_nested(
     runner.observed = number;
     return .{
         .job = job,
-        .name = name,
+        .target = target,
         .args_json = args_json,
         .path = path,
         .stmt = ev.stmt_index,
@@ -2522,7 +2538,7 @@ fn begin_handle(
     const call = try begin_nested(
         ev,
         runner,
-        tool.name,
+        .decode(tool.name),
         owned_args,
         form.structured,
         tool.effect,
@@ -2543,7 +2559,7 @@ fn drain_handles(runner: *Runner, end: usize) Allocator.Error!void {
     for (runner.handle_head..@max(runner.handle_head, end)) |index| {
         const call = runner.handles.items(.call)[index];
         runner.handle_head += 1; // Catalog.wait consumes the job even when it fails.
-        runner.handle_arg_bytes -= call.name.len + call.args_json.len;
+        runner.handle_arg_bytes -= call.target.spelling().len + call.args_json.len;
         const state = &runner.handles.items(.state)[index];
         state.* = .taken;
         const result = wait_catalog(runner, runner.arena, call.job) catch |err| switch (err) {
@@ -2590,7 +2606,7 @@ fn await_handle(ev: *Eval, runner: *Runner, handle: HandleId) LuaFailure!Value {
     const call = runner.handles.items(.call)[index];
     const form = runner.handles.items(.form)[index];
     runner.last_details = result.details_json;
-    const results = try give_result(ev, runner, call.name, result, form);
+    const results = try give_result(ev, runner, call.target.spelling(), result, form);
     if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
         if (call.change) |change| try attach_revert(ev, results[0], change);
     }
@@ -2656,9 +2672,9 @@ fn record_nested(
 ) Allocator.Error!Result {
     runner.gate_refused = call.refused;
     var result = original;
-    const name = call.name;
+    const target = call.target;
+    const name = target.spelling();
     const args_json = call.args_json;
-    const target = catalog_module.CallName.decode(name);
     const read = call.effect == .read;
     if (runner.options.observer) |observer| observer.ended(
         observer.context,
@@ -2882,8 +2898,8 @@ const Link = struct {
         return .{ .context = link, .vtable = &VTABLE };
     }
 
-    fn effect_of(link: *Link, name: []const u8) catalog_module.Effect {
-        return if (link.runner.catalog.find(name)) |tool| tool.effect else .write;
+    fn effect_of(link: *Link, kind: harness_catalog.Kind) catalog_module.Effect {
+        return if (link.runner.catalog.find(@tagName(kind))) |tool| tool.effect else .write;
     }
 
     fn read(context: *anyopaque, arena: Allocator, path: []const u8) LuaFailure!file_helpers.Read {
@@ -2892,10 +2908,10 @@ const Link = struct {
         const result = try nested_call(
             link.ev,
             link.runner,
-            "read",
+            .{ .builtin = .read },
             args,
             true,
-            link.effect_of("read"),
+            link.effect_of(.read),
             .ok,
         );
         if (result.failed) {
@@ -2941,10 +2957,10 @@ const Link = struct {
         const result = try nested_call(
             link.ev,
             link.runner,
-            "read",
+            .{ .builtin = .read },
             args,
             true,
-            link.effect_of("read"),
+            link.effect_of(.read),
             .ok,
         );
         if (result.failed) {
@@ -2986,10 +3002,10 @@ const Link = struct {
         const result = try nested_call(
             link.ev,
             link.runner,
-            "find",
+            .{ .builtin = .find },
             args,
             true,
-            link.effect_of("find"),
+            link.effect_of(.find),
             .ok,
         );
         if (result.failed) return .{ .err = result.text };
@@ -3022,10 +3038,10 @@ const Link = struct {
         const result = try nested_call(
             link.ev,
             link.runner,
-            "write",
+            .{ .builtin = .write },
             args,
             false,
-            link.effect_of("write"),
+            link.effect_of(.write),
             .ok,
         );
         return if (result.failed) result.text else "";
@@ -3167,10 +3183,10 @@ fn restore_put(context: *anyopaque, path: []const u8, content: ?[]const u8) LuaF
     const result = try nested_call(
         link.ev,
         link.runner,
-        "bash",
+        .{ .builtin = .bash },
         args,
         false,
-        link.effect_of("bash"),
+        link.effect_of(.bash),
         .ok,
     );
     return if (result.failed) result.text else "";
@@ -3327,7 +3343,15 @@ fn lua_lsp(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         "lsp{}: this session has no lsp tool",
     );
     const args_json = try ev.arena.dupe(u8, try json.encode(ev, &.{fields}));
-    const result = try nested_call(ev, runner, tool.name, args_json, true, tool.effect, .ok);
+    const result = try nested_call(
+        ev,
+        runner,
+        .decode(tool.name),
+        args_json,
+        true,
+        tool.effect,
+        .ok,
+    );
     if (result.failed) return eval.throw_at_caller(ev, result.text);
     return lib.ret1(
         ev,
@@ -3696,7 +3720,15 @@ fn call_wait_tools(
             .id = args.call,
             .timeout = args.seconds,
         }, .{ .emit_null_optional_fields = false });
-        const result = try nested_call(ev, runner, "msg", payload, false, .agents, .ok);
+        const result = try nested_call(
+            ev,
+            runner,
+            .{ .other = "msg" },
+            payload,
+            false,
+            .agents,
+            .ok,
+        );
         if (result.failed) return tool_error(ev, "msg", result.text);
         return result;
     }
@@ -3708,7 +3740,15 @@ fn call_wait_tools(
             .id = id,
             .timeout = if (notice == null) args.seconds else 0,
         }, .{});
-        const result = try nested_call(ev, runner, "worker", payload, false, .agents, .ok);
+        const result = try nested_call(
+            ev,
+            runner,
+            .{ .other = "worker" },
+            payload,
+            false,
+            .agents,
+            .ok,
+        );
         if (result.failed) return tool_error(ev, "worker", result.text);
         const got = std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;

@@ -427,13 +427,16 @@ pub const POPEN_WRITE_LINE = "io.popen: mode \"w\" is not supported here: the co
 
 fn io_popen(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const command = try check_path(ev, args, 0, "popen");
-    var mode: []const u8 = "r";
-    if (lib.arg(args, 1).kind != .nil) mode = try check_path(ev, args, 1, "popen");
-    const writes = std.mem.eql(u8, mode, "w");
-    if (!writes and !std.mem.eql(u8, mode, "r")) {
-        return lib.arg_error(ev, 1, "popen", "invalid mode");
+    const Mode = enum { r, w };
+    const mode: Mode = if (lib.arg(args, 1).kind == .nil) .r else mode: {
+        const spelling = try check_path(ev, args, 1, "popen");
+        break :mode std.meta.stringToEnum(Mode, spelling) orelse
+            return lib.arg_error(ev, 1, "popen", "invalid mode");
+    };
+    switch (mode) {
+        .r => {},
+        .w => return eval.throw_at_caller(ev, POPEN_WRITE_LINE),
     }
-    if (writes) return eval.throw_at_caller(ev, POPEN_WRITE_LINE);
     switch (try cm_io.popen(&ev.io.core, ev.arena, command)) {
         .fail => |fl| return result_fail(ev, fl),
         .file => return lib.ret1(ev, value.table_value(try new_table(ev))),
