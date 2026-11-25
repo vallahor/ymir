@@ -58,7 +58,7 @@ pub const Diagnostics = struct {
 pub fn describe(err: StreamError, diagnostics: Diagnostics) []const u8 {
     return switch (err) {
         error.FrameTooLarge => "a frame is over 8 MiB",
-        error.StreamTooLarge => "the stream is over 16 MiB",
+        error.StreamTooLarge => "custom provider transport exceeds total byte limit",
         error.TerminalMissing => "the stream ended without a terminal event",
         error.CallbackFailed, error.EventInvalid => diagnostics.message,
         error.NoJson => "the stream callback returned no JSON",

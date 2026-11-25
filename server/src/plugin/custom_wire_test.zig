@@ -403,7 +403,7 @@ test "custom wire stream: 16 MiB of transport bytes pass and one byte more fails
     try testing.expectError(error.StreamTooLarge, stream.push(scratch, "\n", &events, null));
     try testing.expectEqual(0, fake.calls);
     try testing.expectEqualStrings(
-        "the stream is over 16 MiB",
+        "custom provider transport exceeds total byte limit",
         custom_wire.describe(error.StreamTooLarge, .{}),
     );
 }
