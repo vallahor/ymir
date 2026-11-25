@@ -5236,7 +5236,10 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 try put(ev, row, "timed_out", bool_value(timed_out));
                 try put(ev, row, "spill", try get_field(ev, r, "spill"));
                 try put(ev, row, "lines", try get_field(ev, r, "lines"));
-                const output = either(try get_field(ev, r, "tail"), try get_field(ev, r, "text"));
+                // The public run supplies an empty tail even when no tail was sampled.
+                const metadata = try get_field(ev, r, "metadata");
+                const tail = if (metadata.kind == .table) get(ev, metadata.u.t, "tail") else NIL;
+                const output = either(tail, try get_field(ev, r, "text"));
                 try put_text(
                     ev,
                     row,
