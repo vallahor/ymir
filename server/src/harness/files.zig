@@ -1247,16 +1247,29 @@ pub fn walk_matching(
     start: []const u8,
     pattern: []const u8,
 ) std.mem.Allocator.Error!Walk {
+    return list_matching(arena, context, start, pattern, .{
+        .searcher = context.searcher,
+        .stop = .after_ms(context.io, context.stop, SEARCH_MS_MAX),
+    });
+}
+
+fn list_matching(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    start: []const u8,
+    pattern: []const u8,
+    search: Search,
+) error{OutOfMemory}!Walk {
     const library: ?*const Context = if (context.library_root == null) null else context;
     const top = if (library == null) context.root else start;
-    const stop: Stop = .after_ms(context.io, context.stop, SEARCH_MS_MAX);
-    if (library == null) if (context.searcher) |searcher| {
+    const stop = search.stop;
+    if (library == null) if (search.searcher) |searcher| {
         const output = searcher.rg_paths(arena, start, pattern, stop) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |cause| return .{ .failure = try stopped(arena, "find", cause) },
         };
         if (output) |answer| switch (answer) {
-            .failure => |note| return .{ .failure = .{ .failed = true, .text = note } },
+            .failure => |note| return .{ .backend = .rg, .failure = .{ .failed = true, .text = note } },
             .bytes => |bytes| {
                 var result: Walk = .{ .backend = .rg };
                 var paths = std.mem.splitScalar(u8, bytes, 0);
@@ -2603,8 +2616,8 @@ pub fn grep(
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path", "glob" })) |failed| return failed;
-    const pattern = args.string("pattern") orelse return fail(arena, "grep needs pattern", .{});
-    if (pattern.len == 0) return fail(arena, "grep needs a pattern that is not empty", .{});
+    const pattern = args.string("pattern") orelse "";
+    if (pattern.len == 0) return fail(arena, "pattern is empty", .{});
     const glob = args.string("glob");
     var form: GrepForm = switch (args.get("expand") orelse .null) {
         .bool => |on| if (on) .definition else .plain,
@@ -3063,7 +3076,8 @@ pub fn find(
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path" })) |failed| return failed;
-    const pattern = args.string("pattern") orelse return fail(arena, "find needs pattern", .{});
+    const pattern = args.string("pattern") orelse "";
+    if (pattern.len == 0) return fail(arena, "pattern is empty", .{});
     const limit = search_limit(args, FIND_SHOWN_DEFAULT, SHOWN_MAX) orelse
         return fail(arena, LIMIT_INVALID, .{});
     const full = try resolve(arena, context, args.string("path") orelse ".");
@@ -3071,32 +3085,23 @@ pub fn find(
         .kind => {},
         .failed => |failed| return failed,
     }
-    const override = override_of(pattern, .find);
-    var walked = (if (context.library_root != null)
-        walk_until(arena, context.io, full, full, search.stop, context, override)
-    else if (override != null)
-        walk_until(arena, context.io, context.root, full, search.stop, null, override)
-    else
-        search_files(
-            arena,
-            context.io,
-            search,
-            context.root,
-            full,
-            .list,
-        )) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled, error.Timeout => |stop| return stopped(arena, "find", stop),
+    const walked = try list_matching(arena, context, full, pattern, search);
+    const first = if (search.searcher) |searcher| searcher.order.load(.acquire) else .builtin;
+    const wanted = if (first == .rg) Searcher.Backend.rg else walked.backend;
+    const backend_details = try search_details(arena, walked.backend, wanted);
+    if (walked.failure) |failure| return .{
+        .text = failure.text,
+        .failed = true,
+        .details_json = backend_details,
     };
     if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
     const prefix = try walk_prefix(arena, context, full);
-    try filter_candidates(arena, context, full, &walked);
     // Sorted before the limit: the cut keeps the first paths in this order.
     std.mem.sort([]const u8, walked.files.items, {}, path_less);
     var paths: std.ArrayList([]const u8) = .empty;
     var total: u64 = 0;
     for (walked.files.items) |file| {
-        if (!glob_keeps(pattern, file)) continue;
+        if (walked.backend != .rg and !glob_keeps(pattern, file)) continue;
         total += 1;
         if (paths.items.len < limit)
             try paths.append(arena, try std.mem.concat(arena, u8, &.{ prefix, file }));
@@ -3122,7 +3127,7 @@ pub fn find(
         arena,
         .{ .paths = paths.items, .total = total, .truncated = walked.truncated or
             paths.items.len < total },
-    ) else "";
+    ) else backend_details;
     return .{ .text = out.written(), .details_json = try with_dropped(arena, details, walked.dropped) };
 }
 
@@ -4401,6 +4406,36 @@ test "harness files: searches omit a refused descendant and keep the admitted si
     }
 }
 
+test "harness files: public find selects rg and reports its glob error" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("hit.txt", "hit\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = try testing.environ.getAlloc(arena, "PATH"), .order = .rg });
+    if (searcher.rg == null) return error.SkipZigTest;
+    const search: Search = .{ .searcher = &searcher, .stop = .{ .io = testing.io } };
+    for ([_][]const u8{ "*.txt", "*.miss", "[" }, 0..) |pattern, index| {
+        const args = Args.parse(arena, try json(arena, .{ .pattern = pattern }));
+        const result = try find(arena, &fixture.context, args, false, search);
+        try testing.expectEqualStrings("{\"search\":\"rg\"}", result.details_json);
+        try testing.expectEqual(index == 2, result.failed);
+        switch (index) {
+            0 => try testing.expect(std.mem.find(u8, result.text, "hit.txt") != null),
+            1 => try testing.expectEqualStrings("No files", result.text),
+            else => try testing.expect(std.mem.startsWith(u8, result.text, "search failed (exit 2)")),
+        }
+    }
+    inline for (.{ grep, find }) |tool| {
+        const result = try fixture.search(tool, "{\"pattern\":\"\"}", false);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings("pattern is empty", result.text);
+    }
+}
+
 test "harness files: internal byte reads return bounded pieces and the file size" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -5457,8 +5492,9 @@ test "harness files: a find pattern and a grep glob keep hidden and ignored matc
         .{
             .find = true,
             .args = "{\"pattern\":\"**/*\"}",
-            .text = "summary: 6 files in 5 folders\n\"./\"[2]: .gitignore,a.log\n" ++
-                "\".hidden/\"[1]: c.txt\n\".ymir/\"[1]: settings.json\n\"build/\"[1]: b.txt\n" ++
+            .text = "summary: 7 files in 6 folders\n\"./\"[2]: .gitignore,a.log\n" ++
+                "\".hidden/\"[1]: c.txt\n\".ymir/local/\"[1]: project.json\n" ++
+                "\".ymir/\"[1]: settings.json\n\"build/\"[1]: b.txt\n" ++
                 "\"src/\"[1]: main.zig\n",
         },
         // A folder the pattern does not match keeps the walk's rules.
