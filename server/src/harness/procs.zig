@@ -1425,6 +1425,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
                     if (slot.fresh) {
                         // The waiter owns this group until every writer closes the pipe.
                         slot.eof_group = group;
+                        if (slot.stop != .none) procs.end_eof_group(slot);
                     } else {
                         for (std.enums.values(Channel)) |ch| procs.read_channel(index, ch);
                         if (procs.keep_group(group, slot.group_file)) |i| {
@@ -1852,7 +1853,12 @@ fn send_command(procs: *Procs, index: usize) void {
             const socket = slot.fds.get(.socket);
             if (slot.child_live and slot.child.end == null and socket >= 0) {
                 if (slot.keep_group and procs.records_dir.len != 0 and builtin.os.tag == .macos) {
-                    slot.group_file = group_records.register(
+                    const Register = *const @TypeOf(group_records.session);
+                    const register: Register = if (slot.fresh)
+                        group_records.session
+                    else
+                        group_records.register;
+                    slot.group_file = register(
                         procs.io,
                         procs.records_dir,
                         slot.child.os.pid,
@@ -1868,6 +1874,7 @@ fn send_command(procs: *Procs, index: usize) void {
                     &.{ @tagName(slot.streams), "\x00", slot.command.items, "\x00" },
                 )) {
                     slot.child.os.keep_group = slot.keep_group;
+                    slot.child.os.keep_session = slot.fresh;
                     break;
                 }
             }

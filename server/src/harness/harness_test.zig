@@ -566,6 +566,9 @@ test "harness bash: a full shell pool runs a fresh command until EOF" {
     const arena = fixture.arena_state.allocator();
     // Each request owns its slot until take, even if its command ends early.
     const Procs = @import("procs.zig");
+    const status_args = "{\"command\":\"printf %s \\\"$YMIR_TOOL_STATUS\\\"\"}";
+    const warm_path = fixture.bash(status_args).text;
+    try testing.expect(std.fs.path.isAbsolute(warm_path));
     var held: [Procs.SLOTS_MAX]Procs.SlotId = undefined;
     var count: usize = 0;
     defer {
@@ -602,6 +605,48 @@ test "harness bash: a full shell pool runs a fresh command until EOF" {
     try testing.expectEqual(11, obj.get("stdout_bytes").?.integer);
     try testing.expectEqual(0, obj.get("stderr_bytes").?.integer);
     try testing.expect(obj.get("cwd") == null);
+    const fresh_path = fixture.bash(status_args).text;
+    try testing.expect(std.fs.path.isAbsolute(fresh_path));
+    try testing.expect(!std.mem.eql(u8, warm_path, fresh_path));
+    const signalled = fixture.bash("{\"command\":\"kill -TERM $$\"}");
+    const signal = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        signalled.details_json,
+        .{},
+    )).object;
+    try testing.expect(signalled.failed);
+    try testing.expectEqual(15, signal.get("exit").?.integer);
+    try testing.expect(signal.get("shell_ended") == null);
+    try testing.expect(!signal.get("warm").?.bool);
+    const timed = fixture.bash("{\"command\":\"trap 'exit 23' TERM; sleep 20\",\"timeout\":0.5}");
+    const timeout = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        timed.details_json,
+        .{},
+    )).object;
+    try testing.expect(timed.failed);
+    try testing.expectEqual(23, timeout.get("exit").?.integer);
+    try testing.expectEqualStrings("timeout", timeout.get("killed").?.string);
+    try testing.expect(timeout.get("shell_ended") == null);
+    if (builtin.os.tag == .macos) {
+        const outside = fixture.bash(
+            \\{"command":"set -m; sleep 12 & echo $! >member; exit 4","timeout":0.5}
+        );
+        const end = (try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            outside.details_json,
+            .{},
+        )).object;
+        try testing.expectEqualStrings("timeout", end.get("killed").?.string);
+        try testing.expectEqual(4, end.get("exit").?.integer);
+        var buf: [32]u8 = undefined;
+        const value = try fixture.tmp.dir.readFile(testing.io, "root/member", &buf);
+        const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, value, "\n"), 10);
+        try testing.expectEqual(std.c.E.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
+    }
 }
 
 test "harness bash: a missing shell reports the spawn error" {

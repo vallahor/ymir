@@ -567,6 +567,10 @@ fn facts_of(
         .ended_in = ended_in(finished.cwd, base),
         .no_output = no_output,
     };
+    if (finished.fresh) {
+        facts.code = exit_code(finished.end);
+        return facts;
+    }
     if (stop != .none) {
         facts.code = bash_facts.EXIT_KILLED;
         return facts;
