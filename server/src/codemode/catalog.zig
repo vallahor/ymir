@@ -55,6 +55,8 @@ pub const Tool = struct {
     /// The schema lists every field: codemode takes typos, drops unknown fields and names
     /// missing required ones before the call (tool_fields.zig).
     strict: bool = false,
+    /// The native plan receiver takes lists for its plan and step fields.
+    plan_lists: bool = false,
     /// Why codemode does not call this tool from a script (null: it may).
     nested_refusal: ?[]const u8 = null,
     /// False: only a helper of the same name calls the tool; a script does not see it

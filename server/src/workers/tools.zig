@@ -292,6 +292,7 @@ pub const TOOLS = [_]Tool{
         .name = "plan",
         .description = PLAN_DESCRIPTION,
         .schema_json = PLAN_SCHEMA,
+        .plan_lists = true,
         .effect = .agents,
         .fields = &.{
             "accept", "action",  "after", "all",   "brief",  "checks",  "decision", "evidence",

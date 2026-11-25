@@ -2070,7 +2070,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         form.note = fixed.note;
         dropped = fixed.dropped;
     }
-    const args_json = try call_args(ev, tool.name, fields, &form, dropped);
+    const args_json = try call_args(ev, &tool, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
@@ -3690,13 +3690,14 @@ fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFail
 /// The arguments as one JSON object, without the codemode fields (expect, always).
 fn call_args(
     ev: *Eval,
-    name: []const u8,
+    tool: *const Tool,
     fields: Value,
     form: *CallForm,
     dropped: []const []const u8,
 ) LuaFailure![]const u8 {
     if (fields.kind == .nil) return "{}";
     const t = fields.u.t;
+    const name = tool.name;
     try read_expect(ev, name, t, form);
     const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     var key = NIL;
@@ -3727,7 +3728,7 @@ fn call_args(
         count += 1;
     }
     if (count == 0) return "{}";
-    if (std.meta.stringToEnum(enum { plan }, name) != null) plan_arrays(ev, t, copy);
+    if (tool.plan_lists) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
     return ev.arena.dupe(u8, text);
