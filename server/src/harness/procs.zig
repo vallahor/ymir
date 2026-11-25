@@ -571,7 +571,7 @@ const Slot = struct {
     job_sent: std.atomic.Value(bool) = .init(false),
     /// Set by a caller; the thread acts on it.
     cancel: outcome.Stop = .none,
-    sampling: bool = false,
+    completion: enum { open, sampling, committed } = .open,
     command: std.ArrayList(u8) = .empty,
     timeout_ns: u64 = 0,
     // The thread's side.
@@ -1005,6 +1005,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.plain = plain;
     slot.sandbox_change = if (request.track_sandbox) procs.sandbox_changed(index) else null;
     slot.cancel = .none;
+    slot.completion = .open;
     slot.done.reset();
     slot.job_sent.store(false, .release);
     if (request.job) {
@@ -1101,9 +1102,9 @@ pub fn timeout_stack_pid(procs: *Procs, id: SlotId) i32 {
     procs.mutex.lockUncancelable(procs.io);
     defer procs.mutex.unlock(procs.io);
     const slot = &procs.slots[@backingInt(id)];
-    if (slot.done.isSet() or slot.cancel != .none) return 0;
+    if (slot.completion != .open or slot.cancel != .none) return 0;
     slot.cancel = .timeout;
-    slot.sampling = true;
+    slot.completion = .sampling;
     return slot.pid.load(.acquire);
 }
 
@@ -1112,8 +1113,10 @@ pub fn cancel(procs: *Procs, id: SlotId, why: outcome.Stop) void {
     assert(why != .none);
     const slot = &procs.slots[@backingInt(id)];
     procs.mutex.lockUncancelable(procs.io);
-    slot.sampling = false;
-    if (slot.cancel == .none) slot.cancel = why;
+    if (slot.completion != .committed) {
+        slot.completion = .open;
+        if (slot.cancel == .none) slot.cancel = why;
+    }
     procs.mutex.unlock(procs.io);
     procs.wake();
 }
@@ -1414,6 +1417,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
             if (!IS_WINDOWS and part == Child.PART_EXIT and slot.child.os.keep_group) {
                 // Order the exit against a cancel posted before this event was serviced.
                 procs.mutex.lockUncancelable(procs.io);
+                if (!slot.fresh) slot.completion = .committed;
                 if (slot.stop == .none) slot.stop = slot.cancel;
                 procs.mutex.unlock(procs.io);
                 if (slot.stop != .none) slot.child.kill();
@@ -1581,7 +1585,7 @@ fn service(procs: *Procs) void {
                 sends[index] = true;
             },
             .running => {
-                if (slot.cancel != .none and slot.stop == .none and !slot.sampling)
+                if (slot.cancel != .none and slot.stop == .none and slot.completion == .open)
                     cancels[index] = slot.cancel;
             },
             .releasing => releases[index] = true,
@@ -1969,8 +1973,15 @@ fn check_end(procs: *Procs, index: usize) void {
                     if (!slot.child.done()) return;
                 } else if (slot.has_channels()) return;
             }
+            // Fresh shells commit at EOF, not at leader exit. A prior timeout wins.
+            procs.mutex.lockUncancelable(procs.io);
+            slot.completion = .committed;
+            if (slot.stop == .none) slot.stop = slot.cancel;
+            procs.mutex.unlock(procs.io);
             if (!IS_WINDOWS) if (slot.eof_group) |group| {
-                _ = procs.keep_group(group, slot.group_file);
+                if (slot.stop == .none) {
+                    _ = procs.keep_group(group, slot.group_file);
+                } else procs.end_recorded(group, slot.group_file);
                 slot.eof_group = null;
                 slot.group_file = null;
             };

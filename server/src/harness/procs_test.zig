@@ -822,6 +822,43 @@ test "harness procs: orderly end gives a writer time and reaps its leader" {
     }
 }
 
+test "harness procs: a reserved timeout wins when the leader exits during the stack read" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try start_plain(&fixture, false);
+    defer fixture.deinit();
+    fixture.no_stop = .init(false);
+    const io = testing.io;
+    const id = try fixture.procs.submit(.{
+        .command = "sleep 300 & echo $!; touch ready; " ++
+            "for ((i=0;i<500;i++)); do test -f exit && exit 7; sleep .01; done; exit 8",
+        .keep_group = true,
+    });
+    for (0..500) |_| {
+        fixture.tmp.dir.access(io, "root/ready", .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                try io.sleep(.fromMilliseconds(10), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(fixture.procs.timeout_stack_pid(id) > 1);
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/exit", .data = "" });
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
+    fixture.procs.cancel(id, .timeout);
+    const call = try fixture.procs.take(id, fixture.arena_state.allocator());
+    try testing.expectEqual(.timeout, call.stop);
+    try testing.expectEqual(7, call.end.exited);
+    const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, call.output, "\n"), 10);
+    for (0..200) |_| {
+        if (std.c.errno(std.c.kill(pid, @fromBackingInt(0))) == .SRCH) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+}
+
 test "harness procs: the bounded group table reuses an empty group" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -839,10 +876,32 @@ test "harness procs: the bounded group table reuses an empty group" {
             } else return error.TestUnexpectedResult;
         }
         const first = "(while ! test -f go; do sleep .02; done) & echo $!";
-        const call = try fixture.run(.{
-            .command = if (i == 0) first else "sleep 300 & echo $!",
+        // The last member holds its TERM receipt open during the post-exit orderly end.
+        const full = "(trap 'touch claimed; sleep .8; exit' TERM; touch ready; " ++
+            "while :; do sleep .02; done) & echo $!; while ! test -f ready; do :; done; exit 7";
+        const id = try fixture.procs.submit(.{
+            .command = if (i == 0) first else if (i == 64) full else "sleep 300 & echo $!",
             .keep_group = true,
         });
+        if (i == 64) {
+            for (0..500) |_| {
+                fixture.tmp.dir.access(testing.io, "root/claimed", .{}) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        try testing.io.sleep(.fromMilliseconds(5), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+                break;
+            } else return error.TestUnexpectedResult;
+            try testing.expectEqual(0, fixture.procs.timeout_stack_pid(id));
+        }
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
+        const call = try fixture.procs.take(id, fixture.arena_state.allocator());
+        if (i == 64) {
+            try testing.expectEqual(.none, call.stop);
+            try testing.expectEqual(7, call.end.exited);
+        }
         pid.* = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, call.output, "\n"), 10);
         const result = std.c.errno(std.c.kill(pid.*, @fromBackingInt(0)));
         try testing.expectEqual(if (i == 64) std.c.E.SRCH else std.c.E.SUCCESS, result);
