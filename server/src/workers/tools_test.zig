@@ -620,20 +620,42 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     try testing.expectEqual(@as(u32, 1), notices);
 }
 
-test "workers tools: start and plan steps pass the same policy; the worker refuses what it denies" {
+test "workers tools: start, native worker and plan steps enforce both deny rules" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     rig.coordinator.caller.policy =
         \\{"rules":[{"deny":"exec rm *"}]}
     ;
+    const memory = rig.arena.allocator();
+    const project = try rig.tmp.dir.realPathFileAlloc(testing.io, "project.db", memory);
+    const plans = try rig.tmp.dir.realPathFileAlloc(testing.io, "planner.db", memory);
+    var native: @import("../runner/coordination.zig") = undefined;
+    try native.open(testing.allocator, testing.io, rig.fake_clock.clock(), .{
+        .project_db = try memory.dupeSentinel(u8, project, 0),
+        .planner_db = try memory.dupeSentinel(u8, plans, 0),
+        .caller = rig.coordinator.caller,
+    });
+    defer native.deinit();
+    // Use the native worker tool. Its scheduler requests go to this test's host.
+    rig.coordinator.control = native.coordinator.control;
+    native.coordinator.control = rig.direct.control();
+    const started = try rig.go(
+        \\text(tools.worker{action="start", task="b", name="two", scout_skip="no files",
+        \\  policy={rules={{deny="exec git push *"}}}})
+    );
+    rig.coordinator.control = rig.direct.control();
     _ = try rig.go(
         \\start{task="a", name="one", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}
         \\tools.plan{title="P", steps={{title="s1", task="c", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}}}
     );
-    try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
+    const expected = try rig.arena.allocator().print("Started {s} (worker) in /p, with no " ++
+        "worktree of its own. You get a message when it ends; keep working meanwhile. " ++
+        "Scout skipped: \"no files\".", .{rig.scheduler.actor.get(0).id});
+    try testing.expectEqualStrings(expected, started.text);
     const roots: policy_module.Roots = .{
         .home = "/h",
         .project = "/p",
@@ -664,8 +686,8 @@ test "workers tools: start and plan steps pass the same policy; the worker refus
         arena.allocator(),
         rig.coordinator.caller.plan,
     )).?;
-    try testing.expectEqualStrings(rig.scheduler.actor.get(1).id, plan.steps[0].who);
-    try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(1).step);
+    try testing.expectEqualStrings(rig.scheduler.actor.get(2).id, plan.steps[0].who);
+    try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(2).step);
 }
 
 test "workers tools: decisions is a tool, not a global helper" {
