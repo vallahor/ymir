@@ -562,7 +562,7 @@ fn load_stamped(
     const before = if (stamp != null) file.stat(context.io) catch null else null;
     var reader = file.reader(context.io, &.{});
     const bytes = reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
-        error.ReadFailed => return error.InputOutput,
+        error.ReadFailed => return reader.err.?,
         else => |other| return other,
     };
     if (before) |first| {
@@ -3630,6 +3630,21 @@ test "harness files: read numbers lines, pages with offset and refuses binary fi
         "src is a folder, not a file: list it with ls{path=...} or find{pattern=\"dir/**/*.ext\"}",
         folder.text,
     );
+}
+
+test "harness files: a ranged folder read keeps the folder refusal" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/parser.zig", "");
+    for ([_][]const u8{ "\"offset\":1", "\"limit\":1" }) |selector| {
+        const arena = fixture.arena_state.allocator();
+        const args = try arena.print("{{\"path\":\"src\",{s}}}", .{selector});
+        const folder = try fixture.call(read, args, false);
+        try testing.expect(folder.failed);
+        try testing.expectEqualStrings("src is a folder, not a file: list it with ls{path=...} " ++
+            "or find{pattern=\"dir/**/*.ext\"}", folder.text);
+    }
 }
 
 test "harness files: a raw read with offset gives a page of whole lines and the next page's line" {
