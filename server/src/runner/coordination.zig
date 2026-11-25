@@ -1366,7 +1366,10 @@ fn worker_start(
     if (plan_id != 0 or object.contains("step")) {
         coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
     }
-    if (object.get("skills")) |skills| if (skills != .null) {
+    const task = if (object.get("task")) |field| field.string else "";
+    // Leave an empty task to the start receiver, which checks the caller before the task.
+    const has_task = std.mem.trim(u8, task, " \t\r\n").len > 0;
+    if (object.get("skills")) |skills| if (has_task and skills != .null) {
         if (try skill_names_problem(coordination, arena, skills)) |problem| return .{
             .text = try arena.print("worker start: {s}", .{problem}),
             .failed = true,
@@ -4138,6 +4141,42 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
         const result = try codemode.run(gpa, arena, tools_catalog, case.source, options);
         try testing.expectEqualStrings(case.text, result.text);
     }
+}
+
+fn expect_coordination_refusal(
+    role: Coordinator.Role,
+    source: []const u8,
+    expected: []const u8,
+) !void {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:test", .session = "test", .cwd = "/p", .role = role },
+    });
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    var empty: u8 = 0;
+    const catalog_under_test = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    });
+    try testing.expectEqualStrings(expected, result.text);
+}
+
+test "runner coordination: an empty task takes precedence over start skills" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(tools.worker, {action='start', task='', scout_skip='known',
+        \\  skills=17}))
+    , "worker start: the task is empty");
 }
 
 test "runner coordination: tools.worker_look and proc_stack give the reference text" {
