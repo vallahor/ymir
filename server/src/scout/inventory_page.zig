@@ -46,7 +46,7 @@ pub const Evidence = struct {
     last: u32,
     text: []const u8,
     basis: []const u8,
-    truncated: ?bool = null,
+    truncated: bool = false,
 };
 pub const Item = struct {
     path: []const u8,
@@ -281,7 +281,7 @@ fn write_row(
                 e.line,
                 e.last,
                 e.basis,
-                if (e.truncated orelse false) "; excerpt truncated" else "",
+                if (e.truncated) "; excerpt truncated" else "",
                 e.text,
             },
         );
