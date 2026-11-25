@@ -1519,9 +1519,7 @@ fn turn(native: *Native) TurnError!TurnResult {
                     if (more) continue;
                     return .completed;
                 }
-                const batch_ns = native.clock.monotonic_ns();
                 const edited = try native.run_batch();
-                native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
                 try native.prewalk_after(edited);
             },
         }
@@ -2788,6 +2786,7 @@ const Slot = struct {
 /// each batch of them, a shell call alone, the reads last and in parallel. Each call meets
 /// the gate first. The results go into the history in call order, one user message.
 fn run_batch(native: *Native) TurnError!bool {
+    const batch_ns = native.clock.monotonic_ns();
     const messages = native.history.items();
     const last = messages[messages.len - 1];
     assert(last.role == .assistant);
@@ -3011,6 +3010,8 @@ fn run_batch(native: *Native) TurnError!bool {
     for (slots[0..count_calls], blocks) |*slot, block| {
         try native.push_tool_end(slot, block.tool_result.parts[0].text);
     }
+    // The final undo snapshot and rewind are between calls, not tool execution.
+    native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
     if (after_calls.len > 0) {
         native.hooks.vtable.after_writes(native.hooks.context, after_calls);
         after_calls = &.{};

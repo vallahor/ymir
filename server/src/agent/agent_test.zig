@@ -6670,7 +6670,22 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
     var t: TestTools = .{};
     defer t.runs.deinit(testing.allocator);
     h.native.tools = t.tools();
-    h.native.hooks = t.hooks();
+    const TimedSnapshot = struct {
+        fn before(context: *anyopaque, _: []const tools_module.Call) void {
+            const clock: *FakeClock = @ptrCast(@alignCast(context));
+            clock.advance_ns(5 * std.time.ns_per_ms);
+        }
+        fn after(context: *anyopaque, _: []const tools_module.Call) void {
+            const clock: *FakeClock = @ptrCast(@alignCast(context));
+            clock.advance_ns(174 * std.time.ns_per_ms);
+        }
+    };
+    h.native.hooks = .{ .context = &h.clock, .vtable = &.{
+        .before_writes = TimedSnapshot.before,
+        .after_writes = TimedSnapshot.after,
+        .turn_end = tools_module.Hooks.none.vtable.turn_end,
+        .idle = tools_module.Hooks.none.vtable.idle,
+    } };
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try h.native.agent().prompt(.{ .text = "list the files" });
@@ -6734,7 +6749,8 @@ test "agent core: bench telemetry: a call_stats line per request, the run_stats 
     try testing.expectEqual(@as(f64, -1), stats[0].get("after_ms").?.float);
     try testing.expectEqual(@as(f64, -1), stats[0].get("tool_ms").?.float);
     try testing.expectEqual(@as(f64, -1), stats[0].get("emit_after_ms").?.float);
-    try testing.expect(stats[1].get("tool_ms").?.float >= 0);
+    try testing.expectEqual(@as(f64, 5), stats[1].get("tool_ms").?.float);
+    try testing.expectEqual(@as(f64, 179), stats[1].get("after_ms").?.float);
     // The first prefix is fresh (a reason); the second request sends the pin as it was ("").
     try testing.expect(stats[0].get("cacheWhy").?.string.len > 0);
     try testing.expectEqualStrings("", stats[1].get("cacheWhy").?.string);
