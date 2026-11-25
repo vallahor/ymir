@@ -2649,6 +2649,16 @@ pub fn grep(
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path", "glob" })) |failed| return failed;
+    const context_given: i64 = switch (args.get("context") orelse std.json.Value{ .integer = 0 }) {
+        .integer => |n| n,
+        else => -1,
+    };
+    if (context_given < 0 or context_given > std.math.maxInt(u32)) {
+        return fail(arena, "context must be an integer from 0 to 4294967295", .{});
+    }
+    const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
+    const requested_limit = search_limit(args, 0, SHOWN_MAX) orelse
+        return fail(arena, LIMIT_INVALID, .{});
     const pattern = args.string("pattern") orelse "";
     if (pattern.len == 0) return fail(arena, "pattern is empty", .{});
     const glob = args.string("glob");
@@ -2667,21 +2677,12 @@ pub fn grep(
         },
         else => .model,
     };
-    const context_given: i64 = switch (args.get("context") orelse std.json.Value{ .integer = 0 }) {
-        .integer => |n| n,
-        else => -1,
-    };
-    if (context_given < 0 or context_given > std.math.maxInt(u32)) {
-        return fail(arena, "context must be an integer from 0 to 4294967295", .{});
-    }
-    const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     if (form != .plain and args.boolean("body")) form = .body;
     // json=true with the bodies: the text is the structured result's JSON.
     const json_text = !structured_asked and form == .body and args.boolean("json");
     const structured = structured_asked or json_text;
     const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
-    const limit = search_limit(args, default_limit, SHOWN_MAX) orelse
-        return fail(arena, LIMIT_INVALID, .{});
+    const limit = if (requested_limit == 0) default_limit else requested_limit;
     // A context shows the plain lines; without expand they name their definitions.
     const nav = form == .model and context_lines > 0;
     if (nav) form = .plain;
@@ -3123,10 +3124,10 @@ pub fn find(
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path" })) |failed| return failed;
-    const pattern = args.string("pattern") orelse "";
-    if (pattern.len == 0) return fail(arena, "pattern is empty", .{});
     const limit = search_limit(args, FIND_SHOWN_DEFAULT, SHOWN_MAX) orelse
         return fail(arena, LIMIT_INVALID, .{});
+    const pattern = args.string("pattern") orelse "";
+    if (pattern.len == 0) return fail(arena, "pattern is empty", .{});
     const full = try resolve(arena, context, args.string("path") orelse ".");
     switch (try search_root(arena, context, full, true)) {
         .kind => {},
@@ -4484,6 +4485,30 @@ test "harness files: structured plain hits have an enclosing end without expansi
         try testing.expect(std.mem.find(u8, result.details_json, "\"last\":3") != null);
         try testing.expect(std.mem.find(u8, result.details_json, "\"def\":") == null);
     }
+}
+
+test "harness files: combined invalid search arguments follow validation order" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    inline for (.{ grep, find }) |tool| {
+        const nul = try fixture.search(tool,
+            \\{"pattern":"","path":"\u0000","limit":0}
+        , false);
+        try testing.expectEqualStrings("path must not contain NUL bytes", nul.text);
+        const limit = try fixture.search(tool,
+            \\{"path":"missing","pattern":"","expand":"wrong","limit":0}
+        , false);
+        try testing.expectEqualStrings(LIMIT_INVALID, limit.text);
+        const empty = try fixture.search(tool,
+            \\{"path":"missing","pattern":"","expand":"wrong"}
+        , false);
+        try testing.expectEqualStrings("pattern is empty", empty.text);
+    }
+    const context = try fixture.search(grep,
+        \\{"pattern":"","context":-1,"limit":0,"expand":"wrong"}
+    , false);
+    try testing.expectEqualStrings("context must be an integer from 0 to 4294967295", context.text);
 }
 
 test "harness files: public find selects rg and reports its glob error" {
