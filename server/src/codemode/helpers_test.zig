@@ -250,6 +250,13 @@ const RULES = [_]Rule{
     },
     .{
         .name = "read",
+        .has = "\"folder\"",
+        .text = "folder is a folder, not a file: list it with ls{path=...} or " ++
+            "find{pattern=\"dir/**/*.ext\"}",
+        .failed = true,
+    },
+    .{
+        .name = "read",
         .has = "\"a.txt\"",
         .details = "{\"path\":\"a.txt\",\"content\":\"l1\\nl2\\r\\nl3\\n\"}",
     },
@@ -1319,6 +1326,15 @@ test "codemode io: read binary pieces by byte offset and stop at EOF" {
             .calls = "read {\"path\":\"empty.bin\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
         },
     });
+}
+
+test "codemode io: open of a folder gives nil, the read's folder text and errno 13" {
+    try expect_cases(&.{.{
+        .source = "local f, m, e = io.open('folder') return tostring(f) .. '|' .. m .. '|' .. e",
+        .text = "nil|folder: folder is a folder, not a file: list it with ls{path=...} or " ++
+            "find{pattern=\"dir/**/*.ext\"}|13",
+        .calls = "read {\"path\":\"folder\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+    }});
 }
 
 test "codemode files: absent module shows candidates and clean read row paths" {
