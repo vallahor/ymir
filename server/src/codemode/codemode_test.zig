@@ -1977,7 +1977,8 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
     // The first write ran before the layer: the text does not say that no call ran.
     const want = "[string \"codemode\"]:3: the streamed run stopped: " ++
         codemode.PRERUN_REFUSED_LAYERED ++ "its tools.write{...} call.; lines 1-1 ran";
-    try testing.expect(std.mem.find(u8, result.text, want) != null);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(std.mem.startsWith(u8, result.text, "[script error]\n" ++ want));
     try testing.expect(std.mem.find(u8, result.text, "no call ran") == null);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
