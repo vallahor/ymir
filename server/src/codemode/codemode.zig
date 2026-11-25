@@ -1598,7 +1598,6 @@ fn effects_process(
     const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
     const effect = link.effect_of("bash");
     const result = try nested_call(ev, link.runner, "bash", args, true, effect, .ok);
-    if (result.failed) return eval.throw_at_caller(ev, result.text);
     const Details = struct { exit: ?u32 = null };
     const details = std.json.parseFromSliceLeaky(
         Details,
@@ -1609,7 +1608,11 @@ fn effects_process(
         error.OutOfMemory => return error.OutOfMemory,
         else => Details{},
     };
-    return .{ .text = result.text, .code = details.exit orelse 0 };
+    const code = details.exit orelse return eval.throw_at_caller(ev, if (result.failed)
+        result.text
+    else
+        "bash: the result has no exit code");
+    return .{ .text = result.text, .code = code };
 }
 
 /// `text` in single quotes for bash.
@@ -1632,7 +1635,19 @@ fn file_op(
 ) support_io.Effects.Error!?support_io.Fail {
     const ran = try effects_process(context, arena, command);
     if (ran.code == 0) return null;
-    return try support_io.fail_of(arena, path, ran.text);
+    const message = std.mem.trim(u8, ran.text, &std.ascii.whitespace);
+    const lower = try std.ascii.allocLowerString(arena, message);
+    if (std.mem.find(u8, lower, "no such file") != null) return .{
+        .msg = try arena.print("{s}: No such file or directory", .{path}),
+        .errno = support_io.ENOENT,
+    };
+    return .{
+        .msg = if (message.len > 0) message else try arena.print(
+            "{s}: Operation not permitted",
+            .{path},
+        ),
+        .errno = support_io.EACCES,
+    };
 }
 
 /// remove(3) of path by bash on the absolute path: a file or an empty folder.

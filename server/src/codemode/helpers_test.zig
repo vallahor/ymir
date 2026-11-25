@@ -72,7 +72,49 @@ const Rule = struct {
     failed: bool = false,
 };
 
+test "codemode os: completed commands return exit tuples and file errors" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const received = try codemode.run(testing.allocator, arena, fake.catalog(),
+        \\local s, why, n = os.execute("'gone.log'")
+        \\assert(s == nil and why == 'exit' and n == 2)
+        \\local pipe = assert(io.popen("'gone.log'"))
+        \\assert(pipe:read('a') == 'no such file: gone.log\n[exit 2 · 3 ms]')
+        \\s, why, n = pipe:close()
+        \\assert(s == nil and why == 'exit' and n == 2)
+        \\s, why, n = os.remove('/fixture/gone.log')
+        \\assert(s == nil and why == '/fixture/gone.log: No such file or directory' and n == 2)
+        \\s, why, n = os.rename('/fixture/read-error', '/fixture/dest')
+        \\assert(s == nil and why == 'cannot move object' and n == 13)
+        \\assert(not pcall(os.execute, "'no-access'"))
+        \\return 'end of checks'
+    , .{ .stop = &stop });
+    errdefer std.debug.print("receiver: {s}\n", .{received.text});
+    try testing.expect(!received.failed);
+    try testing.expect(std.mem.find(u8, received.text, "end of checks") != null);
+    try testing.expect(std.mem.find(u8, received.text, "no such file: gone.log\n[exit 2") != null);
+    try testing.expectEqual(5, fake.results.items.len);
+    for (fake.results.items) |r| try testing.expect(r.failed);
+}
+
 const RULES = [_]Rule{
+    .{
+        .name = "bash",
+        .has = "'/fixture/gone.log'",
+        .text = "rm: No such file or directory",
+        .details = "{\"exit\":1}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "'/fixture/read-error'",
+        .text = "cannot move object\n",
+        .details = "{\"exit\":1}",
+        .failed = true,
+    },
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
     // The modules and the chunk of loadfile, dofile and require.
     .{
