@@ -1669,8 +1669,11 @@ fn project_root(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]con
 }
 
 fn incomplete_search(arena: Allocator, why: []const u8) Allocator.Error!Result {
-    return files.fail(arena, "incomplete symbol search: {s}; absence is not established; " ++
-        "narrow the path or use LSP/text search", .{why});
+    var result = try files.fail(arena, "incomplete symbol search: {s}; absence is not " ++
+        "established; narrow the path or use LSP/text search", .{why});
+    const Details = struct { incomplete: bool, hint: []const u8 };
+    result.details_json = try to_json(arena, Details{ .incomplete = true, .hint = result.text });
+    return result;
 }
 
 /// The lines one name's candidate search counts at most, as grep's line limit; more: the
@@ -4160,4 +4163,60 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             at += found + want.len;
         }
     }
+}
+
+test "read defs: a folder symbol search over the file limit, a guess or a cancel is incomplete" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var name_buffer: [32]u8 = undefined;
+    for (0..CANDIDATES_MAX + 1) |index| {
+        const name = try std.mem.print(&name_buffer, "many/f{d:0>3}.odin", .{index});
+        try fixture.put(name, "package a\nneedle :: proc() {}\n");
+    }
+    const many_args = [_][]const u8{
+        "{\"path\":\"many\",\"symbol\":\"needle\"}",
+        "{\"path\":\"many\",\"symbols\":[\"needle\"]}",
+        "{\"path\":\"many\",\"symbol\":\"needle\",\"skeleton\":true}",
+    };
+    for (many_args) |args| {
+        const many = try fixture.call(files.read, args, false);
+        try testing.expect(many.failed);
+        try testing.expect(std.mem.find(u8, many.text, "incomplete symbol search") != null);
+        try testing.expect(std.mem.find(u8, many.details_json, "\"incomplete\":true") != null);
+    }
+    try fixture.put("fallback/a.swift", "// needle\n");
+    const fallback = try fixture.call(
+        files.read,
+        "{\"path\":\"fallback\",\"symbol\":\"needle\"}",
+        false,
+    );
+    try testing.expect(fallback.failed);
+    try testing.expect(std.mem.find(u8, fallback.text, "absence is not established") != null);
+    // A candidate with only line-based guesses beside the file that holds the definition.
+    try fixture.put("guessed/a_test.swift", "// needle is used here\n");
+    try fixture.put("guessed/b.swift", "func needle() {}\n");
+    const guessed_args = [_][]const u8{
+        "{\"path\":\"guessed\",\"symbol\":\"needle\"}",
+        "{\"path\":\"guessed\",\"symbols\":[\"needle\"]}",
+        "{\"path\":\"guessed\",\"symbol\":\"needle\",\"skeleton\":true}",
+    };
+    for (guessed_args) |args| {
+        const guessed = try fixture.call(files.read, args, false);
+        try testing.expect(!guessed.failed);
+        try testing.expect(std.mem.find(u8, guessed.text, "func needle") != null);
+        try testing.expect(std.mem.find(u8, guessed.text, "(note: incomplete symbol search: " ++
+            "candidate guessed/a_test.swift has only line-based guesses") != null);
+    }
+    // A name a guessed candidate holds but none defines keeps the error.
+    const here = try fixture.call(files.read, "{\"path\":\"guessed\",\"symbol\":\"here\"}", false);
+    try testing.expect(here.failed);
+    try testing.expect(std.mem.find(u8, here.text, "incomplete symbol search") != null);
+    var stop: std.atomic.Value(bool) = .init(true);
+    fixture.context.stop = &stop;
+    const cancelled_read = try fixture.call(files.read, many_args[1], false);
+    try testing.expect(cancelled_read.failed);
+    try testing.expect(
+        std.mem.find(u8, cancelled_read.details_json, "\"incomplete\":true") != null,
+    );
 }
