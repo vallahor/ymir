@@ -3,7 +3,7 @@
 //! Inside git the print covers each file under the folder that differs from a base commit or is
 //! untracked, with its content (past `FILE_BYTES_MAX`, its size and change time) or its absence.
 //! A commit, a log or a status changes no file and so no print. Outside git it covers the names,
-//! sizes and change times of the files (hidden folders left out, `SCAN_ENTRIES_MAX` at most).
+//! sizes and change times of the files. The walk skips hidden folders.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -11,14 +11,14 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const XxHash3 = std.hash.XxHash3;
 
-/// The entries the walk outside git reads at most.
+/// The outside-git walk finishes its current directory when this entry count is reached.
 pub const SCAN_ENTRIES_MAX = 20_000;
 /// A larger file's print is its size and change time, not its content.
 pub const FILE_BYTES_MAX = 1 << 20;
 /// The bytes of one git output read at most, and the time one git command may take.
-const GIT_OUTPUT_MAX = 16 << 20;
+const GIT_OUTPUT_MAX = 1 << 20;
 const GIT_TIMEOUT_MS = 10_000;
-const GIT_ARGS_MAX = 16;
+const GIT_ARGS_MAX = 24;
 /// The length of the longest commit id (SHA-256).
 const BASE_MAX = 64;
 
@@ -35,130 +35,193 @@ pub const Print = struct {
     }
 };
 
-/// The print of the tree at `cwd`. `from`: an earlier git print whose base this one keeps, so
-/// a commit since then changes no print.
-pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemory}!Print {
-    assert(cwd.len > 0);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const untracked = try git(
-        arena,
-        io,
-        cwd,
-        &.{ "ls-files", "-o", "--exclude-standard", "-z" },
-    ) orelse return walk(arena, io, cwd);
-    var print: Print = .{ .git = true };
-    if (from.git) {
-        print.base = from.base;
-        print.base_len = from.base_len;
-    } else if (try git(arena, io, cwd, &.{ "rev-parse", "--verify", "-q", "HEAD" })) |head| {
-        const id = std.mem.trim(u8, head, " \t\r\n");
-        if (id.len <= BASE_MAX) {
-            @memcpy(print.base[0..id.len], id);
-            print.base_len = @intCast(id.len);
-        }
-    }
-    // Its commit is gone: the print differs from the earlier one.
-    const differ = if (print.base_len > 0)
-        try git(arena, io, cwd, &.{
-            "diff",
-            print.base_id(),
-            "--name-only",
-            "-z",
-            "--relative",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-        }) orelse "\x00[base gone]"
-    else
-        try git(arena, io, cwd, &.{ "ls-files", "-c", "-z" }) orelse "";
-    var names: std.ArrayList([]const u8) = .empty;
-    for ([_][]const u8{ differ, untracked }) |list| {
-        var parts = std.mem.splitScalar(u8, list, 0);
-        while (parts.next()) |name| {
-            if (name.len > 0) try names.append(arena, name);
-        }
-    }
-    std.mem.sort([]const u8, names.items, {}, less);
-    var hash: u64 = 1;
-    for (names.items, 0..) |name, index| {
-        // Committed since the base: listed as changed and as untracked.
-        if (index > 0 and std.mem.eql(u8, names.items[index - 1], name)) continue;
-        hash = XxHash3.hash(hash, name);
-        const full = try std.fs.path.join(arena, &.{ cwd, name });
-        var stamp = [2]i64{ -1, 0 };
-        if (std.Io.Dir.cwd().statFile(io, full, .{})) |stat| {
-            if (stat.size > FILE_BYTES_MAX) {
-                stamp = .{ @intCast(stat.size), @truncate(stat.mtime.nanoseconds) };
-            } else if (std.Io.Dir.cwd().readFileAlloc(
-                io,
-                full,
-                gpa,
-                .limited(FILE_BYTES_MAX + 1),
-            )) |data| {
-                // One file's bytes at a time in memory.
-                defer gpa.free(data);
-                stamp = .{ @intCast(data.len), 0 };
-                if (data.len > 0) hash = XxHash3.hash(hash, data);
-            } else |_| {
-                stamp = .{ -2, 0 };
+pub const Tree = struct {
+    io: Io,
+    cwd: []const u8,
+    git_env: ?*const std.process.Environ.Map = null,
+
+    /// The print of the tree at `cwd`. `from`: an earlier git print whose base this one keeps, so
+    /// a commit since then changes no print.
+    pub fn take(tree: Tree, gpa: Allocator, from: Print) error{OutOfMemory}!Print {
+        const io = tree.io;
+        const cwd = tree.cwd;
+        assert(cwd.len > 0);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const untracked = (try git(
+            arena,
+            tree,
+            &.{ "ls-files", "-o", "--exclude-standard", "-z" },
+        )).successful() orelse return walk(arena, io, cwd);
+        var print: Print = .{ .git = true };
+        if (from.git) {
+            print.base = from.base;
+            print.base_len = from.base_len;
+        } else if ((try git(arena, tree, &.{
+            "rev-parse", "--verify", "-q", "HEAD",
+        })).successful()) |head| {
+            const id = std.mem.trim(u8, head, " \t\r\n");
+            if (id.len <= BASE_MAX) {
+                @memcpy(print.base[0..id.len], id);
+                print.base_len = @intCast(id.len);
             }
-        } else |_| {}
-        hash = XxHash3.hash(hash, std.mem.asBytes(&stamp));
+        }
+        // Its commit is gone: the print differs from the earlier one.
+        const differ = if (print.base_len > 0)
+            (try git(arena, tree, &.{
+                "diff",
+                print.base_id(),
+                "--name-only",
+                "-z",
+                "--relative",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+            })).successful() orelse "\x00[base gone]"
+        else
+            (try git(arena, tree, &.{ "ls-files", "-c", "-z" })).output;
+        var names: std.ArrayList([]const u8) = .empty;
+        for ([_][]const u8{ differ, untracked }) |list| {
+            var parts = std.mem.splitScalar(u8, list, 0);
+            while (parts.next()) |name| {
+                if (name.len > 0) try names.append(arena, name);
+            }
+        }
+        std.mem.sort([]const u8, names.items, {}, less);
+        var hash: u64 = 1;
+        for (names.items, 0..) |name, index| {
+            // Committed since the base: listed as changed and as untracked.
+            if (index > 0 and std.mem.eql(u8, names.items[index - 1], name)) continue;
+            hash = XxHash3.hash(hash, name);
+            const full = try std.fs.path.join(arena, &.{ cwd, name });
+            var stamp = [2]i64{ -1, 0 };
+            if (std.Io.Dir.cwd().statFile(io, full, .{})) |stat| {
+                if (stat.size > FILE_BYTES_MAX) {
+                    stamp = .{ @intCast(stat.size), @truncate(stat.mtime.nanoseconds) };
+                } else if (std.Io.Dir.cwd().readFileAlloc(
+                    io,
+                    full,
+                    gpa,
+                    .limited(FILE_BYTES_MAX + 1),
+                )) |data| {
+                    // One file's bytes at a time in memory.
+                    defer gpa.free(data);
+                    stamp = .{ @intCast(data.len), 0 };
+                    if (data.len > 0) hash = XxHash3.hash(hash, data);
+                } else |_| {
+                    stamp = .{ -2, 0 };
+                }
+            } else |_| {}
+            hash = XxHash3.hash(hash, std.mem.asBytes(&stamp));
+        }
+        print.hash = hash;
+        return print;
     }
-    print.hash = hash;
-    return print;
+
+    /// The tree changed since `before`. A commit changes no print. A fast-forward (HEAD moves to a
+    /// descendant of the base: a merge --ff-only, a pull) brings in commits, not new work: the tree
+    /// then compares against the new HEAD.
+    pub fn differs(tree: Tree, gpa: Allocator, before: Print) error{OutOfMemory}!bool {
+        if ((try tree.take(gpa, before)).hash == before.hash) return false;
+        if (!before.git or before.base_len == 0) return true;
+        const now = try tree.take(gpa, .{});
+        if (now.base_len == 0 or std.mem.eql(u8, now.base_id(), before.base_id())) return true;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const ancestor = (try git(
+            arena_state.allocator(),
+            tree,
+            &.{ "merge-base", "--is-ancestor", before.base_id(), now.base_id() },
+        )).success;
+        return !ancestor or now.hash != before.hash;
+    }
+};
+
+pub fn of(gpa: Allocator, io: Io, cwd: []const u8, from: Print) error{OutOfMemory}!Print {
+    return (Tree{ .io = io, .cwd = cwd }).take(gpa, from);
 }
 
-/// The tree changed since `before`. A commit changes no print. A fast-forward (HEAD moves to a
-/// descendant of the base: a merge --ff-only, a pull) brings in commits, not new work: the tree
-/// then compares against the new HEAD.
 pub fn changed(gpa: Allocator, io: Io, cwd: []const u8, before: Print) error{OutOfMemory}!bool {
-    if ((try of(gpa, io, cwd, before)).hash == before.hash) return false;
-    if (!before.git or before.base_len == 0) return true;
-    const now = try of(gpa, io, cwd, .{});
-    if (now.base_len == 0 or std.mem.eql(u8, now.base_id(), before.base_id())) return true;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const ancestor = try git(
-        arena_state.allocator(),
-        io,
-        cwd,
-        &.{ "merge-base", "--is-ancestor", before.base_id(), now.base_id() },
-    ) != null;
-    return !ancestor or now.hash != before.hash;
+    return (Tree{ .io = io, .cwd = cwd }).differs(gpa, before);
+}
+
+pub fn git_environment(
+    gpa: Allocator,
+    parent: *const std.process.Environ.Map,
+) error{OutOfMemory}!std.process.Environ.Map {
+    var env: std.process.Environ.Map = .init(gpa);
+    errdefer env.deinit();
+    for (parent.keys(), parent.values()) |name, value| {
+        if (std.mem.startsWith(u8, name, "GIT_") or std.mem.eql(u8, name, "LC_ALL")) continue;
+        try env.put(name, value);
+    }
+    try env.put("GIT_OPTIONAL_LOCKS", "0");
+    try env.put("LC_ALL", "C");
+    return env;
 }
 
 fn less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// The output of one git command in `cwd`; null when it fails, does not start or takes too long.
+const GitResult = struct {
+    output: []const u8 = "",
+    success: bool = false,
+
+    fn successful(result: GitResult) ?[]const u8 {
+        return if (result.success) result.output else null;
+    }
+};
+
+/// Keep capped stdout even on failure: the unborn-tree index list uses that prefix.
 fn git(
     arena: Allocator,
-    io: Io,
-    cwd: []const u8,
+    tree: Tree,
     args: []const []const u8,
-) error{OutOfMemory}!?[]const u8 {
+) error{OutOfMemory}!GitResult {
     var argv: [GIT_ARGS_MAX][]const u8 = undefined;
-    const head = [_][]const u8{ "git", "-C", cwd };
+    const io = tree.io;
+    const head = [_][]const u8{
+        "git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-C", tree.cwd,
+    };
     assert(head.len + args.len <= GIT_ARGS_MAX);
     @memcpy(argv[0..head.len], &head);
     @memcpy(argv[head.len..][0..args.len], args);
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
         GIT_TIMEOUT_MS,
     ), .clock = .awake } };
-    const result = std.process.run(arena, io, .{
+    var child = std.process.spawn(io, .{
         .argv = argv[0 .. head.len + args.len],
-        .stdout_limit = .limited(GIT_OUTPUT_MAX),
-        .stderr_limit = .limited(GIT_OUTPUT_MAX),
-        .timeout = timeout.toDeadline(io),
+        .environ_map = tree.git_env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        else => return .{},
     };
-    return if (result.term.success()) result.stdout else null;
+    defer child.kill(io);
+    var storage: Io.File.MultiReader.Buffer(1) = undefined;
+    var multi: Io.File.MultiReader = undefined;
+    multi.init(arena, io, storage.toStreams(), &.{child.stdout.?});
+    defer multi.deinit();
+    const reader = multi.reader(0);
+    const deadline = timeout.toDeadline(io);
+    while (multi.fill(1, deadline)) |_| {
+        if (reader.buffered().len > GIT_OUTPUT_MAX) {
+            return .{ .output = try arena.dupe(u8, reader.buffered()[0..GIT_OUTPUT_MAX]) };
+        }
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        error.Canceled, error.ConcurrencyUnavailable, error.Timeout => return .{},
+    }
+    multi.checkAnyError() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    const term = child.wait(io) catch return .{};
+    return .{ .output = try multi.toOwnedSlice(0), .success = term.success() };
 }
 
 /// The print outside git: each file's path, size and change time, breadth first.
@@ -176,9 +239,9 @@ fn walk(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!Print {
         ) catch continue;
         defer folder.close(io);
         var entries = folder.iterate();
-        while (seen < SCAN_ENTRIES_MAX) {
+        while (true) {
             const entry = (entries.next(io) catch break) orelse break;
-            seen += 1;
+            seen +|= 1;
             if (std.mem.startsWith(u8, entry.name, ".")) continue;
             const full = try std.fs.path.join(arena, &.{ queue.items[index], entry.name });
             if (entry.kind == .directory) {
@@ -199,6 +262,57 @@ fn walk(arena: Allocator, io: Io, cwd: []const u8) error{OutOfMemory}!Print {
 
 const testing = std.testing;
 
+test "tree print: an inherited alternate index does not add clean files to the print" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+    try run_git(io, cwd, &.{ "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tracked", .data = "one" });
+    try run_git(io, cwd, &.{ "add", "tracked" });
+    try run_git(io, cwd, &.{ "commit", "-qm", "initial" });
+    const clean = try of(testing.allocator, io, cwd, .{});
+    var parent = try testing.environ.createMap(testing.allocator);
+    defer parent.deinit();
+    const index = try std.fs.path.join(testing.allocator, &.{ cwd, ".git", "empty-index" });
+    defer testing.allocator.free(index);
+    try parent.put("GIT_INDEX_FILE", index);
+    var env = try git_environment(testing.allocator, &parent);
+    defer env.deinit();
+    const tree: Tree = .{ .io = io, .cwd = cwd, .git_env = &env };
+    try testing.expectEqual(clean, try tree.take(testing.allocator, .{}));
+}
+
+test "tree print: a wide last directory includes its last entry" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "wide", .default_dir);
+    var dir = try tmp.dir.openDir(io, "wide", .{ .iterate = true });
+    defer dir.close(io);
+    for (0..SCAN_ENTRIES_MAX) |index| {
+        var buf: [16]u8 = undefined;
+        const name = try std.mem.print(&buf, "f{d}", .{index});
+        (try dir.createFile(io, name, .{})).close(io);
+    }
+    var entries = dir.iterate();
+    var last: [16]u8 = undefined;
+    var len: usize = 0;
+    while (try entries.next(io)) |entry| {
+        len = entry.name.len;
+        @memcpy(last[0..len], entry.name);
+    }
+    try testing.expect(len > 0);
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const before = try walk(scratch.allocator(), io, cwd);
+    try dir.writeFile(io, .{ .sub_path = last[0..len], .data = "changed" });
+    try testing.expect(before.hash != (try walk(scratch.allocator(), io, cwd)).hash);
+}
+
 fn run_git(io: Io, cwd: []const u8, args: []const []const u8) !void {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -208,7 +322,8 @@ fn run_git(io: Io, cwd: []const u8, args: []const []const u8) !void {
         &.{ "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false" },
     );
     try argv.appendSlice(arena_state.allocator(), args);
-    if (try git(arena_state.allocator(), io, cwd, argv.items) == null) return error.GitFailed;
+    const tree: Tree = .{ .io = io, .cwd = cwd };
+    if (!(try git(arena_state.allocator(), tree, argv.items)).success) return error.GitFailed;
 }
 
 test "tree print: a shell change, a new file and a removal change the git print; a commit does not" {

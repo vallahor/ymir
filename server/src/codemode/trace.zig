@@ -113,6 +113,7 @@ pub const Listing = struct {
 
 /// The files of the folder `root` on `io`.
 pub const Workspace = struct {
+    git_env: ?*const std.process.Environ.Map = null,
     io: std.Io,
     root: []const u8,
 
@@ -126,14 +127,18 @@ pub const Workspace = struct {
         };
     }
 
+    fn tree(workspace: *const Workspace) tree_print.Tree {
+        return .{ .io = workspace.io, .cwd = workspace.root, .git_env = workspace.git_env };
+    }
+
     fn take(context: *anyopaque, gpa: Allocator) Allocator.Error!tree_print.Print {
         const workspace: *Workspace = @ptrCast(@alignCast(context));
-        return tree_print.of(gpa, workspace.io, workspace.root, .{});
+        return workspace.tree().take(gpa, .{});
     }
 
     fn changed(context: *anyopaque, gpa: Allocator, before: tree_print.Print) Allocator.Error!bool {
         const workspace: *Workspace = @ptrCast(@alignCast(context));
-        return tree_print.changed(gpa, workspace.io, workspace.root, before);
+        return workspace.tree().differs(gpa, before);
     }
 
     fn list(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error!?Listing {

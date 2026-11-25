@@ -46,6 +46,7 @@ phase: phase_module.State,
 /// The tree after the last batch: a change no edit explains is a change a command made.
 /// Null until the first batch (`begin`) or without a working folder.
 print: ?tree_print.Print = null,
+git_env: ?*const std.process.Environ.Map = null,
 /// The last batch's structured outcome: the effort escalation reads it.
 outcome: effort_escalate.Outcome = .none,
 /// The outcome pieces on (`YMIR_OUTCOME`): without `guide` no text, without `composite` the
@@ -217,11 +218,15 @@ fn pick(guide: *Guide, kind: Kind) bool {
     return true;
 }
 
+fn tree(guide: *const Guide, io: std.Io, cwd: []const u8) tree_print.Tree {
+    return .{ .io = io, .cwd = cwd, .git_env = guide.git_env };
+}
+
 /// Before the first batch: the tree it starts from. Later batches start from the print
 /// `turn` takes after each one.
 pub fn begin(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemory}!void {
     if (!guide.pieces.contains(.guide) or guide.print != null or cwd.len == 0) return;
-    guide.print = try tree_print.of(guide.gpa, io, cwd, .{});
+    guide.print = try guide.tree(io, cwd).take(guide.gpa, .{});
 }
 
 /// The guide text of one batch, each line with `PREFIX`: a hint line, or else the phase line
@@ -243,7 +248,7 @@ pub fn turn(
     if (guide.print) |before| {
         try guide.shell_change(&ops, arena, context, before);
         // The next batch's baseline, this batch's changes in it.
-        guide.print = try tree_print.of(guide.gpa, context.io, context.cwd, .{});
+        guide.print = try guide.tree(context.io, context.cwd).take(guide.gpa, .{});
     }
     state.declared = declared(context);
     state.expect = guide.pieces.contains(.expect);
@@ -338,7 +343,7 @@ fn shell_change(guide: *Guide, ops: *std.ArrayList(
         last_shell = index;
     }
     const last = last_shell orelse return;
-    if (mutated or !try tree_print.changed(guide.gpa, context.io, context.cwd, before)) return;
+    if (mutated or !try guide.tree(context.io, context.cwd).differs(guide.gpa, before)) return;
     const at = if (before.git) last + 1 else first_shell.?;
     try ops.insert(arena, at, .{ .kind = .mutation });
 }

@@ -339,6 +339,7 @@ pub const Config = struct {
     /// The `context` setting's keep budget in tokens; 0: the default.
     fold_keep: u64 = 0,
     /// The outcome pieces on (`YMIR_OUTCOME`): the guide reads them.
+    git_env: ?*const std.process.Environ.Map = null,
     outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
     transport: transport.Options = .{},
     /// The host-managed login of the model; null: the credential is sent as it is.
@@ -608,6 +609,7 @@ pub fn init(gpa: Allocator, io: std.Io, clock: Clock, config: Config) Native {
     };
     native.keepwarm.enabled = config.keepwarm and config.descriptor.flags.keepwarm;
     native.guide.pieces = config.outcome;
+    native.guide.git_env = config.git_env;
     native.totals.model = config.model;
     native.totals.provider = config.descriptor.id;
     native.totals.context_window = @intCast(config.window);

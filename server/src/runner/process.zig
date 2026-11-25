@@ -929,6 +929,9 @@ pub fn run(
     // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
     // description and the guide.
     const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));
+    var git_env = try @import("../agent/tree_print.zig").git_environment(gpa, init.environ_map);
+    defer git_env.deinit();
+    session_catalog.codemode.workspace.?.git_env = &git_env;
     session_catalog.codemode.outcome = outcome;
     session_tools.harness.context.outcome = outcome;
     {
@@ -1086,6 +1089,7 @@ pub fn run(
             run_thinking,
         ),
         .outcome = outcome,
+        .git_env = &git_env,
         .rules_dirs = try rules_dirs(
             arena,
             folders.home,
