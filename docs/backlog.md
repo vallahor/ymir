@@ -43,9 +43,6 @@ Last update: 2026-11-23.
 - **`worker_quota_confirm`** (L). The default is A: leave it as it is.
 - **Masking on the Claude child** (M). The default is A: do as the reference server does. Option B: hide the
   granted secret files from the Claude sandbox, and add `Read(//path)` deny entries.
-- **`YMIR_OUTCOME` with a leading `-piece`** (S). The Zig server starts from the default set and the
-  reference server starts from empty. The eval arms of the reference server use `default,-x`, so both get the
-  same set today.
 - **Masking env file on Windows** (M). It is plain text.
 - **PNG decode memory** (S). A hostile 8192 x 8192 file can use about 1 GiB. Lower `FILE_BYTES_MAX`.
 - **`update --install` memory** (S). `std.zip` reads the whole archive into memory, up to 256 MiB. Use a
