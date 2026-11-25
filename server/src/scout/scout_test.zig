@@ -1457,6 +1457,45 @@ test "scout inventory: tree page counts measured subtrees and excludes denied fi
         "(summarized subtrees excluded)");
 }
 
+test "scout inventory: report a listing refusal for an admitted directory" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "blocked");
+    const dir = try tmp.dir.openDir(io, "blocked", .{});
+    defer dir.close(io);
+    const mode = (try dir.stat(io)).permissions;
+    try dir.setPermissions(io, .fromMode(0o111));
+    defer dir.setPermissions(io, mode) catch |err| std.debug.panic("restore: {t}", .{err});
+    if (tmp.dir.openDir(io, "blocked", .{ .iterate = true })) |opened| {
+        opened.close(io);
+        return error.SkipZigTest;
+    } else |err| try testing.expectEqual(error.AccessDenied, err);
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    const tree = disk.tree();
+    try testing.expectEqual(tree_module.Kind.directory, tree.kind("blocked").?);
+    const result = try @import("inventory_external.zig").page(
+        arena,
+        tree,
+        "blocked",
+        "blocked",
+        .{},
+        16,
+        2048,
+    );
+    switch (result) {
+        .failure => |reason| try testing.expectEqualStrings(
+            "cannot inventory: Permission_Denied",
+            reason,
+        ),
+        .page => return error.TestExpectedError,
+    }
+}
+
 test "scout inventory: external page omits hidden bytes and checks the root" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

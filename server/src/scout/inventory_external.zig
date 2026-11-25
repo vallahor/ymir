@@ -41,6 +41,18 @@ pub fn page(
         ),
         .directory => {
             const listed = try tree.list(arena, root, entries_max);
+            if (listed.failure) |err| {
+                const label = switch (err) {
+                    error.AccessDenied, error.PermissionDenied => "Permission_Denied",
+                    error.Missing, error.FileNotFound => "Not_Exist",
+                    error.NotDir => "ENOTDIR",
+                    error.SymLinkLoop => "ELOOP",
+                    error.ProcessFdQuotaExceeded => "EMFILE",
+                    error.SystemFdQuotaExceeded => "ENFILE",
+                    else => @errorName(err),
+                };
+                return .{ .failure = try arena.print("cannot inventory: {s}", .{label}) };
+            }
             cut = listed.cut;
             const levels = try rules.enter(arena, tree, root, try rules.above(arena, tree, root));
             const sorted = try arena.dupe(Entry, listed.entries);

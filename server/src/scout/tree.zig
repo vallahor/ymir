@@ -13,7 +13,9 @@ pub const Entry = struct {
     kind: Kind,
 };
 
+pub const ListError = confine.OpenError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error;
 pub const Listing = struct {
+    failure: ?ListError = null,
     entries: []const Entry = &.{},
     examined: u32 = 0,
     cut: bool = false,
@@ -181,13 +183,24 @@ pub const DiskTree = struct {
         entries_max: u32,
     ) Allocator.Error!Listing {
         const disk: *DiskTree = @ptrCast(@alignCast(context));
-        const location = disk.locate(path) orelse return .{};
-        const dir = confine.open_dir(disk.io, location.dir, location.path) catch return .{};
+        const location = disk.locate(path) orelse return .{ .failure = error.Missing };
+        var cause: ?std.Io.Dir.OpenError = null;
+        const dir = confine.open_dir_report(
+            disk.io,
+            location.dir,
+            location.path,
+            &cause,
+        ) catch |err|
+            return .{ .failure = if (cause) |open| open else err };
         defer dir.close(disk.io);
         var out: std.ArrayList(Entry) = .empty;
         var it = dir.iterate();
         var examined: u32 = 0;
-        while (it.next(disk.io) catch |err| list_end(err)) |entry| {
+        while (it.next(disk.io) catch |err| return .{
+            .failure = err,
+            .entries = out.items,
+            .examined = examined,
+        }) |entry| {
             if (examined == entries_max) {
                 return .{ .entries = out.items, .examined = examined, .cut = true };
             }
@@ -253,10 +266,4 @@ test "scout tree: disk listing examines and allocates only within the entry boun
     try testing.expectEqual(3, exact.examined);
     try testing.expectEqual(3, exact.entries.len);
     try testing.expect(!exact.cut);
-}
-
-/// A folder read that fails ends the list: the entries read so far stay.
-fn list_end(err: std.Io.Dir.Iterator.Error) ?std.Io.Dir.Entry {
-    std.log.debug("scout tree: folder read: {t}", .{err});
-    return null;
 }

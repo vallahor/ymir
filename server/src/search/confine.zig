@@ -157,9 +157,18 @@ pub fn open_file(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.File {
 /// A new handle of the folder `path` under `root`, opened part by part with no link followed;
 /// a new handle of the root itself for an empty path. The caller closes it.
 pub fn open_dir(io: Io, root: Io.Dir, path: []const u8) OpenError!Io.Dir {
+    return open_dir_report(io, root, path, null);
+}
+
+pub fn open_dir_report(
+    io: Io,
+    root: Io.Dir,
+    path: []const u8,
+    cause: ?*?Io.Dir.OpenError,
+) OpenError!Io.Dir {
     var buffer: [PARTS_MAX][]const u8 = undefined;
     const parts = try parts_of(path, NATIVE, &buffer);
-    return open_folders(io, root, parts);
+    return open_folders_report(io, root, parts, cause);
 }
 
 /// Open a canonical absolute folder from its volume, with no linked component.
@@ -189,12 +198,22 @@ pub fn open_absolute_dir(io: Io, path: []const u8) OpenError!Io.Dir {
 
 /// The folder `name` (one part) in `dir`, not followed when it is a link. The caller closes it.
 pub fn open_folder(io: Io, dir: Io.Dir, name: []const u8) OpenError!Io.Dir {
+    return open_folder_report(io, dir, name, null);
+}
+
+fn open_folder_report(
+    io: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    cause: ?*?Io.Dir.OpenError,
+) OpenError!Io.Dir {
     assert(name.len > 0);
     const opened = dir.openDir(
         io,
         name,
         .{ .follow_symlinks = false, .iterate = true },
     ) catch |err| {
+        if (cause) |out| out.* = err;
         return switch (err) {
             error.Canceled => error.Canceled,
             error.FileNotFound => error.Missing,
@@ -312,10 +331,20 @@ fn set_blocking(fd: Io.File.Handle) OpenError!void {
 
 /// A new handle of the folder `parts` under `root`, opened part by part with no link followed.
 fn open_folders(io: Io, root: Io.Dir, parts: []const []const u8) OpenError!Io.Dir {
+    return open_folders_report(io, root, parts, null);
+}
+
+/// Preserve the first open failure for callers that report it. Use the same confined walk.
+fn open_folders_report(
+    io: Io,
+    root: Io.Dir,
+    parts: []const []const u8,
+    cause: ?*?Io.Dir.OpenError,
+) OpenError!Io.Dir {
     assert(parts.len <= PARTS_MAX);
-    var dir = try open_folder(io, root, ".");
+    var dir = try open_folder_report(io, root, ".", cause);
     for (parts) |part| {
-        const next = open_folder(io, dir, part) catch |err| {
+        const next = open_folder_report(io, dir, part, cause) catch |err| {
             dir.close(io);
             return err;
         };
