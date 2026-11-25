@@ -236,6 +236,11 @@ local function bash_data(command, limit)
     'text(json.encode(r))'
 end
 local RESULTS = {
+  { "io_reuse_bytes", 'local rows={}; for i=1,40 do local f=assert(io.tmpfile()); ' ..
+    'assert(f:seek("set",7340031)); assert(f:write(string.char(i))); ' ..
+    'assert(f:seek("set",0)); assert(f:read(1):byte()==0); assert(f:seek("end",-1)); ' ..
+    'rows[i]=assert(f:read(1)):byte(); assert(f:close()) end; text(table.concat(rows,","))',
+    { want = { "1,2,3,4,5,6,7,8,9,10,", ",36,37,38,39,40" } } },
   { "git_data_no_upstream", 'local r=git_data{}; ' ..
     'text(r.branch.." "..tostring(r.ahead).." "..tostring(r.behind))',
     { want = { "main -1 -1" } } },

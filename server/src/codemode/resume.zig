@@ -98,12 +98,14 @@ pub const Kept = struct {
     pub fn create(gpa: Allocator, mem_limit: usize) Allocator.Error!*Kept {
         const k = try gpa.create(Kept);
         k.* = .{ .gpa = gpa, .memory = .init(gpa), .guard = undefined, .ev = undefined };
+        k.ev.io = .{};
         k.guard = .{ .inner = k.memory.allocator(), .limit = engine.MEM_BOUND_FACTOR * mem_limit };
         return k;
     }
 
     pub fn destroy(k: *Kept) void {
         const gpa = k.gpa;
+        k.ev.io.core.deinit_files();
         k.memory.deinit();
         gpa.destroy(k);
     }

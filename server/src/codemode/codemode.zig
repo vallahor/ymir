@@ -740,7 +740,7 @@ fn run_parsed(
     var local_eval: Eval = undefined;
     const guard = if (kept) |k| &k.guard else &local_guard;
     const ev = if (kept) |k| &k.ev else &local_eval;
-    const ran = engine.run_tree_at(guard.allocator(), ev, host, parser.ast, run_options);
+    const ran = engine.run_tree_at(gpa, guard.allocator(), ev, host, parser.ast, run_options);
     try drain_handles(&runner, runner.handles.len);
     runner.lua_bytes = guard.used;
     runner.lua_bytes_max = guard.limit;
@@ -1772,7 +1772,7 @@ fn effects_load(
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     var data: std.ArrayList(u8) = .empty;
     while (true) {
-        const args = try std.json.Stringify.valueAlloc(arena, .{
+        const args = try std.json.Stringify.valueAlloc(ev.arena, .{
             .path = path,
             .whole = true,
             .byte = data.items.len,
