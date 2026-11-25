@@ -38,6 +38,7 @@ const outcome = @import("outcome.zig");
 const cap = @import("cap.zig");
 const secret_mask = @import("../agent/secret_mask.zig");
 const home_secrets = @import("../platform/secrets.zig");
+const proc_stacks = @import("../platform/proc_stacks.zig");
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -991,6 +992,21 @@ pub fn jobs_running(procs: *Procs) bool {
             .start_pending, .command_pending, .running => return true,
             .free, .warming, .warm, .ended, .releasing => {},
         }
+    }
+    return false;
+}
+
+/// Whether `pid` is in the process group of a running background job: each job's shell leads
+/// its own group, and what the job starts stays in it after its parent ends (it is then no
+/// descendant of this process). When a shell ends its whole group ends, so only a live job
+/// shell names a group.
+pub fn owns(procs: *Procs, pid: i32) bool {
+    const group = proc_stacks.group_of(pid);
+    if (group <= 1) return false;
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    for (&procs.slots) |*slot| {
+        if (slot.job and slot.pid.load(.acquire) == group) return true;
     }
     return false;
 }

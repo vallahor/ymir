@@ -41,6 +41,8 @@ const worker_query = @import("../workers/query.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
+const builtin = @import("builtin");
+const Procs = @import("../harness/procs.zig");
 const look_module = @import("../workers/look.zig");
 const resume_note = @import("../workers/resume_note.zig");
 const focus_age_text = @import("../agent/focus.zig").age_text;
@@ -71,6 +73,9 @@ agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
 /// The project's db notes of db{}: the root is set only in a trusted tree.
 db_notes: db_read.Notes = .{},
+/// The harness's shells: stacks{} also reads a process in a running job's group. Null: none.
+/// Points into the harness, which is allocated once and outlives every call.
+shells: ?*Procs = null,
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -399,7 +404,8 @@ fn coordination_of(context: *anyopaque) *Coordination {
     return @ptrCast(@alignCast(context));
 }
 
-/// proc_stack: the stack of a live process that descends from this one.
+/// proc_stack: the stack of a live process that descends from this one, or that is in the
+/// group of a running background job (`Procs.owns`).
 fn proc_stack(
     coordination: *Coordination,
     arena: Allocator,
@@ -416,7 +422,9 @@ fn proc_stack(
     };
     const process = std.math.cast(i32, pid) orelse 0;
     const io = coordination.io;
-    if (!try proc_stacks.descends_from(arena, io, process, proc_stacks.own_pid())) {
+    const job_member = if (coordination.shells) |shells| shells.owns(process) else false;
+    const own = proc_stacks.own_pid();
+    if (!job_member and !try proc_stacks.descends_from(arena, io, process, own)) {
         return refused(arena, "stacks: pid {d} is not a running process this agent started", .{
             pid,
         });
@@ -4037,6 +4045,88 @@ test "runner coordination: tools.worker_look and proc_stack give the reference t
         options,
     );
     try testing.expectEqualStrings("{\"result\":{\"status\":\"pass\"}}", filed.text);
+}
+
+test "runner coordination: stacks reads a process in a running job's group, not after the job" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_stack", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var system: clock_module.SystemClock = .init(io);
+    var procs: Procs = undefined;
+    try procs.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = try std.fs.path.join(arena, &.{ root, "spill" }),
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer procs.deinit();
+    coordination.shells = &procs;
+
+    // The subshell ends at once: its sleep is no longer a descendant of this process, but it
+    // stays in the group of the job's shell.
+    const id = try procs.submit(.{
+        .command = "(sleep 600 >/dev/null 2>&1 & echo $!); sleep 600",
+        .job = true,
+    });
+    var pid: i32 = 0;
+    for (0..1000) |_| {
+        const peek = try procs.peek(id, arena);
+        if (std.mem.findScalar(u8, peek.tail, '\n')) |end| {
+            pid = try std.fmt.parseInt(i32, peek.tail[0..end], 10);
+            break;
+        }
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(pid > 1);
+    const own = proc_stacks.own_pid();
+    for (0..1000) |_| {
+        if (!try proc_stacks.descends_from(arena, io, pid, own)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    var object: std.json.ObjectMap = .empty;
+    try object.put(arena, "pid", .{ .integer = pid });
+    const input: std.json.Value = .{ .object = object };
+    const refusal = try arena.print(
+        "stacks: pid {d} is not a running process this agent started",
+        .{pid},
+    );
+    const owned = try coordination.proc_stack(arena, input);
+    try testing.expect(!owned.failed);
+    try testing.expect(!std.mem.eql(u8, refusal, owned.text));
+
+    // The job's end ends its group: the pid is refused again.
+    procs.cancel(id, .kill);
+    var no_stop: std.atomic.Value(bool) = .init(false);
+    try testing.expect(procs.wait(id, &no_stop, 20 * std.time.ns_per_s, false));
+    _ = try procs.take(id, arena);
+    var ended: catalog_module.Result = .{ .text = "" };
+    for (0..1000) |_| {
+        ended = try coordination.proc_stack(arena, input);
+        if (ended.failed) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expect(ended.failed);
+    try testing.expectEqualStrings(refusal, ended.text);
 }
 
 test "runner coordination: a db miss names the tables or columns, in db{} and tools.db_query" {

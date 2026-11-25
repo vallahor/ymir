@@ -105,6 +105,17 @@ pub fn own_pid() i32 {
     };
 }
 
+extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
+
+/// The process group of the live process `pid`; 0 when it is gone or no process groups exist.
+pub fn group_of(pid: i32) i32 {
+    if (pid <= 1) return 0;
+    return switch (builtin.os.tag) {
+        .macos, .linux => @max(getpgid(pid), 0),
+        else => 0,
+    };
+}
+
 /// Whether `pid` is a live descendant of `ancestor`: its child, grandchild, ...
 pub fn descends_from(
     arena: std.mem.Allocator,

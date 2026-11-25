@@ -1183,6 +1183,7 @@ pub fn run(
         .registry = &plugins.registry,
     };
     if (coordinated) coordination.agent = backend_agent.agent();
+    if (coordinated) coordination.shells = session_tools.harness.shells();
     var policy_feed: PolicyFeed = .{
         .gate = &gate,
         .models = &models,
