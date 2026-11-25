@@ -1198,6 +1198,8 @@ const DeleteReceiver = struct {
     loop: host.Loop = undefined,
     pool: host.Pool = undefined,
     runner: Coordination = undefined,
+    /// The runner's coordination catalog: tools.worker is the worker tool.
+    tools: catalog.Catalog = undefined,
     bell_ready: bool = false,
     pool_ready: bool = false,
 
@@ -1239,6 +1241,10 @@ const DeleteReceiver = struct {
             .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = cwd },
             .reply_timeout_ms = 15_000,
         });
+        fixture.tools = try fixture.runner.catalog(.{
+            .context = &fixture.runner,
+            .vtable = &.{ .list = no_tools, .start = no_call, .wait = no_wait },
+        });
     }
 
     fn close_host(fixture: *DeleteReceiver) void {
@@ -1274,16 +1280,14 @@ const DeleteReceiver = struct {
     }
 
     // Capture the Lua return or the caught error, without a codemode report heading.
-    fn tool_call(runner: *Coordination, arena: std.mem.Allocator, input: []const u8) !Answer {
+    fn tool_call(fixture: *DeleteReceiver, arena: std.mem.Allocator, input: []const u8) !Answer {
         const stop_flag: std.atomic.Value(bool) = .init(false);
         const script = try arena.print("local args = {s}; local ok, result = pcall(tools.worker, args); " ++
-            "if ok and not args.action then " ++
-            "assert(type(result) == 'table' and result.id == args.id and result.state == 'done'); " ++
-            "result = result.text end; return (ok and 'ok:' or 'error:') .. result", .{input});
-        const result = try codemode.run(gpa, arena, .{
-            .context = runner,
-            .vtable = &.{ .list = no_tools, .start = no_call, .wait = no_wait },
-        }, script, .{ .stop = &stop_flag, .coordination = runner.helpers() });
+            "return (ok and 'ok:' or 'error:') .. result", .{input});
+        const result = try codemode.run(gpa, arena, fixture.tools, script, .{
+            .stop = &stop_flag,
+            .coordination = fixture.runner.helpers(),
+        });
         if (result.failed) return error.ScriptFailed;
         if (std.mem.cutPrefix(u8, result.text, "ok:")) |value| return .{ .text = value, .failed = false };
         if (std.mem.cutPrefix(u8, result.text, "error:")) |value| return .{ .text = value, .failed = true };
@@ -1296,7 +1300,7 @@ const DeleteReceiver = struct {
         input: []const u8,
         finish_delete: bool,
     ) !Answer {
-        var call = try io.concurrent(tool_call, .{ &fixture.runner, arena, input });
+        var call = try io.concurrent(tool_call, .{ fixture, arena, input });
         errdefer if (call.cancel(io)) |_| {} else |err| {
             std.log.warn("worker delete fixture: call did not finish: {t}", .{err});
         };

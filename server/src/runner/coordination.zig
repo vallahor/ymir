@@ -1273,7 +1273,7 @@ fn worker_start(
         };
     };
     var forwarded: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "task", "name", "step", "of", "model", "effort", "worktree", "group", "scout", "scout_skip", "lessons" }) |key| {
+    for ([_][]const u8{ "task", "name", "step", "of", "model", "effort", "worktree", "group", "scout", "scout_skip", "lessons", "metadata" }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
     const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});
@@ -2512,8 +2512,6 @@ const WorkerArgs = struct {
     model: ?[]const u8 = null,
     effort: ?[]const u8 = null,
     brief: bool = false,
-    steer: ?[]const u8 = null,
-    action: ?housekeeping.Action = null,
 };
 
 fn worker_facts(
@@ -2577,9 +2575,7 @@ fn worker(
 ) Allocator.Error!catalog_module.Result {
     const args = parse_args(WorkerArgs, arena, args_json) catch |err|
         return bad_args(arena, .worker, err);
-    if (args.action) |action| return coordination.worker_facts(arena, .worker, action, args_json);
     const id = if (args.id == .string) args.id.string else "";
-    if (args.steer) |body| return coordination.steer_worker(arena, id, body);
     if (id.len == 0) return .{
         .text = if (args.id == .null)
             "worker: id is required; fields: id, cancel, model, effort, brief"
@@ -4348,6 +4344,8 @@ fn run_line_write(
     try w.print(" · usage own: {d} turns, {d} tokens, {d} s active; subtree: {d} tokens", .{
         run.calls, run.input + run.output, @divTrunc(run.active_ms, 1000), tree.input,
     });
+    if (run.role != .unknown) try w.print(" · role={t}", .{run.role});
+    if (run.specialty != .unknown) try w.print(" · specialty={t}", .{run.specialty});
     if (run.stalled) try w.writeAll(" · stalled");
     if (run.state == .sleeping) {
         try w.print(" · waits for {t} {s}", .{ run.wait_kind, run.wait_arg });
@@ -5091,7 +5089,7 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\one({has_worktree=false, has_branch=false, state='failed'}, 'yw_gone')
         \\local dirt = one({has_branch=true, has_worktree=true, merged=false}, 'yw_source')
         \\assert(dirt.dirty == 'source' and dirt.ahead == 2)
-        \\local text = worker{action='find', id='yw_source'}
+        \\local text = tools.worker{action='find', id='yw_source'}
         \\assert(string.find(text, 'yw_source (editor) · done', 1, true))
         \\assert(outcome().runs[1].id == 'yw_source')
         \\one({older_than=59}, 'yw_source')
@@ -5105,13 +5103,23 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\return 'worker rows verified'
     ;
     var stop: std.atomic.Value(bool) = .init(false);
-    const test_catalog: catalog_module.Catalog = .{
+    // The worker tool of the coordination catalog: tools.worker takes the find action.
+    const test_catalog = try coordination.catalog(.{
         .context = &stop,
         .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
-    };
+    });
     const options: codemode.Options = .{ .stop = &stop, .coordination = coordination.helpers() };
     const got = try codemode.run(gpa, arena, test_catalog, script, options);
     try testing.expectEqualStrings("worker rows verified", got.text);
+    // The worker{} helper takes only id, cancel, model, effort and brief, as the reference does.
+    const helper = try codemode.run(gpa, arena, test_catalog,
+        \\local ok, e = pcall(worker, {action='find', id='yw_source'})
+        \\return tostring(ok) .. ' ' .. e
+    , options);
+    try testing.expectEqualStrings(
+        "false worker: unknown field action; fields: id, cancel, model, effort, brief",
+        helper.text,
+    );
 
     coordination.coordinator.caller = .{
         .id = "yw_source",

@@ -1023,7 +1023,47 @@ const StartArgs = struct {
     scout: ?std.json.Value = null,
     scout_skip: ?[]const u8 = null,
     lessons: []const u8 = "",
+    metadata: ?std.json.Value = null,
 };
+
+const METADATA_VERSION = 1;
+const METADATA_BYTES_MAX = 4096;
+const METADATA_TAG_BYTES_MAX = 64;
+const Declared = struct { role: run_module.Role, specialty: run_module.Specialty };
+
+/// The role and specialty a start declares: worker and general unless given. Null: the
+/// metadata is refused (not an object, an unknown key, a version other than 1, a role or
+/// specialty that a start may not declare, or more than 4 KiB).
+fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Declared {
+    var declared: Declared = .{ .role = .worker, .specialty = .general };
+    const value = given orelse return declared;
+    if (value != .object) return null;
+    const encoded = try std.json.Stringify.valueAlloc(arena, value, .{});
+    if (encoded.len > METADATA_BYTES_MAX) return null;
+    const Key = enum { version, role, specialty };
+    for (value.object.keys(), value.object.values()) |name, field| {
+        const key = std.meta.stringToEnum(Key, name) orelse return null;
+        switch (key) {
+            .version => if (field != .integer or field.integer != METADATA_VERSION) return null,
+            .role => {
+                if (field != .string or field.string.len > METADATA_TAG_BYTES_MAX) return null;
+                declared.role = std.meta.stringToEnum(run_module.Role, field.string) orelse
+                    return null;
+                switch (declared.role) {
+                    .worker, .supervisor => {},
+                    .unknown, .oracle => return null,
+                }
+            },
+            .specialty => {
+                if (field != .string or field.string.len > METADATA_TAG_BYTES_MAX) return null;
+                declared.specialty = std.meta.stringToEnum(run_module.Specialty, field.string) orelse
+                    return null;
+                if (declared.specialty == .unknown) return null;
+            },
+        }
+    }
+    return declared;
+}
 
 pub const WorkerStartOptions = struct {
     strategy: run_module.Strategy = .one_for_all,
@@ -1112,6 +1152,10 @@ fn start_with_options(
         .text = EFFORT_ERROR,
         .failed = true,
     };
+    const declared = try start_metadata(arena, args.metadata) orelse return .{
+        .text = "worker: bad worker metadata or JSON",
+        .failed = true,
+    };
     if (coordinator.caller.role == .consultant) return coordinator.refuse(
         arena,
         "worker start: a consultant starts and commands no workers",
@@ -1183,6 +1227,8 @@ fn start_with_options(
         .priority = if (options) |extra| extra.priority else 0,
         .of = args.of,
         .agent = if (args.of.len != 0) .reviewer else .worker,
+        .role = declared.role,
+        .specialty = declared.specialty,
         .plan = if (args.step != 0) coordinator.caller.plan else 0,
         .step = args.step,
         .created_ms = coordinator.clock.wall_ms(),

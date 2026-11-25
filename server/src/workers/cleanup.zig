@@ -381,8 +381,11 @@ pub const Cleaner = struct {
         const job = &cleaner.jobs[@intCast(token - cleaner.token_base)];
         std.debug.assert(job.used);
         var submitted = false;
+        const index = job.index;
         defer if (!submitted) {
             job.* = .{};
+            // A resume that came while the check held the run goes now.
+            scheduler.resume_release(index);
         };
         if (job.index >= scheduler.actor.entries.items.len or job.canceled) return;
         const run = scheduler.actor.get(job.index);

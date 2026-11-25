@@ -8034,7 +8034,7 @@ test "runner process: worker filters give the reason for an invalid tree or stat
         \\local state = 'state "todo" is one of queued, running, sleeping, done, failed, cancelled, died, live, ended'
         \\refused(workers, {tree='other', state='todo'}, 'worker find: ' .. tree)
         \\refused(workers, {state='todo'}, 'worker find: ' .. state)
-        \\refused(worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
+        \\refused(tools.worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
         \\local rows, text = workers{tree='', state=''}
         \\local default_rows, default_text = workers{}
         \\assert(#rows == #default_rows and text == default_text)

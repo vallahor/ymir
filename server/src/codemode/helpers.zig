@@ -507,11 +507,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "the worker's brief as data and text",
     },
     .worker = .{
-        .fields = &(WORKER_FILTER_FIELDS ++ [_][]const u8{
-            "cancel", "model", "effort", "brief", "steer", "action", "dry", "discard", "expect",
-        }),
-        .usage = "worker{id, cancel?|model?|brief?|steer?}",
-        .returns = "{id, state, text}",
+        .fields = &WORKER_FIELDS,
+        .usage = "worker{id, cancel?|model?|brief?, effort?}",
+        .returns = "{text}",
     },
     .done = .{
         .fields = &.{
@@ -1354,16 +1352,13 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         key = next.k;
         if (next.k.kind == .string) {
             const key_text = value.as_str(&ev.o, next.k);
-            const numeric_expect = helper == .worker and next.v.kind == .int and
-                std.mem.eql(u8, key_text, "expect");
-            if (!numeric_expect and tool_fields.is_option(key_text)) continue;
+            if (tool_fields.is_option(key_text)) continue;
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
     if (helper == .db) try db_aliases(ev, copy);
     const input = value.table_value(copy);
-    if (helper == .worker and get(ev, copy, "action").kind == .nil and
-        get(ev, copy, "steer").kind == .nil) return value.table_value((try check_named_form(
+    if (helper == .worker) return value.table_value((try check_named_form(
         ev,
         helper,
         input,

@@ -108,6 +108,9 @@ const Job = struct {
     error_buffer: [ERROR_MAX]u8 = undefined,
     notice_buffer: [NOTICE_MAX]u8 = undefined,
     notice: []const u8 = "",
+    /// The branch name of the root's HEAD; empty: git did not tell it.
+    head_buffer: [ID_MAX]u8 = undefined,
+    head: []const u8 = "",
     /// Null until the job ends; its texts live in the job's buffers.
     outcome: ?actor_module.Prepared = null,
     /// Restore uses its own snapshot, not pointers into the scheduler's run table.
@@ -410,6 +413,7 @@ fn run_job(context: *anyopaque) void {
     };
     job.branch = std.mem.print(&job.branch_buffer, BRANCH_PREFIX ++
         "{s}", .{job.id()}) catch unreachable;
+    head_name(job) catch |err| return job_stopped(job, err);
     const added = worktree_add(job) catch |err| return job_stopped(job, err);
     if (added) return job_ready(job);
     // git refused: an add of this run that a stop ended can have left its branch or tree.
@@ -453,7 +457,29 @@ fn worktree_add(job: *Job) std.process.RunError!bool {
 
 fn job_ready(job: *Job) void {
     include_copy(job);
-    job.outcome = .{ .ready = .{ .path = job.path, .branch = job.branch, .notice = job.notice } };
+    job.outcome = .{ .ready = .{
+        .path = job.path,
+        .branch = job.branch,
+        .base = job.head,
+        .notice = job.notice,
+    } };
+}
+
+/// The branch name of the root's HEAD ("HEAD" when it is detached): the base that status
+/// measures the run's branch against. A name that git does not give or that does not fit
+/// stays unknown.
+fn head_name(job: *Job) std.process.RunError!void {
+    var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
+    const args = [_][]const u8{ "rev-parse", "--abbrev-ref", "HEAD" };
+    switch (try git_run(job.io, fixed.allocator(), job.root, &args, OUTPUT_MAX)) {
+        .succeeded => |output| {
+            const name = std.mem.trim(u8, output, " \t\r\n");
+            if (name.len > job.head_buffer.len) return;
+            @memcpy(job.head_buffer[0..name.len], name);
+            job.head = job.head_buffer[0..name.len];
+        },
+        .failed => {},
+    }
 }
 
 /// git did not run to its end. A stop's cancelation is not the run's failure.

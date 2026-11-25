@@ -430,6 +430,8 @@ pub const CleanupWhy = struct {
     pub const NEEDS_YOU = "needs you: ";
     pub const APPROVED = "approved: cleaning up";
     pub const PENDING = "cleanup pending: ";
+    /// An ended run's tree waits for its first check.
+    pub const PHYSICAL = "physical cleanup pending; source acceptance is separate";
     pub const HELD = "physical cleanup held: ";
     pub const WAITS = "cleanup waits for approval: ";
     pub const KEPT = "kept by you";
@@ -523,6 +525,13 @@ pub const Drift = enum {
 
 /// The agent kind of a run.
 pub const Agent = enum { worker, reviewer, consultant };
+
+/// The role a start declares for its agent (`metadata.role`). Data only: it grants nothing.
+/// `unknown`: none declared.
+pub const Role = enum { unknown, worker, supervisor, oracle };
+
+/// The specialty a start declares for its agent (`metadata.specialty`). `unknown`: none.
+pub const Specialty = enum { unknown, general, implementation, review, exploration };
 
 /// The status a run's `report{}` gave in its current attempt.
 pub const Report = enum { none, pass, issues, blocked };
@@ -684,6 +693,9 @@ pub const Run = struct {
     lessons: []const u8 = "",
     scout_seed: []const u8 = "",
     agent: Agent = .worker,
+    /// The start's declared metadata; status shows each one that is known.
+    role: Role = .unknown,
+    specialty: Specialty = .unknown,
     model: []const u8 = "",
     thinking: Thinking = .unset,
     thinking_from: ThinkingSource = .unset,
