@@ -216,17 +216,10 @@ test "harness procs: a plain slot refills with a profiled warm shell" {
     try fixture.start(seatbelt, profiles, null);
     defer fixture.procs.deinit();
 
-    // Consume the first warm shell so slot zero is free and the warm shell is in slot one.
+    // A pooled shell of the profile is idle while a plain command runs.
     try fixture.wait_warm(1);
-    const first = try fixture.run(.{ .command = "true" });
+    const first = try fixture.run(.{ .command = "true", .streams = .split });
     try testing.expect(first.end.success());
-    for (0..500) |_| {
-        fixture.procs.mutex.lockUncancelable(io);
-        const free = fixture.procs.slots[0].phase == .free;
-        fixture.procs.mutex.unlock(io);
-        if (free) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
-    } else return error.TestUnexpectedResult;
     try fixture.wait_warm(1);
     const command = "printf '%s' plain > ../outside";
     const plain = try fixture.run(.{ .command = command, .plain = true });
@@ -929,9 +922,9 @@ fn left_sleep(fixture: *Fixture, hold_pipe: bool) !u32 {
     fixture.no_stop = .init(false);
     const result = try fixture.run(.{
         .command = if (hold_pipe)
-            "sleep 60 & echo $BASHPID $!; exit 7"
+            "sleep 60 & sh -c 'printf \"%s \" $PPID'; echo $!; exit 7"
         else
-            "sleep 60 >/dev/null 2>&1 & echo $BASHPID $!; exit 7",
+            "sleep 60 >/dev/null 2>&1 & sh -c 'printf \"%s \" $PPID'; echo $!; exit 7",
         .keep_group = true,
         .streams = .split,
     });
