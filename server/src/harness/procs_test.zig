@@ -216,17 +216,10 @@ test "harness procs: a plain slot refills with a profiled warm shell" {
     try fixture.start(seatbelt, profiles, null);
     defer fixture.procs.deinit();
 
-    // Consume the first warm shell so slot zero is free and the warm shell is in slot one.
+    // A pooled shell of the profile is idle while a plain command runs.
     try fixture.wait_warm(1);
-    const first = try fixture.run(.{ .command = "true" });
+    const first = try fixture.run(.{ .command = "true", .streams = .split });
     try testing.expect(first.end.success());
-    for (0..500) |_| {
-        fixture.procs.mutex.lockUncancelable(io);
-        const free = fixture.procs.slots[0].phase == .free;
-        fixture.procs.mutex.unlock(io);
-        if (free) break;
-        try io.sleep(.fromMilliseconds(10), .awake);
-    } else return error.TestUnexpectedResult;
     try fixture.wait_warm(1);
     const command = "printf '%s' plain > ../outside";
     const plain = try fixture.run(.{ .command = command, .plain = true });
@@ -319,6 +312,173 @@ test "harness procs: a profile switch retires the previous idle shell" {
     const back = try fixture.run(.{ .profile = 1, .command = "test -z \"$PREVIOUS\" && echo $$" });
     try testing.expect(back.end.success());
     try testing.expect(!std.mem.eql(u8, first.output, back.output));
+}
+
+test "harness procs: a pooled shell serves its profile again and never another profile" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{ null, null }, null);
+    defer fixture.deinit();
+    const first = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    for (0..50) |_| {
+        const again = try fixture.run(.{ .command = "echo $$", .streams = .split });
+        try testing.expectEqualStrings(first.output, again.output);
+    }
+    const other = try fixture.run(.{ .profile = 1, .command = "echo $$", .streams = .split });
+    try testing.expect(other.end.success());
+    try testing.expect(!std.mem.eql(u8, first.output, other.output));
+    const back = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    try testing.expect(!std.mem.eql(u8, other.output, back.output));
+}
+
+test "harness procs: a pooled shell stays after a timeout and goes after a background job" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const first = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    const slow = try fixture.run(.{
+        .command = "sleep 30",
+        .streams = .split,
+        .timeout_ns = 300 * std.time.ns_per_ms,
+    });
+    try testing.expectEqual(Procs.Stop.timeout, slow.stop);
+    const kept = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    try testing.expectEqualStrings(first.output, kept.output);
+    const left = try fixture.run(.{ .command = "sleep 100 & echo $$", .streams = .split });
+    try testing.expectEqualStrings(first.output, left.output);
+    const next = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    try testing.expect(!std.mem.eql(u8, first.output, next.output));
+    const sub = try fixture.run(.{ .command = "mkdir -p sub && cd sub && echo $$", .streams = .split });
+    try testing.expect(std.mem.endsWith(u8, sub.cwd, "/sub"));
+    try testing.expectEqualStrings(next.output, sub.output);
+}
+
+test "harness procs: a pooled shell drops only whole setpgid lines of bash in any reads" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const line = "/bin/bash: child setpgid (1 to 1): Operation not permitted";
+    const Case = struct { command: []const u8, err: []const u8 };
+    const cases = [_]Case{
+        // The line comes in two reads.
+        .{
+            .command = "printf '/bin/bash: child setp' >&2; sleep 0.1; " ++
+                "printf 'gid (1 to 1): Operation not permitted\\nreal\\n' >&2",
+            .err = "real\n",
+        },
+        // The first occurrence does not start a line; the next line is whole.
+        .{
+            .command = "printf 'x " ++ line ++ "\\n" ++ line ++ "\\nreal\\n' >&2",
+            .err = "x " ++ line ++ "\nreal\n",
+        },
+        // A read that starts mid-line.
+        .{
+            .command = "printf 'x ' >&2; sleep 0.1; printf '" ++ line ++ "\\n' >&2",
+            .err = "x " ++ line ++ "\n",
+        },
+        // The last line has no newline.
+        .{ .command = "printf 'a\\n" ++ line ++ "' >&2", .err = "a\n" },
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    for (cases) |case| {
+        try fixture.wait_warm(1);
+        const done = try fixture.run(.{ .command = case.command, .streams = .split });
+        try testing.expectEqualStrings(case.err, done.err.output);
+    }
+}
+
+test "harness procs: a pooled shell that ends with no stderr marker keeps its held stderr" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const note = "/bin/bash: child setpgid (5 to 5): Operation not permitted";
+    const Case = struct { command: []const u8, err: []const u8, timeout_ms: u64 = 0 };
+    const cases = [_]Case{
+        // The shell dies during the command: the line start can still begin a note.
+        .{ .command = "printf '/bin/bash: c' >&2; kill -9 $$", .err = "/bin/bash: c" },
+        .{ .command = "printf '/bin' >&2; kill -9 $$", .err = "/bin" },
+        // A whole note with no newline still goes.
+        .{ .command = "printf 'a\\n" ++ note ++ "' >&2; kill -9 $$", .err = "a\n" },
+        // No markers within the grace after the timeout: the shell is replaced.
+        .{
+            .command = "printf '/bin/bash: c' >&2; kill -STOP $$; sleep 30",
+            .err = "/bin/bash: c",
+            .timeout_ms = 300,
+        },
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    for (cases) |case| {
+        try fixture.wait_warm(1);
+        const done = try fixture.run(.{
+            .command = case.command,
+            .streams = .split,
+            .timeout_ns = case.timeout_ms * std.time.ns_per_ms,
+        });
+        try testing.expectEqualStrings(case.err, done.err.output);
+    }
+}
+
+/// A child that leaves the shell's session, waits and writes `late` to stdout and stderr.
+const SETSID_LATE = "perl -MPOSIX -e 'POSIX::setsid(); sleep 1; " ++
+    "print STDOUT \"late\\n\"; print STDERR \"late\\n\"'";
+
+test "harness procs: a writer that left the session retires its pooled shell" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // It holds both streams, then stdout only, then stderr only.
+    const commands = [_][]const u8{
+        SETSID_LATE ++ " & sleep 0.3; echo $$",
+        SETSID_LATE ++ " 2>/dev/null & sleep 0.3; echo $$",
+        SETSID_LATE ++ " >/dev/null & sleep 0.3; echo $$",
+    };
+    for (commands) |command| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        try fixture.start(PLAIN, &.{null}, null);
+        defer fixture.deinit();
+        const first = try fixture.run(.{ .command = "echo $$", .streams = .split });
+        const left = try fixture.run(.{ .command = command, .streams = .split });
+        try testing.expectEqualStrings(first.output, left.output);
+        const next = try fixture.run(.{ .command = "sleep 1.5; echo $$", .streams = .split });
+        try testing.expect(!std.mem.eql(u8, first.output, next.output));
+        try testing.expect(std.mem.find(u8, next.output, "late") == null);
+        try testing.expectEqualStrings("", next.err.output);
+    }
+}
+
+test "harness procs: a timeout or a cancel kills a writer that left the session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]Procs.Stop{ .timeout, .interrupt }) |stop| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        try fixture.start(PLAIN, &.{null}, null);
+        defer fixture.deinit();
+        const arena = fixture.arena_state.allocator();
+        const timeout_ms: u64 = if (stop == .timeout) 600 else 20_000;
+        const id = try fixture.procs.submit(.{
+            .command = SETSID_LATE ++ " & sleep 0.3; echo ready; sleep 30",
+            .streams = .split,
+            .timeout_ns = timeout_ms * std.time.ns_per_ms,
+        });
+        if (stop == .interrupt) {
+            for (0..500) |_| {
+                const peek = try fixture.procs.peek(id, arena);
+                if (std.mem.endsWith(u8, peek.tail, "ready\n")) break;
+                try testing.io.sleep(.fromMilliseconds(10), .awake);
+            } else return error.TestUnexpectedResult;
+            fixture.procs.cancel(id, .interrupt);
+        }
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
+        const ended = try fixture.procs.take(id, arena);
+        try testing.expectEqual(stop, ended.stop);
+        const next = try fixture.run(.{ .command = "sleep 1.5; echo next", .streams = .split });
+        try testing.expectEqualStrings("next\n", next.output);
+        try testing.expectEqualStrings("", next.err.output);
+    }
 }
 
 test "harness procs: a warm shell cannot grant another profile its write access" {
@@ -558,7 +718,8 @@ test "harness procs: a split command's error names its line as a new reference p
     try fixture.start(PLAIN, &.{null}, null);
     defer fixture.deinit();
 
-    // One line: line 6. An error on line 3 of three lines: line 10. $LINENO counts the same.
+    // One pooled shell counts its stdin lines: line 6, then line 18 for an error on line 3 of
+    // three lines, then 24. $LINENO counts the same.
     const one = try fixture.run(.{ .command = "echo x > /ymir-none/f", .streams = .split });
     try testing.expect(std.mem.endsWith(
         u8,
@@ -572,10 +733,10 @@ test "harness procs: a split command's error names its line as a new reference p
     try testing.expect(std.mem.endsWith(
         u8,
         three.err.output,
-        ": line 10: /ymir-none/f: No such file or directory\n",
+        ": line 18: /ymir-none/f: No such file or directory\n",
     ));
     const line = try fixture.run(.{ .command = "echo $LINENO", .streams = .split });
-    try testing.expectEqualStrings("6\n", line.output);
+    try testing.expectEqualStrings("24\n", line.output);
 }
 
 test "harness procs: a spill file is named for the call id, the time and a counter" {
@@ -886,9 +1047,9 @@ fn left_sleep(fixture: *Fixture, hold_pipe: bool) !u32 {
     fixture.no_stop = .init(false);
     const result = try fixture.run(.{
         .command = if (hold_pipe)
-            "sleep 60 & echo $$ $!; exit 7"
+            "sleep 60 & sh -c 'printf \"%s \" $PPID'; echo $!; exit 7"
         else
-            "sleep 60 >/dev/null 2>&1 & echo $$ $!; exit 7",
+            "sleep 60 >/dev/null 2>&1 & sh -c 'printf \"%s \" $PPID'; echo $!; exit 7",
         .keep_group = true,
         .streams = .split,
     });

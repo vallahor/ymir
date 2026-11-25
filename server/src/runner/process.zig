@@ -3556,6 +3556,7 @@ const SessionTools = struct {
             .env = inputs.env,
             .spill_dir = inputs.spill_dir,
             .spill_run = inputs.spill_run,
+            .scratch = inputs.scratch,
             .records_dir = inputs.records_dir,
             .secrets = inputs.secrets,
             .worker_output = inputs.worker_output,
