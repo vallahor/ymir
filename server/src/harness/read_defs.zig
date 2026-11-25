@@ -1187,8 +1187,10 @@ fn less_path(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// A language with no built-in grammar that the kind-scope hint names: its grammar id, whether
-/// its pinned grammar comes with an outline query, and the extensions and file names it reads.
+/// A language that the kind-scope hint names when no outline gives the definitions: its grammar
+/// id, whether its grammar (built in, or pinned for a download) comes with an outline query, and
+/// the extensions and file names it reads. A built-in grammar with no outline query (bash, toml,
+/// make) gets the same hint as a pinned one: no upstream outline, not a missing install.
 const HintLanguage = struct {
     id: []const u8,
     outline: bool,
@@ -1262,7 +1264,7 @@ fn hint_language(path: []const u8) ?HintLanguage {
 }
 
 /// Why no grammar gives the definitions of a file: a pinned grammar with an outline that is not
-/// installed, a pinned grammar with no outline, or no pinned grammar.
+/// installed, a built-in or pinned grammar with no outline, or no grammar.
 const OutlineState = enum { missing_install, no_upstream_outline, unavailable };
 
 const OutlineSupport = struct { state: OutlineState, hint: []const u8 };
@@ -3520,6 +3522,7 @@ test "read defs: a file read over line-based guesses names its outline state" {
         std.mem.find(u8, missed.details_json, "\"state\":\"missing_install\"") != null,
     );
     // symbol= that no guess resolves: one line, then the hint; symbols= lists the misses.
+    // toml is built in with no outline query: the hint of a grammar with no upstream outline.
     const toml = try fixture.call(
         files.read,
         "{\"path\":\"conf.toml\",\"symbol\":\"server\"}",
