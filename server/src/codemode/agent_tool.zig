@@ -479,6 +479,7 @@ fn stream_result(
         if (recorded.ended) observer.ended(
             observer.context,
             recorded.number,
+            recorded.name,
             recorded.text,
             recorded.details_json,
             recorded.failed,

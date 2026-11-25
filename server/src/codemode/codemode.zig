@@ -2390,6 +2390,7 @@ fn record_nested(
     if (runner.options.observer) |observer| observer.ended(
         observer.context,
         call.number,
+        name,
         result.text,
         result.details_json,
         result.failed,

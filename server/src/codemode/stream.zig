@@ -620,6 +620,7 @@ fn add_record(
 fn record_ended(
     context: *anyopaque,
     number: u32,
+    _: []const u8,
     text: []const u8,
     details_json: []const u8,
     failed: bool,

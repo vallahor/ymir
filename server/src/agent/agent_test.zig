@@ -233,6 +233,7 @@ const TestTools = struct {
     failed: bool = false,
     /// Each call runs one call of its own, as a script does, and shows it to the observer.
     script_call: bool = false,
+    ends_fixture: []const tools_module.Result = &.{},
     /// The set also has codemode.
     with_codemode: bool = false,
     /// The idle hook waits for its stop.
@@ -335,10 +336,14 @@ const TestTools = struct {
         t.runs.appendSlice(testing.allocator, call.name) catch {};
         t.runs.append(testing.allocator, ' ') catch {};
         if (t.inner) |inner| return inner.run(arena, call, stop);
+        if (call.observer) |observer| for (t.ends_fixture, 1..) |end, n| {
+            observer.started(observer.context, @intCast(n), "read", "{}");
+            observer.ended(observer.context, @intCast(n), "read", end.text, end.details, false);
+        };
         if (t.script_call) {
             if (call.observer) |observer| {
                 observer.started(observer.context, 1, "read", "{\"path\":\"a\"}");
-                observer.ended(observer.context, 1, "alpha", "", false);
+                observer.ended(observer.context, 1, "read", "alpha", "", false);
             }
         }
         // A script with 3 nested calls.
@@ -862,7 +867,7 @@ test "agent core: nested script call: a script's call goes out under the call th
     // id, "/" and its number.
     try testing.expect(std.mem.startsWith(u8, out.written(), "asked bash {\"command\":\"ls\"}\n" ++
         "tool bash {\"command\":\"ls\"}\ntool read {\"path\":\"a\"} in call_fake_1 as " ++
-        "call_fake_1/1\nresult alpha\nresult ran {\"command\":\"ls\"}\n"));
+        "call_fake_1/1\nresult alpha details {}\nresult ran {\"command\":\"ls\"}\n"));
     try h.finish();
 }
 
@@ -5506,6 +5511,84 @@ test "agent core: metrics: fake prompt to first event and to completion" {
         RUNS,
     });
     try h.finish();
+}
+
+test "runner: nested ends fit the encoded frame or close interrupted" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const empty_frame =
+        \\{"type":"tool_execution_end","toolCallId":"call_fake_1/1","toolName":"read",
+    ++
+        \\"result":{"content":[{"type":"text","text":""}],"details":{}},
+    ++
+        \\"isError":false,"parentToolCallId":"call_fake_1"}
+    ;
+    const edge = try arena.alloc(u8, 65536 - empty_frame.len - 1);
+    @memset(edge, 'x');
+    // A newline needs two encoded bytes, so this frame exactly fills the budget.
+    edge[0] = '\n';
+    const details = try arena.print("{{\"large\":\"{s}{s}\"}}", .{ edge[1..], edge[1..] });
+    var t: TestTools = .{ .ends_fixture = &.{
+        .{ .text = edge, .details = "{}" },
+        .{ .text = "kept", .details = details },
+        .{ .text = try std.mem.concat(arena, u8, &.{ edge, "x" }), .details = "{}" },
+    } };
+    defer t.runs.deinit(gpa);
+    var h: Harness = undefined;
+    try h.start(&.{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done" } } }, false);
+    defer h.close();
+    h.native.tools = t.tools();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = h.native.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1,\"params\":{" ++
+        "\"session\":\"s_test\",\"input\":{\"text\":\"go\"}}}");
+    for (0..10_000) |_| {
+        if (!runner.busy()) break;
+        try step_mention_turn(&runner);
+    }
+    try testing.expect(!runner.busy());
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    var seen: usize = 0;
+    while (lines.next()) |line| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params") orelse continue;
+        const tag = params.object.get("type") orelse continue;
+        if (!std.mem.eql(u8, tag.string, "item.completed")) continue;
+        const item = params.object.get("data").?.object;
+        const data = item.get("data").?.object;
+        if (data.get("parent") == null) continue;
+        seen += 1;
+        const id = try arena.print("call_fake_1/{d}", .{seen});
+        try testing.expectEqualStrings(id, data.get("x-ymir/call_id").?.string);
+        if (seen < 3) {
+            try testing.expectEqualStrings("completed", item.get("status").?.string);
+            const expected = if (seen == 1) edge else "kept";
+            try testing.expectEqualStrings(expected, data.get("output").?.string);
+            const marker = "{\"nestedCalls\":{\"calls\":[],\"complete\":false,\"omitted\":1}}";
+            const result = try arena.print("\"result\":{s}", .{if (seen == 1) "{}" else marker});
+            try testing.expect(std.mem.find(u8, line, result) != null);
+        } else {
+            try testing.expectEqualStrings("failed", item.get("status").?.string);
+            try testing.expectEqualStrings("interrupted", data.get("error").?.string);
+            try testing.expect(data.get("output") == null);
+        }
+    }
+    try testing.expectEqual(3, seen);
 }
 
 test "runner: foreground bash publishes live status" {
