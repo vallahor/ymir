@@ -1819,10 +1819,12 @@ fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
         var taken = runner.open_tools.orderedRemove(index);
         defer taken.free(runner.gpa);
         const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
+        // A failed call always has a result: its details, else an empty object.
+        const no_details = end.is_error and end.details.len == 0;
         return runner.publish_tool_item(.@"item.completed", &taken, status, .{
             .output = end.output,
             .error_text = if (end.is_error) end.output else null,
-            .details = end.details,
+            .details = if (no_details) "{}" else end.details,
             .nested = end.nested,
         });
     }
