@@ -2850,6 +2850,39 @@ test "session catalog: a settings change of the preference and a tooling change 
         description.DIRECT_CLAUSE));
 }
 
+test "codemode helpers: blame with an empty dir reads in the working directory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "only-here.txt", .data = "" });
+    var clock: FakeClock = .{ .wall = 1 };
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const source = "return select(2,pcall(git,{dir='',blame={path='only-here.txt'}}))";
+    const result = try codemode_module.run(gpa, arena, view.catalog(), source, .{ .stop = &stop });
+    try testing.expectEqualStrings("blame: only-here.txt is empty", result.text);
+}
+
 test "session catalog: tests do not consume the runner hint for direct bash" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
