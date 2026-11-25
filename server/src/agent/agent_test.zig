@@ -434,16 +434,14 @@ const SteerTool = struct {
         context: *anyopaque,
         arena: std.mem.Allocator,
         _: tools_module.Call,
-        stop: *const std.atomic.Value(bool),
+        _: *const std.atomic.Value(bool),
     ) tools_module.Result {
         const self: *SteerTool = @ptrCast(@alignCast(context));
-        const helpers = self.sender.helpers();
-        const result = helpers.call(
-            helpers.context,
+        // The native worker tool steers; the worker{} helper takes no steer field.
+        const result = self.sender.coordinator.call(
             arena,
             .worker,
-            "{\"id\":\"yw_steer\",\"steer\":\"Switch to src/next.zig\"}",
-            stop,
+            "{\"action\":\"steer\",\"id\":\"yw_steer\",\"text\":\"Switch to src/next.zig\"}",
         ) catch return .{ .text = "could not steer", .is_error = true };
         return .{ .text = result.text, .is_error = result.failed };
     }
@@ -2164,6 +2162,41 @@ test "agent core: after the retries the turn fails with the provider's error" {
     try testing.expectEqual(@as(usize, 5), h.server.bodies.items.len);
 }
 
+test "agent core: a model that refuses prompt_cache_key gets the next request without it" {
+    const descriptors = @import("../providers/descriptor.zig");
+    const answer: fake.Reply = .{ .recorded = "data: {\"type\":\"response.output_text.delta\"," ++
+        "\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hello\"}\n\n" ++
+        PROOF_RESPONSE_END };
+    const refused: fake.Reply = .{ .status = .{
+        .code = 400,
+        .body = "{\"error\":{\"message\":\"Unknown parameter: 'prompt_cache_key'.\"}}",
+    } };
+    const replies = [_]fake.Reply{ refused, answer, answer };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor = descriptors.test_chatgpt_direct;
+    h.descriptor.base_url = h.server.url(&h.url_buffer);
+    h.descriptor.auth = .bearer;
+    h.descriptor.flags.keepwarm = false;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "First." });
+    try pull(&h.native, &out, null);
+    try agent.prompt(.{ .text = "Next." });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    // The refusal and its resend, then one request for the next prompt.
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"prompt_cache_key\":\"s_test\"") != null);
+    for (bodies[1..]) |body| {
+        try testing.expect(std.mem.find(u8, body, "prompt_cache_key") == null);
+    }
+    for (h.server.routes.items) |route| try testing.expectEqualStrings("s_test", route.session);
+}
+
 /// How a keepwarm test's tool spends its round.
 const PingRound = enum {
     /// Moves the clock to the ping's time and waits until the round counted a ping.
@@ -3381,32 +3414,48 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
 }
 
 test "tool_renamed: a direct call by an old name runs nothing and names the new tool" {
-    const replies = [_]fake.Reply{
-        .{ .script = .{ .tool_name = "ymir_msg", .tool_args = "{}" } },
-        .{ .script = .{ .text = "ok" } },
+    const names = .{
+        .{ "ymir_msg", "msg" },         .{ "ymir_worker", "worker" },
+        .{ "ymir_plan", "plan" },       .{ "ymir_wait", "wait" },
+        .{ "ymir_consult", "consult" }, .{ "ymir_claim", "claim" },
+        .{ "ymir_decide", "decide" },   .{ "ymir_decisions", "decisions" },
+        .{ "ymir_link", "read_link" },
     };
-    var h: Harness = undefined;
-    try h.start(&replies, false);
-    defer h.close();
-    var t: TestTools = .{ .with_codemode = true };
-    defer t.runs.deinit(testing.allocator);
-    h.native.tools = t.tools();
-    // In codemode mode too: the old name's text, not the direct call refusal.
-    h.native.set_tools_mode(.codemode);
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "send it" });
-    try pull(&h.native, &out, null);
-    try testing.expectEqualStrings("", t.runs.items);
-    try h.finish();
-    const bodies = h.server.bodies.items;
-    try testing.expectEqual(2, bodies.len);
-    try testing.expect(std.mem.find(
-        u8,
-        bodies[1],
-        "\"content\":\"no tool ymir_msg: it is msg now; call tools.msg{...} in codemode\\n",
-    ) != null);
-    try testing.expect(std.mem.find(u8, bodies[1], "Direct tool calls are off") == null);
+    inline for (names) |pair| {
+        const replies = [_]fake.Reply{
+            .{ .script = .{ .tool_name = pair[0], .tool_args = "{}" } },
+            .{ .script = .{ .text = "ok" } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var t: TestTools = .{ .with_codemode = true };
+        defer t.runs.deinit(testing.allocator);
+        h.native.tools = t.tools();
+        // In codemode mode too: the old name's text, not the direct call refusal.
+        h.native.set_tools_mode(.codemode);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "send it" });
+        try pull(&h.native, &out, null);
+        try testing.expectEqualStrings("", t.runs.items);
+        const history = h.native.history.items();
+        try testing.expect(history.len >= 3);
+        const result = history[2].blocks[0].tool_result;
+        try testing.expect(result.is_error);
+        var found = false;
+        for (history[1].blocks) |block| {
+            if (block != .tool_call) continue;
+            if (!std.mem.eql(u8, block.tool_call.id, result.call_id)) continue;
+            try testing.expectEqualStrings(pair[0], block.tool_call.name);
+            found = true;
+        }
+        try testing.expect(found);
+        const refusal = "no tool " ++ pair[0] ++ ": it is " ++ pair[1] ++
+            " now; call tools." ++ pair[1] ++ "{...} in codemode";
+        try testing.expectEqualStrings(refusal ++ "\n" ++ NO_CHANGE_GUIDE, result.parts[0].text);
+        try h.finish();
+    }
 }
 
 test "agent core: tools mode all: every tool goes to the provider" {
@@ -3660,6 +3709,9 @@ const StreamProof = struct {
     const Catalog = @import("../codemode/catalog.zig");
     first_ms: ?i64 = null,
     count: u32 = 0,
+    wait_ms: u32 = 60,
+    /// The calls whose wait ended; the run thread adds, the test reads.
+    ended: std.atomic.Value(u32) = .init(0),
 
     fn catalog(proof: *StreamProof) Catalog.Catalog {
         return .{ .context = proof, .vtable = &.{ .list = list, .start = start, .wait = wait } };
@@ -3682,10 +3734,16 @@ const StreamProof = struct {
         return @fromBackingInt(proof.count);
     }
 
-    fn wait(_: *anyopaque, _: Catalog.CallId, _: std.mem.Allocator) error{OutOfMemory}!Catalog.Result {
-        testing.io.sleep(.fromMilliseconds(60), .awake) catch |err| switch (err) {
+    fn wait(
+        context: *anyopaque,
+        _: Catalog.CallId,
+        _: std.mem.Allocator,
+    ) error{OutOfMemory}!Catalog.Result {
+        const proof: *StreamProof = @ptrCast(@alignCast(context));
+        testing.io.sleep(.fromMilliseconds(proof.wait_ms), .awake) catch |err| switch (err) {
             error.Canceled => return .{ .text = "interrupted", .failed = true },
         };
+        _ = proof.ended.fetchAdd(1, .release);
         return .{ .text = "" };
     }
 };
@@ -3962,6 +4020,123 @@ test "agent core: a remapped codemode alias meets the final tool gate" {
 
 test "agent core: codemode overlap off keeps execution after the answer" {
     try expect_stream_proof(.responses, "0", false, false);
+}
+
+test "agent core: a streamed run past its answer shows before the join: one start, one end" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const replies = try proof_frames(arena, .responses);
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .responses;
+    // The script's call waits past the end of the answer.
+    var proof: StreamProof = .{ .wait_ms = 400 };
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .mode = .on,
+        .outcome = .{},
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(.all);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run the proof" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    const lines = out.written();
+    errdefer std.debug.print("outputs:\n{s}\n", .{lines});
+    try testing.expectEqual(1, proof.count);
+    // The answer's end waits for the join: the call shows before it, then its nested call.
+    const start = std.mem.find(u8, lines, "tool codemode ").?;
+    const answer_end = std.mem.find(u8, lines, "\nend ").?;
+    const nested = std.mem.find(u8, lines, "tool proof {} in call_proof as call_proof/1").?;
+    const result = std.mem.find(u8, lines, "result stream proof").?;
+    try testing.expect(start < answer_end);
+    try testing.expect(start < nested);
+    try testing.expect(nested < result);
+    try testing.expectEqual(1, std.mem.count(u8, lines, "tool codemode "));
+    try testing.expectEqual(1, std.mem.count(u8, lines, "result stream proof"));
+}
+
+test "agent core: a streamed run's nested calls show live, while the script still runs" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const args = try std.json.Stringify.valueAlloc(
+        arena,
+        "{\"code\":\"tools.proof{}\\ntools.proof{}\\nreturn 'live'\"}",
+        .{},
+    );
+    const first = try arena.print("{s}" ++
+        "data: {{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0," ++
+        "\"delta\":{s}}}\n\n" ++
+        "data: {{\"type\":\"response.function_call_arguments.done\",\"output_index\":0," ++
+        "\"arguments\":{s}}}\n\n{s}", .{ PROOF_RESPONSE_START, args, args, PROOF_RESPONSE_END });
+    const replies = [_]fake.Reply{
+        .{ .recorded = first },
+        (try proof_frames(arena, .responses))[1],
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = .responses;
+    // Each script call waits past the end of the answer.
+    var proof: StreamProof = .{ .wait_ms = 400 };
+    var tool: tools_module.codemode = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = proof.catalog(),
+        .mode = .on,
+        .outcome = .{},
+    };
+    defer tool.deinit();
+    h.native.tools = tool.tools();
+    h.native.guide.pieces = .{};
+    h.native.set_tools_mode(.all);
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "run the proof" });
+    // Each start and end the client sees, with the count of script calls ended at that time.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const w = &out.writer;
+    var waited: u32 = 0;
+    while (waited < 10_000) {
+        const output = agent.next() orelse break;
+        switch (output) {
+            .pending => {
+                waited += 1;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            },
+            .tool_start => |start| try w.print(
+                "start {s} {d}\n",
+                .{ start.call_id, proof.ended.load(.acquire) },
+            ),
+            .tool_end => |end| try w.print(
+                "end {s} {d}\n",
+                .{ end.call_id, proof.ended.load(.acquire) },
+            ),
+            else => {},
+        }
+    }
+    try h.finish();
+    // A nested call shows as it starts and ends, while the next one still waits; the script
+    // call ends after its last nested call.
+    try testing.expectEqualStrings(
+        \\start call_proof 0
+        \\start call_proof/1 0
+        \\end call_proof/1 1
+        \\start call_proof/2 1
+        \\end call_proof/2 2
+        \\end call_proof 2
+        \\
+    , out.written());
+    try testing.expectEqual(2, proof.count);
 }
 
 const CutProof = enum { nested_call, held, store };

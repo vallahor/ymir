@@ -1,5 +1,6 @@
 //! Lua's io library of the script library: the Value glue of the file model in support/io.zig,
-//! on the real file system. io.popen is absent: proc.run runs programs. io.write to stdout goes
+//! on the real file system, or through `Io.effects` (codemode). io.popen is there only with the
+//! effects: the command runs through the bash tool at once. io.write to stdout goes
 //! to the text output by lines (an unfinished line goes out with the next newline or at the end
 //! of the run); stderr goes to the console output.
 const std = @import("std");
@@ -38,7 +39,9 @@ pub fn setup(ev: *Eval) Error!void {
     };
     for (methods) |m| try lib.set_fn(ev, st.methods, m[0], m[1]);
     try cm_io.init(&st.core, ev.arena);
-    for (st.core.files.items) |_| _ = try new_table(ev);
+    for (0..st.core.files.items.len) |i| {
+        _ = try new_table(ev, @fromBackingInt(@as(u32, @intCast(i))));
+    }
     const io = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "io", value.table_value(io));
     const fns = [_]struct { []const u8, value.Builtin }{
@@ -47,6 +50,7 @@ pub fn setup(ev: *Eval) Error!void {
         .{ "input", io_input }, .{ "output", io_output }, .{ "tmpfile", io_tmpfile },
     };
     for (fns) |f| try lib.set_fn(ev, io, f[0], f[1]);
+    if (st.core.effects != null) try lib.set_fn(ev, io, "popen", io_popen);
     try value.raw_set_str(
         &ev.o,
         ev.arena,
@@ -70,10 +74,9 @@ pub fn setup(ev: *Eval) Error!void {
     );
 }
 
-/// io_new_table: the table of the first core file without one (the newest after setup).
-fn new_table(ev: *Eval) Error!TableId {
+/// A fresh table for this slot. An older table cannot refer to the new file.
+fn new_table(ev: *Eval, id: FileId) Error!TableId {
     const st = &ev.io;
-    assert(st.tables.items.len < st.core.files.items.len);
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
     var k = NIL;
     while (value.table_next(&ev.o, st.methods, k)) |n| {
@@ -81,8 +84,9 @@ fn new_table(ev: *Eval) Error!TableId {
         k = n.k;
         try value.raw_set(&ev.o, ev.arena, t, n.k, n.v);
     }
-    const id: FileId = @fromBackingInt(@as(u32, @intCast(st.tables.items.len)));
-    try st.tables.append(ev.arena, t);
+    if (@backingInt(id) == st.tables.items.len) {
+        try st.tables.append(ev.arena, t);
+    } else st.tables.items[@backingInt(id)] = t;
     try st.ids.put(ev.arena, t, id);
     return t;
 }
@@ -104,7 +108,7 @@ fn open_file(
 ) Error!union(enum) { t: TableId, fail: cm_io.Fail } {
     switch (try cm_io.open_file(&ev.io.core, ev.arena, path, mode)) {
         .fail => |fl| return .{ .fail = fl },
-        .file => return .{ .t = try new_table(ev) },
+        .file => |id| return .{ .t = try new_table(ev, id) },
     }
 }
 
@@ -130,7 +134,7 @@ fn file_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!Fi
     const v = lib.arg(args, i);
     if (v.kind == .table) {
         if (ev.io.ids.get(v.u.t)) |id| {
-            if (ev.io.core.get(id).closed) return eval.throw_at_caller(
+            if (table_of(ev, id) != v.u.t or ev.io.core.get(id).closed) return eval.throw_at_caller(
                 ev,
                 "attempt to use a closed file",
             );
@@ -141,7 +145,7 @@ fn file_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!Fi
 }
 
 /// io_stdout: stdout's text; whole lines go out now, an unfinished one waits (end).
-fn write_stdout(ev: *Eval, s: []const u8) Error!void {
+pub fn write_stdout(ev: *Eval, s: []const u8) Error!void {
     const line = &ev.io.core.line;
     const start = line.items.len;
     try line.appendSlice(ev.arena, s);
@@ -182,8 +186,12 @@ fn write_to(
                 .console,
                 if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s,
             ),
-            .disk => if (try cm_io.write_disk(ev.arena, f, s)) |fl| return result_fail(ev, fl),
-            .stdin => unreachable,
+            .disk => {
+                if (try cm_io.write_disk(&ev.io.core, f, s)) |fl| {
+                    return result_fail(ev, fl);
+                }
+            },
+            .stdin, .pipe => unreachable,
         }
     }
     return lib.ret1(ev, self);
@@ -271,7 +279,8 @@ fn lines_read(ev: *Eval, f: FuncId, closes: bool) Error![]const Value {
     const index = ev.o.native_index(@backingInt(f));
     const vals = ev.o.natives.items(.vals)[index];
     const id = ev.io.ids.get(vals[0].u.t).?;
-    if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "file is already closed");
+    if (table_of(ev, id) != vals[0].u.t or ev.io.core.get(id).closed)
+        return eval.throw_at_caller(ev, "file is already closed");
     const r = try read_from(ev, id, vals, 1, "lines");
     if ((r.len == 0 or r[0].kind == .nil) and closes) _ = try close_file(ev, id, false);
     return r;
@@ -324,6 +333,12 @@ fn close_file(ev: *Eval, id: FileId, ending: bool) Error![]const Value {
             try value.str_copy(&ev.o, ev.arena, cm_io.STD_CLOSE_LINE),
         ),
         .done => return lib.ret1(ev, value.TRUE),
+        .pipe => |code| return lib.ret3(
+            ev,
+            if (code == 0) value.TRUE else NIL,
+            try value.str_copy(&ev.o, ev.arena, "exit"),
+            value.int_value(code),
+        ),
     }
 }
 
@@ -375,7 +390,8 @@ fn io_type(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const v = args[0];
     if (v.kind == .table) {
         if (ev.io.ids.get(v.u.t)) |id| {
-            const s = if (ev.io.core.get(id).closed) "closed file" else "file";
+            const closed = table_of(ev, id) != v.u.t or ev.io.core.get(id).closed;
+            const s = if (closed) "closed file" else "file";
             return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, s));
         }
     }
@@ -414,10 +430,33 @@ fn io_output(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     return default_file(ev, args, .output, "output");
 }
 
+pub const POPEN_WRITE_LINE = "io.popen: mode \"w\" is not supported here: the command runs " ++
+    "through the bash tool at once; write its input to a file and redirect it (cmd < file)";
+
+fn io_popen(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const command = try check_path(ev, args, 0, "popen");
+    const Mode = enum { r, w };
+    const mode: Mode = if (lib.arg(args, 1).kind == .nil) .r else mode: {
+        const spelling = try check_path(ev, args, 1, "popen");
+        break :mode std.meta.stringToEnum(Mode, spelling) orelse
+            return lib.arg_error(ev, 1, "popen", "invalid mode");
+    };
+    switch (mode) {
+        .r => {},
+        .w => return eval.throw_at_caller(ev, POPEN_WRITE_LINE),
+    }
+    switch (try cm_io.popen(&ev.io.core, ev.arena, command)) {
+        .fail => |fl| return result_fail(ev, fl),
+        .file => |id| return lib.ret1(ev, value.table_value(try new_table(ev, id))),
+    }
+}
+
 fn io_tmpfile(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     _ = args;
-    _ = try cm_io.tmpfile(&ev.io.core, ev.arena);
-    return lib.ret1(ev, value.table_value(try new_table(ev)));
+    return switch (try cm_io.tmpfile(&ev.io.core, ev.arena)) {
+        .fail => |fl| result_fail(ev, fl),
+        .file => |id| lib.ret1(ev, value.table_value(try new_table(ev, id))),
+    };
 }
 
 /// io_end: the end of a run without error: the open files stored (as Lua's state closes them at

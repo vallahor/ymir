@@ -224,7 +224,62 @@ local function lines_code(n, fmt_line)
   for i = 1, n do out[i] = fmt_line:format(i) end
   return table.concat(out, "\n")
 end
+-- Serialize before inspecting fields. Preserve the keys; only duration is run-specific.
+local function bash_data(command, limit)
+  return ('local r = tools.bash({command=%q, timeout=%d, expect="any"}, {structured=true})\n')
+    :format(command, limit) .. 'assert(type(r.ms)=="number" and r.ms == r.metadata.ms); ' ..
+    'r.ms=0; r.metadata.ms=0; ' ..
+    'if r.timed_out then assert(r.text:find("timed out after 1 s",1,true)); ' ..
+    'local s=r.text:gsub("(exit 137 · )[%d.]+ s", "%1<duration>"); ' ..
+    's=s:gsub("(stack of sleep %(pid )%d+", "%1<pid>"); ' ..
+    's=s:gsub("Thread_%d+", "Thread_<id>"); ' ..
+    'r.text=s:gsub("\\n  [^\\n]+  %(in [^\\n]+%)", "\\n  <frame>") end; ' ..
+    'text(json.encode(r))'
+end
 local RESULTS = {
+  { "io_reuse_bytes", 'local rows={}; for i=1,40 do local f=assert(io.tmpfile()); ' ..
+    'assert(f:seek("set",7340031)); assert(f:write(string.char(i))); ' ..
+    'assert(f:seek("set",0)); assert(f:read(1):byte()==0); assert(f:seek("end",-1)); ' ..
+    'rows[i]=assert(f:read(1)):byte(); assert(f:close()) end; text(table.concat(rows,","))',
+    { want = { "1,2,3,4,5,6,7,8,9,10,", ",36,37,38,39,40" } } },
+  { "git_data_no_upstream", 'local r=git_data{}; ' ..
+    'text(r.branch.." "..tostring(r.ahead).." "..tostring(r.behind))',
+    { want = { "main -1 -1" } } },
+  { "bash_data_job", 'local opt={structured=true}; ' ..
+    'local b=tools.bash({command="printf yes",background=true},opt); ' ..
+    'assert(b.job==b.metadata.job and b.exit==-1 and b.state=="running"); ' ..
+    'local j=tools.bash({job=b.job,wait=10,status_only=true},opt); ' ..
+    'local d=json.decode(json.encode(j)); assert(d.job==b.job and d.state==d.metadata.state); ' ..
+    'assert(d.exit==0 and d.tail==nil and d.metadata.tail==nil); ' ..
+    'text(json.encode(b)); text(json.encode(j))',
+    { want = { '"state":"running"', '"exit":0' } } },
+  { "bash_data_ok", bash_data("printf yes", 10), { want = { '"ok":true', '"exit":0' } } },
+  { "bash_data_bad", bash_data("exit 7", 10), { want = { '"ok":false', '"exit":7' } } },
+  { "bash_data_timeout", bash_data("sleep 3", 1), { want = { '"timed_out":true' } } },
+  { "io_reuse_300", 'local first; for i=1,300 do local f=assert(io.tmpfile()); ' ..
+    'assert(f:write(tostring(i))); assert(f:seek("set",0)); ' ..
+    'assert(f:read("*a")==tostring(i)); assert(f:close()); first=first or f end; ' ..
+    'assert(io.type(first)=="closed file"); text("300 files read and closed")',
+    { want = { "300 files read and closed" } } },
+  { "io_open_read", 'local f = assert(io.open("f", "rb")); text(f:read("*a")); f:close()',
+    { tree = { f = "read fixture" }, want = { "read fixture" } } },
+  { "io_write_close", 'local f = assert(io.open("f", "w")); f:write("changed"); ' ..
+    'assert(f:close()); local r = assert(io.open("f")); text(r:read("*a")); r:close()',
+    { tree = { f = "before" }, want = { "changed" } } },
+  { "io_lines", 'for line in io.lines("f") do text("line:"..line) end',
+    { tree = { f = "one\ntwo" }, want = { "line:one\nline:two" } } },
+  { "os_execute", 'local ok, how, code = os.execute("exit 0"); ' ..
+    'text(tostring(ok)..":"..how..":"..code)', { want = { "true:exit:0" } } },
+  { "os_remove", 'text("removed:"..tostring(os.remove("f")))',
+    { tree = { f = "remove me" }, want = { "removed:true" } } },
+  { "os_getenv_credential", 'local ok, why = pcall(os.getenv, "TEST_".."TOKEN"); ' ..
+    'text(tostring(ok)..":"..tostring(why))', { want = { "refused" } } },
+  { "io_read_three_pieces", 'local f = assert(io.open("pages.bin", "rb"))\n' ..
+    'for i = 1, 3 do local s = assert(f:read(1048512)); local b = s:sub(1,1)\n' ..
+    'assert(s == b:rep(#s)); text("piece "..i..":"..#s..":"..b:byte()) end\n' ..
+    'assert(f:read(1) == nil); f:close()',
+    { tree = { ["pages.bin"] = string.rep("a", 1048512) .. string.rep("b", 1048512) .. "\0" },
+      want = { "piece 1:1048512:97", "piece 2:1048512:98", "piece 3:1:0" } } },
   { "script_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\nlocal x = nil\nlocal y = x.field\n' ..
     'tools.write{path="w2.txt", content="b\\n"}' },
   { "tool_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\ntext(tools.read{path="src/a.go"})\n' ..
@@ -306,6 +361,8 @@ local RESULTS = {
   { "load_number_arg", 'local ok, e = pcall(load, 42)\ntext(tostring(ok))\ntext(tostring(e))' },
   { "loadfile_absent", 'local ok, e = pcall(loadfile, "x.lua")\ntext(tostring(ok))\ntext(tostring(e))' },
   { "dofile_absent", 'dofile("x.lua")' },
+  { "require_file", 'tools.write{path="pmod.lua", content="#!/bin/lua\\nreturn {v = 7, name = ...}\\n"}\n' ..
+    'local m = require("pmod")\ntext(m.v .. " " .. m.name .. " " .. tostring(require("pmod") == m))' },
   { "discover_signature_miss", 'text(signature("nope_tool"))' },
   { "discover_contract_miss", 'text(contract("nope_tool"))' },
   { "discover_tool_miss", 'text(tools.nope_tool{})' },
@@ -793,9 +850,53 @@ local function run_arm(bin, case, dir)
     local events = {}
     local asked
     local turns, done, seq = 0, nil, 0
+    local page_case = case.name == "io_read_three_pieces"
+    local function fingerprint(bytes)
+      local file = path.join(tmp, "piece-digest.bin")
+      guard(repo, file)
+      assert(fs.write(file, bytes))
+      return #bytes .. ":" .. assert(fs.sha256(file))
+    end
+    local read_calls, receipts, next_read = {}, {}, 0
     local function take(line)
+      local page_digest
+      -- Decode the output alone when the complete frame exceeds the script JSON limit.
+      -- Only the two full ASCII pages can produce a frame this large in this fixture.
+      local large = page_case and #line > 1048576
+      if large then
+        local at = assert(line:find('"output":"', 1, true)) + #'"output":'
+        local last = assert(line:find('"', at + 1, true))
+        local output = json.decode(line:sub(at, last))
+        local newline = assert(output:find("\n", 1, true))
+        local header, bytes = output:sub(1, newline), output:sub(newline + 1)
+        assert(header == "2097025\n" and #bytes == 1048512)
+        page_digest = fingerprint(bytes)
+        line = line:sub(1, at - 1) .. json.encode(header) .. line:sub(last + 1)
+      end
       local m = json.decode(line)
+      if large then
+        assert(m.method == "event" and m.params.type == "item.completed")
+        assert(m.params.data.data.tool == "read", "expected a nested read page")
+      end
       if m.method == "event" then
+        local e, item = m.params, m.params.data
+        if page_case and (e.type == "item.started" or e.type == "item.completed") and
+          item.kind == "tool_call" and item.data.tool == "read" then
+          if e.type == "item.started" then
+            next_read = next_read + 1
+            read_calls[item.id] = { number = next_read, offset = assert(item.data.args.byte) }
+          else
+            local call = assert(read_calls[item.id], "read completion without start")
+            local output = item.data.output
+            if type(output) == "string" then
+              local split = assert(output:find("\n", 1, true))
+              assert(output:sub(1, split) == "2097025\n")
+              page_digest = page_digest or fingerprint(output:sub(split + 1))
+            end
+            receipts[#receipts + 1] = call.number .. ":" .. call.offset .. ":" ..
+              (page_digest or "no output")
+          end
+        end
         events[#events + 1] = m.params
         if type(m.params.seq) == "number" and m.params.seq > seq then seq = m.params.seq end
         if m.params.type == "turn.completed" then
@@ -930,10 +1031,42 @@ local function run_arm(bin, case, dir)
       if #codes > 1 then parts[#parts + 1] = "\n" end
     end
     local private = "^" .. real_base:gsub("%p", "%%%0")
-    local text = normal(table.concat(parts), { repo, (repo:gsub(private, base)) },
-      { home, (home:gsub(private, base)) })
+    local text = table.concat(parts)
+    if case.name == "bash_data_job" then
+      local spill = text:match('"spill":"([^"]+)"')
+      if spill then text = replace_plain(text, spill, "SPILL") end
+      text = text:gsub('"ms":%d+', '"ms":0'):gsub(" · %d+ ms · ", " · N ms · ")
+      text = text:gsub("%(pid %d+%)", "(pid PID)")
+    else
+      text = normal(text, { repo, (repo:gsub(private, base)) },
+        { home, (home:gsub(private, base)) })
+    end
     -- The state assertions of the case on this arm: each one that fails is a line.
     local failed = {}
+    if case.name == "os_remove" and fs.exists(path.join(repo, "f")) then
+      failed[#failed + 1] = "removed file still exists"
+    end
+    if page_case then
+      assert(next_read == 3 and #receipts == 3, "incomplete read item sequence")
+      -- Each arm on its own: the read completions in call order, each with its offset and
+      -- the digest of the fixture bytes at that offset, independent of the Lua text.
+      local bytes = case.tree["pages.bin"]
+      for i = 1, 3 do
+        local offset = (i - 1) * 1048512
+        local piece = bytes:sub(offset + 1, offset + 1048512)
+        local want = i .. ":" .. offset .. ":" .. fingerprint(piece)
+        if receipts[i] ~= want then
+          failed[#failed + 1] = ("read completion %d is %s; want %s"):format(i, receipts[i], want)
+        end
+      end
+      text = text .. "\nread completions: " .. table.concat(receipts, ", ")
+      -- Both Lua receivers report lossless runs after checking every byte, including NUL.
+      for i, size, value in text:gmatch("piece (%d+):(%d+):(%d+)") do
+        local count, byte = tonumber(size), tonumber(value)
+        assert(count <= 1048512 and byte <= 255)
+        text = text .. "\npage " .. i .. " " .. fingerprint(string.rep(string.char(byte), count))
+      end
+    end
     for _, w in ipairs(case.want or {}) do
       if not text:find(w, 1, true) then failed[#failed + 1] = ("the text has no %q"):format(w) end
     end

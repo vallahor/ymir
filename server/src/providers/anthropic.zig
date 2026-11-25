@@ -155,6 +155,10 @@ fn write_tool_name(w: *Writer, name: []const u8, identity: Identity) Writer.Erro
     }
 }
 
+/// Whether a body may send strict tools: `refused` after the model refused them with a 400
+/// (`recover.refused_feature`).
+pub const StrictTools = enum { offered, refused };
+
 /// Writes the request body in one pass, in a fixed member order: the same request gives the
 /// same bytes. `scratch` holds the turn layout and the strict schemas.
 pub fn build_body(
@@ -162,6 +166,7 @@ pub fn build_body(
     scratch: std.mem.Allocator,
     request: *const Request,
     identity: Identity,
+    strict_tools: StrictTools,
 ) BuildError!void {
     const model = request.model;
     const is_adaptive = adaptive(model);
@@ -191,7 +196,7 @@ pub fn build_body(
     }
     const cache = if (request.cache_long) CACHE_LONG else CACHE_SHORT;
     try write_system(w, request.system, cache, identity);
-    try write_tools(w, scratch, request, cache, identity);
+    try write_tools(w, scratch, request, cache, identity, strict_tools);
     try write_messages(w, scratch, request, cache, identity);
     try w.writeByte('}');
 }
@@ -239,10 +244,11 @@ fn write_tools(
     request: *const Request,
     cache: []const u8,
     identity: Identity,
+    strict_tools: StrictTools,
 ) BuildError!void {
     if (request.tools.len == 0) return;
     const system_none = request.system.is_empty() and identity == .api;
-    const model_strict = current(request.model);
+    const model_strict = current(request.model) and strict_tools == .offered;
     const eager = if (current(request.model)) "\"eager_input_streaming\":true," else "";
     var strict_count: u32 = 0;
     try w.writeAll(",\"tools\":[");

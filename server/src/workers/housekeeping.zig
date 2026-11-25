@@ -306,6 +306,54 @@ const Runs = struct {
     }
 };
 
+/// The most sessions whose bell answer a snapshot keeps: each run has one root session.
+const SESSIONS_MAX = worker_db.ROWS_MAX;
+/// The most resolved paths a snapshot keeps: each run's two folders, the caller's, the
+/// project root and the host's.
+const PATHS_MAX = 2 * worker_db.ROWS_MAX + 3;
+
+/// What a selection or a delete check looks up for each row, read once per snapshot of
+/// the runs: the sessions that hold a live run, each session's bell answer and each
+/// resolved folder of the runs and the caller. A row's own worktree is not kept here: a
+/// delete changes it.
+const Snapshot = struct {
+    /// The root sessions of the live runs; null: not built yet.
+    live_roots: ?std.StringHashMapUnmanaged(void) = null,
+    /// The `ended_session` answer of each session: one bell query per session.
+    sessions: std.StringHashMapUnmanaged(bool) = .empty,
+    /// The real path of each folder (`real_path`); null: it does not resolve.
+    paths: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+
+    fn roots(
+        snapshot: *Snapshot,
+        arena: Allocator,
+        runs: Runs,
+    ) Allocator.Error!*const std.StringHashMapUnmanaged(void) {
+        if (snapshot.live_roots == null) {
+            var live: std.StringHashMapUnmanaged(void) = .empty;
+            try live.ensureTotalCapacity(arena, @intCast(runs.items.len));
+            for (runs.items) |run| {
+                if (run.state.terminal()) continue;
+                live.putAssumeCapacity(runs.root(run.id) orelse continue, {});
+            }
+            snapshot.live_roots = live;
+        }
+        return &snapshot.live_roots.?;
+    }
+
+    fn resolved(
+        snapshot: *Snapshot,
+        arena: Allocator,
+        io: Io,
+        path: []const u8,
+    ) Allocator.Error!?[]const u8 {
+        if (snapshot.paths.get(path)) |known| return known;
+        const physical = try real_path(arena, io, path);
+        if (snapshot.paths.count() < PATHS_MAX) try snapshot.paths.put(arena, path, physical);
+        return physical;
+    }
+};
+
 fn session_id(address: []const u8) []const u8 {
     return std.mem.cutPrefix(u8, address, "sup:") orelse address;
 }
@@ -361,17 +409,25 @@ fn matches_age(args: Args, row: Row) bool {
 
 pub const Error = worker_db.Error || codec.EncodeError;
 
-fn ended_session(db: worker_db.Db, runs: Runs, session: []const u8) Error!bool {
+fn ended_session(
+    arena: Allocator,
+    db: worker_db.Db,
+    runs: Runs,
+    snapshot: *Snapshot,
+    session: []const u8,
+) Error!bool {
     if (session.len == 0) return false;
-    for (runs.items) |run| {
-        if (run.state.terminal()) continue;
-        if (eql(runs.root(run.id) orelse continue, session)) return false;
-    }
-    // A registered supervisor bell holds the session. It is pruned by the host, not by a read.
-    var live = try db.prepare("SELECT 1 FROM bell WHERE who='sup:'||?1 LIMIT 1");
-    defer live.finalize();
-    try live.bind_text(1, session);
-    return !try live.step();
+    if (snapshot.sessions.get(session)) |ended| return ended;
+    const roots = try snapshot.roots(arena, runs);
+    const ended = if (roots.contains(session)) false else ended: {
+        // A registered supervisor bell holds the session. The host prunes it, not a read.
+        var live = try db.prepare("SELECT 1 FROM bell WHERE who='sup:'||?1 LIMIT 1");
+        defer live.finalize();
+        try live.bind_text(1, session);
+        break :ended !try live.step();
+    };
+    if (snapshot.sessions.count() < SESSIONS_MAX) try snapshot.sessions.put(arena, session, ended);
+    return ended;
 }
 
 fn orphan_rows(
@@ -426,10 +482,13 @@ fn refusal(
     arena: Allocator,
     repo: Repo,
     runs: Runs,
+    snapshot: *Snapshot,
     caller: Caller,
     row: Row,
     discard: bool,
 ) Error![]const u8 {
+    // The row's own worktree is resolved now, once: a delete changes it.
+    const own = if (row.has_worktree) try real_path(arena, repo.io, row.worktree) else null;
     if (row.state) |state| {
         if (state.live()) return arena.print("it is {t}: only ended runs are deleted", .{state});
         if (eql(row.id, caller.id)) return "it is you";
@@ -438,16 +497,15 @@ fn refusal(
         }
     } else if (caller.role != .main) return "an orphan has no run: only a main session deletes it";
     if (row.has_worktree) {
-        const tree = (try real_path(arena, repo.io, row.worktree)) orelse
-            return "its worktree path does not resolve";
+        const tree = own orelse return "its worktree path does not resolve";
         if (repo.root.len == 0 or eql(tree, repo.root)) return "its worktree is a main checkout";
-        if (try inside(arena, repo.io, caller.cwd, tree)) {
+        if (try inside(arena, repo.io, snapshot, caller.cwd, tree)) {
             return "your own folder is in its worktree";
         }
         for (runs.items) |run| {
             if (run.state.terminal() or eql(row.id, run.id)) continue;
-            if (try inside(arena, repo.io, run.cwd, tree) or
-                try inside(arena, repo.io, run.wt_path, tree)) return arena.print(
+            if (try inside(arena, repo.io, snapshot, run.cwd, tree) or
+                try inside(arena, repo.io, snapshot, run.wt_path, tree)) return arena.print(
                 "its worktree is in use by {s}, which still runs",
                 .{run.id},
             );
@@ -462,8 +520,7 @@ fn refusal(
         if (eql(row.branch, row.base)) return "its branch is the base branch";
         for (repo.checkouts) |checkout| {
             if (!eql(checkout.branch, row.branch)) continue;
-            const own = try real_path(arena, repo.io, row.worktree) orelse "";
-            if (!row.has_worktree or !eql(checkout.path, own)) {
+            if (!row.has_worktree or !eql(checkout.path, own orelse "")) {
                 return arena.print("its branch is checked out in {s}", .{checkout.path});
             }
         }
@@ -480,8 +537,14 @@ fn refusal(
     return "";
 }
 
-fn inside(arena: Allocator, io: Io, path: []const u8, tree: []const u8) Allocator.Error!bool {
-    const resolved = (try real_path(arena, io, path)) orelse return false;
+fn inside(
+    arena: Allocator,
+    io: Io,
+    snapshot: *Snapshot,
+    path: []const u8,
+    tree: []const u8,
+) Allocator.Error!bool {
+    const resolved = (try snapshot.resolved(arena, io, path)) orelse return false;
     return paths.is_inside(.native, resolved, tree);
 }
 
@@ -496,13 +559,20 @@ pub const Context = struct {
 const Selection = union(enum) { rows: []Row, refused: Result };
 
 pub fn inspect(arena: Allocator, context: Context, action: Action, args: Args) Error!Result {
-    return switch (try select(arena, context, action, args)) {
+    var snapshot: Snapshot = .{};
+    return switch (try select(arena, context, action, args, &snapshot)) {
         .refused => |result| result,
         .rows => |rows| try output(arena, action, args, rows, false),
     };
 }
 
-fn select(arena: Allocator, context: Context, action: Action, args: Args) Error!Selection {
+fn select(
+    arena: Allocator,
+    context: Context,
+    action: Action,
+    args: Args,
+    snapshot: *Snapshot,
+) Error!Selection {
     const caller = context.caller;
     if (args.leftovers and caller.role != .main) return .{ .refused = .{
         .text = try arena.print(
@@ -548,7 +618,9 @@ fn select(arena: Allocator, context: Context, action: Action, args: Args) Error!
             row.step = 0;
         }
         if (!matches(args, row, if (row.leftover) "" else run.task)) continue;
-        if (row.leftover and !try ended_session(context.db, runs, runs.root(run.id).?)) {
+        if (row.leftover and
+            !try ended_session(arena, context.db, runs, snapshot, runs.root(run.id).?))
+        {
             if (action == .delete and (args.id.len > 0 or args.ids.len > 0)) {
                 row.branch = "";
                 row.worktree = "";
@@ -573,7 +645,15 @@ fn select(arena: Allocator, context: Context, action: Action, args: Args) Error!
             var candidate = row;
             if (row.action == null) {
                 if (!row.has_worktree and !row.has_branch and row.orphan != .row) continue;
-                candidate.why = try refusal(arena, repo, runs, caller, row, args.discard);
+                candidate.why = try refusal(
+                    arena,
+                    repo,
+                    runs,
+                    snapshot,
+                    caller,
+                    row,
+                    args.discard,
+                );
                 candidate.action = if (candidate.why.len == 0) .delete else .refused;
             }
             rows.items[write] = candidate;
@@ -616,13 +696,14 @@ pub const Job = struct {
             job.selection = .{ .refused = .{ .text = "worker delete: no such caller", .failed = true } };
             return;
         };
+        var snapshot: Snapshot = .{};
         job.selection = try select(arena, .{
             .db = db,
             .io = job.io,
             .caller = caller,
             .root = job.root,
             .now = job.now,
-        }, .delete, job.request.args);
+        }, .delete, job.request.args, &snapshot);
     }
 
     pub fn finish(job: *Job, scheduler: *Scheduler, cleaner: *const Cleaner) Result {
@@ -659,18 +740,43 @@ pub const Job = struct {
         const host_cwd = Io.Dir.cwd().realPathFileAlloc(job.io, ".", arena) catch "";
         if (host_cwd.len == 0) return .{ .text = DB_FAILED, .failed = true };
         var count: u32 = 0;
+        var snapshot: Snapshot = .{};
         for (rows) |*row| {
             if (row.action != .delete) continue;
-            row.why = try recheck(arena, check, cleaner, scheduler, repo, runs, row.*, host_cwd, args.discard);
+            row.why = try recheck(
+                arena,
+                check,
+                cleaner,
+                scheduler,
+                repo,
+                runs,
+                &snapshot,
+                row.*,
+                host_cwd,
+                args.discard,
+            );
             if (row.why.len == 0) count += 1 else row.action = .refused;
         }
         const stopped = if (args.expect) |expected| count != expected else false;
         if (args.dry or stopped) return output(arena, .delete, args, rows, false);
+        // The removals look at the folders again, once.
+        snapshot = .{};
         for (rows) |*row| {
             if (row.action != .delete) continue;
             // Another row can share this tree or branch. Reopen the registry before each removal.
             const current = try Repo.open(arena, job.io, job.root);
-            row.why = try recheck(arena, check, cleaner, scheduler, current, runs, row.*, host_cwd, args.discard);
+            row.why = try recheck(
+                arena,
+                check,
+                cleaner,
+                scheduler,
+                current,
+                runs,
+                &snapshot,
+                row.*,
+                host_cwd,
+                args.discard,
+            );
             if (row.why.len != 0) {
                 row.action = .refused;
                 continue;
@@ -707,6 +813,7 @@ fn recheck(
     scheduler: *const Scheduler,
     repo: Repo,
     runs: Runs,
+    snapshot: *Snapshot,
     row: Row,
     host_cwd: []const u8,
     discard: bool,
@@ -720,7 +827,8 @@ fn recheck(
         const number = runs.by_id.get(row.id) orelse return "the run no longer exists";
         const run = runs.items[number];
         if (!run.state.terminal()) return arena.print("it is {t}: only ended runs are deleted", .{run.state});
-        if (row.leftover and !try ended_session(context.db, runs, runs.root(run.id) orelse "")) {
+        const session = runs.root(run.id) orelse "";
+        if (row.leftover and !try ended_session(arena, context.db, runs, snapshot, session)) {
             return "its session is live: only runs of ended sessions are leftovers";
         }
         const current = try Row.of(arena, run, context.now);
@@ -741,8 +849,8 @@ fn recheck(
         const run = &entry.run;
         if (!run.state.live() or eql(run.id, row.id)) continue;
         // The actor may have a new owner whose row is not saved yet.
-        if (tree.len != 0 and (try inside(arena, repo.io, run.cwd, tree) or
-            try inside(arena, repo.io, run.wt_path, tree)))
+        if (tree.len != 0 and (try inside(arena, repo.io, snapshot, run.cwd, tree) or
+            try inside(arena, repo.io, snapshot, run.wt_path, tree)))
         {
             return arena.print("its worktree is in use by {s}, which still runs", .{run.id});
         }
@@ -751,15 +859,19 @@ fn recheck(
         }
     }
     if (tree.len != 0) {
-        if (try inside(arena, repo.io, context.caller.cwd, tree)) return "your own folder is in its worktree";
+        if (try inside(arena, repo.io, snapshot, context.caller.cwd, tree)) {
+            return "your own folder is in its worktree";
+        }
         if (runs.by_id.get(context.caller.id)) |number| {
             const run = runs.items[number];
-            if (try inside(arena, repo.io, run.cwd, tree) or try inside(arena, repo.io, run.wt_path, tree)) {
+            if (try inside(arena, repo.io, snapshot, run.cwd, tree) or
+                try inside(arena, repo.io, snapshot, run.wt_path, tree))
+            {
                 return "your own folder is in its worktree";
             }
         }
-        if (try inside(arena, repo.io, context.root, tree) or
-            try inside(arena, repo.io, host_cwd, tree))
+        if (try inside(arena, repo.io, snapshot, context.root, tree) or
+            try inside(arena, repo.io, snapshot, host_cwd, tree))
             return "the running Ymir's folder is in its worktree";
         // Git must still register this path on the branch we selected. Do not adopt a replacement.
         for (repo.checkouts) |checkout| {
@@ -790,7 +902,7 @@ fn recheck(
     {
         return "its worktree or branch changed during the delete check";
     }
-    return refusal(arena, repo, runs, context.caller, current, discard);
+    return refusal(arena, repo, runs, snapshot, context.caller, current, discard);
 }
 
 fn remove_row(
@@ -1042,4 +1154,36 @@ fn write_row(writer: *Io.Writer, row: Row) Io.Writer.Error!void {
         try writer.print(" → {t}", .{action});
         if (row.why.len != 0) try writer.print(": {s}", .{row.why});
     }
+}
+
+const testing = std.testing;
+
+test "workers housekeeping: the leftover rows of one ended session read its bell once" {
+    var t = try worker_db.TestDb.init();
+    defer t.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Six ended runs of session s1 and one live run of session s2: rows of other sessions.
+    const ended_count = 6;
+    for (0..ended_count + 1) |number| {
+        var run: Run = .{ .state = if (number < ended_count) .done else .running };
+        try run.set(arena, "id", try arena.print("yw_{d}", .{number}));
+        try run.set(arena, "parent", if (number < ended_count) "sup:s1" else "sup:s2");
+        try worker_db.run_put(t.db, arena, &run, "", null);
+    }
+    var snapshot: Snapshot = .{};
+    const selection = try select(arena, .{
+        .db = t.db,
+        .io = testing.io,
+        .caller = .{ .id = "sup:s0", .session = "s0", .cwd = "" },
+        .root = "",
+        .now = 1_000,
+    }, .find, .{ .leftovers = true }, &snapshot);
+    // No row has a branch or a worktree: none is shown.
+    try testing.expectEqual(0, selection.rows.len);
+    // One answer per session, not one per row: s1 from its bell, s2 from the live runs.
+    try testing.expectEqual(2, snapshot.sessions.count());
+    try testing.expectEqual(true, snapshot.sessions.get("s1"));
+    try testing.expectEqual(false, snapshot.sessions.get("s2"));
 }

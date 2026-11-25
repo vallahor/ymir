@@ -36,6 +36,29 @@ fn expect_sorted(found: []const Span) !void {
     }
 }
 
+test "syntax highlight cache matches the query on real and seeded source" {
+    var highlighter: Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    const grammar = highlighter.grammar_of_path("source.zig") orelse return error.NoGrammar;
+    var generator = std.Random.DefaultPrng.init(0x57a9);
+    var bytes: [256]u8 = undefined;
+    for (0..24) |index| {
+        var state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer state.deinit();
+        const arena = state.allocator();
+        generator.random().bytes(&bytes);
+        const source = if (index == 0) @embedFile("highlight.zig") else bytes[0..];
+        var budget: highlight.Budget = .{};
+        const reference = try highlighter.spans(arena, grammar, source, &budget);
+        for (0..2) |_| {
+            var remaining: highlight.Budget = .{};
+            const found = try highlighter.cached_spans(arena, grammar, source, &remaining);
+            try testing.expectEqualSlices(Span, reference, found);
+            try testing.expectEqual(budget, remaining);
+        }
+    }
+}
+
 test "highlight lua: keywords, a string, a number, a comment and a builtin" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

@@ -4,6 +4,7 @@ const sqlite = @import("../store/sqlite.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const Caller = @import("tools.zig").Caller;
 const planner = @import("planner.zig");
+const quote_alloc = @import("link.zig").quote_alloc;
 const SCHEDULER_ENDPOINT = @import("requests.zig").HOST;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -696,7 +697,7 @@ fn describe_value(arena: Allocator, value: Value) Allocator.Error![]const u8 {
         .integer => |v| try arena.print("the integer {d}", .{v}),
         .float => |v| try arena.print("the number {d}", .{v}),
         .number_string => |v| try arena.print("the number {s}", .{v}),
-        .string => |v| try arena.print("text {f}", .{std.json.fmt(v, .{})}),
+        .string => |v| try arena.print("text {s}", .{try quote_alloc(arena, v)}),
         .array => "a list",
         .object => "a table",
     };

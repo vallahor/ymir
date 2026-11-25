@@ -41,6 +41,28 @@
 - Commit messages use ASD-STE100 (Simplified Technical English): short sentences, active verbs, one topic per
   sentence.
 
+## Handoff and review
+
+- A lane delivers one topic in 25 to 60 turns, from the merged main. Before `done{}`: merge main, run the check,
+  the whole `zig build test` once (a narrow filter hides failures in other areas) and `zig fmt`, and do
+  the "Before handoff" list of the `zig-lang` skill on `git diff <base>...HEAD`. Report each item of the list.
+- Model-visible text: take each refusal text and the order of the argument checks from the reference lines. Compare
+  the refusal and error paths with both binaries, not only the normal case.
+- A lane is accepted when its requirement runs on the real binary in the shipped configuration (the output of both
+  binaries, or a measurement), not when its tests pass. Only policy, sandbox and trust changes get an independent
+  review; a review does not ask for more than the reference does.
+- Before a speed lane: write how the reference runs the route (file and lines), then measure, then change.
+- A review blocks only on: an acceptance criterion of the brief that fails; a model-visible byte that differs (with
+  the input and both outputs); a policy failure (a denied read, write or run takes effect, or its data shows in a
+  result); or a regression against main (lost data, a weaker check, a weaker test). Every other finding is a note
+  with an owner, and it does not hold the merge.
+- A review after a rework reads the listed blockers and the rework commits only. It does not audit the lane again.
+- New work is a new worker with a narrow brief (one topic, about 150 turns), not a resume of a long lane.
+- Before a brief or a ruling that picks a backend, a default, a text or a difference from the reference: read the
+  titles in `docs/lessons/decisions/` and cite the decision. Only the user approves a difference from the reference;
+  main records it as open and does not build on it.
+- An item that is a default route or a recorded user decision is never filed as "not essential" or "backlog".
+
 ## Build and test
 
 - Run the `zig build` steps from the repo root: `build.zig` is there, not in `server/`.
@@ -51,11 +73,15 @@
 - Gate once before merging into main: `zig fmt --check --exclude zig-pkg .` (third-party packages).
 - Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
 - Also run `zig build conformance`, `zig build doc_check`, and the parity step below.
-- Run `zig build check -Dtarget=x86_64-linux` and `-Dtarget=aarch64-linux`; report a failure.
 - Hash both `a0301b53d` binaries; match the [pins](.ymir/local/runs/parity-run-recipe.md).
 - Run `zig build codemode_parity -Dparity_reference=BIN` with the recipe's adjacent `fake_provider`.
 - Give each archive gate lane private `.zig-cache`, `zig-out` and `TMPDIR` paths; compare paths.
 - In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
+- A bench, a probe and the gate run the configuration that the release ships: the fff library present
+  (`YMIR_FFF_LIB`), `rg` on `PATH`, the default settings. Each search row names the backend that answered
+  (`details.search`); a row without it is void.
+- A skipped test is listed with its reason. A test that skips for a missing component (a library, a tool, a
+  variable) is a gap of the gate, not a pass: give the gate the component.
 
 ## Worktrees and the Zig cache
 

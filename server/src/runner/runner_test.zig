@@ -1179,6 +1179,13 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     defer for (row) |text| testing.allocator.free(text);
     try testing.expectEqualStrings("allow_once", row[0]);
     try testing.expectEqualStrings("u_b", row[1]);
+    // The answer time is set, and it is not before the ask.
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    var timed = try db.prepare("SELECT answered_at > 0 AND answered_at >= at FROM policy_event");
+    defer timed.finalize();
+    try testing.expect(try timed.step());
+    try testing.expectEqual(@as(i64, 1), timed.column_int(0));
 }
 
 test "runner: an error reply to request/approval keeps it open; request/respond answers it" {
@@ -1364,8 +1371,11 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         &.{ fixture.root, "session.json" },
     );
     defer testing.allocator.free(session_file);
+    const local_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "local.json" });
+    defer testing.allocator.free(local_file);
     var options = fixture.options(fixture.root, null);
     options.settings_files.session = session_file;
+    options.settings_files.local = local_file;
     options.grants = gate.grant_sink();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
@@ -1456,6 +1466,35 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     defer testing.allocator.free(refused);
     try testing.expect(count(refused, "deny exec rm *") >= 1);
     try testing.expectEqual(@as(usize, 0), count(refused, "git push"));
+    // A grant never turns a deny into a card.
+    try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"request.opened\""));
+
+    // "Always in this project" allows another action and stores it in the project's file.
+    fixture.fake.tool = .{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"npm publish --dry-run\"}",
+    };
+    try start_turn(&runner, 7);
+    try testing.expect(runner.open_request().len > 0);
+    try respond_json(&runner, 8, "{\"value\":\"Always in this project\"}");
+    try run_turn(&runner);
+    const project_granted = try fixture.take();
+    defer testing.allocator.free(project_granted);
+    try testing.expect(count(project_granted, "fake tool ran: bash") >= 1);
+    const local = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        local_file,
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(local);
+    try testing.expect(std.mem.find(u8, local, "\"exec npm publish --dry-run\"") != null);
+    try start_turn(&runner, 9);
+    const project_again = try fixture.take();
+    defer testing.allocator.free(project_again);
+    try testing.expectEqual(@as(usize, 0), count(project_again, "\"type\":\"request.opened\""));
+    try testing.expect(count(project_again, "fake tool ran: bash") >= 1);
 }
 
 test "runner: /ymir-mode writes the session mode, starts no turn and makes the next call ask" {
@@ -7171,4 +7210,54 @@ test "runner: a grant card is a select; an Allow writes secret_grants to its lay
     const denied = try fixture.take();
     defer testing.allocator.free(denied);
     try testing.expectEqual(@as(usize, 0), count(denied, "\"type\":\"settings.updated\""));
+}
+
+/// The wire lines, then the event and item rows of a script of two nested reads.
+const NESTED_READ_CAPTURE = @embedFile("testdata/receiver_nested_read.txt");
+
+test "runner: nested reads: the wire lines and the stored rows match the capture" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const args = "{\"path\":\"a.lua\"}";
+    const output = "path: a.lua\n  1\tlocal n = 9\n";
+    const code = "{\"code\":\"for i=1,2 do tools.read{path='a.lua'} end\"}";
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "p", .name = "codemode", .args = code } },
+        .{ .tool_start = .{ .call_id = "p/1", .parent = "p", .name = "read", .args = args } },
+        .{ .tool_end = .{ .call_id = "p/1", .output = output } },
+        .{ .tool_start = .{ .call_id = "p/2", .parent = "p", .name = "read", .args = args } },
+        .{ .tool_end = .{ .call_id = "p/2", .output = output } },
+        .{ .tool_end = .{ .call_id = "p", .output = "done" } },
+    };
+    var agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var highlighter: highlight.Highlighter = .init(testing.allocator, testing.io, null);
+    defer highlighter.deinit();
+    var options = fixture.options(fixture.root, null);
+    options.agent = agent.agent();
+    options.highlighter = &highlighter;
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const wire = fixture.out.written();
+    try testing.expectEqual(@as(usize, 2), count(wire, "\"field\":\"output\",\"spans\":"));
+    var capture: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer capture.deinit();
+    try capture.writer.writeAll(wire);
+    for ([_][:0]const u8{
+        "SELECT quote(seq)||'|'||quote(type)||'|'||quote(turn)||'|'||quote(item)||'|'||" ++
+            "quote(author)||'|'||quote(at)||'|'||quote(data) FROM event ORDER BY seq",
+        "SELECT quote(id)||'|'||quote(seq)||'|'||quote(kind)||'|'||quote(data) " ++
+            "FROM item ORDER BY seq,id",
+    }) |sql| {
+        var statement = try runner.writer.db.prepare(sql);
+        defer statement.finalize();
+        for (0..STEPS_MAX) |_| {
+            if (!try statement.step()) break;
+            try capture.writer.writeAll(statement.column_text(0));
+            try capture.writer.writeByte('\n');
+        } else return error.TooManyRows;
+    }
+    try testing.expectEqualStrings(NESTED_READ_CAPTURE, capture.written());
 }

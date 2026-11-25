@@ -18,7 +18,7 @@ pub const HELPERS = [_][]const u8{
     "children",     "siblings", "workers",   "worker_activity", "brief_of",
     "report",       "db",       "query",     "transcript",      "read_all",
     "read_json",    "jsonl",    "lines",     "replace_all",     "edit_files",
-    "signature",    "outcome",  "await",     "parallel",        "fmt",
+    "signature",    "outcome",  "await",     "fmt",
 };
 
 /// The longest name the edit distance compares; a longer one is near no name.
@@ -1030,7 +1030,7 @@ test "codemode hint: an unknown global with no near name lists the helpers in a 
             "stacks, tail, wait_for, procs, search, wait_mail, wait_workers, plan_create, " ++
             "worker_start, decision, step_done, me, parent, children, siblings, workers, " ++
             "worker_activity, brief_of, report, db, query, transcript, read_all, read_json, " ++
-            "jsonl, lines, replace_all, edit_files, signature, outcome, await, parallel, fmt; " ++
+            "jsonl, lines, replace_all, edit_files, signature, outcome, await, fmt; " ++
             "tools.NAME{...} calls a tool (ALL_TOOLS lists them).",
         try hint(
             arena,
@@ -1447,12 +1447,11 @@ test "codemode hint: a failed command names its log or the non-zero exit" {
 }
 
 test "codemode hint: io, os and require" {
-    try expect_hint(
-        "x = io.open('a')",
-        "[string \"codemode\"]:1: attempt to index a nil value (global 'io')",
-        &.{},
-        "io, os and require do not exist: use tools.read, tools.write or tools.bash.",
-    );
+    const want = "io, os and require do not exist: use tools.read, tools.write or tools.bash.";
+    inline for (.{ "io", "os", "require" }) |name| {
+        try expect_hint("", "attempt to index a nil value (global '" ++ name ++ "')", &.{}, want);
+    }
+    try expect_hint("x = io.open('a')", "a: No such file or directory", &.{}, "");
 }
 
 test "codemode hint: lines or items of a text result" {

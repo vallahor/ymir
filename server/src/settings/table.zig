@@ -456,8 +456,8 @@ pub const KEYS: std.EnumArray(Key, Setting) = keys: {
             .default = "\"fff\"",
             .layers = ALL,
             .effect = "Where grep and find look for files first: fff, then rg, then the " ++
-                "server's own walk. YMIR_SEARCH overrides this setting for fff, rg, builtin, " ++
-                "or odin (the builtin walk). rg starts at rg, builtin uses the walk alone. " ++
+                "server's own walk. YMIR_SEARCH overrides this setting with fff, rg or builtin. " ++
+                "rg starts at rg, builtin uses the walk alone. " ++
                 "A backend that is missing or cannot take a search gives way to the next one. " ++
                 "Every backend skips the files that .rgignore, .ignore, .gitignore (in each " ++
                 "folder from the project root down) or .git/info/exclude ignores; read and " ++

@@ -36,7 +36,14 @@ pub const Frame = struct {
     path: []const u8,
     line: u32 = 0,
     symbol: []const u8 = "",
+    /// The enclosing definition's first line, cut to SIGNATURE_MAX; "": none, or only its name.
+    signature: []const u8 = "",
+    /// The frame's source line, trimmed; "": the file is not in the project.
+    text: []const u8 = "",
 };
+
+/// The bytes of a frame's signature.
+pub const SIGNATURE_MAX: u32 = 80;
 
 pub const Failure = struct {
     name: []const u8,
@@ -50,6 +57,10 @@ pub const Failure = struct {
     /// The stack of the failure, the innermost frame first, without the standard library's
     /// frames; empty: the output shows none.
     frames: []const Frame = &.{},
+    /// The test's definition in the project; "": not found.
+    body: []const u8 = "",
+    /// "abc1234 subject": the last commit of the top frame's file; "": none.
+    commit: []const u8 = "",
 };
 
 pub const LeakKind = enum { leak, @"bad free" };
@@ -86,6 +97,8 @@ pub const Report = struct {
     skipped: u32 = 0,
     /// The "cached <pkg>" lines: packages that passed before and did not run again.
     cached: u32 = 0,
+    /// Of passed: the named tests of cached packages (they passed before, not run again).
+    cached_tests: u32 = 0,
     /// The "ok <pkg>" lines with no test count: they passed, the count was not printed.
     ok_uncounted: u32 = 0,
     uncounted_items: []const []const u8 = &.{},
@@ -913,6 +926,10 @@ fn write_report(
             );
             separator = ", ";
         }
+        if (report.cached_tests > 0) try w.print(
+            " ({d} cached: passed before with these same files; not run again)",
+            .{report.cached_tests},
+        );
         if (report.ok_uncounted > 0) {
             // The runner printed no count: the text names the packages and says that they ran.
             if (report.uncounted_items.len == report.ok_uncounted) {
@@ -930,7 +947,7 @@ fn write_report(
             }
             separator = ", ";
         }
-        if (report.cached > 0) try w.print(
+        if (report.cached > 0 and report.cached_tests == 0) try w.print(
             "{s}{d} cached (passed before with these same files; not run again)",
             .{ separator, report.cached },
         );
@@ -978,39 +995,85 @@ fn none_ran(report: Report) bool {
 }
 
 /// The failures after the summary line: `shown: S of T failures` when cut, the ones without a
-/// file as `name: message` lines, then `"path"[n]{line,test,message,code:raw}:` groups.
+/// file as `name: message` lines, then rows per file of the top frame,
+/// `"path"[n]{line,test,message,in,last_change,code:raw}:` on the first group (in and
+/// last_change only when a row has one).
 fn failures_text(w: *Writer, shown: []const Failure, total: usize) Writer.Error!void {
     if (total > shown.len) try w.print("\nshown: {d} of {d} failures", .{ shown.len, total });
+    var has_in = false;
+    var has_change = false;
     for (shown) |f| {
-        if (f.path.len == 0) try w.print("\n{s}: {s}", .{ f.name, first_line(f.message) });
+        const row = row_of(f);
+        if (row.path.len == 0) {
+            try w.print("\n{s}: {s}", .{ f.name, first_line(f.message) });
+            continue;
+        }
+        if (row.in.len > 0) has_in = true;
+        if (f.commit.len > 0) has_change = true;
     }
     var group: u32 = 0;
     for (shown, 0..) |f, i| {
-        if (f.path.len == 0 or seen_before(shown[0..i], f.path)) continue;
+        const path = row_of(f).path;
+        if (path.len == 0 or seen_before(shown[0..i], path)) continue;
         var n: u32 = 0;
         for (shown) |g| {
-            if (std.mem.eql(u8, g.path, f.path)) n += 1;
+            if (std.mem.eql(u8, row_of(g).path, path)) n += 1;
         }
         try w.writeByte('\n');
-        try model_text.key(w, f.path);
+        try model_text.key(w, path);
         try w.print("[{d}]", .{n});
-        if (group == 0) try w.writeAll("{line,test,message,code:raw}");
+        if (group == 0) try w.print("{{line,test,message,{s}{s}code:raw}}", .{
+            if (has_in) "in," else "",
+            if (has_change) "last_change," else "",
+        });
         try w.writeByte(':');
         group += 1;
         for (shown) |g| {
-            if (!std.mem.eql(u8, g.path, f.path)) continue;
-            try w.print("\n  {d},", .{g.line});
+            const row = row_of(g);
+            if (!std.mem.eql(u8, row.path, path)) continue;
+            try w.print("\n  {d},", .{row.line});
             try model_text.cell(w, g.name);
             try w.writeByte(',');
             try model_text.cell(w, first_line(g.message));
             try w.writeByte(',');
+            if (has_in) {
+                try model_text.cell(w, row.in);
+                try w.writeByte(',');
+            }
+            if (has_change) {
+                try model_text.cell(w, g.commit);
+                try w.writeByte(',');
+            }
+            try model_text.raw(w, row.code);
         }
     }
 }
 
+/// A failure's row: the place of its top frame (its own place when it has no frame), the
+/// frame's definition when it is not the test itself, and the frame's line.
+const Row = struct { path: []const u8, line: u32, in: []const u8 = "", code: []const u8 = "" };
+
+fn row_of(f: Failure) Row {
+    if (f.frames.len == 0) return .{ .path = f.path, .line = f.line };
+    const top = f.frames[0];
+    // The test's own definition says nothing the name does not: "pkg.test_x" in test_x, or
+    // in test.test_x (a Zig test block's frame).
+    const dot = if (std.mem.findScalarLast(u8, f.name, '.')) |d| d + 1 else 0;
+    const short = f.name[dot..];
+    const symbol = top.symbol;
+    const own = std.mem.eql(u8, symbol, short) or (std.mem.startsWith(u8, symbol, "test.") and
+        std.mem.eql(u8, symbol["test.".len..], short));
+    return .{
+        .path = top.path,
+        .line = top.line,
+        .in = if (own) "" else top.symbol,
+        .code = top.text,
+    };
+}
+
 fn seen_before(earlier: []const Failure, path: []const u8) bool {
     for (earlier) |f| {
-        if (std.mem.eql(u8, f.path, path)) return true;
+        if (std.mem.eql(u8, row_of(f).path, path)) return true;
     }
     return false;
 }

@@ -179,7 +179,8 @@ get an explicit exception from the user and record it with the reason.
    one shared slot array.
 4. A pointer may live in a parameter or a local for one call, while nothing can grow or free
    the storage. It must not stay in a field that outlives the call, cross a thread or point
-   into a growable array.
+   into a growable array. A stored callback (a context pointer with a function pointer) is a
+   stored pointer: store the value, an enum or a typed index, and resolve it at the use site.
 5. Data that comes in variants is a `union(enum)` with a `switch`: each variant holds only its
    own fields, the switch is exhaustive, and many values go in `std.MultiArrayList(U)` (tags
    and payloads in two arrays). Lock the size with `comptime assert(@sizeOf(U) == N)`. Put the
@@ -221,7 +222,13 @@ review commands are in performance-memory.md section 3.
   parallel tasks go to `io.async` or `Io.Group` with one result slot each; every child process
   gets a timeout (async-io.md section 3).
 - Put a limit on every loop, queue, buffer and input. Name it with the unit and the qualifier
-  last (`depth_max`, `timeout_ms_max`) and return a clear error at the limit.
+  last (`depth_max`, `timeout_ms_max`) and return a clear error at the limit. A retry (an
+  interrupted call, "again", busy) is a loop: count it and fail at the limit.
+- Check before the effect: admit the call before you read, open or run anything for it, and
+  use the object that was checked (the open handle, the resolved path), not a second lookup.
+  Change stored state only after the receiver has the effect.
+- A value read from another module's record keeps that record's type (a signed exit stays
+  signed); do not declare a narrower copy.
 - No recursion by default: use a loop with a fixed-capacity stack. Recursion needs a `depth`
   argument, an error at `depth_max` and a test that reaches the limit.
 - The parent function keeps the branches, the loops and the state; helpers are pure leaves.
@@ -260,3 +267,23 @@ review commands are in performance-memory.md section 3.
 - Cover the error paths: `try std.testing.checkAllAllocationFailures(gpa, function, .{args});`.
 - A fast path (SIMD, table, cache) keeps its simple version as the reference. Test both on
   seeded random input (`std.Random.DefaultPrng`), also with `-OReleaseFast`.
+- A test must fail without its fix: remove the production hunk, run the test by name, keep the
+  red log, then restore. A test that still passes proves nothing; fix the test.
+- Do not make an existing check easier: an exact comparison stays exact (not `startsWith`, not
+  the two ends of a string), and an assertion or a fixture step is not removed. The fixture
+  installs what production installs, through the same entry point.
+
+### Before handoff: read your own diff
+
+Reviews of this project found the same faults again and again. Read `git diff <base>...HEAD`
+once before you report, and fix each of these in the changed lines:
+
+1. A line over 100 bytes, also a test name or a string literal (split it with `++`).
+2. A new `anytype`, `anyerror`, `catch {}`, or a `pub fn` with an inferred error set (`!T`).
+3. A new field that holds a pointer, a slice of pointers or a callback.
+4. A new `std.mem.eql` decision on a closed set, or a kind, state or id stored as text.
+5. A new loop, retry, queue, buffer or input with no named limit and no error at the limit.
+6. A read, open or run that comes before its admission check, or a second lookup after it.
+7. A new or changed test that you did not see fail, or an expectation that became weaker.
+8. Text that a model or a user sees: compare its bytes with the source of the wording, on the
+   refusal and error paths too, not only on the normal case.

@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const JsonValue = std.json.Value;
 const packet_module = @import("packet.zig");
 const tree_module = @import("tree.zig");
+const confine = @import("../search/confine.zig");
 const Finder = @import("finder.zig");
 const line_finder = @import("line_finder.zig");
 const Store = @import("store.zig");
@@ -695,7 +696,7 @@ const Rules = struct {
         }
         // The file and one more byte fit, as the reference reads it.
         const room = @min(scan.bounds.file_bytes_max, scan.source_left -| 1);
-        const read = try scan.tree.read(scan.arena, path, room);
+        const read = try read_outside(scan, path, room);
         if (read.missing) {
             if (read.refused) scan.partial = true;
             rules.ignore.release();
@@ -707,6 +708,24 @@ const Rules = struct {
         }
         scan.source_left -= @intCast(read.data.len);
         return read.data;
+    }
+
+    /// An ignore input that no handle of the tree holds: a linked worktree keeps its common git
+    /// folder outside the checkout. The reference opens it by its absolute path after the read
+    /// scope admits it (a0301b53d:src/harness/scout_scan_io.odin:33-86).
+    fn read_outside(scan: *Scan, path: []const u8, room: u32) Allocator.Error!tree_module.Read {
+        var disk = scan.tree.disk_copy() orelse return scan.tree.read(scan.arena, path, room);
+        if (disk.locate(path) != null) return scan.tree.read(scan.arena, path, room);
+        const folder = std.fs.path.dirname(path) orelse
+            return .{ .missing = true, .refused = true };
+        const dir = confine.open_absolute_dir(disk.io, folder) catch |err| return .{
+            .missing = true,
+            .refused = err != error.Missing,
+        };
+        defer dir.close(disk.io);
+        disk.root = dir;
+        disk.pins = &.{};
+        return disk.tree().read(scan.arena, std.fs.path.basename(path), room);
     }
 
     fn level(

@@ -952,8 +952,8 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
     const model = std.mem.trim(u8, args.model, " \t\r\n");
     if (model.len > 0 and !requests.valid_model(model)) return coordinator.refuse(
         arena,
-        "consult: model: {f} is not provider/id",
-        .{std.json.fmt(model, .{})},
+        "consult: model: {s} is not provider/id",
+        .{try link.quote_alloc(arena, model)},
     );
     const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(
         arena,
@@ -1321,7 +1321,7 @@ fn start_with_options(
     else
         try arena.print("in {s}, with no worktree of its own", .{run.cwd});
     const note = if (args.scout_skip) |reason|
-        try arena.print(" Scout skipped: {f}.", .{std.json.fmt(reason, .{})})
+        try arena.print(" Scout skipped: {s}.", .{try link.quote_alloc(arena, reason)})
     else
         "";
     return .{
@@ -1437,8 +1437,8 @@ pub fn skill_name_problem(
     raw: []const u8,
 ) Allocator.Error!?[]const u8 {
     const session = coordinator.skills orelse return try arena.print(
-        "no skill {f}. Close names: none installed",
-        .{std.json.fmt(raw, .{})},
+        "no skill {s}. Close names: none installed",
+        .{try link.quote_alloc(arena, raw)},
     );
     return session.name_problem(arena, raw);
 }
@@ -1667,8 +1667,8 @@ fn step_change_text(
     loaded.steps[n - 1].state = changed.state;
     var out: std.Io.Writer.Allocating = .init(arena);
     const writer = &out.writer;
-    writer.print("P{d} step {d} {f}: {t}", .{
-        loaded.id, n, std.json.fmt(loaded.steps[n - 1].title, .{}), changed.state,
+    writer.print("P{d} step {d} {s}: {t}", .{
+        loaded.id, n, try link.quote_alloc(arena, loaded.steps[n - 1].title), changed.state,
     }) catch return error.OutOfMemory;
     if ((try planner.clip_brief(arena, brief)).len > 0) {
         writer.writeAll(" (brief kept)") catch return error.OutOfMemory;
@@ -1684,9 +1684,9 @@ fn step_change_text(
             free_len += 1;
         }
         if (changed.next_active != 0) {
-            writer.print("; next: step {d} {f} is active", .{
+            writer.print("; next: step {d} {s} is active", .{
                 changed.next_active,
-                std.json.fmt(loaded.steps[changed.next_active - 1].title, .{}),
+                try link.quote_alloc(arena, loaded.steps[changed.next_active - 1].title),
             }) catch return error.OutOfMemory;
         } else if (have_active and free_len > 0) {
             writer.writeAll("; can start now: steps ") catch return error.OutOfMemory;
@@ -1696,9 +1696,9 @@ fn step_change_text(
     if (changed.plan_ended) {
         var done: u32 = 0;
         for (loaded.steps) |step| done += @intFromBool(step.state == .done);
-        writer.print("; every step ended: P{d} {f} done ({d}/{d} steps) and removed from " ++
+        writer.print("; every step ended: P{d} {s} done ({d}/{d} steps) and removed from " ++
             "the planner", .{
-            loaded.id, std.json.fmt(loaded.title, .{}), done, loaded.steps.len,
+            loaded.id, try link.quote_alloc(arena, loaded.title), done, loaded.steps.len,
         }) catch return error.OutOfMemory;
     }
     return out.written();
@@ -1825,8 +1825,8 @@ fn plan_list(coordinator: *Coordinator, arena: Allocator) CallError!Result {
         const state = std.enums.fromInt(planner.PlanState, rows.column_int(2)) orelse
             return error.Mismatch;
         if (index > 0) try out.writer.writeByte('\n');
-        try out.writer.print("P{d} {q} ({t})", .{
-            rows.column_int(0), rows.column_text(1), state,
+        try out.writer.print("P{d} {s} ({t})", .{
+            rows.column_int(0), try link.quote_alloc(arena, rows.column_text(1)), state,
         });
     }
     return .{ .text = if (out.written().len == 0) "This project has no plans." else out.written() };
@@ -1843,8 +1843,8 @@ fn plan_drop(coordinator: *Coordinator, arena: Allocator, id: i64) CallError!Res
     var done: u32 = 0;
     for (loaded.steps) |step| done += @intFromBool(step.state == .done);
     return .{ .text = try arena.print(
-        "P{d} {q} dropped ({d}/{d} steps done) and removed from the planner.",
-        .{ id, loaded.title, done, loaded.steps.len },
+        "P{d} {s} dropped ({d}/{d} steps done) and removed from the planner.",
+        .{ id, try link.quote_alloc(arena, loaded.title), done, loaded.steps.len },
     ) };
 }
 
@@ -2244,9 +2244,9 @@ fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value
         );
         return coordinator.refuse(
             arena,
-            "msg: nobody to {s} as {f} (\"supervisor\", parent(), a live worker's id or name, " ++
+            "msg: nobody to {s} as {s} (\"supervisor\", parent(), a live worker's id or name, " ++
                 "\"*\" or an array of these)",
-            .{ args.action, std.json.fmt(args.to, .{}) },
+            .{ args.action, try link.quote_alloc(arena, args.to) },
         );
     }
     if (action.? == .progress) return coordinator.progress(arena, resolved.?, args.text);
@@ -2389,14 +2389,14 @@ fn forward(coordinator: *Coordinator, arena: Allocator, args: MsgToolArgs) CallE
 }
 
 /// The refusal of an unknown action: the tool's actions, and the tool that has the action.
-fn unknown_action(
+pub fn unknown_action(
     arena: Allocator,
     tool: []const u8,
     action: []const u8,
 ) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    w.print("{s}: unknown action {f}.", .{ tool, std.json.fmt(action, .{}) }) catch
+    w.print("{s}: unknown action {s}.", .{ tool, try link.quote_alloc(arena, action) }) catch
         return error.OutOfMemory;
     for (TOOLS) |t| if (std.mem.eql(u8, t.name, tool)) {
         w.writeAll(" Actions:") catch return error.OutOfMemory;
@@ -2407,8 +2407,8 @@ fn unknown_action(
     };
     for (TOOLS) |t| if (!std.mem.eql(u8, t.name, tool)) {
         for (try actions_of(arena, t.schema_json)) |name| if (std.mem.eql(u8, name, action)) {
-            w.print(" {s} is a {s} action: call {s} with action={f}.", .{
-                action, t.name, t.name, std.json.fmt(action, .{}),
+            w.print(" {s} is a {s} action: call {s} with action={s}.", .{
+                action, t.name, t.name, try link.quote_alloc(arena, action),
             }) catch return error.OutOfMemory;
         };
     };
@@ -2667,9 +2667,9 @@ fn msg(coordinator: *Coordinator, arena: Allocator, args: MsgArgs) CallError!Res
     const recipients = try msg_recipients(coordinator.db, arena, coordinator.caller, to);
     if (recipients.len == 0 or (args.call and recipients.len > 1)) return coordinator.refuse(
         arena,
-        "msg: nobody to {s} as {f} (\"supervisor\", parent(), a live worker's id or name, " ++
+        "msg: nobody to {s} as {s} (\"supervisor\", parent(), a live worker's id or name, " ++
             "\"*\" or an array of these)",
-        .{ action, std.json.fmt(to, .{}) },
+        .{ action, try link.quote_alloc(arena, to) },
     );
     var lines: std.Io.Writer.Allocating = .init(arena);
     var undeliverable: usize = 0;
@@ -3140,6 +3140,7 @@ pub const CoordCatalog = struct {
 
     const VTABLE: Catalog.VTable = .{
         .list = list,
+        .access = access,
         .start = CoordCatalog.start,
         .wait = CoordCatalog.wait,
     };
@@ -3172,6 +3173,11 @@ pub const CoordCatalog = struct {
         for (&coord.slots) |*slot| slot.memory.deinit();
         coord.gpa.free(coord.tools);
         coord.* = undefined;
+    }
+
+    fn access(context: *anyopaque, arena: Allocator) Allocator.Error!?catalog_module.Access {
+        const coord: *CoordCatalog = @ptrCast(@alignCast(context));
+        return coord.inner.access(arena);
     }
 
     pub fn catalog(coord: *CoordCatalog) Catalog {

@@ -344,6 +344,27 @@ pub fn search_excludes(
         const end = rule.glob_start + rule.glob_count;
         for (policy.globs[rule.glob_start..end]) |glob| {
             const head = std.mem.trimEnd(u8, glob.text[0..glob.head], "/");
+            // A candidate glob cannot prevent rg from loading an ignore file.
+            if (rule.decision != .allow) {
+                const leaf = std.fs.path.basename(glob.text);
+                const controls = [_][]const u8{
+                    ".ignore",
+                    ".gitignore",
+                    ".rgignore",
+                    ".git/info/exclude",
+                };
+                for (controls) |control| {
+                    if (!rules_module.glob_match(leaf, std.fs.path.basename(control))) continue;
+                    if (head.len == 0 or secrets_module.inside(head, root) or
+                        secrets_module.inside(root, head)) return null;
+                    // An ignore file above a nested search root also controls traversal.
+                    var parent = std.fs.path.dirname(root);
+                    while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+                        if (glob.match(try std.fs.path.join(arena, &.{ dir, control })))
+                            return null;
+                    }
+                }
+            }
             if (head.len != 0 and !secrets_module.inside(root, head) and
                 !secrets_module.inside(head, root)) continue;
             switch (rule.decision) {
@@ -351,10 +372,15 @@ pub fn search_excludes(
                 .allow => allow = true,
                 .deny => {
                     if (rule.layer != .floor) deny = true;
+                    const tail = glob.text[glob.head..];
                     const path = if (secrets_module.inside(glob.text, root))
                         std.mem.trimStart(u8, glob.text[root.len..], "/")
                     else if (std.mem.startsWith(u8, glob.text, "**/"))
                         glob.text
+                    else if (std.mem.startsWith(u8, tail, "**/") and
+                        std.mem.findScalar(u8, tail[3..], '/') == null and
+                        secrets_module.inside(root, head))
+                        tail
                     else
                         return null;
                     if (path.len == 0 or std.mem.findAny(u8, path, "|{}[]?!\\") != null)
@@ -662,10 +688,14 @@ fn decide_locked(
 ) std.mem.Allocator.Error!Decided {
     _ = gate.arena.reset(.retain_capacity);
     const arena = gate.arena.allocator();
+    // The audit row names a script's call as the client sees it: <script call>/<number>.
     const call: check_module.Call = .{
         .tool = tool_call.name,
         .args = tool_call.args,
-        .id = tool_call.id,
+        .id = if (tool_call.number > 0)
+            try arena.print("{s}/{d}", .{ tool_call.id, tool_call.number })
+        else
+            tool_call.id,
         .runs = gate.runs,
     };
     const list: check_module.GrantList = .{ .items = gate.granted.items };
@@ -1343,6 +1373,66 @@ test "policy gate: allow, deny and ask, each refusal audited" {
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 2), statement.column_int(0));
+}
+
+test "policy gate: a deny row has the call, the rule and the action; a preview writes none" {
+    var clock: FakeClock = .{ .wall = 7 };
+    const policy = try Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"exec rm *\",\"why\":\"no deletes\"},{\"deny\":\"exec curl *\"}]}",
+    }, .{ .workspace = "/p", .project = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const seam = gate.agent_gate();
+    _ = seam.check(.{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm -f x.txt\"}" }).deny;
+    // A preview and an allowed call write no row.
+    try testing.expect(!seam.allows_early(.{
+        .id = "c2",
+        .name = "bash",
+        .args = "{\"command\":\"rm -f y.txt\"}",
+    }));
+    try testing.expect(seam.check(.{
+        .id = "c3",
+        .name = "bash",
+        .args = "{\"command\":\"printf a\"}",
+    }) == .allow);
+    // A secret in the command is not stored.
+    _ = seam.check(.{
+        .id = "c4",
+        .name = "bash",
+        .args = "{\"command\":\"curl -H 'Authorization: Bearer " ++ "abcdefghijklmnop1234' x\"}",
+    }).deny;
+    // A script's third call: its row names it <script call>/3.
+    _ = seam.check(.{
+        .id = "c5",
+        .name = "bash",
+        .args = "{\"command\":\"rm -f z.txt\"}",
+        .number = 3,
+    }).deny;
+    var rows = try db.prepare("SELECT at, run, call_id, tool, action, decision, rule, layer, " ++
+        "answer, answered_by, answered_at FROM policy_event ORDER BY id");
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqual(@as(i64, 7), rows.column_int(0));
+    for ([_][]const u8{
+        "", "c1", "bash", "exec rm -f x.txt", "deny", "deny exec rm *", "global", "", "",
+    }, 1..) |expected, column| {
+        try testing.expectEqualStrings(expected, rows.column_text(@intCast(column)));
+    }
+    try testing.expectEqual(@as(i64, 0), rows.column_int(10));
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("c4", rows.column_text(2));
+    try testing.expect(std.mem.find(u8, rows.column_text(4), "[redacted]") != null);
+    try testing.expect(std.mem.find(u8, rows.column_text(4), "abcdefghijklmnop1234") == null);
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("c5/3", rows.column_text(2));
+    try testing.expectEqualStrings("exec rm -f z.txt", rows.column_text(4));
+    try testing.expect(!try rows.step());
 }
 
 test "policy gate: fold file reads skip denied paths and paths that require approval" {

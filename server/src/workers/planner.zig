@@ -8,6 +8,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const sqlite = @import("../store/sqlite.zig");
+const quote_write = @import("link.zig").quote_write;
 
 pub const Db = sqlite.Db;
 pub const Error = sqlite.Error || error{OutOfMemory};
@@ -531,9 +532,9 @@ pub fn clip_brief(arena: std.mem.Allocator, brief: []const u8) error{OutOfMemory
 pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
     var done: u32 = 0;
     for (plan.steps) |step| done += @intFromBool(ended(step.state));
-    try out.print("P{d} {f} ({t}, {d}/{d} done)", .{
-        plan.id, std.json.fmt(plan.title, .{}), plan.state, done, plan.steps.len,
-    });
+    try out.print("P{d} ", .{plan.id});
+    try quote_write(out, plan.title);
+    try out.print(" ({t}, {d}/{d} done)", .{ plan.state, done, plan.steps.len });
     if (plan.summary.len > 0) try out.print("\n  {s}", .{plan.summary});
     for (plan.steps) |step| {
         const mark: u8 = switch (step.state) {

@@ -12,6 +12,7 @@ const testing = std.testing;
 const types = @import("types.zig");
 const descriptor = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
+const recover = @import("recover.zig");
 const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
 const transport = @import("transport.zig");
@@ -1476,6 +1477,269 @@ test "providers transport: a refused login ends at once so its caller renews it"
     try testing.expectEqual(types.FailClass.auth, end.class);
     try testing.expect(!end.exhausted);
     try testing.expectEqual(@as(usize, 0), count_of(collector.out.written(), "retry_"));
+}
+
+/// Several calls on one fake provider, one client and one `Lookups`, as one agent's requests:
+/// a refusal that a call remembers reaches the calls after it.
+const OneHost = struct {
+    server: fake.Server,
+    serving: ServeFuture,
+    client: std.http.Client,
+    detached: std.Io.Group = .init,
+    lookups: transport.Lookups = .{},
+    url_buffer: [64]u8 = undefined,
+    finished: bool = false,
+
+    fn start(host: *OneHost, replies: []const fake.Reply) !void {
+        const io = testing.io;
+        const gpa = testing.allocator;
+        host.* = .{
+            .server = try fake.Server.init(io, 0, replies),
+            .serving = undefined,
+            .client = .{ .allocator = gpa, .io = io },
+        };
+        errdefer host.server.deinit(io, gpa);
+        host.serving = try io.concurrent(fake.Server.serve, .{ &host.server, io, gpa });
+    }
+
+    /// One call of `model` with the tool loop fixture; its events are dropped.
+    fn call(host: *OneHost, entry: *const Descriptor, model: []const u8) !transport.Outcome {
+        var collector: Collector = .{ .out = .init(testing.allocator) };
+        defer collector.out.deinit();
+        var request = request_of(entry, FIXTURES[1]);
+        request.model = model;
+        return transport.call(
+            &host.client,
+            &host.detached,
+            &host.lookups,
+            testing.allocator,
+            &request,
+            entry,
+            .{ .secret = "test-key" },
+            &collector.abort,
+            collector.sink(),
+            .{ .base_url = host.server.url(&host.url_buffer) },
+        );
+    }
+
+    /// Closes the client so the server's last read ends, then waits for the server.
+    fn finish(host: *OneHost) !void {
+        const io = testing.io;
+        host.finished = true;
+        try host.detached.await(io);
+        host.client.deinit();
+        try host.serving.await(io);
+    }
+
+    fn close(host: *OneHost) void {
+        const io = testing.io;
+        if (!host.finished) {
+            host.finished = true;
+            host.detached.cancel(io);
+            host.client.deinit();
+            host.serving.cancel(io) catch |err| std.debug.print("fake server: {t}\n", .{err});
+        }
+        host.server.deinit(io, testing.allocator);
+    }
+};
+
+/// Anthropic's 400 for strict tools whose schemas the grammar does not take.
+const STRICT_REFUSED: fake.Reply = .{ .status = .{
+    .code = 400,
+    .body = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":" ++
+        "\"Schemas contains too many parameters with union types (22 parameters with type " ++
+        "arrays or anyOf).\"}}",
+} };
+
+test "providers transport: a strict tools refusal goes again without them; the model keeps it" {
+    const answer: fake.Reply = .{ .recorded = STREAMS[2].bytes };
+    const replies = [_]fake.Reply{ STRICT_REFUSED, answer, answer, answer };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const entry = descriptor.find("anthropic").?;
+    const first = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 2), first.attempts);
+    try testing.expect(!first.failed);
+    // The next request of the model goes without strict tools at once: one request.
+    const next = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 1), next.attempts);
+    try testing.expect(!next.failed);
+    // Another model still gets them.
+    const other = try host.call(entry, "claude-sonnet-4-6");
+    try testing.expectEqual(@as(u32, 1), other.attempts);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[0], "\"strict\":true"));
+    var request = request_of(entry, FIXTURES[1]);
+    request.model = "claude-opus-4-7";
+    const without = try adapter.body_alloc_refused(
+        testing.allocator,
+        &request,
+        entry,
+        .initOne(.strict_tools),
+    );
+    defer testing.allocator.free(without);
+    try testing.expect(!contains(without, "\"strict\""));
+    try testing.expectEqualStrings(without, bodies[1]);
+    try testing.expectEqualStrings(without, bodies[2]);
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[3], "\"strict\":true"));
+}
+
+test "providers transport: another 400 is no refusal; a model's second refusal stands" {
+    const other: fake.Reply = .{
+        .status = .{ .code = 400, .body = "{\"error\":{\"message\":\"prompt is too long\"}}" },
+    };
+    const replies = [_]fake.Reply{ other, STRICT_REFUSED, STRICT_REFUSED };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const entry = descriptor.find("anthropic").?;
+    const first = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 1), first.attempts);
+    try testing.expect(first.failed);
+    try testing.expectEqual(types.FailClass.permanent, first.end.?.class);
+    // The refusal goes again once without strict tools; the same refusal then stands.
+    const second = try host.call(entry, "claude-opus-4-7");
+    try testing.expectEqual(@as(u32, 2), second.attempts);
+    try testing.expect(second.failed);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[0], "\"strict\":true"));
+    try testing.expectEqual(@as(usize, 2), count_of(bodies[1], "\"strict\":true"));
+    try testing.expect(!contains(bodies[2], "\"strict\""));
+}
+
+/// OpenAI's 400 for a model that does not take `prompt_cache_key`.
+const CACHE_KEY_REFUSED: fake.Reply = .{ .status = .{
+    .code = 400,
+    .body = "{\"error\":{\"message\":\"Unknown parameter: 'prompt_cache_key'.\"," ++
+        "\"type\":\"invalid_request_error\",\"param\":\"prompt_cache_key\"," ++
+        "\"code\":\"unknown_parameter\"}}",
+} };
+
+test "providers transport: a cache key refusal goes again without it; the session header stays" {
+    const answer: fake.Reply = .{ .recorded = STREAMS[7].bytes };
+    const replies = [_]fake.Reply{ CACHE_KEY_REFUSED, answer, answer, answer };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const entry = &descriptor.test_chatgpt_direct;
+    const first = try host.call(entry, "gpt-5.1-codex");
+    try testing.expectEqual(@as(u32, 2), first.attempts);
+    try testing.expect(!first.failed);
+    // The next request of the model goes without the key at once: one request.
+    const next = try host.call(entry, "gpt-5.1-codex");
+    try testing.expectEqual(@as(u32, 1), next.attempts);
+    try testing.expect(!next.failed);
+    // Another model still sends it.
+    const other = try host.call(entry, "gpt-5.5");
+    try testing.expectEqual(@as(u32, 1), other.attempts);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(contains(bodies[0], "\"prompt_cache_key\":\"session-1\""));
+    var request = request_of(entry, FIXTURES[1]);
+    request.model = "gpt-5.1-codex";
+    const without = try adapter.body_alloc_refused(
+        testing.allocator,
+        &request,
+        entry,
+        .initOne(.prompt_cache_key),
+    );
+    defer testing.allocator.free(without);
+    try testing.expect(!contains(without, "prompt_cache_key"));
+    try testing.expectEqualStrings(without, bodies[1]);
+    try testing.expectEqualStrings(without, bodies[2]);
+    try testing.expect(contains(bodies[3], "\"prompt_cache_key\":\"session-1\""));
+    // The session routing stays on every request.
+    try testing.expectEqual(@as(usize, 4), host.server.routes.items.len);
+    for (host.server.routes.items) |route| {
+        try testing.expectEqualStrings("session-1", route.session);
+    }
+}
+
+/// A 400 whose message does not name the refused feature; its `param` does.
+fn param_refused(comptime param: []const u8) fake.Reply {
+    return .{ .status = .{
+        .code = 400,
+        .body = "{\"error\":{\"message\":\"Unsupported parameter.\"," ++
+            "\"type\":\"invalid_request_error\",\"param\":\"" ++ param ++ "\",\"code\":null}}",
+    } };
+}
+
+/// Two calls of `model` after `refusal`: the first goes again once without `feature`, the
+/// second goes without it in one request; both answer. Checks the 3 bodies the server got.
+fn expect_refused_once(
+    entry: *const Descriptor,
+    model: []const u8,
+    refusal: fake.Reply,
+    answer: fake.Reply,
+    feature: recover.Feature,
+) !void {
+    const replies = [_]fake.Reply{ refusal, answer, answer };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const first = try host.call(entry, model);
+    try testing.expectEqual(@as(u32, 2), first.attempts);
+    try testing.expect(!first.failed);
+    const next = try host.call(entry, model);
+    try testing.expectEqual(@as(u32, 1), next.attempts);
+    try testing.expect(!next.failed);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    var request = request_of(entry, FIXTURES[1]);
+    request.model = model;
+    const with = try adapter.body_alloc(testing.allocator, &request, entry);
+    defer testing.allocator.free(with);
+    const without =
+        try adapter.body_alloc_refused(testing.allocator, &request, entry, .initOne(feature));
+    defer testing.allocator.free(without);
+    try testing.expect(!std.mem.eql(u8, with, without));
+    try testing.expectEqualStrings(with, bodies[0]);
+    try testing.expectEqualStrings(without, bodies[1]);
+    try testing.expectEqualStrings(without, bodies[2]);
+}
+
+test "providers transport: a 400 whose param names prompt_cache_key goes again without it" {
+    try expect_refused_once(
+        &descriptor.test_chatgpt_direct,
+        "gpt-5.1-codex",
+        param_refused("prompt_cache_key"),
+        .{ .recorded = STREAMS[7].bytes },
+        .prompt_cache_key,
+    );
+}
+
+test "providers transport: a 400 whose param names tools[0].strict goes again without them" {
+    try expect_refused_once(
+        descriptor.find("anthropic").?,
+        "claude-opus-4-7",
+        param_refused("tools[0].strict"),
+        .{ .recorded = STREAMS[2].bytes },
+        .strict_tools,
+    );
+}
+
+test "providers transport: a refusal after the error text limit still goes again without it" {
+    const head = "{\"error\":{\"message\":\"Unsupported parameter.\",\"padding\":\"";
+    const end = "\",\"param\":\"prompt_cache_key\",\"code\":null}}";
+    const body = try testing.allocator.alloc(u8, head.len + 2 * adapter.ERROR_BODY_BYTES_MAX);
+    defer testing.allocator.free(body);
+    @memcpy(body[0..head.len], head);
+    @memset(body[head.len .. body.len - end.len], 'x');
+    @memcpy(body[body.len - end.len ..], end);
+    try expect_refused_once(
+        &descriptor.test_chatgpt_direct,
+        "gpt-5.1-codex",
+        .{ .status = .{ .code = 400, .body = body } },
+        .{ .recorded = STREAMS[7].bytes },
+        .prompt_cache_key,
+    );
 }
 
 const REFUSED: fake.Reply = .{

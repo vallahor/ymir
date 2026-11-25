@@ -182,6 +182,9 @@ pub fn run_tree_at(
         return fail(h, m);
     }
     try ev.init(arena, h);
+    // the file buffers count against the run's memory bound, as its values do
+    ev.io.core.gpa = arena;
+    defer if (!options.keep) ev.io.core.deinit_files();
     ev.lib_ctx = options.lib_ctx;
     ev.prelude_sites = options.prelude_sites;
     ev.notes = options.notes;
@@ -408,6 +411,8 @@ pub fn run_streamed(
     defer p.deinit();
     var ev: Eval = undefined;
     try ev.init(arena, h);
+    ev.io.core.gpa = arena;
+    defer ev.io.core.deinit_files();
     ev.lib_ctx = options.lib_ctx;
     ev.prelude_sites = options.prelude_sites;
     ev.notes = options.notes;

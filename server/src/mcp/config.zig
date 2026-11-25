@@ -185,8 +185,354 @@ pub fn load_enabled(
     return rows.items;
 }
 
+/// The most bytes of a config that `install` or `configure` accepts.
+pub const INPUT_BYTES_MAX: u32 = 32 * 1024;
+/// The most nested objects and arrays of such a config.
+const INPUT_DEPTH_MAX: u32 = 8;
+const INPUT_ARGS_MAX: u32 = 64;
+/// The most `env` or `headers` entries of such a config.
+const INPUT_REFS_MAX: u32 = 32;
+const NAME_BYTES_MAX: u32 = 128;
+const ARGUMENT_BYTES_MAX: u32 = 2048;
+const PORT_MAX: u32 = 65535;
+
+/// The changes of the user's MCP controls; each one is a single transaction on one row.
+pub const Change = enum { install, configure, trust, enable, disable };
+
+/// Why an id, a config or a store change is refused; `refusal_text` gives the user's text.
+pub const WriteError = error{
+    IdInvalid,
+    InputSize,
+    InputDepth,
+    InputShape,
+    InputItems,
+    Argument,
+    EnvironmentName,
+    HeaderReference,
+    HeaderName,
+    HeaderDuplicate,
+    HeaderKind,
+    Stdio,
+    Http,
+    Transport,
+    Begin,
+    Read,
+    Exists,
+    CountLimit,
+    NotInstalled,
+    Untrusted,
+    Transaction,
+    StoredId,
+    Inspection,
+};
+
+pub fn refusal_text(err: WriteError) []const u8 {
+    return switch (err) {
+        error.IdInvalid => "MCP ID is invalid",
+        error.InputSize => "MCP configuration exceeds the size limit",
+        error.InputDepth => "MCP configuration is too deep",
+        error.InputShape => "MCP configuration must match the documented JSON object",
+        error.InputItems => "MCP configuration has too many arguments or references",
+        error.Argument => "MCP argument is invalid",
+        error.EnvironmentName => "MCP environment entries must reference environment " ++
+            "variable names",
+        error.HeaderReference => "MCP headers must reference environment variable names",
+        error.HeaderName => "MCP header name is invalid",
+        error.HeaderDuplicate => "MCP header name is duplicated",
+        error.HeaderKind => "MCP only supports explicit Authorization or X-API-Key " ++
+            "header references",
+        error.Stdio => "MCP stdio requires an absolute executable and no HTTP settings",
+        error.Http => "MCP HTTP requires a safe URL and no stdio settings",
+        error.Transport => "MCP transport must be stdio or http",
+        error.Begin => "MCP transaction failed",
+        error.Read => "MCP configuration cannot be read",
+        error.Exists => "MCP configuration already exists; use configure",
+        error.CountLimit => "MCP configuration count limit reached",
+        error.NotInstalled => "MCP configuration is not installed for this working tree",
+        error.Untrusted => "MCP requires explicit trust of the current configuration",
+        error.Transaction => "MCP configuration transaction failed",
+        error.StoredId => "MCP stored ID is invalid",
+        error.Inspection => "MCP configuration inspection failed",
+    };
+}
+
+const NameKind = enum { variable, id };
+
+/// A variable name, or with `.id` a server id (digits first, `-` and `.` also allowed).
+fn valid_name(name: []const u8, kind: NameKind) bool {
+    if (name.len == 0 or name.len > NAME_BYTES_MAX) return false;
+    for (name, 0..) |byte, index| {
+        if (std.ascii.isAlphabetic(byte) or byte == '_') continue;
+        if (std.ascii.isDigit(byte) and (kind == .id or index > 0)) continue;
+        if (kind == .id and (byte == '-' or byte == '.')) continue;
+        return false;
+    }
+    return true;
+}
+
+pub fn valid_id(id: []const u8) bool {
+    return valid_name(id, .id);
+}
+
+fn safe_text(text: []const u8, bytes_max: u32) bool {
+    if (text.len > bytes_max) return false;
+    for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    return true;
+}
+
+/// The hosts that plain HTTP may name.
+const Loopback = enum { localhost, @"127.0.0.1", @"[::1]" };
+
+/// An exact origin with an optional path: no user info, query, fragment, escapes or implicit
+/// credentials; plain HTTP only to a literal loopback host.
+fn safe_url(url: []const u8) bool {
+    if (!safe_text(url, ARGUMENT_BYTES_MAX)) return false;
+    if (std.mem.findAny(u8, url, "@?#%\\") != null) return false;
+    const plain = std.mem.startsWith(u8, url, "http://");
+    if (!plain and !std.mem.startsWith(u8, url, "https://")) return false;
+    const rest = url[if (plain) "http://".len else "https://".len..];
+    const authority = rest[0 .. std.mem.findScalar(u8, rest, '/') orelse rest.len];
+    if (authority.len == 0) return false;
+    var host = authority;
+    var port: []const u8 = "";
+    if (std.mem.startsWith(u8, host, "[")) {
+        if (!std.mem.startsWith(u8, host, "[::1]")) return false;
+        host = "[::1]";
+        port = authority[host.len..];
+    } else {
+        if (std.mem.findScalar(u8, host, ':')) |colon| {
+            port = host[colon..];
+            host = host[0..colon];
+        }
+        if (host.len == 0) return false;
+        for (host) |byte| {
+            const allowed = std.ascii.isLower(byte) or std.ascii.isDigit(byte) or
+                byte == '.' or byte == '-';
+            if (!allowed) return false;
+        }
+        if (host[0] == '.' or host[host.len - 1] == '.') return false;
+        if (std.mem.find(u8, host, "..") != null) return false;
+    }
+    if (port.len > 0) {
+        if (port.len < 2 or port[0] != ':') return false;
+        var number: u32 = 0;
+        for (port[1..]) |byte| {
+            if (!std.ascii.isDigit(byte)) return false;
+            number = number * 10 + (byte - '0');
+            if (number > PORT_MAX) return false;
+        }
+        if (number == 0) return false;
+    }
+    if (plain and std.meta.stringToEnum(Loopback, host) == null) return false;
+    return true;
+}
+
+/// The config as the user writes it; absent and null members read as empty.
+const Input = struct {
+    transport: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    args: ?[]const []const u8 = null,
+    env: ?std.json.ArrayHashMap([]const u8) = null,
+    url: ?[]const u8 = null,
+    headers: ?std.json.ArrayHashMap([]const u8) = null,
+};
+
+/// Checks a config that the user gives to `install` or `configure` and returns its stored
+/// form (`Stored`, every member written, in its order).
+pub fn encode_input(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) (WriteError || error{OutOfMemory})![]const u8 {
+    if (text.len == 0 or text.len > INPUT_BYTES_MAX) return error.InputSize;
+    // Bound the nesting before the parser allocates. Brackets in strings are not structure.
+    var depth: i32 = 0;
+    var quoted = false;
+    var escaped = false;
+    for (text) |byte| {
+        if (quoted) {
+            if (escaped) {
+                escaped = false;
+            } else if (byte == '\\') {
+                escaped = true;
+            } else if (byte == '"') quoted = false;
+            continue;
+        }
+        switch (byte) {
+            '"' => quoted = true,
+            '{', '[' => {
+                depth += 1;
+                if (depth > INPUT_DEPTH_MAX) return error.InputDepth;
+            },
+            '}', ']' => depth -= 1,
+            else => {},
+        }
+    }
+    const input = std.json.parseFromSliceLeaky(Input, arena, text, .{
+        .duplicate_field_behavior = .use_last,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InputShape,
+    };
+    const stored: Stored = .{
+        .transport = .stdio,
+        .command = input.command orelse "",
+        .args = input.args orelse &.{},
+        .env = input.env orelse .{},
+        .url = input.url orelse "",
+        .headers = input.headers orelse .{},
+    };
+    if (stored.args.len > INPUT_ARGS_MAX or stored.env.map.count() > INPUT_REFS_MAX or
+        stored.headers.map.count() > INPUT_REFS_MAX) return error.InputItems;
+    for (stored.args) |arg| if (!safe_text(arg, ARGUMENT_BYTES_MAX)) return error.Argument;
+    var env = stored.env.map.iterator();
+    while (env.next()) |entry| {
+        if (!valid_name(entry.key_ptr.*, .variable) or !valid_name(entry.value_ptr.*, .variable))
+            return error.EnvironmentName;
+    }
+    var seen: std.EnumSet(HeaderName) = .empty;
+    var headers = stored.headers.map.iterator();
+    while (headers.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (!valid_name(entry.value_ptr.*, .variable) or !safe_text(name, NAME_BYTES_MAX) or
+            name.len == 0) return error.HeaderReference;
+        for (name) |byte| {
+            if (!(std.ascii.isAlphanumeric(byte) or byte == '-')) return error.HeaderName;
+        }
+        // Only the two known names are kept: any other name is refused below at once.
+        const known = HeaderName.parse(name);
+        if (known != null and seen.contains(known.?)) return error.HeaderDuplicate;
+        seen.insert(known orelse return error.HeaderKind);
+    }
+    const transport = std.meta.stringToEnum(
+        Transport,
+        input.transport orelse "",
+    ) orelse return error.Transport;
+    switch (transport) {
+        .stdio => if (!std.fs.path.isAbsolute(stored.command) or
+            !safe_text(stored.command, ARGUMENT_BYTES_MAX) or stored.url.len > 0 or
+            stored.headers.map.count() > 0) return error.Stdio,
+        .http => if (!safe_url(stored.url) or stored.command.len > 0 or stored.args.len > 0 or
+            stored.env.map.count() > 0) return error.Http,
+    }
+    var encoded = stored;
+    encoded.transport = transport;
+    return std.json.Stringify.valueAlloc(arena, encoded, .{});
+}
+
+/// Runs `sql` with `texts` bound in order; false when it fails.
+fn run_sql(db: sqlite.Db, sql: []const u8, texts: []const []const u8) bool {
+    var statement = db.prepare(sql) catch return false;
+    defer statement.finalize();
+    for (texts, 1..) |text, index| statement.bind_text(@intCast(index), text) catch return false;
+    _ = statement.step() catch return false;
+    return true;
+}
+
+/// Changes the row of server `id` under `root` in one immediate transaction. `encoded`: the
+/// stored config of `install` and `configure`. Configure revokes trust and disables; enable
+/// needs trust.
+pub fn change(
+    db: sqlite.Db,
+    root: []const u8,
+    id: []const u8,
+    action: Change,
+    encoded: []const u8,
+) WriteError!void {
+    std.debug.assert(valid_id(id));
+    db.begin_immediate() catch return error.Begin;
+    var committed = false;
+    defer if (!committed) db.rollback();
+    var found = false;
+    var trusted = false;
+    {
+        var query = db.prepare("SELECT trusted FROM mcp_config WHERE root = ?1 AND id = ?2") catch
+            return error.Read;
+        defer query.finalize();
+        query.bind_text(1, root) catch return error.Read;
+        query.bind_text(2, id) catch return error.Read;
+        found = query.step() catch return error.Read;
+        trusted = found and query.column_int(0) != 0;
+    }
+    if (action == .install) {
+        if (found) return error.Exists;
+        var count = db.prepare("SELECT count(*) FROM mcp_config WHERE root = ?1") catch
+            return error.CountLimit;
+        defer count.finalize();
+        count.bind_text(1, root) catch return error.CountLimit;
+        const row = count.step() catch return error.CountLimit;
+        if (row and count.column_int(0) >= CONFIGS_MAX) return error.CountLimit;
+    } else if (!found) return error.NotInstalled;
+    const done = switch (action) {
+        .install => run_sql(
+            db,
+            "INSERT INTO mcp_config(root, id, config) VALUES (?1, ?2, ?3)",
+            &.{ root, id, encoded },
+        ),
+        .configure => run_sql(
+            db,
+            "UPDATE mcp_config SET config = ?1, trusted = 0, enabled = 0 " ++
+                "WHERE root = ?2 AND id = ?3",
+            &.{ encoded, root, id },
+        ),
+        .trust => run_sql(
+            db,
+            "UPDATE mcp_config SET trusted = 1 WHERE root = ?1 AND id = ?2",
+            &.{ root, id },
+        ),
+        .enable => enable: {
+            if (!trusted) return error.Untrusted;
+            break :enable run_sql(
+                db,
+                "UPDATE mcp_config SET enabled = 1 WHERE root = ?1 AND id = ?2",
+                &.{ root, id },
+            );
+        },
+        .disable => run_sql(
+            db,
+            "UPDATE mcp_config SET enabled = 0 WHERE root = ?1 AND id = ?2",
+            &.{ root, id },
+        ),
+    };
+    if (!done) return error.Transaction;
+    db.commit() catch return error.Transaction;
+    committed = true;
+}
+
+/// The servers of `root` as JSON: id, trusted and enabled only; never the command, the URL,
+/// the arguments or the variable names.
+pub fn inspect(
+    arena: std.mem.Allocator,
+    db: sqlite.Db,
+    root: []const u8,
+) (WriteError || error{OutOfMemory})![]const u8 {
+    var query = db.prepare("SELECT substr(id, 1, 129), trusted, enabled FROM mcp_config " ++
+        "WHERE root = ?1 ORDER BY id LIMIT 17") catch return error.Inspection;
+    defer query.finalize();
+    query.bind_text(1, root) catch return error.Inspection;
+    var text: std.ArrayList(u8) = .empty;
+    try text.append(arena, '[');
+    var count: u32 = 0;
+    while (query.step() catch return error.Inspection) {
+        const id = query.column_text(0);
+        // A valid id needs no JSON escape.
+        if (!valid_id(id)) return error.StoredId;
+        count += 1;
+        if (count > CONFIGS_MAX) return error.Inspection;
+        if (count > 1) try text.append(arena, ',');
+        try text.print(arena, "{{\"id\":\"{s}\",\"trusted\":{},\"enabled\":{}}}", .{
+            id,
+            query.column_int(1) != 0,
+            query.column_int(2) != 0,
+        });
+    }
+    try text.append(arena, ']');
+    return text.items;
+}
+
 comptime {
     std.debug.assert(CONFIGS_MAX == 16);
+    std.debug.assert(INPUT_BYTES_MAX <= CONFIG_BYTES_MAX);
+    std.debug.assert(INPUT_ARGS_MAX + 2 * INPUT_REFS_MAX <= CONFIG_ITEMS_MAX);
 }
 
 pub const OpenError = private.OpenError;
@@ -321,4 +667,52 @@ test "mcp store: only trusted and enabled rows load, by id" {
     try testing.expectEqual(@as(usize, 2), rows.len);
     try testing.expectEqualStrings("a", rows[0].id);
     try testing.expectEqualStrings("b", rows[1].id);
+}
+
+test "mcp config: each refused input names its rule; an accepted one is stored whole" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var many: std.ArrayList(u8) = .empty;
+    try many.appendSlice(arena, "{\"transport\":\"stdio\",\"command\":\"/x\",\"args\":[");
+    for (0..INPUT_ARGS_MAX + 1) |index|
+        try many.appendSlice(arena, if (index == 0) "\"a\"" else ",\"a\"");
+    try many.appendSlice(arena, "]}");
+    const http = "{\"transport\":\"http\",\"url\":\"https://a\",\"headers\":";
+    const stdio = "{\"transport\":\"stdio\",\"command\":\"/x\",";
+    const web = "{\"transport\":\"http\",\"url\":";
+    for ([_]struct { input: []const u8, err: WriteError }{
+        .{ .input = "", .err = error.InputSize },
+        .{ .input = "[[[[[[[[[]]]]]]]]]", .err = error.InputDepth },
+        .{ .input = stdio ++ "\"extra\":1}", .err = error.InputShape },
+        .{ .input = "[]", .err = error.InputShape },
+        .{ .input = many.items, .err = error.InputItems },
+        .{ .input = stdio ++ "\"args\":[\"a\\nb\"]}", .err = error.Argument },
+        .{ .input = stdio ++ "\"env\":{\"1A\":\"B\"}}", .err = error.EnvironmentName },
+        .{ .input = http ++ "{\"Authorization\":\"bad name\"}}", .err = error.HeaderReference },
+        .{ .input = http ++ "{\"X_Key\":\"TOKEN\"}}", .err = error.HeaderName },
+        .{
+            .input = http ++ "{\"Authorization\":\"A\",\"authorization\":\"B\"}}",
+            .err = error.HeaderDuplicate,
+        },
+        .{ .input = http ++ "{\"Cookie\":\"TOKEN\"}}", .err = error.HeaderKind },
+        .{ .input = "{\"transport\":\"stdio\",\"command\":\"srv\"}", .err = error.Stdio },
+        .{ .input = stdio ++ "\"url\":\"https://a\"}", .err = error.Stdio },
+        .{ .input = "{\"transport\":\"http\",\"url\":\"http://example.com\"}", .err = error.Http },
+        .{ .input = "{\"transport\":\"http\",\"url\":\"https://u@a\"}", .err = error.Http },
+        .{ .input = "{\"transport\":\"http\",\"url\":\"https://a:0\"}", .err = error.Http },
+        .{ .input = web ++ "\"https://a\",\"command\":\"/x\"}", .err = error.Http },
+        .{ .input = "{\"transport\":\"pipe\",\"command\":\"/x\"}", .err = error.Transport },
+        .{ .input = "{\"command\":\"/x\"}", .err = error.Transport },
+    }) |case| try testing.expectError(case.err, encode_input(arena, case.input));
+    try testing.expectEqualStrings(
+        "MCP only supports explicit Authorization or X-API-Key header references",
+        refusal_text(error.HeaderKind),
+    );
+    try testing.expectEqualStrings(
+        "{\"transport\":\"http\",\"command\":\"\",\"args\":[],\"env\":{}," ++
+            "\"url\":\"http://127.0.0.1:8080/mcp\",\"headers\":{\"X-API-Key\":\"TOKEN\"}}",
+        try encode_input(arena, "{\"transport\":\"http\",\"url\":\"http://127.0.0.1:8080/mcp\"," ++
+            "\"headers\":{\"X-API-Key\":\"TOKEN\"},\"command\":null}"),
+    );
 }

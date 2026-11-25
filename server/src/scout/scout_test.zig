@@ -640,18 +640,28 @@ test "scout query: explicit file roots apply ignores and missing roots are parti
     try testing.expect(missing.result.packet.queries.items[0].partial);
 }
 
-test "scout tool: a common control folder outside the checkout makes the scan partial" {
-    var state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer state.deinit();
+/// A checkout `wk` whose `.git` file leads to the common folder `common` outside it; the
+/// exclude file there names visible.py.
+fn outside_common_folder(tmp: *testing.TmpDir, arena: Allocator) ![]const u8 {
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "wk/meta");
     try tmp.dir.createDirPath(io, "common/info");
     try tmp.dir.writeFile(io, .{ .sub_path = "wk/.git", .data = "gitdir: meta\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "wk/meta/commondir", .data = "../../common\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "common/info/exclude", .data = "visible.py\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "wk/visible.py", .data = "needle\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wk/kept.py", .data = "needle\n" });
+    return tmp.dir.realPathFileAlloc(io, "wk", arena);
+}
+
+test "scout tool: a common control folder outside the checkout gives its excludes" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const checkout = try outside_common_folder(&tmp, arena);
     const root = try tmp.dir.openDir(io, "wk", .{});
     defer root.close(io);
     var disk: tree_module.DiskTree = .{ .io = io, .root = root };
@@ -659,9 +669,39 @@ test "scout tool: a common control folder outside the checkout makes the scan pa
     fixture.init(&.{});
     defer fixture.deinit();
     fixture.scout.tree = disk.tree();
-    const result = try fixture.scout.call(state.allocator(),
+    fixture.store.root = checkout;
+    const result = try fixture.scout.call(arena,
         \\{"path":".","queries":[{"id":"q","op":"occurrences","pattern":"needle"}]}
     , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "partial;") == null);
+    try testing.expect(std.mem.find(u8, result.text, "visible.py") == null);
+    try testing.expect(std.mem.find(u8, result.text, "kept.py") != null);
+}
+
+test "scout tool: a denied exclude file outside the checkout is not read" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const checkout = try outside_common_folder(&tmp, arena);
+    const root = try tmp.dir.openDir(io, "wk", .{});
+    defer root.close(io);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = root };
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.tree = disk.tree();
+    fixture.store.root = checkout;
+    const common = try std.fs.path.resolve(arena, &.{ checkout, "../common/info/exclude" });
+    var denied: Denied = .{ .path = common };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const result = try fixture.scout.call(arena,
+        \\{"path":".","queries":[{"id":"q","op":"occurrences","pattern":"needle"}]}
+    , false);
+    // The reference marks the scan partial and blocked and reads no rule from the file.
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, "partial;") != null);
     try testing.expect(std.mem.find(u8, result.text, "visible.py") != null);
@@ -1011,6 +1051,7 @@ test "scout watch: each receiver captures and refreshes once" {
                 _: Allocator,
                 _: []const u8,
                 _: []const u8,
+                _: u32,
             ) Allocator.Error![]const u8 {
                 return "not admitted";
             }
@@ -2300,7 +2341,7 @@ test "scout tool: external investigation listing requires current authorization"
     fixture.scout.read_scope = null;
     const reads = fixture.memory.attempts;
     const args = try arena.print("{{\"path\":\"/external/demo.zig\",\"investigation_id\":\"{s}\",\"run\":[]}}", .{id});
-    try expect_refusal(&fixture.scout, arena, args, "external source requires read_scope");
+    try expect_refusal(&fixture.scout, arena, args, "external listing requires read authorization");
     try testing.expectEqual(reads, fixture.memory.attempts);
 }
 
