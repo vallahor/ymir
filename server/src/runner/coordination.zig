@@ -1456,9 +1456,12 @@ fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) 
                     "kind = {s}, text = {s}}}, field = {s}}}): " ++
                     "id, of, name, model and task take text; plan and step take numbers",
                 .{
-                    kind,                                           offset,
-                    offset + 1,                                     token.kind,
-                    try link_module.quote_alloc(arena, token.text), try link_module.quote_alloc(arena, key),
+                    kind,
+                    offset,
+                    offset + 1,
+                    try link_module.quote_alloc(arena, token.kind),
+                    try link_module.quote_alloc(arena, token.text),
+                    try link_module.quote_alloc(arena, key),
                 },
             );
         };
@@ -4218,6 +4221,24 @@ test "runner coordination: reference review checks the verdict before its type" 
         \\return select(2, pcall(review, {verdict = {}}))
     , "review: verdict is \"approve\" or \"changes\": " ++
         "review{verdict=\"approve\", text=\"...\", step=N}");
+}
+
+test "runner coordination: reference worker type refusal quotes a text token kind" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(worker_start, {task = "parity task", priority = "x"}))
+    , "worker: a field has the wrong type (Unsupported_Type_Error{id = int, token = " ++
+        "Token{pos = Pos{offset = 29, line = 1, column = 30}, kind = \"String\", text = " ++
+        "\"\\\"x\\\"\"}, field = \"priority\"}): id, of, name, model and task take text; " ++
+        "plan and step take numbers");
+}
+
+test "runner coordination: reference worker type refusal quotes a brace token kind" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(worker_start, {task = {}}))
+    , "worker: a field has the wrong type (Unsupported_Type_Error{id = string, token = " ++
+        "Token{pos = Pos{offset = 25, line = 1, column = 26}, kind = \"Open_Brace\", text = " ++
+        "\"{\"}, field = \"task\"}): id, of, name, model and task take text; " ++
+        "plan and step take numbers");
 }
 
 test "runner coordination: oracle refusal precedes start skills" {
