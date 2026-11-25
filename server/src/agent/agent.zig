@@ -4178,10 +4178,12 @@ const Collect = struct {
             wire_name;
         if (!std.mem.eql(u8, name, CODEMODE_NAME)) return;
         const call = collect.stream_call("");
+        // The run may write as soon as it starts: its snapshot comes first, so the run's clock
+        // starts after it (cm_stream.odin:110). The batch's own snapshot is then a no-op.
+        native.hooks.vtable.before_writes(native.hooks.context, &.{call});
         if (!native.tools.stream(call)) return;
         collect.early = true;
         native.config.secrets_refresh.run();
-        native.hooks.vtable.before_writes(native.hooks.context, &.{call});
     }
 
     fn feed_stream(collect: *Collect, bytes: []const u8) error{OutOfMemory}!void {

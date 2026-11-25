@@ -3705,6 +3705,118 @@ test "agent core: the first codemode call of an answer runs streamed; a later ca
     try testing.expect(std.mem.find(u8, bodies[1], "| error('two')") != null);
 }
 
+/// Codemode tools that count the snapshots taken before the first streamed delta.
+const SnapshotOrder = struct {
+    inner: tools_module.Tools,
+    /// Snapshots taken before a batch that may write.
+    before: u32 = 0,
+    /// `before` when the first delta reached the tool; null: no delta came.
+    before_at_stream: ?u32 = null,
+
+    fn tools(order: *SnapshotOrder) tools_module.Tools {
+        return .{ .context = order, .vtable = &.{
+            .schemas = schemas,
+            .lane = lane,
+            .run = run,
+            .stream = stream,
+            .settle_stream = settle_stream,
+        } };
+    }
+
+    fn hooks(order: *SnapshotOrder) tools_module.Hooks {
+        return .{ .context = order, .vtable = &.{
+            .before_writes = before_writes,
+            .after_writes = no_calls,
+            .turn_end = no_end,
+            .idle = no_idle,
+        } };
+    }
+
+    fn from(context: *anyopaque) *SnapshotOrder {
+        return @ptrCast(@alignCast(context));
+    }
+
+    fn schemas(context: *anyopaque) []const types.ToolSchema {
+        return from(context).inner.schemas();
+    }
+
+    fn lane(context: *anyopaque, kind: catalog.Kind) tools_module.Lane {
+        return from(context).inner.lane(kind);
+    }
+
+    fn run(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        call: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+    ) tools_module.Result {
+        return from(context).inner.run(arena, call, stop);
+    }
+
+    fn stream(context: *anyopaque, call: tools_module.Call) bool {
+        const order = from(context);
+        if (order.before_at_stream == null) order.before_at_stream = order.before;
+        return order.inner.stream(call);
+    }
+
+    fn settle_stream(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        call: tools_module.Call,
+        stop: *const std.atomic.Value(bool),
+        accepted: bool,
+    ) ?tools_module.Result {
+        return from(context).inner.settle_stream(arena, call, stop, accepted);
+    }
+
+    fn before_writes(context: *anyopaque, _: []const tools_module.Call) void {
+        from(context).before += 1;
+    }
+
+    fn no_calls(_: *anyopaque, _: []const tools_module.Call) void {}
+    fn no_end(_: *anyopaque) void {}
+    fn no_idle(_: *anyopaque, _: *const std.atomic.Value(bool)) void {}
+};
+
+test "agent core: a streamed codemode call takes its snapshot before its run starts" {
+    const AgentTool = @import("../codemode/agent_tool.zig");
+    const one_script =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" ++
+        "{\"index\":0,\"id\":\"first\",\"type\":\"function\",\"function\":{\"name\":" ++
+        "\"codemode\",\"arguments\":\"{\\\"code\\\":\\\"return 1\\\"}\"}}" ++
+        "]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+    const replies = [_]fake.Reply{
+        .{ .recorded = one_script },
+        .{ .script = .{ .text = "done" } },
+    };
+    var unused: u8 = 0;
+    var codemode_tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = EmptyCatalog.catalog(&unused),
+        .mode = .on,
+    };
+    defer codemode_tool.deinit();
+    var order: SnapshotOrder = .{ .inner = codemode_tool.tools() };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.native.tools = order.tools();
+    h.native.hooks = order.hooks();
+    h.native.set_tools_mode(.codemode);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "run one" });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    // The run may write as soon as it starts: its snapshot comes first (cm_stream.odin:110),
+    // and the batch takes no second one.
+    try testing.expectEqual(@as(?u32, 1), order.before_at_stream);
+    try testing.expectEqual(@as(u32, 1), order.before);
+}
+
 const StreamProof = struct {
     const Catalog = @import("../codemode/catalog.zig");
     first_ms: ?i64 = null,
