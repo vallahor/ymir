@@ -48,7 +48,13 @@ fn settings_files(h: *host.Host, root: []const u8) !files.Files {
     };
 }
 
+/// The trust that a new session of this host gets at the project root: a host started with
+/// `--trust DIR` grants each session it creates in that tree, so the read before a session
+/// takes the same grant; else the store and the process roots decide.
 fn project_tree(h: *host.Host, root: []const u8) !layers.Tree {
+    if (h.config.invocation_root) |wanted| {
+        if (host.runners.matching_root(h, root, root, wanted) != null) return .{ .trusted = null };
+    }
     if (h.config.state_root.len == 0) return .untrusted;
     const arena = h.arena.allocator();
     const store = try host.paths.join(arena, .native, &.{ h.config.state_root, trust.STORE_FILE });

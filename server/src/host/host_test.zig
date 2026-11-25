@@ -1405,6 +1405,70 @@ test "host: pre-session project settings and catalog before create" {
     try expect_setting(arena, unchanged, "thinking", "\"high\"", .session);
 }
 
+test "workspace trust: a host started with --trust reads the tree's shared settings before a session as its runner does" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const safe_root = @import("safe_root");
+    var storage: std.heap.ArenaAllocator = .init(gpa);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const root = try safe_root.create(arena, io, null);
+    const cwd: std.Io.Dir = .cwd();
+    defer cwd.deleteTree(io, root) catch |err|
+        std.log.warn("direct trust test: remove {s}: {t}", .{ root, err });
+    const listen_dir = try arena.print("{s}/l", .{root});
+    const state = try arena.print("{s}/s", .{root});
+    try safe_root.init_git(gpa, io, root, root);
+    try safe_root.require(gpa, io, .{ .root = root, .project = root, .paths = &.{
+        listen_dir, state,
+    } });
+    try cwd.createDirPath(io, state);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    const shared = try paths.project_file(arena, .native, root, .shared_settings);
+    try cwd.createDirPath(io, std.fs.path.dirname(shared) orelse return error.NoFolder);
+    try cwd.writeFile(io, .{ .sub_path = shared, .data = "{\"thinking\":\"high\"}" });
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var clock: SystemClock = .init(io);
+    var code: u8 = 99;
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .build = "test",
+        .state_root = state,
+        .invocation_root = root,
+        .ready = Ready.on_ready,
+        .ready_context = &ready,
+        .pool_threads = 1,
+    }, &code });
+    defer {
+        host.request_stop();
+        thread.join();
+    }
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    try testing.expect(ready.done.load(.acquire));
+    const socket_path = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE });
+    var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
+    defer host.fd_module.close(client.fd);
+    var line: [1024]u8 = undefined;
+    _ = try result_of(try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}"));
+    try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    const read = try arena.print(
+        "{{\"session\":\"\",\"project\":\"{s}\",\"keys\":[\"thinking\"]}}",
+        .{&resolved.id},
+    );
+    // The runner of this host's sessions takes the grant, so the tree's file applies whole.
+    const reply = try send_request(&client, &line, 2, "settings/read", read);
+    try expect_setting(arena, reply, "thinking", "\"high\"", .project_shared);
+}
+
 fn expect_setting(
     arena: std.mem.Allocator,
     reply: []const u8,
