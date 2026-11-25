@@ -3224,6 +3224,20 @@ test "codemode helpers: stacks takes a pid and gives the proc_stack tool's text"
     }
 }
 
+/// The run options of a git{} call in `root` as a session runner gives them: io, the runner
+/// environment (no inherited Git config or home) and the folder.
+fn git_options(
+    arena: Allocator,
+    root: []const u8,
+    stop: *std.atomic.Value(bool),
+) Allocator.Error!codemode.Options {
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", root);
+    return .{ .stop = stop, .io = testing.io, .env = env, .root = root };
+}
+
 /// No inherited Git directory, config, hooks, author, or user home.
 fn private_shell(arena: Allocator, root: []const u8, command: []const u8) !Result {
     const r = try std.process.run(arena, testing.io, .{
@@ -3257,7 +3271,7 @@ fn private_shell(arena: Allocator, root: []const u8, command: []const u8) !Resul
     };
 }
 
-test "codemode helpers: git case 43 reads one private repository through public bash" {
+test "codemode helpers: git case 43 reads one private repository with direct git launches" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3293,6 +3307,7 @@ test "codemode helpers: git case 43 reads one private repository through public 
         .{base},
     );
     var stop: std.atomic.Value(bool) = .init(false);
+    const options = try git_options(arena, root, &stop);
     var fake: Fake = .{ .arena = arena, .git_root = root };
     for ([_]Case{
         .{ .source = "return git()", .text = clean },
@@ -3338,16 +3353,18 @@ test "codemode helpers: git case 43 reads one private repository through public 
             .source = "return select(2,pcall(git_data,{rev='r',paths={'a','b'}}))",
             .text = "unknown commit \"r\"",
         },
-    }, 0..) |case, i| {
+    }) |case| {
         const result = try codemode.run(
             testing.allocator,
             arena,
             fake.catalog(),
             case.source,
-            .{ .stop = &stop },
+            options,
         );
+        errdefer std.debug.print("Git case: {s}\ncalls: {s}\n", .{ case.source, fake.calls.items });
         try testing.expectEqualStrings(case.text, result.text);
-        try testing.expectEqual(i + 1, fake.results.items.len);
+        // Only git runs: no bash call.
+        try testing.expectEqualStrings("", fake.calls.items);
     }
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a", .data = "two\n" });
     const dirty = try codemode.run(
@@ -3355,7 +3372,7 @@ test "codemode helpers: git case 43 reads one private repository through public 
         arena,
         fake.catalog(),
         "return git_data{base='main',hunks=true}.text",
-        .{ .stop = &stop },
+        options,
     );
     try testing.expectEqualStrings(
         try arena.print("{s}\nstatus: 1: M a\ndiff (vs fork point): 1 file, +1 -1: a +1 " ++
@@ -3383,7 +3400,7 @@ test "codemode helpers: git case 43 reads one private repository through public 
             arena,
             fake.catalog(),
             case.source,
-            .{ .stop = &stop },
+            options,
         );
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
@@ -3656,7 +3673,8 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
     try testing.expect(!init.failed);
     var workspace: @import("trace.zig").Workspace = .{ .io = testing.io, .root = root };
     var stop: std.atomic.Value(bool) = .init(false);
-    const options: codemode.Options = .{ .stop = &stop, .files = workspace.files() };
+    var options = try git_options(arena, root, &stop);
+    options.files = workspace.files();
     var fake: Fake = .{ .arena = arena, .git_root = root };
     const queries = try codemode.run(
         testing.allocator,
@@ -3665,10 +3683,12 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
         "text(git({})); text(git_data({}).text)",
         options,
     );
+    errdefer std.debug.print("queries: {s}\n", .{queries.text});
     try testing.expect(std.mem.startsWith(u8, queries.text, "main @ "));
     try testing.expect(std.mem.endsWith(u8, queries.text, "check: clean"));
     try testing.expect(std.mem.find(u8, queries.text, "\ntrace[") == null);
-    try testing.expectEqual(2, fake.results.items.len);
+    // No bash call and no trace row: only git runs.
+    try testing.expectEqualStrings("", fake.calls.items);
 
     const mixed = try codemode.run(
         testing.allocator,
@@ -3683,7 +3703,7 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
         "\nshell\n\ntrace[1]{line,call,outcome,effect:raw}:\n  2,bash,ok,-\n" ++
             "net: no file changed\nverified: none in this run",
     ));
-    try testing.expectEqual(4, fake.results.items.len);
+    try testing.expectEqualStrings("bash {\"command\":\"printf shell\"}\n", fake.calls.items);
 }
 
 test "codemode helpers: git files bounds commit file lists" {
@@ -3737,17 +3757,17 @@ test "codemode helpers: git files bounds commit file lists" {
             .source = "return #git_data{files=true,rev='HEAD'}.log.items",
             .text = "0",
         },
-    }, 1..) |case, i| {
+    }) |case| {
         const result = try codemode.run(
             testing.allocator,
             arena,
             fake.catalog(),
             case.source,
-            .{ .stop = &stop },
+            try git_options(arena, root, &stop),
         );
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
-        try testing.expectEqual(i, fake.results.items.len);
+        try testing.expectEqualStrings("", fake.calls.items);
     }
 }
 
@@ -3882,11 +3902,31 @@ test "codemode helpers: git rejects invalid fields before bash" {
 }
 
 test "codemode helpers: git data reports counts without an upstream" {
-    try expect_cases(&.{.{
-        .source = "local r=git_data{}; return r.branch..' '..tostring(r.ahead)..' '.." ++
-            "tostring(r.behind)",
-        .text = "main -1 -1",
-    }});
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && " ++
+            "git -c user.name=test -c user.email=test@example.org commit -q --allow-empty -m init",
+    );
+    try testing.expect(!init.failed);
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        "local r=git_data{}; return r.branch..' '..tostring(r.ahead)..' '..tostring(r.behind)",
+        try git_options(arena, root, &stop),
+    );
+    try testing.expectEqualStrings("main -1 -1", result.text);
+    try testing.expectEqualStrings("", fake.calls.items);
 }
 
 test "codemode helpers: git and git_data run git through bash" {

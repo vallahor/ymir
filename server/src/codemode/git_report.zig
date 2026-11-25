@@ -364,6 +364,41 @@ fn trimmed(s: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
+/// The two ends of a range ("" when no range); an empty end is HEAD. `three`: "A...B".
+const Range = struct { a: []const u8 = "", b: []const u8 = "", three: bool = false };
+
+/// Null: the range has no "..".
+fn split_range(range: []const u8) ?Range {
+    if (range.len == 0) return .{};
+    const i = std.mem.find(u8, range, "..") orelse return null;
+    var r: Range = .{ .a = range[0..i], .b = range[i + 2 ..] };
+    if (std.mem.startsWith(u8, r.b, ".")) {
+        r.b = r.b[1..];
+        r.three = true;
+    }
+    if (r.a.len == 0) r.a = "HEAD";
+    if (r.b.len == 0) r.b = "HEAD";
+    return r;
+}
+
+/// Why `state` refuses `o` before any git runs, in the order of its checks: the range form, a
+/// ref that looks like an option, more than one of base, rev and range. Null: git may run.
+pub fn refusal(arena: Allocator, o: StateOptions) Allocator.Error!?[]const u8 {
+    const range = split_range(o.range) orelse return try arena.print(
+        "range {f}: give A..B or A...B",
+        .{std.json.fmt(o.range, .{})},
+    );
+    for ([_][]const u8{ o.base, o.rev, range.a, range.b }) |r| {
+        if (r.len > 0 and !safe_ref(r)) {
+            return try arena.print("bad ref {f}", .{std.json.fmt(r, .{})});
+        }
+    }
+    const given = @as(u8, @intFromBool(o.base.len > 0)) + @intFromBool(o.rev.len > 0) +
+        @intFromBool(o.range.len > 0);
+    if (given > 1) return "give one of base, rev or range";
+    return null;
+}
+
 /// git{} and git_data{}: branch, HEAD, status, the recent log, the diff stat, `diff --check` and
 /// the hunks that hold given names, in one bounded report. Only git runs (no shell).
 pub fn state(
@@ -373,31 +408,11 @@ pub fn state(
     dir: []const u8,
     o: StateOptions,
 ) Allocator.Error!StateAnswer {
-    var range_a: []const u8 = "";
-    var range_b: []const u8 = "";
-    var three = false;
-    if (o.range.len > 0) {
-        const i = std.mem.find(u8, o.range, "..") orelse return .{ .refused = try arena.print(
-            "range {f}: give A..B or A...B",
-            .{std.json.fmt(o.range, .{})},
-        ) };
-        range_a = o.range[0..i];
-        range_b = o.range[i + 2 ..];
-        if (std.mem.startsWith(u8, range_b, ".")) {
-            range_b = range_b[1..];
-            three = true;
-        }
-        if (range_a.len == 0) range_a = "HEAD";
-        if (range_b.len == 0) range_b = "HEAD";
-    }
-    for ([_][]const u8{ o.base, o.rev, range_a, range_b }) |r| {
-        if (r.len > 0 and !safe_ref(r)) {
-            return .{ .refused = try arena.print("bad ref {f}", .{std.json.fmt(r, .{})}) };
-        }
-    }
-    const given = @as(u8, @intFromBool(o.base.len > 0)) + @intFromBool(o.rev.len > 0) +
-        @intFromBool(o.range.len > 0);
-    if (given > 1) return .{ .refused = "give one of base, rev or range" };
+    if (try refusal(arena, o)) |why| return .{ .refused = why };
+    const range = split_range(o.range).?;
+    const range_a = range.a;
+    const range_b = range.b;
+    const three = range.three;
     var nlog: i64 = std.math.clamp(if (o.log > 0) o.log else 5, 1, STATE_LOG_MAX);
     const context: i64 = std.math.clamp(if (o.context > 0) o.context else 3, 0, 20);
     var spec_list: std.ArrayList([]const u8) = .empty;
@@ -783,7 +798,7 @@ pub fn state(
         }
         try b.appendSlice(arena, "]}");
     }
-    try b.print(arena, "],\"more\":{},\"diff\":{{\"from\":{f}", .{ log_more, q(from, .{}) });
+    try b.print(arena, "],\"more\":{}}},\"diff\":{{\"from\":{f}", .{ log_more, q(from, .{}) });
     try b.print(arena, ",\"files\":{d},\"add\":{d},\"del\":{d},\"items\":[", .{
         stat.items.len, adds, dels,
     });

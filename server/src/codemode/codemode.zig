@@ -1582,6 +1582,8 @@ pub fn git_state(
             return .{ .refused = refused };
         }
     }
+    // As the reference's state: the arguments are refused before anything else is needed.
+    if (try git_report.refusal(ev.arena, o)) |why| return .{ .refused = why };
     const io = runner.options.io orelse return .{ .refused = "git: not available in this run" };
     const parent = if (runner.options.env) |*env| env else {
         return .{ .refused = "git: not available in this run" };
