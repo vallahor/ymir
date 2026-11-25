@@ -4,7 +4,6 @@
 //! fields when they run, so both refuse the same ones. Each native helper is a built-in of the
 //! evaluator, bound in `setup` as the tools and the file helpers are.
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const value = @import("../lua/value.zig");
@@ -1483,7 +1482,7 @@ const Call = struct {
         return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
     }
 
-    const ToolMode = enum { plain, structured, test_runner, git_query, stack_query };
+    const ToolMode = enum { plain, structured, test_runner, git_query };
 
     fn call_tool_with(c: Call, tool_name: []const u8, args: Value, mode: ToolMode) LuaFailure!Value {
         const ev = c.ev;
@@ -1506,7 +1505,6 @@ const Call = struct {
             .structured => try c.context.helper_bash(ev, f, &argv, .tool),
             .test_runner => try c.context.helper_bash(ev, f, &argv, .test_runner),
             .git_query => try c.context.helper_bash(ev, f, &argv, .git_query),
-            .stack_query => try c.context.helper_bash(ev, f, &argv, .stack_query),
         };
         return if (r.len > 0) r[0] else NIL;
     }
@@ -5648,9 +5646,6 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return lib.ret1(ev, text_result(ev, out));
 }
 
-/// The most parent steps stacks walks from a pid to this server.
-const STACKS_DEPTH_MAX = 64;
-
 /// The argument table of a helper that also takes one value: a string as {[string_key] = v}, a
 /// number as {[number_key] = v}, nil or false as {}; any other value as it is.
 fn wrapped(
@@ -5688,68 +5683,13 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         given = value.table_value(t);
     }
     const t = try c.named(given);
-    const pid_value = try c.required(t, "pid");
-    const pid: i64 = switch (pid_value.kind) {
-        .int => pid_value.u.i,
-        .float => if (std.math.isFinite(pid_value.u.f) and @floor(
-            pid_value.u.f,
-        ) == pid_value.u.f and @abs(pid_value.u.f) < 1 << 31) @intFromFloat(pid_value.u.f) else 0,
-        else => 0,
-    };
-    // A pid that is no process id is pid 0, as the stack tool reads it.
-    if (pid < 1) return c.fail("stacks: pid 0 is not a running process this agent started");
-    if (builtin.os.tag == .windows) return c.fail(
-        "stacks: not available on Windows in this server yet",
-    );
-    const own: i64 = std.c.getpid();
-    const ps_args = try new_table(ev);
-    try put_text(ev, ps_args, "command", "ps -eo pid=,ppid=,etime=,rss=,args=");
-    const ps = try c.call_tool_with("bash", value.table_value(ps_args), .stack_query);
-    const ps_output_value = either(try get_field(ev, ps, "output"), try get_field(ev, ps, "text"));
-    const ps_output = if (ps_output_value.kind == .nil) "" else try tostring(ev, ps_output_value);
-    if (!value.truthy(try get_field(ev, ps, "ok"))) return c.failf("stacks: {s}", .{ps_output});
-    var at_pid = pid;
-    var depth: usize = 0;
-    const owned = while (depth < STACKS_DEPTH_MAX) : (depth += 1) {
-        if (at_pid == own) break true;
-        if (at_pid <= 1) break false;
-        var it: LineIter = .{ .s = ps_output };
-        const parent = while (it.next()) |line| {
-            const row = proc_row(line) orelse continue;
-            if (row.pid == at_pid) break @as(i64, @intCast(row.ppid));
-        } else break false;
-        at_pid = parent;
-    } else false;
-    if (!owned) return c.failf(
-        "stacks: pid {d} is not a running process this agent started",
-        .{pid},
-    );
-    const command = try ev.arena.print(
-        "{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex " ++
-            "'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head " ++
-            "-n 400",
-        .{ pid, pid, pid, pid },
-    );
-    const bash_args = try new_table(ev);
-    try put_text(ev, bash_args, "command", command);
-    const r = try c.call_tool_with("bash", value.table_value(bash_args), .stack_query);
-    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
-    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
-    if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
-        return lib.ret1(
-            ev,
-            try value.str_copy(
-                &ev.o,
-                ev.arena,
-                try ev.arena.print(
-                    "stacks: no stack for pid {d} (no tool could read it: macOS sample; Linux " ++
-                        "eu-stack or gdb; Python py-spy)",
-                    .{pid},
-                ),
-            ),
-        );
-    }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, output));
+    const stack_args = try new_table(ev);
+    try put(ev, stack_args, "pid", try c.required(t, "pid"));
+    // The proc_stack tool reads the stack; its failure is the helper's.
+    const r = try c.call_tool("proc_stack", value.table_value(stack_args), true);
+    const text = try text_of(ev, try get_field(ev, r, "text"));
+    if (!value.truthy(try get_field(ev, r, "ok"))) return c.fail(text);
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
 }
 
 /// The git argument table with cwd= as dir= (when dir is not given) and show="REV" without

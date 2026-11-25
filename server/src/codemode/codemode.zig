@@ -2301,7 +2301,7 @@ fn begin_nested(
         .traced = traced,
         .helper_query = target == .builtin and target.builtin == .bash and
             switch (runner.bash_purpose) {
-                .git_query, .stack_query => true,
+                .git_query => true,
                 .tool, .test_runner => false,
             },
         .change = change,

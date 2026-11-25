@@ -40,6 +40,7 @@ const housekeeping = @import("../workers/housekeeping.zig");
 const worker_query = @import("../workers/query.zig");
 const agent_module = @import("agent.zig");
 const policy_check = @import("../policy/check.zig");
+const proc_stacks = @import("../platform/proc_stacks.zig");
 
 gpa: Allocator,
 io: std.Io,
@@ -288,8 +289,9 @@ fn lessons_call(
     return .{ .text = answer.text, .details_json = answer.details_json, .failed = answer.failed };
 }
 
-/// db_query, search_index and lesson_store: the call of the helper that serves the tool
-/// (db{} or query{}, search{}, lessons{} or lesson{}); its data as the result's JSON text.
+/// The data tools: the call of the helper that serves the tool (db{} or query{}, search{},
+/// lessons{} or lesson{}, stacks{}, worker_activity{}, brief_of{} or report{}); its data as
+/// the result's JSON text.
 fn native_data(
     context: *anyopaque,
     arena: Allocator,
@@ -301,6 +303,8 @@ fn native_data(
         .db_query => "db",
         .search_index => "search",
         .lesson_store => "lessons",
+        .proc_stack => "stacks",
+        .worker_look => "worker_look",
     };
     const not_json: catalog_module.Result = .{
         .text = try arena.print("{s}: the arguments are not JSON", .{label}),
@@ -345,6 +349,35 @@ fn native_data(
             const shaped = try std.json.Stringify.valueAlloc(arena, input, .{});
             break :result try helper_call(context, arena, helper, shaped, stop);
         },
+        .proc_stack => try coordination_of(context).proc_stack(arena, input),
+        .worker_look => result: {
+            const coordination = coordination_of(context);
+            const action = input.object.get("action") orelse std.json.Value{ .string = "" };
+            const word = if (action == .string) action.string else "";
+            const look = std.meta.stringToEnum(LookAction, word);
+            if (look) |known| switch (known) {
+                .report => break :result try coordination.done(arena, .report, args_json, stop),
+                .result => break :result try coordination.look_result(arena, input),
+                .activity, .brief => {},
+            };
+            // The fields as worker_look reads them: a string action and id, a number minutes.
+            if (action != .string) return not_json;
+            if (input.object.get("id")) |id| if (id != .string) return not_json;
+            if (input.object.get("minutes")) |minutes| switch (minutes) {
+                .integer, .float => {},
+                else => return not_json,
+            };
+            const helper: helpers_module.Helper = switch (look orelse return refused(
+                arena,
+                "worker_look: action {f} is activity or brief",
+                .{std.json.fmt(word, .{})},
+            )) {
+                .activity => .worker_activity,
+                .brief => .brief_of,
+                .report, .result => unreachable,
+            };
+            break :result try coordination.worker_look(arena, helper, args_json);
+        },
     };
     if (result.failed or result.details_json.len == 0) {
         return .{ .text = result.text, .failed = result.failed };
@@ -353,6 +386,63 @@ fn native_data(
 }
 
 const LessonAction = enum { find, get, write };
+const LookAction = enum { activity, brief, report, result };
+
+fn coordination_of(context: *anyopaque) *Coordination {
+    return @ptrCast(@alignCast(context));
+}
+
+/// proc_stack: the stack of a live process that descends from this one.
+fn proc_stack(
+    coordination: *Coordination,
+    arena: Allocator,
+    input: std.json.Value,
+) Allocator.Error!catalog_module.Result {
+    const given = input.object.get("pid") orelse std.json.Value.null;
+    const pid: i64 = switch (given) {
+        .integer => |number| number,
+        .float => |number| if (std.math.isFinite(number) and @abs(number) < 1 << 31)
+            @intFromFloat(@trunc(number))
+        else
+            0,
+        else => 0,
+    };
+    const process = std.math.cast(i32, pid) orelse 0;
+    const io = coordination.io;
+    if (!try proc_stacks.descends_from(arena, io, process, proc_stacks.own_pid())) {
+        return refused(arena, "stacks: pid {d} is not a running process this agent started", .{
+            pid,
+        });
+    }
+    const name = try proc_stacks.name_of(arena, io, process);
+    const text = try proc_stacks.stack_text(arena, io, process, name);
+    if (text.len == 0) return .{ .text = try arena.print(
+        "stacks: no stack for pid {d} (no tool could read it: macOS sample; Linux eu-stack " ++
+            "or gdb; Python py-spy)",
+        .{pid},
+    ) };
+    return .{ .text = text };
+}
+
+/// worker_look action=result: report{}'s table of the run's current attempt as
+/// {"result":...}; {} when the run filed none.
+fn look_result(
+    coordination: *Coordination,
+    arena: Allocator,
+    input: std.json.Value,
+) Allocator.Error!catalog_module.Result {
+    const given = input.object.get("id") orelse std.json.Value.null;
+    const id = if (given == .string) given.string else "";
+    if (id.len == 0) return .{ .text = "worker_look result: which worker (id)?", .failed = true };
+    const found = coordination.run_state(arena, id) catch |err| return failed(arena, "worker", err);
+    if (found.state == null) return refused(arena, "worker: no worker {s}", .{id});
+    const data = db_module.result_get(coordination.db, arena, &found.run.?) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .text = "worker: project.db cannot be opened", .failed = true },
+        } orelse return .{ .text = "{}" };
+    return .{ .text = try arena.print("{{\"result\":{s}}}", .{data}) };
+}
 
 const ClaimArgs = struct { paths: []const []const u8, priority: i64 = 0 };
 
@@ -3479,6 +3569,92 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
         const result = try codemode.run(gpa, arena, tools_catalog, case.source, options);
         try testing.expectEqualStrings(case.text, result.text);
     }
+}
+
+test "runner coordination: tools.worker_look and proc_stack give the reference text" {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_look", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var stop: std.atomic.Value(bool) = .init(false);
+    const options: codemode.Options = .{ .stop = &stop };
+    const not_started = "stacks: pid 1 is not a running process this agent started";
+    const cases = [_]struct { source: []const u8, text: []const u8 }{
+        .{
+            .source = "return tools.worker_look{action='activity'}",
+            .text = "{\"workers\":[],\"text\":\"No running or sleeping workers.\"}",
+        },
+        .{
+            .source = "return select(2, pcall(tools.worker_look, {action='nope'}))",
+            .text = "worker_look: action \"nope\" is activity or brief",
+        },
+        .{
+            .source = "return select(2, pcall(tools.worker_look, {action='brief'}))",
+            .text = "brief_of: which worker (id)?",
+        },
+        .{
+            .source = "return select(2, pcall(tools.worker_look, {action='activity', id=5}))",
+            .text = "worker_look: the arguments are not JSON",
+        },
+        .{
+            .source = "return select(2, pcall(tools.worker_look, {action='result'}))",
+            .text = "worker_look result: which worker (id)?",
+        },
+        .{
+            .source = "return select(2, pcall(tools.worker_look, {action='result', id='yw_no'}))",
+            .text = "worker: no worker yw_no",
+        },
+        .{
+            .source = "return select(2, pcall(tools.worker_look, {action='report'}))",
+            .text = "report{}: status \"\" is not one of \"pass\", \"issues\" or \"blocked\". " ++
+                "Form: " ++ REPORT_FORM,
+        },
+        .{
+            .source = "return select(2, pcall(tools.proc_stack, {pid=1}))",
+            .text = not_started,
+        },
+        .{
+            .source = "return select(2, pcall(tools.proc_stack, {}))",
+            .text = "stacks: pid 0 is not a running process this agent started",
+        },
+        // stacks{} reads the stack through the tool: the same text.
+        .{ .source = "return select(2, pcall(stacks, {pid=1}))", .text = not_started },
+    };
+    for (cases) |case| {
+        const result = try codemode.run(gpa, arena, tools_catalog, case.source, options);
+        testing.expectEqualStrings(case.text, result.text) catch |err| {
+            std.debug.print("{s}\n", .{case.source});
+            return err;
+        };
+    }
+    // A run that filed its result: action=result gives report{}'s table.
+    try db_module.run_put(coordination.db, gpa, &.{
+        .id = "yw_done",
+        .parent = "yw_look",
+        .state = .done,
+    }, "s_1", null);
+    try db_module.result_put(coordination.db, "yw_done", 5, "{\"status\":\"pass\"}");
+    const filed = try codemode.run(
+        gpa,
+        arena,
+        tools_catalog,
+        "return tools.worker_look{action='result', id='yw_done'}",
+        options,
+    );
+    try testing.expectEqualStrings("{\"result\":{\"status\":\"pass\"}}", filed.text);
 }
 
 test "runner coordination: a db miss names the tables or columns, in db{} and tools.db_query" {

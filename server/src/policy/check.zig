@@ -191,6 +191,9 @@ const ToolClass = enum {
     start,
     /// Starts a consultant.
     consult,
+    /// `worker_look`: its `report` action files the caller's result (the plan verb done); the
+    /// other actions read.
+    look,
 };
 
 /// The `action` words of the worker tool that make an action; the others read or wait.
@@ -201,6 +204,8 @@ const MsgVerb = enum { send, call, progress, forward };
 const PlanVerb = enum { create, step, entry, decide };
 /// The argument words that change a plan verb: a step `state` and an entry `kind`.
 const PlanWord = enum { done, review };
+/// The `action` words of worker_look that act; the others read.
+const LookVerb = enum { report };
 
 /// The plan verb of each other plan tool.
 const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
@@ -309,7 +314,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "worker_start",
         .start,
     },
-    .{ "consult", .consult },    .{ "approval", .free },
+    .{ "consult", .consult },    .{ "approval", .free },    .{ "proc_stack", .free },
+    .{ "worker_look", .look },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -464,6 +470,9 @@ fn coordination_actions(
         .plan_verb => {
             const target = PLAN_VERBS.get(call.tool).?;
             try out.append(arena, .{ .kind = .plan, .target = target });
+        },
+        .look => switch (std.meta.stringToEnum(LookVerb, verb orelse return) orelse return) {
+            .report => try out.append(arena, .{ .kind = .plan, .target = "done" }),
         },
         .free, .read, .write, .bash, .git => unreachable,
     }
@@ -679,7 +688,7 @@ pub fn actions_of(
             try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
             return .{ .actions = out.items };
         },
-        .msg, .plan, .plan_verb, .worker, .start, .consult => {
+        .msg, .plan, .plan_verb, .worker, .start, .consult, .look => {
             try coordination_actions(arena, policy, call, &document, known, &out);
             if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = .{
                 .rule = "arguments",
@@ -2542,6 +2551,9 @@ test "coordination actions: each tool and helper gives the actions of its effect
         .{ .tool = "git_state", .args = "{\"show\":\"HEAD:a\"}", .actions = "exec git show;" },
         .{ .tool = "git", .args = "{\"blame\":{\"path\":\"a\"}}", .actions = "exec git blame;" },
         .{ .tool = "git", .args = "{\"audit\":true}", .actions = "exec git status;" },
+        .{ .tool = "worker_look", .args = "{\"action\":\"report\"}", .actions = "plan done;" },
+        .{ .tool = "worker_look", .args = "{\"action\":\"activity\"}", .actions = "" },
+        .{ .tool = "proc_stack", .args = "{\"pid\":1}", .actions = "" },
     };
     for (cases) |case| {
         const got = try actions_text(arena, &policy, fixed.runs(), case.tool, case.args);

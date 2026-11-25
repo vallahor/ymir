@@ -266,7 +266,14 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
         const name = std.meta.stringToEnum(Coordinator.Name, tool.name) orelse
             return error.UnknownTool;
         const harness = switch (name) {
-            .consult, .ask_user, .db_query, .search_index, .lesson_store => false,
+            .consult,
+            .ask_user,
+            .db_query,
+            .search_index,
+            .lesson_store,
+            .proc_stack,
+            .worker_look,
+            => false,
             else => true,
         };
         try testing.expectEqual(harness, tool.strict);

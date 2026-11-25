@@ -97,6 +97,49 @@ pub fn deepest(
     return found;
 }
 
+/// This process's id; 0 where no process list exists, so no process descends from it.
+pub fn own_pid() i32 {
+    return switch (builtin.os.tag) {
+        .macos, .linux => std.c.getpid(),
+        else => 0,
+    };
+}
+
+/// Whether `pid` is a live descendant of `ancestor`: its child, grandchild, ...
+pub fn descends_from(
+    arena: std.mem.Allocator,
+    io: Io,
+    pid: i32,
+    ancestor: i32,
+) error{OutOfMemory}!bool {
+    if (pid <= 1 or pid == ancestor) return false;
+    const buffer = try arena.alloc(Entry, ENTRIES_MAX);
+    const entries = buffer[0..list(io, buffer)];
+    var at = pid;
+    for (0..DEPTH_MAX) |_| {
+        var parent: i32 = -1;
+        for (entries) |*entry| {
+            if (entry.pid == at) {
+                parent = entry.ppid;
+                break;
+            }
+        }
+        if (parent == ancestor) return true;
+        if (parent <= 1) return false;
+        at = parent;
+    }
+    return false;
+}
+
+/// The name of the live process `pid`, in `arena`; "" when it is gone.
+pub fn name_of(arena: std.mem.Allocator, io: Io, pid: i32) error{OutOfMemory}![]const u8 {
+    const buffer = try arena.alloc(Entry, ENTRIES_MAX);
+    for (buffer[0..list(io, buffer)]) |*entry| {
+        if (entry.pid == pid) return arena.dupe(u8, entry.name());
+    }
+    return "";
+}
+
 /// The live processes, at most `buffer.len`: their count.
 fn list(io: Io, buffer: []Entry) usize {
     return switch (builtin.os.tag) {

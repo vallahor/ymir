@@ -78,11 +78,14 @@ pub const Name = enum {
     db_query,
     search_index,
     lesson_store,
+    proc_stack,
+    worker_look,
 };
 
 /// The tools that give a helper's data as JSON text (db{} and query{}, search{}, lessons{}
-/// and lesson{}). The runner serves each with the code of its helper.
-pub const DataTool = enum { db_query, search_index, lesson_store };
+/// and lesson{}, stacks{}, worker_activity{}, brief_of{} and report{}). The runner serves
+/// each with the code of its helper.
+pub const DataTool = enum { db_query, search_index, lesson_store, proc_stack, worker_look };
 
 const START_FIELDS = [_][]const u8{
     "task",
@@ -422,7 +425,43 @@ pub const TOOLS = [_]Tool{
         .schema_json = DB_QUERY_SCHEMA,
         .effect = .read,
     },
+    .{
+        .name = "proc_stack",
+        .description = PROC_STACK_DESCRIPTION,
+        .schema_json = PROC_STACK_SCHEMA,
+        // It runs a stack tool on a live process: not a read, so the trace shows it.
+        .effect = .process,
+    },
+    .{
+        .name = "worker_look",
+        .description = WORKER_LOOK_DESCRIPTION,
+        .schema_json = WORKER_LOOK_SCHEMA,
+        .effect = .read,
+    },
 };
+
+const PROC_STACK_DESCRIPTION =
+    "Data side of the stacks{} helper: the stack of a running process this agent started," ++
+    " top frames per thread. Use stacks{pid=N}.";
+const PROC_STACK_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"pid\"],\"properties\":{\"pid\":{\"type\":\"inte" ++
+    "ger\"}}}";
+
+const WORKER_LOOK_DESCRIPTION =
+    "Data side of the worker_activity{}, brief_of{} and report{} helpers: a worker's prog" ++
+    "ress, its brief or its result as JSON. Use the helpers.";
+const WORKER_LOOK_SCHEMA =
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":" ++
+    "\"string\",\"enum\":[\"activity\",\"brief\",\"report\",\"result\"]},\"id\":{\"type\"" ++
+    ":\"string\",\"description\":\"run id or name; activity without id: each live worker " ++
+    "of yours\"},\"minutes\":{\"type\":\"number\",\"description\":\"activity: the window," ++
+    " default 20\"},\"status\":{\"type\":\"string\",\"enum\":[\"pass\",\"issues\",\"block" ++
+    "ed\"]},\"summary\":{\"type\":\"string\"},\"checks\":{\"type\":\"array\",\"items\":{" ++
+    "\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"exit\":{\"type\"" ++
+    ":\"integer\"}}}},\"issues\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"n" ++
+    "ot_checked\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"red_green\":{\"t" ++
+    "ype\":\"array\",\"description\":\"regression tests: \\\"pkg.test_name\\\"\"},\"red_g" ++
+    "reen_verify\":{\"type\":\"boolean\"}}}";
 
 const DB_QUERY_DESCRIPTION =
     "Data side of the db{} and transcript{} helpers: one read-only SELECT on a ymir datab" ++
@@ -670,6 +709,8 @@ pub fn call(
         .db_query,
         .search_index,
         .lesson_store,
+        .proc_stack,
+        .worker_look,
         => null,
     };
     if (form) |start_form| {
@@ -759,7 +800,12 @@ fn dispatch(
             ask(coordinator.control.context, arena, args_json, coordinator.stop orelse &NO_STOP)
         else
             .{ .text = "ask_user: not available in this server yet", .failed = true },
-        inline .db_query, .search_index, .lesson_store => |tool| data: {
+        inline .db_query,
+        .search_index,
+        .lesson_store,
+        .proc_stack,
+        .worker_look,
+        => |tool| data: {
             const data = coordinator.control.data_fn orelse break :data .{
                 .text = @tagName(tool) ++ ": not available in this server yet",
                 .failed = true,

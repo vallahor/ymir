@@ -396,11 +396,13 @@ const RULES = [_]Rule{
         .failed = true,
     },
     .{
-        .name = "bash",
-        .has = "py-spy dump",
-        .text = "Thread_0: main\n  frame 1",
-        .details = "{\"exit\":0}",
+        .name = "proc_stack",
+        .has = "\"pid\":202",
+        .text = "stacks: pid 202 is not a running process this agent started",
+        .details = "",
+        .failed = true,
     },
+    .{ .name = "proc_stack", .has = "", .text = "Thread_0: main\n  frame 1", .details = "" },
     .{
         .name = "bash",
         .has = "\"status_only\":true",
@@ -2799,27 +2801,23 @@ test "codemode helpers: is_field takes each named field and expect, nothing else
     try testing.expect(!helpers.is_field(.me, "id"));
 }
 
-const PS_CALL = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n";
+/// The catalog of a session with coordination: stacks{} reads the stack through proc_stack.
+const STACK_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "proc_stack", .description = "", .schema_json = "{}", .effect = .read },
+};
 
-test "codemode helpers: stacks takes a pid and refuses a process this server did not start" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    // In the fake snapshot the ancestry of sleep is 202 -> 101 -> 1. If the server
-    // collides with that chain, use PID 1, or an absent PID when the server is init.
-    const pid: u32 = switch (std.c.getpid()) {
-        1 => 2,
-        101, 202 => 1,
-        else => 202,
-    };
-    var message: [80]u8 = undefined;
-    const refused = try std.mem.print(&message, "stacks: pid {d} is not a running process " ++
-        "this agent started", .{pid});
-    inline for (.{ "{d}", "{{{d}}}", "{{pdi={d}}}" }) |argument| {
-        var code: [64]u8 = undefined;
-        const source = try std.mem.print(&code, "return select(2, pcall(stacks, " ++
-            argument ++ "))", .{pid});
-        try expect_cases(&.{.{ .source = source, .text = refused, .calls = PS_CALL }});
-    }
-    try expect_cases(&.{
+test "codemode helpers: stacks takes a pid and gives the proc_stack tool's text" {
+    const refused = "stacks: pid 202 is not a running process this agent started";
+    const call = "proc_stack {\"pid\":202}\n";
+    const cases = [_]Case{
+        .{ .source = "return select(2, pcall(stacks, 202))", .text = refused, .calls = call },
+        .{ .source = "return select(2, pcall(stacks, {202}))", .text = refused, .calls = call },
+        .{ .source = "return select(2, pcall(stacks, {pdi=202}))", .text = refused, .calls = call },
+        .{
+            .source = "return stacks{pid=303}",
+            .text = "Thread_0: main\n  frame 1",
+            .calls = "proc_stack {\"pid\":303}\n",
+        },
         .{
             .source = "return select(2, pcall(stacks, {}))",
             .text = "stacks: pid is required; fields: pid",
@@ -2835,60 +2833,26 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
             .text = "stacks{...}: give a table with fields pid",
             .calls = "",
         },
-        .{
-            .source = "return select(2, pcall(stacks, 0))",
-            .text = "stacks: pid 0 is not a running process this agent started",
-            .calls = "",
-        },
-    });
-}
-
-test "codemode helpers: stacks adds no shell rows to the model trace" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer owner.deinit();
-    const arena = owner.allocator();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    var workspace: @import("trace.zig").Workspace = .{ .io = testing.io, .root = root };
-    var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena };
-    const source = try arena.print(
-        "text(select(2, pcall(stacks, 4194304)))\ntext(stacks({d}))",
-        .{std.c.getpid()},
-    );
-    const result = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        source,
-        .{ .stop = &stop, .files = workspace.files() },
-    );
-    try testing.expectEqualStrings(
-        "stacks: pid 4194304 is not a running process this agent started\n" ++
-            "Thread_0: main\n  frame 1",
-        result.text,
-    );
-    try testing.expectEqual(3, fake.results.items.len);
-}
-
-test "codemode helpers: stacks of this server's own process reads the stack through bash" {
-    // stacks refuses on Windows before it reads a pid.
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    const pid = std.c.getpid();
-    const source = try testing.allocator.print("return stacks({d})", .{pid});
-    defer testing.allocator.free(source);
-    const calls = try testing.allocator.print(
-        "{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || " ++
-            "gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} " ++
-            "2>/dev/null; }} | head -n 400\"}}\n",
-        .{ PS_CALL, pid, pid, pid, pid },
-    );
-    defer testing.allocator.free(calls);
-    try expect_cases(
-        &.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }},
-    );
+    };
+    for (cases) |case| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fake: Fake = .{ .arena = arena, .tools = &STACK_TOOLS };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        testing.expectEqualStrings(case.text, result.text) catch |err| {
+            std.debug.print("{s}\n", .{case.source});
+            return err;
+        };
+        try testing.expectEqualStrings(case.calls.?, fake.calls.items);
+    }
 }
 
 /// No inherited Git directory, config, hooks, author, or user home.
