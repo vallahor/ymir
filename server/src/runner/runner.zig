@@ -1450,9 +1450,8 @@ fn publish(
         },
         else => |e| return e,
     };
-    try runner.out.writeAll(session.EVENT_PREFIX);
-    try runner.out.writeAll(runner.writer.params_json());
-    try runner.out.writeAll("}\n");
+    var parts = [_][]const u8{ session.EVENT_PREFIX, runner.writer.params_json(), "}\n" };
+    try runner.out.writeVecAll(&parts);
     return seq;
 }
 
