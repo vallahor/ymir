@@ -888,6 +888,69 @@ test "scout watch: each receiver captures and refreshes once" {
     }
 }
 
+test "scout watch: retry both notices after the second baseline allocation fails" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    var watches: tool.Watches = .{ .gpa = failing.allocator(), .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    var stop: std.atomic.Value(bool) = .init(false);
+    for (1..3) |depth| {
+        const args = try arena.print("{{\"watch\":true,\"depth\":{d}}}", .{depth});
+        try testing.expect(!(try fixture.scout.call(arena, args, false)).failed);
+    }
+    watches.folded();
+    failing.fail_index = failing.alloc_index + 1;
+    try testing.expectError(error.OutOfMemory, fixture.scout.refresh(arena, .none, &stop));
+    failing.fail_index = std.math.maxInt(usize);
+    const notices = try fixture.scout.refresh(arena, .none, &stop);
+    try testing.expectEqual(2, notices.len);
+    try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+}
+
+test "scout watch: stop waits for a staged notice and prevents another replay" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"watch\":true,\"depth\":1}";
+    try testing.expect(!(try fixture.scout.call(arena, args, false)).failed);
+    watches.folded();
+    var batch = try fixture.scout.stage(arena, .none, &stop);
+    var held = true;
+    defer if (held) batch.deinit();
+    try testing.expectEqual(1, batch.count);
+    try testing.expect(!watches.mutex.tryLock());
+    const key = try arena.dupe(u8, watches.items[0].key);
+    var started: std.Io.Event = .unset;
+    var future = try testing.io.concurrent(struct {
+        fn run(table: *tool.Watches, id: []const u8, event: *std.Io.Event) void {
+            event.set(testing.io);
+            table.stop(id);
+        }
+    }.run, .{ &watches, key, &started });
+    started.waitUncancelable(testing.io);
+    const notice = batch.changes[0].notice;
+    batch.commit(&batch.changes[0]);
+    batch.deinit();
+    held = false;
+    future.await(testing.io);
+    try testing.expect(std.mem.find(u8, notice, key) != null);
+    try testing.expectEqual(0, watches.count);
+    try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+}
+
 test "scout watch: bound the recipes and ignore navigation changes" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

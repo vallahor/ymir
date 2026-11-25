@@ -123,16 +123,55 @@ fn stable(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// The caller holds the lock through the baseline update; a concurrent stop cannot be lost.
-pub fn changed(w: *Watches, arena: Allocator, i: usize, text: []const u8) Allocator.Error!?[]const u8 {
-    const entry = &w.items[i];
+pub const Change = struct {
+    index: u8,
+    notice: []const u8,
+    saved: ?[]const u8,
+};
+
+/// Copy the new baseline without changing the live entry.
+/// The receiver holds the table lock from staging through publication.
+pub fn changed(
+    w: *Watches,
+    arena: Allocator,
+    i: usize,
+    text: []const u8,
+) Allocator.Error!?Change {
+    const entry = w.items[i];
     const body = clipped(text);
-    if (!entry.pending and std.mem.eql(u8, try stable(arena, entry.body), try stable(arena, body)))
-        return null;
-    const notice = try arena.print("[scout watch result]\nQuery: {s}\n{s}\n[/scout watch result]", .{ entry.key, body });
-    const saved = try w.gpa.dupe(u8, body);
-    w.gpa.free(entry.body);
-    entry.body = saved;
-    entry.pending = false;
-    return notice;
+    if (!entry.pending) {
+        const previous = try stable(arena, entry.body);
+        if (std.mem.eql(u8, previous, try stable(arena, body))) return null;
+    }
+    return .{
+        .index = @intCast(i),
+        .notice = try arena.print("[scout watch result]\nQuery: {s}\n{s}\n[/scout watch result]", .{
+            entry.key, body,
+        }),
+        .saved = try w.gpa.dupe(u8, body),
+    };
 }
+
+pub const Batch = struct {
+    table: ?*Watches,
+    changes: [COUNT_MAX]Change = undefined,
+    count: u8 = 0,
+
+    pub fn commit(batch: *Batch, change: *Change) void {
+        const w = batch.table.?;
+        const entry = &w.items[change.index];
+        w.gpa.free(entry.body);
+        entry.body = change.saved.?;
+        change.saved = null;
+        entry.pending = false;
+    }
+
+    pub fn deinit(batch: *Batch) void {
+        const w = batch.table orelse return;
+        for (batch.changes[0..batch.count]) |change| {
+            if (change.saved) |saved| w.gpa.free(saved);
+        }
+        w.mutex.unlock(w.io);
+        batch.* = undefined;
+    }
+};

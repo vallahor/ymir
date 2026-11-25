@@ -2142,11 +2142,35 @@ fn account(
 
 fn refresh_scout(native: *Native, arena: Allocator) TurnError!void {
     const scout = native.watch_scout orelse return;
-    for (try scout.refresh(arena, native.gate, &native.stop)) |notice| {
+    var batch = try scout.stage(arena, native.gate, &native.stop);
+    defer batch.deinit();
+    for (batch.changes[0..batch.count]) |*change| {
         try native.save(false);
-        try native.history.append_text(.user, notice);
-        try native.save(true);
-        try native.push_text(.notice, notice);
+        const index = native.history.items().len;
+        try native.history.append_text(.user, change.notice);
+        if (native.log.append_fn) |append| {
+            // Roll back the volatile insertion unless its single transcript row commits.
+            var stored = false;
+            defer if (!stored) {
+                native.history.messages.items.len = index;
+            };
+            const messages = native.history.items();
+            const at_ms = native.clock.wall_ms();
+            const rows = try transcript.rows_of(arena, messages[index], null, .{
+                .notice = true,
+                .apart = index > 0 and messages[index - 1].role == .user,
+            }, at_ms);
+            assert(rows.len == 1);
+            try native.message_rows.ensureUnusedCapacity(native.gpa, 1);
+            const row = append(native.log.context, at_ms, rows[0], 0) orelse return;
+            native.note_row(row);
+            native.message_rows.appendAssumeCapacity(row);
+            native.saved_messages = @intCast(index + 1);
+            native.saved_blocks = 1;
+            stored = true;
+        }
+        batch.commit(change);
+        try native.push_text(.notice, change.notice);
     }
 }
 

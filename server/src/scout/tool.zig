@@ -243,10 +243,26 @@ pub const Scout = struct {
         gate: @import("../runner/agent.zig").Gate,
         stop: *std.atomic.Value(bool),
     ) Allocator.Error![]const []const u8 {
-        const w = scout.watches orelse return &.{};
+        var batch = try scout.stage(arena, gate, stop);
+        defer batch.deinit();
+        const notices = try arena.alloc([]const u8, batch.count);
+        for (batch.changes[0..batch.count], notices) |*change, *out| {
+            out.* = change.notice;
+            batch.commit(change);
+        }
+        return notices;
+    }
+
+    pub fn stage(
+        scout: *Scout,
+        arena: Allocator,
+        gate: @import("../runner/agent.zig").Gate,
+        stop: *std.atomic.Value(bool),
+    ) Allocator.Error!Watches.Batch {
+        var batch: Watches.Batch = .{ .table = scout.watches };
+        const w = batch.table orelse return batch;
         w.mutex.lockUncancelable(w.io);
-        defer w.mutex.unlock(w.io);
-        var notices: std.ArrayList([]const u8) = .empty;
+        errdefer batch.deinit();
         for (w.items[0..w.count], 0..) |entry, index| {
             if (stop.load(.acquire)) break;
             switch (gate.check(.{ .id = "scout-watch", .name = "scout", .args = entry.args, .stop = stop })) {
@@ -256,9 +272,12 @@ pub const Scout = struct {
             const result = try scout.execute(arena, entry.args, false, false);
             if (result.failed or stop.load(.acquire)) continue;
             const body = try watch_body(arena, entry.json, result.text);
-            if (try w.changed(arena, index, body)) |notice| try notices.append(arena, notice);
+            if (try w.changed(arena, index, body)) |change| {
+                batch.changes[batch.count] = change;
+                batch.count += 1;
+            }
         }
-        return notices.items;
+        return batch;
     }
 
     fn retained_roots(
