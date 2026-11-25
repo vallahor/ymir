@@ -183,7 +183,7 @@ fn close_client(client: *Client, out: *std.Io.Writer) !Exit {
     );
 }
 
-test "one-shot session close: one fresh connection on dropped subscribe, cancel, late event and output failure" {
+test "one-shot session close: a new connection on a dropped link, cancel, late event, bad output" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -722,7 +722,7 @@ test "one-shot invocation trust: cold and warm print load instructions only with
     }
 }
 
-test "one-shot invocation trust: on a warm host only a session created with the matching key is trusted; the key never reads back, never writes and saves nothing" {
+test "one-shot invocation trust: only the matching new session is trusted; the key never leaks" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();

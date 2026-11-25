@@ -10711,7 +10711,7 @@ test "workspace trust: a worker denial names the worker's own tree" {
     try testing.expect((try session_trust(arena, io, &layout, &env, base, request)).answer.trusted);
 }
 
-test "workspace trust: a trusted worker's settings take the parent's accepted hosts and its prompt the tree's files" {
+test "workspace trust: a trusted worker takes the parent's accepted hosts and the tree's files" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const io = testing.io;

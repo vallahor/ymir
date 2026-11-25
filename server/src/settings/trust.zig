@@ -903,7 +903,8 @@ test "workspace trust: a private reference store grants only explicit user conse
     try testing.expectEqual(null, try reference_consent(arena, testing.io, fixture.base, root));
     try db.exec("UPDATE trusted_root SET how = 'user'");
     try testing.expect((try reference_consent(arena, testing.io, fixture.base, root)) != null);
-    try testing.expectEqual(null, try reference_consent(arena, testing.io, fixture.base, fixture.base));
+    const base = fixture.base;
+    try testing.expectEqual(null, try reference_consent(arena, testing.io, base, base));
     try db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
     try db.exec("DELETE FROM trusted_root");
     // Keep the writer open: the revocation exists only in the WAL. An immutable
@@ -1017,7 +1018,7 @@ fn folder_snapshot(arena: std.mem.Allocator, folder: []const u8) ![]const u8 {
     return out.items;
 }
 
-test "workspace trust: a read, a save and /ymir-trust refuse a store under a folder open to others" {
+test "workspace trust: a read, a save and /ymir-trust refuse a store under an open folder" {
     if (IS_WINDOWS) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
@@ -1318,7 +1319,7 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
     }
 }
 
-test "workspace trust flags: a suffix argv error exits 2 before the save and changes no store file" {
+test "workspace trust flags: a suffix argv error exits 2 before the save; no store file changes" {
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;
     if (exe.len == 0) return error.SkipZigTest;
@@ -1551,7 +1552,8 @@ test "workspace trust: a private state takes the HOME consent with its accepted 
     const own = try effective(arena, io, home_state, fixture.base, repo, .{});
     try testing.expectEqualStrings("a.example", own.hosts.?[0]);
     // Another tree has no consent in either store.
-    const other = try effective(arena, io, state, fixture.base, try fixture.path(arena, "other"), .{});
+    const other_tree = try fixture.path(arena, "other");
+    const other = try effective(arena, io, state, fixture.base, other_tree, .{});
     try testing.expect(!other.trusted);
 }
 

@@ -1513,7 +1513,7 @@ test "host: pre-session project settings and catalog before create" {
     try expect_setting(arena, unchanged, "thinking", "\"high\"", .session);
 }
 
-test "workspace trust: a host started with --trust reads the tree's shared settings before a session as its runner does" {
+test "workspace trust: a --trust host reads shared settings before a session as its runner does" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1675,7 +1675,7 @@ const GrantHost = struct {
     }
 };
 
-test "workspace trust: a granted session ends with the connection that created it, however it ends; a reopen is untrusted" {
+test "workspace trust: a granted session ends with its creating connection; a reopen is untrusted" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var storage: std.heap.ArenaAllocator = .init(testing.allocator);
     defer storage.deinit();
