@@ -563,6 +563,25 @@ test "scout query: ignore files leave paths out and draw on the source bound" {
     try testing.expect(small.result.packet.queries.items[0].partial);
 }
 
+test "scout catalog: advertise the query controls in the pinned schema" {
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    var empty: EmptyCatalog = .{};
+    var catalog = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
+    defer catalog.deinit();
+    const list = catalog.catalog().list();
+    const advertised = list[list.len - 1];
+    try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":" ++
+        "\"array\",\"items\":{\"type\":\"string\"}},\"queries\":{\"type\":\"array\",\"items\":{\"t" ++
+        "ype\":\"object\"}},\"view\":{\"enum\":[\"compact\",\"full\"]},\"investigation_id\":{\"" ++
+        "type\":\"string\"},\"run\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"expand" ++
+        "\":{\"type\":\"object\"},\"recall\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string" ++
+        "\"},\"symbol\":{\"type\":\"string\"},\"watch\":{\"type\":\"boolean\"}}}", advertised.schema_json);
+    try testing.expectEqual(11, advertised.fields.len);
+    for (advertised.fields) |field| try testing.expect(std.mem.find(u8, advertised.schema_json, field) != null);
+}
+
 test "scout query: explicit file roots apply ignores and missing roots are partial" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

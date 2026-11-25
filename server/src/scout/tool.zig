@@ -35,15 +35,19 @@ pub const DESCRIPTION =
 ;
 
 pub const SCHEMA =
-    \\{"type":"object","properties":{"path":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"maxItems":4},"queries":{"type":"array","maxItems":8,"items":{"type":"object"}},"view":{"type":"string","enum":["compact","full"]},"json":{"type":"boolean"},"recall":{"type":"string"},"investigation_id":{"type":"string"},"run":{"type":"array","items":{"type":"string"},"maxItems":8},"expand":{"type":"object"}}}
-;
+    "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":" ++
+    "\"array\",\"items\":{\"type\":\"string\"}},\"queries\":{\"type\":\"array\",\"items\":{\"t" ++
+    "ype\":\"object\"}},\"view\":{\"enum\":[\"compact\",\"full\"]},\"investigation_id\":{\"" ++
+    "type\":\"string\"},\"run\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"expand" ++
+    "\":{\"type\":\"object\"},\"recall\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string" ++
+    "\"},\"symbol\":{\"type\":\"string\"},\"watch\":{\"type\":\"boolean\"}}}";
 
 pub const TOOL: Tool = .{
     .name = NAME,
     .description = DESCRIPTION,
     .schema_json = SCHEMA,
     .effect = .read,
-    .fields = &.{ "path", "paths", "queries", "view", "json", "watch", "recall", "run", "investigation_id", "expand" },
+    .fields = &.{ "path", "paths", "queries", "view", "investigation_id", "run", "expand", "recall", "pattern", "symbol", "watch" },
 };
 
 /// The bytes a recall adds before the stored text at most: a stored text leaves this room.
