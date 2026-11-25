@@ -53,6 +53,7 @@ const Clock = @import("../clock.zig").Clock;
 const Descriptor = descriptor_mod.Descriptor;
 const Request = types.Request;
 const Event = types.Event;
+const idle_connections_max = 16;
 
 /// The most requests of one call: the first and the retries of its series.
 pub const ATTEMPTS_MAX: u32 = recover.RETRY_MAX + 1;
@@ -1331,6 +1332,8 @@ fn connect_with(
             return connected(client, abort, connection, false);
         }
     }
+    // Set the bound before opening a socket. Reuse needs only the lookup lock.
+    try client.connection_pool.resize(io, idle_connections_max);
     if (target.by_name) {
         const lookup_start = std.Io.Timestamp.now(io, .awake);
         const resolved = try lookups.resolve(io, detached, target.host(), target.port, abort, mode);
@@ -1798,6 +1801,7 @@ test "transport: calls to a host whose lookup stalls share one lookup and start 
         try testing.expectEqual(@as(ConnectFailure, error.UnknownHostName), result.failed);
     }
     try detached.await(io);
+    try testing.expectEqual(16, client.connection_pool.free_size);
     try testing.expectEqual(@as(u32, 1), stall.calls.load(.acquire));
     lookups.mutex.lockUncancelable(io);
     defer lookups.mutex.unlock(io);
