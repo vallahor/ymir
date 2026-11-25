@@ -537,6 +537,7 @@ const STORE_BYTES_MAX: usize = 4 << 20;
 
 /// Stores JSON outside the Lua heap. Concurrent streamed calls share the session's store.
 pub const SessionStore = struct {
+    parsers: Parser.Pool = .{},
     mutex: std.Io.Mutex = .init,
     values: std.StringHashMapUnmanaged([]const u8) = .empty,
 
@@ -546,6 +547,7 @@ pub const SessionStore = struct {
             gpa.free(entry.key_ptr.*);
             gpa.free(entry.value_ptr.*);
         }
+        store.parsers.deinit(gpa);
         store.values.deinit(gpa);
         store.* = undefined;
     }
@@ -616,8 +618,21 @@ pub fn run(
     const parse_gpa = if (kept) |k| k.memory.allocator() else gpa;
     const source = try keep_text(kept, try repair.escapes(arena, script));
     var parser: Parser = undefined;
-    parser.init(parse_gpa);
-    defer if (kept == null) parser.deinit();
+    // A kept tree must outlive this call. Only borrow a session arena for unrelated runs.
+    const shared = if (kept == null and options.store_allocator != null and options.io != null)
+        options.session_store
+    else
+        null;
+    if (shared) |store| {
+        store.mutex.lockUncancelable(options.io.?);
+        defer store.mutex.unlock(options.io.?);
+        store.parsers.take(options.store_allocator.?, &parser);
+    } else parser.init(parse_gpa);
+    defer if (shared) |store| {
+        store.mutex.lockUncancelable(options.io.?);
+        defer store.mutex.unlock(options.io.?);
+        store.parsers.give(&parser);
+    } else if (kept == null) parser.deinit();
     if (try parser.parse(source, .{})) return run_parsed(
         gpa,
         arena,
