@@ -2384,6 +2384,12 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     const root = fixture.root;
+    // This search tests the rg exclusion; a builtin positive glob can enter .ymir/local.
+    try fixture.harness.search.configure(.{
+        .order = .rg,
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (fixture.harness.search.rg == null) return error.SkipZigTest;
     try put_file(root, ".ymir/local/.gitignore", "*\n");
     try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
     try put_file(root, "src/a.odin", "package a\n");
