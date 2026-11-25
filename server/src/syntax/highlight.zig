@@ -133,6 +133,69 @@ const Compiled = struct {
     programs: []const ?pike.Program,
 };
 
+/// The source and spans are owned by the cache. Entries use offsets, not borrowed slices.
+const SpanCache = struct {
+    const QueryId = enum(u32) { _ };
+    const ENTRIES_MAX = 32;
+    const SOURCE_BYTES_MAX = 256 << 10;
+    const SPAN_BYTES_MAX = 512 << 10;
+    const Entry = struct {
+        hash: u64,
+        query: QueryId,
+        source_start: u32,
+        source_len: u32,
+        span_start: u32,
+        span_len: u32,
+        span_limit: u32,
+    };
+
+    entries: [ENTRIES_MAX]Entry = undefined,
+    count: u32 = 0,
+    source: std.ArrayList(u8) = .empty,
+    spans: std.ArrayList(Span) = .empty,
+
+    fn deinit(cache: *SpanCache, gpa: Allocator) void {
+        cache.source.deinit(gpa);
+        cache.spans.deinit(gpa);
+        cache.* = undefined;
+    }
+
+    fn insert(
+        cache: *SpanCache,
+        gpa: Allocator,
+        key: Entry,
+        source: []const u8,
+        found: []const Span,
+    ) Allocator.Error!void {
+        if (found.len == 0 or found.len > SPAN_BYTES_MAX / @sizeOf(Span)) return;
+        if (source.len > SOURCE_BYTES_MAX) return;
+        if (cache.count == ENTRIES_MAX or cache.source.items.len + source.len > SOURCE_BYTES_MAX or
+            (cache.spans.items.len + found.len) * @sizeOf(Span) > SPAN_BYTES_MAX)
+        {
+            cache.count = 0;
+            cache.source.clearRetainingCapacity();
+            cache.spans.clearRetainingCapacity();
+        }
+        const bytes = cache.source.items.len + source.len;
+        const spans = cache.spans.items.len + found.len;
+        const byte_cap = @max(bytes, cache.source.capacity * 2);
+        const span_cap = @max(spans, cache.spans.capacity * 2);
+        if (bytes > cache.source.capacity)
+            try cache.source.ensureTotalCapacityPrecise(gpa, @min(byte_cap, SOURCE_BYTES_MAX));
+        if (spans > cache.spans.capacity)
+            try cache.spans.ensureTotalCapacityPrecise(gpa, @min(span_cap, SPAN_BYTES_MAX /
+                @sizeOf(Span)));
+        var entry = key;
+        entry.source_start = @intCast(cache.source.items.len);
+        entry.span_start = @intCast(cache.spans.items.len);
+        entry.span_len = @intCast(found.len);
+        cache.entries[cache.count] = entry;
+        cache.count += 1;
+        cache.source.appendSliceAssumeCapacity(source);
+        cache.spans.appendSliceAssumeCapacity(found);
+    }
+};
+
 /// The highlighter: one compiled highlight query per grammar. Its queries and programs live in
 /// its arena; `deinit` frees them.
 pub const Highlighter = struct {
@@ -143,6 +206,7 @@ pub const Highlighter = struct {
     mutex: Io.Mutex = .init,
     compiled: [QUERIES_MAX]Compiled = undefined,
     compiled_count: u32 = 0,
+    cache: SpanCache = .{},
 
     pub fn init(gpa: Allocator, io: Io, store: ?*Store) Highlighter {
         return .{ .io = io, .arena = .init(gpa), .store = store };
@@ -152,6 +216,7 @@ pub const Highlighter = struct {
         for (highlighter.compiled[0..highlighter.compiled_count]) |compiled| {
             if (compiled.query) |query| ts.ts_query_delete(query);
         }
+        highlighter.cache.deinit(highlighter.arena.child_allocator);
         highlighter.arena.deinit();
         highlighter.* = undefined;
     }
@@ -197,20 +262,22 @@ pub const Highlighter = struct {
 
     /// The compiled highlight query of a grammar; null: it has none, it does not compile, or
     /// the cache is full.
-    fn query_of(highlighter: *Highlighter, grammar: Grammar) Allocator.Error!?*const Compiled {
+    fn query_of(highlighter: *Highlighter, grammar: Grammar) Allocator.Error!?SpanCache.QueryId {
         const highlights = grammar.highlights;
         if (highlights.len == 0 or highlights.len > std.math.maxInt(u32)) return null;
         highlighter.mutex.lockUncancelable(highlighter.io);
         defer highlighter.mutex.unlock(highlighter.io);
-        for (highlighter.compiled[0..highlighter.compiled_count]) |*compiled| {
+        for (highlighter.compiled[0..highlighter.compiled_count], 0..) |*compiled, index| {
             if (compiled.language != grammar.language) continue;
             const same = compiled.highlights.ptr == highlights.ptr and
                 compiled.highlights.len == highlights.len;
             if (!same) continue;
-            return if (compiled.query != null) compiled else null;
+            if (compiled.query == null) return null;
+            return @as(SpanCache.QueryId, @fromBackingInt(@intCast(index)));
         }
         if (highlighter.compiled_count == QUERIES_MAX) return null;
-        const compiled = &highlighter.compiled[highlighter.compiled_count];
+        const query_index = highlighter.compiled_count;
+        const compiled = &highlighter.compiled[query_index];
         compiled.* = .{
             .language = grammar.language,
             .highlights = grammar.highlights,
@@ -264,7 +331,7 @@ pub const Highlighter = struct {
             .predicates = predicates,
             .programs = programs,
         };
-        return compiled;
+        return @as(SpanCache.QueryId, @fromBackingInt(query_index));
     }
 
     /// The spans of `source` with `grammar`, sorted by start, none overlapping. Only a prefix
@@ -277,7 +344,8 @@ pub const Highlighter = struct {
         source: []const u8,
         budget: *Budget,
     ) Allocator.Error![]const Span {
-        const compiled = (try highlighter.query_of(grammar)) orelse return &.{};
+        const id = (try highlighter.query_of(grammar)) orelse return &.{};
+        const compiled = &highlighter.compiled[@backingInt(id)];
         const read = prefix_of(source, budget.bytes);
         if (read.len == 0) return &.{};
         budget.bytes -= @intCast(read.len);
@@ -322,6 +390,49 @@ pub const Highlighter = struct {
         return paint(arena, captures.items, @intCast(read.len), budget);
     }
 
+    /// Copies a hit before releasing the lock: a later insertion can evict it.
+    pub fn cached_spans(
+        highlighter: *Highlighter,
+        arena: Allocator,
+        grammar: Grammar,
+        source: []const u8,
+        budget: *Budget,
+    ) Allocator.Error![]const Span {
+        const id = (try highlighter.query_of(grammar)) orelse return &.{};
+        const read = prefix_of(source, budget.bytes);
+        if (read.len == 0) return &.{};
+        const key: SpanCache.Entry = .{
+            .hash = std.hash.Wyhash.hash(0, read),
+            .query = id,
+            .source_len = @intCast(read.len),
+            .source_start = 0,
+            .span_start = 0,
+            .span_len = 0,
+            .span_limit = budget.spans,
+        };
+        const cache = &highlighter.cache;
+        {
+            highlighter.mutex.lockUncancelable(highlighter.io);
+            defer highlighter.mutex.unlock(highlighter.io);
+            for (cache.entries[0..cache.count]) |entry| {
+                if (entry.query != key.query or entry.hash != key.hash or
+                    entry.span_limit != budget.spans or entry.source_len != read.len) continue;
+                const stored = cache.source.items[entry.source_start..][0..entry.source_len];
+                if (!std.mem.eql(u8, read, stored)) continue;
+                const cached = cache.spans.items[entry.span_start..][0..entry.span_len];
+                const found = try arena.dupe(Span, cached);
+                budget.bytes -= entry.source_len;
+                budget.spans -= entry.span_len;
+                return found;
+            }
+        }
+        const found = try highlighter.spans(arena, grammar, source, budget);
+        highlighter.mutex.lockUncancelable(highlighter.io);
+        defer highlighter.mutex.unlock(highlighter.io);
+        try cache.insert(highlighter.arena.child_allocator, key, read, found);
+        return found;
+    }
+
     /// The spans of `pieces` of `text`, read as one text with a line end between two pieces;
     /// each span is in `text`'s bytes and none crosses a piece's end.
     pub fn piece_spans(
@@ -341,7 +452,7 @@ pub const Highlighter = struct {
             try joined.appendSlice(arena, text[piece.start..][0..piece.len]);
             try joined.append(arena, '\n');
         }
-        const found = try highlighter.spans(arena, grammar, joined.items, budget);
+        const found = try highlighter.cached_spans(arena, grammar, joined.items, budget);
         var out: std.ArrayList(Span) = .empty;
         var at: usize = 0;
         for (found) |span| {
@@ -721,7 +832,7 @@ pub fn tool_highlights(
     if (std.meta.stringToEnum(HighlightTool, item.tool)) |tool| switch (tool) {
         .codemode => if (string_of(args, "code")) |code| {
             if (highlighter.grammar_of_language(SCRIPT_LANGUAGE)) |grammar| {
-                const found = try highlighter.spans(arena, grammar, code, &budget);
+                const found = try highlighter.cached_spans(arena, grammar, code, &budget);
                 try add_highlight(arena, &out, .@"args.code", 0, found);
             }
         },

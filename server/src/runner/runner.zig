@@ -1462,9 +1462,8 @@ fn publish(
         },
         else => |e| return e,
     };
-    try runner.out.writeAll(session.EVENT_PREFIX);
-    try runner.out.writeAll(runner.writer.params_json());
-    try runner.out.writeAll("}\n");
+    var parts = [_][]const u8{ session.EVENT_PREFIX, runner.writer.params_json(), "}\n" };
+    try runner.out.writeVecAll(&parts);
     return seq;
 }
 
@@ -1770,7 +1769,8 @@ fn publish_tool_item(
             .@"x-ymir/highlight" = highlights,
         },
     };
-    _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, item);
+    const source = session.Writer.ItemSource.event_data;
+    _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, source);
 }
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {

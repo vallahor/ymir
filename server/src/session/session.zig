@@ -87,6 +87,7 @@ pub const Writer = struct {
     gpa: std.mem.Allocator,
     db: Db,
     writer_lock: lock.WriterLock,
+    statements: std.EnumArray(AppendStatement, ?sqlite.Statement) = .initFill(null),
     /// The last stored seq: the next durable event gets `last_seq + 1`.
     last_seq: i64,
     /// `meta.created` (unix ms) and `meta.title` (owned).
@@ -95,6 +96,26 @@ pub const Writer = struct {
     /// The params object of the last appended event (see `params_json`).
     params: std.Io.Writer.Allocating,
     scratch: std.Io.Writer.Allocating,
+
+    /// Store the data object of this event as its item row.
+    pub const ItemSource = enum { event_data };
+
+    const AppendStatement = enum { top, event, item };
+
+    fn prepare(
+        writer: *Writer,
+        which: AppendStatement,
+        sql: [:0]const u8,
+    ) sqlite.Error!sqlite.Statement {
+        const slot = writer.statements.getPtr(which);
+        if (slot.* == null) slot.* = try writer.db.prepare(sql);
+        return slot.*.?;
+    }
+
+    fn release(statement: sqlite.Statement) void {
+        statement.reset();
+        statement.clear_bindings();
+    }
 
     /// Opens the session at `path` for writing: makes its folder, takes the writer lock
     /// (no wait: `error.Busy`), opens or creates the file, writes the meta row of a new
@@ -160,6 +181,9 @@ pub const Writer = struct {
 
     /// Writes the last appends, releases the writer lock and frees everything.
     pub fn close(writer: *Writer) void {
+        for (&writer.statements.values) |*slot| {
+            if (slot.*) |*statement| statement.finalize();
+        }
         writer.db.close();
         writer.writer_lock.release();
         writer.gpa.free(writer.title);
@@ -185,20 +209,41 @@ pub const Writer = struct {
         writer.db.begin_immediate() catch return error.Store;
         errdefer writer.db.rollback();
         // Another writer cannot hold the lock, but a seq past `last_seq` (a file changed
-        // while no runner held it) must not break the insert.
-        const top = seq_max(writer.db) catch return error.Store;
-        const seq = @max(writer.last_seq, top) + 1;
-        event.seq = seq;
-        writer.params.clearRetainingCapacity();
-        try codec.encode(&writer.params.writer, event);
-        writer.insert_event(seq, at_ms, .{
-            .type = event.type,
-            .turn = event.turn,
-            .item = event.item,
-            .author = event.author,
-        }) catch return error.Store;
-        if (@TypeOf(item) != @TypeOf(null)) {
+        // while no runner held it) must not break the insert: after a failed insert the
+        // table's last seq is read, and the insert goes on after it once.
+        var seq = writer.last_seq + 1;
+        for (0..2) |attempt| {
+            event.seq = seq;
+            writer.params.clearRetainingCapacity();
             writer.scratch.clearRetainingCapacity();
+            if (@TypeOf(item) == ItemSource) {
+                try codec.encode(&writer.scratch.writer, event.data);
+                const envelope: protocol.Event = .{
+                    .seq = event.seq,
+                    .session = event.session,
+                    .turn = event.turn,
+                    .item = event.item,
+                    .type = event.type,
+                    .author = event.author,
+                    .at = event.at,
+                    .data = .{ .json = writer.scratch.written() },
+                };
+                try codec.encode(&writer.params.writer, envelope);
+            } else try codec.encode(&writer.params.writer, event);
+            const fields: EventFields = .{
+                .type = event.type,
+                .turn = event.turn,
+                .item = event.item,
+                .author = event.author,
+            };
+            if (writer.insert_event(seq, at_ms, fields)) |_| break else |_| {}
+            const top = writer.seq_top() catch return error.Store;
+            if (attempt > 0 or top < seq) return error.Store;
+            seq = top + 1;
+        } else unreachable;
+        if (@TypeOf(item) == ItemSource) {
+            writer.insert_item(seq, event.data.id, event.data.kind) catch return error.Store;
+        } else if (@TypeOf(item) != @TypeOf(null)) {
             codec.encode(&writer.scratch.writer, item) catch return error.Store;
             writer.insert_item(seq, item.id, item.kind) catch return error.Store;
         }
@@ -215,29 +260,41 @@ pub const Writer = struct {
     };
 
     fn insert_event(writer: *Writer, seq: i64, at_ms: i64, event: EventFields) !void {
-        writer.scratch.clearRetainingCapacity();
+        // Keep any item bytes below the temporary author object.
+        const start = writer.scratch.written().len;
+        defer writer.scratch.writer.end = start;
         if (event.author) |author| try codec.encode(&writer.scratch.writer, author);
-        var statement = try writer.db.prepare("INSERT INTO event (seq, type, turn, item, " ++
+        const statement = try writer.prepare(.event, "INSERT INTO event (seq, type, turn, item, " ++
             "author, at, data) VALUES (?, ?, ?, ?, ?, ?, ?)");
-        defer statement.finalize();
+        defer release(statement);
         try statement.bind_int(1, seq);
         try statement.bind_text(2, @tagName(event.type));
         try statement.bind_text(3, event.turn orelse "");
         try statement.bind_text(4, event.item orelse "");
-        try statement.bind_text(5, writer.scratch.written());
+        try statement.bind_text(5, writer.scratch.written()[start..]);
         try statement.bind_int(6, at_ms);
         try statement.bind_text(7, writer.params.written());
         _ = try statement.step();
     }
 
+    /// The table's last seq (0: no event), with the reused statement.
+    fn seq_top(writer: *Writer) sqlite.Error!i64 {
+        const query = try writer.prepare(.top, "SELECT COALESCE(MAX(seq), 0) FROM event");
+        defer release(query);
+        const has_row = try query.step();
+        assert(has_row);
+        return query.column_int(0);
+    }
+
     fn insert_item(writer: *Writer, seq: i64, id: []const u8, kind: protocol.ItemKind) !void {
-        var statement = try writer.db.prepare(
+        const statement = try writer.prepare(
+            .item,
             // A tool result updates its call in place, even when later calls ended first.
             "INSERT INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?) ON CONFLICT(id) " ++
                 "DO UPDATE SET kind=excluded.kind, data=excluded.data, " ++
                 "seq=CASE WHEN excluded.kind='tool_call' THEN item.seq ELSE excluded.seq END",
         );
-        defer statement.finalize();
+        defer release(statement);
         try statement.bind_text(1, id);
         try statement.bind_int(2, seq);
         try statement.bind_text(3, @tagName(kind));
