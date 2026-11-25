@@ -1094,6 +1094,7 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
 }
 
 pub const WorkerStartOptions = struct {
+    skills: std.json.Value = .null,
     strategy: run_module.Strategy = .one_for_all,
     restart: run_module.Restart = .transient,
     priority: i32 = 0,
@@ -1170,6 +1171,37 @@ fn start(coordinator: *Coordinator, arena: Allocator, args: StartArgs) CallError
     return coordinator.start_with_options(arena, args, null);
 }
 
+fn blank_task(task: []const u8) bool {
+    const view = std.unicode.Utf8View.init(task) catch return false;
+    var iter = view.iterator();
+    while (iter.nextCodepoint()) |rune| switch (rune) {
+        0x09...0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a => {},
+        0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// A skills field names only skills the user selected. The new worker inherits every selected
+/// skill, dormant (`SkillSession.inherited`), so the named ones reach it with the others.
+pub fn skill_names_problem(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    skills: std.json.Value,
+) Allocator.Error!?[]const u8 {
+    const shape = "skills must be an array of skill names";
+    if (skills != .array) return shape;
+    if (skills.array.items.len > planner.STEP_SKILLS_MAX) {
+        return try arena.print("skills: at most {d} names", .{planner.STEP_SKILLS_MAX});
+    }
+    for (skills.array.items) |item| {
+        if (item != .string) return shape;
+        const problem = try coordinator.skill_name_problem(arena, item.string);
+        if (problem) |text| return text;
+    }
+    return null;
+}
+
 fn start_with_options(
     coordinator: *Coordinator,
     arena: Allocator,
@@ -1189,18 +1221,24 @@ fn start_with_options(
         "worker start: a consultant starts and commands no workers",
         .{},
     );
+    if (options != null and coordinator.caller.role == .oracle) return coordinator.refuse(
+        arena,
+        "worker start: an oracle only answers the workers' calls; the main session starts workers",
+        .{},
+    );
     try coordinator.may_start(arena);
-    if (std.mem.trim(
-        u8,
-        args.task,
-        " \t\r\n",
-    ).len == 0) return coordinator.refuse(arena, "worker start: the task is empty", .{});
+    if (blank_task(args.task))
+        return coordinator.refuse(arena, "worker start: the task is empty", .{});
     if (options == null and args.step == 0 and std.mem.trim(u8, args.name, " \t\r\n").len == 0)
         return coordinator.refuse(
             arena,
             "start{{}} without a step needs a name: start{{task=..., name=\"...\"}}",
             .{},
         );
+    if (options != null) if (args.scout) |given| {
+        if (given != .array or given.array.items.len == 0 or given.array.items.len > 4)
+            return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
+    };
     const scout = try start_scout.prepare(arena, coordinator.scout, args.scout, args.scout_skip);
     if (scout.failed) return coordinator.refuse(arena, "worker: {s}", .{scout.text});
     var name = args.name;
@@ -1208,8 +1246,6 @@ fn start_with_options(
         const message = try coordinator.check_start_step(arena, args.step, &name);
         if (message) |why| return coordinator.refuse(arena, "worker: not started: {s}", .{why});
     }
-    const check_base = args.worktree orelse (args.of.len == 0);
-    const base = if (check_base) try coordinator.worktree_base(arena) else null;
     // The start's own policy: an object, or a string that holds one; any other value is none.
     const policy_text = if (args.policy) |value| switch (value) {
         .object => try std.json.Stringify.valueAlloc(arena, value, .{}),
@@ -1226,6 +1262,12 @@ fn start_with_options(
                 .{chain_diagnostics.why},
             ),
         };
+    if (options) |extra| if (extra.skills != .null) {
+        if (try coordinator.skill_names_problem(arena, extra.skills)) |why|
+            return coordinator.refuse(arena, "worker start: {s}", .{why});
+    };
+    const check_base = args.worktree orelse (args.of.len == 0);
+    const base = if (check_base) try coordinator.worktree_base(arena) else null;
     var buffer: [19]u8 = undefined;
     const id = coordinator.new_id(&buffer);
     const route = coordinator.workers_thinking.load(.acquire);

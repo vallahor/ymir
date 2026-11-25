@@ -1322,11 +1322,6 @@ fn worker_start(
             return .{ .text = Coordinator.EFFORT_ERROR, .failed = true };
         }
     }
-    if (object.get("scout")) |scout| {
-        if (scout != .array or scout.array.items.len == 0 or scout.array.items.len > 4) {
-            return .{ .text = "worker: scout must contain 1..4 selected slices", .failed = true };
-        }
-    }
     if (object.get("metadata")) |metadata| {
         if (metadata != .object) {
             return .{ .text = "worker: bad worker metadata or JSON", .failed = true };
@@ -1352,6 +1347,7 @@ fn worker_start(
     } else 0;
     const priority = if (object.get("priority")) |field| field.integer else 0;
     const options: Coordinator.WorkerStartOptions = .{
+        .skills = object.get("skills") orelse .null,
         .strategy = if (object.get("strategy")) |field|
             std.meta.stringToEnum(run_module.Strategy, field.string) orelse .one_for_all
         else
@@ -1368,15 +1364,6 @@ fn worker_start(
     if (plan_id != 0 or object.contains("step")) {
         coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
     }
-    const task = if (object.get("task")) |field| field.string else "";
-    // Leave an empty task to the start receiver, which checks the caller before the task.
-    const has_task = std.mem.trim(u8, task, " \t\r\n").len > 0;
-    if (object.get("skills")) |skills| if (has_task and skills != .null) {
-        if (try skill_names_problem(coordination, arena, skills)) |problem| return .{
-            .text = try arena.print("worker start: {s}", .{problem}),
-            .failed = true,
-        };
-    };
     var forwarded: std.json.ObjectMap = .empty;
     for ([_][]const u8{
         "task",     "name",  "step",  "of",         "model",   "effort",
@@ -1385,28 +1372,9 @@ fn worker_start(
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
+    if (!forwarded.contains("task")) try forwarded.put(arena, "task", .{ .string = "" });
     const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});
     return coordination.coordinator.worker_start(arena, payload, options);
-}
-
-/// A skills field names only skills the user selected. The new worker inherits every selected
-/// skill, dormant (`SkillSession.inherited`), so the named ones reach it with the others.
-fn skill_names_problem(
-    coordination: *Coordination,
-    arena: Allocator,
-    skills: std.json.Value,
-) Allocator.Error!?[]const u8 {
-    const shape = "skills must be an array of skill names";
-    if (skills != .array) return shape;
-    if (skills.array.items.len > planner.STEP_SKILLS_MAX) {
-        return try arena.print("skills: at most {d} names", .{planner.STEP_SKILLS_MAX});
-    }
-    for (skills.array.items) |item| {
-        if (item != .string) return shape;
-        const problem = try coordination.coordinator.skill_name_problem(arena, item.string);
-        if (problem) |text| return text;
-    }
-    return null;
 }
 
 /// The names of a skills field that `skill_names_problem` took; the plan tool trims them.
@@ -1426,7 +1394,8 @@ fn step_skills(
 ) Allocator.Error!?union(enum) { names: []const []const u8, refused: catalog_module.Result } {
     const given = skills orelse return null;
     if (given == .null) return null;
-    if (try skill_names_problem(coordination, arena, given)) |problem| return .{ .refused = .{
+    const invalid = try coordination.coordinator.skill_names_problem(arena, given);
+    if (invalid) |problem| return .{ .refused = .{
         .text = try arena.print("plan: {s}", .{problem}),
         .failed = true,
     } };
@@ -4178,6 +4147,34 @@ fn expect_coordination_refusal(
         .coordination = coordination.helpers(),
     });
     try testing.expectEqualStrings(expected, result.text);
+}
+
+test "runner coordination: oracle refusal precedes start skills" {
+    try expect_coordination_refusal(.oracle,
+        \\return select(2, pcall(tools.worker, {action='start', task='t', scout_skip='known',
+        \\  skills=17}))
+    , "worker start: an oracle only answers the workers' calls; the main session starts workers");
+}
+
+test "runner coordination: a vertical tab task precedes start skills" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(tools.worker, {action='start', task='\v', scout_skip='known',
+        \\  skills=17}))
+    , "worker start: the task is empty");
+}
+
+test "runner coordination: a valid start checks the skills shape" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(tools.worker, {action='start', task='t', scout_skip='known',
+        \\  skills=17}))
+    , "worker start: skills must be an array of skill names");
+}
+
+test "runner coordination: the start policy precedes the skills shape" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(tools.worker, {action='start', task='t', scout_skip='known',
+        \\  policy='bad', skills=17}))
+    , "worker start: policy: worker start : not JSON");
 }
 
 test "runner coordination: an empty task takes precedence over start skills" {
