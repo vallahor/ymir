@@ -96,6 +96,7 @@ const FixtureConfig = struct {
     language_files: []const []const u8 = &.{},
     double_slash: bool = false,
     verify_provider_result: bool = false,
+    absent: ?[]const u8 = null,
 };
 
 fn run_configured_case(
@@ -218,6 +219,9 @@ fn run_configured_case(
     const messages = native.history.items();
     if (messages.len < 3) return error.NoToolResult;
     const result = messages[2].blocks[0].tool_result;
+    if (options.absent) |path| {
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, path, .{}));
+    }
     if (options.verify_provider_result) {
         try serving.await(io);
         try testing.expectEqual(2, server.bodies.items.len);
@@ -1208,7 +1212,7 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
     const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{"victim.txt":"preserve sentinel"}
     , .{});
-    const got = try run_case(arena, fixture.object,
+    const got = try run_configured_case(arena, fixture.object,
         \\local function e(f, a) local ok, err = pcall(f, a); assert(not ok); text(err) end
         \\e(tools.write, {path='victim.txt', content=17})
         \\e(tools.write, {path='new.txt', content=false})
@@ -1225,7 +1229,7 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
         \\tools.edit{path='victim.txt', oldText='kept sentinel', newText=''}
         \\tools.write{path='empty.txt', content=''}
         \\text('[' .. read_all('victim.txt') .. read_all('empty.txt') .. ']')
-    , "/usr/bin:/bin");
+    , .{ .path_env = "/usr/bin:/bin", .double_slash = true, .absent = "repo/new.txt" });
     errdefer std.debug.print("{s}\n", .{got.text});
     const nothing = " Nothing from this call was written to the target file.\n";
     const expected = "invalid write arguments: content must be a string\n" ++
