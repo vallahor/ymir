@@ -8,6 +8,54 @@ const io = testing.io;
 const gpa = testing.allocator;
 const known_version = server.store.schema.of(.ymir).version;
 
+test "client model override removal keeps the other model and restores the server default" {
+    const client = @import("ymir_app");
+    const layers = server.settings.layers;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var app: App = .init(gpa);
+    defer app.deinit();
+    const Model = @TypeOf(app.palette.model_tools.models[0]);
+    try testing.expectEqual(null, Model.parse("bad"));
+    const first = Model.parse("p/m") orelse return error.BadFixture;
+    const second = Model.parse("a/b") orelse return error.BadFixture;
+    var rows = try client.link.edit_model_tools(arena, .null, .{ .model = .{
+        .target = first,
+        .mode = .all,
+    } });
+    rows = try client.link.edit_model_tools(arena, rows, .{ .model = .{
+        .target = second,
+        .mode = .codemode,
+    } });
+    var stack = layers.empty_stack();
+    for ([_]bool{ false, true }) |clear| {
+        if (clear) rows = try client.link.edit_model_tools(arena, rows, .{ .model = .{
+            .target = first,
+            .mode = null,
+        } });
+        const count: usize = if (clear) 1 else 2;
+        try testing.expectEqual(count, rows.object.count());
+        try testing.expect(rows.object.contains(second.name()));
+        const text = try std.json.Stringify.valueAlloc(arena, rows, .{});
+        stack.set(.global, .{ .members = &.{
+            .{ .key = "tools_mode", .value = "\"codemode\"" },
+            .{ .key = "tools_mode_models", .value = text },
+        } });
+        const mode = try layers.tools_mode_of(arena, &stack, first.name(), null);
+        try testing.expectEqual(if (clear) @TypeOf(mode).codemode else .all, mode);
+        const kept = try layers.tools_mode_of(arena, &stack, second.name(), null);
+        try testing.expectEqual(.codemode, kept);
+    }
+    const legacy = "{\"version\":1,\"settings\":{\"ui_scale\":110,\"tools_mode\":\"codemode\"}," ++
+        "\"tools_mode_models\":{\"p/m\":\"codemode\"}}";
+    var state = try client.state.parse(gpa, legacy, .{});
+    defer state.deinit(gpa);
+    try testing.expectEqual(110, state.settings.ui_scale);
+    const saved = try client.state.marshal(arena, &state);
+    try testing.expect(std.mem.find(u8, saved, "tools_mode") == null);
+}
+
 test "GUI state creates the server schema on first open" {
     var home = try server.ymir_db.TestHome.init();
     defer home.deinit();

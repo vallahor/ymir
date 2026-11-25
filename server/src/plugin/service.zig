@@ -1064,6 +1064,7 @@ const FakeService = struct {
         arena: Allocator,
         operation: []const u8,
         input: []const u8,
+        _: Plugin.Payload,
     ) Allocator.Error!Plugin.Outcome {
         const fake: *FakeService = @ptrCast(@alignCast(context));
         if (std.mem.eql(u8, operation, "tool.t"))
