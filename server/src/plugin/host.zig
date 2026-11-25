@@ -434,6 +434,13 @@ fn policy_change(
 /// Every installed package with its consent, in id order. Runs no plugin code and makes no
 /// consent store.
 pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
+    return host.scan(arena, .inspect);
+}
+
+/// What a scan is for: inspect reads every package; a reload reads only enabled ones.
+const Purpose = enum { inspect, reload };
+
+fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found {
     const io = host.io;
     var plugins = Io.Dir.cwd().openDir(
         io,
@@ -465,6 +472,21 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
     } else |_| {}
     defer if (db) |*open| open.close();
     for (ids.items, found) |id, *slot| {
+        var policy: ?consent.Policy = null;
+        switch (purpose) {
+            .inspect => {},
+            .reload => {
+                // A reload skips a disabled package before it reads or hashes its content.
+                slot.* = .{ .id = id };
+                if (store_error.len > 0) continue;
+                const open = db orelse continue;
+                policy = consent.read(arena, open, host.root, id) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                if (!policy.?.enabled) continue;
+            },
+        }
         slot.* = try host.find_at(arena, plugins, native, id);
         slot.active = host.active_index(id) != null;
         if (slot.@"error".len > 0) continue;
@@ -473,7 +495,7 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
             continue;
         }
         const open = db orelse continue;
-        const policy = consent.read(arena, open, host.root, id) catch {
+        const read = policy orelse consent.read(arena, open, host.root, id) catch {
             slot.@"error" = "the plugin consent store cannot be read";
             continue;
         };
@@ -481,9 +503,9 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
             slot.@"error" = "the package content cannot be read";
             continue;
         };
-        slot.trusted = std.mem.eql(u8, policy.trusted, &print);
-        slot.enabled = policy.enabled;
-        slot.config = policy.config;
+        slot.trusted = std.mem.eql(u8, read.trusted, &print);
+        slot.enabled = read.enabled;
+        slot.config = read.config;
     }
     return found;
 }
@@ -623,7 +645,7 @@ pub fn reload(
 ) (ReloadError || Allocator.Error)!void {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
-    const found = try host.discover(scratch);
+    const found = try host.scan(scratch, .reload);
     var count: usize = 0;
     for (found) |item| {
         if (item.selected()) count += 1;
@@ -1710,6 +1732,27 @@ test "plugin host: a disabled plugin's tool runs no more" {
     try host.set(fixture.arena(), "demo", .disable, null);
     const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}", .{});
     try testing.expectEqualStrings("plugin tool is not active", outcome.text);
+}
+
+test "plugin host: a reload reads no content of a disabled package" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    try host.set(fixture.arena(), "demo", .disable, null);
+    const inspected = try host.scan(fixture.arena(), .inspect);
+    try testing.expectEqual(1, inspected.len);
+    try testing.expectEqual(manifest_module.Runtime.lua, inspected[0].runtime.?);
+    // The runtime comes only from the manifest: none means the reload did not read it.
+    const reloaded = try host.scan(fixture.arena(), .reload);
+    try testing.expectEqual(1, reloaded.len);
+    try testing.expectEqual(@as(?manifest_module.Runtime, null), reloaded[0].runtime);
+    try testing.expectEqualStrings("", reloaded[0].@"error");
+    try host.reload(fixture.arena(), null);
+    try testing.expectEqual(0, host.tool_entries().len);
 }
 
 const NativeTest = struct {
