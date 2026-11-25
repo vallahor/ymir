@@ -251,6 +251,13 @@ fn failed(text: []const u8) Result {
     return .{ .text = text, .failed = true };
 }
 
+/// `text` quoted by `quote_write`, for a format argument (`{s}`).
+pub fn quote_alloc(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    quote_write(&out.writer, text) catch return error.OutOfMemory;
+    return out.written();
+}
+
 /// `text` in double quotes: a printable character (a letter, number, punctuation or symbol)
 /// as itself, `"` and `\` escaped, a control by its letter (\n), another character by its code
 /// (\x01, \u0301, \U000e0001), a byte that is not UTF-8 as \x##.
