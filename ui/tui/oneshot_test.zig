@@ -587,6 +587,65 @@ test "oneshot start folder: an explicit dot wins over git root" {
     try expect_start_folder(.explicit);
 }
 
+test "oneshot start folder: damaged GUI state refuses the run with its exact message" {
+    try expect_state_message(.damaged);
+}
+
+test "oneshot start folder: a busy unreadable journal names the launch folder fallback" {
+    try expect_state_message(.busy);
+}
+
+const StateCase = enum { damaged, busy };
+
+/// The stderr bytes and the exit of a print run whose GUI state does not give a preference.
+fn expect_state_message(case: StateCase) !void {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = .{ .capture_body = true };
+    defer fixture.stop(io);
+    try fixture.start(arena, io, &.{ "--text", "ok" });
+    const cwd = std.Io.Dir.cwd();
+    const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
+    const database = try std.fs.path.join(arena, &.{ fixture.state_dir(), "ymir.db" });
+    try cwd.writeFile(io, .{ .sub_path = database, .data = "not a database" });
+    // A journal with data and no WAL index: the GUI writes, and no committed value is readable.
+    if (case == .busy) try cwd.writeFile(io, .{
+        .sub_path = try arena.print("{s}-wal", .{database}),
+        .data = "not a journal",
+    });
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", try std.fs.path.join(arena, &.{ fixture.root(), "h" }));
+    try env.put("YMIR_STATE_DIR", fixture.state_dir());
+    try env.put("TMPDIR", fixture.root());
+    try env.put("PATH", "/usr/bin:/bin");
+    const result = try std.process.run(arena, io, .{
+        .argv = &.{ fixture.server_path(), "-p", "hello" },
+        .cwd = .{ .path = project },
+        .environ_map = &env,
+        .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    });
+    switch (case) {
+        .damaged => {
+            try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
+            try testing.expectEqualStrings("ymir -p: the GUI state (ymir.db or state.json in " ++
+                "the state folder) cannot be read\n", result.stderr);
+        },
+        .busy => {
+            try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+            const notice = "ymir: the GUI start folder preference cannot be read while the GUI " ++
+                "writes it; the run starts in the launch folder\n";
+            try testing.expectEqualStrings(notice, result.stderr);
+            const body_path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
+            const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
+            const working = try arena.print("Working directory: {s}\\n", .{project});
+            try testing.expect(std.mem.find(u8, body, working) != null);
+        },
+    }
+}
+
 const FolderCase = enum { launch, git_root, explicit };
 
 fn expect_start_folder(case: FolderCase) !void {
