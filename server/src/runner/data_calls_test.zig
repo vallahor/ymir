@@ -84,3 +84,17 @@ test "db read: native query field defaults" {
         },
     });
 }
+
+test "db read: native bind types precede statement preparation" {
+    for ([_][]const u8{ "SELECT ? AS n", "SELEC ?" }) |sql| {
+        const source = try testing.allocator.print(
+            "return select(2, pcall(tools.db_query, {{sql='{s}',args={{{{1}}}}}}))",
+            .{sql},
+        );
+        defer testing.allocator.free(source);
+        try expect_calls(&.{.{
+            .source = source,
+            .text = "db: args are strings, numbers or booleans",
+        }});
+    }
+}

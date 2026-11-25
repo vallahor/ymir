@@ -520,6 +520,10 @@ fn read_db(
         .{ .scoped = policy },
         try notes.of(io, arena, args.name, target),
     );
+    for (args.args) |arg| switch (arg) {
+        .string, .integer, .float, .bool => {},
+        else => return .{ .text = ARGS_TYPES, .failed = true },
+    };
     const failing: Failing = .{
         .target = target,
         .sql = args.sql,
@@ -533,10 +537,6 @@ fn read_db(
     defer statement.finalize();
     if (statement.column_count() == 0) return error.BadArguments;
     if (args.args.len > statement.parameter_count()) return error.BadArguments;
-    for (args.args) |arg| switch (arg) {
-        .string, .integer, .float, .bool => {},
-        else => return error.BadArguments,
-    };
     try Query.bind(statement, args.args);
     return Query.render(arena, statement, row_limit(args.limit, 200), "") catch |err|
         query_failure(connection, io, arena, failing, err);
