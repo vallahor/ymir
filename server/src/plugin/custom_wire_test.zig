@@ -343,7 +343,8 @@ fn fake_stream(
     arena: Allocator,
     chunks: []const []const u8,
 ) (custom_wire.StreamError || Allocator.Error)!void {
-    var stream: custom_wire.Stream = try .init(testing.allocator, fake.plugin(), "p", .ndjson, &.{});
+    var stream: custom_wire.Stream =
+        try .init(testing.allocator, fake.plugin(), "p", .ndjson, &.{});
     defer stream.deinit();
     var events: std.ArrayList(@import("../providers/types.zig").Event) = .empty;
     for (chunks) |chunk| try stream.push(arena, chunk, &events, null);
@@ -391,7 +392,8 @@ test "custom wire stream: 16 MiB of transport bytes pass and one byte more fails
     defer arena.deinit();
     const scratch = arena.allocator();
     var fake: FakeStream = .{};
-    var stream: custom_wire.Stream = try .init(testing.allocator, fake.plugin(), "p", .ndjson, &.{});
+    var stream: custom_wire.Stream =
+        try .init(testing.allocator, fake.plugin(), "p", .ndjson, &.{});
     defer stream.deinit();
     var events: std.ArrayList(@import("../providers/types.zig").Event) = .empty;
     // Blank lines make no frames: the limit counts transport bytes.
