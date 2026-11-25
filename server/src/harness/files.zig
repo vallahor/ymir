@@ -3067,7 +3067,8 @@ pub fn grep(
         } else {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (route.fff.paths) |path| {
-                if (!safe_search_path(path)) continue;
+                // fff indexes hidden files: its hits get the walk's rules, as its listing.
+                if (!safe_search_path(path) or walk_leaves_out(path)) continue;
                 const entry = try seen.getOrPut(arena, path);
                 if (!entry.found_existing) try selected.append(arena, path);
             }
