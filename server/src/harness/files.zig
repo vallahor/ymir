@@ -3143,12 +3143,12 @@ pub fn grep(
                 null,
             );
         };
-        const records = if (route == .rg) route.rg.get(file).?.items else null;
+        const backend = if (route == .rg) route.rg.get(file).?.items else null;
         const data = loaded catch |err| switch (err) {
             error.WrongObject => continue,
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => if (records != null) "" else continue,
-            else => |cause| if (records != null) "" else {
+            error.StreamTooLong => if (backend != null) "" else continue,
+            else => |cause| if (backend != null) "" else {
                 if (context.library_root != null or is_link(context.io, file_full)) continue;
                 return fail(arena, "cannot read {s}: {s}", .{
                     file_full,
@@ -3156,7 +3156,13 @@ pub fn grep(
                 });
             },
         };
-        const fits = data.len <= GREP_FILE_BYTES_MAX;
+        // A file loaded within the limit prints from its admitted bytes: a backend row counts
+        // only when the loaded line at its number is equal to its text, and context lines come
+        // from the loaded bytes. The backend rows stand in only when the load gave no usable
+        // bytes.
+        const fits = if (loaded) |_| data.len <= GREP_FILE_BYTES_MAX else |_| false;
+        const records = if (fits) null else backend;
+        const verified = if (fits) backend else null;
         const bytes = if (fits) data else if (records != null) "" else continue;
         if (records == null and has_nul(bytes)) {
             if (kind != .directory) return .{ .text = "Binary file (NUL bytes): not searched" };
@@ -3176,12 +3182,13 @@ pub fn grep(
             }
         }
         if (records == null or form == .body) {
+            const scan = records == null and verified == null;
             var rest = bytes;
             while (rest.len > 0 and source.items.len < LINES_MAX) {
                 const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
                 const line = rest[0..end];
                 rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
-                if (records == null) if (matcher.find(arena, line)) |column| {
+                if (scan) if (matcher.find(arena, line)) |column| {
                     try matches.append(scratch, .{
                         .index = @intCast(source.items.len),
                         .column = @intCast(column),
@@ -3191,6 +3198,16 @@ pub fn grep(
             }
             if (records == null) lines = source;
         }
+        if (verified) |rows| for (rows) |row| {
+            if (!row.matched) continue;
+            if (row.line > source.items.len) continue;
+            const index = row.line - 1;
+            if (!std.mem.eql(u8, source.items[index], row.value)) continue;
+            try matches.append(scratch, .{
+                .index = index,
+                .column = @intCast(matcher.find(arena, row.value) orelse 0),
+            });
+        };
         if (matches.items.len == 0) continue;
         run.total += matches.items.len;
         run.files += 1;
@@ -5547,6 +5564,35 @@ test "harness files: rg records survive the enrichment limit with their context"
         "big.txt-4000002-after\n", result.text);
 }
 
+test "harness files: rg rows of a loadable file come from its loaded bytes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("small.txt", "hit\nplain\n");
+    try fixture.put("crlf.txt", "a\r\nhit\r\n");
+    try fixture.put("tail.txt", "x\nhit");
+    // The ghost row and the row past the end are not in the loaded bytes.
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data = "#!/bin/sh\nprintf './small.txt\\0001:hit\\n" ++
+            "./small.txt\\0002:ghost hit\\n./small.txt\\0009:hit\\n" ++
+            "./crlf.txt\\0002:hit\\r\\n./tail.txt\\0002:hit\\n'\n",
+    });
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = fixture.context.root, .order = .rg });
+    const result = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"hit","expand":"none"}
+    ), false, .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) });
+    try testing.expectEqualStrings(
+        "crlf.txt:2:hit\nsmall.txt:1:hit\ntail.txt:2:hit\n",
+        result.text,
+    );
+}
+
 test "harness files: real rg keeps sample names and excludes protected names" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -5602,7 +5648,7 @@ test "harness files: rg supplies the matched lines and its errors" {
         \\
         ,
     });
-    try fixture.put("a.txt", "not matched\nsource row\n");
+    try fixture.put("a.txt", "not matched\nbackend row\n");
     var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
     defer searcher.deinit();
     try searcher.configure(.{ .path_env = fixture.context.root, .environment_order = "rg" });
