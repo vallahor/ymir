@@ -1758,7 +1758,8 @@ fn publish_tool_item(
             .@"x-ymir/highlight" = highlights,
         },
     };
-    _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, item);
+    const source = session.Writer.ItemSource.event_data;
+    _ = try runner.publish(event_type, runner.turn.items, tool.item, null, item, source);
 }
 
 fn tool_started(runner: *Runner, start: agent_module.ToolStart) !void {

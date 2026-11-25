@@ -97,6 +97,9 @@ pub const Writer = struct {
     params: std.Io.Writer.Allocating,
     scratch: std.Io.Writer.Allocating,
 
+    /// Store the data object of this event as its item row.
+    pub const ItemSource = enum { event_data };
+
     const AppendStatement = enum { top, event, item };
 
     fn prepare(
@@ -218,15 +221,30 @@ pub const Writer = struct {
         const seq = @max(writer.last_seq, top) + 1;
         event.seq = seq;
         writer.params.clearRetainingCapacity();
-        try codec.encode(&writer.params.writer, event);
+        writer.scratch.clearRetainingCapacity();
+        if (@TypeOf(item) == ItemSource) {
+            try codec.encode(&writer.scratch.writer, event.data);
+            const envelope: protocol.Event = .{
+                .seq = event.seq,
+                .session = event.session,
+                .turn = event.turn,
+                .item = event.item,
+                .type = event.type,
+                .author = event.author,
+                .at = event.at,
+                .data = .{ .json = writer.scratch.written() },
+            };
+            try codec.encode(&writer.params.writer, envelope);
+        } else try codec.encode(&writer.params.writer, event);
         writer.insert_event(seq, at_ms, .{
             .type = event.type,
             .turn = event.turn,
             .item = event.item,
             .author = event.author,
         }) catch return error.Store;
-        if (@TypeOf(item) != @TypeOf(null)) {
-            writer.scratch.clearRetainingCapacity();
+        if (@TypeOf(item) == ItemSource) {
+            writer.insert_item(seq, event.data.id, event.data.kind) catch return error.Store;
+        } else if (@TypeOf(item) != @TypeOf(null)) {
             codec.encode(&writer.scratch.writer, item) catch return error.Store;
             writer.insert_item(seq, item.id, item.kind) catch return error.Store;
         }
@@ -243,7 +261,9 @@ pub const Writer = struct {
     };
 
     fn insert_event(writer: *Writer, seq: i64, at_ms: i64, event: EventFields) !void {
-        writer.scratch.clearRetainingCapacity();
+        // Keep any item bytes below the temporary author object.
+        const start = writer.scratch.written().len;
+        defer writer.scratch.writer.end = start;
         if (event.author) |author| try codec.encode(&writer.scratch.writer, author);
         const statement = try writer.prepare(.event, "INSERT INTO event (seq, type, turn, item, " ++
             "author, at, data) VALUES (?, ?, ?, ?, ?, ?, ?)");
@@ -252,7 +272,7 @@ pub const Writer = struct {
         try statement.bind_text(2, @tagName(event.type));
         try statement.bind_text(3, event.turn orelse "");
         try statement.bind_text(4, event.item orelse "");
-        try statement.bind_text(5, writer.scratch.written());
+        try statement.bind_text(5, writer.scratch.written()[start..]);
         try statement.bind_int(6, at_ms);
         try statement.bind_text(7, writer.params.written());
         _ = try statement.step();
