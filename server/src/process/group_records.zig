@@ -205,6 +205,39 @@ fn same(a: life.Ident, b: life.Ident) bool {
     return a.pid == b.pid and a.start != 0 and a.start == b.start;
 }
 
+const Group = struct {
+    const State = Io;
+
+    fn current(io: Io, r: Record, id: life.Ident) bool {
+        return life.alive(io, id) and (belongs(r, id.pid) orelse false);
+    }
+
+    fn send(_: Io, id: life.Ident, signal: std.c.SIG) void {
+        _ = std.c.kill(id.pid, signal);
+    }
+};
+
+fn accept_census(
+    comptime Receiver: type,
+    state: Receiver.State,
+    r: Record,
+    census: []const life.Ident,
+    verified: []const life.Ident,
+    signal: ?std.c.SIG,
+) bool {
+    // A verified member that spans this census pins the group number for the new set.
+    for (census) |id| {
+        const known = same(id, r.leader) or for (verified) |old| {
+            if (same(id, old)) break true;
+        } else false;
+        if (known and Receiver.current(state, r, id)) break;
+    } else return false;
+    if (signal) |sig| for (census) |id| {
+        if (Receiver.current(state, r, id)) Receiver.send(state, id, sig);
+    };
+    return true;
+}
+
 fn end(io: Io, r: Record, witness: ?life.Ident) bool {
     var buf: [MEMBERS_MAX]life.Ident = undefined;
     var verified: [MEMBERS_MAX]life.Ident = undefined;
@@ -220,25 +253,13 @@ fn end(io: Io, r: Record, witness: ?life.Ident) bool {
             std.posix.errno(-1) != .SRCH) return false;
         const n = members(io, r, false, &buf) orelse return false;
         if (n == 0) return true;
-        // A verified member that spans this census pins the group number for the new set.
-        const anchor = found: for (buf[0..n]) |id| {
-            if (same(id, r.leader)) break :found id;
-            for (verified[0..verified_n]) |old| {
-                if (same(id, old)) break :found id;
-            }
-        } else return false;
-        if (!life.alive(io, anchor) or !(belongs(r, anchor.pid) orelse false)) return false;
-        @memcpy(verified[0..n], buf[0..n]);
-        verified_n = n;
         const escalate = start.untilNow(io, .awake).toMilliseconds() >= 2000;
         if (kills == 3) return false;
-        if (i == 0 or escalate) {
-            if (escalate) kills += 1;
-            for (buf[0..n]) |id| {
-                if (!life.alive(io, id) or !(belongs(r, id.pid) orelse false)) continue;
-                _ = std.c.kill(id.pid, if (escalate) .KILL else .TERM);
-            }
-        }
+        const signal: ?std.c.SIG = if (escalate) .KILL else if (i == 0) .TERM else null;
+        if (!accept_census(Group, io, r, buf[0..n], verified[0..verified_n], signal)) return false;
+        @memcpy(verified[0..n], buf[0..n]);
+        verified_n = n;
+        if (escalate) kills += 1;
         io.sleep(.fromMilliseconds(20), .awake) catch return false;
     }
     return false;
@@ -337,6 +358,40 @@ test "group records: a leaderless number without a saved member is not proof" {
     sweep(io, dir);
     try testing.expect(life.alive(io, live));
     _ = try tmp.dir.statFile(io, stale.name(&buf), .{});
+}
+
+test "group records: a stale first overlap does not shield a live sibling" {
+    const Trace = struct {
+        const State = *@This();
+        const first: life.Ident = .{ .pid = 21, .start = 10 };
+        const second: life.Ident = .{ .pid = 22, .start = 11 };
+        const other: life.Ident = .{ .pid = 23, .start = 12 };
+        first_alive: bool = true,
+        signals: [2]?std.c.SIG = @splat(null),
+        other_signals: u32 = 0,
+
+        fn current(trace: State, _: Record, id: life.Ident) bool {
+            return (same(id, first) and trace.first_alive) or same(id, second);
+        }
+
+        fn send(trace: State, id: life.Ident, signal: std.c.SIG) void {
+            if (same(id, second)) {
+                const index: usize = if (trace.signals[0] == null) 0 else 1;
+                trace.signals[index] = signal;
+            } else if (same(id, other)) trace.other_signals += 1;
+        }
+    };
+    const r = parse("o19.1-g20.2") orelse return error.MissingRecord;
+    var trace: Trace = .{};
+    const initial = [_]life.Ident{ Trace.first, Trace.second };
+    try std.testing.expect(accept_census(Trace, &trace, r, &initial, initial[0..1], .TERM));
+    // The first sibling exits after enumeration. The unrelated process has left the group.
+    const later = initial ++ [_]life.Ident{Trace.other};
+    trace.first_alive = false;
+    try std.testing.expect(accept_census(Trace, &trace, r, &later, &initial, .KILL));
+    try std.testing.expectEqual(std.c.SIG.TERM, trace.signals[0]);
+    try std.testing.expectEqual(std.c.SIG.KILL, trace.signals[1]);
+    try std.testing.expectEqual(0, trace.other_signals);
 }
 
 test "group records: reject missing starts, unsafe pids and old records" {
