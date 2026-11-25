@@ -4117,6 +4117,11 @@ test "codemode helpers: git and git_data call the host tool git_state" {
             .text = "access denied",
         },
         .{ .source = "return select(2,pcall(git,{rev='stop-read'}))", .text = "cancelled" },
+        // Called from Lua, the tool's refusal still has no script position.
+        .{
+            .source = "return select(2, pcall(function() return git{rev='read-error'} end))",
+            .text = "git: cannot read object",
+        },
         .{
             .source = "return select(2,pcall(git,{rev='read-error'}))",
             .text = "git: cannot read object",

@@ -6989,7 +6989,8 @@ fn git_tool(c: Call, t: TableId) LuaFailure![]const Value {
     const ev = c.ev;
     const r = try c.call_tool("git_state", value.table_value(t), true);
     const text = try text_of(ev, try get_field(ev, r, "text"));
-    if (!value.truthy(try get_field(ev, r, "ok"))) return c.fail(text);
+    // The tool's refusal is the whole message: it takes no script position.
+    if (!value.truthy(try get_field(ev, r, "ok"))) return eval.throw(ev, text);
     const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, text));
     if (!is_table(ev, decoded)) return lib.ret1(ev, decoded);
     // As every data helper: text() of the table shows its text.
