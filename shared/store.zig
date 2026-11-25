@@ -117,6 +117,16 @@ pub fn open(kind: Kind, path: [:0]const u8, mode: Mode, refusal: *Refusal) OpenE
     return db;
 }
 
+/// Checks a checkpoint without creating, migrating or repairing it.
+pub fn require_schema(db: Db, kind: Kind) OpenError!void {
+    const expected = schema.of(kind);
+    try check_version(expected, try db.user_version());
+    var refusal: Refusal = .{};
+    for (expected.objects) |object| {
+        if (!try ensure_check(db, object, &refusal)) return error.ObjectMismatch;
+    }
+}
+
 /// Makes `object` when it is missing (a table made on first use); the file's version stays.
 /// An existing object with another definition fails with ObjectMismatch.
 pub fn ensure(db: Db, object: schema.Object, refusal: *Refusal) OpenError!void {

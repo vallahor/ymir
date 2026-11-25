@@ -11,6 +11,7 @@ pub const Refusal = shared.Refusal;
 pub const BUSY_TIMEOUT_MS = shared.BUSY_TIMEOUT_MS;
 pub const open = shared.open;
 pub const ensure = shared.ensure;
+pub const require_schema = shared.require_schema;
 
 const testing = std.testing;
 

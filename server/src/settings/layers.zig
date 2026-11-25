@@ -344,7 +344,7 @@ pub fn merge(
     key: []const u8,
 ) std.mem.Allocator.Error!Value {
     var result: Value = .{ .key = key };
-    if (table.is_removed(key)) return result;
+    if (table.is_removed(key) or std.meta.stringToEnum(table.CreateKey, key) != null) return result;
     const setting = table.find(key);
     if (setting) |known| {
         if (known.default.len > 0) {

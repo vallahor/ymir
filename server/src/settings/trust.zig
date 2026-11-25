@@ -231,13 +231,14 @@ pub fn shared_hosts(
 /// could predate a revocation or an unfinished rollback. Never open or change a side file.
 fn checkpointed(io: std.Io, path: []const u8) bool {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    for ([_][]const u8{ "-wal", "-journal" }) |suffix| {
-        const file = std.mem.print(&buffer, "{s}{s}", .{ path, suffix }) catch return false;
+    for ([_][]const u8{ "-wal", "-journal", "-shm" }, 0..) |suffix, i| {
+        const file = std.mem.printSentinel(&buffer, "{s}{s}", .{ path, suffix }, 0) catch return false;
         const stat = std.Io.Dir.cwd().statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return false,
         };
-        if (stat.kind != .file or stat.size != 0) return false;
+        if (!private.safe_consent_file(file)) return false;
+        if (i < 2 and stat.size != 0) return false;
     }
     return true;
 }
@@ -252,9 +253,11 @@ fn stored(
     assert(root.len > 0);
     const path_z = try arena.dupeSentinel(u8, store_path, 0);
     try private.check_existing(path_z);
+    if (!private.safe_consent_file(path_z)) return error.Unsafe;
     if (!checkpointed(io, path_z)) return error.Busy;
     var db = try @import("../store/sqlite.zig").Db.open_checkpoint(arena, path_z);
     defer db.close();
+    try store.require_schema(db, .trust);
     var statement = try db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1");
     defer statement.finalize();
     try statement.bind_text(1, root);
@@ -279,9 +282,12 @@ pub fn reference_consent(
     root: []const u8,
 ) error{OutOfMemory}!bool {
     if (root.len == 0 or !std.fs.path.isAbsolute(home)) return false;
+    const home_z = try arena.dupeSentinel(u8, home, 0);
+    if (!private.safe_folder(home_z)) return false;
     const dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
     const path = try std.fs.path.joinZ(arena, &.{ dir, STORE_FILE });
     private.check_existing(path) catch return false;
+    if (!private.safe_consent_file(path)) return false;
     const sqlite = @import("../store/sqlite.zig");
     if (!checkpointed(io, path)) return false;
     var db = sqlite.Db.open_checkpoint(arena, path) catch return false;
@@ -407,9 +413,10 @@ fn save(
 ) (TrustError || paths.Error || SaveError)!Answer {
     const root = try tree_root(arena, io, folder);
     const current = paths.real_path(arena, io, ".") catch return error.NoTreeRoot;
-    const folders = try paths.native_folders(arena, environ_map);
+    var folders = try paths.native_folders(arena, environ_map);
     if (!std.fs.path.isAbsolute(folders.home)) return error.NoHome;
     const home = paths.real_path(arena, io, folders.home) catch return error.NoHome;
+    folders.home = home;
     const home_stat = std.Io.Dir.cwd().statFile(io, home, .{}) catch return error.NoHome;
     if (home_stat.kind != .directory) return error.NoHome;
     if (!private.safe_folder(try arena.dupeSentinel(u8, home, 0))) return error.UnsafeHome;
@@ -430,6 +437,21 @@ const SaveError = error{ UnsafeHome, LinkedFolder, UnsafeFolder, CreateFolder, C
 fn prepare_save(arena: std.mem.Allocator, io: std.Io, state: []const u8, path: []const u8) (SaveError || error{ Unsafe, OutOfMemory })!void {
     if (IS_WINDOWS) return error.Unsafe;
     const cwd = std.Io.Dir.cwd();
+    // Do not create even an intermediate directory through a symlink. Resolve the
+    // first existing ancestor before createDirPathOpen can change anything.
+    var ancestor = state;
+    var resolved: [std.fs.max_path_bytes]u8 = undefined;
+    for (0..std.fs.max_path_bytes) |_| {
+        const n = cwd.realPathFile(io, ancestor, &resolved) catch |err| switch (err) {
+            error.FileNotFound => {
+                ancestor = std.fs.path.dirname(ancestor) orelse return error.UnsafeFolder;
+                continue;
+            },
+            else => return error.UnsafeFolder,
+        };
+        if (!std.mem.eql(u8, ancestor, resolved[0..n])) return error.LinkedFolder;
+        break;
+    } else return error.UnsafeFolder;
     if (cwd.statFile(io, state, .{ .follow_symlinks = false })) |stat| {
         if (stat.kind == .sym_link) return error.LinkedFolder;
         if (stat.kind != .directory) return error.UnsafeFolder;
@@ -652,13 +674,31 @@ test "workspace trust: a private reference store grants only explicit user conse
     try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, fixture.base)));
     try db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
     try db.exec("DELETE FROM trusted_root");
-    const wal = try arena.print("{s}-wal", .{path});
-    const cwd = std.Io.Dir.cwd();
-    const before = try cwd.readFileAlloc(testing.io, wal, arena, .limited(1024 * 1024));
-    try testing.expect(before.len > 0);
+    // Keep the writer open: the revocation exists only in the WAL. An immutable
+    // read of the main file alone would incorrectly resurrect the user grant.
+    var dir = try fixture.tmp.dir.openDir(testing.io, ".ymir", .{ .iterate = true });
+    defer dir.close(testing.io);
+    var snapshot: std.StringHashMapUnmanaged(struct { data: []const u8, modified: i96 }) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(testing.io)) |entry| {
+        if (snapshot.count() >= 4) return error.UnexpectedStoreFile;
+        const name = try arena.dupe(u8, entry.name);
+        const data = try dir.readFileAlloc(testing.io, name, arena, .limited(1024 * 1024));
+        const stat = try dir.statFile(testing.io, name, .{});
+        try snapshot.put(arena, name, .{ .data = data, .modified = stat.mtime.nanoseconds });
+    }
+    const wal = snapshot.get(STORE_FILE ++ "-wal") orelse return error.NoWal;
+    try testing.expect(wal.data.len > 0);
     try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, root)));
-    const after = try cwd.readFileAlloc(testing.io, wal, arena, .limited(1024 * 1024));
-    try testing.expectEqualSlices(u8, before, after);
+    entries = dir.iterate();
+    while (try entries.next(testing.io)) |entry| {
+        const item = snapshot.fetchRemove(entry.name) orelse return error.UnexpectedStoreFile;
+        const data = try dir.readFileAlloc(testing.io, entry.name, arena, .limited(1024 * 1024));
+        const stat = try dir.statFile(testing.io, entry.name, .{});
+        try testing.expectEqualSlices(u8, item.value.data, data);
+        try testing.expectEqual(item.value.modified, stat.mtime.nanoseconds);
+    }
+    try testing.expectEqual(0, snapshot.count());
 }
 
 test "workspace trust: no known-before rule: a project.db older than the store trusts nothing" {
