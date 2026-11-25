@@ -150,13 +150,6 @@ pub const Gate = struct {
     ) Allocator.Error![]const u8,
 };
 
-/// The capability profile now (the one bash gets), asked at each io or os effect.
-pub const CapSource = struct {
-    offer: ?@import("../platform/secrets.zig").Offer = null,
-    context: *anyopaque,
-    profile: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error!capability.Profile,
-};
-
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
 /// The run takes its result for the first equal call, while no call with an effect ran yet.
 pub const Prefetched = struct {
@@ -217,8 +210,6 @@ pub const Options = struct {
     /// (`Streamed.prerun_refused`): the run reports it and does not check again, so each
     /// refused call keeps one audit row. Null: the run checks.
     prerun_known: ?[]const u8 = null,
-    /// The session's profile for the checks of io and os; null: the run's folder only.
-    cap_source: ?CapSource = null,
     /// The runner process environment, before the shell profile filters it.
     env: ?std.process.Environ.Map = null,
     mem_limit: usize = MEM_LIMIT,
@@ -1613,7 +1604,7 @@ fn effects_store(
 /// The profile of the checks now: the session's, else the run's folder only.
 fn cap_profile(runner: *Runner, arena: Allocator) Allocator.Error!capability.Profile {
     const options = runner.options;
-    if (options.cap_source) |source| return source.profile(source.context, arena);
+    if (try runner.catalog.access(arena)) |access| return access.profile;
     return .{ .cwd = options.root, .io = options.io };
 }
 
@@ -1626,11 +1617,14 @@ fn effects_cap(
 ) support_io.Effects.Error![]const u8 {
     const ev: *Eval = @ptrCast(@alignCast(context));
     const runner = runner_of(ev);
-    const profile = try cap_profile(runner, arena);
+    const access = try runner.catalog.access(arena);
+    const profile = if (access) |a| a.profile else capability.Profile{
+        .cwd = runner.options.root,
+        .io = runner.options.io,
+    };
     const first = try capability.check(arena, profile, op, arg);
     if (first.secret.len == 0) return first.line;
-    const source = runner.options.cap_source orelse return first.line;
-    const card = source.offer orelse return first.line;
+    const card = (access orelse return first.line).offer orelse return first.line;
     const reply = try card.offer(arena, first.secret, @tagName(op), arg);
     if (!reply.granted) return arena.print(
         "ymir: {s} is hidden by the sandbox (only its owner can read it); {s}.\n",

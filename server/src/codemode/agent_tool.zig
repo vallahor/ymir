@@ -47,8 +47,6 @@ log_dir: []const u8 = "",
 /// The secret values masked in a spill file besides the shapes; null: the shapes only.
 /// Must outlive the tool.
 secrets: ?*secret_mask.Known = null,
-/// The session's profile for codemode's io and os checks; null: the run's folder only.
-cap_source: ?codemode.CapSource = null,
 /// The runner process environment, before the shell profile filters it.
 env: ?std.process.Environ.Map = null,
 /// The workspace a run's trace reads; null: the results have no trace.
@@ -325,7 +323,6 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
     tool.end_stream(pick);
     @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
-        .cap_source = tool.cap_source,
         .env = tool.env,
         .mode = tool.mode,
         .steered = call.steered,
@@ -459,7 +456,6 @@ fn run(
         .log_dir = tool.log_dir,
         .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         .prerun_known = if (streamed) |slot| slot.stream.?.prerun_refused(args.code) else null,
-        .cap_source = tool.cap_source,
         .env = tool.env,
         .files = tool.files(),
         .root = tool.root(),

@@ -707,7 +707,8 @@ fn read_piece(
     const header = try arena.print("{d}\n", .{stat.size});
     const page = try arena.alloc(u8, header.len + count);
     @memcpy(page[0..header.len], header);
-    const n = if (count == 0) 0 else file.readPositionalAll(context.io, page[header.len..], at) catch |err|
+    const bytes = page[header.len..];
+    const n = if (count == 0) 0 else file.readPositionalAll(context.io, bytes, at) catch |err|
         switch (err) {
             error.Unseekable => return file_error(arena, shown, error.InputOutput),
             else => |rest| return file_error(arena, shown, rest),
@@ -4411,14 +4412,20 @@ test "harness files: internal byte reads return bounded pieces and the file size
     for ([_]usize{ 3, RAW_PAGE_BYTES_MAX, RAW_PAGE_BYTES_MAX + 1 }) |size| {
         try fixture.put("piece.bin", data[0..size]);
         for ([_]usize{ 0, RAW_PAGE_BYTES_MAX, size, size + 1 }) |byte| {
-            const args = try json(arena, .{ .path = "piece.bin", .whole = true, .byte = byte, .bytes = true });
+            const args = try json(arena, .{
+                .path = "piece.bin",
+                .whole = true,
+                .byte = byte,
+                .bytes = true,
+            });
             const result = try fixture.call(read, args, false);
             try testing.expect(!result.failed);
             const head, const part = std.mem.cutScalar(u8, result.text, '\n') orelse
                 return error.TestUnexpectedResult;
             try testing.expectEqual(size, try std.fmt.parseUnsigned(usize, head, 10));
             const start = @min(byte, size);
-            try testing.expectEqualSlices(u8, data[start..@min(start + RAW_PAGE_BYTES_MAX, size)], part);
+            const end = @min(start + RAW_PAGE_BYTES_MAX, size);
+            try testing.expectEqualSlices(u8, data[start..end], part);
         }
     }
     const raw = try fixture.call(read, "{\"path\":\"piece.bin\",\"whole\":true,\"byte\":0}", false);

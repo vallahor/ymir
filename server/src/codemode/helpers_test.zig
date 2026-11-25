@@ -3995,19 +3995,26 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
 const CapFixture = struct {
     profile: capability.Profile,
     probes: u32 = 0,
+    fake: Fake,
+    grant: ?@import("../runner/ask_card.zig").GrantCard = null,
 
-    fn source(fixture: *CapFixture) codemode.CapSource {
-        return .{ .context = fixture, .profile = profile_of };
+    fn catalog(fixture: *CapFixture) catalog_module.Catalog {
+        return .{ .context = &fixture.fake, .vtable = &.{
+            .list = Fake.list,
+            .start = Fake.start,
+            .wait = Fake.wait,
+            .access = access,
+        } };
     }
 
-    fn profile_of(
-        context: *anyopaque,
-        arena: std.mem.Allocator,
-    ) std.mem.Allocator.Error!capability.Profile {
-        _ = arena;
-        const fixture: *CapFixture = @ptrCast(@alignCast(context));
+    fn access(context: *anyopaque, _: Allocator) Allocator.Error!?catalog_module.Access {
+        const fake: *Fake = @ptrCast(@alignCast(context));
+        const fixture: *CapFixture = @fieldParentPtr("fake", fake);
         fixture.probes += 1;
-        return fixture.profile;
+        return .{
+            .profile = fixture.profile,
+            .offer = if (fixture.grant) |*grant| grant.seam() else null,
+        };
     }
 };
 
@@ -4026,7 +4033,7 @@ test "codemode io: a secret path and a write outside the write roots are refused
     const secret = try std.fs.path.join(arena, &.{ home, ".ssh", "id_rsa" });
     const outside = try std.fs.path.join(arena, &.{ root, "outside.txt" });
     const sandbox: SandboxProfile = .{ .write_roots = &.{work} };
-    var fixture: CapFixture = .{ .profile = .{
+    var fixture: CapFixture = .{ .fake = .{ .arena = arena }, .profile = .{
         .cwd = work,
         .io = testing.io,
         .sandbox = sandbox,
@@ -4037,14 +4044,13 @@ test "codemode io: a secret path and a write outside the write roots are refused
         "local _, a = io.open('{s}') local f, b = io.open('{s}', 'w') return a .. '|' .. b",
         .{ secret, outside },
     );
-    var fake: Fake = .{ .arena = arena };
     var stop: std.atomic.Value(bool) = .init(false);
     const result = try codemode.run(
         testing.allocator,
         arena,
-        fake.catalog(),
+        fixture.catalog(),
         source,
-        .{ .stop = &stop, .cap_source = fixture.source() },
+        .{ .stop = &stop },
     );
     const want = try arena.print("{s}: ymir: {s} is hidden by the sandbox (~/.ssh); no tool and " ++
         "no script reads or writes it.|{s}: ymir: the OS sandbox profile refuses this write " ++
@@ -4067,8 +4073,7 @@ test "codemode io: a secret path and a write outside the write roots are refused
     var tool: @import("agent_tool.zig") = .{
         .gpa = testing.allocator,
         .io = testing.io,
-        .catalog = fake.catalog(),
-        .cap_source = fixture.source(),
+        .catalog = fixture.catalog(),
         .env = try codemode.capture_env(arena, &env),
     };
     defer tool.deinit();
@@ -4084,10 +4089,10 @@ test "codemode io: a secret path and a write outside the write roots are refused
         const received = tools.run(arena, call, &stop);
         try testing.expectEqualStrings(try arena.print("{s}|public", .{want}), received.text);
         try testing.expect(!received.is_error);
-        try testing.expectEqualStrings("", fake.calls.items);
+        try testing.expectEqualStrings("", fixture.fake.calls.items);
     }
     // No tool ran, the secret is as it was and no file came outside the write roots.
-    try testing.expectEqualStrings("", fake.calls.items);
+    try testing.expectEqualStrings("", fixture.fake.calls.items);
     const kept = try tmp.dir.readFileAlloc(testing.io, "home/.ssh/id_rsa", arena, .limited(16));
     try testing.expectEqualStrings("key", kept);
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "outside.txt", .{}));
@@ -4106,20 +4111,21 @@ test "codemode io: rename checks the child of a destination folder" {
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const child = try tmp.dir.realPathFileAlloc(io, "dest/item", arena);
     const sandbox: SandboxProfile = .{ .hide = &.{.{ .path = child, .tree = false }} };
-    var fixture: CapFixture = .{ .profile = .{ .cwd = cwd, .io = io, .sandbox = sandbox } };
-    var fake: Fake = .{ .arena = arena };
+    var fixture: CapFixture = .{
+        .fake = .{ .arena = arena },
+        .profile = .{ .cwd = cwd, .io = io, .sandbox = sandbox },
+    };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "local ok, why, n=os.rename('item','dest'); " ++
         "assert(ok==nil and n==13); return why";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+    const result = try codemode.run(testing.allocator, arena, fixture.catalog(), code, .{
         .stop = &stop,
-        .cap_source = fixture.source(),
     });
     const want = try arena.print("dest/item: ymir: dest/item is hidden by the sandbox ({s}); " ++
         "no tool and no script reads or writes it.", .{child});
     try testing.expectEqualStrings(want, result.text);
     try testing.expect(!result.failed);
-    try testing.expectEqual(0, fake.results.items.len);
+    try testing.expectEqual(0, fixture.fake.results.items.len);
     const original = try tmp.dir.readFileAlloc(io, "item", arena, .limited(4));
     try testing.expectEqualStrings("new", original);
     const kept = try tmp.dir.readFileAlloc(io, "dest/item", arena, .limited(5));
@@ -4138,25 +4144,23 @@ test "codemode io: a dangling link and an unresolved effect path start no write"
     try tmp.dir.symLink(io, "loop", "work/loop", .{});
     const work = try tmp.dir.realPathFileAlloc(io, "work", arena);
     const sandbox: SandboxProfile = .{ .write_roots = &.{work} };
-    var fixture: CapFixture = .{ .profile = .{
+    var fixture: CapFixture = .{ .fake = .{ .arena = arena }, .profile = .{
         .cwd = work,
         .io = io,
         .sandbox = sandbox,
         .on = true,
     } };
-    var fake: Fake = .{ .arena = arena };
     var stop: std.atomic.Value(bool) = .init(false);
     const code = "local f, a = io.open('link', 'w'); local g, b = io.open('loop', 'w'); " ++
         "return tostring(f)..'|'..a..'|'..tostring(g)..'|'..b";
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+    const result = try codemode.run(testing.allocator, arena, fixture.catalog(), code, .{
         .stop = &stop,
-        .cap_source = fixture.source(),
     });
     try testing.expect(!result.failed);
     try testing.expect(std.mem.startsWith(u8, result.text, "nil|link: ymir: the OS sandbox"));
     const unresolved = "|nil|loop: ymir: the sandbox cannot resolve this path";
     try testing.expect(std.mem.find(u8, result.text, unresolved) != null);
-    try testing.expectEqualStrings("", fake.calls.items);
+    try testing.expectEqualStrings("", fixture.fake.calls.items);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside", .{}));
 }
 
@@ -4180,20 +4184,22 @@ test "codemode io: a grant card refreshes the profile once and a decline does no
         var memory: std.heap.ArenaAllocator = .init(testing.allocator);
         defer memory.deinit();
         const arena = memory.allocator();
-        var fake: Fake = .{ .arena = arena };
-        var fixture: CapFixture = .{ .profile = .{ .cwd = "/fixture", .policy = .{
-            .home = "/fixture",
-            .items = &.{.{ .path = path, .tree = false }},
-        } } };
+        var fixture: CapFixture = .{
+            .fake = .{ .arena = arena },
+            .profile = .{ .cwd = "/fixture", .policy = .{
+                .home = "/fixture",
+                .items = &.{.{ .path = path, .tree = false }},
+            } },
+        };
         var card: cards.Card = .init(testing.allocator, testing.io);
         defer card.deinit();
-        var grant: cards.GrantCard = .{
+        fixture.grant = .{
             .card = &card,
             .gpa = testing.allocator,
             .io = testing.io,
             .wait_ms_max = 100,
         };
-        defer grant.deinit();
+        defer fixture.grant.?.deinit();
         var client: Client = .{
             .arena = arena,
             .card = &card,
@@ -4201,13 +4207,10 @@ test "codemode io: a grant card refreshes the profile once and a decline does no
             .allow = allow,
         };
         card.wake = .{ .context = &client, .function = Client.respond };
-        var source = fixture.source();
-        source.offer = grant.seam();
         var stop: std.atomic.Value(bool) = .init(false);
         const code = "local f, note = io.open('" ++ path ++ "', 'w'); " ++
             "return f and 'allowed' or note";
-        const received = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
-            .cap_source = source,
+        const received = try codemode.run(testing.allocator, arena, fixture.catalog(), code, .{
             .stop = &stop,
         });
         const posted = client.posted orelse return error.TestExpectedCard;
@@ -4218,13 +4221,13 @@ test "codemode io: a grant card refreshes the profile once and a decline does no
             try testing.expectEqualStrings("allowed", received.text);
             // One retry at open and one new check at implicit close.
             try testing.expectEqual(3, fixture.probes);
-            try testing.expectEqual(1, fake.results.items.len);
+            try testing.expectEqual(1, fixture.fake.results.items.len);
         } else {
             const want = path ++ ": ymir: " ++ path ++ " is hidden by the sandbox " ++
                 "(only its owner can read it); the user denied access to it.";
             try testing.expectEqualStrings(want, received.text);
             try testing.expectEqual(1, fixture.probes);
-            try testing.expectEqual(0, fake.results.items.len);
+            try testing.expectEqual(0, fixture.fake.results.items.len);
         }
     }
 }
@@ -4233,13 +4236,12 @@ test "codemode files: chunk and module loaders check each file before reading" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    var fixture: CapFixture = .{ .profile = .{
+    var fixture: CapFixture = .{ .fake = .{ .arena = arena }, .profile = .{
         .cwd = "/fixture",
         .policy = .{ .home = "/fixture" },
     } };
-    var fake: Fake = .{ .arena = arena };
     var stop: std.atomic.Value(bool) = .init(false);
-    const result = try codemode.run(testing.allocator, arena, fake.catalog(),
+    const result = try codemode.run(testing.allocator, arena, fixture.catalog(),
         \\local p = '/fixture/.ssh/a'
         \\local _, m = loadfile(p)
         \\local ok, d = pcall(dofile, p)
@@ -4248,8 +4250,8 @@ test "codemode files: chunk and module loaders check each file before reading" {
         \\local loaded, why = pcall(require, 'a')
         \\assert(not ok and not loaded)
         \\return m .. '|' .. d .. '|' .. tried .. '|' .. why
-    , .{ .stop = &stop, .cap_source = fixture.source() });
-    try testing.expectEqualStrings("", fake.calls.items);
+    , .{ .stop = &stop });
+    try testing.expectEqualStrings("", fixture.fake.calls.items);
     try testing.expect(!result.failed);
     const refusal = "cannot open /fixture/.ssh/a: ymir: /fixture/.ssh/a is hidden by the " ++
         "sandbox (~/.ssh); no tool and no script reads or writes it.";

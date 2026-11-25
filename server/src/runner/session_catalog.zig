@@ -256,7 +256,15 @@ pub const SessionCatalog = struct {
         session.plugin_catalog.mcp_set = inputs.mcp_set;
         session.plugin_catalog.mcp_generation = inputs.mcp_set.generation;
         try session.plugin_catalog.set_skills(inputs.skills, inputs.reload);
-        const inner = session.plugin_catalog.catalog();
+        const inner: Catalog = if (inputs.policy != null) .{
+            .context = &session.plugin_catalog,
+            .vtable = &.{
+                .list = PluginCatalog.list,
+                .start = PluginCatalog.start,
+                .wait = PluginCatalog.wait,
+                .access = session_access,
+            },
+        } else session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| top: {
             coordination.coordinator.scout = .{ .scout = &session.scout, .gate = inputs.gate };
@@ -301,6 +309,28 @@ pub const SessionCatalog = struct {
             .context = gate,
             .check = scout_read_refusal,
         } else null;
+    }
+
+    fn session_access(
+        context: *anyopaque,
+        arena: Allocator,
+    ) Allocator.Error!?catalog_module.Access {
+        const plugins: *PluginCatalog = @ptrCast(@alignCast(context));
+        const session: *SessionCatalog = @fieldParentPtr("plugin_catalog", plugins);
+        const gate = session.policy_hooks.gate;
+        const procs = &session.harness.procs;
+        var profile: @import("../codemode/capability.zig").Profile = .{
+            .cwd = procs.root,
+            .io = session.io,
+            .sandbox = if (procs.profiles.len > 0) procs.profiles[0] else null,
+            .on = if (procs.sandbox) |setting| setting.on() else false,
+        };
+        if (procs.secret_set) |set| {
+            profile.policy = try set.policy(arena);
+            profile.policy.home = set.home;
+            profile.policy.keep = set.keep;
+        }
+        return .{ .profile = profile, .offer = gate.secret_offer };
     }
 
     /// No call may be open: the agent is gone.

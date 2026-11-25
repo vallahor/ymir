@@ -407,7 +407,20 @@ pub const RewindCatalog = struct {
     }
 
     pub fn catalog(overlay: *RewindCatalog) catalog_module.Catalog {
-        return .{ .context = overlay, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+        return .{ .context = overlay, .vtable = &.{
+            .list = list,
+            .start = start,
+            .wait = wait,
+            .access = access,
+        } };
+    }
+
+    fn access(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}!?catalog_module.Access {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        return overlay.inner.access(arena);
     }
 
     fn list(context: *anyopaque) []const catalog_module.Tool {
