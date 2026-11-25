@@ -1,5 +1,6 @@
-//! Lua's os library of the script library, on the real file system. os.execute is absent:
-//! proc.run runs programs, never through a shell. os.time, os.clock, os.date and os.difftime
+//! Lua's os library of the script library, on the real file system, or through `Io.effects`
+//! (codemode). os.execute is there only with the effects (the bash tool); else proc.run runs
+//! programs, never through a shell. os.time, os.clock, os.date and os.difftime
 //! as in the manual (libc).
 const std = @import("std");
 const assert = std.debug.assert;
@@ -26,6 +27,34 @@ pub fn setup(ev: *Eval) Error!void {
         .{ "clock", os_clock },     .{ "date", os_date_fn },  .{ "difftime", os_difftime },
     };
     for (fns) |f| try lib.set_fn(ev, o, f[0], f[1]);
+    if (ev.io.core.effects != null) try lib.set_fn(ev, o, "execute", os_execute);
+}
+
+/// os.execute(command): the bash tool runs it; its text goes to stdout (with a final line
+/// feed), then true or nil, "exit", the code. No command: true (a shell is there).
+fn os_execute(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    if (lib.arg(args, 0).kind == .nil) return lib.ret1(ev, value.TRUE);
+    const command = try check_text(ev, args, 0, "execute");
+    switch (try cm_io.os_execute(&ev.io.core, ev.arena, command)) {
+        .fail => |fl| return result_fail(ev, fl),
+        .ran => |ran| {
+            if (ran.text.len > 0) {
+                const ends = std.mem.endsWith(u8, ran.text, "\n");
+                const text = if (ends) ran.text else try std.mem.concat(
+                    ev.arena,
+                    u8,
+                    &.{ ran.text, "\n" },
+                );
+                try io_lib.write_stdout(ev, text);
+            }
+            return lib.ret3(
+                ev,
+                if (ran.code == 0) value.TRUE else NIL,
+                try value.str_copy(&ev.o, ev.arena, "exit"),
+                value.int_value(ran.code),
+            );
+        },
+    }
 }
 
 fn check_text(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error![]const u8 {
@@ -53,8 +82,13 @@ fn os_rename(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 
 fn os_getenv(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const name = try check_text(ev, args, 0, "getenv");
-    const v = cm_io.os_getenv(&ev.io.core, name) orelse return lib.ret1(ev, NIL);
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, v));
+    switch (try cm_io.os_getenv(&ev.io.core, ev.arena, name)) {
+        .refused => |line| return eval.throw_at_caller(ev, line),
+        .value => |found| {
+            const text = found orelse return lib.ret1(ev, NIL);
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
+        },
+    }
 }
 
 fn os_tmpname(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {

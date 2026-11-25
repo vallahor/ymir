@@ -9,6 +9,8 @@
 //!   file changed since open.
 //! - seek moves in the buffer; positions past `FILE_MAX` fail. io.tmpfile is never stored.
 //! - stdin is empty. stdout and stderr are the engine's (io_lib.zig).
+//! - With `Io.effects` (codemode) each effect is a host tool call after the capability check
+//!   of its path, command or name; io.popen gives a pipe that holds the command's text.
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -29,8 +31,10 @@ pub const CHANGED_LINE = "the file changed since io.open (another write came in 
     "writing this buffer would lose that change: open it again";
 pub const STD_CLOSE_LINE = "cannot close standard file";
 pub const BAD_FD_LINE = "Bad file descriptor";
+pub const BINARY_LINE = "the content is not valid UTF-8, and codemode writes files through " ++
+    "the write tool, which carries text only; write binary data with bash (printf, base64 -d)";
 
-pub const Kind = enum(u8) { disk, stdin, stdout, stderr };
+pub const Kind = enum(u8) { disk, stdin, stdout, stderr, pipe };
 
 /// A file's index in `Io.files`.
 pub const FileId = enum(u32) { _ };
@@ -50,6 +54,7 @@ pub const File = struct {
     same: bool = false, // r+: the file must still be orig at a store
     added: std.ArrayList(u8) = .empty, // a, a+: the bytes written since the last store
     orig: []const u8 = "", // r+: the file as read at open (or as last stored)
+    code: i64 = 0, // pipe: the command's exit code
 };
 
 /// One run's files, the defaults and stdout's unfinished line. Everything is in the run arena.
@@ -125,6 +130,12 @@ pub fn mode_ok(mode: []const u8) bool {
 
 pub const Loaded = union(enum) { data: []const u8, fail: []const u8 };
 
+/// What a capability check is about: a path (read, write), a command (process) or a name (env).
+pub const CapOp = enum { read, write, process, env };
+
+/// A command's text and exit code.
+pub const Ran = struct { text: []const u8, code: i64 };
+
 /// The file effects of a run whose files go through the host's tools (codemode): each one is a
 /// tool call that the run's calls list shows. Null in `Io.effects`: the effects go through `sys`.
 pub const Effects = struct {
@@ -137,12 +148,61 @@ pub const Effects = struct {
     pub const VTable = struct {
         /// path's exact bytes through the read tool, or the tool's failure text.
         load: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Error!Loaded,
+        /// content written whole by the write tool: "" done, else the tool's failure text.
+        store: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            path: []const u8,
+            content: []const u8,
+        ) Error![]const u8,
+        /// The capability check of op on arg: "" allowed, else the refusal line.
+        cap: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            op: CapOp,
+            arg: []const u8,
+        ) Error![]const u8,
+        /// command run by the bash tool: its text and exit code.
+        process: *const fn (context: *anyopaque, arena: Allocator, command: []const u8) Error!Ran,
+        /// remove(3) of path (checked): null done, else the failure.
+        remove: *const fn (context: *anyopaque, arena: Allocator, path: []const u8) Error!?Fail,
+        /// rename(2) of from to to (both checked): null done, else the failure.
+        rename: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            from: []const u8,
+            to: []const u8,
+        ) Error!?Fail,
+        /// name's value in the environment bash gets; null: not set or empty.
+        getenv: *const fn (
+            context: *anyopaque,
+            arena: Allocator,
+            name: []const u8,
+        ) Error!?[]const u8,
     };
 
     pub fn load(effects: Effects, arena: Allocator, path: []const u8) Error!Loaded {
         return effects.vtable.load(effects.context, arena, path);
     }
 };
+
+/// io_cap: "" allowed, else the refusal line without its line feed. With no effects the
+/// script library runs with the user's rights: nothing to check.
+fn cap(io: *const Io, arena: Allocator, op: CapOp, arg: []const u8) Effects.Error![]const u8 {
+    const fx = io.effects orelse return "";
+    return std.mem.trimEnd(u8, try fx.vtable.cap(fx.context, arena, op, arg), "\n");
+}
+
+/// The failure of a refused path: "path: line", EACCES.
+fn refused(arena: Allocator, path: []const u8, line: []const u8) Allocator.Error!Fail {
+    return .{ .msg = try arena.print("{s}: {s}", .{ path, line }), .errno = EACCES };
+}
+
+/// path's bytes through the effects, else through `sys`.
+fn fetch(io: *const Io, arena: Allocator, path: []const u8) Effects.Error!Loaded {
+    if (io.effects) |fx| return fx.load(arena, path);
+    return load(io, arena, path);
+}
 
 /// Path's exact bytes (at most FILE_MAX), or why not.
 pub fn load(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!Loaded {
@@ -182,7 +242,7 @@ pub fn open_file(
     arena: Allocator,
     path: []const u8,
     mode: []const u8,
-) Allocator.Error!Opened {
+) Effects.Error!Opened {
     assert(mode_ok(mode));
     const plus = mode.len > 1 and mode[1] == '+';
     const m = mode[0];
@@ -193,12 +253,20 @@ pub fn open_file(
         .writable = m != 'r' or plus,
         .appends = m == 'a',
     };
+    if (m != 'w') {
+        const line = try cap(io, arena, .read, path);
+        if (line.len > 0) return .{ .fail = try refused(arena, path, line) };
+    }
+    if (f.writable) {
+        const line = try cap(io, arena, .write, path);
+        if (line.len > 0) return .{ .fail = try refused(arena, path, line) };
+    }
     // w truncates and a creates: stored at close even with no write; r+ and an existing file only
     // after a write
     f.dirty = m != 'r';
     var data: []const u8 = "";
     if (m != 'w') {
-        switch (try load(io, arena, path)) {
+        switch (try fetch(io, arena, path)) {
             .fail => |text| {
                 const fl = try fail_of(arena, path, text);
                 if (m == 'r' or fl.errno != ENOENT) return .{ .fail = fl };
@@ -218,15 +286,17 @@ pub fn open_file(
 
 /// io_store: a disk file's buffer stored; "" done, else why not. Append modes add their bytes to
 /// the file as it is now; r+ refuses when the file changed since open.
-pub fn store(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const u8 {
+pub fn store(io: *const Io, arena: Allocator, f: *File) Effects.Error![]const u8 {
     if (f.memory) {
         f.dirty = false;
         return "";
     }
+    const line = try cap(io, arena, .write, f.path);
+    if (line.len > 0) return line;
     var content: []const u8 = f.data.items;
     if (f.appends) {
         var cur: []const u8 = "";
-        switch (try load(io, arena, f.path)) {
+        switch (try fetch(io, arena, f.path)) {
             .fail => |text| {
                 const fl = try fail_of(arena, f.path, text);
                 if (fl.errno != ENOENT) return fl.msg;
@@ -235,12 +305,17 @@ pub fn store(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const 
         }
         content = try std.mem.concat(arena, u8, &.{ cur, f.added.items });
     } else if (f.same) {
-        switch (try load(io, arena, f.path)) {
+        switch (try fetch(io, arena, f.path)) {
             .fail => return CHANGED_LINE,
             .data => |d| if (!std.mem.eql(u8, d, f.orig)) return CHANGED_LINE,
         }
     }
-    const fail = try save(io, arena, f.path, content);
+    const fail = if (io.effects) |fx| written: {
+        // The write tool carries text: other bytes are refused, never changed.
+        if (!std.unicode.utf8ValidateSlice(content)) return BINARY_LINE;
+        const text = try fx.vtable.store(fx.context, arena, f.path, content);
+        break :written std.mem.trim(u8, text, " \t\r\n");
+    } else try save(io, arena, f.path, content);
     if (fail.len > 0) return fail;
     f.dirty = false;
     if (f.appends) {
@@ -255,7 +330,9 @@ pub fn store(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const 
 
 /// io_writable: g_write's check before its values; null when f takes writes.
 pub fn writable(f: *const File) ?Fail {
-    if (!f.writable or f.kind == .stdin) return .{ .msg = BAD_FD_LINE, .errno = EBADF };
+    if (!f.writable or f.kind == .stdin or f.kind == .pipe) {
+        return .{ .msg = BAD_FD_LINE, .errno = EBADF };
+    }
     return null;
 }
 
@@ -378,13 +455,22 @@ fn read_line(f: *File, keep: bool) []const u8 {
     return if (keep) rest[0 .. nl + 1] else rest[0..nl];
 }
 
-pub const Closed = union(enum) { done, standard, err: []const u8 };
+/// A pipe's close gives the command's exit code.
+pub const Closed = union(enum) { done, standard, pipe: i64, err: []const u8 };
 
 /// io_close: a disk file is stored when it changed (err: a failed store, to raise). ending: the
 /// end of the run closes it.
-pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Allocator.Error!Closed {
+pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Effects.Error!Closed {
     const f = io.get(id);
-    if (f.kind != .disk) return .standard;
+    switch (f.kind) {
+        .stdin, .stdout, .stderr => return .standard,
+        .pipe => {
+            f.closed = true;
+            f.data = .empty;
+            return .{ .pipe = f.code };
+        },
+        .disk => {},
+    }
     var fail: []const u8 = "";
     if (f.dirty) fail = try store(io, arena, f);
     f.closed = true;
@@ -410,7 +496,7 @@ pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Allocator.Erro
 }
 
 /// io_flush: a changed disk file is stored; "" done, else the error to raise.
-pub fn flush(io: *const Io, arena: Allocator, f: *File) Allocator.Error![]const u8 {
+pub fn flush(io: *const Io, arena: Allocator, f: *File) Effects.Error![]const u8 {
     if (f.kind != .disk or !f.dirty) return "";
     const fail = try store(io, arena, f);
     if (fail.len > 0) return arena.print("io: {s} was not written: {s}", .{ f.path, fail });
@@ -440,6 +526,26 @@ pub fn seek(f: *File, whence: ?SeekOrigin, offset: i64) Seek {
     };
     f.pos = @intCast(base + offset);
     return .{ .pos = base + offset };
+}
+
+/// io_popen: command run at once by the bash tool (effects only); the pipe reads its text.
+pub fn popen(io: *Io, arena: Allocator, command: []const u8) Effects.Error!Opened {
+    const fx = io.effects.?;
+    const line = try cap(io, arena, .process, command);
+    if (line.len > 0) return .{ .fail = .{ .msg = line, .errno = EACCES } };
+    const ran = try fx.vtable.process(fx.context, arena, command);
+    const file: File = .{ .kind = .pipe, .path = command, .readable = true, .code = ran.code };
+    return .{ .file = try add(io, arena, file, ran.text) };
+}
+
+pub const Executed = union(enum) { ran: Ran, fail: Fail };
+
+/// os_execute: command run by the bash tool (effects only), after the process check.
+pub fn os_execute(io: *Io, arena: Allocator, command: []const u8) Effects.Error!Executed {
+    const fx = io.effects.?;
+    const line = try cap(io, arena, .process, command);
+    if (line.len > 0) return .{ .fail = .{ .msg = line, .errno = EACCES } };
+    return .{ .ran = try fx.vtable.process(fx.context, arena, command) };
 }
 
 pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!FileId {
@@ -473,7 +579,12 @@ fn os_fail(
 }
 
 /// os.remove(path): a file or an empty directory.
-pub fn os_remove(io: *const Io, arena: Allocator, path: []const u8) Allocator.Error!?Fail {
+pub fn os_remove(io: *const Io, arena: Allocator, path: []const u8) Effects.Error!?Fail {
+    if (io.effects) |fx| {
+        const line = try cap(io, arena, .write, path);
+        if (line.len > 0) return try refused(arena, path, line);
+        return fx.vtable.remove(fx.context, arena, path);
+    }
     const dir = std.Io.Dir.cwd();
     dir.deleteFile(io.sys, path) catch |e| switch (e) {
         error.IsDir => dir.deleteDir(io.sys, path) catch |d| {
@@ -490,7 +601,14 @@ pub fn os_rename(
     arena: Allocator,
     from: []const u8,
     to: []const u8,
-) Allocator.Error!?Fail {
+) Effects.Error!?Fail {
+    if (io.effects) |fx| {
+        for ([_][]const u8{ from, to }) |path| {
+            const line = try cap(io, arena, .write, path);
+            if (line.len > 0) return try refused(arena, path, line);
+        }
+        return fx.vtable.rename(fx.context, arena, from, to);
+    }
     const dir = std.Io.Dir.cwd();
     std.Io.Dir.rename(dir, from, dir, to, io.sys) catch |e| {
         return try os_fail(arena, from, try arena.print("rename {s} to {s}", .{ from, to }), e);
@@ -498,8 +616,20 @@ pub fn os_rename(
     return null;
 }
 
-/// The value of environment variable name, or null when it is not set or empty.
-pub fn os_getenv(io: *const Io, name: []const u8) ?[]const u8 {
+pub const Env = union(enum) { value: ?[]const u8, refused: []const u8 };
+
+/// os.getenv: with effects the env check first (a credential name is refused), then bash's
+/// environment; else this process's.
+pub fn os_getenv(io: *const Io, arena: Allocator, name: []const u8) Effects.Error!Env {
+    const fx = io.effects orelse return .{ .value = env_value(io, name) };
+    const line = try cap(io, arena, .env, name);
+    if (line.len > 0) return .{ .refused = line };
+    if (name.len == 0 or std.mem.findScalar(u8, name, '=') != null) return .{ .value = null };
+    return .{ .value = try fx.vtable.getenv(fx.context, arena, name) };
+}
+
+/// The value of environment variable name in `Io.env`, or null when it is not set or empty.
+fn env_value(io: *const Io, name: []const u8) ?[]const u8 {
     const env = io.env orelse return null;
     const v = env.get(name) orelse return null;
     return if (v.len == 0) null else v;
@@ -509,7 +639,7 @@ pub fn os_getenv(io: *const Io, name: []const u8) ?[]const u8 {
 /// file is not created.
 pub fn os_tmpname(io: *Io, arena: Allocator) Allocator.Error![]const u8 {
     const fallback = if (@import("builtin").os.tag == .windows) "." else "/tmp";
-    const dir = os_getenv(io, "TMPDIR") orelse os_getenv(io, "TEMP") orelse os_getenv(
+    const dir = env_value(io, "TMPDIR") orelse env_value(io, "TEMP") orelse env_value(
         io,
         "TMP",
     ) orelse fallback;

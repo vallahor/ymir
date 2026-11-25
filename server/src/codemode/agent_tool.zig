@@ -47,6 +47,10 @@ log_dir: []const u8 = "",
 /// The secret values masked in a spill file besides the shapes; null: the shapes only.
 /// Must outlive the tool.
 secrets: ?*secret_mask.Known = null,
+/// The session's profile for codemode's io and os checks; null: the run's folder only.
+cap_source: ?codemode.CapSource = null,
+/// The environment bash gets: os.getenv reads it.
+env: []const []const u8 = &.{},
 /// The workspace a run's trace reads; null: the results have no trace.
 workspace: ?trace_module.Workspace = null,
 /// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.
@@ -453,6 +457,8 @@ fn run(
         .log_dir = tool.log_dir,
         .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
         .prerun_known = if (streamed) |slot| slot.stream.?.prerun_refused(args.code) else null,
+        .cap_source = tool.cap_source,
+        .env = tool.env,
         .files = tool.files(),
         .root = tool.root(),
         .notes = tool.notes,

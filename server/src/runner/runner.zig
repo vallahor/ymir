@@ -349,8 +349,9 @@ pub const HostNote = enum {
     /// `worker.updated` event, so it has a seq like the session's own events.
     @"host/worker.updated",
 };
-/// Words of an x-ymir/start environment name that may hold a credential.
-const START_SECRET_WORDS = [_][]const u8{
+/// Words of an x-ymir/start environment name that may hold a credential; codemode's os.getenv
+/// check (codemode/capability.zig) reads the same list.
+pub const START_SECRET_WORDS = [_][]const u8{
     "KEY",
     "TOKEN",
     "SECRET",

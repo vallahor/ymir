@@ -1,5 +1,6 @@
 //! Lua's io library of the script library: the Value glue of the file model in support/io.zig,
-//! on the real file system. io.popen is absent: proc.run runs programs. io.write to stdout goes
+//! on the real file system, or through `Io.effects` (codemode). io.popen is there only with the
+//! effects: the command runs through the bash tool at once. io.write to stdout goes
 //! to the text output by lines (an unfinished line goes out with the next newline or at the end
 //! of the run); stderr goes to the console output.
 const std = @import("std");
@@ -47,6 +48,7 @@ pub fn setup(ev: *Eval) Error!void {
         .{ "input", io_input }, .{ "output", io_output }, .{ "tmpfile", io_tmpfile },
     };
     for (fns) |f| try lib.set_fn(ev, io, f[0], f[1]);
+    if (st.core.effects != null) try lib.set_fn(ev, io, "popen", io_popen);
     try value.raw_set_str(
         &ev.o,
         ev.arena,
@@ -141,7 +143,7 @@ fn file_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!Fi
 }
 
 /// io_stdout: stdout's text; whole lines go out now, an unfinished one waits (end).
-fn write_stdout(ev: *Eval, s: []const u8) Error!void {
+pub fn write_stdout(ev: *Eval, s: []const u8) Error!void {
     const line = &ev.io.core.line;
     const start = line.items.len;
     try line.appendSlice(ev.arena, s);
@@ -183,7 +185,7 @@ fn write_to(
                 if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s,
             ),
             .disk => if (try cm_io.write_disk(ev.arena, f, s)) |fl| return result_fail(ev, fl),
-            .stdin => unreachable,
+            .stdin, .pipe => unreachable,
         }
     }
     return lib.ret1(ev, self);
@@ -324,6 +326,12 @@ fn close_file(ev: *Eval, id: FileId, ending: bool) Error![]const Value {
             try value.str_copy(&ev.o, ev.arena, cm_io.STD_CLOSE_LINE),
         ),
         .done => return lib.ret1(ev, value.TRUE),
+        .pipe => |code| return lib.ret3(
+            ev,
+            if (code == 0) value.TRUE else NIL,
+            try value.str_copy(&ev.o, ev.arena, "exit"),
+            value.int_value(code),
+        ),
     }
 }
 
@@ -412,6 +420,24 @@ fn io_input(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
 
 fn io_output(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     return default_file(ev, args, .output, "output");
+}
+
+pub const POPEN_WRITE_LINE = "io.popen: mode \"w\" is not supported here: the command runs " ++
+    "through the bash tool at once; write its input to a file and redirect it (cmd < file)";
+
+fn io_popen(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
+    const command = try check_path(ev, args, 0, "popen");
+    var mode: []const u8 = "r";
+    if (lib.arg(args, 1).kind != .nil) mode = try check_path(ev, args, 1, "popen");
+    const writes = std.mem.eql(u8, mode, "w");
+    if (!writes and !std.mem.eql(u8, mode, "r")) {
+        return lib.arg_error(ev, 1, "popen", "invalid mode");
+    }
+    if (writes) return eval.throw_at_caller(ev, POPEN_WRITE_LINE);
+    switch (try cm_io.popen(&ev.io.core, ev.arena, command)) {
+        .fail => |fl| return result_fail(ev, fl),
+        .file => return lib.ret1(ev, value.table_value(try new_table(ev))),
+    }
 }
 
 fn io_tmpfile(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {

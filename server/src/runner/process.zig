@@ -75,6 +75,8 @@ const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const start_scout = @import("../workers/start_scout.zig");
 const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
+const codemode_run = @import("../codemode/codemode.zig");
+const codemode_capability = @import("../codemode/capability.zig");
 const Store = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
 const checks_config = @import("../codemode/checks_config.zig");
@@ -918,6 +920,8 @@ pub fn run(
     );
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
+    session_catalog.codemode.cap_source = session_tools.cap_source();
+    session_catalog.codemode.env = session_tools.env;
     // The items' code takes its colours from the built-in grammars and the store's.
     var highlighter: highlight_module.Highlighter = .init(gpa, io, &session_catalog.store);
     defer highlighter.deinit();
@@ -3133,6 +3137,8 @@ const SessionTools = struct {
     /// The home's secrets that the shells hide and the hard locks refuse, with the grants.
     secret_set: home_secrets.Set,
     harness: Harness,
+    /// The environment every shell gets: codemode's os.getenv reads it.
+    env: []const []const u8 = &.{},
 
     const Inputs = struct {
         root: []const u8,
@@ -3240,6 +3246,7 @@ const SessionTools = struct {
             .read_trusted = inputs.tree_trusted,
         };
         session_tools.guard = inputs.guard;
+        session_tools.env = inputs.env;
         const roots_file = inputs.policy.library_roots_file;
         const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
         // The project is never a secret to its own session, as named and as it resolves.
@@ -3354,6 +3361,28 @@ const SessionTools = struct {
 
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
     /// null when the switch is off.
+    /// The profile of codemode's io and os checks: the one bash gets now.
+    fn cap_source(session_tools: *SessionTools) codemode_run.CapSource {
+        return .{ .context = session_tools, .profile = cap_profile };
+    }
+
+    fn cap_profile(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error!codemode_capability.Profile {
+        const session_tools: *SessionTools = @ptrCast(@alignCast(context));
+        var policy = try session_tools.secret_set.policy(arena);
+        policy.home = session_tools.secret_set.home;
+        policy.keep = session_tools.secret_set.keep;
+        return .{
+            .cwd = session_tools.harness.procs.root,
+            .io = session_tools.sandbox.io,
+            .sandbox = if (session_tools.profiles[0]) |*profile| profile else null,
+            .on = session_tools.sandbox.procs_switch().on(),
+            .policy = policy,
+        };
+    }
+
     fn start_profile(session_tools: *SessionTools) ?Profile {
         return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
     }

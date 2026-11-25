@@ -11,6 +11,8 @@ const helpers = @import("helpers.zig");
 const help_module = @import("help.zig");
 const file_helpers = @import("file_helpers.zig");
 const checks_config = @import("checks_config.zig");
+const capability = @import("capability.zig");
+const SandboxProfile = @import("../sandbox/profile.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -3611,4 +3613,75 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
                 "zz; fields: path, n, match, regex",
         },
     });
+}
+
+/// A fixed capability profile for the io and os checks.
+const CapFixture = struct {
+    profile: capability.Profile,
+
+    fn source(fixture: *CapFixture) codemode.CapSource {
+        return .{ .context = fixture, .profile = profile_of };
+    }
+
+    fn profile_of(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error!capability.Profile {
+        _ = arena;
+        const fixture: *CapFixture = @ptrCast(@alignCast(context));
+        return fixture.profile;
+    }
+};
+
+test "codemode io: a secret path and a write outside the write roots are refused; no file changes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "home/.ssh");
+    try tmp.dir.createDirPath(testing.io, "work");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.ssh/id_rsa", .data = "key" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const work = try std.fs.path.join(arena, &.{ root, "work" });
+    const secret = try std.fs.path.join(arena, &.{ home, ".ssh", "id_rsa" });
+    const outside = try std.fs.path.join(arena, &.{ root, "outside.txt" });
+    const sandbox: SandboxProfile = .{ .write_roots = &.{work} };
+    var fixture: CapFixture = .{ .profile = .{
+        .cwd = work,
+        .io = testing.io,
+        .sandbox = &sandbox,
+        .on = true,
+        .policy = .{ .home = home },
+    } };
+    const source = try arena.print(
+        "local _, a = io.open('{s}') local f, b = io.open('{s}', 'w') return a .. '|' .. b",
+        .{ secret, outside },
+    );
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .cap_source = fixture.source() },
+    );
+    const want = try arena.print("{s}: ymir: {s} is hidden by the sandbox (~/.ssh); no tool and " ++
+        "no script reads or writes it.|{s}: ymir: the OS sandbox profile refuses this write " ++
+        "({s}). Lua in codemode may write only where bash may: the project, its worktrees, the " ++
+        "temp dir and tool caches. Do not retry the same way: work inside the project, or ask " ++
+        "the user to turn the sandbox off (Settings → Security → OS sandbox).", .{
+        secret,
+        secret,
+        outside,
+        outside,
+    });
+    try testing.expectEqualStrings(want, result.text);
+    // No tool ran, the secret is as it was and no file came outside the write roots.
+    try testing.expectEqualStrings("", fake.calls.items);
+    const kept = try tmp.dir.readFileAlloc(testing.io, "home/.ssh/id_rsa", arena, .limited(16));
+    try testing.expectEqualStrings("key", kept);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "outside.txt", .{}));
 }

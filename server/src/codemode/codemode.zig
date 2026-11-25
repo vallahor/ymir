@@ -26,6 +26,9 @@ const json = @import("../lua/json.zig");
 const support_json = @import("../lua/support/json.zig");
 const coordination_module = @import("../runner/coordination.zig");
 const support_io = @import("../lua/support/io.zig");
+const io_lib = @import("../lua/io_lib.zig");
+const os_lib = @import("../lua/os_lib.zig");
+const capability = @import("capability.zig");
 const lua_load = @import("../lua/load.zig");
 const codec = @import("../wire/codec.zig");
 const prerun_module = @import("../policy/prerun.zig");
@@ -139,6 +142,12 @@ pub const Gate = struct {
     ) Allocator.Error![]const u8,
 };
 
+/// The capability profile now (the one bash gets), asked at each io or os effect.
+pub const CapSource = struct {
+    context: *anyopaque,
+    profile: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error!capability.Profile,
+};
+
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
 /// The run takes its result for the first equal call, while no call with an effect ran yet.
 pub const Prefetched = struct {
@@ -179,6 +188,10 @@ pub const Options = struct {
     /// (`Streamed.prerun_refused`): the run reports it and does not check again, so each
     /// refused call keeps one audit row. Null: the run checks.
     prerun_known: ?[]const u8 = null,
+    /// The session's profile for the checks of io and os; null: the run's folder only.
+    cap_source: ?CapSource = null,
+    /// The environment bash gets (NAME=VALUE): os.getenv reads it.
+    env: []const []const u8 = &.{},
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
     /// The bytes of one result the script may take (JOB_BYTES).
@@ -1518,10 +1531,158 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_string_field = string_field;
     ev.io.core.effects = .{ .context = ev, .vtable = &FILE_EFFECTS };
     try lua_load.setup_files(ev);
+    // io and os: each effect is a tool call after its capability check (support/io.zig).
+    try io_lib.setup(ev);
+    try os_lib.setup(ev);
+    ev.at_end = io_lib.end;
 }
 
 /// The script's file effects: each one is a catalog call that the calls list shows.
-const FILE_EFFECTS: support_io.Effects.VTable = .{ .load = effects_load };
+const FILE_EFFECTS: support_io.Effects.VTable = .{
+    .load = effects_load,
+    .store = effects_store,
+    .cap = effects_cap,
+    .process = effects_process,
+    .remove = effects_remove,
+    .rename = effects_rename,
+    .getenv = effects_getenv,
+};
+
+/// content written whole by the write tool: "" done, else the tool's failure text.
+fn effects_store(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    content: []const u8,
+) support_io.Effects.Error![]const u8 {
+    const ev: *Eval = @ptrCast(@alignCast(context));
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    const args = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .path = path, .content = content },
+        .{},
+    );
+    const effect = link.effect_of("write");
+    const result = try nested_call(ev, link.runner, "write", args, false, effect, .ok);
+    return if (result.failed) result.text else "";
+}
+
+/// The profile of the checks now: the session's, else the run's folder only.
+fn cap_profile(runner: *Runner, arena: Allocator) Allocator.Error!capability.Profile {
+    const options = runner.options;
+    if (options.cap_source) |source| return source.profile(source.context, arena);
+    return .{ .cwd = options.root, .io = options.io };
+}
+
+/// The capability check of op on arg: "" allowed, else the refusal line.
+fn effects_cap(
+    context: *anyopaque,
+    arena: Allocator,
+    op: support_io.CapOp,
+    arg: []const u8,
+) support_io.Effects.Error![]const u8 {
+    const ev: *Eval = @ptrCast(@alignCast(context));
+    const profile = try cap_profile(runner_of(ev), arena);
+    return (try capability.check(arena, profile, op, arg)).line;
+}
+
+/// command run by the bash tool, as data: its text and exit code. A refused or failed call
+/// raises its error, as tools.bash does.
+fn effects_process(
+    context: *anyopaque,
+    arena: Allocator,
+    command: []const u8,
+) support_io.Effects.Error!support_io.Ran {
+    const ev: *Eval = @ptrCast(@alignCast(context));
+    var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
+    const effect = link.effect_of("bash");
+    const result = try nested_call(ev, link.runner, "bash", args, true, effect, .ok);
+    if (result.failed) return eval.throw_at_caller(ev, result.text);
+    const Details = struct { exit: ?u32 = null };
+    const details = std.json.parseFromSliceLeaky(
+        Details,
+        arena,
+        result.details_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => Details{},
+    };
+    return .{ .text = result.text, .code = details.exit orelse 0 };
+}
+
+/// `text` in single quotes for bash.
+fn shell_quote(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(arena, '\'');
+    for (text) |ch| {
+        if (ch == '\'') try out.appendSlice(arena, "'\\''") else try out.append(arena, ch);
+    }
+    try out.append(arena, '\'');
+    return out.items;
+}
+
+/// A file operation run by bash: null done, else the failure of `path`.
+fn file_op(
+    context: *anyopaque,
+    arena: Allocator,
+    command: []const u8,
+    path: []const u8,
+) support_io.Effects.Error!?support_io.Fail {
+    const ran = try effects_process(context, arena, command);
+    if (ran.code == 0) return null;
+    return try support_io.fail_of(arena, path, ran.text);
+}
+
+/// remove(3) of path by bash on the absolute path: a file or an empty folder.
+fn effects_remove(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) support_io.Effects.Error!?support_io.Fail {
+    const ev: *Eval = @ptrCast(@alignCast(context));
+    const profile = try cap_profile(runner_of(ev), arena);
+    const q = try shell_quote(arena, try capability.absolute(arena, profile, path));
+    const command = try arena.print(
+        "if [ -d {s} ] && [ ! -L {s} ]; then rmdir -- {s}; else rm -- {s}; fi 2>&1",
+        .{ q, q, q, q },
+    );
+    return file_op(context, arena, command, path);
+}
+
+/// rename(2) as mv by bash on the absolute paths.
+fn effects_rename(
+    context: *anyopaque,
+    arena: Allocator,
+    from: []const u8,
+    to: []const u8,
+) support_io.Effects.Error!?support_io.Fail {
+    const ev: *Eval = @ptrCast(@alignCast(context));
+    const profile = try cap_profile(runner_of(ev), arena);
+    const command = try arena.print("mv -f -- {s} {s} 2>&1", .{
+        try shell_quote(arena, try capability.absolute(arena, profile, from)),
+        try shell_quote(arena, try capability.absolute(arena, profile, to)),
+    });
+    return file_op(context, arena, command, from);
+}
+
+/// name's value in the environment bash gets; null: not set or empty.
+fn effects_getenv(
+    context: *anyopaque,
+    arena: Allocator,
+    name: []const u8,
+) support_io.Effects.Error!?[]const u8 {
+    _ = arena;
+    const ev: *Eval = @ptrCast(@alignCast(context));
+    for (runner_of(ev).options.env) |entry| {
+        if (entry.len <= name.len or !std.mem.startsWith(u8, entry, name)) continue;
+        if (entry[name.len] != '=') continue;
+        const found = entry[name.len + 1 ..];
+        return if (found.len == 0) null else found;
+    }
+    return null;
+}
 
 /// path's exact bytes through the read tool (loadfile, dofile, require), or its failure text.
 fn effects_load(
