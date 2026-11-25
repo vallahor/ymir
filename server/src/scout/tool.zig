@@ -131,6 +131,12 @@ pub const Scout = struct {
             for (retained) |root| try add_library_root(arena, &dispatch, root);
         }
         // Scope follows the cleaned paths, not their spelling: `../`, case and drive forms.
+        if (inventory != null and query.get(request, "path") == null and
+            query.get(request, "paths") == null)
+        {
+            request.object = try request.object.clone(arena);
+            try request.object.put(arena, "path", .{ .string = "." });
+        }
         const parsed = try query.parse_roots(arena, request, access.base.checkout);
         const cleaned: []const []const u8 = if (parsed == .request) parsed.request.roots else &.{};
         const full_policy = dispatch.used.items.len > 0 or has_external(cleaned);
@@ -138,7 +144,7 @@ pub const Scout = struct {
             access.use_full_policy(scout.full_read_scope());
         }
         if (inventory != null) {
-            if (parsed == .failure and query.get(request, "path") != null)
+            if (parsed == .failure)
                 return dispatch_failure(arena, &dispatch, parsed.failure);
             if (try followup.blocked_source(arena, access.base, cleaned)) |reason|
                 return dispatch_failure(arena, &dispatch, reason);
@@ -149,14 +155,17 @@ pub const Scout = struct {
         if (access.base.read_scope != null) try access.pin_external(arena, cleaned);
         const context = scout.followup_context(access.view(), dispatch.used.items, full_policy);
         if (inventory) |opts| {
-            if (cleaned.len != 1 or !std.fs.path.isAbsolute(cleaned[0]) or
+            if (cleaned.len != 1 or (!std.fs.path.isAbsolute(cleaned[0]) and opts.mode != .tree) or
                 query.get(request, "paths") != null)
                 return dispatch_failure(arena, &dispatch, INVENTORY_MISSING);
             if (try followup.blocked_source(arena, context.tree, cleaned)) |reason|
                 return dispatch_failure(arena, &dispatch, reason);
             const external = @import("inventory_external.zig");
             const entered = try inventory_controls.entered_roots(arena, request);
-            const result = try external.page(arena, context.tree, cleaned[0], entered[0], opts, scout.bounds.entries_max, external.BYTES_MAX);
+            const result = if (std.fs.path.isAbsolute(cleaned[0]))
+                try external.page(arena, context.tree, cleaned[0], entered[0], opts, scout.bounds.entries_max, external.BYTES_MAX)
+            else
+                try @import("inventory_local.zig").page(arena, &context, cleaned[0], entered[0], opts);
             const page = switch (result) {
                 .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
                 .page => |p| p,

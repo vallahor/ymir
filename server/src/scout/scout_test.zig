@@ -873,6 +873,40 @@ fn expect_line(text: []const u8, expected: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "scout inventory: tree page counts measured subtrees and excludes denied files" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/readme.md", .data = "# target\n" },
+        .{ .path = "src/sub/t.txt", .data = "x\n" },
+        .{ .path = "src/private", .data = "secret" },
+    });
+    defer fixture.deinit();
+    var denied: Denied = .{ .path = "/checkout/src/private" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const args = "{\"path\":\"src\",\"mode\":\"tree\",\"limit\":1,\"json\":true}";
+    const result = try fixture.scout.call(arena, args, false);
+    try testing.expect(!result.failed);
+    const obj = (try std.json.parseFromSliceLeaky(Value, arena, result.text, .{})).object;
+    try testing.expect(obj.get("scan_partial").?.bool);
+    try testing.expect(obj.get("more").?.bool);
+    try testing.expectEqual(1, obj.get("next").?.object.get("offset").?.integer);
+    try testing.expectEqual(2, obj.get("counts").?.object.get("files").?.integer);
+    try testing.expectEqual(2, obj.get("counts").?.object.get("lines").?.integer);
+    try testing.expectEqual(11, obj.get("retrieval").?.object.get("source_bytes").?.integer);
+    const rows = obj.get("items").?.array.items;
+    try testing.expectEqual(1, rows.len);
+    try testing.expectEqualStrings("readme.md", rows[0].object.get("path").?.string);
+    try testing.expect(std.mem.find(u8, result.text, "private") == null);
+    try testing.expectEqual(2, fixture.memory.reads);
+    const simple = try fixture.scout.call(arena, "{\"mode\":\"tree\"}", false);
+    try testing.expect(!simple.failed);
+    try expect_line(simple.text, ".: 2 files, 2 folders; 2 lines in 2 measured text files " ++
+        "(summarized subtrees excluded)");
+}
+
 test "scout inventory: external page omits hidden bytes and checks the root" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -1332,7 +1366,6 @@ test "scout tool: a plain scout runs one orient, symbols or occurrences query" {
         .{ .request = "{\"path\":\"src\",\"depth\":2}", .text = inventory },
         .{ .request = "{\"offset\":0}", .text = inventory },
         .{ .request = "{\"limit\":5}", .text = inventory },
-        .{ .request = "{\"mode\":\"tree\"}", .text = inventory },
         .{ .request = "{\"watch\":true}", .text = inventory },
         .{ .request = "{\"path\":\"/elsewhere\"}", .text = "external source requires read_scope" },
         // With symbol or pattern the call is composed: watch=true is refused there.
