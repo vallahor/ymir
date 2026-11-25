@@ -252,11 +252,15 @@ pub const Client = struct {
     /// A framing error: close when the queue is sent.
     close_after: bool = false,
     level: Level = .drive,
+    /// How the client reached the host. The host listens only on its local Unix socket.
+    transport: Transport = .local_unix,
     device: std.ArrayList(u8) = .empty,
     since: [24]u8 = undefined,
     since_len: u8 = 0,
     subs: std.ArrayList(Sub) = .empty,
 };
+
+pub const Transport = enum { local_unix };
 
 pub const Call = struct {
     client: Ref,
@@ -1611,6 +1615,7 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
                 }
             }
         }
+        if (explicit != null and !may_grant(h, ref)) return reply_forbidden(h, ref, id, .admin);
         const folder = if (cwd.len > 0) cwd else entry.root;
         const grant = if (explicit orelse h.config.invocation_root) |wanted| grant: {
             if (runners.matching_root(h, entry.root, folder, wanted)) |match| break :grant match;
@@ -1736,6 +1741,19 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
         _ = remove_sub(h, @intCast(other_slot), session);
     }
     reply_raw(h, ref, id, .result, "{\"closed\":true,\"ended\":true}");
+}
+
+/// Who may grant a session its tree's trust with the create key: a client of the local Unix
+/// socket at a level that permits the admin methods. Another transport or level refuses it.
+fn may_grant(h: *Host, ref: Ref) bool {
+    const entry = h.client(ref) orelse return false;
+    return switch (entry.transport) {
+        .local_unix => switch (entry.level) {
+            .view, .mail => false,
+            // A local drive client is the session's user: it may call the admin methods.
+            .drive, .admin => true,
+        },
+    };
 }
 
 fn write_cancelled(

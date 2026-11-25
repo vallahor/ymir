@@ -80,6 +80,8 @@ const StubStarter = struct {
     /// The session of the last start; read after `starts` changes.
     session: [32]u8 = undefined,
     session_len: usize = 0,
+    /// Whether the last start carried an invocation trust grant.
+    granted: std.atomic.Value(bool) = .init(false),
 
     exit_status: ?host.Exit = null,
     child_gate: ?c.fd_t = null,
@@ -117,6 +119,7 @@ const StubStarter = struct {
         const length = @min(request.session.len, self.session.len);
         @memcpy(self.session[0..length], request.session[0..length]);
         self.session_len = length;
+        self.granted.store(request.invocation_root != null, .release);
         self.runner_fd.store(pair[1], .release);
         _ = self.starts.fetchAdd(1, .acq_rel);
         return .{ .fd = pair[0], .process = self.child_gate != null };
@@ -1467,6 +1470,120 @@ test "workspace trust: a host started with --trust reads the tree's shared setti
     // The runner of this host's sessions takes the grant, so the tree's file applies whole.
     const reply = try send_request(&client, &line, 2, "settings/read", read);
     try expect_setting(arena, reply, "thinking", "\"high\"", .project_shared);
+}
+
+/// A host with one project, a Git tree, and no grant of its own; its runners are stubs.
+const GrantHost = struct {
+    root: []const u8,
+    project: []const u8,
+    socket_path: []const u8,
+    stub: StubStarter = .{},
+    ready: Ready = .{},
+    clock: SystemClock,
+    resolved: project.Resolved,
+    thread: std.Thread = undefined,
+    code: u8 = 99,
+
+    fn start(grant: *GrantHost, arena: std.mem.Allocator) !void {
+        const io = testing.io;
+        const safe_root = @import("safe_root");
+        const root = try safe_root.create(arena, io, null);
+        errdefer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+            std.log.warn("grant host: remove {s}: {t}", .{ root, err });
+        const listen_dir = try arena.print("{s}/l", .{root});
+        const state = try arena.print("{s}/s", .{root});
+        try safe_root.init_git(testing.allocator, io, root, root);
+        try safe_root.require(testing.allocator, io, .{ .root = root, .project = root, .paths = &.{
+            listen_dir, state,
+        } });
+        try std.Io.Dir.cwd().createDirPath(io, state);
+        grant.* = .{
+            .root = root,
+            .project = undefined,
+            .socket_path = try arena.print("{s}/{s}", .{ listen_dir, host.SOCKET_FILE }),
+            .clock = .init(io),
+            .resolved = try project.resolve(testing.allocator, io, root, true),
+        };
+        errdefer grant.resolved.deinit(testing.allocator);
+        grant.project = &grant.resolved.id;
+        grant.thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+            .listen_dir = listen_dir,
+            .projects = &.{.{ .id = &grant.resolved.id, .root = root }},
+            .starter = grant.stub.starter(),
+            .clock = grant.clock.clock(),
+            .build = "test",
+            .state_root = state,
+            .ready = Ready.on_ready,
+            .ready_context = &grant.ready,
+            .pool_threads = 1,
+        }, &grant.code });
+        for (0..500) |_| {
+            if (grant.ready.done.load(.acquire)) break;
+            sleep_ms(10);
+        }
+        try testing.expect(grant.ready.done.load(.acquire));
+    }
+
+    fn stop(grant: *GrantHost) void {
+        host.request_stop();
+        grant.thread.join();
+        grant.resolved.deinit(testing.allocator);
+        std.Io.Dir.cwd().deleteTree(testing.io, grant.root) catch |err|
+            std.log.warn("grant host: remove {s}: {t}", .{ grant.root, err });
+    }
+
+    /// A client after the handshake at `level`.
+    fn connect(grant: *GrantHost, level: []const u8) !LineIn {
+        var client: LineIn = .{ .fd = try unix_socket.connect(grant.socket_path) };
+        errdefer host.fd_module.close(client.fd);
+        var line: [256]u8 = undefined;
+        const init = try std.mem.print(&line, "{{\"protocol_version\":1,\"level\":\"{s}\"}}", .{level});
+        var request: [512]u8 = undefined;
+        _ = try result_of(try send_request(&client, &request, 1, "initialize", init));
+        try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+        return client;
+    }
+
+    /// session/create params, with the create key for the project root when `key`.
+    fn create_params(grant: *GrantHost, arena: std.mem.Allocator, key: bool) ![]const u8 {
+        if (!key) return arena.print("{{\"project\":\"{s}\"}}", .{grant.project});
+        return arena.print(
+            "{{\"project\":\"{s}\",\"settings\":{{\"x-ymir/invocation-trust-root\":\"{s}\"}}}}",
+            .{ grant.project, grant.root },
+        );
+    }
+
+    /// Waits for start number `count`; returns the runner's end of its wire.
+    fn started(grant: *GrantHost, count: u32) !LineIn {
+        for (0..500) |_| {
+            if (grant.stub.starts.load(.acquire) >= count) break;
+            sleep_ms(10);
+        }
+        try testing.expectEqual(count, grant.stub.starts.load(.acquire));
+        return .{ .fd = grant.stub.runner_fd.load(.acquire) };
+    }
+};
+
+test "workspace trust: only a local client at a level that permits the admin methods grants with the create key" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var grant: GrantHost = undefined;
+    try grant.start(arena);
+    defer grant.stop();
+    var line: [1024]u8 = undefined;
+    var view = try grant.connect("view");
+    defer host.fd_module.close(view.fd);
+    const denied = try send_request(&view, &line, 2, "session/create", try grant.create_params(arena, true));
+    try testing.expect(std.mem.find(u8, denied, "\"need\":\"admin\"") != null);
+    try testing.expectEqual(0, grant.stub.starts.load(.acquire));
+    var local = try grant.connect("drive");
+    defer host.fd_module.close(local.fd);
+    _ = try result_of(try send_request(&local, &line, 2, "session/create", try grant.create_params(arena, true)));
+    const runner = try grant.started(1);
+    defer host.fd_module.close(runner.fd);
+    try testing.expect(grant.stub.granted.load(.acquire));
 }
 
 fn expect_setting(
