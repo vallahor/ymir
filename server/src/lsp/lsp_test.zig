@@ -211,14 +211,22 @@ test "scout client: reject an oversized relation result and changed targets" {
     var finder: TreeFinder = .{ .io = testing.io };
     defer finder.deinit();
     var receiver: scout_tool.Scout = .{
-        .io = testing.io, .tree = tree, .finder = finder.finder(), .store = null, .session = "",
-        .inventory_settings = &fixture.table, .inventory_client = &fixture.client,
+        .io = testing.io,
+        .tree = tree,
+        .finder = finder.finder(),
+        .store = null,
+        .session = "",
+        .inventory_settings = &fixture.table,
+        .inventory_client = &fixture.client,
     };
     const data = "fn alpha() void {\n    _ = alpha;\n}\n";
     try repo.writeFile(testing.io, .{ .sub_path = "large_relations.zig", .data = data });
     const large = try receiver.call(arena, "{\"path\":\"large_relations.zig\",\"depth\":1}", false);
     try testing.expect(!large.failed);
-    try expect_contains(large.text, "navigation error: relation response exceeds bounded parse limit");
+    try expect_contains(
+        large.text,
+        "navigation error: relation response exceeds bounded parse limit",
+    );
     try testing.expect(std.mem.find(u8, large.text, "[relation ") == null);
     try repo.writeFile(testing.io, .{ .sub_path = "use.zig", .data = data });
     const args = "{\"path\":\"use.zig\",\"depth\":1}";
@@ -243,8 +251,12 @@ test "scout client: render symbols failures at the receiver" {
     var tree = disk.tree();
     tree.checkout = fixture.workspace;
     var receiver: scout_tool.Scout = .{
-        .io = testing.io, .tree = tree, .finder = fixture.line_finder.finder(),
-        .store = null, .session = "", .inventory_client = &fixture.client,
+        .io = testing.io,
+        .tree = tree,
+        .finder = fixture.line_finder.finder(),
+        .store = null,
+        .session = "",
+        .inventory_client = &fixture.client,
         .inventory_settings = &fixture.table,
     };
     for ([_][]const u8{ "symbols_error.fk", "ended.fke" }, [_][]const u8{
@@ -254,10 +266,21 @@ test "scout client: render symbols failures at the receiver" {
         const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .depth = 1 }, .{});
         const result = try receiver.call(arena, args, false);
         try testing.expect(!result.failed);
-        try expect_contains(result.text, try arena.print("[LSP {s}: error; {s};", .{path, detail}));
+        try expect_contains(
+            result.text,
+            try arena.print(
+                "[LSP {s}: error; {s};",
+                .{
+                    path,
+                    detail,
+                },
+            ),
+        );
     }
     const late = try fixture.client.scout_document(arena, &fixture.table, .{
-        .root = fixture.workspace, .path = fixture.workspace, .bytes = "",
+        .root = fixture.workspace,
+        .path = fixture.workspace,
+        .bytes = "",
     }, .symbols, 0);
     try testing.expectEqualStrings("exploration deadline reached", late.failed.detail);
     fixture.client.mutex.lockUncancelable(testing.io);
@@ -275,19 +298,50 @@ test "scout client: use admitted bytes when the file becomes a folder" {
     const arena = fixture.arena_state.allocator();
     try fixture.tmp.dir.deleteFile(testing.io, "ws/a.fk");
     try fixture.tmp.dir.createDir(testing.io, "ws/a.fk", .default_dir);
-    const doc: Client.ScoutDocument = .{ .path = try std.fs.path.join(arena, &.{ fixture.workspace, "a.fk" }), .root = fixture.workspace, .bytes = SOURCE };
+    const doc: Client.ScoutDocument = .{
+        .path = try std.fs.path.join(
+            arena,
+            &.{
+                fixture.workspace,
+                "a.fk",
+            },
+        ),
+        .root = fixture.workspace,
+        .bytes = SOURCE,
+    };
     const deadline = fixture.system.clock().monotonic_ns() + 5 * std.time.ns_per_s;
     {
         fixture.client.mutex.lockUncancelable(testing.io);
         defer fixture.client.mutex.unlock(testing.io);
-        const busy = try fixture.client.scout_document(arena, &fixture.table, doc, .symbols, deadline);
+        const busy = try fixture.client.scout_document(
+            arena,
+            &fixture.table,
+            doc,
+            .symbols,
+            deadline,
+        );
         try testing.expectEqual(.busy, busy.failed.status);
         try testing.expectEqual(0, fixture.servers.count());
     }
-    const answer = try fixture.client.scout_document(arena, &fixture.table, doc, .symbols, deadline);
+    const answer = try fixture.client.scout_document(
+        arena,
+        &fixture.table,
+        doc,
+        .symbols,
+        deadline,
+    );
     try testing.expect(answer == .ready);
     try expect_contains(try std.json.Stringify.valueAlloc(arena, answer.ready.value, .{}), "alpha");
-    const refs = try fixture.client.scout_document(arena, &fixture.table, doc, .{ .references = .{ .line = 0, .character = 3 } }, deadline);
+    const refs = try fixture.client.scout_document(
+        arena,
+        &fixture.table,
+        doc,
+        .{ .references = .{
+            .line = 0,
+            .character = 3,
+        } },
+        deadline,
+    );
     try testing.expect(refs == .ready);
     try testing.expectEqual(1, fixture.servers.count());
 }

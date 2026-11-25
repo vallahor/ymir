@@ -35,14 +35,16 @@ pub fn fill(
     const reply = try client.scout_locked(arena, settings, doc, .symbols, deadline);
     switch (reply) {
         .failed => |f| {
-            entry.status = @tagName(f.status);
+            entry.status = switch (f.status) {
+                inline else => |v| @field(page.Status, @tagName(v)),
+            };
             entry.detail = prefix(f.detail, 384);
             if (f.status == .busy) return;
         },
         .ready => |v| try select_symbols(arena, entry, doc.path, v.value, seeds, client, deadline),
     }
     if (seeds.len == 0 or edges.items.len == EDGES_MAX) {
-        entry.relation_status = "skipped";
+        entry.relation_status = .skipped;
         entry.relation_detail = SKIP;
         return;
     }
@@ -50,11 +52,14 @@ pub fn fill(
     var omitted: usize = 0;
     const begin = edges.items.len;
     const seed_max = @min(2, seeds.len);
-    var status: []const u8 = "empty";
+    var status: page.Status = .empty;
     var detail: []const u8 = "no admitted relations in bounded LSP results; not proof of absence";
     seeds_loop: for (seeds[0..seed_max]) |seed| {
         const column = exact_column(doc.bytes, seed) orelse continue;
-        const pos: @FieldType(Client.ScoutAction, "references") = .{ .line = seed.line - 1, .character = column };
+        const pos: @FieldType(Client.ScoutAction, "references") = .{
+            .line = seed.line - 1,
+            .character = column,
+        };
         for ([_]EdgeKind{ .references, .definition }) |kind| {
             if (edges.items.len == EDGES_MAX) break :seeds_loop;
             const op: Client.ScoutAction = switch (kind) {
@@ -65,7 +70,9 @@ pub fn fill(
             const value = switch (result) {
                 .ready => |v| v,
                 .failed => |f| {
-                    status = @tagName(f.status);
+                    status = switch (f.status) {
+                        inline else => |v| @field(page.Status, @tagName(v)),
+                    };
                     detail = f.detail;
                     break :seeds_loop;
                 },
@@ -75,14 +82,14 @@ pub fn fill(
                 .object => &.{value.value},
                 .null => &.{},
                 else => {
-                    status = "error";
+                    status = .@"error";
                     detail = "unsupported relation response";
                     break :seeds_loop;
                 },
             };
             for (locations, 0..) |loc, i| {
                 if (client.options.clock.monotonic_ns() >= deadline) {
-                    status = "timeout";
+                    status = .timeout;
                     detail = "exploration deadline reached";
                     break :seeds_loop;
                 }
@@ -107,20 +114,29 @@ pub fn fill(
                 for (edges.items[begin..]) |old| {
                     if (std.meta.eql(old.kind, edge.kind) and old.line == edge.line and
                         old.column == edge.column and old.target_line == edge.target_line and
-                        old.target_last == edge.target_last and old.target_column == edge.target_column and
+                        old.target_last == edge.target_last and
+                        old.target_column == edge.target_column and
                         std.mem.eql(u8, old.target_path, edge.target_path)) break;
                 } else try edges.append(arena, edge);
             }
             if (edges.items.len > begin) {
-                status = "confirmed";
-                detail = "LSP-confirmed bounded definition/reference relations; not a complete call graph";
+                status = .confirmed;
+                detail = "LSP-confirmed bounded definition/reference " ++
+                    "relations; not a complete call graph";
             }
         }
     }
     entry.relation_status = status;
-    entry.relation_detail = try arena.print("{s}; rejected targets {d}; omitted returned targets " ++
-        "{d}; bounds: 2 seeds, 4 requests, 8 targets/request, 4 edges; unqueried relations unknown; " ++
-        "page limit omitted 0; targets outside scanned measured source files not admitted, remain unknown", .{ detail, rejected, omitted });
+    entry.relation_detail = try arena.print("{s}; rejected targets {d}; omitted returned " ++
+        "targets " ++
+        "{d}; bounds: 2 seeds, 4 requests, 8 " ++
+        "targets/request, 4 edges; unqueried relations unknown; " ++
+        "page limit omitted 0; targets outside scanned " ++
+        "measured source files not admitted, remain unknown", .{
+        detail,
+        rejected,
+        omitted,
+    });
 }
 
 fn prefix(s: []const u8, max: usize) []const u8 {
@@ -198,7 +214,7 @@ fn select_symbols(
         .array => |a| a.items,
         .null => &.{},
         else => {
-            entry.status = "error";
+            entry.status = .@"error";
             entry.detail = "unsupported document symbols response";
             return;
         },
@@ -208,7 +224,7 @@ fn select_symbols(
     var defs: std.ArrayList(page.ServerSymbol) = .empty;
     while (depth > 0 and left > 0 and defs.items.len < SYMBOLS_MAX) {
         if (client.options.clock.monotonic_ns() >= deadline) {
-            entry.status = "timeout";
+            entry.status = .timeout;
             entry.detail = "exploration deadline reached";
             return;
         }
@@ -224,7 +240,19 @@ fn select_symbols(
         const source = string(loc, "uri");
         if (source.len > 0 and !std.mem.eql(u8, source, uri)) continue;
         const name = string(node, "name");
-        const full = if (f.prefix.len == 0) name else try arena.print("{s}.{s}", .{ prefix(f.prefix, 128), prefix(name, 128) });
+        const full = if (f.prefix.len == 0) name else try arena.print(
+            "{s}.{s}",
+            .{
+                prefix(
+                    f.prefix,
+                    128,
+                ),
+                prefix(
+                    name,
+                    128,
+                ),
+            },
+        );
         if (depth < DEPTH_MAX) if (get(node, "children")) |kids| if (kids == .array) {
             frames[depth] = .{ .nodes = kids.array.items, .prefix = full };
         };
@@ -246,21 +274,50 @@ fn select_symbols(
         if (!matches) continue;
         for (defs.items) |d| {
             if (d.line == line and std.mem.eql(u8, d.name, full)) break;
-        } else try defs.append(arena, .{ .line = line, .last = last, .kind = lsp.symbol_kind_name(integer(node, "kind") orelse 0), .name = prefix(full, 128) });
+        } else try defs.append(
+            arena,
+            .{
+                .line = line,
+                .last = last,
+                .kind = lsp.symbol_kind_name(integer(
+                    node,
+                    "kind",
+                ) orelse 0),
+                .name = prefix(
+                    full,
+                    128,
+                ),
+            },
+        );
     }
-    entry.status = if (defs.items.len == 0) "empty" else if (seeds.len == 0) "recovery" else "confirmed";
+    entry.status = if (defs.items.len == 0)
+        .empty
+    else if (seeds.len == 0)
+        .recovery
+    else
+        .confirmed;
     entry.detail = if (seeds.len == 0)
         "limited unranked LSP recovery: no source symbols selected; not task confirmations"
     else if (defs.items.len == 0)
         "selected source declarations absent from bounded LSP results; not proof of absence"
     else
         "LSP-confirmed selected source declarations; not a reference or call graph";
-    if (left == 0) entry.detail = try arena.print("{s}; symbol traversal limit reached", .{entry.detail});
+    if (left == 0) entry.detail = try arena.print(
+        "{s}; symbol traversal limit reached",
+        .{entry.detail},
+    );
     if (defs.items.len > 0) {
         entry.definitions = defs.items;
         const q = std.json.fmt(path, .{});
         const n = defs.items[0].line;
-        entry.recovery = try arena.print("Bounded relations only; use explicit navigation for more. " ++
-            "lsp{{action=\"definition\",path={f},line={d}}}; lsp{{action=\"references\",path={f},line={d}}}", .{ q, n, q, n });
+        entry.recovery = try arena.print("Bounded relations only; use explicit navigation " ++
+            "for more. " ++
+            "lsp{{action=\"definition\",path={f},line={d}}}; " ++
+            "lsp{{action=\"references\",path={f},line={d}}}", .{
+            q,
+            n,
+            q,
+            n,
+        });
     }
 }

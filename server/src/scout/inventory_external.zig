@@ -10,13 +10,35 @@ const confine = @import("../search/confine.zig");
 const EXTERNAL_BYTES = 2048;
 pub const Outcome = union(enum) { page: pages.Page, failure: []const u8 };
 
-pub fn page(arena: Allocator, tree: Tree, root: []const u8, entered: []const u8, opts: Options, entries_max: u32, budget: u32) Allocator.Error!Outcome {
-    const kind = tree.kind(root) orelse return .{ .failure = try arena.print("scout needs an existing non-symlink file or directory: {s}", .{entered}) };
+pub fn page(
+    arena: Allocator,
+    tree: Tree,
+    root: []const u8,
+    entered: []const u8,
+    opts: Options,
+    entries_max: u32,
+    budget: u32,
+) Allocator.Error!Outcome {
+    const kind = tree.kind(root) orelse return .{ .failure = try arena.print(
+        "scout needs an existing non-symlink file or " ++
+            "directory: {s}",
+        .{entered},
+    ) };
     var rows: std.ArrayList(pages.Item) = .empty;
     var rules: Rules = .{ .source_left = Rules.FILE_MAX };
     var cut = false;
     switch (kind) {
-        .file => try rows.append(arena, .{ .path = std.fs.path.basename(root), .kind = .file, .bytes = size(tree, root) orelse 0 }),
+        .file => try rows.append(
+            arena,
+            .{
+                .path = std.fs.path.basename(root),
+                .kind = .file,
+                .bytes = size(
+                    tree,
+                    root,
+                ) orelse 0,
+            },
+        ),
         .directory => {
             const listed = try tree.list(arena, root, entries_max);
             cut = listed.cut;
@@ -31,17 +53,37 @@ pub fn page(arena: Allocator, tree: Tree, root: []const u8, entered: []const u8,
                     continue;
                 }
                 if (rules.ignores(levels, path, e.kind == .directory)) continue;
-                try rows.append(arena, .{ .path = e.name, .kind = if (e.kind == .directory) .directory else .file, .bytes = size(tree, path) orelse continue });
+                try rows.append(
+                    arena,
+                    .{
+                        .path = e.name,
+                        .kind = if (e.kind == .directory) .directory else .file,
+                        .bytes = size(
+                            tree,
+                            path,
+                        ) orelse continue,
+                    },
+                );
             }
         },
     }
     if (cut and opts.offset > 0) return .{
-        .failure = "inventory entry cap reached; incomplete scan cannot resume by offset; narrow the scope",
+        .failure = "inventory entry cap reached; incomplete scan " ++
+            "cannot resume by offset; narrow the scope",
     };
-    var p: pages.Page = .{ .path = entered, .mode = .tree, .stage = .inventory, .offset = opts.offset, .limit = opts.limit, .scan_partial = cut or rules.partial, .coverage = if (cut) "explicit external inventory: entry cap reached; omitted entries " ++
-        "unknown; this incomplete scan cannot be resumed by offset; narrow the scope; " ++
-        "no source contents or LSP" else "explicit external scope: shallow metadata only; " ++
-        "hidden entries and symlinks omitted; no file contents or LSP" };
+    var p: pages.Page = .{
+        .path = entered,
+        .mode = .tree,
+        .stage = .inventory,
+        .offset = opts.offset,
+        .limit = opts.limit,
+        .scan_partial = cut or rules.partial,
+        .coverage = if (cut) "explicit external inventory: entry cap reached; " ++
+            "omitted entries " ++
+            "unknown; this incomplete scan cannot be resumed by offset; narrow the scope; " ++
+            "no source contents or LSP" else "explicit external scope: shallow metadata only; " ++
+            "hidden entries and symlinks omitted; no file contents or LSP",
+    };
     const start = @min(opts.offset, rows.items.len);
     const end = @min(rows.items.len, start + opts.limit);
     for (start..end) |index| {
@@ -54,7 +96,13 @@ pub fn page(arena: Allocator, tree: Tree, root: []const u8, entered: []const u8,
         }
     }
     p.more = !cut and start + p.items.len < rows.items.len;
-    if (p.more) p.next = .{ .path = entered, .mode = if (opts.mode_set) @tagName(opts.mode) else "", .depth = 1, .offset = @intCast(start + p.items.len), .limit = opts.limit };
+    if (p.more) p.next = .{
+        .path = entered,
+        .mode = if (opts.mode_set) @tagName(opts.mode) else "",
+        .depth = 1,
+        .offset = @intCast(start + p.items.len),
+        .limit = opts.limit,
+    };
     try pages.render(arena, &p);
     return .{ .page = p };
 }

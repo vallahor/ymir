@@ -39,13 +39,17 @@ pub fn folded(w: *Watches) void {
 }
 fn number(v: Value, field: []const u8, fallback: i64) i64 {
     const x = v.object.get(field) orelse return fallback;
-    return if (x == .integer) x.integer else 0;
+    return switch (x) {
+        .integer => x.integer,
+        .float => |f| if (f >= -0x1p63 and f < 0x1p63) @intFromFloat(f) else 0,
+        else => 0,
+    };
 }
 fn string(v: Value, field: []const u8) []const u8 {
     return query.string_of(v.object.get(field)) orelse "";
 }
 pub fn key(arena: Allocator, cwd: []const u8, request: Value) Allocator.Error!?[]const u8 {
-    if (request != .object) return null;
+    if (request != .object or controls.blank_member(request)) return null;
     for ([_][]const u8{ "focus", "queries", "expand", "run", "investigation_id" }) |name| {
         if (request.object.get(name) != null) return null;
     }

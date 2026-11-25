@@ -153,6 +153,8 @@ pub const Scout = struct {
             scope_request.object = try request.object.clone(arena);
             try scope_request.object.put(arena, "path", .{ .string = "." });
         }
+        if (inventory_controls.blank_member(scope_request))
+            return dispatch_failure(arena, &dispatch, "paths must contain nonempty strings");
         const parsed = try query.parse_roots(arena, scope_request, access.base.checkout);
         const cleaned = switch (parsed) {
             .request => |valid| valid.roots,
@@ -173,18 +175,15 @@ pub const Scout = struct {
         if (request == .object and request.object.get("focus") != null) {
             return failure(FOCUS_REMOVED);
         }
-        var inventory: ?inventory_controls.Options = null;
-        if (try plain_request(arena, request, access.base.checkout)) |plain| switch (plain) {
-            .composed => |composed| request = composed,
-            .inventory => |opts| inventory = opts,
-            .failure => |reason| return failure(reason),
-        };
+        const route = try request_route(arena, request, has_external(cleaned));
+        if (route == .failure) return failure(route.failure);
         if (!try access.pin_libraries(arena, dispatch.used.items)) {
             return dispatch_failure(arena, &dispatch, "scout library root unavailable");
         }
         if (access.base.read_scope != null) try access.pin_external(arena, cleaned);
         const context = scout.followup_context(access.view(), dispatch.used.items, full_policy);
-        if (inventory) |opts| {
+        if (route == .inventory) {
+            const opts = route.inventory;
             if (try inventory_packet.blocked(arena, context.tree, cleaned)) |reason|
                 return dispatch_failure(arena, &dispatch, reason);
             const packet = switch (try inventory_packet.make(
@@ -202,9 +201,9 @@ pub const Scout = struct {
             const encoded = packet.encoded;
             const rows = if (opts.json) encoded else packet.text;
             var shown = rows;
-            if (!opts.json and !opts.watch and scout.session.len != 0 and
-                rows.len + RECALL_FRAME_BYTES <= scout.bounds.packet_bytes_max) if (scout.store) |store|
-            {
+            const fits = rows.len + RECALL_FRAME_BYTES <= scout.bounds.packet_bytes_max;
+            const retain = !opts.json and !opts.watch and scout.session.len != 0 and fits;
+            if (retain) if (scout.store) |store| {
                 const scope = try request_scope(arena, &dispatch, context.tree.checkout, cleaned);
                 if (try store.put_evidence(arena, .{
                     .text = rows,
@@ -227,7 +226,9 @@ pub const Scout = struct {
             if (opts.watch) {
                 result.text = (try secret_mask.mask(arena, result.text, scout.secrets)).text;
                 if (structured) result.details_json = (try secret_mask.mask_json(
-                    arena, result.details_json, scout.secrets,
+                    arena,
+                    result.details_json,
+                    scout.secrets,
                 )).text;
                 if (id) |key| if (scout.watches != null) {
                     ticket.?.* = .{
@@ -240,13 +241,12 @@ pub const Scout = struct {
             }
             return result;
         }
-        const outcome = if (query.get(request, "investigation_id") != null or
-            query.get(request, "run") != null)
-            try followup.investigate(&context, arena, request)
-        else if (query.get(request, "expand") != null)
-            try followup.expand(&context, arena, request)
-        else
-            try scout.discover(arena, &context, request);
+        const outcome = switch (route) {
+            .investigation => try followup.investigate(&context, arena, request),
+            .expansion => try followup.expand(&context, arena, request),
+            .composed => |composed| try scout.discover(arena, &context, composed),
+            .inventory, .failure => unreachable,
+        };
         const ready = switch (outcome) {
             .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
             .stopped => return .{ .text = "scout watch stopped" },
@@ -284,7 +284,12 @@ pub const Scout = struct {
         errdefer batch.deinit();
         for (w.items[0..w.count], 0..) |entry, index| {
             if (stop.load(.acquire)) break;
-            switch (gate.check(.{ .id = "scout-watch", .name = "scout", .args = entry.args, .stop = stop })) {
+            switch (gate.check(.{
+                .id = "scout-watch",
+                .name = "scout",
+                .args = entry.args,
+                .stop = stop,
+            })) {
                 .allow => {},
                 .deny, .ask => continue,
             }
@@ -349,6 +354,20 @@ pub const Scout = struct {
         request: JsonValue,
     ) Allocator.Error!followup.Outcome {
         const tree = context.tree;
+        if (!request.object.contains("path") and !request.object.contains("paths"))
+            return .{ .failure = "composed scout requires explicit path or paths" };
+        if (request.object.get("view")) |view| {
+            const name = query.string_of(view) orelse "";
+            if (std.meta.stringToEnum(enum { compact, summary, paths, full }, name) == null) {
+                return .{ .failure = try arena.print("view {f} is unknown: view must be " ++
+                    "\"compact\" (identities; \"summary\" and " ++
+                    "\"paths\" are aliases) or \"full\" " ++
+                    "(bodies); narrow the listing with path or paths", .{std.json.fmt(
+                    name,
+                    .{},
+                )}) };
+            }
+        }
         const parsed = switch (try query.parse_request(arena, request, tree.checkout)) {
             .request => |valid| valid,
             .failure => |reason| return .{ .failure = reason },
@@ -358,7 +377,7 @@ pub const Scout = struct {
         if (try followup.blocked_selectors(arena, tree, parsed.queries)) |reason|
             return .{ .failure = reason };
         // A stop is admission only: no folder, ignore file or source is read
-        // (a0301b53d:src/harness/scout_query.odin:744-745).
+        // This also applies to a missing source.
         if (query.get(request, "watch")) |watch| {
             if (watch == .bool and !watch.bool) return .stopped;
         }
@@ -814,26 +833,24 @@ const CallTree = struct {
 pub const Watches = @import("watch.zig");
 const inventory_controls = @import("inventory_controls.zig");
 const inventory_packet = @import("inventory_packet.zig");
-const Plain = union(enum) {
+const Route = union(enum) {
+    investigation,
+    expansion,
     composed: JsonValue,
     inventory: inventory_controls.Options,
     failure: []const u8,
 };
 
-/// A plain scout (no queries, expand, run, investigation_id or mode) as the reference reads it
-/// (a0301b53d:src/harness/scout_scopes.odin:128-145): `symbol` gives one symbols query,
-/// `pattern` one occurrences query, else one orient query with the id "orientation"; with no
-/// path or paths the path is ".". The other controls stay. null: not a plain scout.
-fn plain_request(
+/// Select the route after admission. Only plain requests need an implicit query.
+fn request_route(
     arena: Allocator,
     request: JsonValue,
-    checkout: []const u8,
-) Allocator.Error!?Plain {
-    if (request != .object) return null;
+    external: bool,
+) Allocator.Error!Route {
     const object = request.object;
-    for ([_][]const u8{ "queries", "expand", "run", "investigation_id" }) |key| {
-        if (object.get(key) != null) return null;
-    }
+    if (object.contains("investigation_id") or object.contains("run")) return .investigation;
+    if (object.contains("expand")) return .expansion;
+    if (object.contains("queries")) return .{ .composed = request };
     if (object.get("mode")) |mode| {
         if (mode == .string and mode.string.len > 0) return inventory_request(arena, request);
     }
@@ -845,23 +862,17 @@ fn plain_request(
     var composed: std.json.ObjectMap = .empty;
     var it = object.iterator();
     while (it.next()) |entry| {
-        const key = entry.key_ptr.*;
-        if (std.mem.eql(u8, key, "symbol") or std.mem.eql(u8, key, "pattern")) continue;
-        try composed.put(arena, key, entry.value_ptr.*);
+        try composed.put(arena, entry.key_ptr.*, entry.value_ptr.*);
     }
     if (object.get("path") == null and object.get("paths") == null) {
         try composed.put(arena, "path", .{ .string = "." });
     }
+    _ = composed.orderedRemove("symbol");
+    _ = composed.orderedRemove("pattern");
     if (symbol == null and pattern == null) {
-        // watch=false stops after admission, on the composed route.
-        const stop = if (object.get("watch")) |watch| watch == .bool and !watch.bool else false;
+        if (external) return inventory_request(arena, request);
         for ([_][]const u8{ "depth", "offset", "limit", "watch" }) |key| {
-            if (object.get(key) != null and !(stop and std.mem.eql(u8, key, "watch")))
-                return inventory_request(arena, request);
-        }
-        const roots = try query.parse_roots(arena, .{ .object = composed }, checkout);
-        if (roots == .request and has_external(roots.request.roots)) {
-            return inventory_request(arena, request);
+            if (object.contains(key)) return inventory_request(arena, request);
         }
     }
     var spec: std.json.ObjectMap = .empty;
@@ -883,7 +894,7 @@ fn plain_request(
     return .{ .composed = .{ .object = composed } };
 }
 
-fn inventory_request(arena: Allocator, request: JsonValue) Allocator.Error!?Plain {
+fn inventory_request(arena: Allocator, request: JsonValue) Allocator.Error!Route {
     return switch (try @import("inventory_controls.zig").parse(arena, request)) {
         .failure => |reason| .{ .failure = reason },
         .ready => |opts| .{ .inventory = opts },
@@ -952,7 +963,12 @@ fn failure(text: []const u8) Result {
 
 fn watch_body(arena: Allocator, json: bool, text: []const u8) Allocator.Error![]const u8 {
     if (!json) return text;
-    const page = std.json.parseFromSliceLeaky(JsonValue, arena, text, .{}) catch |err| switch (err) {
+    const page = std.json.parseFromSliceLeaky(
+        JsonValue,
+        arena,
+        text,
+        .{},
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return text,
     };
@@ -1124,7 +1140,10 @@ pub const ScoutCatalog = struct {
                 failure("interrupted")
             else
                 try scout_catalog.scout.execute(
-                    slot.memory.allocator(), args_json, options.structured, &slot.ticket,
+                    slot.memory.allocator(),
+                    args_json,
+                    options.structured,
+                    &slot.ticket,
                 );
             slot.used = true;
             return @fromBackingInt(SCOUT_BIT | @as(u32, @intCast(index)));

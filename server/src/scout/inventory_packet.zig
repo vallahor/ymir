@@ -41,17 +41,37 @@ pub fn make(
     if (multi) opts.offset %= controls.ROOT_STRIDE;
     var sources: local.Sources = .{};
     const result = if (std.fs.path.isAbsolute(roots[selected]))
-        try external.page(arena, ctx.tree, roots[selected], names[selected], opts, ctx.bounds.entries_max, external.BYTES_MAX)
+        try external.page(
+            arena,
+            ctx.tree,
+            roots[selected],
+            names[selected],
+            opts,
+            ctx.bounds.entries_max,
+            external.BYTES_MAX,
+        )
     else
-        try local.page(arena, ctx, roots[selected], names[selected], opts, &sources,
-            settings != null and opts.mode == .definitions);
+        try local.page(
+            arena,
+            ctx,
+            roots[selected],
+            names[selected],
+            opts,
+            &sources,
+            settings != null and opts.mode == .definitions,
+        );
     var page = switch (result) {
         .failure => |reason| return .{ .failure = reason },
         .page => |p| p,
     };
     if (opts.mode == .definitions and !std.fs.path.isAbsolute(roots[selected])) {
         try @import("inventory_navigation.zig").append(
-            arena, ctx.tree, &sources, settings, client, &page,
+            arena,
+            ctx.tree,
+            &sources,
+            settings,
+            client,
+            &page,
         );
         try pages.render(arena, &page);
         if (!try pages.fits(page, pages.FRAME_RESERVE)) {
@@ -85,12 +105,27 @@ pub fn make(
     var inventories: std.json.Array = .init(arena);
     for (roots, names, 0..) |root, name, i| {
         if (i == selected or !std.fs.path.isAbsolute(root)) continue;
-        const extra = try external.page(arena, ctx.tree, root, name, .{ .limit = 8 }, ctx.bounds.entries_max, external.BYTES_MAX);
+        const extra = try external.page(
+            arena,
+            ctx.tree,
+            root,
+            name,
+            .{ .limit = 8 },
+            ctx.bounds.entries_max,
+            external.BYTES_MAX,
+        );
         const inv = switch (extra) {
             .page => |p| p,
             .failure => |reason| return .{ .failure = reason },
         };
-        try inventories.append(try decode(arena, try std.json.Stringify.valueAlloc(arena, inv, pages.ENCODE)));
+        try inventories.append(try decode(
+            arena,
+            try std.json.Stringify.valueAlloc(
+                arena,
+                inv,
+                pages.ENCODE,
+            ),
+        ));
         w.print("\n{s}", .{inv.text}) catch return error.OutOfMemory;
     }
     if (inventories.items.len > 0)
@@ -101,7 +136,10 @@ pub fn make(
         var next: Value = .{ .object = try request.object.clone(arena) };
         _ = next.object.orderedRemove("watch");
         _ = next.object.orderedRemove("json");
-        const cursor = if (page.more) selected * controls.ROOT_STRIDE + page.next.offset else (selected + 1) * controls.ROOT_STRIDE;
+        const cursor = if (page.more)
+            selected * controls.ROOT_STRIDE + page.next.offset
+        else
+            (selected + 1) * controls.ROOT_STRIDE;
         try next.object.put(arena, "offset", .{ .integer = cursor });
         try value.object.put(arena, "next", next);
         w.print("\n[multi-scope continuation: scout {f}]\n", .{std.json.fmt(next, .{})}) catch
@@ -109,7 +147,16 @@ pub fn make(
     } else _ = value.object.orderedRemove("next");
     const text = body.written();
     try value.object.put(arena, "text", .{ .string = text });
-    return bounded(text, try std.json.Stringify.valueAlloc(arena, value, .{}), ctx.bounds.packet_bytes_max, opts.json);
+    return bounded(
+        text,
+        try std.json.Stringify.valueAlloc(
+            arena,
+            value,
+            .{},
+        ),
+        ctx.bounds.packet_bytes_max,
+        opts.json,
+    );
 }
 
 fn bounded(text: []const u8, encoded: []const u8, max: u32, json: bool) Outcome {

@@ -305,7 +305,13 @@ pub const Client = struct {
     };
     pub const ScoutReply = union(enum) {
         ready: struct { value: JsonValue, changed: []const []const u8 },
-        failed: struct { status: enum { busy, timeout, startup, unavailable, @"error" }, detail: []const u8 },
+        failed: struct { status: enum {
+            busy,
+            timeout,
+            startup,
+            unavailable,
+            @"error",
+        }, detail: []const u8 },
     };
     pub const ScoutDocument = struct {
         root: []const u8,
@@ -360,7 +366,13 @@ pub const Client = struct {
                 continue;
             }
             const program = try client.find_program(arena, config) orelse {
-                try absent.missing.append(arena, .{ .server = config.server, .detail = config.command[0] });
+                try absent.missing.append(
+                    arena,
+                    .{
+                        .server = config.server,
+                        .detail = config.command[0],
+                    },
+                );
                 continue;
             };
             installed += 1;
@@ -369,12 +381,22 @@ pub const Client = struct {
         }
         const p = picked orelse {
             const why = try client.no_installed_text(arena, doc.path, absent);
-            return .{ .failed = .{ .status = .unavailable, .detail = if (why.len != 0) why else "no configured language server for this file" } };
+            return .{ .failed = .{
+                .status = .unavailable,
+                .detail = if (why.len != 0) why else "no configured language server for this file",
+            } };
         };
         if (installed > 1 and !std.mem.eql(u8, preferred, p.config.server))
             return .{ .failed = .{ .status = .unavailable, .detail = SCOUT_AMBIGUOUS } };
         var notes: StartupNotes = .{};
-        const index = try client.session_of(arena, p.config, p.program, doc.root, deadline, &notes) orelse {
+        const index = try client.session_of(
+            arena,
+            p.config,
+            p.program,
+            doc.root,
+            deadline,
+            &notes,
+        ) orelse {
             if (clock.monotonic_ns() >= deadline) return late;
             return .{ .failed = .{ .status = .startup, .detail = notes.reason } };
         };
@@ -385,8 +407,19 @@ pub const Client = struct {
             .references => METHODS.get(.references),
         };
         const params = switch (action) {
-            .symbols => try std.json.Stringify.valueAlloc(arena, .{ .textDocument = .{ .uri = uri } }, .{}),
-            .definition => |pos| try std.json.Stringify.valueAlloc(arena, .{ .textDocument = .{ .uri = uri }, .position = pos }, .{}),
+            .symbols => try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .textDocument = .{ .uri = uri } },
+                .{},
+            ),
+            .definition => |pos| try std.json.Stringify.valueAlloc(
+                arena,
+                .{
+                    .textDocument = .{ .uri = uri },
+                    .position = pos,
+                },
+                .{},
+            ),
             .references => |pos| try std.json.Stringify.valueAlloc(arena, .{
                 .textDocument = .{ .uri = uri },
                 .position = pos,
@@ -397,21 +430,31 @@ pub const Client = struct {
             _ = client.sync(arena, index, p.config.language, uri, doc.bytes, deadline) catch |err|
                 break :rpc @as((Allocator.Error || Broken)!Reply, err);
             break :rpc client.call_reply_bounded(
-                arena, index, method, params, deadline, client.options.request_ns,
+                arena,
+                index,
+                method,
+                params,
+                deadline,
+                client.options.request_ns,
                 if (action == .symbols) rpc.BODY_BYTES_MAX else 256 * 1024,
             );
         };
         const response = reply catch |err| switch (err) {
             error.RelationLimit => return .{ .failed = .{
-                .status = .@"error", .detail = "relation response exceeds bounded parse limit",
+                .status = .@"error",
+                .detail = "relation response exceeds bounded parse limit",
             } },
             error.OutOfMemory => return error.OutOfMemory,
             else => |why| {
-                const line = if (try request_failure(arena, why, method, client.options.request_ns))
-                    |detail| report: {
-                        client.drop(index);
-                        break :report detail;
-                    } else try client.broken(arena, index, why, method, client.options.request_ns);
+                const line = if (try request_failure(
+                    arena,
+                    why,
+                    method,
+                    client.options.request_ns,
+                )) |detail| report: {
+                    client.drop(index);
+                    break :report detail;
+                } else try client.broken(arena, index, why, method, client.options.request_ns);
                 if (clock.monotonic_ns() >= deadline) return late;
                 return .{ .failed = .{ .status = .@"error", .detail = line } };
             },
@@ -428,7 +471,8 @@ pub const Client = struct {
                 break :result .{ .ready = .{ .value = v, .changed = changed.items } };
             },
             .rejected => |why| .{ .failed = .{
-                .status = .@"error", .detail = try arena.print("{s}: {s}", .{ method, why }),
+                .status = .@"error",
+                .detail = try arena.print("{s}: {s}", .{ method, why }),
             } },
         };
     }
@@ -1850,8 +1894,15 @@ pub const Client = struct {
         params: []const u8,
         navigation_deadline: u64,
         reply_ns: u64,
-    ) (Allocator.Error || Broken)!Reply {        return client.call_reply_bounded(
-            arena, index, method, params, navigation_deadline, reply_ns, rpc.BODY_BYTES_MAX,
+    ) (Allocator.Error || Broken)!Reply {
+        return client.call_reply_bounded(
+            arena,
+            index,
+            method,
+            params,
+            navigation_deadline,
+            reply_ns,
+            rpc.BODY_BYTES_MAX,
         ) catch |err| switch (err) {
             error.RelationLimit => unreachable,
             else => |rest| return rest,
@@ -1999,7 +2050,15 @@ pub const Client = struct {
         arena: Allocator,
         index: usize,
         deadline: u64,
-    ) (Allocator.Error || Broken)!JsonValue {        return parse_received(arena, try client.receive_body(arena, index, deadline));
+    ) (Allocator.Error || Broken)!JsonValue {
+        return parse_received(
+            arena,
+            try client.receive_body(
+                arena,
+                index,
+                deadline,
+            ),
+        );
     }
 
     fn receive_body(
@@ -2257,7 +2316,15 @@ fn oversized_result(
         scan.skipValue() catch return error.NonJson;
         const raw = bytes[start..scan.cursor];
         if (std.mem.eql(u8, name, "result")) large = raw.len > max;
-        if (std.mem.eql(u8, name, "id")) matches = (std.fmt.parseInt(u32, raw, 10) catch 0) == wanted;
+        if (std.mem.eql(
+            u8,
+            name,
+            "id",
+        )) matches = (std.fmt.parseInt(
+            u32,
+            raw,
+            10,
+        ) catch 0) == wanted;
     }
     return matches and large;
 }

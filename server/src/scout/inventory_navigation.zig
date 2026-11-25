@@ -22,7 +22,7 @@ pub fn append(
     if (page.mode == .tree or page.items.len == 0) return;
     const settings = table orelse {
         page.lsp = &.{.{
-            .status = "unavailable",
+            .status = .unavailable,
             .detail = "no native LSP callback; lexical evidence only",
         }};
         return;
@@ -41,24 +41,28 @@ pub fn append(
         const quoted = std.json.fmt(full, .{});
         var entry: pages.Lsp = .{
             .path = row.path,
-            .status = "unavailable",
+            .status = .unavailable,
             .detail = "source was not admitted as readable text; LSP skipped",
             .recovery = try arena.print("read{{path={f},outline=true}}; retry " ++
-                "lsp{{action=\"symbols\",path={f}}} after checking Settings → Code checks",
-                .{ quoted, quoted }),
+                "lsp{{action=\"symbols\",path={f}}} after checking " ++
+                "Settings → Code checks", .{
+                quoted,
+                quoted,
+            }),
         };
         if (client != null and client.?.options.clock.monotonic_ns() >= deadline) {
-            entry.status = "timeout";
+            entry.status = .timeout;
             entry.detail = "exploration deadline reached";
         } else if (row.measured_files == 1) {
             if ((try tree.denied(arena, path)).len != 0 or tree.kind(path) != .file) {
-                entry.status = "blocked";
-                entry.detail = "source not admitted by scope/read policy or not bounded regular source";
+                entry.status = .blocked;
+                entry.detail = "source not admitted by scope/read policy or not " ++
+                    "bounded regular source";
                 try entries.append(arena, entry);
                 continue;
             }
             if (client != null and !locked) {
-                entry.status = "busy";
+                entry.status = .busy;
                 entry.detail = "language server is in use; bounded scout did not wait";
                 try entries.append(arena, entry);
                 continue;
@@ -66,10 +70,12 @@ pub fn append(
             const configured = try config.candidates(arena, settings, path);
             if (configured.len == 0) {
                 entry.detail = "no configured language server for this file";
-                entry.relation_status = if (row.symbols == null) "skipped" else "unavailable";
+                entry.relation_status = if (row.symbols == null) .skipped else .unavailable;
                 entry.relation_detail = if (row.symbols == null)
                     "no selected source declaration or page relation limit reached; " ++
-                        "unqueried relations unknown" else NO_TARGETS;
+                        "unqueried relations unknown"
+                else
+                    NO_TARGETS;
             } else if (client) |c| {
                 if (sources.bytes.get(row.path)) |bytes| {
                     try @import("inventory_server.zig").fill(arena, c, settings, .{
@@ -78,8 +84,9 @@ pub fn append(
                         .bytes = bytes,
                     }, sources, tree, row, &entry, &edges, deadline);
                 } else {
-                    entry.status = "blocked";
-                    entry.detail = "source not admitted by scope/read policy or not bounded regular source";
+                    entry.status = .blocked;
+                    entry.detail = "source not admitted by scope/read policy or not " ++
+                        "bounded regular source";
                 }
             } else {
                 entry.detail = "configured language server not queried; lexical evidence only";

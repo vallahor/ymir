@@ -35,7 +35,10 @@ pub fn fill(
             row.more_symbols += 1;
             continue;
         }
-        const signature = if (d.signature.len <= 160) d.signature else try arena.print("{s}…", .{d.signature[0..160]});
+        const signature = if (d.signature.len <= 160) d.signature else try arena.print(
+            "{s}…",
+            .{d.signature[0..160]},
+        );
         var name = d.name;
         if (d.kind == .method and d.depth == 1 and d.parent.len > 0) {
             const prefix = try arena.print("{s}.", .{d.parent});
@@ -44,7 +47,11 @@ pub fn fill(
             }
         }
         try kept.append(arena, .{
-            .name = name, .kind = d.kind, .line = d.first, .last = d.last, .signature = signature,
+            .name = name,
+            .kind = d.kind,
+            .line = d.first,
+            .last = d.last,
+            .signature = signature,
         });
     }
     if (row.more_symbols > 0) row.outline = outline;
@@ -65,7 +72,23 @@ pub fn fill(
             const excerpt = try std.mem.join(arena, "\n", lines[sym.line - 1 .. last]);
             const cut = excerpt.len > EXCERPT_BYTES;
             const bytes = excerpt[0..@min(EXCERPT_BYTES, excerpt.len)];
-            try evidence.append(arena, .{ .text = bytes, .line = sym.line, .last = if (cut) sym.line + @as(u32, @intCast(std.mem.count(u8, bytes, "\n"))) else @intCast(last), .truncated = if (cut) true else null, .basis = try arena.print("source; {t} role inferred", .{role}) });
+            try evidence.append(
+                arena,
+                .{
+                    .text = bytes,
+                    .line = sym.line,
+                    .last = if (cut) sym.line + @as(u32, @intCast(std.mem.count(
+                        u8,
+                        bytes,
+                        "\n",
+                    ))) else @intCast(last),
+                    .truncated = if (cut) true else null,
+                    .basis = try arena.print(
+                        "source; {t} role inferred",
+                        .{role},
+                    ),
+                },
+            );
         }
     }
     const first = kept.items[0];
@@ -73,8 +96,26 @@ pub fn fill(
     if (evidence.items.len == 0) return;
     row.evidence = evidence.items;
     row.description_basis = .grounded;
-    row.description = try arena.print("declares {t} {s} at {d}-{d}; {t} role inferred", .{ first.kind, first.name, first.line, first.last, row.role.? });
-    row.next_read = try arena.print("read{{path={f},offset={d},limit=160}}", .{ std.json.fmt(shown, .{}), evidence.items[0].line });
+    row.description = try arena.print(
+        "declares {t} {s} at {d}-{d}; {t} role inferred",
+        .{
+            first.kind,
+            first.name,
+            first.line,
+            first.last,
+            row.role.?,
+        },
+    );
+    row.next_read = try arena.print(
+        "read{{path={f},offset={d},limit=160}}",
+        .{
+            std.json.fmt(
+                shown,
+                .{},
+            ),
+            evidence.items[0].line,
+        },
+    );
 }
 
 fn symbol_role(s: pages.Symbol, path: []const u8) pages.Role {
@@ -86,6 +127,17 @@ fn symbol_role(s: pages.Symbol, path: []const u8) pages.Role {
         return .entry;
     return switch (s.kind) {
         .class, .@"struct", .interface, .type, .@"enum" => .type,
-        .function, .method, .procedure, .constant, .@"test", .module, .macro, .heading, .@"union", .variable, .section => .implementation,
+        .function,
+        .method,
+        .procedure,
+        .constant,
+        .@"test",
+        .module,
+        .macro,
+        .heading,
+        .@"union",
+        .variable,
+        .section,
+        => .implementation,
     };
 }

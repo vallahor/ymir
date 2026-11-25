@@ -9,10 +9,27 @@ const Entry = @import("tree.zig").Entry;
 const Options = @import("inventory_controls.zig").Options;
 const Value = std.json.Value;
 const FOLDERS = std.StaticStringMap(pages.Kind).initComptime(.{
-    .{ "vendor", .dependency },      .{ "vendored", .dependency },    .{ "node_modules", .dependency },
-    .{ "third_party", .dependency }, .{ "third-party", .dependency }, .{ "external", .dependency },
-    .{ "dist", .generated },         .{ "build", .generated },        .{ "target", .generated },
-    .{ "__pycache__", .generated },  .{ "coverage", .generated },     .{ "generated", .generated },
+    .{
+        "vendor",
+        .dependency,
+    },
+    .{
+        "vendored",
+        .dependency,
+    },
+    .{
+        "node_modules",
+        .dependency,
+    },
+    .{ "third_party", .dependency },
+    .{ "third-party", .dependency },
+    .{ "external", .dependency },
+    .{ "dist", .generated },
+    .{ "build", .generated },
+    .{ "target", .generated },
+    .{ "__pycache__", .generated },
+    .{ "coverage", .generated },
+    .{ "generated", .generated },
 });
 const ROLES = std.StaticStringMap(pages.Role).initComptime(.{
     .{ ".sh", .script },          .{ ".md", .documentation },   .{ ".json", .configuration },
@@ -43,11 +60,33 @@ const Scan = struct {
     languages: ?languages.Table = null,
 };
 
-pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []const u8, opts: Options, sources: *Sources, enrich: bool) Allocator.Error!external.Outcome {
-    const kind = ctx.tree.kind(path) orelse return .{ .failure = try arena.print("scout needs an existing non-symlink file or directory: {s}", .{entered}) };
+pub fn page(
+    arena: Allocator,
+    ctx: *const Context,
+    path: []const u8,
+    entered: []const u8,
+    opts: Options,
+    sources: *Sources,
+    enrich: bool,
+) Allocator.Error!external.Outcome {
+    const kind = ctx.tree.kind(path) orelse return .{ .failure = try arena.print(
+        "scout needs an existing non-symlink file or " ++
+            "directory: {s}",
+        .{entered},
+    ) };
     const reserved: u32 = 2 * (256 * 1024 + 1) + 3 * (64 * 1024 + 1);
-    const initial = if (enrich) ctx.bounds.source_bytes_max -| reserved else ctx.bounds.source_bytes_max;
-    var s: Scan = .{ .sources = sources, .opts = opts, .entries_left = ctx.bounds.entries_max, .rules = .{ .source_left = initial }, .started = .now(ctx.io, .awake) };
+    const budget = ctx.bounds.source_bytes_max;
+    const initial = if (enrich) budget -| reserved else budget;
+    var s: Scan = .{
+        .sources = sources,
+        .opts = opts,
+        .entries_left = ctx.bounds.entries_max,
+        .rules = .{ .source_left = initial },
+        .started = .now(
+            ctx.io,
+            .awake,
+        ),
+    };
     const base = if (kind == .file) std.fs.path.dirname(path) orelse "." else path;
     const shown = if (kind == .file) std.fs.path.dirname(entered) orelse "" else entered;
     sources.base = base;
@@ -89,7 +128,8 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
                 continue;
             }
             s.rows.items[f.row].directories += 1;
-            const folder = if (ignored) pages.Kind.ignored else FOLDERS.get(e.name) orelse .directory;
+            const normal = FOLDERS.get(e.name) orelse .directory;
+            const folder: pages.Kind = if (ignored) .ignored else normal;
             const index: u32 = @intCast(s.rows.items.len);
             try s.rows.append(arena, .{ .path = rel, .kind = folder, .depth = @intCast(len) });
             if (folder != .directory) continue;
@@ -103,24 +143,73 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
         }
     }
     const root = s.rows.items[0];
-    var p: pages.Page = .{ .stage = if (opts.mode == .tree) .@"bounded-tree" else .@"tree-sitter", .path = shown, .mode = opts.mode, .depth = opts.depth, .offset = opts.offset, .limit = opts.limit, .continued = opts.offset > 0, .note = if (kind == .file) try arena.print("file scope: {s}; row paths relative to {s}; " ++
-        pages.BACKEND_NOTE, .{ entered, shown }) else pages.BACKEND_NOTE, .counts = .{ .files = root.files, .directories = root.directories, .lines = root.lines, .measured_files = root.measured_files, .languages = root.languages orelse .{ .object = .empty } }, .scan_partial = s.partial or s.rules.partial };
+    var p: pages.Page = .{
+        .stage = if (opts.mode == .tree) .@"bounded-tree" else .@"tree-sitter",
+        .path = shown,
+        .mode = opts.mode,
+        .depth = opts.depth,
+        .offset = opts.offset,
+        .limit = opts.limit,
+        .continued = opts.offset > 0,
+        .note = if (kind == .file) try arena.print("file scope: {s}; row paths relative to {s}; " ++
+            pages.BACKEND_NOTE, .{
+            entered,
+            shown,
+        }) else pages.BACKEND_NOTE,
+        .counts = .{
+            .files = root.files,
+            .directories = root.directories,
+            .lines = root.lines,
+            .measured_files = root.measured_files,
+            .languages = root.languages orelse .{ .object = .empty },
+        },
+        .scan_partial = s.partial or s.rules.partial,
+    };
     var n: usize = 0;
     for (s.rows.items[1..]) |row| {
         if (row.depth > opts.depth) continue;
         s.rows.items[n] = row;
         if (row.kind == .directory) {
             s.rows.items[n].description_basis = .grounded;
-            s.rows.items[n].description = try arena.print("bounded subtree: {d} files, {d} folders; {d} measured text files", .{ row.files, row.directories, row.measured_files });
+            s.rows.items[n].description = try arena.print(
+                "bounded subtree: {d} files, {d} folders; {d} " ++
+                    "measured text files",
+                .{
+                    row.files,
+                    row.directories,
+                    row.measured_files,
+                },
+            );
         }
         n += 1;
     }
     const rows = s.rows.items[0..n];
     std.mem.sort(pages.Item, rows, {}, before_row);
-    p.retrieval = .{ .backend = pages.BACKEND, .outline_candidates = s.outlines, .source_bytes = s.bytes, .io_bytes = initial - s.rules.source_left, .measured_files = root.measured_files, .source_stop = if (p.scan_partial) "partial scan/admission" else if (root.files == root.measured_files) "complete measured source" else "unmeasured source (size/budget/binary/read limits)", .selection_stop = if (n > 32) "candidate cap" else "no additional candidates", .relation_stop = "not requested" };
+    p.retrieval = .{
+        .backend = pages.BACKEND,
+        .outline_candidates = s.outlines,
+        .source_bytes = s.bytes,
+        .io_bytes = initial - s.rules.source_left,
+        .measured_files = root.measured_files,
+        .source_stop = if (p.scan_partial)
+            "partial scan/admission"
+        else if (root.files == root.measured_files)
+            "complete measured source"
+        else
+            "unmeasured source (size/budget/binary/read limits)",
+        .selection_stop = if (n > 32) "candidate cap" else "no additional candidates",
+        .relation_stop = "not requested",
+    };
     const calls = try arena.alloc([]const u8, 1);
     const start = @min(opts.offset, n);
-    calls[0] = if (start < n and rows[start].next_read != null) rows[start].next_read.? else try arena.print("grep{{path={f},pattern=\"\"}}", .{std.json.fmt(entered, .{})});
+    const next_read = if (start < n) rows[start].next_read else null;
+    calls[0] = next_read orelse try arena.print(
+        "grep{{path={f},pattern=\"\"}}",
+        .{std.json.fmt(
+            entered,
+            .{},
+        )},
+    );
     p.next_calls = calls;
     for (start..@min(n, start + opts.limit)) |i| {
         p.items = rows[start .. i + 1];
@@ -139,7 +228,13 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
             row.symbols = if (symbols.len == 1) null else symbols[0 .. symbols.len - 1];
             row.more_symbols += 1;
             const name = try Rules.join(arena, shown, row.path);
-            row.outline = try arena.print("read{{path={f},outline=true}}", .{std.json.fmt(name, .{})});
+            row.outline = try arena.print(
+                "read{{path={f},outline=true}}",
+                .{std.json.fmt(
+                    name,
+                    .{},
+                )},
+            );
         };
         if (fits) continue;
         if (i == start) return .{
@@ -155,9 +250,22 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
 
 fn continuation(p: *pages.Page, path: []const u8, end: usize, total: usize) void {
     p.more = end < total;
-    p.next = if (p.more) .{ .offset = @intCast(end), .mode = @tagName(p.mode), .limit = p.limit, .depth = p.depth, .path = path } else .{};
+    p.next = if (p.more) .{
+        .offset = @intCast(end),
+        .mode = @tagName(p.mode),
+        .limit = p.limit,
+        .depth = p.depth,
+        .path = path,
+    } else .{};
 }
-fn frame(arena: Allocator, ctx: *const Context, s: *Scan, full: []const u8, row: u32, parent: Rules.Levels) Allocator.Error!Frame {
+fn frame(
+    arena: Allocator,
+    ctx: *const Context,
+    s: *Scan,
+    full: []const u8,
+    row: u32,
+    parent: Rules.Levels,
+) Allocator.Error!Frame {
     const levels = try s.rules.enter(arena, ctx.tree, full, parent);
     const listing = try ctx.tree.list(arena, full, s.entries_left);
     s.partial = s.partial or listing.cut;
@@ -172,11 +280,39 @@ fn before_entry(_: void, a: Entry, b: Entry) bool {
 fn before_row(_: void, a: pages.Item, b: pages.Item) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
-fn file(arena: Allocator, ctx: *const Context, s: *Scan, base: []const u8, shown: []const u8, rel: []const u8, depth: u8) Allocator.Error!pages.Item {
+fn file(
+    arena: Allocator,
+    ctx: *const Context,
+    s: *Scan,
+    base: []const u8,
+    shown: []const u8,
+    rel: []const u8,
+    depth: u8,
+) Allocator.Error!pages.Item {
     const path = try Rules.join(arena, base, rel);
-    const call = try arena.print("read{{path={f},outline=true}}", .{std.json.fmt(try Rules.join(arena, shown, rel), .{})});
-    var row: pages.Item = .{ .kind = .file, .path = rel, .depth = depth, .files = 1, .outline = call, .next_read = call, .description_basis = .inferred, .description = "path candidate; responsibility not established" };
-    row.language = ctx.finder.language(path) orelse if (@import("line_finder.zig").language_of(path)) |lang| @tagName(lang) else null;
+    const call = try arena.print(
+        "read{{path={f},outline=true}}",
+        .{std.json.fmt(
+            try Rules.join(
+                arena,
+                shown,
+                rel,
+            ),
+            .{},
+        )},
+    );
+    var row: pages.Item = .{
+        .kind = .file,
+        .path = rel,
+        .depth = depth,
+        .files = 1,
+        .outline = call,
+        .next_read = call,
+        .description_basis = .inferred,
+        .description = "path candidate; responsibility not established",
+    };
+    const fallback = @import("line_finder.zig").language_of(path);
+    row.language = ctx.finder.language(path) orelse if (fallback) |lang| @tagName(lang) else null;
     if (row.language) |lang| {
         row.languages = .{ .object = .empty };
         try row.languages.?.object.put(arena, lang, .{ .integer = 1 });
@@ -220,13 +356,29 @@ fn file(arena: Allocator, ctx: *const Context, s: *Scan, base: []const u8, shown
                 ROLES.get(std.fs.path.extension(rel));
             if (s.opts.mode == .definitions and depth <= s.opts.depth) {
                 s.outlines += 1;
-                try @import("inventory_defs.zig").fill(arena, ctx.finder, &row, path, data, try Rules.join(arena, shown, rel));
+                try @import("inventory_defs.zig").fill(
+                    arena,
+                    ctx.finder,
+                    &row,
+                    path,
+                    data,
+                    try Rules.join(
+                        arena,
+                        shown,
+                        rel,
+                    ),
+                );
             }
         }
     }
     return row;
 }
-fn generated(arena: Allocator, scan: *Scan, path: []const u8, data: []const u8) Allocator.Error!bool {
+fn generated(
+    arena: Allocator,
+    scan: *Scan,
+    path: []const u8,
+    data: []const u8,
+) Allocator.Error!bool {
     const head = data[0..@min(8000, data.len)];
     if (std.ascii.findIgnoreCase(head, "do not edit") == null) return false;
     if (scan.languages == null) scan.languages = try languages.merge(arena, &.{});
@@ -254,7 +406,12 @@ fn generated(arena: Allocator, scan: *Scan, path: []const u8, data: []const u8) 
         if (block and std.mem.startsWith(u8, line, "*")) {
             line = std.mem.trimStart(u8, line[1..], std.ascii.whitespace[0..]);
         }
-        for ([_][]const u8{ "code generated", "generated", "auto-generated", "automatically generated" }) |prefix| {
+        for ([_][]const u8{
+            "code generated",
+            "generated",
+            "auto-generated",
+            "automatically generated",
+        }) |prefix| {
             if (std.ascii.startsWithIgnoreCase(line, prefix) and
                 std.ascii.findIgnoreCase(line, "do not edit") != null) return true;
         }

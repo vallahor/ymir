@@ -24,7 +24,15 @@ pub const Counts = struct {
     languages: Value = .{ .object = .empty },
 };
 pub const Kind = enum { file, directory, ignored, dependency, generated };
-pub const Role = enum { documentation, configuration, entry, implementation, script, @"test", type };
+pub const Role = enum {
+    documentation,
+    configuration,
+    entry,
+    implementation,
+    script,
+    @"test",
+    type,
+};
 pub const Basis = enum { inferred, grounded };
 pub const Symbol = struct {
     name: []const u8,
@@ -95,13 +103,25 @@ pub const Relation = struct {
     kind: enum { definition, references },
     basis: []const u8 = "LSP confirmed",
 };
+pub const Status = enum {
+    unavailable,
+    busy,
+    timeout,
+    blocked,
+    startup,
+    @"error",
+    empty,
+    recovery,
+    confirmed,
+    skipped,
+};
 pub const Lsp = struct {
     path: []const u8 = "",
-    status: []const u8,
+    status: Status,
     detail: []const u8,
     recovery: []const u8 = "",
     definitions: ?[]const ServerSymbol = null,
-    relation_status: ?[]const u8 = null,
+    relation_status: ?Status = null,
     relation_detail: ?[]const u8 = null,
 };
 pub const Page = struct {
@@ -154,7 +174,19 @@ fn write_rows(arena: Allocator, w: *Writer, p: *const Page) (Allocator.Error || 
     const r = p.retrieval;
     if (r.backend.len > 0) try w.print("[retrieval {s}: {d} source bytes/{d} measured files; " ++
         "{d} IO bytes; {d} outline candidates; relations {d} seeds/{d} candidates/{d} edges; " ++
-        "stops: {s}; {s}; {s}]\n", .{ r.backend, r.source_bytes, r.measured_files, r.io_bytes, r.outline_candidates, r.relation_seeds, r.relation_candidates, r.relation_edges, r.source_stop, r.selection_stop, r.relation_stop });
+        "stops: {s}; {s}; {s}]\n", .{
+        r.backend,
+        r.source_bytes,
+        r.measured_files,
+        r.io_bytes,
+        r.outline_candidates,
+        r.relation_seeds,
+        r.relation_candidates,
+        r.relation_edges,
+        r.source_stop,
+        r.selection_stop,
+        r.relation_stop,
+    });
     if (p.scan_partial) try w.writeAll("[partial scan: entry/depth/IO/ignore limit or read " ++
         "blocked; denied metadata omitted; offset pages only retained rows, NOT unscanned " ++
         "entries; narrow path for more coverage]\n");
@@ -164,8 +196,16 @@ fn write_rows(arena: Allocator, w: *Writer, p: *const Page) (Allocator.Error || 
         });
     };
     if (p.lsp) |rows| for (rows) |row| {
-        try w.print("[LSP {s}: {s}; {s}; {s}]\n", .{ row.path, row.status, row.detail, row.recovery });
-        if (row.relation_status) |s| try w.print("  [navigation {s}: {s}]\n", .{
+        try w.print(
+            "[LSP {s}: {t}; {s}; {s}]\n",
+            .{
+                row.path,
+                row.status,
+                row.detail,
+                row.recovery,
+            },
+        );
+        if (row.relation_status) |s| try w.print("  [navigation {t}: {s}]\n", .{
             s, row.relation_detail orelse "",
         });
         if (row.definitions) |defs| for (defs) |d| {
@@ -177,7 +217,13 @@ fn write_rows(arena: Allocator, w: *Writer, p: *const Page) (Allocator.Error || 
     const c = p.counts;
     if (!p.continued) {
         try w.print("{s}: {d} files, {d} folders; {d} lines in {d} measured text files " ++
-            "(summarized subtrees excluded)\n", .{ p.path, c.files, c.directories, c.lines, c.measured_files });
+            "(summarized subtrees excluded)\n", .{
+            p.path,
+            c.files,
+            c.directories,
+            c.lines,
+            c.measured_files,
+        });
         try write_languages(arena, w, c.languages, "Languages (files): ", "\n");
     }
     if (c.measured_files < c.files) try w.writeAll(PARTIAL_LINES ++ "\n");
@@ -188,11 +234,25 @@ fn write_rows(arena: Allocator, w: *Writer, p: *const Page) (Allocator.Error || 
 }
 
 const PARTIAL_LINES = "[partial line coverage: unmeasured lines unknown]";
-fn write_row(arena: Allocator, w: *Writer, i: Item, mode: Mode) (Allocator.Error || Writer.Error)!void {
+fn write_row(
+    arena: Allocator,
+    w: *Writer,
+    i: Item,
+    mode: Mode,
+) (Allocator.Error || Writer.Error)!void {
     try w.writeAll(i.path);
     if (i.kind == .directory) {
         try w.writeByte('/');
-        if (mode == .tree) try w.print(" ({d} files, {d} folders; {d} lines/{d} measured files)", .{ i.files, i.directories, i.lines, i.measured_files });
+        if (mode == .tree) try w.print(
+            " ({d} files, {d} folders; {d} lines/{d} measured " ++
+                "files)",
+            .{
+                i.files,
+                i.directories,
+                i.lines,
+                i.measured_files,
+            },
+        );
         if (i.measured_files < i.files) try w.writeAll(" " ++ PARTIAL_LINES);
         if (i.languages) |langs| try write_languages(arena, w, langs, " [", "]");
     } else if (i.kind != .file and i.files == 0) {
@@ -200,7 +260,10 @@ fn write_row(arena: Allocator, w: *Writer, i: Item, mode: Mode) (Allocator.Error
     } else {
         if (mode == .tree) {
             try w.print(" ({d} bytes; ", .{i.bytes});
-            if (i.measured_files == 1) try w.print("{d} lines)", .{i.lines}) else try w.writeAll("lines unknown)");
+            if (i.measured_files == 1) try w.print(
+                "{d} lines)",
+                .{i.lines},
+            ) else try w.writeAll("lines unknown)");
         } else if (i.measured_files != 1) try w.writeAll(" [lines unknown]");
         try w.print(" {s}", .{i.language orelse ""});
         if (i.kind == .generated) try w.writeAll(" [generated]");
@@ -212,13 +275,34 @@ fn write_row(arena: Allocator, w: *Writer, i: Item, mode: Mode) (Allocator.Error
         try w.print("  {d}-{d} {t} {s}\n", .{ s.line, s.last, s.kind, s.name });
     };
     if (i.evidence) |entries| for (entries) |e| {
-        try w.print("  {d}-{d} [{s}{s}] {s}\n", .{ e.line, e.last, e.basis, if (e.truncated orelse false) "; excerpt truncated" else "", e.text });
+        try w.print(
+            "  {d}-{d} [{s}{s}] {s}\n",
+            .{
+                e.line,
+                e.last,
+                e.basis,
+                if (e.truncated orelse false) "; excerpt truncated" else "",
+                e.text,
+            },
+        );
     };
     if (i.next_read) |call| try w.print("  [next: {s}]\n", .{call});
-    if (i.outline) |call| try w.print("  [{d} more/omitted symbols: {s}]\n", .{ i.more_symbols, call });
+    if (i.outline) |call| try w.print(
+        "  [{d} more/omitted symbols: {s}]\n",
+        .{
+            i.more_symbols,
+            call,
+        },
+    );
 }
 
-fn write_languages(arena: Allocator, w: *Writer, langs: Value, head: []const u8, end: []const u8) (Allocator.Error || Writer.Error)!void {
+fn write_languages(
+    arena: Allocator,
+    w: *Writer,
+    langs: Value,
+    head: []const u8,
+    end: []const u8,
+) (Allocator.Error || Writer.Error)!void {
     if (langs.object.count() == 0) return;
     const names = try arena.dupe([]const u8, langs.object.keys());
     std.mem.sort([]const u8, names, {}, struct {

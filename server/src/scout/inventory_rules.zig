@@ -13,7 +13,13 @@ source_left: u32,
 partial: bool = false,
 git: bool = false,
 
-pub fn enter(r: *Rules, arena: Allocator, tree: Tree, dir: []const u8, parent: Levels) Allocator.Error!Levels {
+pub fn enter(
+    r: *Rules,
+    arena: Allocator,
+    tree: Tree,
+    dir: []const u8,
+    parent: Levels,
+) Allocator.Error!Levels {
     var levels = parent;
     for (std.enums.values(Ignore.Kind)) |kind| {
         if (kind == .git and !r.git) continue;
@@ -29,7 +35,20 @@ pub fn above(r: *Rules, arena: Allocator, tree: Tree, dir: []const u8) Allocator
     const base = if (external) dir else ".";
     const git = try join(arena, base, ".git");
     if ((try tree.denied(arena, git)).len == 0) r.git = tree.kind(git) != null;
-    if (r.git) levels.set(.git, try r.file(arena, tree, base, try join(arena, git, "info/exclude"), .none));
+    if (r.git) levels.set(
+        .git,
+        try r.file(
+            arena,
+            tree,
+            base,
+            try join(
+                arena,
+                git,
+                "info/exclude",
+            ),
+            .none,
+        ),
+    );
     if (external or std.mem.eql(u8, dir, ".")) return levels;
     levels = try r.enter(arena, tree, ".", levels);
     var at: usize = 0;
@@ -41,7 +60,14 @@ pub fn above(r: *Rules, arena: Allocator, tree: Tree, dir: []const u8) Allocator
     return levels;
 }
 
-fn file(r: *Rules, arena: Allocator, tree: Tree, dir: []const u8, path: []const u8, parent: Ignore.Level) Allocator.Error!Ignore.Level {
+fn file(
+    r: *Rules,
+    arena: Allocator,
+    tree: Tree,
+    dir: []const u8,
+    path: []const u8,
+    parent: Ignore.Level,
+) Allocator.Error!Ignore.Level {
     if ((try tree.denied(arena, path)).len != 0 or !r.ignore.reserve()) {
         r.partial = true;
         return parent;
