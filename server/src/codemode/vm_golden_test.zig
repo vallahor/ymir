@@ -69,6 +69,7 @@ const TOOL_NAMES = [_][]const u8{
     "lsp",
     "decisions",
     "proc_stack",
+    "git_state",
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
@@ -647,6 +648,12 @@ fn answer(
         .text = try arena.print("grep result {d}: {s}\nline two", .{ number, args }),
         .details_json = "{\"items\":[],\"truncated\":false}",
     };
+    // The host tool git_state answers with JSON, as its text.
+    if (eql(u8, name, "git_state")) return .{
+        .text = try arena.print("{{\"text\":\"{s} result {d}\",\"args\":{s},\"items\":[1,2]}}", .{
+            name, number, args,
+        }),
+    };
     return .{ .text = try arena.print("{s} result {d}: {s}\nline two", .{ name, number, args }) };
 }
 
@@ -936,13 +943,14 @@ test "codemode vm_golden: the recorded scripts give the recorded text and calls"
         // test removes it in the same way (native_eval_test.odin, P898).
         const text = try std.mem.replaceOwned(u8, arena, result.text, root_signature.HINT, "");
         if (number == 43) {
-            // The wrapper checks also pin the result type. The public git helpers use bash.
+            // The wrapper checks also pin the result type. The public git helpers call the
+            // host tool git_state.
             for ([_][]const u8{
                 "o2 true string read result",
-                "g2 false string git status failed in ROOT/d (exit 128): not a git repository?",
-                "g4 true string main @ abc1234, base main (fork " ++
-                    "abc1234): 0 ahead, 0 behind",
-                "d1 false string unknown commit \"r\"",
+                "g2 true string git_state result 10",
+                "g4 true string git_state result 11",
+                "d1 true table git_state result 13 | {\"args\":{\"paths\":[\"a\",\"b\"]," ++
+                    "\"rev\":\"r\"},\"items\":[1,2],\"text\":\"git_state result 13\"}",
                 "l5 true table table | [1,2]",
                 "c7 false string busy: a.odin held by w1\nbusy: b.odin held by w2",
             }) |want| try testing.expect(has(text, want));

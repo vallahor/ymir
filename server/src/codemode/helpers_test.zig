@@ -51,6 +51,10 @@ const TOOLS = [_]Tool{
     },
 };
 
+/// A catalog with the host tool git_state, as a session's.
+const GIT_TOOLS = TOOLS ++ [_]Tool{state_tool.TOOL};
+const state_tool = @import("../git/state_tool.zig");
+
 /// A catalog with a wait tool, as a session's: tools.wait is then its own route.
 const WAIT_TOOLS = TOOLS ++ [_]Tool{
     .{ .name = "wait", .description = "", .schema_json = "{}", .effect = .agents },
@@ -212,6 +216,27 @@ test "codemode files: require uses the installed io and os tables without reads"
 }
 
 const RULES = [_]Rule{
+    .{
+        .name = "git_state",
+        .has = "cut-preview",
+        .text = "git: incomplete git report",
+        .failed = true,
+    },
+    .{ .name = "git_state", .has = "no-access", .text = "access denied", .failed = true },
+    .{ .name = "git_state", .has = "stop-read", .text = "cancelled", .failed = true },
+    .{
+        .name = "git_state",
+        .has = "read-error",
+        .text = "git: cannot read object",
+        .failed = true,
+    },
+    .{ .name = "git_state", .has = "make fail", .text = "git: err1\nerr2", .failed = true },
+    .{
+        .name = "git_state",
+        .has = "{\"rev\":\"r\"}",
+        .text = "git_data: incomplete git report",
+        .failed = true,
+    },
     .{
         .name = "bash",
         .has = "'/fixture/gone.log'",
@@ -692,6 +717,14 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!
             return .{ .text = rule.text, .details_json = rule.details, .failed = rule.failed };
         }
     }
+    // As the host tool: its refusal of the arguments, else a JSON result with its text.
+    if (std.mem.eql(u8, name, "git_state")) {
+        const tool = try state_tool.call(arena, testing.io, null, "/", args);
+        if (tool.failed and !std.mem.eql(u8, tool.text, state_tool.UNAVAILABLE)) return tool;
+        return .{
+            .text = try arena.print("{{\"text\":\"git_state result\",\"args\":{s}}}", .{args}),
+        };
+    }
     return .{ .text = try arena.print("{s} {s}", .{ name, args }) };
 }
 
@@ -726,6 +759,10 @@ const Fake = struct {
         const result = if (fake.git_root) |root| blk: {
             // git{blame=} reads the file: the fake gives its exact bytes as read raw=true does.
             if (std.mem.eql(u8, name, "read")) break :blk try fake.read(root, args_json);
+            if (std.mem.eql(u8, name, "git_state")) {
+                const env = try git_env(fake.arena, root);
+                break :blk try state_tool.call(fake.arena, testing.io, &env, root, args_json);
+            }
             if (!structured or !std.mem.eql(u8, name, "bash")) return error.UnknownTool;
             const args = std.json.parseFromSliceLeaky(
                 struct { command: []const u8 },
@@ -850,12 +887,17 @@ const Case = struct { source: []const u8, text: []const u8, calls: ?[]const u8 =
 
 /// Runs each case on a fresh fake; every case that differs is printed, then the count fails.
 fn expect_cases(cases: []const Case) !void {
+    return expect_cases_with(&TOOLS, cases);
+}
+
+/// expect_cases on a fake with `tools`.
+fn expect_cases_with(tools: []const Tool, cases: []const Case) !void {
     var differ: u32 = 0;
     for (cases) |c| {
         var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var fake: Fake = .{ .arena = arena };
+        var fake: Fake = .{ .arena = arena, .tools = tools };
         var stop: std.atomic.Value(bool) = .init(false);
         const result = try codemode.run(
             testing.allocator,
@@ -3231,11 +3273,16 @@ fn git_options(
     root: []const u8,
     stop: *std.atomic.Value(bool),
 ) Allocator.Error!codemode.Options {
+    return .{ .stop = stop, .io = testing.io, .env = try git_env(arena, root), .root = root };
+}
+
+/// The runner environment of a git test in `root`: no inherited Git config or home.
+fn git_env(arena: Allocator, root: []const u8) Allocator.Error!std.process.Environ.Map {
     var env: std.process.Environ.Map = .init(arena);
     try env.put("PATH", "/usr/bin:/bin");
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
     try env.put("HOME", root);
-    return .{ .stop = stop, .io = testing.io, .env = env, .root = root };
+    return env;
 }
 
 /// No inherited Git directory, config, hooks, author, or user home.
@@ -3308,7 +3355,7 @@ test "codemode helpers: git case 43 reads one private repository with direct git
     );
     var stop: std.atomic.Value(bool) = .init(false);
     const options = try git_options(arena, root, &stop);
-    var fake: Fake = .{ .arena = arena, .git_root = root };
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     for ([_]Case{
         .{ .source = "return git()", .text = clean },
         .{ .source = "return git(false)", .text = clean },
@@ -3363,8 +3410,10 @@ test "codemode helpers: git case 43 reads one private repository with direct git
         );
         errdefer std.debug.print("Git case: {s}\ncalls: {s}\n", .{ case.source, fake.calls.items });
         try testing.expectEqualStrings(case.text, result.text);
-        // Only git runs: no bash call.
-        try testing.expectEqualStrings("", fake.calls.items);
+        // Only the host tool runs: one git_state call, no bash call.
+        try testing.expect(std.mem.startsWith(u8, fake.calls.items, "git_state {"));
+        try testing.expectEqual(1, std.mem.count(u8, fake.calls.items, "\n"));
+        fake.calls.clearRetainingCapacity();
     }
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "a", .data = "two\n" });
     const dirty = try codemode.run(
@@ -3381,15 +3430,22 @@ test "codemode helpers: git case 43 reads one private repository with direct git
     );
     for ([_]Case{
         .{ .source = "return git_data{}.status.items[1].code", .text = "M" },
-        .{ .source = "return git_data{log=0}.log.more", .text = "true" },
+        .{ .source = "return git_data{log=0}.log.more", .text = "false" },
         .{ .source = "return git_data{}.diff.items[1].add", .text = "1" },
         .{ .source = "return git_data{}.check.total", .text = "0" },
-        .{ .source = "return git_data{names={'two'}}.hunks.items[1].text", .text = "-one\n+two" },
+        .{
+            .source = "return git_data{names={'two'}}.hunks.items[1].text",
+            .text = "-one\n+two\n",
+        },
         .{ .source = "return git_data{names={'t.o'}}.hunks.total", .text = "0" },
         .{ .source = "return git_data{names='TWO',hunks=true}.hunks.total", .text = "0" },
         .{ .source = "return git_data{names={'absent','@@'}}.hunks.total", .text = "1" },
         .{ .source = "return git{names='two'}:find('+two',1,true) ~= nil", .text = "true" },
-        .{ .source = "return git_data{rev='HEAD'}.message", .text = "init" },
+        // The message is "%h %an %ad", a blank line and the body, as the reference's state.
+        .{
+            .source = "return git_data{rev='HEAD'}.message",
+            .text = try arena.print("{s} test 2000-01-01\n\ninit", .{hash}),
+        },
         .{ .source = "return git_data{rev='HEAD',names='one'}.hunks.total", .text = "1" },
         .{ .source = "return git_data{range='HEAD..HEAD'}.diff.files", .text = "0" },
         .{ .source = "return git_data{show='HEAD:a'}.show.total", .text = "1" },
@@ -3444,7 +3500,7 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
     const hash = init.text[0..7];
     const run = try arena.print("{s} 2000-01-01 ymir: init", .{hash});
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = root };
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     const options = try git_options(arena, root, &stop);
     const missing = "%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)";
     const committed = [_]Case{
@@ -3593,7 +3649,7 @@ test "codemode helpers: git blame gives runs of one commit for lines and symbols
 }
 
 test "codemode helpers: a Git range needs a separator" {
-    try expect_cases(&.{
+    try expect_cases_with(&GIT_TOOLS, &.{
         .{
             .source = "return select(2, pcall(git, {range='x'}))",
             .text = "range \"x\": give A..B or A...B",
@@ -3608,7 +3664,7 @@ test "codemode helpers: a Git range needs a separator" {
 }
 
 test "codemode helpers: a Git ref that looks like an option is refused before git runs" {
-    try expect_cases(&.{
+    try expect_cases_with(&GIT_TOOLS, &.{
         .{
             .source = "return select(2, pcall(git, {rev='--output=x'}))",
             .text = "bad ref \"--output=x\"",
@@ -3676,7 +3732,7 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
     var stop: std.atomic.Value(bool) = .init(false);
     var options = try git_options(arena, root, &stop);
     options.files = workspace.files();
-    var fake: Fake = .{ .arena = arena, .git_root = root };
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     const queries = try codemode.run(
         testing.allocator,
         arena,
@@ -3688,8 +3744,8 @@ test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
     try testing.expect(std.mem.startsWith(u8, queries.text, "main @ "));
     try testing.expect(std.mem.endsWith(u8, queries.text, "check: clean"));
     try testing.expect(std.mem.find(u8, queries.text, "\ntrace[") == null);
-    // No bash call and no trace row: only git runs.
-    try testing.expectEqualStrings("", fake.calls.items);
+    // No bash call and no trace row: one host tool call per query, and only git runs.
+    try testing.expectEqualStrings("git_state {}\ngit_state {}\n", fake.calls.items);
 
     const mixed = try codemode.run(
         testing.allocator,
@@ -3726,7 +3782,7 @@ test "codemode helpers: git files bounds commit file lists" {
     );
     try testing.expect(!init.failed);
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = root };
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     for ([_]Case{
         .{
             .source = "local l=git_data{files=true,log=1}.log; local c=l.items[1]; " ++
@@ -3768,7 +3824,10 @@ test "codemode helpers: git files bounds commit file lists" {
         );
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
-        try testing.expectEqualStrings("", fake.calls.items);
+        // Only the host tool runs: one git_state call, no bash call.
+        try testing.expect(std.mem.startsWith(u8, fake.calls.items, "git_state {"));
+        try testing.expectEqual(1, std.mem.count(u8, fake.calls.items, "\n"));
+        fake.calls.clearRetainingCapacity();
     }
 }
 
@@ -3790,7 +3849,7 @@ test "codemode helpers: git audit returns classified hunks" {
     );
     try testing.expect(!init.failed);
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = root };
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     for ([_]Case{
         .{
             .source = "local a=git_data{audit=true,base='main',paths={'source.zig'}}.audit; " ++
@@ -3841,7 +3900,7 @@ test "codemode helpers: git symbols reports changed definitions and committed ou
     defer trees.deinit();
     var explore: codemode.Explore = .{ .finder = trees.finder() };
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = root };
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     for ([_]Case{
         .{
             .source = "local r=git_data{symbols=true}; local x=r.symbols.files[1].items[1]; " ++
@@ -3918,7 +3977,7 @@ test "codemode helpers: git data reports counts without an upstream" {
     );
     try testing.expect(!init.failed);
     var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena, .git_root = root };
+    var fake: Fake = .{ .arena = arena, .git_root = root, .tools = &GIT_TOOLS };
     const result = try codemode.run(
         testing.allocator,
         arena,
@@ -3927,94 +3986,58 @@ test "codemode helpers: git data reports counts without an upstream" {
         try git_options(arena, root, &stop),
     );
     try testing.expectEqualStrings("main -1 -1", result.text);
-    try testing.expectEqualStrings("", fake.calls.items);
+    try testing.expectEqualStrings("git_state {}\n", fake.calls.items);
 }
 
-test "codemode helpers: git and git_data run git through bash" {
-    try expect_cases(&.{
+test "codemode helpers: git and git_data call the host tool git_state" {
+    const fields = "base, rev, range, show, from, dir, paths, names, hunks, log, files, " ++
+        "context, blame, audit, symbols";
+    const unknown = "; fields: " ++ fields;
+    try expect_cases_with(&GIT_TOOLS, &.{
         // no fields, nil or false: the uncommitted work against HEAD
-        .{
-            .source = "return git()",
-            .text = "main @ abc1234\nstatus: 0\ncommits[1]{hash,subject}:\n  " ++
-                "abc1234,init\ndiff (uncommitted): 0 files, +0 -0\ncheck: clean",
-            .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
-                "--short HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git status " ++
-                "--porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && git log " ++
-                "--format='%h%x09%s' -n 5 && printf '\\\\n__ymir_git_section__\\\\n' " ++
-                "&& git diff --numstat HEAD && printf '\\\\n__ymir_git_section__\\\\n' " ++
-                "&& { git diff --check HEAD || test $? -eq 2; } && printf " ++
-                "'\\\\n__ymir_git_end__'\"}\n",
-        },
-        .{
-            .source = "return git(false)",
-            .text = "main @ abc1234\nstatus: 0\ncommits[1]{hash,subject}:\n  " ++
-                "abc1234,init\ndiff (uncommitted): 0 files, +0 -0\ncheck: clean",
-            .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
-                "--short HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git status " ++
-                "--porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && git log " ++
-                "--format='%h%x09%s' -n 5 && printf '\\\\n__ymir_git_section__\\\\n' " ++
-                "&& git diff --numstat HEAD && printf '\\\\n__ymir_git_section__\\\\n' " ++
-                "&& { git diff --check HEAD || test $? -eq 2; } && printf " ++
-                "'\\\\n__ymir_git_end__'\"}\n",
-        },
+        .{ .source = "return git()", .text = "git_state result", .calls = "git_state {}\n" },
+        .{ .source = "return git(false)", .text = "git_state result", .calls = "git_state {}\n" },
         // cwd= is dir= and show="REV" is rev= when those are not given
         .{
             .source = "return git{cwd='d', show='HEAD'}",
-            .text = "built",
-            .calls = "bash {\"command\":\"why=$(LC_ALL=C git -C 'd' rev-parse --git-dir " ++
-                "2>&1) || { code=$?; case \\\"$why\\\" in *'No such file or " ++
-                "directory'|*'not a git repository'*) printf 'git status failed in %s " ++
-                "(exit %s): not a git repository?' \\\"$PWD\\\"/'d' \\\"$code\\\"; " ++
-                "exit 121;; *) printf '%s' \\\"$why\\\"; exit \\\"$code\\\";; esac; }; " ++
-                "commit=$(git -C 'd' rev-parse --verify --quiet --end-of-options " ++
-                "'HEAD''^{commit}') || { code=$?; test \\\"$code\\\" -ne 1 || exit " ++
-                "122; exit \\\"$code\\\"; }; git -C 'd' show --stat --format=medium " ++
-                "\\\"$commit\\\"\"}\n",
+            .text = "git_state result",
+            .calls = "git_state {\"dir\":\"d\",\"rev\":\"HEAD\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {cwd='y', dir='x'}))",
-            .text = "git: unknown field cwd; fields: base, rev, range, show, from, dir, paths, " ++
-                "names, hunks, log, files, context, blame, audit, symbols",
+            .text = "git: unknown field cwd" ++ unknown,
             .calls = "",
         },
-        // show="REV:PATH": 400 numbered lines from from=
+        // show="REV:PATH" with from=
         .{
             .source = "return git{show='HEAD:a', from=3}",
-            .text = "12\nalpha\nbeta",
-            .calls = "bash " ++
-                "{\"command\":\"git show 'HEAD:a' | awk -v f=3 'NR>=f && NR<f+400 {printf " ++
-                "\\\"%6d\\\\t%s\\\\n\\\", NR, $0}'\"}\n",
+            .text = "git_state result",
+            .calls = "git_state {\"from\":3,\"show\":\"HEAD:a\"}\n",
         },
         // range, paths, log, context and hunks
         .{
             .source = "return git{range='a..b', paths={'s'}, log=2, context=1, hunks=true}",
-            .text = "built",
-            .calls = "bash " ++
-                "{\"command\":\"git log --oneline -n 2 'a..b' -- 's' && git diff --stat 'a..b' " ++
-                "-- 's' && git diff -U1 'a..b' -- 's' | head -n 2000\"}\n",
+            .text = "git_state result",
+            .calls = "git_state {\"context\":1,\"hunks\":true,\"log\":2,\"paths\":[\"s\"]," ++
+                "\"range\":\"a..b\"}\n",
         },
         // base: the work since the fork point
         .{
             .source = "return git{base='main'}",
-            .text = "main @ abc1234, base main (fork abc1234): 0 ahead, 0 behind\nstatus: " ++
-                "0\ndiff (vs fork point): 0 files, +0 -0\ncheck: clean",
-            .calls = "bash {\"command\":\"git rev-parse --abbrev-ref HEAD && git rev-parse " ++
-                "--short HEAD && { fork=$(git merge-base -- 'main' HEAD 2>/dev/null) " ++
-                "|| exit 123; } && printf " ++
-                "'%s\\\\n' \\\"$fork\\\" && git rev-list --left-right --count " ++
-                "'main'...HEAD && printf '\\\\n__ymir_git_section__\\\\n' && git " ++
-                "status --porcelain=v1 && printf '\\\\n__ymir_git_section__\\\\n' && " ++
-                "git log --format='%h%x09%s' -n 5 \\\"$fork\\\"..HEAD && printf " ++
-                "'\\\\n__ymir_git_section__\\\\n' && git diff --numstat \\\"$fork\\\" " ++
-                "&& printf '\\\\n__ymir_git_section__\\\\n' && { git diff --check " ++
-                "\\\"$fork\\\" || test $? -eq 2; } && printf " ++
-                "'\\\\n__ymir_git_end__'\"}\n",
+            .text = "git_state result",
+            .calls = "git_state {\"base\":\"main\"}\n",
         },
+        // git_data{} gives the decoded result
         .{
-            .source = "return git{blame={path='a.txt', from=2, to=3}}",
-            .text = "blame a.txt:2-3: 0 commits",
-            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" ++
-                "bash {\"command\":\"git blame --porcelain -L 2,3 -- 'a.txt' 2>&1\"}\n",
+            .source = "return git_data{rev='r', paths={'a','b'}}.args.paths[2]",
+            .text = "b",
+            .calls = "git_state {\"paths\":[\"a\",\"b\"],\"rev\":\"r\"}\n",
+        },
+        // blame runs git itself; this fake run has no environment for it.
+        .{
+            .source = "return select(2, pcall(git, {blame={path='a.txt', from=2, to=3}}))",
+            .text = "git: not available in this run",
+            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n",
         },
         .{
             .source = "return select(2, pcall(git, {blame={}}))",
@@ -4023,13 +4046,14 @@ test "codemode helpers: git and git_data run git through bash" {
         },
         .{
             .source = "return select(2, pcall(git, {log=-1}))",
-            .text = "git: log is a whole number",
-            .calls = "",
+            .text = "git_state result",
+            .calls = "git_state {\"log\":-1}\n",
         },
+        // The host tool checks the show form's fields (state_tool.zig).
         .{
             .source = "return select(2, pcall(git, {show='HEAD:a', log=2}))",
-            .text = "git: show takes only from=, symbols= and dir= (got log)",
-            .calls = "",
+            .text = "git_state result",
+            .calls = "git_state {\"log\":2,\"show\":\"HEAD:a\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {blame={path='a'}, rev='x'}))",
@@ -4043,10 +4067,10 @@ test "codemode helpers: git and git_data run git through bash" {
         },
         .{
             .source = "return select(2, pcall(git, 'x'))",
-            .text = "git{...}: give a table with fields base, rev, range, show, from, dir, " ++
-                "paths, names, hunks, log, files, context, blame, audit, symbols",
+            .text = "git{...}: give a table with fields " ++ fields,
             .calls = "",
         },
+        // a failed git_state call raises its text
         .{
             .source = "return select(2,pcall(git,{dir='cut-preview'}))",
             .text = "git: incomplete git report",
@@ -4060,7 +4084,6 @@ test "codemode helpers: git and git_data run git through bash" {
             .source = "return select(2,pcall(git,{rev='read-error'}))",
             .text = "git: cannot read object",
         },
-        // a failed git raises its output
         .{ .source = "return select(2, pcall(git, {rev='make fail'}))", .text = "git: err1\nerr2" },
         .{
             .source = "return select(2, pcall(git_data, {rev='r'}))",
@@ -4068,8 +4091,7 @@ test "codemode helpers: git and git_data run git through bash" {
         },
         .{
             .source = "return select(2, pcall(git_data, {zzz=1}))",
-            .text = "git_data: unknown field zzz; fields: base, rev, range, show, from, dir, " ++
-                "paths, names, hunks, log, files, context, blame, audit, symbols",
+            .text = "git_data: unknown field zzz" ++ unknown,
             .calls = "",
         },
     });

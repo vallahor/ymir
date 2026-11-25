@@ -6920,41 +6920,18 @@ fn git_list(ev: *Eval, t: TableId, name: []const u8) LuaFailure![]const []const 
     return all.items[0..count];
 }
 
-/// The state forms of git{} and git_data{} (no show, blame, audit or symbols): one git_state
-/// call. git{} gives the report's text; git_data{} the whole report as a table.
-fn git_state(c: Call, t: TableId) LuaFailure![]const Value {
+/// Every form but blame, audit and symbols: one call of the host tool git_state with the
+/// checked fields. git{} gives the field text of its JSON result; git_data{} the decoded table.
+fn git_tool(c: Call, t: TableId) LuaFailure![]const Value {
     const ev = c.ev;
-    const args_json = try json.encode(ev, &.{value.table_value(t)});
-    const answer = try codemode.git_state(ev, args_json, git_text(ev, t, "dir"), .{
-        .base = git_text(ev, t, "base"),
-        .rev = git_text(ev, t, "rev"),
-        .range = git_text(ev, t, "range"),
-        .paths = try git_list(ev, t, "paths"),
-        .names = try git_list(ev, t, "names"),
-        .hunks = git_flag(ev, t, "hunks"),
-        .log = git_int(ev, t, "log"),
-        .files = git_flag(ev, t, "files"),
-        .context = git_int(ev, t, "context"),
-    });
-    return git_result(c, answer);
-}
-
-/// git{} gives the report's text; git_data{} the whole report as a table.
-fn git_result(c: Call, answer: git_report.StateAnswer) LuaFailure![]const Value {
-    const ev = c.ev;
-    switch (answer) {
-        .refused => |why| return c.fail(why),
-        .report => |report| {
-            if (c.helper == .git_data) {
-                const encoded = try value.str_copy(&ev.o, ev.arena, report.json);
-                const decoded = try json.decode(ev, encoded);
-                // As every data helper: text() of the table shows its text.
-                if (!is_table(ev, decoded)) return lib.ret1(ev, decoded);
-                return lib.ret1(ev, text_result(ev, decoded.u.t));
-            }
-            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, report.text));
-        },
-    }
+    const r = try c.call_tool("git_state", value.table_value(t), true);
+    const text = try text_of(ev, try get_field(ev, r, "text"));
+    if (!value.truthy(try get_field(ev, r, "ok"))) return c.fail(text);
+    const decoded = try json.decode(ev, try value.str_copy(&ev.o, ev.arena, text));
+    if (!is_table(ev, decoded)) return lib.ret1(ev, decoded);
+    // As every data helper: text() of the table shows its text.
+    if (c.helper == .git_data) return lib.ret1(ev, text_result(ev, decoded.u.t));
+    return lib.ret1(ev, try get_field(ev, decoded, "text"));
 }
 
 /// git{...} gives text; git_data{...} also exposes the report's records.
@@ -6977,9 +6954,7 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     names.items.len = name_count;
     const blame = get(ev, t, "blame");
     const show = get(ev, t, "show");
-    if (show.kind == .string and !git_flag(ev, t, "symbols")) {
-        return git_show(c, t, value.as_str(&ev.o, show));
-    }
+    if (show.kind == .string and !git_flag(ev, t, "symbols")) return git_tool(c, t);
     if (show.kind != .string and is_table(ev, blame)) {
         const args_json = try json.encode(ev, &.{value.table_value(t)});
         if (try codemode.git_gate(ev, args_json)) |why| return c.fail(why);
@@ -6989,7 +6964,7 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     if (get(ev, t, "show").kind != .string and !git_flag(ev, t, "audit") and
         !git_flag(ev, t, "symbols"))
     {
-        return git_state(c, t);
+        return git_tool(c, t);
     }
     const command = try git_command(c, t, names.items.len > 0);
     const bash_args = try new_table(ev);
@@ -7034,30 +7009,6 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         return lib.ret1(ev, text_result(ev, table));
     }
     return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, report));
-}
-
-/// git{show="REV:PATH", from=N}: the gate, the field and spec checks, then one direct git show.
-fn git_show(c: Call, t: TableId, spec: []const u8) LuaFailure![]const Value {
-    const ev = c.ev;
-    const args_json = try json.encode(ev, &.{value.table_value(t)});
-    if (try codemode.git_gate(ev, args_json)) |why| return c.fail(why);
-    try git_alone(
-        c,
-        t,
-        &.{ "show", "from", "dir", "symbols" },
-        "show takes only from=, symbols= and dir=",
-    );
-    const s = switch (try git_report.show_spec(ev.arena, spec)) {
-        .spec => |s| s,
-        .refused => |why| return c.fail(why),
-    };
-    var git = switch (try codemode.git_direct(ev, git_text(ev, t, "dir"))) {
-        .git => |git| git,
-        .refused => |why| return c.fail(why),
-    };
-    git.cap = git_report.SHOW_BYTES;
-    const from = git_int(ev, t, "from");
-    return git_result(c, try git_report.show(git_report.DirectGit, &git, ev.arena, spec, s, from));
 }
 
 fn git_data_show(c: Call, out: TableId, spec: []const u8, raw: []const u8) LuaFailure![]const u8 {

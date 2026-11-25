@@ -1602,23 +1602,6 @@ pub fn git_direct(ev: *Eval, dir: []const u8) LuaFailure!GitPlace {
     return .{ .git = .{ .io = io, .env = env, .dir = folder } };
 }
 
-/// The state forms of git{} and git_data{}: the gate, the argument checks, then git itself.
-pub fn git_state(
-    ev: *Eval,
-    args_json: []const u8,
-    dir: []const u8,
-    o: git_report.StateOptions,
-) LuaFailure!git_report.StateAnswer {
-    if (try git_gate(ev, args_json)) |why| return .{ .refused = why };
-    // As the reference's state: the arguments are refused before anything else is needed.
-    if (try git_report.refusal(ev.arena, o)) |why| return .{ .refused = why };
-    var git = switch (try git_direct(ev, dir)) {
-        .git => |git| git,
-        .refused => |why| return .{ .refused = why },
-    };
-    return git_report.state(git_report.DirectGit, &git, ev.arena, git.dir, o);
-}
-
 // ---- the tools table
 
 /// Installs `tools`: one built-in per listed catalog tool. The helpers call the catalog tools
