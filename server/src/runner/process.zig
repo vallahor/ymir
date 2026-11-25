@@ -6816,6 +6816,8 @@ test "runner process: a worker gets the grant note of a hidden path only when it
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.tok", .data = "tok_value" });
     try tmp.dir.setFilePermissions(io, "home/.tok", .fromMode(0o600), .{});
     const hidden = try tmp.dir.realPathFileAlloc(io, "home/.tok", arena);
+    try tmp.dir.createDirPath(io, "home/.ssh");
+    const floor = try arena.print("{s}/.ssh/id_rsa", .{std.fs.path.dirname(hidden).?});
     // With msg: the state folder opens. Without: its planner.db is a folder, so the
     // coordination tools (msg among them) do not open.
     for ([_][]const u8{ "repo/state", "repo/plain" }) |state| {
@@ -6833,9 +6835,14 @@ test "runner process: a worker gets the grant note of a hidden path only when it
     defer db.close();
     const fake = @import("../providers/fake.zig");
     const read: fake.Reply = .{ .script = .{
-        .tool = try arena.print("local ok, e = pcall(tools.read, {{path=[[{s}]]}}) text(e)", .{
-            hidden,
-        }),
+        .tool = try arena.print(
+            "local _, e = pcall(tools.read, {{path=[[{s}]]}}) text(e)\n" ++
+                "local denied, why = io.open([[{s}]], 'w')\n" ++
+                "text(tostring(denied)..'|'..tostring(why))\n" ++
+                "local f = assert(io.open('allowed.txt', 'w')); f:write('worker'); " ++
+                "assert(f:close())",
+            .{ hidden, floor },
+        ),
         .tool_name = "codemode",
         .tool_arg = "code",
     } };
@@ -6915,7 +6922,13 @@ test "runner process: a worker gets the grant note of a hidden path only when it
         try testing.expect(std.mem.find(u8, result.content, line) != null);
         const noted = std.mem.find(u8, result.content, "a worker cannot allow it") != null;
         try testing.expectEqual(case.has_msg, noted);
+        const refused = try arena.print("nil|{s}: ymir: {s} is hidden by the sandbox (~/.ssh); " ++
+            "no tool and no script reads or writes it.", .{ floor, floor });
+        try testing.expect(std.mem.find(u8, result.content, refused) != null);
     }
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "home/.ssh/id_rsa", .{}));
+    const allowed = try tmp.dir.readFileAlloc(io, "repo/wt/allowed.txt", arena, .limited(64));
+    try testing.expectEqualStrings("worker", allowed);
 }
 
 /// Reads up to a complete matching line from the worker's pipe. The test must not wait on a
