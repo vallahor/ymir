@@ -1768,6 +1768,113 @@ fn may_grant(h: *Host, ref: Ref) bool {
     };
 }
 
+/// Starts no process: each start counts, keeps whether it carried a grant, and keeps the
+/// runner's end of its socket pair for the test to close.
+const GuardStarter = struct {
+    starts: u32 = 0,
+    granted: bool = false,
+    peer: Fd = FD_NONE,
+
+    fn start(context: *anyopaque, request: StartRequest) ?Started {
+        const self: *GuardStarter = @ptrCast(@alignCast(context));
+        const pair = runners.socket_pair() orelse return null;
+        self.starts += 1;
+        self.granted = request.invocation_root != null;
+        self.peer = pair[1];
+        return .{ .fd = pair[0], .process = false };
+    }
+};
+
+test "workspace trust: the create guard: forbidden for a client that may not grant" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", root);
+    const git = try std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", root },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try std.testing.expect(git.term.success());
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var loop = try Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+    var pool = try Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
+        .threads = 1,
+        .jobs_max = 4,
+    });
+    var table: [1]workers.Project = undefined;
+    workers.init_table(&table);
+    var runner_table: [1]runners.Runner = .{.{}};
+    // Slot 0 may not grant; slot 1, a local drive client, may.
+    var clients: [2]Client = .{
+        .{ .live = true, .level = .view, .outbox = .init(frame.OUTPUT_BYTES_MAX) },
+        .{ .live = true, .level = .drive, .outbox = .init(frame.OUTPUT_BYTES_MAX) },
+    };
+    defer for (&clients) |*entry| entry.outbox.deinit(gpa);
+    var starter: GuardStarter = .{};
+    var h: Host = .{
+        .gpa = gpa,
+        .io = io,
+        .loop = &loop,
+        .pool = &pool,
+        .config = .{
+            .listen_dir = "",
+            .starter = .{ .context = &starter, .vtable = &.{ .start = GuardStarter.start } },
+            .build = "test",
+            .clock = clock.clock(),
+        },
+        .clients = &clients,
+        .runners = &runner_table,
+        .workers = &table,
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.arena.deinit();
+    defer h.out.deinit();
+    defer host_free(&h);
+    defer workers.stop(&h);
+    defer pool.deinit();
+    defer if (starter.peer != FD_NONE) fd_module.close(starter.peer);
+    defer runners.release_all(&h);
+    try add_project(&h, "p", root);
+    const text = try arena.print(
+        "{{\"project\":\"p\",\"settings\":{{\"x-ymir/invocation-trust-root\":\"{s}\"}}}}",
+        .{root},
+    );
+    var buffer: [MEMBERS_MAX]Member = undefined;
+    const params = try members_module.members(text, &buffer);
+
+    // A live client below the grant level reaches the handler with a valid key.
+    create_session(&h, h.client_ref(0), "1", params, null);
+    const denied = clients[0].outbox.pending();
+    try std.testing.expect(std.mem.find(u8, denied, "\"need\":\"admin\"") != null);
+    try std.testing.expectEqual(0, starter.starts);
+    try std.testing.expectEqual(runners.State.free, runner_table[0].state);
+    if (table[0].open) {
+        const page = try session_index.list(table[0].db, arena, null, 10);
+        try std.testing.expectEqual(0, page.rows.len);
+    }
+
+    // The same request from a client that may grant starts a runner with the grant.
+    create_session(&h, h.client_ref(1), "2", params, null);
+    try std.testing.expect(std.mem.find(u8, clients[1].outbox.pending(), "\"session\":") != null);
+    try std.testing.expectEqual(1, starter.starts);
+    try std.testing.expect(starter.granted);
+    try std.testing.expect(table[0].open);
+    const page = try session_index.list(table[0].db, arena, null, 10);
+    try std.testing.expectEqual(1, page.rows.len);
+}
+
 /// Ends the runner of a session in order: the socket closes first, and `runners.gone` kills
 /// the process after the reap grace. Every client loses the session's subscription.
 fn end_session(h: *Host, slot: u32, why: []const u8) void {

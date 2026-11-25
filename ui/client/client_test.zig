@@ -130,7 +130,11 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     const arena = state.allocator();
-    var fixture: Fixture = .{};
+    // The trust store of /ymir-trust needs a state folder that no other user can write to.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const private_state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var fixture: Fixture = .{ .state_override = private_state };
     defer fixture.stop(io);
     try fixture.start(gpa, io, &.{});
     const file = try std.fs.path.join(arena, &.{ fixture.project(), "line.txt" });
@@ -163,21 +167,18 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     _ = try client.handshake(arena);
     const created = try client.call(arena, .@"session/create", .{ .root = fixture.project() });
     const session = created.session.id;
-    var params: wire.VcsDiffParams = .{
+    const params: wire.VcsDiffParams = .{
         .session = session,
         .path = "line.txt",
         .against = "HEAD",
     };
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", params));
     try testing.expectEqual(wire.ErrorKind.forbidden, client.last_error.kind.?);
-    // The fixture lives under /tmp, a folder open to others, so no trust store there is
-    // safe. A local drive client grants the tree's trust with the create key instead.
-    const project = try std.Io.Dir.cwd().realPathFileAlloc(io, fixture.project(), arena);
-    const granted = try client.call(arena, .@"session/create", .{
-        .root = project,
-        .settings = .{ .@"x-ymir/invocation-trust-root" = project },
+    // The same live session: /ymir-trust records the tree, and the session reads its diff.
+    _ = try client.call(arena, .@"turn/start", .{
+        .session = session,
+        .input = .{ .text = "/ymir-trust" },
     });
-    params.session = granted.session.id;
     const clean = try client.call(arena, .@"vcs/diff", params);
     try testing.expectEqualStrings("", clean.diff);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "after\n" });
@@ -186,12 +187,12 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     try testing.expectEqualStrings("line.txt", found[0].path);
     try testing.expect(std.mem.find(u8, found[0].patch, "-before\n+after\n") != null);
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", .{
-        .session = params.session,
+        .session = session,
         .path = "../outside",
     }));
     try testing.expectEqual(wire.ErrorKind.invalid_params, client.last_error.kind.?);
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", .{
-        .session = params.session,
+        .session = session,
         .against = "--no-index",
     }));
     try testing.expectEqual(wire.ErrorKind.invalid_params, client.last_error.kind.?);

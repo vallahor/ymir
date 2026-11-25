@@ -435,6 +435,10 @@ Who can grant, and for how long:
 - The host, for a worker: the parent session's trust in `YMIR_TRUST` and its accepted hosts in
   `YMIR_TRUST_HOSTS` (a JSON list, or `null` for every host). A missing or bad list accepts no host.
 
+The authority model: a drive or admin client of the host's own Unix socket acts for the user, because it
+can already send `/ymir-trust`, which writes a lasting row. So its create-key grant, which is smaller (one
+session, for the life of the connection), is not an escalation.
+
 The limit: a command that the agent runs is the same user and can reach the host socket. So the
 create key and `--trust DIR` are not a barrier against the agent itself. The barrier would be the
 sandbox's socket deny list, and today no setting puts the host socket in it. The trust code does not

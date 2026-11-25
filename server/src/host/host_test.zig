@@ -1675,36 +1675,6 @@ const GrantHost = struct {
     }
 };
 
-test "workspace trust: only a local client at a level that permits the admin methods grants with the create key" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    var storage: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer storage.deinit();
-    const arena = storage.allocator();
-    var grant: GrantHost = undefined;
-    try grant.start(arena);
-    defer grant.stop();
-    var line: [1024]u8 = undefined;
-    var view = try grant.connect("view");
-    defer host.fd_module.close(view.fd);
-    const denied = try send_request(
-        &view,
-        &line,
-        2,
-        "session/create",
-        try grant.create_params(arena, true),
-    );
-    try testing.expect(std.mem.find(u8, denied, "\"need\":\"admin\"") != null);
-    try testing.expectEqual(0, grant.stub.starts.load(.acquire));
-    var local = try grant.connect("drive");
-    defer host.fd_module.close(local.fd);
-    _ = try result_of(
-        try send_request(&local, &line, 2, "session/create", try grant.create_params(arena, true)),
-    );
-    const runner = try grant.started(1);
-    defer host.fd_module.close(runner.fd);
-    try testing.expect(grant.stub.granted.load(.acquire));
-}
-
 test "workspace trust: a granted session ends with the connection that created it, however it ends; a reopen is untrusted" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var storage: std.heap.ArenaAllocator = .init(testing.allocator);
