@@ -593,6 +593,8 @@ pub fn run(
     else
         try paths.run_file(arena, os, root, .session, session_id);
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
+    // Read before Git resolves the tree, as at a trust (`TrustFeed.trusted`).
+    const launch_mark = try tree_mark(arena, io, launch);
     const launch_root = try launch_tree(arena, io, launch);
     const decided = try session_trust(arena, io, &layout, init.environ_map, folders.home, .{
         .worker = worker_run != null,
@@ -1059,6 +1061,7 @@ pub fn run(
         .clock = system_clock.clock(),
         .launch = launch,
         .launch_root = launch_root,
+        .start_mark = launch_mark,
         .home = folders.home,
         .answer = workspace_trust,
     };
@@ -2274,7 +2277,9 @@ const TrustFeed = struct {
         const feed: *TrustFeed = @ptrCast(@alignCast(context.?));
         // The store recorded one tree: the project's and the launch folder's must both be
         // trusted before the files of either reach the agent. Both trees are resolved again:
-        // the launch folder can be another tree than at the start.
+        // the launch folder can be another tree than at the start. The mark is read before Git
+        // resolves the tree: a change between the two reads shows at the next request.
+        const mark = try tree_mark(feed.arena, feed.io, feed.launch);
         const launch_root = try launch_tree(feed.arena, feed.io, feed.launch);
         const answer = try saved_trust(
             feed.arena,
@@ -2323,6 +2328,8 @@ const TrustFeed = struct {
         parts.untrusted_root = loads.untrusted_root;
         feed.models.set_parts(parts);
         feed.parts.admitted_root = launch_root;
+        feed.parts.admitted_mark = mark;
+        feed.parts.mark_unread.store(false, .monotonic);
         feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
@@ -2343,6 +2350,8 @@ const PartsFeed = struct {
     launch: []const u8,
     /// The working-tree root of `launch` (`launch` when it did not resolve).
     launch_root: []const u8,
+    /// The mark of `launch_root` at the start; null: it did not read.
+    start_mark: ?TreeMark,
     home: []const u8,
     /// The trust when the session started.
     answer: trust.Answer,
@@ -2350,6 +2359,12 @@ const PartsFeed = struct {
     trusted: std.atomic.Value(bool) = .init(false),
     /// The launch folder's tree that the trust admitted: written before `trusted`.
     admitted_root: []const u8 = "",
+    /// The mark of `admitted_root` at the trust; null: it did not read. Written before
+    /// `trusted`.
+    admitted_mark: ?TreeMark = null,
+    /// A request did not read the launch tree's mark: no later request loads the tree's files
+    /// until the next trust, so each request gives the same prompt.
+    mark_unread: std.atomic.Value(bool) = .init(false),
 
     fn source(feed: *PartsFeed) Native.PartsSource {
         return .{ .context = feed, .fresh_fn = fresh };
@@ -2363,15 +2378,17 @@ const PartsFeed = struct {
         const feed: *PartsFeed = @ptrCast(@alignCast(context));
         var answer = feed.answer;
         var launch_root = feed.launch_root;
+        var mark = feed.start_mark;
         if (feed.trusted.load(.acquire)) {
             answer = .{ .trusted = true, .root = "" };
             launch_root = feed.admitted_root;
+            mark = feed.admitted_mark;
         }
         if (answer.trusted) {
             // The files load only from the admitted tree: a launch folder that is another tree
-            // now gives no file of that tree, as an untrusted tree gives none.
-            const tree_now = try launch_tree(arena, feed.io, feed.launch);
-            if (!paths.equal(.native, tree_now, launch_root)) {
+            // now gives no file of that tree, as an untrusted tree gives none. The check
+            // compares file identities with the admitted mark: no process runs per request.
+            if (try feed.tree_change(arena, launch_root, mark)) |tree_now| {
                 answer = .{ .trusted = false, .root = tree_now };
                 launch_root = feed.launch;
             }
@@ -2387,6 +2404,24 @@ const PartsFeed = struct {
         var date_buffer: [24]u8 = undefined;
         const stamp = session.rfc3339_ms(&date_buffer, feed.clock.wall_ms());
         parts.date = try arena.dupe(u8, stamp[0..10]);
+    }
+
+    /// The tree whose files do not load when the launch folder's tree is not the admitted one
+    /// now; null: it is. A mark that did not read gives the admitted root on each request
+    /// until the next trust.
+    fn tree_change(
+        feed: *PartsFeed,
+        arena: std.mem.Allocator,
+        admitted_root: []const u8,
+        admitted: ?TreeMark,
+    ) error{OutOfMemory}!?[]const u8 {
+        const before = admitted orelse return admitted_root;
+        if (feed.mark_unread.load(.acquire)) return admitted_root;
+        const now = try tree_mark(arena, feed.io, feed.launch) orelse {
+            feed.mark_unread.store(true, .release);
+            return admitted_root;
+        };
+        return if (before.equal(now)) null else now.root;
     }
 };
 
@@ -3935,6 +3970,100 @@ fn launch_tree(
         error.NoTreeRoot => launch,
         error.OutOfMemory => return error.OutOfMemory,
     };
+}
+
+/// What identifies the launch folder's working tree without Git: the nearest folder at or
+/// above the launch folder with a `.git` entry (else the launch folder), with the identity of
+/// that folder and of its `.git` entry. A new tree at or above the launch folder, a replaced
+/// root folder and a replaced `.git` entry each give another mark.
+const TreeMark = struct {
+    root: []const u8,
+    folder: EntryId,
+    /// null: the folder has no `.git` entry.
+    git: ?EntryId,
+
+    fn equal(mark: TreeMark, other: TreeMark) bool {
+        if (!paths.equal(.native, mark.root, other.root)) return false;
+        if (!std.meta.eql(mark.folder, other.folder)) return false;
+        return std.meta.eql(mark.git, other.git);
+    }
+};
+
+/// The device and inode of an entry, its link not followed. The inode alone is not enough:
+/// another file system mounted at the same path can give the same number.
+const EntryId = struct {
+    device: u64,
+    inode: u64,
+};
+
+/// The mark of the launch folder's tree now, with stat calls only; null: an entry did not read
+/// or the walk did not end in `trust.LEVELS_MAX` folders.
+fn tree_mark(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    launch: []const u8,
+) std.mem.Allocator.Error!?TreeMark {
+    const real = paths.real_path(arena, io, launch) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var current: []const u8 = real;
+    for (0..trust.LEVELS_MAX) |_| {
+        const git_path = try std.fs.path.join(arena, &.{ current, ".git" });
+        const git = entry_id(io, git_path) catch return null;
+        if (git != null) return mark_of(io, current, git);
+        current = std.fs.path.dirname(current) orelse return mark_of(io, real, null);
+    }
+    return null;
+}
+
+fn mark_of(io: std.Io, root: []const u8, git: ?EntryId) ?TreeMark {
+    const folder = (entry_id(io, root) catch return null) orelse return null;
+    return .{ .root = root, .folder = folder, .git = git };
+}
+
+/// The identity of the entry at `path`; null: there is no entry.
+fn entry_id(io: std.Io, path: []const u8) error{Unreadable}!?EntryId {
+    const c = std.c;
+    switch (builtin.os.tag) {
+        .windows => {
+            const options: std.Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+            const status = std.Io.Dir.cwd().statFile(io, path, options) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return error.Unreadable,
+            };
+            return .{ .device = 0, .inode = @intCast(status.inode) };
+        },
+        // Linux C libraries expose `statx`, not `fstatat`.
+        .linux => {
+            const linux = std.os.linux;
+            var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const name = std.mem.printSentinel(&buffer, "{s}", .{path}, 0) catch
+                return error.Unreadable;
+            var status: linux.Statx = undefined;
+            const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+            const flags = linux.AT.SYMLINK_NOFOLLOW;
+            if (c.statx(c.AT.FDCWD, name, flags, mask, &status) != 0) return entry_missing();
+            const device = (@as(u64, status.dev_major) << 32) | status.dev_minor;
+            return .{ .device = device, .inode = status.ino };
+        },
+        else => {
+            var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const name = std.mem.printSentinel(&buffer, "{s}", .{path}, 0) catch
+                return error.Unreadable;
+            var status: c.Stat = undefined;
+            if (c.fstatat(c.AT.FDCWD, name, &status, c.AT.SYMLINK_NOFOLLOW) != 0)
+                return entry_missing();
+            const device: u64 = @bitCast(@as(i64, @intCast(status.dev)));
+            return .{ .device = device, .inode = @intCast(status.ino) };
+        },
+    }
+}
+
+/// After a failed stat: null when there is no entry, else `error.Unreadable`.
+fn entry_missing() error{Unreadable}!?EntryId {
+    if (std.c._errno().* == @backingInt(std.c.E.NOENT)) return null;
+    return error.Unreadable;
 }
 
 /// Is `grant` the working-tree root of each of `folders`?
@@ -10535,6 +10664,20 @@ test "workspace trust: an over-budget saved host list is refused whole at each r
     // The trust reads the tree's list: over the bytes, it records no host.
     const recorded = try trust.trust(arena, io, store_path, root, 1);
     try testing.expectEqual(@as(usize, 0), recorded.hosts.?.len);
+    // Under the bytes, over the count: one short host over the count records no host.
+    var count_file: std.Io.Writer.Allocating = .init(arena);
+    try count_file.writer.writeAll("{\"net_allow\":[");
+    for (0..settings_layers.SHARED_HOSTS_MAX + 1) |i| {
+        if (i > 0) try count_file.writer.writeByte(',');
+        try count_file.writer.print("\"h{d}\"", .{i});
+    }
+    try count_file.writer.writeAll("]}");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = count_file.written(),
+    });
+    const counted = try trust.trust(arena, io, store_path, root, 2);
+    try testing.expectEqual(@as(usize, 0), counted.hosts.?.len);
     var env: std.process.Environ.Map = .init(arena);
     defer env.deinit();
     // The same list saved, then one host over the count: the pre-session read, the parent's
@@ -10565,6 +10708,26 @@ test "workspace trust: an over-budget saved host list is refused whole at each r
         try testing.expectEqual(@as(usize, 0), (try worker_hosts(arena, &env)).?.len);
     }
 }
+
+/// An `std.testing.io` that counts the child processes started through it.
+const TestSpawns = struct {
+    var count: u32 = 0;
+    var vtable: std.Io.VTable = undefined;
+
+    fn io(inner: std.Io) std.Io {
+        vtable = inner.vtable.*;
+        vtable.processSpawn = spawn;
+        return .{ .userdata = inner.userdata, .vtable = &vtable };
+    }
+
+    fn spawn(
+        userdata: ?*anyopaque,
+        options: std.process.SpawnOptions,
+    ) std.process.SpawnError!std.process.Child {
+        count += 1;
+        return std.testing.io.vtable.processSpawn(userdata, options);
+    }
+};
 
 /// Makes `folder` a new Git repository, so its working-tree root is itself.
 fn test_git_init(arena: std.mem.Allocator, folder: []const u8) !void {
@@ -10986,6 +11149,7 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .clock = clock.clock(),
         .launch = launch,
         .launch_root = launch,
+        .start_mark = null,
         .home = "",
         .answer = .{ .trusted = false, .root = root },
     };
@@ -11160,6 +11324,7 @@ test "runner process: the trust feed resolves the launch tree again and loads on
         .clock = clock.clock(),
         .launch = launch,
         .launch_root = start_root,
+        .start_mark = null,
         .home = "",
         .answer = .{ .trusted = false, .root = root },
     };
@@ -11218,6 +11383,56 @@ test "runner process: the trust feed resolves the launch tree again and loads on
     try parts_source.fresh_fn(parts_source.context, arena, &later);
     for (later.instructions) |instruction|
         try testing.expect(std.mem.find(u8, instruction.text, "REPLACED-RULES-731") == null);
+}
+
+test "runner process: the requests of a trusted session start no process and keep the parts" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "TRUSTED-RULES-512" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    try test_git_init(arena, root);
+    // The start marks and resolves the launch tree once, as `run` does.
+    const start_mark = try tree_mark(arena, io, launch);
+    try testing.expect(start_mark != null);
+    const start_root = try launch_tree(arena, io, launch);
+    try testing.expectEqualStrings(root, start_root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var parts_feed: PartsFeed = .{
+        .io = TestSpawns.io(io),
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = start_root,
+        .start_mark = start_mark,
+        .home = "",
+        .answer = .{ .trusted = true, .root = root },
+    };
+    const source = parts_feed.source();
+    const start_parts: prompt.Parts = .{ .cwd = launch, .date = "2026-11-22" };
+    TestSpawns.count = 0;
+    var first: []const u8 = "";
+    for (0..4) |index| {
+        var request = start_parts;
+        try source.fresh_fn(source.context, arena, &request);
+        var written: std.Io.Writer.Allocating = .init(arena);
+        try prompt.write_tail(&written.writer, request);
+        if (index == 0) {
+            first = written.written();
+        } else {
+            try testing.expectEqualStrings(first, written.written());
+        }
+    }
+    try testing.expectEqual(0, TestSpawns.count);
+    try testing.expect(std.mem.find(u8, first, "TRUSTED-RULES-512") != null);
 }
 
 const HandoffProcess = struct {
