@@ -95,7 +95,7 @@ const RG_READS_MAX: u32 = 1_000_000;
 /// The most arguments of one rg call.
 const RG_ARGS_MAX = 32;
 /// Confine each batch of explicit paths to the process argument budget.
-const RG_BATCH_FILES_MAX = 32;
+const RG_ARGV_BYTES_MAX = 128 << 10;
 
 // Exclude the complement of the four sample suffixes. Unlike positive globs, these
 // cannot add hidden files that the original pattern did not select.
@@ -633,12 +633,13 @@ pub fn rg_lines(
     arena: Allocator,
     full: []const u8,
     request: GrepRequest,
+    excludes: []const []const u8,
     stop: Stop,
 ) Error!?Output {
     if (searcher.order.load(.acquire) == .builtin) return null;
     const program = searcher.rg orelse return null;
-    var buffer: [RG_ARGS_MAX][]const u8 = undefined;
-    var argv: std.ArrayList([]const u8) = .initBuffer(&buffer);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.ensureTotalCapacity(arena, RG_ARGS_MAX + excludes.len * 2);
     argv.appendSliceAssumeCapacity(&.{
         program,
         "--no-config",
@@ -657,6 +658,7 @@ pub fn rg_lines(
     if (!request.one and request.glob.len > 0)
         argv.appendSliceAssumeCapacity(&.{ "-g", request.glob, "-g", "!.git" });
     if (!request.one) argv.appendSliceAssumeCapacity(&ENV_FLOOR);
+    for (excludes) |glob| argv.appendSliceAssumeCapacity(&.{ "-g", glob });
     argv.appendSliceAssumeCapacity(&.{ "-e", request.pattern, if (request.one) full else "." });
     const cwd = if (request.one) std.fs.path.dirname(full) orelse full else full;
     return searcher.rg_output(arena, cwd, argv.items, stop);
@@ -700,8 +702,18 @@ pub fn rg_admitted(
     while (true) {
         try stop.check();
         argv.shrinkRetainingCapacity(fixed);
-        const end = @min(paths.len, first + RG_BATCH_FILES_MAX);
-        for (paths[first..end]) |file| try argv.append(arena, try arena.print("./{s}", .{file}));
+        var used: usize = 0;
+        for (argv.items) |arg| used += arg.len + 1 + @sizeOf(usize);
+        var end = first;
+        while (end < paths.len) : (end += 1) {
+            const cost = paths[end].len + 3 + @sizeOf(usize);
+            if (used + cost > RG_ARGV_BYTES_MAX) {
+                if (end == first) return null;
+                break;
+            }
+            used += cost;
+            try argv.append(arena, try arena.print("./{s}", .{paths[end]}));
+        }
         if (paths.len == 0) try argv.append(arena, ".");
         const result = try searcher.rg_output(arena, cwd, argv.items, stop) orelse return null;
         switch (result) {
@@ -723,11 +735,12 @@ pub fn rg_paths(
     arena: Allocator,
     cwd: []const u8,
     pattern: []const u8,
+    excludes: []const []const u8,
     stop: Stop,
 ) Error!?Output {
     if (searcher.order.load(.acquire) == .builtin) return null;
     const program = searcher.rg orelse return null;
-    const argv = [_][]const u8{
+    const base = [_][]const u8{
         program,
         "--no-config",
         "--files",
@@ -740,8 +753,12 @@ pub fn rg_paths(
         "!.git",
         "-g",
         "!.ymir/local",
-    } ++ ENV_FLOOR ++ .{"."};
-    return searcher.rg_output(arena, cwd, &argv, stop);
+    } ++ ENV_FLOOR;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &base);
+    for (excludes) |glob| try argv.appendSlice(arena, &.{ "-g", glob });
+    try argv.append(arena, ".");
+    return searcher.rg_output(arena, cwd, argv.items, stop);
 }
 
 fn by_rg(
