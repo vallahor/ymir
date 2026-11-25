@@ -1872,6 +1872,11 @@ fn run_queries(scan: *Scan, request: Request, sources: []Source) Allocator.Error
     }
     try name_hits(scan, &packet, sources);
     packet.partial = packet.partial or scan.partial;
+    packet.usage = .{
+        .harness_io_bytes = scan.bounds.source_bytes_max - scan.source_left,
+        .metadata_entries = scan.bounds.entries_max - scan.entries_left,
+        .semantic_calls = scan.semantic_calls,
+    };
     return .{
         .packet = packet,
         .sources = sources,

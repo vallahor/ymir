@@ -223,6 +223,37 @@ test "scout query: the request is checked before any file is read" {
     ));
 }
 
+test "scout query: a JSON packet has the reference keys, a collection and absolute paths" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const out = try run(arena, &FILES,
+        \\{"path":"src","json":true,"queries":[{"id":"s","op":"symbols","path":"src/util.zig"}]}
+    , .{});
+    const shown = try packet_module.display_packet(arena, &out.result.packet, .{
+        .checkout = "/work",
+        .roots = &.{},
+        .absolute = true,
+    });
+    const encoded = try packet_module.details(arena, &shown, null);
+    try testing.expectStringStartsWith(encoded, "{\"queries\":[{\"id\":\"s\",\"op\":\"symbols\"," ++
+        "\"status\":\"ok\",\"coverage\":\"");
+    const group = "\"groups\":[{\"path\":\"/work/src/util.zig\",\"kind\":\"\",\"language\":\"\"," ++
+        "\"symbols\":[{\"path\":\"/work/src/util.zig\",\"name\":\"twice\",\"kind\":\"function\"," ++
+        "\"first\":1,\"last\":3},";
+    try testing.expect(std.mem.find(u8, encoded, group) != null);
+    const tail = "\"more\":false,\"next\":0,\"partial\":false,\"searched\":1,\"hits\":0," ++
+        "\"hit_files\":0,\"focus\":\"/work/src/util.zig\"}],\"collection\":{\"paths\":" ++
+        "[\"/work/src/util.zig\"],\"symbols\":[" ++
+        "{\"path\":\"/work/src/util.zig\",\"name\":\"twice\",";
+    try testing.expect(std.mem.find(u8, encoded, tail) != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"usage\":{\"harness_io_bytes\":") != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"semantic_io_reserved_bytes\":1441802,") != null);
+    try testing.expect(std.mem.find(u8, encoded, "\"recall\"") == null);
+    try testing.expect(std.mem.find(u8, encoded, "\"stop\"") == null);
+    try testing.expect(std.mem.find(u8, encoded, "\"note\"") == null);
+}
+
 test "scout query: symbols list identities and a full body is numbered source" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

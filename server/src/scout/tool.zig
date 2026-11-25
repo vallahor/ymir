@@ -454,7 +454,13 @@ pub const Scout = struct {
         if (ready.json or listing or result.packet.investigation != null or
             query.get(request, "expand") != null)
         {
-            const encoded = try packet_module.details(arena, &shown_packet, "");
+            // The JSON packet names every path absolute, as the reference resolves its roots.
+            const json_packet = try packet_module.display_packet(arena, &result.packet, .{
+                .checkout = checkout,
+                .roots = dispatch.used.items,
+                .absolute = true,
+            });
+            const encoded = try packet_module.details(arena, &json_packet, null);
             const bound = scout.bounds.packet_bytes_max *| @as(u32, if (ready.json or listing) 1 else 4);
             if (encoded.len > bound) {
                 const reason = if (listing)
