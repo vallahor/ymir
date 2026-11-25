@@ -325,6 +325,8 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
     tool.end_stream(pick);
     @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
+        .cap_source = tool.cap_source,
+        .env = tool.env,
         .mode = tool.mode,
         .steered = call.steered,
         .gate = tool.gate,

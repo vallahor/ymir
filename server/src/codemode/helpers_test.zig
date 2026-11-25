@@ -3679,6 +3679,31 @@ test "codemode io: a secret path and a write outside the write roots are refused
         outside,
     });
     try testing.expectEqualStrings(want, result.text);
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .code = try arena.print(
+        "{s} .. '|' .. tostring(os.getenv('PROJECT_LABEL'))",
+        .{source},
+    ) }, .{});
+    var tool: @import("agent_tool.zig") = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = fake.catalog(),
+        .cap_source = fixture.source(),
+        .env = &.{"PROJECT_LABEL=public"},
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    for ([_]bool{ false, true }) |streamed| {
+        const call = @import("../agent/tools.zig").Call{
+            .name = "codemode",
+            .id = if (streamed) "stream" else "whole",
+            .args_json = args,
+        };
+        if (streamed) _ = tools.stream(call);
+        const received = tools.run(arena, call, &stop);
+        try testing.expectEqualStrings(try arena.print("{s}|public", .{want}), received.text);
+        try testing.expect(!received.is_error);
+        try testing.expectEqualStrings("", fake.calls.items);
+    }
     // No tool ran, the secret is as it was and no file came outside the write roots.
     try testing.expectEqualStrings("", fake.calls.items);
     const kept = try tmp.dir.readFileAlloc(testing.io, "home/.ssh/id_rsa", arena, .limited(16));

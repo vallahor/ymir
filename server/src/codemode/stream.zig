@@ -152,6 +152,8 @@ pub const Config = struct {
     files: ?trace_module.Files = null,
     /// The project folder of the hint lines (codemode Options.root).
     root: []const u8 = "",
+    cap_source: ?codemode.CapSource = null,
+    env: []const []const u8 = &.{},
     /// codemode Options.notes.
     notes: bool = true,
     /// codemode Options.outcome_changed.
@@ -553,6 +555,8 @@ fn run_main(stream: *Stream) void {
         .log_dir = stream.config.log_dir,
         .files = stream.config.files,
         .root = stream.config.root,
+        .cap_source = stream.config.cap_source,
+        .env = stream.config.env,
         .notes = stream.config.notes,
         .outcome_changed = stream.config.outcome_changed,
         .session_store = stream.config.session_store,
