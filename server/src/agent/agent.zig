@@ -3906,7 +3906,7 @@ const Collect = struct {
         const first = collect.calls[0];
         return .{
             .id = first.id,
-            .name = first.name,
+            .name = CODEMODE_NAME,
             .args_json = args,
             .rewind = collect.native.rewind_tools(),
             .steered = &collect.native.steered,
@@ -3919,9 +3919,20 @@ const Collect = struct {
         if (!collect.stream or native.config.descriptor.wire == .custom) return;
         if (collect.rule != null) return;
         if (!native.gate.allows_codemode_stream() or native.stopped()) return;
+        const lines = collect.lines orelse return;
+        const sent = lines.sent orelse return;
+        if (!offers_revert(sent.tools)) return;
+        const wire_name = collect.calls[0].name;
+        // The response hook takes a complete answer, not a start event. The subscription
+        // uses the same offered-name mapping here as on its wire (cm_stream.odin:82-84).
+        const subscription = native.config.descriptor.auth == .subscription and
+            native.config.descriptor.wire == .anthropic and native.options(.normal).provider != null;
+        const name = if (subscription)
+            @import("../providers/anthropic.zig").tool_name_of(.claude_code, sent.tools, wire_name)
+        else
+            wire_name;
+        if (!std.mem.eql(u8, name, CODEMODE_NAME)) return;
         const call = collect.stream_call("");
-        if (!std.mem.eql(u8, call.name, CODEMODE_NAME)) return;
-        if (!offers_revert(native.tools.schemas())) return;
         if (!native.tools.stream(call)) return;
         collect.early = true;
         native.config.secrets_refresh.run();

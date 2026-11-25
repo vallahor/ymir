@@ -3430,15 +3430,60 @@ fn row_object(arena: std.mem.Allocator, row: []const u8) !std.json.ObjectMap {
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, row, .{})).object;
 }
 
-fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: []const u8, early: bool) !void {
+const AliasProof = struct {
+    fn invoke(
+        _: *anyopaque,
+        arena: std.mem.Allocator,
+        _: provider_hook.Owner,
+        phase: provider_hook.Phase,
+        input: []const u8,
+    ) provider_hook.Error![]const u8 {
+        return switch (phase) {
+            .request => request: {
+                const Built = struct { url: []const u8, body: []const u8 };
+                const built = std.json.parseFromSliceLeaky(Built, arena, input, .{
+                    .ignore_unknown_fields = true,
+                }) catch return error.ProviderHookRefused;
+                const body = try std.mem.replaceOwned(u8, arena, built.body, "\"name\":\"codemode\"", "\"name\":\"mcp__ymir__codemode\"");
+                break :request try std.json.Stringify.valueAlloc(arena, .{
+                    .url = built.url,
+                    .headers = &.{},
+                    .body = body,
+                }, .{});
+            },
+            .response => if (std.mem.find(u8, input, "\"name\":\"mcp__ymir__codemode\"") != null)
+                "{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"call_proof\",\"name\":\"codemode\"}]}"
+            else
+                error.ProviderHookRefused,
+            .models_request, .models_response => error.ProviderHookRefused,
+        };
+    }
+};
+
+fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: []const u8, early: bool, alias: bool) !void {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
-    const replies = try proof_frames(arena, wire);
+    var replies = try proof_frames(arena, wire);
+    if (alias) replies[0] = .{ .recorded = try std.mem.replaceOwned(
+        u8,
+        arena,
+        replies[0].recorded,
+        "\"name\":\"codemode\"",
+        "\"name\":\"mcp__ymir__codemode\"",
+    ) };
     var h: Harness = undefined;
     try h.start(&replies, false);
     defer h.close();
     h.descriptor.wire = wire;
+    if (alias) {
+        h.descriptor.auth = .subscription;
+        h.native.config.transport.provider = .{
+            .context = &h,
+            .owner = .{ .entry = @fromBackingInt(0), .generation = 1 },
+            .invoke_fn = AliasProof.invoke,
+        };
+    }
     h.server.frame_delay_ms = 140;
     var clock: @import("../clock.zig").SystemClock = .init(testing.io);
     h.native.clock = clock.clock();
@@ -3511,15 +3556,19 @@ fn expect_stream_proof(wire: @import("../providers/descriptor.zig").Wire, env: [
 }
 
 test "agent core: codemode overlap on Responses starts during argument deltas" {
-    try expect_stream_proof(.responses, "1", true);
+    try expect_stream_proof(.responses, "1", true, false);
 }
 
 test "agent core: codemode overlap on Anthropic starts during argument deltas" {
-    try expect_stream_proof(.anthropic, "1", true);
+    try expect_stream_proof(.anthropic, "1", true, false);
+}
+
+test "agent core: codemode overlap on the subscription tool alias starts during argument deltas" {
+    try expect_stream_proof(.anthropic, "1", true, true);
 }
 
 test "agent core: codemode overlap off keeps execution after the answer" {
-    try expect_stream_proof(.responses, "0", false);
+    try expect_stream_proof(.responses, "0", false, false);
 }
 
 const CutProof = enum { nested_call, held, store };
