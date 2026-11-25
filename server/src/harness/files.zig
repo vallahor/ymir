@@ -89,6 +89,11 @@ pub const Search = struct {
     stop: Stop,
 };
 
+pub const GuessScope = struct {
+    context: *anyopaque,
+    allows: *const fn (*anyopaque, catalog.Kind, []const u8) bool,
+};
+
 pub const Context = struct {
     io: Io,
     /// The working folder: an absolute path without a trailing separator.
@@ -109,6 +114,8 @@ pub const Context = struct {
     read_scope: ?LibraryRoots.ReadScope = null,
     // The full read policy. A search must not ask for a grant for a descendant.
     search_scope: ?LibraryRoots.ReadScope = null,
+    guess_scope: ?GuessScope = null,
+    guess_kind: catalog.Kind = .read,
     /// Set by another thread to cancel the call; null: no cancel.
     stop: ?*const std.atomic.Value(bool) = null,
     /// grep's model rows show the match column (`YMIR_GREP_COL=1`, a bench control arm).
@@ -1345,6 +1352,17 @@ fn listing_stopped(
     if (backend == .rg and cause == error.Canceled)
         return .{ .failed = true, .text = "search cancelled" };
     return stopped(arena, "find", cause);
+}
+
+pub fn guess_admits(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    path: []const u8,
+) error{OutOfMemory}!bool {
+    if (!try search_admits(arena, context, path)) return false;
+    const scope = context.guess_scope orelse return true;
+    const request = try json(arena, .{ .path = path });
+    return scope.allows(scope.context, context.guess_kind, request);
 }
 
 fn filter_candidates(

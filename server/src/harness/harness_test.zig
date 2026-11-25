@@ -2257,6 +2257,36 @@ test "harness: a missing read shows the path relative in each read mode" {
     try testing.expectEqual(0, failed);
 }
 
+test "harness: path guesses do not replace a piece path or name a refused candidate" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try put_file(fixture.root, "src/only.txt", "unique text\n");
+    const piece = fixture.harness.run(arena, .read,
+        \\{"path":"only.txt","whole":true,"byte":0,"bytes":true}
+    , false, &fixture.no_stop, .direct);
+    try testing.expect(piece.failed);
+    try testing.expect(std.mem.startsWith(u8, piece.text, "cannot read only.txt: Not_Exist"));
+    fixture.harness.context.search_scope = .{ .context = &fixture, .check = struct {
+        fn check(
+            _: *anyopaque,
+            _: std.mem.Allocator,
+            path: []const u8,
+        ) error{OutOfMemory}![]const u8 {
+            return if (std.mem.endsWith(u8, path, "/src/only.txt")) "denied" else "";
+        }
+    }.check };
+    inline for (.{ catalog.Kind.read, .grep, .find, .edit }) |kind| {
+        const result = fixture.harness.run(arena, kind,
+            \\{"path":"only.txt","pattern":"unique","oldText":"a","newText":"b"}
+        , false, &fixture.no_stop, .direct);
+        try testing.expect(result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "src/only.txt") == null);
+        try testing.expect(std.mem.find(u8, result.text, "unique text") == null);
+    }
+}
+
 test "harness: a moved path lists its candidates, reads its one match and edit names it" {
     try skip_windows();
     var fixture: Fixture = undefined;

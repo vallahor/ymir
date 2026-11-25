@@ -80,6 +80,8 @@ pub fn hint(
         const entry = (iterator.next(io) catch return "") orelse break;
         count += 1;
         if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        const candidate = try std.fs.path.join(arena, &.{ folder, entry.name });
+        if (!try files.guess_admits(arena, context, candidate)) continue;
         const name = if (entry.kind == .directory)
             try std.mem.concat(
                 arena,
@@ -100,7 +102,7 @@ pub fn hint(
     // A file or folder that moved: the same name elsewhere in the checkout.
     var elsewhere: []const u8 = "";
     if (close.items.len == 0 or close.items[0].distance > 0) {
-        const found = try same_name(arena, io, folder, std.fs.path.basename(full));
+        const found = try same_name(arena, context, folder, std.fs.path.basename(full));
         if (found.len > 0) elsewhere = try arena.print(
             " Same name elsewhere: {s}.",
             .{try std.mem.join(arena, ", ", found)},
@@ -130,11 +132,12 @@ pub fn hint(
 /// folder with a `/`; none outside a checkout. Hidden folders and `build` are skipped.
 fn same_name(
     arena: std.mem.Allocator,
-    io: Io,
+    context: *const files.Context,
     folder: []const u8,
     name: []const u8,
 ) error{OutOfMemory}![]const []const u8 {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return &.{};
+    const io = context.io;
     var root = folder;
     var depth: u32 = 0;
     while (depth < DEPTH_MAX) : (depth += 1) {
@@ -160,6 +163,7 @@ fn same_name(
             if (std.mem.startsWith(u8, entry.name, ".")) continue;
             if (std.mem.eql(u8, entry.name, "build")) continue;
             const path = try std.fs.path.join(arena, &.{ queue.items[next], entry.name });
+            if (!try files.guess_admits(arena, context, path)) continue;
             const folder_entry = entry.kind == .directory;
             if (std.mem.eql(u8, entry.name, name) and found.items.len < SAME_NAME_SHOWN_MAX) {
                 try found.append(

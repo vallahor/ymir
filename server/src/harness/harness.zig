@@ -205,6 +205,7 @@ fn run_prepared(
     var scoped = harness.context;
     defer if (scoped.library_handle) |handle| handle.close(scoped.io);
     scoped.stop = stop;
+    scoped.guess_kind = kind;
     if (dispatch.used.items.len > 0) {
         const root = dispatch.used.items[0];
         scoped.library_root = root.path;
@@ -320,6 +321,7 @@ fn guesses(kind: catalog.Kind, args: files.Args) bool {
     return switch (kind) {
         .grep, .find, .edit => true,
         .read => recovers: {
+            if (args.boolean("whole") and args.get("byte") != null) break :recovers false;
             if (args.string("symbol")) |symbol| {
                 if (std.mem.trim(u8, symbol, " \t\r\n").len > 0) break :recovers false;
             }
@@ -350,7 +352,7 @@ fn guess_missing(
     const full = try files.resolve(arena, context, path);
     if (Io.Dir.cwd().statFile(context.io, full, .{})) |_| return .keep else |_| {}
     const shown = files.display(context, full);
-    return switch (try path_guess.guess(arena, context.io, context.root, path)) {
+    return switch (try path_guess.guess(arena, context, path)) {
         .none => .keep,
         .several => |several| .{ .failed = try files.fail(
             arena,
