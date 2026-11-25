@@ -328,6 +328,26 @@ test "GUI state: the print read creates or changes no SQLite side file; a busy j
     try testing.expectError(error.StateUnreadable, storage.start_at(arena, io, &f.env));
 }
 
+test "GUI state: the print read finds the preference through a linked state folder" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "real");
+    var state: State = .{};
+    state.settings.start_at = .git_root;
+    {
+        var store = try Store.open(io, try std.fs.path.join(arena, &.{ f.root, "real" }));
+        defer store.close(io);
+        try store.save(io, gpa, &state);
+    }
+    try f.tmp.dir.symLink(io, "real", "alias", .{ .is_directory = true });
+    try f.env.put("YMIR_STATE_DIR", try std.fs.path.join(arena, &.{ f.root, "alias" }));
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+}
+
 test "GUI state launches with defaults and preserves a row with a bad enum on exit" {
     const previous = quiet_warnings();
     defer testing.log_level = previous;
