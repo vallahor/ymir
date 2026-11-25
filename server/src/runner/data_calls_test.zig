@@ -191,7 +191,8 @@ test "quote refusal: worker refusals quote the action, id, plan and field" {
             .source = "return select(2, pcall(tools.worker, {action='start', task='t', " ++
                 "step='a\"b'}))",
             .text = "worker: a field has the wrong type (Unsupported_Type_Error{id = int, " ++
-                "token = Token{pos = Pos{offset = 42, line = 1, column = 43}, kind = String, " ++
+                "token = Token{pos = Pos{offset = 42, line = 1, column = 43}, " ++
+                "kind = \"String\", " ++
                 "text = \"\\\"a\\\\\\\"b\\\"\"}, field = \"step\"}): id, of, name, model and " ++
                 "task take text; plan and step take numbers",
         },
