@@ -74,6 +74,7 @@ pub const Scout = struct {
     inventory_client: ?*@import("../lsp/client.zig").Client = null,
     inventory_settings: ?*const @import("../settings/languages.zig").Table = null,
     read_scope: ?tree_module.ReadScope = null,
+    watch_scope: ?tree_module.ReadScope = null,
     library_roots: ?*LibraryRoots = null,
 
     fn access_tree(scout: *const Scout) tree_module.Tree {
@@ -158,7 +159,10 @@ pub const Scout = struct {
             .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
         };
         const full_policy = dispatch.used.items.len > 0 or has_external(cleaned);
-        if (full_policy and access.full_scope == null) {
+        const watching = if (explicit) |v| v == .bool and v.bool else false;
+        if (watching and scout.watch_scope != null) {
+            access.use_full_policy(scout.watch_scope);
+        } else if (full_policy and access.full_scope == null) {
             access.use_full_policy(scout.full_read_scope());
         }
         if (try inventory_packet.blocked(arena, access.base, cleaned)) |reason|
