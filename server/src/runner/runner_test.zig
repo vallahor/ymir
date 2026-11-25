@@ -1934,6 +1934,22 @@ const READ_MODE = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"
     "{\"session\":\"s_1\",\"keys\":[\"mode\"]}}";
 
 /// Sends `line` and returns the output it gave; the caller frees it.
+/// Makes the fixture folder a Git working tree of its own. An empty `.git` folder is no
+/// repository: Git would find the repository that holds the test's temporary folder.
+fn git_init(fixture: *Fixture) !void {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", fixture.root);
+    const result = try std.process.run(testing.allocator, testing.io, .{
+        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", fixture.root },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    if (!result.term.success()) return error.GitFailed;
+}
 fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
     fixture.out.clearRetainingCapacity();
     try runner.handle_line(line);
@@ -3792,7 +3808,7 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try git_init(fixture);
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/repo-skill");
     try put(
         fixture,
@@ -3895,7 +3911,7 @@ test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trus
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try git_init(fixture);
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
     try put(fixture, ".ymir/settings.json", "{\"net_allow\":[\"a.example\",\"b.example\"]}");
     const shared = try std.fs.path.join(
