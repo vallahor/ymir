@@ -287,11 +287,16 @@ pub fn main_run_granted(init: std.process.Init, args: []const []const u8, grante
         return @backingInt(try call_failed(&client, err_out, "initialize", err));
     // The host resolves root to its project. An absent cwd starts the runner at that root.
     const cwd: ?[]const u8 = if (options.dir != null) dir else blk: {
-        const preference = try @import("state_store").start_at(
-            arena_state.allocator(),
-            io,
-            init.environ_map,
-        );
+        const state_store = @import("state_store");
+        const preference = state_store.start_at(arena_state.allocator(), io, init.environ_map) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.StateUnreadable => return fail(
+                    err_out,
+                    "the GUI state (ymir.db or state.json in the state folder) cannot be read\n",
+                    .{},
+                ),
+            };
         break :blk switch (preference) {
             .launch => dir,
             .git_root => null,

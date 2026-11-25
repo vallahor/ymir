@@ -110,25 +110,65 @@ pub const Store = struct {
     }
 };
 
-/// One-shot clients read the preference, but never create GUI storage or migrate a seed.
-pub fn start_at(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !@import("state_settings.zig").StartAt {
-    const path = try @import("persistence.zig").state_root(arena, io, env);
+pub const StartAtError = error{
+    /// The GUI state exists and is damaged or cannot be read.
+    StateUnreadable,
+    OutOfMemory,
+};
+
+/// One-shot clients read the preference, but never create GUI storage, migrate a seed or
+/// create or change a SQLite side file. The database is read through an immutable view, and
+/// only when no journal holds data: while one does (the GUI runs), the preference is the
+/// default.
+pub fn start_at(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+) StartAtError!@import("state_settings.zig").StartAt {
+    const path = @import("persistence.zig").state_root(arena, io, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StateUnreadable,
+    };
     const dir = Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .launch,
-        else => |other| return other,
+        else => return error.StateUnreadable,
     };
     defer dir.close(io);
     if (dir.statFile(io, "ymir.db", .{ .follow_symlinks = false })) |_| {
-        const db_path = try arena.dupeSentinel(u8, try std.fs.path.join(arena, &.{ path, "ymir.db" }), 0);
-        var refusal: state_db.Refusal = .{};
-        var db = try state_db.open(.ymir, db_path, .read_only, &refusal);
+        if (!journals_empty(dir, io)) return .launch;
+        const db_path = try std.fs.path.join(arena, &.{ path, "ymir.db" });
+        var db = state_db.Db.open_checkpoint(arena, try arena.dupeSentinel(u8, db_path, 0)) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.StateUnreadable,
+            };
         defer db.close();
-        if (try database_state(db, arena)) |state| return state.settings.start_at;
+        const state = database_state(db, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.StateUnreadable,
+        };
+        if (state) |found| return found.settings.start_at;
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => |other| return other,
+        else => return error.StateUnreadable,
     }
-    return if (try seed_state(dir, io, arena)) |state| state.settings.start_at else .launch;
+    const seed = seed_state(dir, io, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StateUnreadable,
+    };
+    return if (seed) |state| state.settings.start_at else .launch;
+}
+
+/// True when no journal of ymir.db holds data, so the immutable view is the database.
+fn journals_empty(dir: Dir, io: Io) bool {
+    for ([_][]const u8{ "ymir.db-wal", "ymir.db-journal" }) |name| {
+        const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return false,
+        };
+        if (stat.size != 0) return false;
+    }
+    return true;
 }
 
 fn database_state(db: state_db.Db, arena: Allocator) Error!?schema.State {
