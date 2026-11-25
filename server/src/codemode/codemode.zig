@@ -55,6 +55,8 @@ const harness_files = @import("../harness/files.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const checks_context = @import("../checks/context.zig");
 const Finder = @import("../scout/finder.zig");
+const git_report = @import("git_report.zig");
+const git_run = @import("../git/run.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
@@ -1558,6 +1560,45 @@ fn host_store(
 
 fn runner_of(ev: *Eval) *Runner {
     return @ptrCast(@alignCast(ev.lib_ctx.?));
+}
+
+/// git{} and git_data{}: one gate check of tool git_state with the call's fields, then git itself
+/// in the session's folder, or in `dir` (absolute, or under the session's folder).
+pub fn git_state(
+    ev: *Eval,
+    args_json: []const u8,
+    dir: []const u8,
+    o: git_report.StateOptions,
+) LuaFailure!git_report.StateAnswer {
+    const runner = runner_of(ev);
+    try eval.check_stop(ev, 0);
+    if (runner.options.gate) |gate| {
+        // Time spent waiting for permission is not script execution time.
+        const before = runner.clock.mark();
+        const refused = try gate.check(gate.context, ev.arena, "git_state", args_json, 0);
+        runner.clock.add_gate_wait(before);
+        if (refused.len > 0) {
+            runner.gate_refused = true;
+            return .{ .refused = refused };
+        }
+    }
+    const io = runner.options.io orelse return .{ .refused = "git: not available in this run" };
+    const parent = if (runner.options.env) |*env| env else {
+        return .{ .refused = "git: not available in this run" };
+    };
+    const cwd = runner.options.root;
+    if (cwd.len == 0 and (dir.len == 0 or dir[0] != '/')) {
+        return .{ .refused = "git: not available in this run" };
+    }
+    const folder = if (dir.len == 0)
+        cwd
+    else if (dir[0] == '/')
+        dir
+    else
+        try std.mem.concat(ev.arena, u8, &.{ cwd, "/", dir });
+    var env = try git_run.environment(ev.arena, parent);
+    var git: git_report.DirectGit = .{ .io = io, .env = &env, .dir = folder };
+    return git_report.state(git_report.DirectGit, &git, ev.arena, folder, o);
 }
 
 // ---- the tools table

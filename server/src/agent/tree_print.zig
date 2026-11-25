@@ -15,10 +15,10 @@ const XxHash3 = std.hash.XxHash3;
 pub const SCAN_ENTRIES_MAX = 20_000;
 /// A larger file's print is its size and change time, not its content.
 pub const FILE_BYTES_MAX = 1 << 20;
-/// The bytes of one git output read at most, and the time one git command may take.
+const git_run = @import("../git/run.zig");
+
+/// The bytes of one git output read at most.
 const GIT_OUTPUT_MAX = 1 << 20;
-const GIT_TIMEOUT_MS = 10_000;
-const GIT_ARGS_MAX = 24;
 /// The length of the longest commit id (SHA-256).
 const BASE_MAX = 64;
 
@@ -146,82 +146,19 @@ pub fn changed(gpa: Allocator, io: Io, cwd: []const u8, before: Print) error{Out
     return (Tree{ .io = io, .cwd = cwd }).differs(gpa, before);
 }
 
-pub fn git_environment(
-    gpa: Allocator,
-    parent: *const std.process.Environ.Map,
-) error{OutOfMemory}!std.process.Environ.Map {
-    var env: std.process.Environ.Map = .init(gpa);
-    errdefer env.deinit();
-    for (parent.keys(), parent.values()) |name, value| {
-        if (std.mem.startsWith(u8, name, "GIT_") or std.mem.eql(u8, name, "LC_ALL")) continue;
-        try env.put(name, value);
-    }
-    try env.put("GIT_OPTIONAL_LOCKS", "0");
-    try env.put("LC_ALL", "C");
-    return env;
-}
+pub const git_environment = git_run.environment;
 
 fn less(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
-
-const GitResult = struct {
-    output: []const u8 = "",
-    success: bool = false,
-
-    fn successful(result: GitResult) ?[]const u8 {
-        return if (result.success) result.output else null;
-    }
-};
 
 /// Keep capped stdout even on failure: the unborn-tree index list uses that prefix.
 fn git(
     arena: Allocator,
     tree: Tree,
     args: []const []const u8,
-) error{OutOfMemory}!GitResult {
-    var argv: [GIT_ARGS_MAX][]const u8 = undefined;
-    const io = tree.io;
-    const head = [_][]const u8{
-        "git", "-c", "core.quotepath=false", "-c", "core.fsmonitor=false", "-C", tree.cwd,
-    };
-    assert(head.len + args.len <= GIT_ARGS_MAX);
-    @memcpy(argv[0..head.len], &head);
-    @memcpy(argv[head.len..][0..args.len], args);
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(
-        GIT_TIMEOUT_MS,
-    ), .clock = .awake } };
-    var child = std.process.spawn(io, .{
-        .argv = argv[0 .. head.len + args.len],
-        .environ_map = tree.git_env,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .ignore,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{},
-    };
-    defer child.kill(io);
-    var storage: Io.File.MultiReader.Buffer(1) = undefined;
-    var multi: Io.File.MultiReader = undefined;
-    multi.init(arena, io, storage.toStreams(), &.{child.stdout.?});
-    defer multi.deinit();
-    const reader = multi.reader(0);
-    const deadline = timeout.toDeadline(io);
-    while (multi.fill(1, deadline)) |_| {
-        if (reader.buffered().len > GIT_OUTPUT_MAX) {
-            return .{ .output = try arena.dupe(u8, reader.buffered()[0..GIT_OUTPUT_MAX]) };
-        }
-    } else |err| switch (err) {
-        error.EndOfStream => {},
-        error.Canceled, error.ConcurrencyUnavailable, error.Timeout => return .{},
-    }
-    multi.checkAnyError() catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return .{},
-    };
-    const term = child.wait(io) catch return .{};
-    return .{ .output = try multi.toOwnedSlice(0), .success = term.success() };
+) error{OutOfMemory}!git_run.Result {
+    return git_run.run(arena, tree.io, tree.git_env, tree.cwd, args, GIT_OUTPUT_MAX);
 }
 
 /// The print outside git: each file's path, size and change time, breadth first.

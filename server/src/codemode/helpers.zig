@@ -6243,6 +6243,7 @@ fn git_alone(c: Call, t: TableId, allowed: []const []const u8, what: []const u8)
 }
 
 const git_report = @import("git_report.zig");
+const codemode = @import("codemode.zig");
 const decl_lines = @import("decl_lines.zig");
 
 const git_audit = @import("git_audit.zig");
@@ -6886,6 +6887,66 @@ fn git_history_records(
     });
 }
 
+/// A git field that is a string; any other value is "".
+fn git_text(ev: *Eval, t: TableId, name: []const u8) []const u8 {
+    const v = get(ev, t, name);
+    return if (v.kind == .string) value.as_str(&ev.o, v) else "";
+}
+
+/// A git field that is a number, cut to an integer; any other value is 0.
+fn git_int(ev: *Eval, t: TableId, name: []const u8) i64 {
+    const v = get(ev, t, name);
+    return switch (v.kind) {
+        .int => v.u.i,
+        .float => if (std.math.isFinite(v.u.f) and @abs(v.u.f) < 1e15)
+            @intFromFloat(v.u.f)
+        else
+            0,
+        else => 0,
+    };
+}
+
+/// The non-empty strings of a git list field: a list of strings or one string.
+fn git_list(ev: *Eval, t: TableId, name: []const u8) LuaFailure![]const []const u8 {
+    var all: std.ArrayList([]const u8) = .empty;
+    try strings_into(ev, &all, get(ev, t, name));
+    var count: usize = 0;
+    for (all.items) |s| {
+        if (s.len == 0) continue;
+        all.items[count] = s;
+        count += 1;
+    }
+    return all.items[0..count];
+}
+
+/// The state forms of git{} and git_data{} (no show, blame, audit or symbols): one git_state
+/// call. git{} gives the report's text; git_data{} the whole report as a table.
+fn git_state(c: Call, t: TableId) LuaFailure![]const Value {
+    const ev = c.ev;
+    const args_json = try json.encode(ev, &.{value.table_value(t)});
+    const answer = try codemode.git_state(ev, args_json, git_text(ev, t, "dir"), .{
+        .base = git_text(ev, t, "base"),
+        .rev = git_text(ev, t, "rev"),
+        .range = git_text(ev, t, "range"),
+        .paths = try git_list(ev, t, "paths"),
+        .names = try git_list(ev, t, "names"),
+        .hunks = git_flag(ev, t, "hunks"),
+        .log = git_int(ev, t, "log"),
+        .files = git_flag(ev, t, "files"),
+        .context = git_int(ev, t, "context"),
+    });
+    switch (answer) {
+        .refused => |why| return c.fail(why),
+        .report => |report| {
+            if (c.helper == .git_data) {
+                const encoded = try value.str_copy(&ev.o, ev.arena, report.json);
+                return lib.ret1(ev, try json.decode(ev, encoded));
+            }
+            return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, report.text));
+        },
+    }
+}
+
 /// git{...} gives text; git_data{...} also exposes the report's records.
 fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     const c: Call = .of(ev, f);
@@ -6908,6 +6969,11 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
     if (get(ev, t, "show").kind != .string and is_table(ev, blame)) {
         try git_alone(c, t, &.{ "blame", "dir" }, "blame takes no other field");
         return git_blame(c, t, blame.u.t);
+    }
+    if (get(ev, t, "show").kind != .string and !git_flag(ev, t, "audit") and
+        !git_flag(ev, t, "symbols"))
+    {
+        return git_state(c, t);
     }
     const command = try git_command(c, t, names.items.len > 0);
     const bash_args = try new_table(ev);
