@@ -151,6 +151,8 @@ fn to_json(
 /// The read call asks for a definition form.
 pub fn wanted(args: Args) bool {
     if (args.boolean("body") or args.get("kinds") != null) return true;
+    if (args.boolean("skeleton") or args.boolean("callees") or args.boolean("callers"))
+        return true;
     return args.get("symbol") != null or args.get(
         "symbols",
     ) != null or args.boolean("outline") or args.get("region") != null;
@@ -582,7 +584,8 @@ fn read_answer(
     if (try files.is_binary(arena, data))
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
     // An outline shows the type of a member variable from its label.
-    const metadata = source_left != null or structured or args.boolean("outline");
+    const outline_answer = names.len == 0 and !body and region == null;
+    const metadata = source_left != null or structured or outline_answer;
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
     if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
@@ -4427,4 +4430,17 @@ test "read defs: a symbol matches its name in any case, a name with two definiti
     try testing.expect(std.mem.startsWith(u8, held.text, "no definition named \"help\"; 2 names " ++
         "hold it (symbol= one of them):\nhelper (function) a.odin:4-6\n" ++
         "helper_two (function) sub/b.odin:3-5\n"));
+}
+
+test "read defs: skeleton=true without a symbol reads the outline" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    const outline = try fixture.call(files.read, "{\"path\":\"a.odin\",\"skeleton\":true}", false);
+    try testing.expect(!outline.failed);
+    try testing.expectEqualStrings("summary: 3 definitions in a.odin (10 lines, odin)\n" ++
+        "shown: all\nsymbols[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n" ++
+        "  8-10,struct,Thing,\n  9-9,variable,x,int\n", outline.text);
 }
