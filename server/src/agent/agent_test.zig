@@ -220,6 +220,9 @@ const TestTools = struct {
     before: u32 = 0,
     after: u32 = 0,
     ends: u32 = 0,
+    /// When set, each after hook records the count of results the agent gave out so far.
+    native: ?*Native = null,
+    ends_at_after: [4]u32 = @splat(0),
     /// When set, record the call and send it to the real tools.
     inner: ?tools_module.Tools = null,
     /// The result details of each call.
@@ -361,7 +364,14 @@ const TestTools = struct {
     }
 
     fn after_writes(context: *anyopaque, _: []const tools_module.Call) void {
-        from(context).after += 1;
+        const t = from(context);
+        if (t.native) |native| {
+            const stats = &native.run_stats;
+            var ends: u32 = 0;
+            for (stats.tools[0..stats.tool_count]) |stat| ends += stat.calls;
+            if (t.after < t.ends_at_after.len) t.ends_at_after[t.after] = ends;
+        }
+        t.after += 1;
     }
 
     fn turn_end(context: *anyopaque) void {
@@ -1290,6 +1300,37 @@ test "agent core: writes batch with a hook before and after, bash alone with its
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings("r1", results[0].tool_result.call_id);
     try testing.expectEqualStrings("b1", results[3].tool_result.call_id);
+    try h.finish();
+}
+
+test "agent core: the state after the last writing step is taken after the batch's ends" {
+    const record =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[" ++
+        "{\"index\":0,\"id\":\"e1\",\"type\":\"function\",\"function\":{\"name\":\"edit\"," ++
+        "\"arguments\":\"{}\"}}," ++
+        "{\"index\":1,\"id\":\"b1\",\"type\":\"function\",\"function\":{\"name\":\"bash\"," ++
+        "\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n" ++
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\nda" ++
+        "ta: [DONE]\n\n";
+    const replies = [_]fake.Reply{ .{ .recorded = record }, .{ .script = .{ .text = "ok" } } };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{ .native = &h.native };
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.hooks = t.hooks();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "go" });
+    try pull(&h.native, &out, null);
+    try testing.expectEqualStrings("edit bash ", t.runs.items);
+    try testing.expectEqual(2, t.before);
+    try testing.expectEqual(2, t.after);
+    // The edit step's state comes before the bash step starts, with no end out yet.
+    try testing.expectEqual(0, t.ends_at_after[0]);
+    // The last step's state comes after both ends.
+    try testing.expectEqual(2, t.ends_at_after[1]);
     try h.finish();
 }
 
@@ -3272,7 +3313,7 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
-test "agent core: streamed codemode guide starts from the first script's tree" {
+test "agent core: finishing a streamed result keeps the tree observed at batch start" {
     const ShellScript = struct {
         dir: std.Io.Dir,
         streamed: bool,
@@ -3288,7 +3329,8 @@ test "agent core: streamed codemode guide starts from the first script's tree" {
             _: *const std.atomic.Value(bool),
         ) tools_module.Result {
             const script: *@This() = @ptrCast(@alignCast(context));
-            script.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "an effect" }) catch
+            // A save after the answer joined, while the batch receives the script result.
+            script.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "a save" }) catch
                 return .{ .text = "could not write new.txt", .is_error = true };
             return .{ .text = "shell result", .streamed = script.streamed };
         }
@@ -3326,10 +3368,7 @@ test "agent core: streamed codemode guide starts from the first script's tree" {
         try h.finish();
         try testing.expectEqual(2, h.server.bodies.items.len);
         const body = h.server.bodies.items[1];
-        const guide = if (streamed)
-            "[ymir guide] No change yet. Next: the remaining reads in one call."
-        else
-            "[ymir guide] Changed since the last verification: files a command changed.";
+        const guide = "[ymir guide] Changed since the last verification: files a command changed.";
         try testing.expect(std.mem.find(u8, body, "shell result") != null);
         if (std.mem.find(u8, body, guide) == null) {
             std.debug.print("streamed={}: expected {s} in {s}\n", .{ streamed, guide, body });

@@ -177,6 +177,47 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
     try testing.expectEqualStrings(fixture.seatbelt.ps_dir, again.ps_dir);
 }
 
+test "sandbox macos: failure to allocate the ps path fails setup" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const sb: guard.Guard = .{ .kind = .seatbelt, .available = true };
+    var empty: std.heap.FixedBufferAllocator = .init(&.{});
+    try testing.expectError(error.OutOfMemory, guard.PsCopy.init(
+        &sb,
+        empty.allocator(),
+        testing.allocator,
+        testing.io,
+        "/unused",
+    ));
+}
+
+test "sandbox macos: the first sandboxed start uses the completed ps copy" {
+    var fixture: Fixture = undefined;
+    if (!try fixture.init()) return error.SkipZigTest;
+    defer fixture.deinit();
+    const p = try fixture.profile(.{ .mode = .off });
+    var copy = try guard.PsCopy.init(
+        &fixture.seatbelt,
+        fixture.arena_state.allocator(),
+        testing.allocator,
+        testing.io,
+        fixture.home,
+    );
+    try copy.start(&fixture.seatbelt);
+    defer copy.deinit();
+    var first = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
+    defer first.deinit(testing.allocator);
+    try testing.expect(first.end.success());
+    try testing.expect(std.mem.find(u8, first.stdout, "sandbox-bin/ps\n") != null);
+    try testing.expect(fixture.seatbelt.ps_ready());
+    const made = fixture.seatbelt.ps_dir;
+    // The next start uses the same copy.
+    var second = try fixture.bash(&p, "command -v ps");
+    defer second.deinit(testing.allocator);
+    try testing.expect(second.end.success());
+    try testing.expectEqualStrings(made, fixture.seatbelt.ps_dir);
+    try testing.expectEqualStrings(first.stdout[0..second.stdout.len], second.stdout);
+}
+
 test "sandbox macos: python, nested bash and a link do not leave the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;

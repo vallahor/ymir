@@ -693,7 +693,10 @@ pub fn run(
     // outlives the agent (its defer runs after the one of `models`).
     const shell_env = try env_of(arena, init.environ_map);
     var sandbox_guard = guard_module.detect(gpa, io, .native());
-    try guard_module.add_ps(&sandbox_guard, arena, gpa, io, folders.home);
+    // This runner owns the stable task state. Join after the last tool releases its guard.
+    var ps_copy = try guard_module.PsCopy.init(&sandbox_guard, arena, gpa, io, folders.home);
+    try ps_copy.start(&sandbox_guard);
+    defer ps_copy.deinit();
     // The known secret values, masked in each tool result of both agents and in each spill
     // file; built again before each batch. They outlive the tools and the agents.
     var secrets: SecretSources = .{
