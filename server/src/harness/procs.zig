@@ -446,6 +446,7 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
 
 const Slot = struct {
     phase: Phase = .free,
+    launch_key: u64 = 0,
     profile: u8 = 0,
     job: bool = false,
     /// See `Request.plain`.
@@ -1292,7 +1293,13 @@ fn service(procs: *Procs) void {
             procs.start_shell(index);
             procs.send_command(index);
         }
-        if (sends[index]) procs.send_command(index);
+        if (sends[index]) {
+            if (!procs.warm_key_current(index)) {
+                procs.release(index);
+                procs.start_shell(index);
+            }
+            procs.send_command(index);
+        }
         if (cancels[index] != .none) {
             const slot = &procs.slots[index];
             slot.stop = cancels[index];
@@ -1351,6 +1358,17 @@ fn refill(procs: *Procs) void {
     }
 }
 
+/// Called by the process thread just before it sends a command to a warm shell.
+fn warm_key_current(procs: *Procs, index: usize) bool {
+    const slot = &procs.slots[index];
+    const base = procs.profiles[slot.profile] orelse return true;
+    if (base.source == null) return true;
+    var state: std.heap.ArenaAllocator = .init(procs.gpa);
+    defer state.deinit();
+    const snapshot = base.for_launch(state.allocator()) catch return false;
+    return snapshot.key() == slot.launch_key;
+}
+
 /// Starts the shell of a slot. On POSIX it waits on its socket for the command; on Windows
 /// the command is in its argv. A start that fails leaves `child.end` set (or `missing`).
 fn start_shell(procs: *Procs, index: usize) void {
@@ -1376,7 +1394,14 @@ fn start_shell(procs: *Procs, index: usize) void {
     var profile: ?*const Profile = null;
     const base_profile = if (slot.plain) null else procs.profiles[slot.profile];
     if (base_profile) |base| {
-        profile_copy = base;
+        profile_copy = base.for_launch(arena) catch |err| {
+            slot.fail_start(switch (err) {
+                error.PathUnresolved => .access_denied,
+                error.OutOfMemory => .system_resources,
+            });
+            return;
+        };
+        if (base.source != null) slot.launch_key = profile_copy.key();
         // Out of memory keeps every hidden path hidden.
         profile_copy.hide = procs.hide_of(arena, base.hide) catch base.hide;
         if (procs.proxy) |proxy| {
@@ -1503,6 +1528,10 @@ fn spawn(
         .accepted = accepted,
         .self_exe = procs.self_exe,
     }, &missing) catch |err| switch (err) {
+        error.PathUnresolved => {
+            slot.fail_start(.access_denied);
+            return;
+        },
         error.CapabilityMissing => {
             slot.missing = missing;
             slot.fail_start(.access_denied);

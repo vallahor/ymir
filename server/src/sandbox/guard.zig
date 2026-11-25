@@ -405,7 +405,7 @@ pub fn switch_header(buffer: *[SWITCH_HEADER_MAX]u8, mode_word: []const u8, on: 
         "no sandbox" }) catch unreachable;
 }
 
-pub const SpawnError = error{ CapabilityMissing, OutOfMemory };
+pub const SpawnError = Profile.ResolveError || error{CapabilityMissing};
 
 /// How one agent process starts.
 pub const Start = struct {
@@ -436,7 +436,7 @@ pub fn prepare(
     // A backend that blocks the network but cannot route it to the proxy (no relay under
     // bwrap) gets a closed network: stricter than the allowlist, so no card is needed, and an
     // allowlist never becomes open by a missing piece. `net_warning` names the cause.
-    var effective = profile.*;
+    var effective = try profile.for_launch(arena);
     if (effective.net.effective() == .allowlist and have.contains(.net_block) and
         !guard.proxy_route(profile))
     {

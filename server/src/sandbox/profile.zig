@@ -28,6 +28,8 @@ deny: []const Deny = &.{},
 own: []const []const u8 = &.{},
 /// Unix sockets no process may connect to (the ssh agent signs as the user).
 sockets_deny: []const []const u8 = &.{},
+/// Keep the names as well as the targets: a link can move before the next launch.
+source: ?SocketSource = null,
 /// Folders and links on the way to a hidden, denied or read-only path: a move of one of
 /// them would take the path out from under its rule (Seatbelt rules follow the path).
 guarded: []const []const u8 = &.{},
@@ -41,6 +43,26 @@ net: Net = .{},
 limits: Limits = .{},
 /// The environment keys the process gets; null: every key the caller passes.
 env_allow: ?[]const []const u8 = null,
+
+const SocketSource = struct { io: std.Io, names: []const []const u8 };
+
+pub const ResolveError = error{ OutOfMemory, PathUnresolved };
+
+/// Freeze the socket targets for one launch. The key and backend use the same snapshot.
+pub fn for_launch(profile: Profile, arena: std.mem.Allocator) ResolveError!Profile {
+    const source = profile.source orelse return profile;
+    var snapshot = profile;
+    snapshot.source = null;
+    const sockets = try arena.alloc([]const u8, source.names.len);
+    for (source.names, sockets) |name, *target| {
+        target.* = real_path_lenient(arena, source.io, name) catch |err| switch (err) {
+            error.NotAbsolute => return error.PathUnresolved,
+            else => |rest| return rest,
+        };
+    }
+    snapshot.sockets_deny = sockets;
+    return snapshot;
+}
 
 pub const Limits = process.Child.Limits;
 
@@ -330,12 +352,14 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     }
     var own: std.ArrayList([]const u8) = .empty;
     for (inputs.own) |tree| try own.append(arena, try real_path_lenient_abs(arena, io, tree));
-    var sockets: std.ArrayList([]const u8) = .empty;
-    for (inputs.sockets_deny) |socket|
-        try sockets.append(arena, try real_path_lenient_abs(arena, io, socket));
+    if (inputs.sockets_deny.len > LIST_MAX) return error.TooManyEntries;
+    const names = try arena.alloc([]const u8, inputs.sockets_deny.len);
+    for (inputs.sockets_deny, names) |name, *copy| copy.* = try arena.dupe(u8, name);
+    const source: ?SocketSource = if (names.len == 0) null else .{ .io = io, .names = names };
+    const sockets = try (Profile{ .source = source }).for_launch(arena);
 
     if (write.items.len > LIST_MAX or rules.items.len > LIST_MAX or hide.items.len > LIST_MAX or
-        deny.items.len > LIST_MAX or own.items.len > LIST_MAX or sockets.items.len > LIST_MAX)
+        deny.items.len > LIST_MAX or own.items.len > LIST_MAX)
     {
         return error.TooManyEntries;
     }
@@ -347,7 +371,8 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .hide = hide.items,
         .deny = deny.items,
         .own = own.items,
-        .sockets_deny = sockets.items,
+        .sockets_deny = sockets.sockets_deny,
+        .source = source,
         .read_only_targets = targets,
         .net = inputs.net,
         .limits = inputs.limits,
@@ -661,7 +686,7 @@ test "sandbox resolver refuses a link cycle and a path beyond its depth limit" {
     const link = try std.fs.path.join(arena, &.{ base, "link" });
     try tmp.dir.symLink(testing.io, "link", "link", .{});
     try testing.expectError(error.PathUnresolved, real_path_lenient(arena, testing.io, link));
-    var path = base;
+    var path: []const u8 = base;
     for (0..DEPTH_MAX) |_| path = try std.fs.path.join(arena, &.{ path, "missing" });
     try testing.expectError(error.PathUnresolved, real_path_lenient(arena, testing.io, path));
 }
