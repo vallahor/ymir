@@ -458,8 +458,10 @@ fn native_data(
                 .activity, .brief => {},
             };
             // The fields as worker_look reads them: a string action and id, a number minutes.
-            if (action != .string) return not_json;
-            if (input.object.get("id")) |id| if (id != .string) return not_json;
+            if (action != .string and action != .null) return not_json;
+            if (input.object.get("id")) |id| {
+                if (id != .string and id != .null) return not_json;
+            }
             if (input.object.get("minutes")) |minutes| switch (minutes) {
                 .integer, .float => {},
                 else => return not_json,
@@ -1366,7 +1368,10 @@ fn worker_start(
     if (plan_id != 0 or object.contains("step")) {
         coordination.use_plan(plan_id) catch |err| return failed(arena, "worker", err);
     }
-    if (object.get("skills")) |skills| if (skills != .null) {
+    const task = if (object.get("task")) |field| field.string else "";
+    // Leave an empty task to the start receiver, which checks the caller before the task.
+    const has_task = std.mem.trim(u8, task, " \t\r\n").len > 0;
+    if (object.get("skills")) |skills| if (has_task and skills != .null) {
         if (try skill_names_problem(coordination, arena, skills)) |problem| return .{
             .text = try arena.print("worker start: {s}", .{problem}),
             .failed = true,
@@ -1376,6 +1381,7 @@ fn worker_start(
     for ([_][]const u8{
         "task",     "name",  "step",  "of",         "model",   "effort",
         "worktree", "group", "scout", "scout_skip", "lessons", "metadata",
+        "policy",
     }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
@@ -1569,6 +1575,20 @@ fn plan(
                 }),
                 .failed = true,
             };
+            if (input != .object) continue;
+            const skills = input.object.get("skills") orelse continue;
+            if (skills != .array) return refused(
+                arena,
+                "plan.steps[{d}].skills must be an array. {s}",
+                .{ number, STEP_FORM },
+            );
+            for (skills.array.items, 1..) |item, index| {
+                if (item != .string) return refused(
+                    arena,
+                    "plan.steps[{d}].skills[{d}] must be string. {s}",
+                    .{ number, index, STEP_FORM },
+                );
+            }
         }
         if (std.mem.trim(u8, title.string, " \t\r\n").len == 0) {
             return .{ .text = "plan create needs a title.", .failed = true };
@@ -1645,14 +1665,6 @@ fn plan(
         } });
     }
     if (args.step != 0) {
-        if (try plan_update_problem(arena, args)) |problem| {
-            return .{ .text = problem, .failed = true };
-        }
-    }
-    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
-    coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
-    const id = coordination.coordinator.caller.plan;
-    if (args.step != 0) {
         if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
             return .{
                 .text = try arena.print(
@@ -1662,6 +1674,14 @@ fn plan(
                 ),
                 .failed = true,
             };
+        if (try plan_update_problem(arena, args)) |problem| {
+            return .{ .text = problem, .failed = true };
+        }
+    }
+    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
+    coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+    const id = coordination.coordinator.caller.plan;
+    if (args.step != 0) {
         if (id == 0) return NO_OPEN_PLAN;
         var skills: ?[]const []const u8 = null;
         if (try coordination.step_skills(arena, args.skills)) |given| switch (given) {
@@ -2317,14 +2337,17 @@ fn worker_look(
         else => return bad_json,
     };
     if (input != .object) return bad_json;
-    const id = input.object.get("id") orelse std.json.Value{ .string = "" };
-    if (id != .string) return bad_json;
+    const id = switch (input.object.get("id") orelse .null) {
+        .string => |value| value,
+        .null => "",
+        else => return bad_json,
+    };
     const minutes: f64 = if (input.object.get("minutes")) |field| switch (field) {
         .integer => |number| @floatFromInt(number),
         .float => |number| number,
         else => return bad_json,
     } else 0;
-    const args: LookArgs = .{ .id = id.string, .minutes = minutes };
+    const args: LookArgs = .{ .id = id, .minutes = minutes };
     if (helper == .brief_of and args.id.len == 0) return .{
         .text = "brief_of: which worker (id)?",
         .failed = true,
@@ -2897,6 +2920,7 @@ fn native_worker(
             legacy.cancel = action == .cancel;
             legacy.brief = action == .brief;
             if (action == .model) {
+                legacy.model = "";
                 if (input.object.get("model")) |item| {
                     if (item == .string) legacy.model = item.string;
                 }
@@ -2988,14 +3012,21 @@ fn worker(
             "worker: id is required: worker{id=" ++ "\"yw_...\", cancel=true}",
         .failed = true,
     };
+    const act_model = !args.cancel and args.model != null;
+    const Thinking = @import("../agent/thinking.zig").Level;
+    const level: ?Thinking = if (args.effort) |effort| Thinking.parse(effort) orelse return .{
+        .text = Coordinator.EFFORT_ERROR,
+        .failed = true,
+    } else null;
+    if (level != null and !act_model) return .{
+        .text = "worker: effort is only valid on start and model",
+        .failed = true,
+    };
     if (args.cancel and coordination.coordinator.caller.role == .consultant) return .{
         .text = "worker cancel: a consultant starts and commands no workers",
         .failed = true,
     };
-    const act_model = !args.cancel and (args.model != null or args.effort != null);
-    const Thinking = @import("../agent/thinking.zig").Level;
     var model: []const u8 = "";
-    var level: ?Thinking = null;
     if (act_model) {
         switch (coordination.coordinator.caller.role) {
             .consultant, .oracle => return .{
@@ -3003,12 +3034,6 @@ fn worker(
                 .failed = true,
             },
             .main, .worker, .reviewer => {},
-        }
-        if (args.effort) |effort| {
-            level = Thinking.parse(effort) orelse return .{
-                .text = Coordinator.EFFORT_ERROR,
-                .failed = true,
-            };
         }
         if (args.model) |given| {
             model = std.mem.trim(u8, given, " \t\r\n");
@@ -4126,6 +4151,54 @@ test "runner coordination: tools.db_query, search_index and lesson_store give th
     }
 }
 
+fn expect_coordination_refusal(
+    role: Coordinator.Role,
+    source: []const u8,
+    expected: []const u8,
+) !void {
+    const gpa = testing.allocator;
+    var clock: clock_module.FakeClock = .{};
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, testing.io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:test", .session = "test", .cwd = "/p", .role = role },
+    });
+    defer coordination.deinit();
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    var empty: u8 = 0;
+    const catalog_under_test = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(gpa, memory.allocator(), catalog_under_test, source, .{
+        .stop = &stop,
+        .coordination = coordination.helpers(),
+    });
+    try testing.expectEqualStrings(expected, result.text);
+}
+
+test "runner coordination: an empty task takes precedence over start skills" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(tools.worker, {action='start', task='', scout_skip='known',
+        \\  skills=17}))
+    , "worker start: the task is empty");
+}
+
+test "runner coordination: done takes precedence over a missing plan" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(plan, {plan=99, step=1, state='done'}))
+    , "plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state=\"done\".");
+}
+
+test "runner coordination: effort alone does not select a model change" {
+    try expect_coordination_refusal(.consultant,
+        \\return select(2, pcall(worker, {id='absent', effort='low'}))
+    , "worker: effort is only valid on start and model");
+}
+
 test "runner coordination: tools.worker_look and proc_stack give the reference text" {
     const gpa = testing.allocator;
     var clock: clock_module.FakeClock = .{};
@@ -4146,6 +4219,22 @@ test "runner coordination: tools.worker_look and proc_stack give the reference t
     });
     var stop: std.atomic.Value(bool) = .init(false);
     const options: codemode.Options = .{ .stop = &stop };
+    const null_fields = [_]struct { json: []const u8, expected: []const u8 }{
+        .{
+            .json = "{\"action\":\"brief\",\"id\":null}",
+            .expected = "brief_of: which worker (id)?",
+        },
+        .{
+            .json = "{\"action\":null}",
+            .expected = "worker_look: action \"\" is activity or brief",
+        },
+    };
+    for (null_fields) |case| {
+        const call = try tools_catalog.start("worker_look", case.json, false, &stop);
+        const result = try tools_catalog.wait(call, arena);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.expected, result.text);
+    }
     const not_started = "stacks: pid 1 is not a running process this agent started";
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
@@ -6064,17 +6153,19 @@ const RetainedFixture = struct {
             break;
         } else return error.NoRetainedRow;
         const stop_flag: std.atomic.Value(bool) = .init(false);
-        const result = try codemode.run(gpa, arena, .{
+        const catalog_under_test = try fixture.runner.catalog(.{
             .context = fixture,
             .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
-        }, try arena.print(
+        });
+        const result = try codemode.run(gpa, arena, catalog_under_test, try arena.print(
             \\local id = '{s}'
             \\local got = worker{{id=id}}
             \\assert(type(got) == 'table' and got.id == nil and got.state == nil)
             \\return got.text
         , .{original.id}), .{ .stop = &stop_flag, .coordination = fixture.runner.helpers() });
         try testing.expect(!result.failed);
-        try testing.expect(std.mem.startsWith(u8, result.text, original.id));
+        const prefix = try arena.print("{s} · worker · done · ", .{original.id});
+        try testing.expect(std.mem.startsWith(u8, result.text, prefix));
         const cleanup_line = try arena.print("\ncleanup approved, waiting: {s}\n", .{expected});
         try testing.expect(std.mem.find(u8, result.text, cleanup_line) != null);
         // An ended run's status ends with its whole answer.
@@ -6479,6 +6570,7 @@ test "runner coordination: worker start and plan steps name only selected skills
     var session: @import("skill_session.zig") = .init(gpa, io, &entries);
     defer session.deinit();
     coordination.coordinator.skills = &session;
+    coordination.coordinator.caller.policy = "{}";
     // The user selects sample; other stays unselected.
     try testing.expect(!(try session.call(arena.allocator(), "{\"select\":\"sample\"}")).failed);
     var empty: u8 = 0;
@@ -6502,7 +6594,7 @@ test "runner coordination: worker start and plan steps name only selected skills
         \\plan{title='t', steps={{title='s', skills={' sample', 'sample'}}}}
         \\r[7] = p({step=1, skills={'other'}})
         \\r[8] = tools.worker{action='start', task='t', name='w', scout_skip='p',
-        \\  skills={' sample', 'sample'}}
+        \\  skills={' sample', 'sample'}, worktree=true, policy={rules={{deny='exec git push *'}}}}
         \\return table.concat(r, '\n')
     , .{ .stop = &stop });
     host.stop.store(true, .release);
@@ -6535,7 +6627,10 @@ test "runner coordination: worker start and plan steps name only selected skills
     , .{ .stop = &stop, .coordination = coordination.helpers() });
     try testing.expectEqualStrings(
         "plan: skill other is not selected by the user; plan and worker metadata cannot " ++
-            "select it\nplan: skills must be an array of skill names\n" ++
+            "select it\nplan.steps[1].skills[1] must be string. A step is a string or " ++
+            "{title=\"...\" (required), summary?=\"...\", " ++
+            "accept?={\"criterion\", ...} (a list), " ++
+            "needs?={1}, uses?={1}, who?=\"...\"}.\n" ++
             "plan: skills: at most 4 names",
         helper.text[0 .. std.mem.findLast(u8, helper.text, "names").? + "names".len],
     );
@@ -6545,6 +6640,8 @@ test "runner coordination: worker start and plan steps name only selected skills
     const run = host.scheduler.actor.get(0);
     try testing.expectEqualStrings("w", run.name);
     try testing.expectEqualStrings("sample", run.skills);
+    try testing.expectEqual(.queued, run.state);
+    try testing.expectEqualStrings("{\"rules\":[{\"deny\":\"exec git push *\"}]}", run.policy);
 }
 
 test "runner coordination: read_link and decisions calls are trace rows, also when they fail" {
