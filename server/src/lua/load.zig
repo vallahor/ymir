@@ -1,9 +1,13 @@
 //! load and string.dump (Lua 5.4 manual
 //! §6.1). A chunk load compiles is a new Code in the run arena; the same source and name parse
 //! once a run. string.dump gives "\x1bLuaT" and an index into the run's dumps, so load takes it
-//! back only in the run that made it. loadfile, dofile, require, package and the store helper
-//! reading of load(key) are not part of this runtime (design.md 1.4). store(key, v) keeps v as
-//! JSON through the host's store; a one-argument load of a kept key gives the value back.
+//! back only in the run that made it. store(key, v) keeps v as JSON through the host's store; a
+//! one-argument load of a kept key gives the value back.
+//!
+//! loadfile, dofile and require (`setup_files`) read a file through the host's effects (the
+//! read tool). package.path is "./?.lua;./?/init.lua", package.cpath "" (no C modules);
+//! package.loaded holds the libraries; package.preload, package.searchpath and package.config
+//! are stock Lua's. package.searchers and package.loadlib are not provided.
 const std = @import("std");
 const assert = std.debug.assert;
 const ast = @import("ast.zig");
@@ -16,11 +20,13 @@ const origin = @import("origin.zig");
 const close = @import("close.zig");
 const Parser = @import("parser.zig");
 const chunk_id = @import("parser.zig").chunk_id;
+const cm_io = @import("support/io.zig");
 
 const Eval = eval.Eval;
 const Value = value.Value;
 const FuncId = value.FuncId;
 const CodeId = value.CodeId;
+const TableId = value.TableId;
 const Error = value.Error;
 const NIL = value.NIL;
 
@@ -38,6 +44,14 @@ const DUMP_SIG = "\x1bLua";
 const DUMP_HEAD = DUMP_SIG ++ "T";
 /// The chunk id lua_parse writes in its messages.
 const SCRIPT_ID = "[string \"codemode\"]";
+/// require's templates: a module is a file under the working folder.
+const PACKAGE_PATH = "./?.lua;./?/init.lua";
+/// luaconf.h's directory separator, template separator, mark, executable mark and ignore mark.
+const PACKAGE_CONFIG = "/\n;\n?\n!\n-\n";
+/// The libraries package.loaded holds when they exist.
+const LOADED_LIBRARIES = [_][]const u8{
+    "_G", "package", "coroutine", "table", "io", "os", "string", "math", "utf8", "debug",
+};
 
 /// A chunk load compiled: its Code, or (code none) its syntax error.
 const Entry = struct { code: CodeId, msg: []const u8 };
@@ -52,6 +66,10 @@ pub const State = struct {
     parser: Parser = undefined,
     cache: std.StringHashMapUnmanaged(Entry) = .empty,
     dumps: std.ArrayList(Dump) = .empty,
+    /// package.loaded and package.preload as setup_files made them: require uses these tables
+    /// even when the script replaces the fields.
+    loaded: TableId = .none,
+    preload: TableId = .none,
 };
 
 /// The globals of load and the host's store.
@@ -63,6 +81,198 @@ pub const GLOBALS = [_]struct { []const u8, value.Builtin }{
 pub fn setup(ev: *Eval) Error!void {
     for (GLOBALS) |b| try lib.set_fn(ev, ev.globals, b[0], b[1]);
     try lib.set_fn(ev, ev.string_lib, "dump", lib_dump);
+}
+
+/// Installs loadfile, dofile, require and package; their reads go through `ev.io.core.effects`.
+/// Called after the other libraries exist: package.loaded holds them.
+pub fn setup_files(ev: *Eval) Error!void {
+    assert(ev.io.core.effects != null);
+    const g = ev.globals;
+    try lib.set_fn(ev, g, "loadfile", lib_loadfile);
+    try lib.set_fn(ev, g, "dofile", lib_dofile);
+    try lib.set_fn(ev, g, "require", lib_require);
+    const pkg = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, g, "package", value.table_value(pkg));
+    const fields = [_]struct { []const u8, []const u8 }{
+        .{ "path", PACKAGE_PATH }, .{ "cpath", "" }, .{ "config", PACKAGE_CONFIG },
+    };
+    for (fields) |field| try value.raw_set_str(
+        &ev.o,
+        ev.arena,
+        pkg,
+        field[0],
+        try value.str_copy(&ev.o, ev.arena, field[1]),
+    );
+    try lib.set_fn(ev, pkg, "searchpath", lib_searchpath);
+    ev.load.loaded = try value.new_table(&ev.o, ev.arena, 0, .none);
+    ev.load.preload = try value.new_table(&ev.o, ev.arena, 0, .none);
+    try value.raw_set_str(&ev.o, ev.arena, pkg, "loaded", value.table_value(ev.load.loaded));
+    try value.raw_set_str(&ev.o, ev.arena, pkg, "preload", value.table_value(ev.load.preload));
+    for (LOADED_LIBRARIES) |name| {
+        const library = value.raw_get_str(&ev.o, g, name);
+        if (library.kind != .table) continue;
+        try value.raw_set_str(&ev.o, ev.arena, ev.load.loaded, name, library);
+    }
+}
+
+/// skipcomment: a first line that starts with # is left out; its line still counts.
+fn skip_comment(src: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, src, "#")) return src;
+    const nl = std.mem.findScalar(u8, src, '\n') orelse return "";
+    return src[nl..];
+}
+
+const Source = union(enum) { src: []const u8, fail: []const u8 };
+
+/// A file's text through the host's effects, or the message (luaL_loadfilex). Path "" is stdin,
+/// which is empty here.
+fn read_source(ev: *Eval, path: []const u8) Error!Source {
+    if (path.len == 0) return .{ .src = "" };
+    const line = try cm_io.cap(&ev.io.core, ev.arena, .read, path);
+    if (line.len > 0) return .{
+        .fail = try ev.arena.print("cannot open {s}: {s}", .{ path, line }),
+    };
+    switch (try ev.io.core.effects.?.load(ev.arena, path)) {
+        .data => |data| return .{ .src = skip_comment(data) },
+        .fail => |text| {
+            const fail = try cm_io.fail_of(ev.arena, path, text);
+            return .{ .fail = try ev.arena.print("cannot open {s}", .{fail.msg}) };
+        },
+    }
+}
+
+fn load_file(ev: *Eval, path: []const u8, mode: []const u8, env: Value) Error![]const Value {
+    const source = switch (try read_source(ev, path)) {
+        .src => |src| src,
+        .fail => |text| return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, text)),
+    };
+    const name = if (path.len > 0) try ev.arena.print("@{s}", .{path}) else "=stdin";
+    return load_source(ev, source, name, mode, env);
+}
+
+/// loadfile (lbaselib.c luaB_loadfile).
+fn lib_loadfile(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const p = lib.arg(args, 0);
+    if (p.kind != .nil and p.kind != .string) {
+        return lib.type_error(ev, args, 0, "loadfile", "string");
+    }
+    const m = lib.arg(args, 1);
+    const mode = if (m.kind == .string) value.as_str(&ev.o, m) else "bt";
+    const env = if (args.len > 2) args[2] else value.table_value(ev.globals);
+    const path = if (p.kind == .string) value.as_str(&ev.o, p) else "";
+    return load_file(ev, path, mode, env);
+}
+
+/// dofile (lbaselib.c luaB_dofile): the chunk's results, or its load message raised.
+fn lib_dofile(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const p = lib.arg(args, 0);
+    if (p.kind != .nil and p.kind != .string) {
+        return lib.type_error(ev, args, 0, "dofile", "string");
+    }
+    const path = if (p.kind == .string) value.as_str(&ev.o, p) else "";
+    const r = try load_file(ev, path, "bt", value.table_value(ev.globals));
+    if (r[0].kind == .nil) return eval.throw(ev, value.as_str(&ev.o, r[1]));
+    const chunk = r[0].u.func;
+    ev.lua_call = ev.builtin_lua;
+    return eval.call_function(ev, chunk, &.{});
+}
+
+const Found = struct { file: []const u8 = "", src: []const u8 = "", tried: []const u8 = "" };
+
+/// package.searchpath: the first template of path whose file reads, with its text; else the
+/// "no file" list.
+fn search_path(
+    ev: *Eval,
+    name: []const u8,
+    path: []const u8,
+    sep: []const u8,
+    rep: []const u8,
+) Error!Found {
+    const module = if (sep.len > 0)
+        try std.mem.replaceOwned(u8, ev.arena, name, sep, rep)
+    else
+        name;
+    var tried: std.ArrayList(u8) = .empty;
+    var templates = std.mem.splitScalar(u8, path, ';');
+    while (templates.next()) |template| {
+        if (template.len == 0) continue;
+        const file = try std.mem.replaceOwned(u8, ev.arena, template, "?", module);
+        const line = try cm_io.cap(&ev.io.core, ev.arena, .read, file);
+        if (line.len == 0) {
+            switch (try ev.io.core.effects.?.load(ev.arena, file)) {
+                .data => |data| return .{ .file = file, .src = data },
+                .fail => {},
+            }
+        }
+        if (tried.items.len > 0) try tried.appendSlice(ev.arena, "\n\t");
+        try tried.print(ev.arena, "no file '{s}'", .{file});
+    }
+    return .{ .tried = tried.items };
+}
+
+/// package.searchpath (loadlib.c ll_searchpath).
+fn lib_searchpath(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    for (0..2) |i| {
+        if (lib.arg(args, i).kind != .string) {
+            return lib.type_error(ev, args, i, "searchpath", "string");
+        }
+    }
+    const s = lib.arg(args, 2);
+    const r = lib.arg(args, 3);
+    const sep = if (s.kind == .string) value.as_str(&ev.o, s) else ".";
+    const rep = if (r.kind == .string) value.as_str(&ev.o, r) else "/";
+    const name = value.as_str(&ev.o, args[0]);
+    const found = try search_path(ev, name, value.as_str(&ev.o, args[1]), sep, rep);
+    if (found.file.len == 0) {
+        return lib.ret2(ev, NIL, try value.str_copy(&ev.o, ev.arena, found.tried));
+    }
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, found.file));
+}
+
+/// require (loadlib.c ll_require): package.loaded, else package.preload, else a file on
+/// package.path.
+fn lib_require(ev: *Eval, args: []const Value, f: FuncId) Error![]const Value {
+    _ = f;
+    const v = lib.arg(args, 0);
+    if (v.kind != .string) return lib.type_error(ev, args, 0, "require", "string");
+    const name = value.as_str(&ev.o, v);
+    const have = value.raw_get_str(&ev.o, ev.load.loaded, name);
+    if (value.truthy(have)) return lib.ret1(ev, have);
+    var loader = value.raw_get_str(&ev.o, ev.load.preload, name);
+    var data: Value = undefined;
+    if (loader.kind != .nil) {
+        data = try value.str_copy(&ev.o, ev.arena, ":preload:");
+    } else {
+        var path = NIL;
+        const pkg = value.raw_get_str(&ev.o, ev.globals, "package");
+        if (pkg.kind == .table) path = value.raw_get_str(&ev.o, pkg.u.t, "path");
+        if (path.kind != .string) return eval.throw(ev, "'package.path' must be a string");
+        const found = try search_path(ev, name, value.as_str(&ev.o, path), ".", "/");
+        if (found.file.len == 0) return eval.throw(ev, try ev.arena.print(
+            "module '{s}' not found:\n\tno field package.preload['{s}']\n\t{s}",
+            .{ name, name, found.tried },
+        ));
+        const chunk = try ev.arena.print("@{s}", .{found.file});
+        const env = value.table_value(ev.globals);
+        const r = try load_source(ev, skip_comment(found.src), chunk, "bt", env);
+        if (r[0].kind == .nil) return eval.throw(ev, try ev.arena.print(
+            "error loading module '{s}' from file '{s}':\n\t{s}",
+            .{ name, found.file, value.as_str(&ev.o, r[1]) },
+        ));
+        loader = r[0];
+        data = try value.str_copy(&ev.o, ev.arena, found.file);
+    }
+    const r = try eval.call_value(ev, loader, &.{ v, data });
+    if (r.len > 0 and r[0].kind != .nil) {
+        try value.raw_set_str(&ev.o, ev.arena, ev.load.loaded, name, r[0]);
+    }
+    if (value.raw_get_str(&ev.o, ev.load.loaded, name).kind == .nil) {
+        try value.raw_set_str(&ev.o, ev.arena, ev.load.loaded, name, value.TRUE);
+    }
+    return lib.ret2(ev, value.raw_get_str(&ev.o, ev.load.loaded, name), data);
 }
 
 /// load_func: a new function of proto p of chunk cid; its upvalues new, the first env.

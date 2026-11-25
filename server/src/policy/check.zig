@@ -999,7 +999,7 @@ fn inside(path: []const u8, dir: []const u8) bool {
 
 /// The floor's name of the secret that `low` is or lies in (`~/.ssh`); null: none. `low` and
 /// `home` are lower case.
-fn secret_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?[]const u8 {
+pub fn secret_name(arena: std.mem.Allocator, home: []const u8, low: []const u8) Error!?[]const u8 {
     if (home.len == 0) return null;
     for (SECRET_FLOOR) |entry| {
         const stem = std.mem.trimEnd(u8, entry, "*");

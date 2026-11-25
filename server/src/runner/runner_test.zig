@@ -1179,6 +1179,13 @@ test "runner: an ask opens request/approval; the first answer resolves it, a lat
     defer for (row) |text| testing.allocator.free(text);
     try testing.expectEqualStrings("allow_once", row[0]);
     try testing.expectEqualStrings("u_b", row[1]);
+    // The answer time is set, and it is not before the ask.
+    var db = try @import("../store/sqlite.zig").Db.open(path, .read_only);
+    defer db.close();
+    var timed = try db.prepare("SELECT answered_at > 0 AND answered_at >= at FROM policy_event");
+    defer timed.finalize();
+    try testing.expect(try timed.step());
+    try testing.expectEqual(@as(i64, 1), timed.column_int(0));
 }
 
 test "runner: an error reply to request/approval keeps it open; request/respond answers it" {
@@ -1364,8 +1371,11 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         &.{ fixture.root, "session.json" },
     );
     defer testing.allocator.free(session_file);
+    const local_file = try std.fs.path.join(testing.allocator, &.{ fixture.root, "local.json" });
+    defer testing.allocator.free(local_file);
     var options = fixture.options(fixture.root, null);
     options.settings_files.session = session_file;
+    options.settings_files.local = local_file;
     options.grants = gate.grant_sink();
     var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
     defer runner.close();
@@ -1456,6 +1466,35 @@ test "runner: an allow_session answer leaves that action out of the next refusal
     defer testing.allocator.free(refused);
     try testing.expect(count(refused, "deny exec rm *") >= 1);
     try testing.expectEqual(@as(usize, 0), count(refused, "git push"));
+    // A grant never turns a deny into a card.
+    try testing.expectEqual(@as(usize, 0), count(refused, "\"type\":\"request.opened\""));
+
+    // "Always in this project" allows another action and stores it in the project's file.
+    fixture.fake.tool = .{
+        .id = "c1",
+        .name = "bash",
+        .args = "{\"command\":\"npm publish --dry-run\"}",
+    };
+    try start_turn(&runner, 7);
+    try testing.expect(runner.open_request().len > 0);
+    try respond_json(&runner, 8, "{\"value\":\"Always in this project\"}");
+    try run_turn(&runner);
+    const project_granted = try fixture.take();
+    defer testing.allocator.free(project_granted);
+    try testing.expect(count(project_granted, "fake tool ran: bash") >= 1);
+    const local = try std.Io.Dir.cwd().readFileAlloc(
+        testing.io,
+        local_file,
+        testing.allocator,
+        .limited(4096),
+    );
+    defer testing.allocator.free(local);
+    try testing.expect(std.mem.find(u8, local, "\"exec npm publish --dry-run\"") != null);
+    try start_turn(&runner, 9);
+    const project_again = try fixture.take();
+    defer testing.allocator.free(project_again);
+    try testing.expectEqual(@as(usize, 0), count(project_again, "\"type\":\"request.opened\""));
+    try testing.expect(count(project_again, "fake tool ran: bash") >= 1);
 }
 
 test "runner: /ymir-mode writes the session mode, starts no turn and makes the next call ask" {
@@ -2589,6 +2628,66 @@ const ScriptCallsAgent = struct {
         return of(context).fake.agent().stats();
     }
 };
+
+test "runner: reconnect to a paused batch keeps tool results in call order" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const first = "first result\n\"exact\"";
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "first", .name = "read", .args = "{}" } },
+        .{ .tool_start = .{ .call_id = "second", .name = "read", .args = "{}" } },
+        .{ .tool_end = .{ .call_id = "second", .output = "second result" } },
+        .{ .tool_end = .{ .call_id = "first", .output = first } },
+        .{ .tool_start = .{ .call_id = "question", .name = "ask_user", .args = "{}" } },
+        .pending,
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var runner = try open_script_agent(fixture, &script_agent);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"Exact prefix.\\n\"}}}");
+    for (outputs) |_| try runner.step();
+    try testing.expect(runner.busy());
+    const path = try fixture.db_path();
+    defer testing.allocator.free(path);
+    const request: session.SubscribeRead = .{
+        .db_path = path,
+        .session = "s_1",
+        .project_id = "",
+        .runner_ready = true,
+    };
+    var paused = try session.read_subscribe(testing.allocator, request);
+    defer paused.deinit(testing.allocator);
+    try testing.expectEqual(.none, paused.failure);
+    const Snapshot = struct {
+        session: struct { status: []const u8 },
+        items: []const struct {
+            status: protocol.ItemStatus,
+            data: struct {
+                @"x-ymir/call_id": []const u8 = "",
+                text: []const u8 = "",
+                output: []const u8 = "",
+            },
+        },
+    };
+    const decoded = try std.json.parseFromSlice(Snapshot, testing.allocator, paused.snapshot, .{
+        .ignore_unknown_fields = true,
+    });
+    defer decoded.deinit();
+    try testing.expectEqualStrings("running", decoded.value.session.status);
+    const items = decoded.value.items;
+    try testing.expectEqual(4, items.len);
+    try testing.expectEqualStrings("Exact prefix.\n", items[0].data.text);
+    try testing.expectEqualStrings("first", items[1].data.@"x-ymir/call_id");
+    try testing.expectEqualStrings(first, items[1].data.output);
+    try testing.expectEqualStrings("second", items[2].data.@"x-ymir/call_id");
+    try testing.expectEqualStrings("second result", items[2].data.output);
+    try testing.expectEqualStrings("question", items[3].data.@"x-ymir/call_id");
+    try testing.expectEqual(.running, items[3].status);
+    var again = try session.read_subscribe(testing.allocator, request);
+    defer again.deinit(testing.allocator);
+    try testing.expectEqualStrings(paused.snapshot, again.snapshot);
+}
 
 const COMPACT_REQUEST =
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"context/compact\"," ++

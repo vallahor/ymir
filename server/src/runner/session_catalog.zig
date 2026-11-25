@@ -270,7 +270,15 @@ pub const SessionCatalog = struct {
         session.plugin_catalog.mcp_set = inputs.mcp_set;
         session.plugin_catalog.mcp_generation = inputs.mcp_set.generation;
         try session.plugin_catalog.set_skills(inputs.skills, inputs.reload);
-        const inner = session.plugin_catalog.catalog();
+        const inner: Catalog = if (inputs.policy != null) .{
+            .context = &session.plugin_catalog,
+            .vtable = &.{
+                .list = PluginCatalog.list,
+                .start = PluginCatalog.start,
+                .wait = PluginCatalog.wait,
+                .access = session_access,
+            },
+        } else session.plugin_catalog.catalog();
         // The coordination owns its layer: its deinit frees it.
         const top = if (inputs.coordination) |coordination| top: {
             coordination.coordinator.scout = .{ .scout = &session.scout, .gate = inputs.gate };
@@ -335,6 +343,28 @@ pub const SessionCatalog = struct {
         const session: *SessionCatalog = @ptrCast(@alignCast(ctx));
         const profile = session.harness.admission.select();
         return session.install.run(arena, argv, writable, diagnostics, profile);
+    }
+
+    fn session_access(
+        context: *anyopaque,
+        arena: Allocator,
+    ) Allocator.Error!?catalog_module.Access {
+        const plugins: *PluginCatalog = @ptrCast(@alignCast(context));
+        const session: *SessionCatalog = @fieldParentPtr("plugin_catalog", plugins);
+        const gate = session.policy_hooks.gate;
+        const procs = &session.harness.procs;
+        var profile: @import("../codemode/capability.zig").Profile = .{
+            .cwd = procs.root,
+            .io = session.io,
+            .sandbox = if (procs.profiles.len > 0) procs.profiles[0] else null,
+            .on = if (procs.sandbox) |setting| setting.on() else false,
+        };
+        if (procs.secret_set) |set| {
+            profile.policy = try set.policy(arena);
+            profile.policy.home = set.home;
+            profile.policy.keep = set.keep;
+        }
+        return .{ .profile = profile, .offer = gate.secret_offer };
     }
 
     /// No call may be open: the agent is gone.
@@ -1213,9 +1243,6 @@ const PluginCatalog = struct {
 const PolicyHooks = struct {
     gate: *PolicyGate,
 
-    /// The call id of the audit rows of a pre-run refusal.
-    const CALL_ID = "codemode";
-
     fn prerun(hooks: *PolicyHooks) codemode_module.Prerun {
         return .{ .context = hooks, .check = prerun_check };
     }
@@ -1228,9 +1255,10 @@ const PolicyHooks = struct {
         context: *anyopaque,
         arena: Allocator,
         calls: []const prerun_module.LiteralCall,
+        parent_id: []const u8,
     ) Allocator.Error![]const u8 {
         const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
-        return hooks.gate.prerun(arena, calls, CALL_ID);
+        return hooks.gate.prerun(arena, calls, parent_id);
     }
 
     fn layered(context: *anyopaque) bool {
@@ -3114,6 +3142,48 @@ test "codemode helpers: blame with an empty dir reads in the working directory" 
     try testing.expectEqualStrings("blame: only-here.txt is empty", result.text);
 }
 
+test "session catalog: a job argument allocation failure leaves no admitted calls" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var clock: FakeClock = .{ .wall = 1 };
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = failing.allocator(),
+        .io = testing.io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = root,
+        .bash = "",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    var tool: AgentTool = .{ .gpa = gpa, .io = testing.io, .catalog = view.catalog() };
+    defer tool.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    // Only the catalog allocator fails: setup and the receiver's refusal still have memory.
+    failing.fail_index = failing.alloc_index;
+    const refused = tool.tools().run(arena, .{
+        .name = "codemode",
+        .id = "script",
+        .args_json = "{\"code\":\"return tools.read{path='example'}\"}",
+    }, &stop);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expect(refused.is_error);
+    try testing.expectEqualStrings(AgentTool.OUT_OF_MEMORY, refused.text);
+    for (&harness.calls) |*call| try testing.expect(!call.used);
+}
+
 test "session catalog: tests do not consume the runner hint for direct bash" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3205,6 +3275,7 @@ test "session catalog: a refused tools.bash shows the sandbox hint in codemode" 
             _: Allocator,
             _: []const u8,
             _: []const u8,
+            _: u32,
         ) Allocator.Error![]const u8 {
             return "";
         }

@@ -359,8 +359,9 @@ pub const HostNote = enum {
     /// `worker.updated` event, so it has a seq like the session's own events.
     @"host/worker.updated",
 };
-/// Words of an x-ymir/start environment name that may hold a credential.
-const START_SECRET_WORDS = [_][]const u8{
+/// Words of an x-ymir/start environment name that may hold a credential; codemode's os.getenv
+/// check (codemode/capability.zig) reads the same list.
+pub const START_SECRET_WORDS = [_][]const u8{
     "KEY",
     "TOKEN",
     "SECRET",
@@ -3884,6 +3885,15 @@ fn input_problem(arena: std.mem.Allocator, input: protocol.Input) !?[]const u8 {
     if (counter.fullCount() > session.SNAPSHOT_FULL_BYTES)
         return "input: too large to publish as a user item";
     return null;
+}
+
+test "runner: each approval decision gives the answer of its audit row" {
+    const testing = std.testing;
+    try testing.expectEqualStrings("allow_once", audit.answer_text(audit_answer(.once)));
+    try testing.expectEqualStrings("allow_session", audit.answer_text(audit_answer(.session)));
+    try testing.expectEqualStrings("allow_project", audit.answer_text(audit_answer(.project)));
+    try testing.expectEqualStrings("deny", audit.answer_text(audit_answer(.deny)));
+    try testing.expectEqualStrings("deny", audit.answer_text(audit_answer(.cancel)));
 }
 
 test "image input: enforce the count and decoded byte limits" {

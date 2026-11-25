@@ -76,6 +76,7 @@ const SessionCatalog = @import("session_catalog.zig").SessionCatalog;
 const start_scout = @import("../workers/start_scout.zig");
 const highlight_module = @import("../syntax/highlight.zig");
 const AgentTool = @import("../codemode/agent_tool.zig");
+const codemode_run = @import("../codemode/codemode.zig");
 const Store = @import("../syntax/installer.zig");
 const tooling = @import("../codemode/tooling.zig");
 const checks_config = @import("../codemode/checks_config.zig");
@@ -944,6 +945,7 @@ pub fn run(
     );
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
+    session_catalog.codemode.env = try codemode_run.capture_env(arena, init.environ_map);
     // The items' code takes its colours from the built-in grammars and the store's.
     var highlighter: highlight_module.Highlighter = .init(gpa, io, &session_catalog.store);
     defer highlighter.deinit();
@@ -7298,6 +7300,8 @@ test "runner process: a worker gets the grant note of a hidden path only when it
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.tok", .data = "tok_value" });
     try tmp.dir.setFilePermissions(io, "home/.tok", .fromMode(0o600), .{});
     const hidden = try tmp.dir.realPathFileAlloc(io, "home/.tok", arena);
+    try tmp.dir.createDirPath(io, "home/.ssh");
+    const floor = try arena.print("{s}/.ssh/id_rsa", .{std.fs.path.dirname(hidden).?});
     // With msg: the state folder opens. Without: its planner.db is a folder, so the
     // coordination tools (msg among them) do not open.
     for ([_][]const u8{ "repo/state", "repo/plain" }) |state| {
@@ -7315,9 +7319,14 @@ test "runner process: a worker gets the grant note of a hidden path only when it
     defer db.close();
     const fake = @import("../providers/fake.zig");
     const read: fake.Reply = .{ .script = .{
-        .tool = try arena.print("local ok, e = pcall(tools.read, {{path=[[{s}]]}}) text(e)", .{
-            hidden,
-        }),
+        .tool = try arena.print(
+            "local _, e = pcall(tools.read, {{path=[[{s}]]}}) text(e)\n" ++
+                "local denied, why = io.open([[{s}]], 'w')\n" ++
+                "text(tostring(denied)..'|'..tostring(why))\n" ++
+                "local f = assert(io.open('allowed.txt', 'w')); f:write('worker'); " ++
+                "assert(f:close())",
+            .{ hidden, floor },
+        ),
         .tool_name = "codemode",
         .tool_arg = "code",
     } };
@@ -7397,7 +7406,13 @@ test "runner process: a worker gets the grant note of a hidden path only when it
         try testing.expect(std.mem.find(u8, result.content, line) != null);
         const noted = std.mem.find(u8, result.content, "a worker cannot allow it") != null;
         try testing.expectEqual(case.has_msg, noted);
+        const refused = try arena.print("nil|{s}: ymir: {s} is hidden by the sandbox (~/.ssh); " ++
+            "no tool and no script reads or writes it.", .{ floor, floor });
+        try testing.expect(std.mem.find(u8, result.content, refused) != null);
     }
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "home/.ssh/id_rsa", .{}));
+    const allowed = try tmp.dir.readFileAlloc(io, "repo/wt/allowed.txt", arena, .limited(64));
+    try testing.expectEqualStrings("worker", allowed);
 }
 
 /// Reads up to a complete matching line from the worker's pipe. The test must not wait on a
@@ -9210,6 +9225,10 @@ fn run_policy_call(
         if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
     }
     gate.db = db;
+    const shell_env: []const []const u8 = if (call.runner_env) |map|
+        try env_of(arena, map)
+    else
+        &.{"PATH=/usr/bin:/bin"};
 
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
@@ -9217,7 +9236,7 @@ fn run_policy_call(
         .root = root,
         .home = home,
         .temp = base,
-        .env = if (call.runner_env) |env| try env_of(arena, env) else &.{"PATH=/usr/bin:/bin"},
+        .env = shell_env,
         .runner_env = call.runner_env,
         .policy = &gate.policy,
         .stack = &stack,
@@ -9246,6 +9265,7 @@ fn run_policy_call(
     });
     defer session_catalog.deinit();
 
+    session_catalog.codemode.env = try codemode_run.capture_env(arena, call.runner_env);
     if (call.stopped or call.direct) {
         const stop: std.atomic.Value(bool) = .init(call.stopped);
         const result = session_catalog.tools().run(arena, .{
@@ -9362,6 +9382,65 @@ fn policy_audit_rows(arena: std.mem.Allocator, db: sqlite.Db) ![]const []const u
         }));
     }
     return rows.items;
+}
+
+test "runner process: getenv uses the process environment on both routes" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var map: std.process.Environ.Map = .init(arena);
+    defer map.deinit();
+    try map.put(lifeline.OWNER_ENV, "fixture-owner");
+    try map.put("PROJECT_LABEL", "fixture");
+    try map.put("EMPTY", "");
+    try map.put("TMPDIR", base);
+    try map.put("HTTP_PROXY", "http://fixture.invalid");
+    const marker = "fixture-child-only";
+    const profile: Profile = .{ .net = .{ .http_port = 80, .socks_port = 81, .token = marker } };
+    const child_env = try guard_module.environment(arena, &profile, try env_of(arena, &map), "");
+    var in_child = false;
+    for (child_env) |entry| {
+        if (std.mem.find(u8, entry, marker) != null) in_child = true;
+    }
+    try testing.expect(in_child);
+    for (map.values()) |entry| try testing.expect(std.mem.find(u8, entry, marker) == null);
+    const code =
+        \\local g = os.getenv
+        \\assert(g('MISSING') == nil and g('EMPTY') == nil)
+        \\assert(g('') == nil and g('A=B') == nil)
+        \\local ok, why = pcall(g, 'PROJECT_' .. 'TOKEN')
+        \\assert(not ok and why:find('looks like a credential', 1, true))
+        \\local q, e = pcall(g, 'Q"\n_' .. 'TOKEN')
+        \\assert(not q); local quoted = e:match('(ymir: os.getenv.*)')
+        \\local dir = assert(os.tmpname():match('^(.*)/lua_'))
+        \\assert(dir == g('TMPDIR'))
+        \\local owner = tostring(g('YMIR_PROC_OWNER'))
+        \\return table.concat({owner, g('PROJECT_LABEL'), g('HTTP_PROXY'), quoted}, '|')
+    ;
+    for ([_]bool{ true, false }) |direct| {
+        const received = try run_policy_call(arena, base, "{}", .{
+            .runner_env = &map,
+            .direct = direct,
+            .value = if (direct)
+                try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{})
+            else
+                code,
+        });
+        const want = "fixture-owner|fixture|http://fixture.invalid|" ++
+            "ymir: os.getenv(\"Q\\\"\\n_" ++ "TOKEN\") is refused: the name looks like a " ++
+            "credential (it holds KEY, TOKEN, SECRET or the like), and codemode does not " ++
+            "read credentials.";
+        try testing.expectEqualStrings(want, received.output);
+        try testing.expect(!received.is_error);
+        try testing.expectEqual(0, received.nested_ends.len);
+    }
 }
 
 test "runner process: git{} returns the fixture status" {
@@ -9801,6 +9880,53 @@ test "runner process: a literal denied call refuses the script before it runs; o
     try testing.expectEqual(@as(usize, 1), script_run.audit.len);
 }
 
+test "policy_prerun: whole and streamed denials keep the parent or nested call id" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const policy = "{\"rules\":[{\"deny\":\"exec echo *\"}]}";
+    const literal = "tools.bash{command='echo fixture'}";
+    const Case = struct { code: []const u8, rows: usize = 1, prerun: bool = true };
+    for ([_]Case{
+        .{ .code = literal },
+        .{ .code = literal ++ "\n" ++ literal, .rows = 2 },
+        .{ .code = "pcall(function() " ++ literal ++ " end)" },
+        .{ .code = "pcall(tools.bash, {command='echo fixture'})", .prerun = false },
+        .{ .code = "pcall(os.execute, 'echo fixture')", .prerun = false },
+        .{ .code = "pcall(function() io.popen('echo fixture') end)", .prerun = false },
+    }) |case| {
+        for ([_]bool{ true, false }) |direct| {
+            const code = try std.mem.concat(arena, u8, &.{
+                "text('before')\n", case.code,
+            });
+            const received = try run_policy_call(arena, base, policy, .{
+                .direct = direct,
+                .value = if (direct)
+                    try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{})
+                else
+                    code,
+            });
+            const parent_id = if (direct) "direct" else "call_fake_1";
+            const id = if (case.prerun) parent_id else try arena.print("{s}/1", .{parent_id});
+            const want = try arena.print("{s}|bash|deny|session", .{id});
+            try testing.expectEqual(case.rows, received.audit.len);
+            for (received.audit) |row| try testing.expectEqualStrings(want, row);
+            try testing.expectEqual(case.prerun, received.is_error);
+            const prior_output = std.mem.startsWith(u8, received.output, "before");
+            // A streamed run can emit local text before the held tool calls are checked.
+            if (!case.prerun or direct) try testing.expectEqual(!case.prerun, prior_output);
+            if (case.prerun) try testing.expectEqual(0, received.nested_ends.len);
+        }
+    }
+}
+
 test "policy_prerun: a literal deny refuses the whole script; a computed one waits for its call" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -9979,7 +10105,7 @@ test "runner process: a literal inline-code bash call refuses the script; one in
     try testing.expect(std.mem.find(u8, script_run.output, instead) != null);
     // 4. One audit row, of layer inline_code, under the script's call id.
     try testing.expectEqual(@as(usize, 1), script_run.audit.len);
-    try testing.expectEqualStrings("codemode|bash|deny|inline_code", script_run.audit[0]);
+    try testing.expectEqualStrings("call_fake_1|bash|deny|inline_code", script_run.audit[0]);
 }
 
 test "runner process: a computed inline-code call is refused at dispatch and starts nothing" {
@@ -10311,6 +10437,125 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
         try testing.expectEqual(@as(usize, 1), result.audit.len);
         try testing.expect(std.mem.endsWith(u8, result.audit[0], "|bash|deny|mode"));
     }
+    // The nested call's row names it as the client sees it: <script call>/<number>.
+    try testing.expectEqualStrings("call_fake_1/1|bash|deny|mode", nested.audit[0]);
+}
+
+test "runner process: staged edits and replace_all previews keep the disk when they fail" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const Case = struct {
+        code: []const u8,
+        read_only: bool = false,
+        want: []const u8,
+        disk: []const u8,
+        failed: bool,
+    };
+    const cases = [_]Case{
+        .{
+            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
+                "{oldText='a = 2',newText='a = 3'}}}",
+            .want = "",
+            .disk = "a = 3\n",
+            .failed = false,
+        },
+        .{
+            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
+                "{oldText='missing',newText='a = 3'}}}",
+            .want = "Nothing from this call was written",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "tools.edit{path='a.txt',edits={{oldText='a = 1',newText='a = 2'}," ++
+                "{oldText='a = 2',newText='a = 3'}}}",
+            .read_only = true,
+            .want = "read-only",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "local r=replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3'," ++
+                "dry=true}; assert(r.total==2 and #r.files==2 and not r.written); " ++
+                "assert(r.files[1].path=='a.txt' and r.files[1].count==1); text(r.text)",
+            .want = "dry run: 2 replacements in 2 files",
+            .disk = "a = 1\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=3}",
+            .want = "No file was written",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find='a = 1',with='a = 3',expect=1}",
+            .want = "",
+            .disk = "a = 3\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt','b.txt'},find='a = 1',with='a = 3',expect=2}",
+            .read_only = true,
+            .want = "read-only",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        // $N and ${N} are captures as %N; $$ is a $; a $N past the pattern's groups or a
+        // named one writes nothing.
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = 1]=],with='$1 = 3'," ++
+                "regex=true,expect=1}",
+            .want = "",
+            .disk = "a = 3\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = (\\d)]=]," ++
+                "with='${1}$$ = %2$2',regex=true,expect=1}",
+            .want = "",
+            .disk = "a$ = 11\n",
+            .failed = false,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[\\w = 1]=],with='$1 = 3',regex=true}",
+            .want = "with uses $1 but find has 0 capture groups\nNo file was written.",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+        .{
+            .code = "replace_all{paths={'a.txt'},find=[=[(\\w) = 1]=],with='${name} = 3'," ++
+                "regex=true}",
+            .want = "with has ${name}: a capture is $1-$9",
+            .disk = "a = 1\n",
+            .failed = true,
+        },
+    };
+    for (cases, 0..) |case, index| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(testing.io, "root");
+        try tmp.dir.createDirPath(testing.io, "home");
+        for ([_][]const u8{ "root/a.txt", "root/b.txt" }) |name| {
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "a = 1\n" });
+        }
+        const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+        const called = try run_policy_call(arena, base, "{}", .{
+            .mode = if (case.read_only) .read_only else null,
+            .value = case.code,
+        });
+        errdefer std.debug.print("case {d}: {s}\ngot: {s}\n", .{ index, case.code, called.output });
+        try testing.expectEqual(case.failed, called.is_error);
+        try testing.expect(std.mem.find(u8, called.output, case.want) != null);
+        for ([_][]const u8{ "root/a.txt", "root/b.txt" }) |name| {
+            const data = try tmp.dir.readFileAlloc(testing.io, name, arena, .limited(64));
+            const want = if (std.mem.eql(u8, name, "root/a.txt")) case.disk else "a = 1\n";
+            try testing.expectEqualStrings(want, data);
+        }
+    }
 }
 
 test "inline_code_dispatch: each refusal category is an error with the gate's text, no details" {
@@ -10486,6 +10731,64 @@ test "bench request: chat bytes with a plugin tool" {
 test "bench request: chat bytes with a discovered MCP tool" {
     const capture = @embedFile("testdata/model_request/chat_mcp.json.txt");
     try expect_model_request(.all, .chat, capture, .mcp_tool);
+}
+
+
+test "workspace trust: a private state reads the HOME store and changes none of its files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "h/.ymir");
+    try tmp.dir.createDirPath(io, "h/repo/.git");
+    try tmp.dir.createDirPath(io, "state");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ base, "h" });
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const store_dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const reference = try std.fs.path.joinZ(arena, &.{ store_dir, trust.STORE_FILE });
+    // The reference program's store: a WAL database with the user's consent for repo.
+    try @import("../store/private.zig").ensure_private(reference);
+    var writer = try sqlite.Db.open(reference, .read_write);
+    try writer.exec("PRAGMA journal_mode = WAL");
+    try writer.exec("CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, " ++
+        "at INTEGER NOT NULL) WITHOUT ROWID");
+    var row = try writer.prepare("INSERT INTO trusted_root (root, how, at) VALUES (?1, 'user', 1)");
+    try row.bind_text(1, root);
+    try testing.expect(!(try row.step()));
+    row.finalize();
+    writer.close();
+    // The close checkpoints the WAL. Some SQLite builds keep the -wal and -shm files: remove
+    // them, so this case has none.
+    for ([_][]const u8{ "-wal", "-shm" }) |suffix| {
+        const sub_path = try arena.print("h/.ymir/{s}{s}", .{ trust.STORE_FILE, suffix });
+        tmp.dir.deleteFile(io, sub_path) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |rest| return rest,
+        };
+    }
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const state = try std.fs.path.join(arena, &.{ base, "state" });
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    // The store is closed: only trust.db is there, and no -shm comes.
+    const closed = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, closed, "-shm") == null);
+    try testing.expect((try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(closed, try folder_state(arena, io, store_dir));
+    // The reference program has the store open, with a -wal and a -shm: neither changes.
+    var open = try sqlite.Db.open(reference, .read_write);
+    defer open.close();
+    try open.exec("INSERT INTO trusted_root (root, how, at) VALUES ('/other', 'user', 2)");
+    const live = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, live, "-shm") != null);
+    try testing.expect((try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(live, try folder_state(arena, io, store_dir));
 }
 
 test "bench request: chat bytes on a worker's first request" {

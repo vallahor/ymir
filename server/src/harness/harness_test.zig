@@ -183,6 +183,56 @@ test "harness bash tool status: a writer that outlives its call cannot restore t
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, result.text, .{}));
 }
 
+test "harness files: a byte read checks its open library root for each call" {
+    const files = @import("files.zig");
+    const Scope = struct {
+        path: []const u8,
+        calls: u8 = 0,
+        refused: bool = false,
+        correct: bool = true,
+
+        fn check(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            path: []const u8,
+        ) error{OutOfMemory}![]const u8 {
+            const scope: *@This() = @ptrCast(@alignCast(ptr));
+            scope.calls += 1;
+            scope.correct = scope.correct and std.mem.eql(u8, scope.path, path);
+            return if (scope.refused) "denied" else "";
+        }
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var dir = try fixture.tmp.dir.openDir(testing.io, "root", .{});
+    defer dir.close(testing.io);
+    try dir.writeFile(testing.io, .{ .sub_path = "page", .data = "yes" });
+    var scope: Scope = .{ .path = try std.fs.path.join(arena, &.{ fixture.root, "page" }) };
+    const context: files.Context = .{
+        .root = fixture.root,
+        .io = testing.io,
+        .library_root = fixture.root,
+        .library_handle = dir,
+        .library_name = "lib",
+        .library_scope = .{ .context = &scope, .check = Scope.check },
+    };
+    const args = files.Args.parse(arena,
+        \\{"path":"page","whole":true,"byte":0,"bytes":true}
+    );
+    const allowed = try files.read(arena, &context, args, false);
+    try testing.expectEqualStrings("3\nyes", allowed.text);
+    try testing.expect(!allowed.failed);
+    try testing.expectEqual(1, scope.calls);
+    scope.refused = true;
+    const denied = try files.read(arena, &context, args, false);
+    try testing.expect(denied.failed);
+    try testing.expectEqualStrings("cannot read lib:page: Permission_Denied", denied.text);
+    try testing.expectEqual(2, scope.calls);
+    try testing.expect(scope.correct);
+}
+
 test "harness bash: output, exit, time limit and structured details" {
     try skip_windows();
     var fixture: Fixture = undefined;

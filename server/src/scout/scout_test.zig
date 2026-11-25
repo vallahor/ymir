@@ -1051,6 +1051,7 @@ test "scout watch: each receiver captures and refreshes once" {
                 _: Allocator,
                 _: []const u8,
                 _: []const u8,
+                _: u32,
             ) Allocator.Error![]const u8 {
                 return "not admitted";
             }

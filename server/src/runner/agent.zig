@@ -344,6 +344,9 @@ pub const ToolCall = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     /// A previous ask in this script was denied. Allows and policy denies still apply.
     ask_denied: bool = false,
+    /// The call's number in its codemode script (`id` is the script's call): its audit row
+    /// names `<id>/<number>`. 0: a direct call.
+    number: u32 = 0,
 };
 
 /// The agent's checkpoint/rewind engine. A script only schedules the history change.
@@ -422,7 +425,20 @@ pub const RewindCatalog = struct {
     }
 
     pub fn catalog(overlay: *RewindCatalog) catalog_module.Catalog {
-        return .{ .context = overlay, .vtable = &.{ .list = list, .start = start, .wait = wait } };
+        return .{ .context = overlay, .vtable = &.{
+            .list = list,
+            .start = start,
+            .wait = wait,
+            .access = access,
+        } };
+    }
+
+    fn access(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) error{OutOfMemory}!?catalog_module.Access {
+        const overlay: *RewindCatalog = @ptrCast(@alignCast(context));
+        return overlay.inner.access(arena);
     }
 
     fn list(context: *anyopaque) []const catalog_module.Tool {

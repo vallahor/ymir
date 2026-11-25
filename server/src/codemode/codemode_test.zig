@@ -21,6 +21,7 @@ const Fake = struct {
     /// Set at each call: a test waits for a call of a streamed run.
     started: std.Io.Event = .unset,
     tools: []const Tool = &TOOLS,
+    completion: ?[]const u8 = null,
 
     const TOOLS = [_]Tool{
         .{
@@ -78,6 +79,7 @@ const Fake = struct {
     ) catalog_module.StartError!CallId {
         const structured = options.structured;
         const fake: *Fake = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, name, "gone")) return error.UnknownTool;
         const call = try fake.gpa.print("{s} {s}", .{ name, args_json });
         errdefer fake.gpa.free(call);
         try fake.calls.append(fake.gpa, call);
@@ -89,6 +91,8 @@ const Fake = struct {
         ) != null;
         const details = if (!structured)
             ""
+        else if (fake.completion) |completion|
+            completion
         else if (failed)
             "{\"exit\":1}"
         else if (raw_read)
@@ -683,6 +687,53 @@ test "codemode: a failed structured call raises its tool error; a structured bas
     for (r.result.nested) |call| try testing.expect(call.structured);
 }
 
+test "codemode: structured bash serializes the run and its metadata" {
+    var r: Run = .init();
+    defer r.deinit();
+    try r.go(
+        \\local b = tools.bash({command="bad", fail=true}, {structured=true, expect="any"})
+        \\assert(tostring(b) == b.text)
+        \\local data = json.decode(json.encode(b))
+        \\assert(data.ok == false and data.exit == 1 and data.metadata.exit == 1)
+        \\assert(data.timed_out == false and data.tail == "")
+        \\assert(data.text == 'bash {"command":"bad","fail":true}')
+        \\local count = 0; for k in pairs(data) do count = count + 1 end; assert(count == 6)
+        \\text("bash envelope")
+    , r.opts());
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try expect_has(r.result.text, "bash envelope");
+}
+
+test "codemode: bash validates its completion before it gives the script a run" {
+    var bytes: [16 * 1024 + 1]u8 = @splat(' ');
+    const detail = "{\"exit\":-1,\"warm\":true}";
+    @memcpy(bytes[0..detail.len], detail);
+    for (
+        [_][]const u8{ bytes[0 .. bytes.len - 1], &bytes, "{}", "bad", "{\"exit\":true}" },
+        0..,
+    ) |completion, i| {
+        var r: Run = .init();
+        defer r.deinit();
+        r.fake.completion = completion;
+        const program = if (i == 0)
+            "assert(d.exit == -1 and d.metadata.exit == -1 and not d.ok); " ++
+                "assert(d.metadata.warm == nil and d.error == nil)"
+        else
+            "assert(d.ok == false and d.error == d.text and d.text == b.text); " ++
+                "local n=0; for k in pairs(d) do n=n+1 end; assert(n==3)";
+        const code = try r.arena.allocator().print(
+            "local b=tools.bash({{command='bad',fail=true,expect='any'}},{{structured=true}});" ++
+                "local d=json.decode(json.encode(b)); {s}; return 'accepted'",
+            .{program},
+        );
+        try r.go(code, r.opts());
+        errdefer std.debug.print("case {d}: {s}\n", .{ i, r.result.text });
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings("accepted", r.result.text);
+    }
+}
+
 test "codemode: failed calls include the note for an ignored field" {
     var r: Run = .init();
     defer r.deinit();
@@ -834,6 +885,7 @@ fn refuse_writes(
     _: *anyopaque,
     arena: std.mem.Allocator,
     calls: []const prerun_module.LiteralCall,
+    _: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
         if (std.mem.eql(u8, call.name, "write")) return arena.print(
@@ -849,6 +901,7 @@ fn gate_bash(
     _: std.mem.Allocator,
     name: []const u8,
     _: []const u8,
+    _: u32,
 ) std.mem.Allocator.Error![]const u8 {
     return if (std.mem.eql(u8, name, "bash")) "refused by rule \"deny exec *\"" else "";
 }
@@ -874,6 +927,7 @@ fn refuse_tools(
     _: *anyopaque,
     arena: std.mem.Allocator,
     calls: []const prerun_module.LiteralCall,
+    _: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
         if (call.native) return arena.print("{s} its tools.{s}{{...}} call.", .{
@@ -910,6 +964,7 @@ test "codemode: a refused nested test runner never reaches its handler" {
             _: std.mem.Allocator,
             name: []const u8,
             _: []const u8,
+            _: u32,
         ) std.mem.Allocator.Error![]const u8 {
             return if (std.mem.eql(u8, name, "test_run")) "Blocked by the test probe." else "";
         }
@@ -1137,6 +1192,34 @@ test "codemode parallel: refuse a bad list, a duplicate and a handle taken by an
     try testing.expectEqualStrings("read {\"path\":\"one\"}", r.fake.calls.items[0]);
     try testing.expectEqualStrings("read {\"path\":\"two\"}", r.fake.calls.items[1]);
     try testing.expectEqual(2, r.result.nested[1].number);
+}
+
+test "codemode parallel: a failed start has one result and no event after its handle is taken" {
+    var r: Run = .init();
+    defer r.deinit();
+    // The tool disappears between the catalog listing and dispatch.
+    r.fake.tools = &.{.{ .name = "gone", .description = "", .schema_json = "{}", .effect = .read }};
+    var observed: Observed = .{};
+    defer observed.lines.deinit(testing.allocator);
+    var options = r.opts();
+    options.observer = observed.observer();
+    try r.go(
+        \\local begin = rawget(_G, "async")
+        \\local h = begin.gone{expect="fail"}
+        \\local function take() return h end
+        \\local result = parallel{take}
+        \\assert(result[1] == "no tool named gone")
+        \\local ok, err = pcall(parallel, {take})
+        \\assert(not ok and err == "parallel callback must return a distinct live tool handle")
+        \\return result[1]
+    , options);
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("no tool named gone", r.result.text);
+    try testing.expectEqual(0, r.fake.pending.items.len);
+    try testing.expectEqual(1, r.result.nested.len);
+    const events = "start 1 gone {}\nend 1 no tool named gone [] failed\n";
+    try testing.expectEqualStrings(events, observed.lines.items);
 }
 
 test "codemode parallel: a failed read raises at the join and skips a later effect" {
@@ -1931,15 +2014,124 @@ test "codemode stream on: a policy layer set mid-stream holds the next statement
         &r.stop,
     );
     try testing.expect(result.is_error);
-    try testing.expect(
-        std.mem.startsWith(
-            u8,
-            result.text,
-            "[refused: the held statements did not run]\n" ++ prerun_module.REFUSED,
-        ),
-    );
+    // The first write ran before the layer: the text does not say that no call ran.
+    const want = "[string \"codemode\"]:3: the streamed run stopped: " ++
+        codemode.PRERUN_REFUSED_LAYERED ++ "its tools.write{...} call.; lines 1-1 ran";
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(std.mem.startsWith(u8, result.text, "[script error]\n" ++ want));
+    try testing.expect(std.mem.find(u8, result.text, "no call ran") == null);
     try testing.expectEqual(@as(usize, 1), r.fake.calls.items.len);
     try testing.expectEqualStrings(WRITE_CALL, r.fake.calls.items[0]);
+}
+
+fn refuse_deny(
+    _: *anyopaque,
+    arena: std.mem.Allocator,
+    calls: []const prerun_module.LiteralCall,
+    _: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    for (calls) |call| {
+        if (std.mem.find(u8, call.args, "DENY") != null) return arena.print(
+            "{s} its tools.{s}{{...}} call. refused by the test policy",
+            .{ prerun_module.REFUSED, call.name },
+        );
+    }
+    return "";
+}
+
+fn always_layered(_: *anyopaque) bool {
+    return true;
+}
+
+/// Streams `args` in pieces and runs the call; `layered` sets a policy layer with the
+/// `refuse_deny` pre-run check. With `pause` > 0 the stream waits there for the first call.
+fn prerun_stream(
+    r: *Run,
+    args: []const u8,
+    layered: bool,
+    pause: usize,
+    stored: []const u8,
+) !agent_tools.Result {
+    var context: u8 = 0;
+    var tool: AgentTool = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = r.fake.catalog(),
+        .prerun = if (layered) .{ .context = &context, .check = refuse_deny } else null,
+        .probe = if (layered) .{ .context = &context, .layered = always_layered } else null,
+    };
+    defer tool.deinit();
+    const tools = tool.tools();
+    if (pause > 0) {
+        stream_in_pieces(tools, "p1", args[0..pause]);
+        r.fake.started.waitUncancelable(testing.io);
+        stream_in_pieces(tools, "p1", args[pause..]);
+    } else {
+        stream_in_pieces(tools, "p1", args);
+    }
+    const result = tools.run(
+        r.arena.allocator(),
+        .{ .id = "p1", .name = "codemode", .args_json = args },
+        &r.stop,
+    );
+    const readback = tools.run(r.arena.allocator(), .{
+        .id = "readback",
+        .name = "codemode",
+        .args_json = "{\"code\":\"return tostring(load('k'))\"}",
+    }, &r.stop);
+    try testing.expect(!readback.is_error);
+    try testing.expectEqualStrings(stored, readback.text);
+    return result;
+}
+
+const PRERUN_HEAD = "local a = tools.read{path='first'}\\nstore('k', 1)\\n" ++ WRITE_LINE ++
+    "local b = tools.read{path='second'}\\ntools.bash{command='";
+
+test "codemode stream on: a policy layer runs reads early and checks the whole source at its end" {
+    var refused: Run = .init();
+    defer refused.deinit();
+    const args = "{\"code\":\"" ++ PRERUN_HEAD ++ "DENY'}\"}";
+    const pause = std.mem.find(u8, args, "local b ").? + 8;
+    const late = try prerun_stream(&refused, args, true, pause, "nil");
+    try testing.expect(late.is_error);
+    // Only the early read ran: the store, the write, the later read and the bash were held.
+    try testing.expectEqual(@as(usize, 1), refused.fake.calls.items.len);
+    try testing.expectEqualStrings("read {\"path\":\"first\"}", refused.fake.calls.items[0]);
+    const want = "[string \"codemode\"]:5: the streamed run stopped: " ++
+        "Refused at the end of the streamed arguments: the earlier read-only calls ran, " ++
+        "no effect ran: its tools.bash{...} call. refused by the test policy; lines 1-1 ran";
+    try testing.expect(std.mem.find(u8, late.text, want) != null);
+    try testing.expect(std.mem.find(u8, late.text, "no call ran") == null);
+
+    // No statement ran before the end: the whole run is refused before any effect.
+    var none: Run = .init();
+    defer none.deinit();
+    const none_args = "{\"code\":\"store('k', 1)\\n" ++ WRITE_LINE ++
+        "tools.bash{command='DENY'}\"}";
+    const early = try prerun_stream(&none, none_args, true, 0, "nil");
+    try testing.expect(early.is_error);
+    try testing.expectEqual(@as(usize, 0), none.fake.calls.items.len);
+    try testing.expectEqualStrings(
+        "Refused before the script ran (no call ran): its tools.bash{...} call. " ++
+            "refused by the test policy",
+        early.text,
+    );
+
+    // A source the check passes: the same run as with no layer.
+    const allowed = "{\"code\":\"" ++ PRERUN_HEAD ++ "ok'}\"}";
+    var checked: Run = .init();
+    defer checked.deinit();
+    const checked_result = try prerun_stream(&checked, allowed, true, 0, "1");
+    var plain: Run = .init();
+    defer plain.deinit();
+    const plain_result = try prerun_stream(&plain, allowed, false, 0, "1");
+    try testing.expectEqual(@as(usize, 4), plain.fake.calls.items.len);
+    try testing.expectEqual(plain.fake.calls.items.len, checked.fake.calls.items.len);
+    for (plain.fake.calls.items, checked.fake.calls.items) |want_call, got_call| {
+        try testing.expectEqualStrings(want_call, got_call);
+    }
+    try testing.expectEqual(plain_result.is_error, checked_result.is_error);
+    try testing.expectEqualStrings(plain_result.text, checked_result.text);
 }
 
 test "codemode stream on: a local function before a syntax error ran no code" {
@@ -2489,6 +2681,7 @@ test "codemode: a stop during the gate's approval wait leaves the call unfinishe
             _: std.mem.Allocator,
             _: []const u8,
             _: []const u8,
+            _: u32,
         ) std.mem.Allocator.Error![]const u8 {
             const stopper: *@This() = @ptrCast(@alignCast(context));
             stopper.stop.store(true, .release);
@@ -2532,6 +2725,7 @@ test "codemode notes: a script that rewrote 2 existing files whole gets no note"
 const Disk = struct {
     gpa: std.mem.Allocator,
     files: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    snapshot_reads: u32 = 0,
     pending: std.ArrayList(Result) = .empty,
 
     const TOOLS = [_]Tool{
@@ -2666,6 +2860,7 @@ const Disk = struct {
         path: []const u8,
     ) std.mem.Allocator.Error!Trace.Snapshot {
         const disk: *Disk = @ptrCast(@alignCast(context));
+        disk.snapshot_reads += 1;
         const content = disk.files.get(path) orelse return .absent;
         return .{ .content = try arena.dupe(u8, content) };
     }
@@ -2700,6 +2895,62 @@ const Disk = struct {
         );
     }
 };
+
+test "codemode: a denied write takes active snapshots before the gate but never dispatches" {
+    const Audit = struct {
+        disk: *Disk,
+        reads: ?u32 = null,
+        has_snapshot: bool = false,
+
+        fn check(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            args: []const u8,
+            _: u32,
+        ) std.mem.Allocator.Error![]const u8 {
+            const audit: *@This() = @ptrCast(@alignCast(context));
+            audit.reads = audit.disk.snapshot_reads;
+            audit.has_snapshot = std.mem.find(u8, args, "prior snapshot bytes") != null;
+            return "write refused";
+        }
+    };
+    const Case = struct { pieces: @import("../harness/outcome_pieces.zig").Pieces, reads: u32 };
+    for ([_]Case{
+        .{ .pieces = .empty, .reads = 0 },
+        .{ .pieces = .initOne(.trace), .reads = 1 },
+        .{ .pieces = .initOne(.revert), .reads = 1 },
+        .{ .pieces = .initMany(&.{ .trace, .revert }), .reads = 2 },
+    }) |case| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        var disk: Disk = .{ .gpa = testing.allocator };
+        defer disk.deinit();
+        const prior = "prior snapshot bytes";
+        try disk.put("target", prior);
+        var audit: Audit = .{ .disk = &disk };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const result = try codemode.run(
+            testing.allocator,
+            memory.allocator(),
+            disk.catalog(),
+            "tools.write{path='target', content='next'}",
+            .{
+                .stop = &stop,
+                .files = disk.workspace(),
+                .gate = .{ .context = &audit, .check = Audit.check },
+                .outcome = case.pieces,
+            },
+        );
+        try testing.expect(result.failed);
+        try expect_has(result.text, "write refused");
+        try testing.expectEqual(case.reads, audit.reads.?);
+        try testing.expectEqual(0, disk.pending.items.len);
+        try testing.expectEqualStrings(prior, disk.files.get("target").?);
+        try testing.expect(std.mem.find(u8, result.text, prior) == null);
+        try testing.expect(!audit.has_snapshot);
+    }
+}
 
 fn expect_has(text: []const u8, part: []const u8) !void {
     if (std.mem.find(u8, text, part) == null) {
@@ -2739,6 +2990,15 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
     try expect_has(off.text, "nil");
     try testing.expect(std.mem.find(u8, off.text, "trace[") == null);
     try testing.expect(std.mem.find(u8, off.text, "net: ") == null);
+    const try_revert = "local ok, why = pcall(function() revert{} end); return why";
+    const missing = try codemode.run(testing.allocator, arena, disk.catalog(), try_revert, .{
+        .stop = &stop,
+        .outcome = .empty,
+    });
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1: attempt to call a nil value (global 'revert')",
+        missing.text,
+    );
 }
 
 test "codemode trace: a helper's failed call is a failure of its row; the script's expect marks only its own calls" {

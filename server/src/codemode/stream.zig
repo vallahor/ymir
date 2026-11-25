@@ -13,8 +13,9 @@
 //!
 //! In `on` mode with no policy layer, each complete top-level statement runs at once, effects
 //! included, on a run thread (codemode.zig `stream_run`); the end of the call takes that run's
-//! result and runs nothing twice. A policy layer, set at the start or later, holds the
-//! statements not run yet until the end of the arguments, with their reads started early.
+//! result and runs nothing twice. A policy layer, set at the start or later, lets only the
+//! statements whose calls read run early: the first one with an effect waits for the end of
+//! the arguments and the one pre-run check, with the statements after it.
 //!
 //! One codemode call while its arguments stream: the decoded script and the reads it started.
 
@@ -79,8 +80,12 @@ run_failed: bool = false,
 /// Only the run thread checks policy or changes this flag.
 approval_denied: bool = false,
 /// The calls of the run as its observer saw them, in `run_memory`: the call's items at its
-/// end. Only the run thread writes them; the run's call limit bounds their count.
+/// end. Only the run thread writes them, under `mutex`; the run's call limit bounds their
+/// count.
 recorded: std.ArrayList(Recorded) = .empty,
+/// Set once the outer call shows while the run runs (`show_live`): each call start and end
+/// goes to it as it comes, under `mutex`. Null: the calls go at the call's end.
+live: ?catalog_module.Observer = null,
 /// The output bytes `recorded` keeps, at most RECORDED_BYTES_MAX.
 recorded_bytes: u32 = 0,
 
@@ -147,6 +152,7 @@ pub const Config = struct {
     files: ?trace_module.Files = null,
     /// The project folder of the hint lines (codemode Options.root).
     root: []const u8 = "",
+    env: ?std.process.Environ.Map = null,
     /// codemode Options.notes.
     notes: bool = true,
     /// codemode Options.outcome_changed.
@@ -341,6 +347,9 @@ pub const Recorded = struct {
     text: []const u8 = "",
     details_json: []const u8 = "",
     failed: bool = false,
+    /// The live observer got the start or the end already: the call's end does not repeat it.
+    shown_start: bool = false,
+    shown_end: bool = false,
 };
 
 pub fn create(
@@ -489,6 +498,7 @@ fn check_gate(
     arena: Allocator,
     name: []const u8,
     args_json: []const u8,
+    number: u32,
 ) Allocator.Error![]const u8 {
     const stream: *Stream = @ptrCast(@alignCast(context));
     const call: seam.ToolCall = .{
@@ -496,6 +506,7 @@ fn check_gate(
         .name = name,
         .args = args_json,
         .stop = &stream.stop,
+        .number = number,
     };
     if (stream.config.gate.allows_early(call)) return "";
     // A check that can ask must not block or publish an approval during the answer.
@@ -535,7 +546,7 @@ fn approval_wait(
 
 fn run_main(stream: *Stream) void {
     const source: Lexer.Source = .{ .context = stream, .more = more, .ended = source_ended };
-    const hold: codemode.Hold = .{ .context = stream, .check = held, .reads = held_reads };
+    const hold: codemode.Hold = .{ .context = stream, .check = held };
     const observer: catalog_module.Observer = .{
         .context = stream,
         .started = record_started,
@@ -553,6 +564,7 @@ fn run_main(stream: *Stream) void {
         .log_dir = stream.config.log_dir,
         .files = stream.config.files,
         .root = stream.config.root,
+        .env = stream.config.env,
         .notes = stream.config.notes,
         .outcome_changed = stream.config.outcome_changed,
         .session_store = stream.config.session_store,
@@ -579,6 +591,40 @@ fn run_main(stream: *Stream) void {
     stream.changed.broadcast(io);
 }
 
+/// True while the run's thread has not ended its script.
+pub fn running(stream: *Stream) bool {
+    if (stream.thread == null) return false;
+    stream.mutex.lockUncancelable(stream.io);
+    defer stream.mutex.unlock(stream.io);
+    return !stream.finished;
+}
+
+/// The outer call shows while the run runs: the calls so far go to `observer` now, the later
+/// ones as they come, until the join. Null: no more live calls.
+pub fn show_live(stream: *Stream, observer: ?catalog_module.Observer) void {
+    stream.mutex.lockUncancelable(stream.io);
+    defer stream.mutex.unlock(stream.io);
+    stream.live = observer;
+    const live = observer orelse return;
+    for (stream.recorded.items) |*record| {
+        if (!record.shown_start) {
+            live.started(live.context, record.number, record.name, record.args_json);
+            record.shown_start = true;
+        }
+        if (record.ended and !record.shown_end) {
+            live.ended(
+                live.context,
+                record.number,
+                record.name,
+                record.text,
+                record.details_json,
+                record.failed,
+            );
+            record.shown_end = true;
+        }
+    }
+}
+
 /// The calls of the `on` run, in run order, after `finish`; they live until `destroy`.
 pub fn recorded_calls(stream: *const Stream) []const Recorded {
     assert(stream.thread == null);
@@ -594,9 +640,14 @@ fn record_started(
 ) void {
     const stream: *Stream = @ptrCast(@alignCast(context));
     const arena = stream.run_memory.allocator();
-    stream.add_record(arena, number, name, args_json) catch |e| switch (e) {
-        error.OutOfMemory => return,
+    stream.mutex.lockUncancelable(stream.io);
+    defer stream.mutex.unlock(stream.io);
+    const added = if (stream.add_record(arena, number, name, args_json)) true else |e| switch (e) {
+        error.OutOfMemory => false,
     };
+    const live = stream.live orelse return;
+    live.started(live.context, number, name, args_json);
+    if (added) stream.recorded.items[stream.recorded.items.len - 1].shown_start = true;
 }
 
 fn add_record(
@@ -620,15 +671,23 @@ fn add_record(
 fn record_ended(
     context: *anyopaque,
     number: u32,
-    _: []const u8,
+    name: []const u8,
     text: []const u8,
     details_json: []const u8,
     failed: bool,
 ) void {
     const stream: *Stream = @ptrCast(@alignCast(context));
+    stream.mutex.lockUncancelable(stream.io);
+    defer stream.mutex.unlock(stream.io);
     const records = stream.recorded.items;
-    if (records.len == 0) return;
-    const record = &records[records.len - 1];
+    const last: ?*Recorded = if (records.len > 0) &records[records.len - 1] else null;
+    if (stream.live) |live| {
+        live.ended(live.context, number, name, text, details_json, failed);
+        if (last) |record| {
+            if (record.number == number) record.shown_end = true;
+        }
+    }
+    const record = last orelse return;
     if (record.number != number or record.ended) return;
     record.ended = true;
     record.failed = failed;
@@ -677,10 +736,12 @@ fn held(context: *anyopaque) bool {
     return probe.layered(probe.context);
 }
 
-/// Called by the run thread after `ended`: the feeding thread adds no more reads.
-fn held_reads(context: *anyopaque) []codemode.Prefetched {
-    const stream: *Stream = @ptrCast(@alignCast(context));
-    return stream.prefetched.items;
+/// `on` mode, after `finish`: the pre-run refusal of the streamed run when `code` is its
+/// script, for codemode's `Options.prerun_known`; null: none.
+pub fn prerun_refused(stream: *const Stream, code: []const u8) ?[]const u8 {
+    if (stream.config.mode != .on or !stream.matches(code)) return null;
+    const text = stream.run.prerun_refused;
+    return if (text.len > 0) text else null;
 }
 
 /// The started reads, for codemode's `Options.prefetched`.
@@ -736,8 +797,6 @@ fn feed_run(stream: *Stream, delta: []const u8) Allocator.Error!void {
     }
     // Only this thread writes `code`, in the capacity reserved at the start: it never moves.
     stream.code.appendSliceAssumeCapacity(stream.pending.items);
-    // Under a policy layer the statements wait for the end; their reads start early.
-    if (held(stream)) try stream.prefetch();
     const line_end = if (std.mem.findScalarLast(u8, stream.code.items, '\n')) |i| i + 1 else 0;
     // A resume call waits for its whole arguments: none of it runs here (the call runs
     // whole at its end).

@@ -208,8 +208,9 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
-    // The project's missing grammars show a notice; the prompt keeps the keys.
-    try testing.expect(app.grammars.notice());
+    // Every known grammar is built in, so the project shows no grammar notice; the prompt keeps
+    // the keys.
+    try testing.expect(!app.grammars.notice());
     try testing.expect(app.current() != null);
     try testing.expectEqualStrings("", app.composer.text());
     try t.write_text("next");
