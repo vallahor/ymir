@@ -28,7 +28,7 @@ const USAGE = "usage: ymir-server plugin-check DIR [--config JSON] [--call OPERA
 
 const Flag = enum { @"--config", @"--call", @"--input", @"--repeat" };
 
-pub fn parse(args: []const []const u8, err: *Writer) !?Options {
+pub fn parse(args: []const []const u8, err: *Writer) Writer.Error!?Options {
     if (args.len == 0) {
         try err.writeAll(USAGE);
         return null;

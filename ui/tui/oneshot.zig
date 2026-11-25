@@ -213,15 +213,21 @@ pub fn describe(err: ParseError) []const u8 {
 
 /// `ymir-tui -p ...` (`args` without the program name): the exit code. It connects to the host
 /// of the state folder, or starts one that serves the working folder.
-pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
+pub fn main_run(init: std.process.Init, args: []const []const u8) MainError!u8 {
     return main_run_granted(init, args, null);
 }
+
+/// What a one-shot run fails with past its exit codes: the output, the wire, the JSON of a
+/// reply, and a worker list over its limit.
+pub const MainError = Writer.Error || ymir_client.client.Error ||
+    std.json.ParseError(std.json.Scanner) ||
+    error{TooManyWorkers};
 
 pub fn main_run_granted(
     init: std.process.Init,
     args: []const []const u8,
     granted: ?[]const u8,
-) !u8 {
+) MainError!u8 {
     const io = init.io;
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);

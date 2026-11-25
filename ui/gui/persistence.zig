@@ -15,7 +15,13 @@ const Allocator = std.mem.Allocator;
 const OpenError = storage.OpenError || storage.Error || paths.Error || Io.RandomSecureError ||
     Dir.CreateDirError || Dir.RealPathError;
 
-pub fn state_root(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
+pub const StateRootError = paths.Error || Dir.RealPathFileAllocError;
+
+pub fn state_root(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+) StateRootError![]const u8 {
     const override = paths.state_override(null, env);
     const folders: paths.Folders = if (override == null)
         try paths.native_folders(arena, env)
