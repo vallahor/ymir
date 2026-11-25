@@ -4313,7 +4313,8 @@ test "runner process: a turn that the wait tool ended writes a wait end line" {
         try worker_turn(gpa, &runner, &loop, "yw_1", "go", null, &coordination, &out.writer),
     );
     const end = "{\"type\":\"end\",\"status\":\"wait\",\"text\":\"fake " ++
-        "reply: go\",\"wait\":{\"kind\":\"message\",\"arg\":\"yw_2\",\"until_ms\":1767323130000}," ++
+        "reply: go\",\"wait\":{\"kind\":\"message\",\"arg\":\"yw_2\"," ++
+        "\"until_ms\":1767323130000}," ++
         "\"usage\":" ++
         "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
     try std.testing.expectEqualStrings(end, out.written());
@@ -8047,11 +8048,20 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
         \\  [>] 1 build · 0/1 criteria passed
         \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open, 0/2 done)
         \\  [>] 1 build · 0/1 criteria passed
-        \\  [ ] 2 test · 0/2 criteria passed|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve P1.1 review saved as yw_1 (own review): no reviewer run (of=) recorded it.
-        \\Approve records the verdict; it does not close the step: its owner closes it with close{step=1}.|close: step 2 is your own work; its owner closes it. End your work with done{status="pass", summary="...", checks={{cmd="...", exit=0}}}.|close: step 1 has 1 open criteria; give one check per criterion, checks={{n=1, pass=true, note="..."}} (n: the number), or checks="claimed": 1 "it builds";|false 2 "" P1 step 1 "build": done; next: step 2 "test" is active|ended,next_owner,next_step,plan,text
-    ++ comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4,plan,failed" ++
-        ",-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n  8,close,ok,-"), output
-        .text);
+    ++ "\n  [ ] 2 test · 0/2 criteria passed|start: name is required without step=. Think " ++
+        "of a short name (2-5 words) that describes the task: start{task=\"...\", name=\"fix " ++
+        "login timeout\", scout_skip=\"...\"}|plan: a step closes with close{step=1, " ++
+        "checks={{n=1, pass=true}}}, not state=\"done\".|approve P1.1 review saved as yw_1 " ++
+        "(own review): no reviewer run (of=) recorded it.\nApprove records the verdict; it " ++
+        "does not close the step: its owner closes it with close{step=1}.|close: step 2 is " ++
+        "your own work; its owner closes it. End your work with done{status=\"pass\", " ++
+        "summary=\"...\", checks={{cmd=\"...\", exit=0}}}.|close: step 1 has 1 open " ++
+        "criteria; give one check per criterion, checks={{n=1, pass=true, note=\"...\"}} (n: " ++
+        "the number), or checks=\"claimed\": 1 \"it builds\";|false 2 \"\" P1 step 1 " ++
+        "\"build\": done; next: step 2 \"test\" is active|ended,next_owner,next_step,plan,text" ++
+        comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4," ++
+            "plan,failed,-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n" ++
+            "  8,close,ok,-"), output.text);
 
     var reviewer: CoordinationRig = undefined;
     try reviewer.init(.{ .id = "yw_r", .agent = .reviewer });
