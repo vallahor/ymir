@@ -294,7 +294,7 @@ fn listing(path: []const u8, arena: std.mem.Allocator) ![]const u8 {
     return out.written();
 }
 
-test "GUI state: the print read creates or changes no SQLite side file; a busy journal gives the default; a damaged store is a user error" {
+test "GUI state: the print read changes no file, reads a busy journal's commit, refuses damage" {
     var memory = std.heap.ArenaAllocator.init(gpa);
     defer memory.deinit();
     const arena = memory.allocator();
@@ -317,11 +317,32 @@ test "GUI state: the print read creates or changes no SQLite side file; a busy j
     try open.save(io, gpa, &state);
     state.settings.start_at = .git_root;
     try open.save(io, gpa, &state);
-    const busy = try listing(f.root, arena);
-    const preference = try storage.start_at(arena, io, &f.env);
-    try testing.expectEqualStrings(busy, try listing(f.root, arena));
-    try testing.expectEqual(.launch, preference);
+    // The committed value, not the default.
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+    // Within one process SQLite shares one WAL index per file, so the files of a writer in
+    // another process are copies here: the database, its WAL and its WAL index.
+    const files = [_][]const u8{ "ymir.db", "ymir.db-wal", "ymir.db-shm" };
+    for ([_][]const u8{ "live", "no_index" }, [_]usize{ 3, 2 }) |folder, count| {
+        try f.tmp.dir.createDirPath(io, folder);
+        for (files[0..count]) |name| {
+            const bytes = try f.tmp.dir.readFileAlloc(io, name, arena, .unlimited);
+            const target = try std.fs.path.join(arena, &.{ folder, name });
+            try f.tmp.dir.writeFile(io, .{ .sub_path = target, .data = bytes });
+        }
+    }
     open.close(io);
+    const live = try std.fs.path.join(arena, &.{ f.root, "live" });
+    try f.env.put("YMIR_STATE_DIR", live);
+    const busy = try listing(live, arena);
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+    try testing.expectEqualStrings(busy, try listing(live, arena));
+    // A journal with no WAL index gives no consistent value, and no file is made.
+    const no_index = try std.fs.path.join(arena, &.{ f.root, "no_index" });
+    try f.env.put("YMIR_STATE_DIR", no_index);
+    const copied = try listing(no_index, arena);
+    try testing.expectError(error.PreferenceUnavailable, storage.start_at(arena, io, &f.env));
+    try testing.expectEqualStrings(copied, try listing(no_index, arena));
+    try f.env.put("YMIR_STATE_DIR", f.root);
 
     try f.tmp.dir.deleteFile(io, "ymir.db");
     try f.tmp.dir.writeFile(io, .{ .sub_path = "ymir.db", .data = "not a database" });

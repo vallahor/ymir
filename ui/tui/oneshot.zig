@@ -304,6 +304,11 @@ pub fn main_run_granted(
                     "the GUI state (ymir.db or state.json in the state folder) cannot be read\n",
                     .{},
                 ),
+                error.PreferenceUnavailable => unavailable: {
+                    try err_out.writeAll("ymir: the GUI start folder preference cannot be " ++
+                        "read while the GUI writes it; the run starts in the launch folder\n");
+                    break :unavailable .launch;
+                },
             };
         break :blk switch (preference) {
             .launch => dir,

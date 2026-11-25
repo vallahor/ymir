@@ -267,6 +267,25 @@ pub const Db = struct {
         arena: std.mem.Allocator,
         path: [:0]const u8,
     ) (Error || error{OutOfMemory})!Db {
+        return open_uri(arena, path, "?immutable=1");
+    }
+
+    /// A read-only view of the committed data of a database in WAL mode while its writer
+    /// runs: the WAL index is read from a read-only `-shm` and rebuilt in memory, so no file
+    /// is made or changed. A missing `-shm` or a hot rollback journal is an error.
+    pub fn open_committed(
+        arena: std.mem.Allocator,
+        path: [:0]const u8,
+    ) (Error || error{OutOfMemory})!Db {
+        return open_uri(arena, path, "?mode=ro&readonly_shm=1");
+    }
+
+    /// `path` as a URI filename with `query`: the path is a filename, never URI options.
+    fn open_uri(
+        arena: std.mem.Allocator,
+        path: [:0]const u8,
+        query: []const u8,
+    ) (Error || error{OutOfMemory})!Db {
         var uri: std.ArrayList(u8) = .empty;
         defer uri.deinit(arena);
         try uri.appendSlice(arena, "file:");
@@ -276,7 +295,7 @@ pub const Db = struct {
             '#' => try uri.appendSlice(arena, "%23"),
             else => try uri.append(arena, byte),
         };
-        try uri.appendSlice(arena, "?immutable=1");
+        try uri.appendSlice(arena, query);
         try uri.append(arena, 0);
         return open_flags(
             uri.items[0 .. uri.items.len - 1 :0],

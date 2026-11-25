@@ -113,13 +113,16 @@ pub const Store = struct {
 pub const StartAtError = error{
     /// The GUI state exists and is damaged or cannot be read.
     StateUnreadable,
+    /// The GUI writes its state now and no consistent committed value could be read.
+    PreferenceUnavailable,
     OutOfMemory,
 };
 
-/// One-shot clients read the preference, but never create GUI storage, migrate a seed or
-/// create or change a SQLite side file. The database is read through an immutable view, and
-/// only when no journal holds data: while one does (the GUI runs), the preference is the
-/// default.
+/// One-shot clients read the committed preference, but never create GUI storage, migrate a
+/// seed or create or change a SQLite side file. With no journal data the database is read
+/// through an immutable view; while a journal holds data (the GUI runs), through a read-only
+/// view of the committed WAL. A read that gets no consistent value is
+/// `error.PreferenceUnavailable`, never a silent default.
 pub fn start_at(
     arena: Allocator,
     io: Io,
@@ -135,26 +138,27 @@ pub fn start_at(
     };
     defer dir.close(io);
     if (dir.statFile(io, "ymir.db", .{ .follow_symlinks = false })) |_| {
-        if (!journals_empty(dir, io)) return .launch;
-        // The immutable view refuses a link in any component (macOS /var, /tmp), so it
-        // opens through the real path of the folder already open.
+        const busy = !journals_empty(dir, io);
+        // The URI views refuse a link in any component (macOS /var, /tmp), so they open
+        // through the real path of the folder already open.
         const real = dir.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.StateUnreadable,
         };
         const db_path = try std.fs.path.join(arena, &.{ real, "ymir.db" });
-        var db = state_db.Db.open_checkpoint(
-            arena,
-            try arena.dupeSentinel(u8, db_path, 0),
-        ) catch |err|
-            switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.StateUnreadable,
-            };
+        const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
+        const opened = if (busy)
+            state_db.Db.open_committed(arena, db_path_z)
+        else
+            state_db.Db.open_checkpoint(arena, db_path_z);
+        var db = opened catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return if (busy) error.PreferenceUnavailable else error.StateUnreadable,
+        };
         defer db.close();
         const state = database_state(db, arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return error.StateUnreadable,
+            else => return if (busy) error.PreferenceUnavailable else error.StateUnreadable,
         };
         if (state) |found| return found.settings.start_at;
     } else |err| switch (err) {
