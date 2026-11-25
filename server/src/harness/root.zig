@@ -21,6 +21,7 @@ test {
     _ = model_text;
     _ = files;
     _ = read_defs;
+    _ = @import("defs_cache.zig");
     _ = outcome;
     _ = outcome_pieces;
     _ = cap;

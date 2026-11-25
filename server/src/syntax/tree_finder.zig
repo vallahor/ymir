@@ -25,6 +25,9 @@ const Ref = finder_module.Ref;
 const RefKind = finder_module.RefKind;
 const Finder = finder_module;
 const Grammar = grammars.Grammar;
+const DefsCache = @import("../harness/defs_cache.zig");
+var definitions_cache: DefsCache = .{};
+var next_query_generation: std.atomic.Value(u64) = .init(1 << 32);
 
 io: Io,
 line: line_finder.LineFinder = .{},
@@ -65,6 +68,7 @@ pub const NAMES_MAX: u32 = 64;
 /// One grammar's outline query, compiled once and then shared by every thread: a query is read
 /// only after its compile. `query` null: the compile failed, and it is not tried again.
 const Compiled = struct {
+    generation: u64,
     language: *const ts.Language,
     outline: []const u8,
     query: ?*ts.Query,
@@ -122,6 +126,7 @@ fn outline_query(tree_finder: *TreeFinder, grammar: Grammar) ?*const Compiled {
     if (tree_finder.compiled_count == QUERIES_MAX) return null;
     const compiled = &tree_finder.compiled[tree_finder.compiled_count];
     compiled.* = .{
+        .generation = query_generation(grammar),
         .language = grammar.language,
         .outline = grammar.outline,
         .query = null,
@@ -325,6 +330,41 @@ pub fn grammar_of(tree_finder: *TreeFinder, path: []const u8) ?Grammar {
             download,
         ) else null,
     };
+}
+
+/// Built-in parser/query pairs are immutable and share a generation across finders.
+/// A loaded or overridden pair gets a new generation on each compile; its address
+/// need not stay unique after the finder is destroyed.
+fn query_generation(grammar: Grammar) u64 {
+    if (std.meta.stringToEnum(grammars.Builtin, grammar.name)) |builtin| {
+        const fixed = grammars.builtin_grammar(builtin);
+        if (fixed.language == grammar.language and std.mem.eql(u8, fixed.outline, grammar.outline))
+            return @backingInt(builtin);
+    }
+    return next_query_generation.fetchAdd(1, .monotonic);
+}
+
+/// A cache hit owns no grammar or parser, and no slice into the caller's arena.
+/// A different finder or a failed parse takes its normal path without admission.
+pub fn cached_defs(
+    source: Finder,
+    arena: Allocator,
+    path: []const u8,
+    data: []const u8,
+    stamp: ?DefsCache.Stamp,
+) Allocator.Error!?[]const Def {
+    const identity = stamp orelse return source.defs(arena, path, data);
+    if (source.vtable != &VTABLE or data.len > SOURCE_BYTES_MAX) return source.defs(arena, path, data);
+    const owner: *TreeFinder = @ptrCast(@alignCast(source.context));
+    const grammar = owner.grammar_of(path) orelse return owner.line.finder().defs(arena, path, data);
+    const query = owner.outline_query(grammar) orelse return owner.line.finder().defs(arena, path, data);
+    const key = DefsCache.key_of(identity, data, query.generation);
+    if (key) |k| {
+        if (try definitions_cache.get(owner.io, arena, path, k)) |hit| return hit;
+    }
+    const found = try owner.grammar_defs(arena, grammar, data) orelse return owner.line.finder().defs(arena, path, data);
+    if (key) |k| try definitions_cache.put(owner.io, std.heap.smp_allocator, path, k, found);
+    return found;
 }
 
 fn defs_entry(

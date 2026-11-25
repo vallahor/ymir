@@ -2397,7 +2397,18 @@ pub fn file_defs(
     full: []const u8,
     data: []const u8,
 ) Allocator.Error!?FileDefs {
-    const defs = (try finder.defs(scratch, full, data)) orelse return null;
+    return file_defs_stamped(scratch, finder, full, data, null);
+}
+
+/// Without a stamp from the admitted file handle, parse without caching.
+pub fn file_defs_stamped(
+    scratch: Allocator,
+    finder: Finder,
+    full: []const u8,
+    data: []const u8,
+    stamp: ?@import("defs_cache.zig").Stamp,
+) Allocator.Error!?FileDefs {
+    const defs = (try TreeFinder.cached_defs(finder, scratch, full, data, stamp)) orelse return null;
     return .{ .entries = try entries_of(
         scratch,
         "",
