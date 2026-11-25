@@ -623,7 +623,7 @@ test "scout query: hidden file roots follow the folder visibility rules" {
     }
 }
 
-test "scout query: explicit file roots apply ignores and missing roots are partial" {
+test "scout query: explicit file roots apply ignores and a missing root fails the call" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
     const files = [_]File{
@@ -634,10 +634,17 @@ test "scout query: explicit file roots apply ignores and missing roots are parti
         \\{"path":"src/omit.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
     , .{});
     try testing.expectEqual(0, ignored.result.packet.queries.items[0].groups.items.len);
-    const missing = try run(state.allocator(), &files,
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    const missing = try fixture.scout.call(state.allocator(),
         \\{"path":"src/gone.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
-    , .{});
-    try testing.expect(missing.result.packet.queries.items[0].partial);
+    , false);
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings(
+        "scout needs an existing non-symlink file or directory",
+        missing.text,
+    );
 }
 
 /// A checkout `wk` whose `.git` file leads to the common folder `common` outside it; the
