@@ -5747,6 +5747,35 @@ fn foreground_status(route: StatusRoute) !void {
     }
     try testing.expect(!runner.busy());
     try testing.expect(std.mem.find(u8, out.written(), "\"output\":\"released") != null);
+    if (route == .direct) {
+        var ends: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        while (lines.next()) |line| {
+            const row = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+            const params = row.object.get("params") orelse continue;
+            const tag = params.object.get("type") orelse continue;
+            if (!std.mem.eql(u8, tag.string, "item.completed")) continue;
+            const item = params.object.get("data").?.object;
+            const data = item.get("data").?.object;
+            const tool = data.get("tool") orelse continue;
+            if (!std.mem.eql(u8, tool.string, "bash")) continue;
+            ends += 1;
+            const result = data.get("result") orelse return error.MissingBashResult;
+            const facts = result.object;
+            try testing.expectEqual(0, facts.get("exit").?.integer);
+            try testing.expectEqual(9, facts.get("bytes").?.integer);
+            try testing.expectEqual(9, facts.get("stdout_bytes").?.integer);
+            try testing.expectEqual(0, facts.get("stderr_bytes").?.integer);
+            try testing.expectEqual(1, facts.get("lines").?.integer);
+            try testing.expect(facts.get("ms").?.integer >= 0);
+            try testing.expect(facts.get("warm").?.bool);
+            try testing.expectEqualStrings(root, facts.get("cwd").?.string);
+            try testing.expectEqual(0, facts.get("files").?.array.items.len);
+            try testing.expectEqual(0, facts.get("errors").?.array.items.len);
+            try testing.expectEqual(10, facts.count());
+        }
+        try testing.expectEqual(1, ends);
+    }
 }
 
 test "image input: the runner sends prompt, steer and queue images and stores their items" {
