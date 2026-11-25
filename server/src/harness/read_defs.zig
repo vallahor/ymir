@@ -4282,3 +4282,30 @@ test "read defs: a kinds body read over the read cap lists the rest with their r
         );
     }
 }
+
+test "read defs: a real miss has no outline state, a missing grammar and a shell outline do" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package a\nknown :: proc() {}\n");
+    try fixture.put("b.kt", "fun known() {}\n");
+    try fixture.put("c.sh", "known() { :; }\n");
+    const miss = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"absent\"}", false);
+    try testing.expect(miss.failed);
+    try testing.expect(std.mem.startsWith(u8, miss.text, "no definition"));
+    // A usable outline's real miss is not a capability failure.
+    try testing.expectEqualStrings("", miss.details_json);
+    const kotlin = try fixture.call(files.read, "{\"path\":\"b.kt\",\"symbol\":\"absent\"}", false);
+    try testing.expect(kotlin.failed);
+    try testing.expect(std.mem.find(u8, kotlin.text, "absence is not established") != null);
+    try testing.expect(
+        std.mem.find(u8, kotlin.details_json, "\"state\":\"missing_install\"") != null,
+    );
+    const shell_args = "{\"path\":\"c.sh\",\"outline\":true,\"json\":true}";
+    const shell = try fixture.call(files.read, shell_args, false);
+    try testing.expect(!shell.failed);
+    try testing.expect(std.mem.startsWith(u8, shell.text, "["));
+    try testing.expect(
+        std.mem.find(u8, shell.details_json, "\"state\":\"no_upstream_outline\"") != null,
+    );
+}
