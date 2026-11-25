@@ -584,6 +584,8 @@ fn hint_search(
         if (field(args, "expand") != null or bool_of(args, "body")) continue;
         const pattern = text_of(args, "pattern");
         if (!literal(pattern)) continue;
+        // A structured result shows items, not the lines in the internal grep report.
+        if (call.structured) continue;
         const hits = hits_of(call.text) orelse continue;
         if (hits.hits > HITS_MAX or (hits.files < 2 and hits.hits < SEARCH_HITS_MIN) or
             query_count == FILES_MAX) continue;
@@ -1563,6 +1565,25 @@ test "guide: Search fires once for a literal grep with hits to read and no read"
             "},{id=\"b\",op=\"body\",from=\"h\"}},view=\"full\"})", text);
     try testing.expectEqualStrings("", try run_batch(&guide, &arena, context, &grep));
     try testing.expectEqual(@as(u8, 1), guide.fired.get(.search));
+}
+
+test "guide: a nested structured grep leaves the phase line in place" {
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const grep: Call = .{
+        .name = "grep",
+        .args = "{\"pattern\":\"func\",\"path\":\"src\"}",
+        .text = "summary: 3 occurrences of func in 2 files\n",
+        .structured = true,
+    };
+    const script: Call = .{ .name = "codemode", .args = "{}", .nested = &.{grep} };
+    const line = try guide.turn(arena.allocator(), .{ .io = testing.io }, &.{script}, false);
+    try testing.expectEqualStrings(PREFIX ++ "No change yet. Next: the remaining reads in one " ++
+        "call. Edit when you can name the place, the existing code it reuses and the done check; " ++
+        "for a question, answer from what you read.", line);
+    try testing.expectEqual(0, guide.fired.get(.search));
 }
 
 test "guide: Body reads 1 to 3 enclosing definitions by name; more gives none" {
