@@ -842,6 +842,30 @@ test "scout tool: read scope stop hides denied paths and does not offer a rerun"
     try testing.expectEqual(0, fixture.memory.reads);
 }
 
+test "scout tool: a denied ignore file is not read and stops the scan as partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/.ignore", .data = "secret.zig\n" },
+        .{ .path = "src/main.zig", .data = "const word = 1;\n" },
+    });
+    defer fixture.deinit();
+    var denied: Denied = .{ .path = "/checkout/src/.ignore" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const result = try fixture.scout.call(state.allocator(),
+        \\{"path":"src","queries":[{"id":"o","op":"occurrences","pattern":"word"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(
+        u8,
+        result.text,
+        "o (occurrences): ok; partial; 1 hit so far in 1 file\n  Stopped: read scope;",
+    ) != null);
+    // Only main.zig is read: the denied ignore file is not.
+    try testing.expectEqual(1, fixture.memory.reads);
+}
+
 const DISCOVER =
     \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"use"}]}
 ;
@@ -1203,6 +1227,7 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
         .{ .request = "{\"path\":\"src\",\"focus\":\"x\",\"run\":[]}", .text = removed },
     });
 }
+
 
 test "scout tool: expansion checks ownership, roots, target access and version" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
