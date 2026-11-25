@@ -153,7 +153,7 @@ pub const Config = struct {
     /// The project folder of the hint lines (codemode Options.root).
     root: []const u8 = "",
     cap_source: ?codemode.CapSource = null,
-    env: ?*const std.process.Environ.Map = null,
+    env: ?std.process.Environ.Map = null,
     /// codemode Options.notes.
     notes: bool = true,
     /// codemode Options.outcome_changed.

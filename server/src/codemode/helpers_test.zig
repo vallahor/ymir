@@ -3887,9 +3887,10 @@ test "codemode io: a secret path and a write outside the write roots are refused
         .io = testing.io,
         .catalog = fake.catalog(),
         .cap_source = fixture.source(),
-        .env = &env,
+        .env = try codemode.capture_env(arena, &env),
     };
     defer tool.deinit();
+    try env.put("PROJECT_LABEL", "changed after capture");
     const tools = tool.tools();
     for ([_]bool{ false, true }) |streamed| {
         const call = @import("../agent/tools.zig").Call{

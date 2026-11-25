@@ -179,6 +179,26 @@ pub const Explore = struct {
     pieces: explore_module.Pieces = .full,
 };
 
+/// A private, immutable copy in the session arena. Streams never read the process map.
+const ENV_ENTRIES_MAX = 65536;
+const ENV_BYTES_MAX = 16 << 20;
+
+pub fn capture_env(
+    arena: Allocator,
+    source: ?*const std.process.Environ.Map,
+) error{ OutOfMemory, EnvironmentTooLarge }!?std.process.Environ.Map {
+    const map = source orelse return null;
+    if (map.count() > ENV_ENTRIES_MAX) return error.EnvironmentTooLarge;
+    var left: usize = ENV_BYTES_MAX;
+    for (map.keys(), map.values()) |key, data| {
+        if (key.len > left) return error.EnvironmentTooLarge;
+        left -= key.len;
+        if (data.len > left) return error.EnvironmentTooLarge;
+        left -= data.len;
+    }
+    return try map.clone(arena);
+}
+
 pub const Options = struct {
     /// True: the run ends now (a cancel). Each call gets it too.
     stop: *const std.atomic.Value(bool),
@@ -200,7 +220,7 @@ pub const Options = struct {
     /// The session's profile for the checks of io and os; null: the run's folder only.
     cap_source: ?CapSource = null,
     /// The runner process environment, before the shell profile filters it.
-    env: ?*const std.process.Environ.Map = null,
+    env: ?std.process.Environ.Map = null,
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
     /// The bytes of one result the script may take (JOB_BYTES).

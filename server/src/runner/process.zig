@@ -923,7 +923,7 @@ pub fn run(
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
     session_catalog.codemode.cap_source = session_tools.cap_source(gate.secret_offer);
-    session_catalog.codemode.env = init.environ_map;
+    session_catalog.codemode.env = try codemode_run.capture_env(arena, init.environ_map);
     // The items' code takes its colours from the built-in grammars and the store's.
     var highlighter: highlight_module.Highlighter = .init(gpa, io, &session_catalog.store);
     defer highlighter.deinit();
@@ -8616,7 +8616,7 @@ fn run_policy_call(
     });
     defer session_catalog.deinit();
 
-    session_catalog.codemode.env = call.runner_env;
+    session_catalog.codemode.env = try codemode_run.capture_env(arena, call.runner_env);
     if (call.stopped or call.direct) {
         const stop: std.atomic.Value(bool) = .init(call.stopped);
         const result = session_catalog.tools().run(arena, .{
