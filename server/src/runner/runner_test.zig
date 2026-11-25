@@ -1958,6 +1958,111 @@ test "runner: /reload_settings reloads the settings, starts no turn and shows th
     try testing.expectEqualStrings("\"full\"", layer_value(&runner, .project, "mode").?);
 }
 
+/// The runner's side of one reload_settings{} call: the summary the call returns.
+fn reload_tool(runner: *Runner, slot: *ReloadSlot) ![]const u8 {
+    runner.reload_slot = slot;
+    slot.state = .posted;
+    try runner.reload_poll();
+    try testing.expectEqual(@import("reload_slot.zig").State.done, slot.state);
+    return slot.text.items;
+}
+
+const ReloadSlot = @import("reload_slot.zig").Slot;
+
+/// Counts the reload calls; the skills go from 1 to 2.
+const ReloadCounts = struct {
+    skills: u32 = 0,
+    mcp: u32 = 0,
+
+    fn sink(counts: *ReloadCounts) @import("agent.zig").ReloadSink {
+        return .{ .context = counts, .skills_fn = skills_again, .mcp_fn = mcp_again };
+    }
+
+    fn skills_again(
+        context: ?*anyopaque,
+        _: []const u8,
+    ) error{OutOfMemory}!@import("agent.zig").ReloadSink.SkillCounts {
+        const counts: *ReloadCounts = @ptrCast(@alignCast(context.?));
+        counts.skills += 1;
+        return .{ .before = 1, .after = 2 };
+    }
+
+    fn mcp_again(context: ?*anyopaque) error{OutOfMemory}!void {
+        const counts: *ReloadCounts = @ptrCast(@alignCast(context.?));
+        counts.mcp += 1;
+    }
+};
+
+test "runner: reload_settings reads the settings files now and names the keys that changed" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    const languages = "{\"languages\":[{\"id\":\"lang_a\",\"extensions\":[\".ax\"]}]}";
+    try put(fixture, "session.json", languages);
+    var counts: ReloadCounts = .{};
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .local = names[0], .session = names[1] };
+    options.reload = counts.sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    var slot: ReloadSlot = .init(testing.allocator, testing.io);
+    defer slot.deinit();
+    try testing.expect(runner.languages.find("lang_a") != null);
+
+    // The same size as before: a stamp would not move.
+    const other = "{\"languages\":[{\"id\":\"lang_b\",\"extensions\":[\".bx\"]}]}";
+    try testing.expectEqual(languages.len, other.len);
+    try put(fixture, "session.json", other);
+    try testing.expectEqualStrings(
+        "settings: 1 changed: session languages\nskills: 2 (before: 1)\nplugins: off\n" ++
+            "MCP servers: reload at the start of the next turn",
+        try reload_tool(&runner, &slot),
+    );
+    try testing.expect(runner.languages.find("lang_b") != null);
+    try testing.expect(runner.languages.find("lang_a") == null);
+    try testing.expectEqual(@as(u32, 1), counts.skills);
+
+    // The MCP servers start again at the next turn's start, once.
+    try testing.expectEqual(@as(u32, 0), counts.mcp);
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
+        "\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
+    try testing.expectEqual(@as(u32, 1), counts.mcp);
+    try testing.expect(!runner.mcp_reload);
+}
+
+test "runner: reload_settings with a bad layer names the file and keeps every layer" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    try put(fixture, "local.json", "{\"mode\":\"ask\"}");
+    try put(fixture, "session.json", "{\"model\":\"a/b\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    var slot: ReloadSlot = .init(testing.allocator, testing.io);
+    defer slot.deinit();
+
+    try put(fixture, "local.json", "{\"mode\":\"full\"}");
+    try put(fixture, "session.json", "{\"model\":\n");
+    const text = try reload_tool(&runner, &slot);
+    const refused = "settings not reloaded, the settings in force stay: ";
+    try testing.expect(std.mem.startsWith(u8, text, refused));
+    try testing.expectEqual(@as(usize, 1), count(text, "session.json:2: "));
+    try testing.expectEqual(@as(usize, 1), count(text, "\nskills: 0 (before: 0)\nplugins: off\n"));
+    try testing.expectEqualStrings("\"ask\"", layer_value(&runner, .project, "mode").?);
+    try testing.expectEqualStrings("\"a/b\"", layer_value(&runner, .session, "model").?);
+    try testing.expectEqual(@as(i64, 0), runner.settings_rev);
+
+    try put(fixture, "session.json", "{\"model\":\"c/d\"}");
+    try testing.expectEqualStrings(
+        "settings: 2 changed: project mode, session model\nskills: 0 (before: 0)\n" ++
+            "plugins: off\nMCP servers: reload at the start of the next turn",
+        try reload_tool(&runner, &slot),
+    );
+    try testing.expectEqualStrings("\"full\"", layer_value(&runner, .project, "mode").?);
+}
+
 test "runner: a turn that runs during a hand edit and a reload reads one whole set at each read" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -5297,6 +5402,23 @@ test "runner: plugin reload inside a turn is refused" {
     defer testing.allocator.free(reply);
     try testing.expect(count(reply, "a plugin reload waits for an idle point") == 1);
     try testing.expectEqual(@as(u32, 0), host.registry.generation);
+}
+
+test "runner: reload_settings loads the plugins at once and names them" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var host = try plugin_fixture(fixture, arena_state.allocator());
+    defer host.deinit();
+    var runner = try plugin_runner(fixture, &host);
+    defer runner.close();
+    var slot: ReloadSlot = .init(testing.allocator, testing.io);
+    defer slot.deinit();
+    const text = try reload_tool(&runner, &slot);
+    try testing.expectEqual(@as(usize, 1), count(text, "\nplugins: loaded demo; active: 1\n"));
+    try testing.expectEqual(@as(u32, 1), host.registry.generation);
 }
 
 test "runner: a plugin command returns its value" {
