@@ -6251,11 +6251,13 @@ const SandboxRow = struct {
 };
 
 /// Starts the session tools on `root` with `scratch` and runs each row in the Seatbelt profile
-/// of its shells. `named` is the list of writable trees that the refusal line names.
+/// of its shells. `named` is the list of writable trees that the refusal line names; `policy`
+/// is the session layer's `policy` setting (empty: none).
 fn expect_sandbox_rows(
     base: []const u8,
     root: []const u8,
     scratch: []const u8,
+    policy_json: []const u8,
     named: []const []const u8,
     rows: []const SandboxRow,
 ) !void {
@@ -6269,6 +6271,9 @@ fn expect_sandbox_rows(
     const home = try std.fs.path.join(arena, &.{ base, "home" });
     const temp = try std.fs.path.join(arena, &.{ base, "t", "T" });
     var stack = settings_layers.empty_stack();
+    if (policy_json.len > 0) {
+        stack.set(.session, .{ .members = &.{.{ .key = "policy", .value = policy_json }} });
+    }
     const roots: PolicyGate.Roots = .{
         .home = home,
         .project = root,
@@ -6344,7 +6349,7 @@ test "runner process: the bash profile of a project keeps ymir's state read-only
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const main = try std.fs.path.join(arena, &.{ base, "main" });
     const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/s_1" });
-    try expect_sandbox_rows(base, main, scratch, &.{
+    try expect_sandbox_rows(base, main, scratch, "", &.{
         main,
         try std.fs.path.join(arena, &.{ main, ".git" }),
         try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees" }),
@@ -6411,7 +6416,7 @@ test "runner process: the bash profile of a worker writes its worktree, git and 
         .data = try arena.print("gitdir: {s}/.git/worktrees/w1\n", .{main}),
     });
     const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/w1" });
-    try expect_sandbox_rows(base, worktree, scratch, &.{
+    try expect_sandbox_rows(base, worktree, scratch, "", &.{
         worktree,
         try std.fs.path.join(arena, &.{ main, ".git" }),
         scratch,
@@ -6455,6 +6460,62 @@ test "runner process: the bash profile of a worker writes its worktree, git and 
             .command = "echo m > ../../../../probe-main.txt",
             .file = "main/probe-main.txt",
             .written = false,
+        },
+    });
+}
+
+test "runner process: a deny rule inside a tree that a rule makes writable again stays denied" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    if (!guard_module.detect(testing.allocator, io, .seatbelt).available) {
+        return error.SkipZigTest;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "main/.git/hooks",
+        "main/.git/locked",
+        "main/.ymir/local/worktrees/locked",
+        "main/.ymir/local/tmp/s_1/locked",
+        "home",
+        "t/T",
+    }) |dir| try tmp.dir.createDirPath(io, dir);
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const main = try std.fs.path.join(arena, &.{ base, "main" });
+    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/s_1" });
+    const policy_json = try arena.print("{{\"rules\":[" ++
+        "{{\"deny\":\"file.write {s}/.ymir/local/worktrees/locked/**\"}}," ++
+        "{{\"deny\":\"file.write {s}/locked/**\"}}," ++
+        "{{\"deny\":\"file.write {s}/.git/locked/**\"}}]}}", .{ main, scratch, main });
+    try expect_sandbox_rows(base, main, scratch, policy_json, &.{
+        main,
+        try std.fs.path.join(arena, &.{ main, ".git" }),
+        try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees" }),
+        scratch,
+    }, &.{
+        .{
+            .command = "echo w > .ymir/local/worktrees/locked/x",
+            .file = "main/.ymir/local/worktrees/locked/x",
+            .written = false,
+        },
+        .{
+            .command = "echo t > .ymir/local/tmp/s_1/locked/x",
+            .file = "main/.ymir/local/tmp/s_1/locked/x",
+            .written = false,
+        },
+        .{
+            .command = "cd .git && echo g > locked/x",
+            .file = "main/.git/locked/x",
+            .written = false,
+        },
+        .{
+            .command = "echo w > .ymir/local/worktrees/open.txt",
+            .file = "main/.ymir/local/worktrees/open.txt",
+            .written = true,
         },
     });
 }
