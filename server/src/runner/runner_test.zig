@@ -2043,6 +2043,36 @@ test "runner: Settings keys write and reset through the existing scopes" {
     try testing.expectEqual(30_000, try layers.context_keep(gpa, &runner.settings.stack));
 }
 
+test "workspace trust: a scoped settings/read never lists the create-only trust key" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    const key = @tagName(@import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root");
+    try put(fixture, "local.json", "{\"mode\":\"ask\",\"" ++ key ++ "\":\"/tree\"}");
+    try put(fixture, "session.json", "{\"" ++ key ++ "\":\"/tree\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    for ([_][]const u8{ "project", "session" }) |scope| {
+        const line = try std.mem.concat(testing.allocator, u8, &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":" ++
+                "{\"session\":\"s_1\",\"scope\":\"",
+            scope,
+            "\"}}",
+        });
+        defer testing.allocator.free(line);
+        const out = try send(fixture, &runner, line);
+        defer testing.allocator.free(out);
+        try testing.expectEqual(@as(usize, 1), count(out, "\"id\":3,\"result\""));
+        try testing.expectEqual(@as(usize, 0), count(out, key));
+    }
+    const all = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/" ++
+        "read\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(all);
+    try testing.expect(count(all, "\"value\":\"ask\"") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(all, key));
+}
+
 test "runner: a hand edit with a new mtime or size is seen by the next settings/read without a reload" {
     const fixture = try Fixture.init();
     defer fixture.deinit();

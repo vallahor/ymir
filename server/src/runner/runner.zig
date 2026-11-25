@@ -5804,6 +5804,8 @@ fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         }.less);
         for (members.items) |member| {
             if (!wanted(params.keys, member.key)) continue;
+            // The create-only key is never a setting: a layer file that holds it is refused.
+            if (std.meta.stringToEnum(table.CreateKey, member.key) != null) continue;
             try out.append(
                 arena,
                 .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope },
