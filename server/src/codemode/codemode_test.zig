@@ -2829,6 +2829,8 @@ test "codemode: a denied write takes active snapshots before the gate but never 
     };
     const Case = struct { pieces: @import("../harness/outcome_pieces.zig").Pieces, reads: u32 };
     for ([_]Case{
+        .{ .pieces = .empty, .reads = 0 },
+        .{ .pieces = .initOne(.trace), .reads = 1 },
         .{ .pieces = .initOne(.revert), .reads = 1 },
         .{ .pieces = .initMany(&.{ .trace, .revert }), .reads = 2 },
     }) |case| {
@@ -2900,6 +2902,15 @@ test "codemode: without the outcome pieces an unread failure does not stop, no t
     try expect_has(off.text, "nil");
     try testing.expect(std.mem.find(u8, off.text, "trace[") == null);
     try testing.expect(std.mem.find(u8, off.text, "net: ") == null);
+    const try_revert = "local ok, why = pcall(function() revert{} end); return why";
+    const missing = try codemode.run(testing.allocator, arena, disk.catalog(), try_revert, .{
+        .stop = &stop,
+        .outcome = .empty,
+    });
+    try testing.expectEqualStrings(
+        "[string \"codemode\"]:1: attempt to call a nil value (global 'revert')",
+        missing.text,
+    );
 }
 
 test "codemode trace: a helper's failed call is a failure of its row; the script's expect marks only its own calls" {
