@@ -3727,9 +3727,42 @@ fn call_args(
         count += 1;
     }
     if (count == 0) return "{}";
+    if (std.meta.stringToEnum(enum { plan }, name) != null) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
     return ev.arena.dupe(u8, text);
+}
+
+/// Mark only untagged empty lists in the native plan payload, not the caller's tables.
+fn plan_arrays(ev: *Eval, source: TableId, copy: TableId) void {
+    const meta = ev.o.tables.items(.meta);
+    if (meta[@backingInt(source)] == .array) return;
+    const step_fields = .{ "needs", "uses", "accept", "skills" };
+    inline for (step_fields ++ .{ "steps", "checks" }) |key| mark_plan_list(ev, source, copy, key);
+    const steps = value.raw_get_str(&ev.o, source, "steps");
+    const sent = value.raw_get_str(&ev.o, copy, "steps");
+    if (steps.kind != .table or sent.kind != .table or steps.u.t == sent.u.t) return;
+    var key = NIL;
+    // Walk only the entries of the supplied steps table, in the same order as its copy.
+    while (value.table_next(&ev.o, steps.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.v.kind != .table or meta[@backingInt(next.v.u.t)] == .array) continue;
+        const step = value.raw_get(&ev.o, sent.u.t, key);
+        if (step.kind != .table or step.u.t == next.v.u.t) continue;
+        inline for (step_fields) |field| mark_plan_list(ev, next.v.u.t, step.u.t, field);
+    }
+}
+
+fn mark_plan_list(ev: *Eval, source: TableId, copy: TableId, key: []const u8) void {
+    const field = value.raw_get_str(&ev.o, source, key);
+    if (field.kind != .table or ev.o.tables.items(.meta)[@backingInt(field.u.t)] != .none) return;
+    const first = value.table_next(&ev.o, field.u.t, NIL) orelse return;
+    if (first.k.kind != .nil) return;
+    const sent = value.raw_get_str(&ev.o, copy, key);
+    if (sent.kind == .table and sent.u.t != field.u.t) {
+        ev.o.tables.items(.meta)[@backingInt(sent.u.t)] = .array;
+    }
 }
 
 fn is_dropped(dropped: []const []const u8, key: []const u8) bool {

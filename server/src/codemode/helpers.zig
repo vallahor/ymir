@@ -6504,11 +6504,11 @@ fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     const path_value = get(ev, fields, "path");
     const path = if (path_value.kind == .string) value.as_str(&ev.o, path_value) else "";
     if (path.len == 0 or path[0] == '-') return c.fail("blame: give path");
-    const dir = get(ev, t, "dir");
-    const full = if (path[0] == '/' or dir.kind != .string)
-        path
-    else
-        try arena.print("{s}/{s}", .{ value.as_str(&ev.o, dir), path });
+    const dir_value = get(ev, t, "dir");
+    const dir = if (dir_value.kind == .string) value.as_str(&ev.o, dir_value) else "";
+    const full = if (path[0] == '/' or dir.len == 0) path else try arena.print("{s}/{s}", .{
+        dir, path,
+    });
     const read = try c.context.read_file(ev, full);
     if (read.binary or read.err.len > 0) return c.failf("blame: cannot read {s}", .{path});
     var lines: std.ArrayList([]const u8) = .empty;
@@ -6517,10 +6517,7 @@ fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0) lines.items.len -= 1;
     if (lines.items.len == 0) return c.failf("blame: {s} is empty", .{path});
     const range = try blame_range(c, fields, path, lines.items);
-    const g = if (dir.kind == .string) try arena.print(
-        "git -C {s}",
-        .{try quote(arena, value.as_str(&ev.o, dir))},
-    ) else "git";
+    const g = if (dir.len == 0) "git" else try arena.print("git -C {s}", .{try quote(arena, dir)});
     const command = try arena.print("{s} blame --porcelain -L {d},{d} -- {s} 2>&1", .{
         g, range.from, range.to, try quote(arena, path),
     });
