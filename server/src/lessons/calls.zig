@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const lesson = @import("lesson.zig");
 const quote_write = @import("../workers/link.zig").quote_write;
+const quote_alloc = @import("../workers/link.zig").quote_alloc;
 const store = @import("store.zig");
 const search = @import("../search/search.zig");
 const sources = @import("../search/sources.zig");
@@ -146,8 +147,8 @@ pub fn search_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
 fn unknown_source(arena: Allocator, name: []const u8) Allocator.Error!Answer {
     return refused(
         arena,
-        "search: unknown source {f} (lessons, plans, reports)",
-        .{std.json.fmt(name, .{})},
+        "search: unknown source {s} (lessons, plans, reports)",
+        .{try quote_alloc(arena, name)},
     );
 }
 
@@ -212,7 +213,11 @@ fn write_hits(
             .{ hit.source.name(), hit.path, hit.line, hit.title, hit.score, hit.snippet },
         );
     }
-    if (hits.len == 0) try text.print("No hit for {f}.\n", .{std.json.fmt(query, .{})});
+    if (hits.len == 0) {
+        try text.writeAll("No hit for ");
+        try quote_write(text, query);
+        try text.writeAll(".\n");
+    }
     // The index cannot open without FTS5. Every successful search used it.
     try details.print("],\"fts\":true,\"text\":{f}}}", .{std.json.fmt(text.buffered(), .{})});
 }

@@ -468,8 +468,8 @@ fn native_data(
             };
             const helper: helpers_module.Helper = switch (look orelse return refused(
                 arena,
-                "worker_look: action {f} is activity or brief",
-                .{std.json.fmt(word, .{})},
+                "worker_look: action {s} is activity or brief",
+                .{try link_module.quote_alloc(arena, word)},
             )) {
                 .activity => .worker_activity,
                 .brief => .brief_of,
@@ -748,9 +748,9 @@ fn msg(
         args.to = (coordination.msg_recipient(arena, given) catch |err|
             return failed(arena, "msg", err)) orelse return .{
             .text = try arena.print(
-                "msg: nobody to {s} as {q} (\"supervisor\", parent(), a live worker's id or name, " ++
+                "msg: nobody to {s} as {s} (\"supervisor\", parent(), a live worker's id or name, " ++
                     "\"*\" or an array of these)",
-                .{ if (args.call) "call" else "send", given },
+                .{ if (args.call) "call" else "send", try link_module.quote_alloc(arena, given) },
             ),
             .failed = true,
         };
@@ -1339,9 +1339,12 @@ fn worker_start(
             label[1..]
         else
             label, 10) catch return .{ .text = try arena.print(
-            "worker: plan {f} names no single plan: pass its number (696 or \"P696\"); " ++
+            "worker: plan {s} names no single plan: pass its number (696 or \"P696\"); " ++
                 "plan_create{{}} returns it",
-            .{std.json.fmt(label, .{})},
+            .{try link_module.quote_alloc(arena, if (label.len <= PLAN_LABEL_SHOWN_MAX)
+                label
+            else
+                try arena.print("{s}…", .{label[0..PLAN_LABEL_SHOWN_MAX]}))},
         ), .failed = true },
         else => 0,
     } else 0;
@@ -1402,6 +1405,9 @@ fn step_skills(
     return .{ .names = try skill_list(arena, given) };
 }
 
+/// Bytes of a plan label that a refusal shows at most; a longer label is cut there.
+const PLAN_LABEL_SHOWN_MAX = 60;
+
 /// The worker argument reader reports the token's position in the compact tool arguments.
 fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) !?[]const u8 {
     const FieldType = enum { string, int, bool };
@@ -1435,9 +1441,13 @@ fn worker_start_type_error(arena: Allocator, object: *const std.json.ObjectMap) 
             return try arena.print(
                 "worker: a field has the wrong type (Unsupported_Type_Error{{id = {t}, " ++
                     "token = Token{{pos = Pos{{offset = {d}, line = 1, column = {d}}}, " ++
-                    "kind = {f}, text = {f}}}, field = {f}}}): " ++
+                    "kind = {s}, text = {s}}}, field = {s}}}): " ++
                     "id, of, name, model and task take text; plan and step take numbers",
-                .{ kind, offset, offset + 1, std.json.fmt(token.kind, .{}), std.json.fmt(token.text, .{}), std.json.fmt(key, .{}) },
+                .{
+                    kind,                                           offset,
+                    offset + 1,                                     token.kind,
+                    try link_module.quote_alloc(arena, token.text), try link_module.quote_alloc(arena, key),
+                },
             );
         };
         offset += encoded.len;
@@ -2856,7 +2866,10 @@ fn native_worker(
         return bad_args(arena, .worker, err);
     const action = std.meta.stringToEnum(Action, args.action) orelse {
         const facts = std.meta.stringToEnum(housekeeping.Action, args.action) orelse
-            return refused(arena, "worker: unknown action {q}", .{args.action});
+            return .{
+                .text = try Coordinator.unknown_action(arena, "worker", args.action),
+                .failed = true,
+            };
         return coordination.worker_facts(arena, .worker, facts, args_json);
     };
     switch (action) {
@@ -2865,7 +2878,11 @@ fn native_worker(
         .@"resume" => {
             const found = coordination.run_state(arena, args.id) catch |err|
                 return failed(arena, "worker", err);
-            if (found.state == null) return refused(arena, "no worker {q}", .{args.id});
+            if (found.state == null) return refused(
+                arena,
+                "no worker {s}",
+                .{try link_module.quote_alloc(arena, args.id)},
+            );
             if (!(coordination.is_child(found.id) catch |err| return failed(arena, "worker", err))) {
                 return refused(arena, "worker: {s} is not a run you started", .{found.id});
             }
@@ -3138,7 +3155,11 @@ fn send_steer(
     defer statement.finalize();
     try statement.bind_text(1, id);
     try statement.bind_text(2, caller.id);
-    if (!try statement.step()) return refused(arena, "no worker {q}", .{id});
+    if (!try statement.step()) return refused(
+        arena,
+        "no worker {s}",
+        .{try link_module.quote_alloc(arena, id)},
+    );
     const target = try arena.dupe(u8, statement.column_text(0));
     const state = std.meta.stringToEnum(run_module.State, statement.column_text(2)) orelse
         return error.BadRow;
@@ -3237,8 +3258,8 @@ fn done(
     )) orelse
         return refused(
             arena,
-            "report{{}}: status {f} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}",
-            .{ std.json.fmt(args.status, .{}), REPORT_FORM },
+            "report{{}}: status {s} is not one of \"pass\", \"issues\" or \"blocked\". Form: {s}",
+            .{ try link_module.quote_alloc(arena, args.status), REPORT_FORM },
         );
     var summary = std.mem.trim(u8, args.summary, " \t\r\n");
     if (summary.len == 0) summary = std.mem.trim(u8, args.text, " \t\r\n");
@@ -3292,9 +3313,9 @@ fn done(
             .failed = true,
         };
         for (checks.items) |check| if (check.exit != 0)
-            return refused(arena, "report{{}}: check {f} exited {d}, so this is not a pass: fix " ++
+            return refused(arena, "report{{}}: check {s} exited {d}, so this is not a pass: fix " ++
                 "it and run it again, or report status=\"issues\" with the failure in issues.", .{
-                std.json.fmt(check.cmd, .{}),
+                try link_module.quote_alloc(arena, check.cmd),
                 check.exit,
             });
     }
@@ -3594,14 +3615,17 @@ const ChecksDiagnostics = struct {
             error.NoCmd => return arena.print("report{{}}: check {d} has no cmd: each check is " ++
                 "{{cmd=\"./test.sh\", exit=0}} or \"./test.sh exit 0\".", .{detail.k}),
             error.ExitNotWhole => return arena.print(
-                "report{{}}: check {f}: exit {d} is not a whole number.",
-                .{ std.json.fmt(detail.cmd, .{}), detail.exit },
+                "report{{}}: check {s}: exit {d} is not a whole number.",
+                .{ try link_module.quote_alloc(arena, detail.cmd), detail.exit },
             ),
-            error.NoExit => return arena.print(
-                "report{{}}: check {f} has no exit: give the exit status you read, as " ++
-                    "{{cmd={f}, exit=0}}.",
-                .{ std.json.fmt(detail.cmd, .{}), std.json.fmt(detail.cmd, .{}) },
-            ),
+            error.NoExit => {
+                const cmd = try link_module.quote_alloc(arena, detail.cmd);
+                return arena.print(
+                    "report{{}}: check {s} has no exit: give the exit status you read, as " ++
+                        "{{cmd={s}, exit=0}}.",
+                    .{ cmd, cmd },
+                );
+            },
         }
     }
 };
