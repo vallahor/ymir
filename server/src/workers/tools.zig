@@ -26,6 +26,7 @@ const approval_module = @import("../policy/approval.zig");
 const age_text = @import("../agent/focus.zig").age_text;
 const clip_utf8 = @import("status_push.zig").clip_utf8;
 const policy_layers = @import("../policy/layers.zig");
+const link = @import("link.zig");
 
 const Catalog = catalog_module.Catalog;
 const Tool = catalog_module.Tool;
@@ -74,6 +75,8 @@ pub const Name = enum {
     claim,
     decisions,
     worker,
+    ask_user,
+    read_link,
 };
 
 const START_FIELDS = [_][]const u8{
@@ -198,35 +201,38 @@ const PLAN_DESCRIPTION =
     "with native approval; text JSON {action: arm|pause|resume|status|cancel, " ++
     "generation, plan, first, last, budget 1-32}.";
 
+/// The plan tool's schema, in the bytes the model reads.
 const PLAN_SCHEMA =
-    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"st" ++
-    "ring\",\"enum\":[\"create\",\"step\",\"entry\",\"decide\",\"show\",\"list\",\"drop\",\"c" ++
-    "ontinuation\"]},\"what\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"},\"evidence" ++
-    "\":{\"type\":\"string\"},\"result\":{\"type\":\"string\"},\"decision\":{\"type\":\"integ" ++
-    "er\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"kind\":{\"type" ++
-    "\":\"string\",\"enum\":[\"task\",\"report\",\"review\",\"fix\"]},\"text\":{\"type\":\"st" ++
-    "ring\",\"description\":\"entry body\"},\"verdict\":{\"type\":\"string\",\"enum\":[\"appr" ++
-    "ove\",\"changes\"],\"description\":\"required for review entries only\"},\"steps\":{\"ty" ++
-    "pe\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"object\",\"proper" ++
-    "ties\":{\"title\":{\"type\":\"string\"},\"who\":{\"type\":\"string\"},\"summary\":{\"typ" ++
-    "e\":\"string\"},\"design\":{\"type\":\"boolean\"},\"needs\":{\"type\":\"array\",\"items" ++
-    "\":{\"type\":\"integer\"}},\"uses\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}" ++
-    "},\"accept\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"skills\":{\"type\":" ++
-    "\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"title\"]}]}},\"plan\":{\"typ" ++
-    "e\":\"integer\",\"description\":\"its number (default: the current plan)\"},\"step\":{\"" ++
-    "type\":\"integer\",\"description\":\"1-based; append: default the next\"},\"accept\":{\"" ++
-    "type\":\"array\",\"items\":{\"type\":\"string\"}},\"checks\":{\"type\":\"array\",\"items" ++
-    "\":{\"type\":\"object\",\"required\":[\"n\",\"pass\"],\"properties\":{\"n\":{\"type\":\"" ++
-    "integer\",\"description\":\"criterion number, not text\"},\"pass\":{\"type\":\"boolean\"" ++
-    "},\"note\":{\"type\":\"string\"}}}},\"state\":{\"type\":\"string\",\"enum\":[\"todo\",\"" ++
-    "active\",\"done\",\"skipped\",\"blocked\"]},\"brief\":{\"type\":\"string\",\"description" ++
-    "\":\"at most 3 lines / 500 chars\"},\"who\":{\"type\":\"string\"},\"needs\":{\"type\":\"" ++
-    "array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"type\":\"array\",\"items\":{\"type" ++
-    "\":\"integer\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"descri" ++
-    "ption\":\"installed skill names (at most 4): loaded for the step's owner while it is act" ++
-    "ive\"},\"notes\":{\"type\":\"string\",\"description\":\"step: the step's notes\"},\"all" ++
-    "\":{\"type\":\"boolean\",\"description\":\"show step=N: every entry\"},\"after\":{\"type" ++
-    "\":\"integer\",\"description\":\"show step=N: entries after this id (next: N)\"}}}";
+    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":" ++
+    "\"string\",\"enum\":[\"create\",\"step\",\"entry\",\"decide\",\"show\",\"list\",\"dr" ++
+    "op\",\"continuation\"]},\"what\":{\"type\":\"string\"},\"why\":{\"type\":\"string\"}" ++
+    ",\"evidence\":{\"type\":\"string\"},\"result\":{\"type\":\"string\"},\"decision\":{" ++
+    "\"type\":\"integer\"},\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string" ++
+    "\"},\"kind\":{\"type\":\"string\",\"enum\":[\"task\",\"report\",\"review\",\"fix\"]}" ++
+    ",\"text\":{\"type\":\"string\",\"description\":\"entry body\"},\"verdict\":{\"type\"" ++
+    ":\"string\",\"enum\":[\"approve\",\"changes\"],\"description\":\"required for review" ++
+    " entries only\"},\"steps\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"type\":\"str" ++
+    "ing\"},{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"who\":" ++
+    "{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"design\":{\"type\":\"boole" ++
+    "an\"},\"needs\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"ty" ++
+    "pe\":\"array\",\"items\":{\"type\":\"integer\"}},\"accept\":{\"type\":\"array\",\"it" ++
+    "ems\":{\"type\":\"string\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"st" ++
+    "ring\"}}},\"required\":[\"title\"]}]}},\"plan\":{\"type\":\"integer\",\"description" ++
+    "\":\"its number (default: the current plan)\"},\"step\":{\"type\":\"integer\",\"desc" ++
+    "ription\":\"1-based; append: default the next\"},\"accept\":{\"type\":\"array\",\"it" ++
+    "ems\":{\"type\":\"string\"}},\"checks\":{\"type\":\"array\",\"items\":{\"type\":\"ob" ++
+    "ject\",\"required\":[\"n\",\"pass\"],\"properties\":{\"n\":{\"type\":\"integer\",\"d" ++
+    "escription\":\"criterion number, not text\"},\"pass\":{\"type\":\"boolean\"},\"note" ++
+    "\":{\"type\":\"string\"}}}},\"state\":{\"type\":\"string\",\"enum\":[\"todo\",\"acti" ++
+    "ve\",\"done\",\"skipped\",\"blocked\"]},\"brief\":{\"type\":\"string\",\"description" ++
+    "\":\"at most 3 lines / 500 chars\"},\"who\":{\"type\":\"string\"},\"needs\":{\"type" ++
+    "\":\"array\",\"items\":{\"type\":\"integer\"}},\"uses\":{\"type\":\"array\",\"items" ++
+    "\":{\"type\":\"integer\"}},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"stri" ++
+    "ng\"},\"description\":\"installed skill names (at most 4): loaded for the step's own" ++
+    "er while it is active\"},\"notes\":{\"type\":\"string\",\"description\":\"step: the " ++
+    "step's notes\"},\"all\":{\"type\":\"boolean\",\"description\":\"show step=N: every e" ++
+    "ntry\"},\"after\":{\"type\":\"integer\",\"description\":\"show step=N: entries after" ++
+    " this id (next: N)\"}}}";
 
 const WORKER_DESCRIPTION =
     "Delegate a finite task; start returns the id, the end comes as mail. In a git checkout w" ++
@@ -248,24 +254,6 @@ const MSG_DESCRIPTION =
     "e answer comes as mail. reply: id. read: unread (id: wait for that call). forward: id to" ++
     " your supervisor when you cannot decide; text is your note. sent: your last messages and" ++
     " their states (queued, delivered, answered, undeliverable); id: one.";
-
-const CLAIM_SCHEMA =
-    "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":{\"type\":\"st" ++
-    "ring\",\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":\"array\",\"items\":{\"type" ++
-    "\":\"string\"}},\"priority\":{\"type\":\"integer\"}}}";
-
-const CONSULT_SCHEMA =
-    "{\"properties\":{\"context\":{\"description\":\"full: it starts from your context; defau" ++
-    "lt handoff\",\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"},\"handoff\":{\"descrip" ++
-    "tion\":\"what it needs: decisions, constraints, paths and lines, what you tried; a few t" ++
-    "housand tokens at most\",\"type\":\"string\"},\"model\":{\"description\":\"provider/id[:" ++
-    "thinking]; default: yours at thinking high\",\"type\":\"string\"},\"question\":{\"type\"" ++
-    ":\"string\"}},\"required\":[\"question\"],\"type\":\"object\"}";
-
-const DECISIONS_SCHEMA =
-    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"limit\":{\"type\"" ++
-    ":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer" ++
-    "\",\"minimum\":0}}}";
 
 /// With a strict schema, codemode takes a typo of a field, drops an unknown field and
 /// refuses a missing required field
@@ -339,7 +327,8 @@ pub const TOOLS = [_]Tool{
         .schema_json = CONSULT_SCHEMA,
         .effect = .agents,
         .fields = &.{ "question", "handoff", "context", "model" },
-        .strict = true,
+        // Not a harness tool: an unknown field is ignored and a missing question is empty.
+        .strict = false,
     },
     .{
         .name = "query",
@@ -393,7 +382,40 @@ pub const TOOLS = [_]Tool{
         .fields = &.{ "id", "answer", "note" },
         .strict = true,
     },
+    .{
+        .name = "ask_user",
+        .description = "Ask a blocking user decision; give concise options and recommend one " ++
+            "with a reason. If the user leaves the choice to you, decide and explain.",
+        .schema_json = ASK_SCHEMA,
+        .effect = .agents,
+        .fields = &.{"questions"},
+        // Not a harness tool: the card reads each question as it can.
+        .strict = false,
+    },
+    .{
+        .name = "read_link",
+        .description = link.DESCRIPTION,
+        .schema_json = link.SCHEMA,
+        .effect = .read,
+        .fields = &.{"link"},
+        .strict = true,
+    },
 };
+
+/// The ask_user tool's schema, in the bytes the model reads.
+const ASK_SCHEMA = "{\"type\":\"object\",\"required\":[\"questions\"],\"properties\":{" ++
+    "\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{\"type\":" ++
+    "\"object\",\"required\":[\"question\"],\"properties\":{\"question\":{\"type\":\"string\"}," ++
+    "\"header\":{\"type\":\"string\",\"description\":\"1-3 words\"},\"context\":{\"type\":" ++
+    "\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"choice\",\"confirm\",\"number\"," ++
+    "\"rank\",\"text\"]},\"multi\":{\"type\":\"boolean\"},\"allow_other\":{\"type\":" ++
+    "\"boolean\"},\"recommendation\":{\"type\":\"string\"},\"min\":{\"type\":\"number\"}," ++
+    "\"max\":{\"type\":\"number\"},\"unit\":{\"type\":\"string\"},\"options\":{\"type\":" ++
+    "\"array\",\"maxItems\":500,\"items\":{\"type\":\"object\",\"required\":[\"label\"]," ++
+    "\"properties\":{\"label\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"}," ++
+    "\"recommended\":{\"type\":\"boolean\"},\"preview\":{\"type\":\"object\",\"properties\":" ++
+    "{\"kind\":{\"type\":\"string\",\"enum\":[\"code\",\"diff\",\"command\",\"text\"]}," ++
+    "\"text\":{\"type\":\"string\"},\"lang\":{\"type\":\"string\"}}}}}}}}}}}";
 
 /// The JSON schema of the arguments struct `T`: one property per field, and a field with no
 /// default is required.
@@ -488,6 +510,14 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    /// Asks the user on the question card and waits for the answer or `stop`.
+    ask_user_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        args_json: []const u8,
+        stop: *const std.atomic.Value(bool),
+    ) Allocator.Error!Result = null,
+
     fn start_model(
         control: Control,
         arena: Allocator,
@@ -574,6 +604,8 @@ pub fn call(
         .claim,
         .decisions,
         .worker,
+        .ask_user,
+        .read_link,
         => null,
     };
     if (form) |start_form| {
@@ -638,7 +670,7 @@ fn dispatch(
             arena,
             try parse(query_module.Args, arena, args_json),
         ),
-        .consult => coordinator.consult(arena, try parse(ConsultArgs, arena, args_json)),
+        .consult => coordinator.consult(arena, try parse_lenient(ConsultArgs, arena, args_json)),
         .approval => coordinator.approval(arena, try parse(ApprovalArgs, arena, args_json)),
         .claim => if (coordinator.control.claim_fn) |claim|
             claim(coordinator.control.context, arena, args_json)
@@ -652,8 +684,22 @@ fn dispatch(
             read(coordinator.control.context, arena, args_json)
         else
             .{ .text = "Decision records unavailable.", .failed = true },
+        .ask_user => if (coordinator.control.ask_user_fn) |ask|
+            ask(coordinator.control.context, arena, args_json, coordinator.stop orelse &NO_STOP)
+        else
+            .{ .text = "ask_user: not available in this server yet", .failed = true },
+        .read_link => link.tool(arena, coordinator.io, try coordinator.runs_dir(arena), args_json),
     };
 }
+
+/// The folder of the worker runs: `runs` beside the project's database.
+fn runs_dir(coordinator: Coordinator, arena: Allocator) Allocator.Error![]const u8 {
+    const folder = std.fs.path.dirname(coordinator.db.filename()) orelse return "";
+    return std.fs.path.join(arena, &.{ folder, "runs" });
+}
+
+/// The stop flag of a call that has none: it never stops.
+const NO_STOP: std.atomic.Value(bool) = .init(false);
 
 /// Refuses a start of workers by a caller that may not start them.
 fn may_start(coordinator: *Coordinator, arena: Allocator) error{ Refused, OutOfMemory }!void {
@@ -679,6 +725,16 @@ pub const ClaimArgs = struct {
     priority: i64 = 0,
 };
 
+/// The claim tool's schema, in the bytes the model reads.
+const CLAIM_SCHEMA = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+    "{\"type\":\"string\",\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":\"array\"," ++
+    "\"items\":{\"type\":\"string\"}},\"priority\":{\"type\":\"integer\"}}}";
+
+/// The decisions tool's schema, in the bytes the model reads.
+const DECISIONS_SCHEMA = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}," ++
+    "\"limit\":{\"type\":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"},\"offset\":" ++
+    "{\"type\":\"integer\",\"minimum\":0}}}";
+
 pub const DecisionsArgs = struct {
     query: []const u8 = "",
     limit: i64 = 0,
@@ -686,8 +742,17 @@ pub const DecisionsArgs = struct {
     offset: i64 = 0,
 };
 
+/// The consult tool's schema, in the bytes the model reads.
+const CONSULT_SCHEMA = "{\"properties\":{\"context\":{\"description\":\"full: it starts from " ++
+    "your context; default handoff\",\"enum\":[\"handoff\",\"full\"],\"type\":\"string\"}," ++
+    "\"handoff\":{\"description\":\"what it needs: decisions, constraints, paths and lines, " ++
+    "what you tried; a few thousand tokens at most\",\"type\":\"string\"},\"model\":" ++
+    "{\"description\":\"provider/id[:thinking]; default: yours at thinking high\",\"type\":" ++
+    "\"string\"},\"question\":{\"type\":\"string\"}},\"required\":[\"question\"]," ++
+    "\"type\":\"object\"}";
+
 const ConsultArgs = struct {
-    question: []const u8,
+    question: []const u8 = "",
     handoff: []const u8 = "",
     context: []const u8 = "",
     model: []const u8 = "",
@@ -720,6 +785,12 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
             "consult: context is handoff or full, not \"{s}\"",
             .{args.context},
         );
+    const model = std.mem.trim(u8, args.model, " \t\r\n");
+    if (model.len > 0 and !requests.valid_model(model)) return coordinator.refuse(
+        arena,
+        "consult: model: {f} is not provider/id",
+        .{std.json.fmt(model, .{})},
+    );
     const wait_fn = coordinator.control.wait_fn orelse return coordinator.refuse(
         arena,
         "consult: no host to wait on here",
@@ -757,7 +828,8 @@ fn consult(coordinator: *Coordinator, arena: Allocator, args: ConsultArgs) CallE
         .cwd = coordinator.caller.cwd,
         .task = task.written(),
         .agent = .consultant,
-        .model = args.model,
+        // No model given: the caller's own.
+        .model = try coordinator.control.start_model(arena, model),
         .policy = coordinator.caller.policy,
         .security = .read_only,
         // A death is the answer's failure, not a resume this wait would not see.
@@ -2070,6 +2142,17 @@ fn parse(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T 
         arena,
         text,
         .{ .ignore_unknown_fields = false, .allocate = .alloc_always },
+    );
+}
+
+/// `parse` for a tool that ignores an unknown field, as the consult tool does.
+fn parse_lenient(comptime T: type, arena: Allocator, args_json: []const u8) ArgsError!T {
+    const text = if (args_json.len == 0) "{}" else args_json;
+    return std.json.parseFromSliceLeaky(
+        T,
+        arena,
+        text,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
     );
 }
 

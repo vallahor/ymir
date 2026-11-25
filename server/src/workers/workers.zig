@@ -39,6 +39,7 @@ test {
     _ = @import("metrics_test.zig");
     _ = Coordinator;
     _ = @import("tools_test.zig");
+    _ = @import("link.zig");
     _ = @import("query.zig");
     _ = requests;
     _ = Scheduler;

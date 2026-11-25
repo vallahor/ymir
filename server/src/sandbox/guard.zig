@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const process = @import("../process/root.zig");
 const Child = process.Child;
+const fd = @import("../loop/fd.zig");
 const Loop = @import("../loop/loop.zig");
 const Token = @import("../loop/loop.zig").Token;
 const Clock = @import("../clock.zig").Clock;
@@ -91,6 +92,8 @@ pub const Guard = struct {
     /// Seatbelt: the folder of the signed `ps` copy that goes first on PATH in the sandbox
     /// (`seatbelt.PS_FOLDER`); empty: none.
     ps_dir: []const u8 = "",
+    /// Read end of the setup socket. The runner owns it until all tools stop.
+    ps_signal: ?i32 = null,
 
     /// The capabilities a profile gets here: the backend's when it works, else the
     /// pass-through's.
@@ -150,6 +153,40 @@ pub const Guard = struct {
             return NET_CLOSED_NO_SOCKET;
         }
         return null;
+    }
+
+    const Publication = enum { pending, installed, failed };
+
+    /// Peek so that every guard observes the same result. EOF means setup failed.
+    fn publication(guard: *const Guard, wait: bool) Publication {
+        if (builtin.os.tag != .macos) return .installed;
+        const signal = guard.ps_signal orelse return .installed;
+        const flags: c_int = std.c.MSG.PEEK | @as(c_int, if (wait) 0 else std.c.MSG.DONTWAIT);
+        var byte: [1]u8 = undefined;
+        const n = std.c.recv(signal, &byte, 1, flags);
+        if (n >= 0) return if (n == 1) .installed else .failed;
+        return peek_error(std.c.errno(n), wait);
+    }
+
+    fn peek_error(err: std.c.E, wait: bool) Publication {
+        return switch (err) {
+            // The service checks again on its next pass. A blocking start uses the fallback.
+            .INTR => if (wait) .failed else .pending,
+            .AGAIN => .pending,
+            else => .failed,
+        };
+    }
+
+    pub fn ps_ready(guard: *const Guard) bool {
+        return guard.publication(false) != .pending;
+    }
+
+    pub fn await_ps(guard: *const Guard) void {
+        _ = guard.publication(true);
+    }
+
+    fn ps_folder(guard: *const Guard) []const u8 {
+        return if (guard.publication(true) == .installed) guard.ps_dir else "";
     }
 
     fn kind_note(guard: *const Guard) []const u8 {
@@ -281,43 +318,107 @@ pub fn add_ps(
     io: std.Io,
     home: []const u8,
 ) error{OutOfMemory}!void {
-    if (builtin.os.tag != .macos) return;
-    if (!guard.available or guard.kind != .seatbelt or home.len == 0) return;
-    var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
-    parts[0] = home;
-    @memcpy(parts[1..], &seatbelt.PS_FOLDER);
-    const dir = try std.fs.path.join(arena, &parts);
-    const ps = try std.fs.path.join(arena, &.{ dir, "ps" });
-    if (file_exists(io, ps)) {
-        guard.ps_dir = dir;
-        return;
-    }
-    std.Io.Dir.cwd().createDirPath(io, dir) catch return;
-    // A private name, then one rename: another process sees no half copy.
-    const temp = try arena.print("{s}.{d}", .{ ps, std.c.getpid() });
-    const steps = [_][]const []const u8{
-        &.{ "/usr/bin/install", "-m", "0755", "/bin/ps", temp },
-        &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
-    };
-    for (steps) |argv| {
-        const result = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch |err| {
-            std.log.debug("sandbox: {s}: {t}", .{ argv[0], err });
-            remove_temp(io, temp);
-            return;
-        };
-        defer gpa.free(result.stdout);
-        defer gpa.free(result.stderr);
-        if (!result.term.success()) {
-            remove_temp(io, temp);
-            return;
-        }
-    }
-    std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), ps, io) catch {
-        remove_temp(io, temp);
-        return;
-    };
-    guard.ps_dir = dir;
+    const copy = try PsCopy.init(guard, arena, gpa, io, home);
+    guard.ps_dir = if (copy.temp.len == 0) copy.dir else copy.install();
 }
+
+/// The runner owns this state and the path strings. Its stack slot never moves. All tools
+/// stop before the runner releases the state or its arena.
+pub const PsCopy = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8 = "",
+    ps: []const u8 = "",
+    temp: []const u8 = "",
+    signal: ?i32 = null,
+    task: ?std.Thread = null,
+
+    pub fn init(
+        guard: *const Guard,
+        arena: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        home: []const u8,
+    ) error{OutOfMemory}!PsCopy {
+        var copy: PsCopy = .{ .gpa = gpa, .io = io };
+        if (builtin.os.tag != .macos or !guard.available or guard.kind != .seatbelt or
+            home.len == 0) return copy;
+        var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
+        parts[0] = home;
+        @memcpy(parts[1..], &seatbelt.PS_FOLDER);
+        copy.dir = try std.fs.path.join(arena, &parts);
+        copy.ps = try std.fs.path.join(arena, &.{ copy.dir, "ps" });
+        if (file_exists(io, copy.ps)) return copy;
+        copy.temp = try arena.print("{s}.{d}", .{ copy.ps, std.c.getpid() });
+        return copy;
+    }
+
+    pub fn start(copy: *PsCopy, guard: *Guard) error{ OutOfMemory, SystemResources }!void {
+        if (builtin.os.tag != .macos) return;
+        guard.ps_dir = copy.dir;
+        if (copy.temp.len == 0) return;
+        var pair: [2]i32 = undefined;
+        if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair) != 0)
+            return error.SystemResources;
+        errdefer fd.close_pair(pair);
+        try fd.set_cloexec(pair[0]);
+        try fd.set_cloexec(pair[1]);
+        copy.task = std.Thread.spawn(.{}, make, .{ copy.*, pair[1] }) catch |err|
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.SystemResources,
+            };
+        copy.signal = pair[0];
+        guard.ps_signal = pair[0];
+    }
+
+    fn make(copy: PsCopy, writer: i32) void {
+        publish(writer, copy.install().len != 0);
+    }
+
+    fn publish(writer: i32, installed: bool) void {
+        defer fd.close(writer);
+        // The only reader stays open until join. Any failed write publishes EOF, not success.
+        if (installed) _ = std.c.write(writer, "1", 1);
+    }
+
+    pub fn deinit(copy: *PsCopy) void {
+        if (copy.task) |task| task.join();
+        if (builtin.os.tag == .macos) if (copy.signal) |signal| fd.close(signal);
+        copy.* = undefined;
+    }
+
+    fn install(copy: *const PsCopy) []const u8 {
+        const gpa = copy.gpa;
+        const io = copy.io;
+        const dir = copy.dir;
+        const ps = copy.ps;
+        const temp = copy.temp;
+        std.Io.Dir.cwd().createDirPath(io, dir) catch return "";
+        const steps = [_][]const []const u8{
+            &.{ "/usr/bin/install", "-m", "0755", "/bin/ps", temp },
+            &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
+        };
+        for (steps) |argv| {
+            const result = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch |err| {
+                std.log.debug("sandbox: {s}: {t}", .{ argv[0], err });
+                remove_temp(io, temp);
+                return "";
+            };
+            defer gpa.free(result.stdout);
+            defer gpa.free(result.stderr);
+            if (!result.term.success()) {
+                remove_temp(io, temp);
+                return "";
+            }
+        }
+        std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), ps, io) catch {
+            remove_temp(io, temp);
+            return "";
+        };
+        return dir;
+    }
+};
 
 /// Best effort: a copy that stays is only a stale file next to the `ps` folder.
 fn remove_temp(io: std.Io, temp: []const u8) void {
@@ -453,7 +554,7 @@ pub fn prepare(
     var system: bwrap.SystemProbe = undefined;
     if (guard.available) {
         options.argv = switch (guard.kind) {
-            .seatbelt => try seatbelt.wrap(arena, &effective, options.argv, guard.ps_dir),
+            .seatbelt => try seatbelt.wrap(arena, &effective, options.argv, guard.ps_folder()),
             .bwrap => try bwrap.wrap(
                 arena,
                 guard.bwrap_probe(&system),
@@ -782,6 +883,37 @@ fn secret_named(text: []const u8, hide: []const Profile.Hide) ?[]const u8 {
 }
 
 const testing = std.testing;
+
+test "sandbox guard: an interrupted peek is pending; a failed publish gives both readers EOF" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    try testing.expectEqual(Guard.Publication.pending, Guard.peek_error(.INTR, false));
+    try testing.expectEqual(Guard.Publication.failed, Guard.peek_error(.INTR, true));
+    var pair: [2]i32 = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer fd.close(pair[0]);
+    const a: Guard = .{
+        .kind = .seatbelt,
+        .available = true,
+        .ps_signal = pair[0],
+        .ps_dir = "ps",
+    };
+    const b = a;
+    // Refuse writes on this socket only. The writer still closes its end on failure.
+    const on: c_int = 1;
+    const SO_NOSIGPIPE = 0x1022;
+    try testing.expectEqual(0, std.c.setsockopt(
+        pair[1],
+        std.c.SOL.SOCKET,
+        SO_NOSIGPIPE,
+        std.mem.asBytes(&on),
+        @sizeOf(c_int),
+    ));
+    try testing.expectEqual(0, std.c.shutdown(pair[1], std.c.SHUT.WR));
+    PsCopy.publish(pair[1], true);
+    try testing.expect(a.ps_ready());
+    try testing.expectEqualStrings("", a.ps_folder());
+    try testing.expectEqualStrings("", b.ps_folder());
+}
 
 test "sandbox guard: the switch is off only for \"off\"; the header names the mode and the switch" {
     try testing.expect(!sandbox_on("\"off\""));

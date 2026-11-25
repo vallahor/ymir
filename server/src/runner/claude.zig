@@ -257,6 +257,7 @@ pub const BackendAgent = struct {
         .abort = forward_abort,
         .next = forward_next,
         .answer = forward_answer,
+        .deny_note = forward_deny_note,
         .stats = forward_stats,
         .select_model = forward_select_model,
         .models = forward_models,
@@ -304,6 +305,14 @@ pub const BackendAgent = struct {
 
     fn forward_answer(context: *anyopaque, key: agent_module.ApprovalKey, allow: bool) void {
         from(context).current().answer(key, allow);
+    }
+
+    fn forward_deny_note(
+        context: *anyopaque,
+        key: agent_module.ApprovalKey,
+        note: []const u8,
+    ) void {
+        from(context).current().deny(key, note);
     }
 
     fn forward_stats(context: *anyopaque) agent_module.Stats {

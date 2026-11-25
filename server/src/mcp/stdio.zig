@@ -81,6 +81,9 @@ pub const Host = struct {
         assert(spawns.len <= SERVERS_MAX);
         host.* = .{ .gpa = gpa, .io = io, .clock = clock, .spawns = spawns, .sandbox = sandbox };
         if (IS_WINDOWS or spawns.len == 0) return;
+        if (sandbox) |sb| {
+            if (sb.profile != null) sb.guard.await_ps();
+        }
         host.thread = std.Thread.spawn(.{}, serve, .{host}) catch return error.SystemResources;
         host.started.waitUncancelable(io);
         host.spawns = &.{};

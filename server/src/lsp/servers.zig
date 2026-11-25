@@ -176,6 +176,7 @@ pub fn launch(
 ) Launched {
     if (IS_WINDOWS) return .{ .failure = .unsupported };
     assert(argv.len > 0);
+    if (servers.profile != null) servers.guard.await_ps();
     const stopped: Launched = .{ .failure = .{ .start = .{
         .reason = .system_resources,
         .code = 0,
