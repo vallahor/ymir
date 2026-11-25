@@ -91,7 +91,7 @@ loop: Loop = undefined,
 // Only the loop thread can transfer or release a group.
 groups: [GROUPS_MAX]?Child.Group = @splat(null),
 group_files: [GROUPS_MAX]?group_records.Record = @splat(null),
-retired: [GROUPS_MAX]std.EnumArray(Channel, Fd) = @splat(.initFill(-1)),
+retired: [READER_SETS_MAX]std.EnumArray(Channel, Fd) = @splat(.initFill(-1)),
 thread: ?std.Thread = null,
 ready: Io.Event = .unset,
 start_failed: bool = false,
@@ -109,6 +109,8 @@ const TOTAL_SLOTS = SLOTS_MAX + @import("harness.zig").CALLS_MAX;
 /// The most background jobs at once; the rest of the slots stay for calls.
 pub const JOBS_MAX: u32 = 8;
 const GROUPS_MAX: u32 = 64;
+/// At most three retired descriptors per set, independent of retained process groups.
+const READER_SETS_MAX: u32 = 64;
 /// The most profiles one harness keeps warm shells for.
 pub const PROFILES_MAX: u32 = 4;
 /// The ended jobs whose records stay readable; the oldest goes first.
@@ -1517,8 +1519,8 @@ fn thread_main(procs: *Procs) void {
     if (!IS_WINDOWS) {
         for (procs.groups, 0..) |entry, i| {
             if (entry) |group| procs.end_recorded(group, procs.group_files[i]);
-            procs.close_retired(i);
         }
+        for (0..READER_SETS_MAX) |i| procs.close_retired(i);
     }
     // A caller still waiting would never wake: release its wait (the contract says none).
     for (&procs.slots) |*slot| slot.done.set(procs.io);
@@ -1570,9 +1572,8 @@ fn dispatch(procs: *Procs, ev: Event) void {
                         if (slot.stop != .none) procs.end_eof_group(slot);
                     } else {
                         for (std.enums.values(Channel)) |ch| procs.read_channel(index, ch);
-                        if (procs.keep_group(group, slot.group_file)) |i| {
-                            procs.retire_channels(slot, i);
-                        }
+                        _ = procs.keep_group(group, slot.group_file);
+                        procs.retire_channels(slot);
                         slot.group_file = null;
                         procs.close_channels(index);
                     }
@@ -1629,7 +1630,6 @@ fn keep_group(procs: *Procs, group: Child.Group, file: ?group_records.Record) ?u
                 if (!old.empty()) continue;
                 procs.end_recorded(old, procs.group_files[i]);
                 procs.group_files[i] = null;
-                procs.close_retired(i);
                 entry.* = null;
             }
         }
@@ -1651,7 +1651,11 @@ fn end_recorded(procs: *Procs, group: Child.Group, file: ?group_records.Record) 
 }
 
 /// A surviving child can still write. Give its read ends to the run, not the next call.
-fn retire_channels(procs: *Procs, slot: *Slot, i: usize) void {
+fn retire_channels(procs: *Procs, slot: *Slot) void {
+    // A writer can change its process group. Only EOF frees its read end.
+    const i = free: for (procs.retired, 0..) |set, index| {
+        for (set.values) |fd| if (fd >= 0) break else {} else break :free index;
+    } else return; // No descriptor budget: close_channels closes this command's read ends.
     for (std.enums.values(Channel)) |channel| {
         const fd = slot.fds.get(channel);
         if (fd < 0) continue;

@@ -790,6 +790,29 @@ test "harness procs: a child can write after the foreground result" {
     try testing.expectEqualStrings("second\n", second.output);
 }
 
+test "harness procs: a writer in another group keeps its reader" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try start_plain(&fixture, false);
+    defer fixture.deinit();
+    fixture.no_stop = .init(false);
+    const first = try fixture.run(.{
+        .command = "set -m; (for ((i=0;i<300;i++)); do test -f go && break; sleep .01; done; " ++
+            "printf late >&2 && touch ack) & echo first",
+        .keep_group = true,
+        .streams = .split,
+    });
+    try testing.expectEqualStrings("first\n", first.output);
+    try testing.expectEqualStrings("", first.err.output);
+    const second = try fixture.run(.{
+        .command = "touch go; for ((i=0;i<200;i++)); do " ++
+            "test -f ack && { echo second; exit 0; }; sleep .01; done; exit 1",
+    });
+    try testing.expect(second.end.success());
+    try testing.expectEqualStrings("second\n", second.output);
+}
+
 test "harness procs: orderly end gives a writer time and reaps its leader" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var fixture: Fixture = undefined;
