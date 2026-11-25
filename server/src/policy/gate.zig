@@ -364,10 +364,15 @@ pub fn search_excludes(
                 .allow => allow = true,
                 .deny => {
                     if (rule.layer != .floor) deny = true;
+                    const tail = glob.text[glob.head..];
                     const path = if (secrets_module.inside(glob.text, root))
                         std.mem.trimStart(u8, glob.text[root.len..], "/")
                     else if (std.mem.startsWith(u8, glob.text, "**/"))
                         glob.text
+                    else if (std.mem.startsWith(u8, tail, "**/") and
+                        std.mem.findScalar(u8, tail[3..], '/') == null and
+                        secrets_module.inside(root, head))
+                        tail
                     else
                         return null;
                     if (path.len == 0 or std.mem.findAny(u8, path, "|{}[]?!\\") != null)

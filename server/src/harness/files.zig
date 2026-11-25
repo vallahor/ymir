@@ -4584,6 +4584,52 @@ test "harness files: grep admits ignore inputs before applying them" {
     try testing.expectEqualStrings(without.text, with.text);
 }
 
+test "harness files: a nested recursive exclusion starts one directory search" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const root = fixture.context.root;
+    const policy = try @import("../policy/check.zig").Policy.load(testing.allocator, &.{
+        \\{"rules":[{"deny":"file.read @workspace/**/private.txt"}]}
+    }, .{ .project = root, .workspace = root });
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    fixture.context.policy_gate = &gate;
+    fixture.context.search_scope = .{ .context = &gate, .check = search_gate_refusal };
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data =
+        \\#!/bin/sh
+        \\printf '%s\n' "$@" >> ../arguments
+        \\printf './hit.txt\0001:needle\n'
+        \\
+        ,
+    });
+    try fixture.put("src/private.txt", "needle\n");
+    try fixture.put("src/hit.txt", "needle\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .path_env = root });
+    const args = Args.parse(arena,
+        \\{"path":"src","pattern":"needle","expand":"none","limit":1}
+    );
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const with = try grep(arena, &fixture.context, args, true, search);
+    try testing.expectEqualStrings("src/hit.txt:1:needle\n", with.text);
+    const argv = try disk(&fixture, "arguments");
+    try testing.expectEqualStrings("--no-config\n--line-number\n" ++
+        "--with-filename\n--no-heading\n--color\nnever\n--null\n-g\n!.env\n-g\n!.env.\n-g\n" ++
+        "!.env.{*[^et],e,*[^lt]e,le,*[^p]le,ple,*[^m]ple,mple,*[^a]mple,ample," ++
+        "*[^sx]ample,*[^.]sample,xample,*[^e]xample,*[^.]example,te,*[^a]te,ate," ++
+        "*[^l]ate,late,*[^p]late,plate,*[^m]plate,mplate,*[^e]mplate,emplate," ++
+        "*[^t]emplate,*[^.]template,t,*[^s]t,st,*[^i]st,ist,*[^d]ist,*[^.]dist}" ++
+        "\n-g\n!/**/private.txt\n-e\nneedle\n.\n", argv);
+}
+
 test "harness files: a refused rg hit changes no count" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
