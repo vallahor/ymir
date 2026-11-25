@@ -292,6 +292,7 @@ pub const TOOLS = [_]Tool{
         .name = "plan",
         .description = PLAN_DESCRIPTION,
         .schema_json = PLAN_SCHEMA,
+        .plan_lists = true,
         .effect = .agents,
         .fields = &.{
             "accept", "action",  "after", "all",   "brief",  "checks",  "decision", "evidence",
@@ -2159,19 +2160,22 @@ pub fn helper_msg(
 
 /// A direct msg call: its arguments read in the order of the reference msg tool.
 fn msg_action(coordinator: *Coordinator, arena: Allocator, input: std.json.Value) CallError!Result {
+    if (input != .object) return coordinator.refuse(arena, "msg: the arguments are not JSON", .{});
+    // Keep the same string values in the checked arguments and in the forwarded call.
+    for ([_][]const u8{ "action", "to", "text" }) |key| {
+        const field = input.object.getPtr(key) orelse continue;
+        switch (field.*) {
+            .null => field.* = .{ .string = "" },
+            .string => {},
+            else => return coordinator.refuse(arena, "msg: the arguments are not JSON", .{}),
+        }
+    }
     const args = std.json.parseFromValueLeaky(MsgToolArgs, arena, input, .{
         .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return coordinator.refuse(arena, "msg: the arguments are not JSON", .{}),
     };
-    // A list of numbers reads as text: only a string is one.
-    for ([_][]const u8{ "action", "to", "text" }) |key| {
-        const field = input.object.get(key) orelse continue;
-        if (field != .string) {
-            return coordinator.refuse(arena, "msg: the arguments are not JSON", .{});
-        }
-    }
     const action = std.meta.stringToEnum(MsgAction, args.action);
     const head = std.mem.trimStart(u8, args.text, MSG_SPACE);
     if (action != .read and std.mem.startsWith(u8, head, MAIL_APPROVAL_PREFIX)) {
@@ -2872,9 +2876,29 @@ fn wait_args(arena: Allocator, args_json: []const u8) error{ OutOfMemory, NotJso
             .float => |float| float,
             .number_string => |number| std.fmt.parseFloat(f64, number) catch
                 return error.NotJson,
-            .bool, .string, .array, .object => return error.NotJson,
+            .string => |number| try wait_number(number),
+            .bool, .array, .object => return error.NotJson,
         },
     };
+}
+
+/// Read one numeric token. The float parser also takes digit separators, hex fractions,
+/// and case-insensitive special values, none of which are numeric tokens here.
+fn wait_number(number: []const u8) error{NotJson}!f64 {
+    const digits = if (number.len > 0 and (number[0] == '+' or number[0] == '-'))
+        number[1..]
+    else
+        number;
+    if (digits.len == 0 or std.mem.findScalar(u8, digits, '_') != null) return error.NotJson;
+    if (digits[0] == '0' and digits.len > 1) {
+        if (std.ascii.isDigit(digits[1])) return error.NotJson;
+        if (std.ascii.toLower(digits[1]) == 'x' and
+            std.mem.findAny(u8, digits[2..], ".pP") != null) return error.NotJson;
+    } else if (std.ascii.isAlphabetic(digits[0])) {
+        const Special = enum { NaN, Infinity };
+        _ = std.meta.stringToEnum(Special, digits) orelse return error.NotJson;
+    }
+    return std.fmt.parseFloat(f64, number) catch error.NotJson;
 }
 
 fn wait_text(field: ?std.json.Value) error{NotJson}![]const u8 {
@@ -3128,7 +3152,11 @@ pub const CoordCatalog = struct {
         const inner_tools = inner.list();
         const all = try gpa.alloc(Tool, inner_tools.len + TOOLS.len);
         @memcpy(all[0..inner_tools.len], inner_tools);
-        @memcpy(all[inner_tools.len..], &TOOLS);
+        const coordination_tools = all[inner_tools.len..];
+        @memcpy(coordination_tools, &TOOLS);
+        const wait_index = @backingInt(Name.wait);
+        comptime std.debug.assert(std.mem.eql(u8, TOOLS[wait_index].name, @tagName(Name.wait)));
+        coordination_tools[wait_index].listed = coordinator.worker_caller();
         var out: CoordCatalog = .{
             .gpa = gpa,
             .inner = inner,

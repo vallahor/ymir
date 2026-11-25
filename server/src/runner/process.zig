@@ -7814,7 +7814,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
         try testing.expectEqualStrings("yw_1", mails[0].sender);
         try testing.expectEqualStrings(expected.text, mails[0].text);
     }
-    var reply = (try worker_db.reply_take(db, gpa, asked)) orelse return error.NoReply;
+    var reply = (try worker_db.mail_reply_take(db, gpa, asked)) orelse return error.NoReply;
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("yw_2", reply.recipient);
     try testing.expectEqualStrings("project.db", reply.text);
@@ -7999,7 +7999,7 @@ test "runner process: msg refuses unresolved recipients and foreign replies in c
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     try testing.expectEqual(0, try worker_db.mail_unread(db, "x"));
-    var reply = try worker_db.reply_take(db, testing.allocator, asked);
+    var reply = try worker_db.mail_reply_take(db, testing.allocator, asked);
     defer if (reply) |*mail| mail.deinit(testing.allocator);
     try testing.expect(reply == null);
 }
@@ -8356,10 +8356,9 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
         "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
             "\n  5,worker,failed,-\n  6,worker,failed,-\n  7,worker,failed,-",
     ), output.text);
-    var statement = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_1' AND " ++
-        "recipient = ?1 AND text LIKE '%\"cancel\"%yw_c%'");
+    var statement = try db.prepare("SELECT count(*) FROM request WHERE sender = 'yw_1' AND " ++
+        "op = 'control' AND body LIKE '%\"cancel\"%yw_c%'");
     defer statement.finalize();
-    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     _ = try statement.step();
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
 }
@@ -8407,10 +8406,9 @@ test "runner process: done{} in a worker's codemode call checks the result as re
         comptime trace_tail(6, "  1,done,failed,-\n  2,done,failed,-\n  3,done,failed,-\n  " ++
             "4,done,failed,-\n  5,done,failed,-\n  6,done,failed,-"), output.text);
     var statement = try db.prepare(
-        "SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1",
+        "SELECT body FROM request WHERE sender = 'yw_1' AND op = 'control'",
     );
     defer statement.finalize();
-    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     try testing.expect(try statement.step());
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"pass\"") != null);
@@ -8442,10 +8440,9 @@ test "runner process: report{} in a worker's codemode call files the result as d
     try testing.expectEqualStrings("report{}: the host did not take the result (NoReply); " ++
         "call done{} again." ++ comptime trace_tail(1, "  1,report,failed,-"), output.text);
     var statement = try rig.coordination.db.prepare(
-        "SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1",
+        "SELECT body FROM request WHERE sender = 'yw_1' AND op = 'control'",
     );
     defer statement.finalize();
-    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     try testing.expect(try statement.step());
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"issues\"") != null);

@@ -1447,6 +1447,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     ev.on_stmt_error = recover_statement;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
+    var worker_wait: ?Value = null;
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
     try lib.set_fn(ev, ev.globals, "parallel", lua_parallel);
@@ -1461,10 +1462,13 @@ fn setup(ev: *Eval) LuaFailure!void {
         const begin = try lib.builtin(ev, tool.name, lua_begin_tool);
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(begin.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, handle_tools, tool.name, begin);
-        // Client prefixes name the catalog tool. Only the plain wait name is the helper.
+        // Client prefixes name the catalog tool, regardless of the plain wait binding.
         if (std.mem.eql(u8, tool.name, "wait")) {
             try value.raw_set_str(&ev.o, ev.arena, table, "mcp__ymir__wait", f);
             try value.raw_set_str(&ev.o, ev.arena, table, "ymir__wait", f);
+            if (runner.options.coordination) |link| {
+                if (link.worker_wait) worker_wait = f;
+            }
         } else {
             try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
         }
@@ -1511,12 +1515,12 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     try entry_helpers(ev, table);
-    // tools.wait and tools.read_mail route a call by its fields (lua_wait_any).
+    // Only the worker binds tools.wait to its turn-ending tool. Mail stays on the helper.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
     const wait_vals = try ev.arena.alloc(Value, 1);
     wait_vals[0] = mail_wait;
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_vals;
-    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait_any);
+    try value.raw_set_str(&ev.o, ev.arena, table, "wait", worker_wait orelse wait_any);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
@@ -2066,7 +2070,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         form.note = fixed.note;
         dropped = fixed.dropped;
     }
-    const args_json = try call_args(ev, tool.name, fields, &form, dropped);
+    const args_json = try call_args(ev, &tool, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
@@ -3686,13 +3690,14 @@ fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFail
 /// The arguments as one JSON object, without the codemode fields (expect, always).
 fn call_args(
     ev: *Eval,
-    name: []const u8,
+    tool: *const Tool,
     fields: Value,
     form: *CallForm,
     dropped: []const []const u8,
 ) LuaFailure![]const u8 {
     if (fields.kind == .nil) return "{}";
     const t = fields.u.t;
+    const name = tool.name;
     try read_expect(ev, name, t, form);
     const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     var key = NIL;
@@ -3723,9 +3728,42 @@ fn call_args(
         count += 1;
     }
     if (count == 0) return "{}";
+    if (tool.plan_lists) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
     return ev.arena.dupe(u8, text);
+}
+
+/// Mark only untagged empty lists in the native plan payload, not the caller's tables.
+fn plan_arrays(ev: *Eval, source: TableId, copy: TableId) void {
+    const meta = ev.o.tables.items(.meta);
+    if (meta[@backingInt(source)] == .array) return;
+    const step_fields = .{ "needs", "uses", "accept", "skills" };
+    inline for (step_fields ++ .{ "steps", "checks" }) |key| mark_plan_list(ev, source, copy, key);
+    const steps = value.raw_get_str(&ev.o, source, "steps");
+    const sent = value.raw_get_str(&ev.o, copy, "steps");
+    if (steps.kind != .table or sent.kind != .table or steps.u.t == sent.u.t) return;
+    var key = NIL;
+    // Walk only the entries of the supplied steps table, in the same order as its copy.
+    while (value.table_next(&ev.o, steps.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.v.kind != .table or meta[@backingInt(next.v.u.t)] == .array) continue;
+        const step = value.raw_get(&ev.o, sent.u.t, key);
+        if (step.kind != .table or step.u.t == next.v.u.t) continue;
+        inline for (step_fields) |field| mark_plan_list(ev, next.v.u.t, step.u.t, field);
+    }
+}
+
+fn mark_plan_list(ev: *Eval, source: TableId, copy: TableId, key: []const u8) void {
+    const field = value.raw_get_str(&ev.o, source, key);
+    if (field.kind != .table or ev.o.tables.items(.meta)[@backingInt(field.u.t)] != .none) return;
+    const first = value.table_next(&ev.o, field.u.t, NIL) orelse return;
+    if (first.k.kind != .nil) return;
+    const sent = value.raw_get_str(&ev.o, copy, key);
+    if (sent.kind == .table and sent.u.t != field.u.t) {
+        ev.o.tables.items(.meta)[@backingInt(sent.u.t)] = .array;
+    }
 }
 
 fn is_dropped(dropped: []const []const u8, key: []const u8) bool {

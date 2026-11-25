@@ -210,6 +210,68 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqual(run_module.State.running, run.state);
 }
 
+test "workers requests: start leaves the first two mail numbers for the worker and its end" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const started = try rig.go("return start{task='do',name='builder',scout_skip='no files'}");
+    try testing.expect(!started.failed);
+    const run = rig.scheduler.actor.get(0);
+    const first = try db_module.mail_send(rig.db, .{
+        .sender = run.id,
+        .recipient = run.parent,
+        .text = "ready",
+    }, 1);
+    try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "done" } } });
+    const rows = try db_module.mail_take(rig.db, rig.arena.allocator(), "sup:s1", 3);
+    try testing.expectEqual(1, first);
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqual(1, rows[0].id);
+    try testing.expectEqualStrings("ready", rows[0].text);
+    try testing.expectEqual(2, rows[1].id);
+    try testing.expectEqualStrings(db_module.SENDER_YMIR, rows[1].sender);
+}
+
+test "workers requests: mail readers do not show queued requests or pending answers" {
+    const Coordination = @import("../runner/coordination.zig");
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const started = try rig.go("return start{task='do',name='builder',scout_skip='no files'}");
+    try testing.expect(!started.failed);
+    const worker = rig.scheduler.actor.get(0);
+    var reader: Coordination = undefined;
+    try reader.open(testing.allocator, testing.io, rig.fake_clock.clock(), .{
+        .project_db = try arena.dupeSentinel(u8, rig.db.filename(), 0),
+        .planner_db = try arena.dupeSentinel(u8, rig.planner_db.filename(), 0),
+        .caller = .{ .id = worker.id, .session = "s1", .cwd = "/p", .role = .worker },
+    });
+    defer reader.deinit();
+    const catalog = try reader.catalog(.{
+        .context = &rig.context,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const options: codemode.Options = .{ .stop = &rig.stop, .coordination = reader.helpers() };
+    const request: requests.Request = .{ .kind = .cancel, .id = "private-request-marker" };
+    _ = try requests.send(rig.db, arena, worker.id, request, 1);
+    try testing.expectEqual(1, try requests.serve(&rig.scheduler));
+    _ = try requests.send(rig.db, arena, worker.id, request, 2);
+    for ([_][]const u8{
+        "return db{name='project',sql='SELECT sender,recipient,text FROM mail'}.text",
+        "return query{from='mail'}.text",
+        "return tools.worker_look{action='brief',id='builder'}",
+        "return tools.read_mail{timeout=0}",
+        "return tools.msg{action='read',timeout=0}",
+    }) |source| {
+        const result = try codemode.run(testing.allocator, arena, catalog, source, options);
+        errdefer std.debug.print("{s}: {s}\n", .{ source, result.text });
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "private-request-marker") == null);
+        try testing.expect(std.mem.find(u8, result.text, "no such run") == null);
+    }
+}
+
 test "workers tools: start refuses invalid scout recipes before admission" {
     var rig: Rig = undefined;
     try rig.init();
@@ -620,20 +682,42 @@ test "workers tools: a consultant and an oracle start no workers; an oracle's re
     try testing.expectEqual(@as(u32, 1), notices);
 }
 
-test "workers tools: start and plan steps pass the same policy; the worker refuses what it denies" {
+test "workers tools: start, native worker and plan steps enforce both deny rules" {
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
     rig.coordinator.caller.policy =
         \\{"rules":[{"deny":"exec rm *"}]}
     ;
+    const memory = rig.arena.allocator();
+    const project = try rig.tmp.dir.realPathFileAlloc(testing.io, "project.db", memory);
+    const plans = try rig.tmp.dir.realPathFileAlloc(testing.io, "planner.db", memory);
+    var native: @import("../runner/coordination.zig") = undefined;
+    try native.open(testing.allocator, testing.io, rig.fake_clock.clock(), .{
+        .project_db = try memory.dupeSentinel(u8, project, 0),
+        .planner_db = try memory.dupeSentinel(u8, plans, 0),
+        .caller = rig.coordinator.caller,
+    });
+    defer native.deinit();
+    // Use the native worker tool. Its scheduler requests go to this test's host.
+    rig.coordinator.control = native.coordinator.control;
+    native.coordinator.control = rig.direct.control();
+    const started = try rig.go(
+        \\text(tools.worker{action="start", task="b", name="two", scout_skip="no files",
+        \\  policy={rules={{deny="exec git push *"}}}})
+    );
+    rig.coordinator.control = rig.direct.control();
     _ = try rig.go(
         \\start{task="a", name="one", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}
         \\tools.plan{title="P", steps={{title="s1", task="c", scout_skip="no files",
         \\  policy={rules={{deny="exec git push *"}}}}}}
     );
-    try testing.expectEqual(@as(usize, 2), rig.scheduler.actor.entries.items.len);
+    try testing.expectEqual(@as(usize, 3), rig.scheduler.actor.entries.items.len);
+    const expected = try rig.arena.allocator().print("Started {s} (worker) in /p, with no " ++
+        "worktree of its own. You get a message when it ends; keep working meanwhile. " ++
+        "Scout skipped: \"no files\".", .{rig.scheduler.actor.get(0).id});
+    try testing.expectEqualStrings(expected, started.text);
     const roots: policy_module.Roots = .{
         .home = "/h",
         .project = "/p",
@@ -664,8 +748,8 @@ test "workers tools: start and plan steps pass the same policy; the worker refus
         arena.allocator(),
         rig.coordinator.caller.plan,
     )).?;
-    try testing.expectEqualStrings(rig.scheduler.actor.get(1).id, plan.steps[0].who);
-    try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(1).step);
+    try testing.expectEqualStrings(rig.scheduler.actor.get(2).id, plan.steps[0].who);
+    try testing.expectEqual(@as(u32, 1), rig.scheduler.actor.get(2).step);
 }
 
 test "workers tools: decisions is a tool, not a global helper" {
@@ -789,7 +873,7 @@ test "workers tools: plan with a create action shows the outline" {
     try rig.init();
     defer rig.deinit();
     const created = try rig.go(
-        "text(tools.plan{action='create', title='t', steps={{title='s'}}})",
+        "text(tools.plan{action='create', title='t', steps={{title='s',accept={}}}})",
     );
     try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", created.text);
     try testing.expect(!created.failed);
@@ -832,7 +916,7 @@ test "workers tools: plan create keeps its guide data after streaming" {
         .{ .mode = .on },
     );
     defer stream.destroy();
-    const code = "text(tools.plan{action='create',title='t',steps={{title='s'}}})";
+    const code = "text(tools.plan{action='create',title='t',steps={{title='s',accept={}}}})";
     try stream.feed("{\"code\":\"" ++ code ++ "\"}");
     const result = (try stream.finish(rig.arena.allocator(), code, &rig.stop)).?;
     try testing.expectEqualStrings("P1 \"t\" (open, 0/1 done)\n  [>] 1 s", result.text);
@@ -1040,7 +1124,7 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     rig.coordinator.caller.id = "yw_x";
     const replied = try rig.go("return tools.msg{action=\"reply\", id=1, text=\"because\"}");
     try testing.expect(std.mem.find(u8, replied.text, "Answered #1 (to sup:s1).") != null);
-    var reply = (try db_module.reply_take(rig.db, testing.allocator, 1)).?;
+    var reply = (try db_module.mail_reply_take(rig.db, testing.allocator, 1)).?;
     defer reply.deinit(testing.allocator);
     try testing.expectEqualStrings("because", reply.text);
     // The wait tool hands the worker's wait to the runner, which ends the turn with it.
@@ -1078,6 +1162,31 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try testing.expect(std.mem.find(u8, internal.text, "0 rows") != null);
     const bad = try rig.go("return tools.query({from=\"unknown\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
+}
+
+test "workers tools: wait reads seconds from a numeric string" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.coordinator.caller.id = "yw_test";
+    const arena = rig.arena.allocator();
+    for ([_][]const u8{ "\"0\"", "null" }) |zero| {
+        const args = try arena.print("{{\"for\":\"timer\",\"seconds\":{s}}}", .{zero});
+        const result = try rig.coordinator.call(arena, .wait, args);
+        try testing.expectEqualStrings("wait timer: how many seconds?", result.text);
+        try testing.expect(result.failed);
+    }
+    for ([_][]const u8{ "01", "Infinityy", "nan", "1_2", "0x1p4" }) |invalid| {
+        const args = try arena.print("{{\"for\":\"timer\",\"seconds\":\"{s}\"}}", .{invalid});
+        const result = try rig.coordinator.call(arena, .wait, args);
+        try testing.expectEqualStrings("wait: the arguments are not JSON", result.text);
+        try testing.expect(result.failed);
+    }
+    const timer = "{\"for\":\"timer\",\"seconds\":\"1.25\"}";
+    const waited = try rig.coordinator.call(arena, .wait, timer);
+    const success = "Waiting: your turn ends here; you go on when it comes.";
+    try testing.expectEqualStrings(success, waited.text);
+    try testing.expectEqual(1.25, (rig.direct.turn_wait orelse return error.TestNoWait).seconds);
 }
 
 test "workers tools: wait gives the reference refusals and hands each kind to the runner" {
@@ -1188,6 +1297,25 @@ test "workers tools: approval: msg refuses the wake prefix and a reply to a wake
     );
     const replied = try rig.go(script);
     try testing.expect(std.mem.find(u8, replied.text, Coordinator.MSG_APPROVAL_REFUSED) != null);
+}
+
+test "workers tools: msg reads null string fields as empty strings" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    for ([_][]const u8{
+        "{\"action\":\"read\",\"text\":null}",
+        "{\"action\":\"read\",\"to\":null}",
+    }) |args| {
+        const result = try rig.coordinator.call(arena, .msg, args);
+        try testing.expectEqualStrings("No unread messages.", result.text);
+        try testing.expect(!result.failed);
+    }
+    const result = try rig.coordinator.call(arena, .msg, "{\"action\":null}");
+    try testing.expectEqualStrings("msg: unknown action \"\". Actions: " ++
+        "progress, send, call, reply, read, forward, sent.", result.text);
+    try testing.expect(result.failed);
 }
 
 test "workers tools: the msg tool reads its arguments as the reference does" {

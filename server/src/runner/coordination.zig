@@ -5203,7 +5203,7 @@ fn wait_mail(
             if (mails.len > 0) return .{
                 .text = try NoteSources.mail_delivery(arena, coordination.io, mails),
             };
-        } else if (try db_module.reply_take(coordination.db, gpa, call)) |reply| {
+        } else if (try db_module.mail_reply_take(coordination.db, gpa, call)) |reply| {
             var got = reply;
             defer got.deinit(gpa);
             var text: std.Io.Writer.Allocating = .init(arena);
