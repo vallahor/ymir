@@ -1273,7 +1273,10 @@ fn worker_start(
         };
     };
     var forwarded: std.json.ObjectMap = .empty;
-    for ([_][]const u8{ "task", "name", "step", "of", "model", "effort", "worktree", "group", "scout", "scout_skip", "lessons", "metadata" }) |key| {
+    for ([_][]const u8{
+        "task",     "name",  "step",  "of",         "model",   "effort",
+        "worktree", "group", "scout", "scout_skip", "lessons", "metadata",
+    }) |key| {
         if (object.get(key)) |field| try forwarded.put(arena, key, field);
     }
     const payload = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = forwarded }, .{});

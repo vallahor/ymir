@@ -1056,7 +1056,8 @@ fn start_metadata(arena: Allocator, given: ?std.json.Value) Allocator.Error!?Dec
             },
             .specialty => {
                 if (field != .string or field.string.len > METADATA_TAG_BYTES_MAX) return null;
-                declared.specialty = std.meta.stringToEnum(run_module.Specialty, field.string) orelse
+                const Specialty = run_module.Specialty;
+                declared.specialty = std.meta.stringToEnum(Specialty, field.string) orelse
                     return null;
                 if (declared.specialty == .unknown) return null;
             },

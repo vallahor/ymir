@@ -350,7 +350,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 .ready => |tree| {
                     try entry.run.set(actor.gpa, "wt_path", tree.path);
                     try entry.run.set(actor.gpa, "wt_branch", tree.branch);
-                    if (entry.run.wt_base.len == 0) try entry.run.set(actor.gpa, "wt_base", tree.base);
+                    if (entry.run.wt_base.len == 0) {
+                        try entry.run.set(actor.gpa, "wt_base", tree.base);
+                    }
                     try entry.run.set(actor.gpa, "wt_notice", tree.notice);
                     entry.retained_ready = needs_retained_check(&entry.run);
                     if (entry.retained_ready) {

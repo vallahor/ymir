@@ -439,7 +439,9 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
         if (scheduler.options.cleaner) |cleaner| {
             if (cleaner.reserves(index)) {
                 // A resume waits for the check; a cleanup decision cannot.
-                if (msg == .@"resume") return scheduler.resume_hold(msg.@"resume".run, msg.@"resume".text);
+                if (msg == .@"resume") {
+                    return scheduler.resume_hold(msg.@"resume".run, msg.@"resume".text);
+                }
                 return error.CleanupBusy;
             }
         }
@@ -623,7 +625,8 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
     };
     assert(index < scheduler.actor.entries.items.len);
     const added = scheduler.actor.get(index);
-    db_module.event_add(scheduler.db, scheduler.clock.wall_ms(), added.id, .start, added.task) catch |err|
+    const at = scheduler.clock.wall_ms();
+    db_module.event_add(scheduler.db, at, added.id, .start, added.task) catch |err|
         std.log.warn("workers: the start event of {s} was not written: {t}", .{ added.id, err });
     return index;
 }
