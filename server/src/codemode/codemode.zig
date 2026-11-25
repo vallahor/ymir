@@ -2091,11 +2091,11 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const traced = if (helper) |h| Trace.ENTRIES.contains(h) else false;
     if (traced) {
         try refuse_after_read_error(ev, runner);
-        if (runner.trace) |*t| {
-            index = try t.entry_start(runner.arena, at_of(ev), helper.?);
-            t.inner += 1;
-        }
+        if (runner.trace) |*t| index = try t.entry_start(runner.arena, at_of(ev), helper.?);
     }
+    // Every helper's own calls are inner: only an edit, write, bash or MCP call of a helper
+    // gets a row, without a label, and its failure is no expected fail.
+    if (runner.trace) |*t| t.inner += 1;
     const runs_runner = if (helper) |h| switch (h) {
         .tests, .headless => true,
         else => false,
@@ -2105,9 +2105,9 @@ fn lua_entry(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     const result = call(ev, given, inner);
     runner.helper_depth -= 1;
     if (runs_runner) runner.runner_depth -= 1;
+    if (runner.trace) |*t| t.inner -= 1;
     if (traced) {
         if (runner.trace) |*t| {
-            t.inner -= 1;
             if (index) |i| {
                 if (result) |out| {
                     t.entry_end(i, entry_failed(ev, helper, out));
