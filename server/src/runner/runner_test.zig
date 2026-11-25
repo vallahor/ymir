@@ -1281,6 +1281,65 @@ fn start_turn(runner: *Runner, id: u32) !void {
     try run_turn(runner);
 }
 
+test "runner: a policy card's Deny asks for a note, and the refusal carries the note" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const policy = try Policy.load(
+        testing.allocator,
+        &.{"{\"rules\":[{\"ask\":\"exec npm publish *\"}]}"},
+        .{ .project = fixture.root, .workspace = fixture.root },
+    );
+    var gate: PolicyGate = .init(
+        testing.allocator,
+        testing.io,
+        policy,
+        .main,
+        fixture.clock.clock(),
+    );
+    defer gate.deinit();
+    fixture.fake.gate = gate.agent_gate();
+    fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"npm publish\"}" };
+    var runner = try Runner.open(
+        testing.allocator,
+        testing.io,
+        &fixture.out.writer,
+        fixture.options(fixture.root, null),
+    );
+    defer runner.close();
+    gate.db = runner.writer.db;
+
+    // The rule's card offers Deny; the Deny opens an input for the note, and the call waits.
+    try start_turn(&runner, 1);
+    try respond_json(&runner, 2, "{\"value\":\"Deny\"}");
+    const denied = try fixture.take();
+    defer testing.allocator.free(denied);
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"options\":[\"Allow once\",\"Allow" ++
+        " for this session\",\"Always in this project\",\"Deny\"]}}"));
+    try testing.expectEqual(@as(usize, 1), count(denied, "\"decision\":{\"value\":\"Deny\"}"));
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"kind\":\"input\",\"title\":\"Why" ++
+        " not? (optional: the model sees this note)\""));
+    try testing.expectEqual(@as(usize, 2), count(denied, "\"method\":\"request/dialog\""));
+    try testing.expectEqual(@as(usize, 0), count(denied, "fake tool refused"));
+    try testing.expect(runner.open_request().len > 0);
+
+    // The client's note resolves the input; the model's refusal ends with the note.
+    try respond_json(&runner, 3, "{\"value\":\" use the staging registry \"}");
+    try run_turn(&runner);
+    const noted = try fixture.take();
+    defer testing.allocator.free(noted);
+    try testing.expectEqual(@as(usize, 1), count(
+        noted,
+        "\"decision\":{\"value\":\" use the staging registry \"}",
+    ));
+    try testing.expectEqual(@as(usize, 1), count(noted, "\"id\":3,\"result\":{\"seq\":"));
+    try testing.expect(count(
+        noted,
+        "fake tool refused: the user denied it: use the staging registry\"",
+    ) >= 1);
+    try testing.expectEqual(@as(usize, 0), count(noted, "\"type\":\"request.opened\""));
+    try testing.expectEqualStrings("", runner.open_request());
+}
+
 test "runner: an allow_session answer leaves that action out of the next refusal and the next card" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -1371,6 +1430,12 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"value\":\"Deny\"}}}}",
         .{runner.approval_rpc},
     ));
+    // The Deny's note input: the host cancels it, so the refusal has no note.
+    try runner.handle_line(try std.mem.print(
+        &reply_buffer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"cancelled\":true}}}}",
+        .{runner.approval_rpc},
+    ));
     try run_turn(&runner);
     const refused_card = try fixture.take();
     defer testing.allocator.free(refused_card);
@@ -1378,7 +1443,11 @@ test "runner: an allow_session answer leaves that action out of the next refusal
         refused_card,
         "\"decision\":{\"value\":\"Deny\"}",
     ));
-    try testing.expect(count(refused_card, "fake tool refused: the user denied it") >= 1);
+    try testing.expectEqual(@as(usize, 1), count(
+        refused_card,
+        "\"decision\":{\"cancelled\":true}",
+    ));
+    try testing.expect(count(refused_card, "fake tool refused: the user denied it\"") >= 1);
 
     // The next refusal names the deny rule and leaves the granted action out.
     fixture.fake.tool = .{ .id = "c1", .name = "bash", .args = "{\"command\":\"rm a; git push\"}" };
@@ -6135,6 +6204,8 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     var card: ask_card.Card = .init(testing.allocator, testing.io);
     defer card.deinit();
     runner.ask_card = &card;
+    // The card outlives the runner's close, as in a session.
+    defer runner.ask_card = null;
     const AskCall = struct {
         place: ask_card.Place,
         stop: std.atomic.Value(bool) = .init(false),
@@ -6224,6 +6295,104 @@ test "runner: ask_user's card is a request/dialog select; its answer goes to the
     try testing.expectEqual(@as(usize, 1), count(closed, "\"decision\":{\"cancelled\":true}"));
     try testing.expectEqual(@as(usize, 1), count(closed, "\"id\":8,\"error\":"));
     try testing.expectEqual(@as(usize, 1), count(closed, "conflict"));
+}
+
+test "runner: a close with an open question card stops the call and cancels the card once" {
+    const ask_card = @import("ask_card.zig");
+    const AskCall = struct {
+        place: ask_card.Place,
+        stop: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        arena: std.heap.ArenaAllocator,
+        text: []const u8 = "",
+        failed: bool = false,
+        fn run(call: *@This()) void {
+            const args = "{\"questions\":[{\"question\":\"Pending shutdown?\",\"options\":[" ++
+                "{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}";
+            defer call.done.store(true, .release);
+            const result = ask_card.ask_user(
+                call.arena.allocator(),
+                call.place,
+                args,
+                &call.stop,
+            ) catch return;
+            call.text = result.text;
+            call.failed = result.failed;
+        }
+        /// The call ended within 1 s; else the test stops it and fails.
+        fn ended_in_time(call: *@This()) !bool {
+            for (0..1000) |_| {
+                if (call.done.load(.acquire)) return true;
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            call.stop.store(true, .release);
+            return false;
+        }
+    };
+    for ([_]bool{ false, true }) |abort_first| {
+        const fixture = try Fixture.init();
+        defer fixture.deinit();
+        var runner = try fixture.open();
+        var closed = false;
+        defer if (!closed) runner.close();
+        var card: ask_card.Card = .init(testing.allocator, testing.io);
+        defer card.deinit();
+        runner.ask_card = &card;
+        // The card outlives the runner's close, as in a session.
+        defer runner.ask_card = null;
+        try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+            "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"ask\"}}}");
+        try testing.expect(runner.busy());
+        var call: AskCall = .{
+            .place = .{
+                .card = &card,
+                .answers = null,
+                .cwd = fixture.root,
+                .session = "s_1",
+                .clock = fixture.clock.clock(),
+            },
+            .arena = .init(testing.allocator),
+        };
+        defer call.arena.deinit();
+        const thread = try std.Thread.spawn(.{}, AskCall.run, .{&call});
+        defer thread.join();
+        var registered = false;
+        for (0..1000) |_| {
+            try runner.ask_poll();
+            registered = runner.ask_request.items.len > 0;
+            if (registered) break;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        if (!registered) call.stop.store(true, .release);
+        try testing.expect(registered);
+        if (abort_first) {
+            for ([_][]const u8{ "2", "3" }) |id| {
+                var line_buffer: [160]u8 = undefined;
+                const interrupt = try std.mem.print(&line_buffer, "{{\"jsonrpc\":\"2.0\"," ++
+                    "\"id\":{s},\"method\":\"turn/interrupt\"," ++
+                    "\"params\":{{\"session\":\"s_1\"}}}}", .{id});
+                try runner.handle_line(interrupt);
+            }
+            // The abort stops the call as the agent's stop does in a session; the card stays
+            // open until the runner polls, and the session closes first.
+            call.stop.store(true, .release);
+            try testing.expect(try call.ended_in_time());
+        }
+        runner.close();
+        closed = true;
+        errdefer std.debug.print("abort first: {}\n{s}\n", .{ abort_first, fixture.out.written() });
+        try testing.expect(try call.ended_in_time());
+        try testing.expect(call.failed);
+        try testing.expectEqualStrings(ask_card.STOPPED, call.text);
+        // One request.opened, then exactly one request.resolved: cancelled.
+        const out = fixture.out.written();
+        try testing.expectEqual(@as(usize, 1), count(out, "\"type\":\"request.opened\""));
+        try testing.expectEqual(@as(usize, 1), count(out, "\"type\":\"request.resolved\""));
+        try testing.expectEqual(@as(usize, 1), count(out, "\"decision\":{\"cancelled\":true}"));
+        const opened_at = std.mem.find(u8, out, "\"type\":\"request.opened\"").?;
+        const resolved_at = std.mem.find(u8, out, "\"type\":\"request.resolved\"").?;
+        try testing.expect(opened_at < resolved_at);
+    }
 }
 
 test "runner: a new session can read the project backlog answer" {
@@ -6585,6 +6754,8 @@ test "runner: a grant card is a select; an Allow writes secret_grants to its lay
     var card: ask_card.Card = .init(testing.allocator, testing.io);
     defer card.deinit();
     runner.ask_card = &card;
+    // The card outlives the runner's close, as in a session.
+    defer runner.ask_card = null;
     const GrantCall = struct {
         card: *ask_card.Card,
         path: []const u8,

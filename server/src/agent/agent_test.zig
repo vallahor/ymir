@@ -1497,6 +1497,61 @@ test "agent core: a denied ask gives the gate's mode or rule text, else the defa
     try h.finish();
 }
 
+test "agent core: a deny with a note gives the rule text with the note" {
+    const Gate = struct {
+        fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
+            return .{ .ask = .{
+                .call_id = call.id,
+                .what = "npm publish",
+                .refused = "Blocked: the user did not allow it (the project policy rule " ++
+                    "\"ask exec npm publish *\").",
+            } };
+        }
+    };
+    const replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "ls" } },
+        .{ .script = .{ .text = "a" } },
+    };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    var t: TestTools = .{};
+    defer t.runs.deinit(testing.allocator);
+    h.native.tools = t.tools();
+    h.native.gate = .{ .check_fn = Gate.check };
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    var call_id: [64]u8 = undefined;
+    var call_id_len: usize = 0;
+    var nonce: seam.ApprovalNonce = .none;
+    var waited: u32 = 0;
+    while (call_id_len == 0) : (waited += 1) {
+        if (waited >= 10_000) return error.Timeout;
+        const output = agent.next() orelse return error.TestUnexpectedResult;
+        switch (output) {
+            .approval => |approval| {
+                call_id_len = approval.call_id.len;
+                @memcpy(call_id[0..call_id_len], approval.call_id);
+                nonce = approval.nonce;
+            },
+            else => try testing.io.sleep(.fromMilliseconds(1), .awake),
+        }
+    }
+    agent.deny(.{ .call_id = call_id[0..call_id_len], .nonce = nonce }, "use the staging registry");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pull(&h.native, &out, null);
+    const results = h.native.history.items()[2].blocks;
+    try testing.expectEqualStrings(
+        "Blocked: the user did not allow it (the project policy rule \"ask exec npm publish *\")" ++
+            ": use the staging registry\n" ++ NO_CHANGE_GUIDE,
+        results[0].tool_result.parts[0].text,
+    );
+    try testing.expect(results[0].tool_result.is_error);
+    try testing.expectEqualStrings("", t.runs.items);
+    try h.finish();
+}
+
 test "agent core: a stop during an approval refuses the call with the mode text and the guide" {
     const Gate = struct {
         fn check(_: ?*anyopaque, call: seam.ToolCall) seam.GateResult {
