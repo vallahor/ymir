@@ -1211,6 +1211,53 @@ test "scout inventory: trim the first rich row and reserve source for enrichment
     try testing.expect(std.mem.find(u8, reserved.text, "source size/budget limit;") != null);
 }
 
+test "scout inventory: classify generated banners and qualify only direct methods" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const files = [_]File{
+        .{ .path = "src/generated.zig", .data = "// Code generated; DO NOT EDIT.\nfn hidden() void {}" },
+        .{ .path = "src/class.py", .data = "class Box:\n    def draw(self):\n" ++
+            "        def nested():\n            pass\n        return nested()\n" },
+        .{ .path = "src/tests/readme.md", .data = "# Intro\n" },
+        .{ .path = "src/settings.yml", .data = "# settings\n" },
+        .{ .path = "src/real.zig", .data = "fn real() void {}\n// Generated; do not edit.\n" },
+    };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    const result = try fixture.scout.call(arena, "{\"path\":\"src\",\"depth\":2}", true);
+    try testing.expect(!result.failed);
+    const items = (try object(arena, result.details_json)).get("items").?.array.items;
+    var seen: u8 = 0;
+    for (items) |item| {
+        const row = item.object;
+        const path = row.get("path").?.string;
+        if (std.mem.eql(u8, path, "generated.zig")) {
+            try testing.expectEqualStrings("generated", row.get("kind").?.string);
+            try testing.expect(row.get("symbols") == null);
+            try testing.expect(row.get("evidence") == null);
+            seen += 1;
+        } else if (std.mem.eql(u8, path, "class.py")) {
+            const symbols = row.get("symbols").?.array.items;
+            try testing.expectEqual(2, symbols.len);
+            try testing.expectEqualStrings("Box.draw", symbols[1].object.get("name").?.string);
+            try testing.expectEqualStrings("method", symbols[1].object.get("kind").?.string);
+            seen += 1;
+        } else if (std.mem.eql(u8, path, "tests/readme.md")) {
+            try testing.expectEqualStrings("test", row.get("role").?.string);
+            seen += 1;
+        } else if (std.mem.eql(u8, path, "settings.yml")) {
+            try testing.expect(row.get("role") == null);
+            seen += 1;
+        } else if (std.mem.eql(u8, path, "real.zig")) {
+            try testing.expectEqualStrings("file", row.get("kind").?.string);
+            seen += 1;
+        }
+    }
+    try testing.expectEqual(5, seen);
+}
+
 test "scout inventory: declarations cite measured source and stop before the next page" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

@@ -30,12 +30,22 @@ pub fn fill(
     var kept: std.ArrayList(pages.Symbol) = .empty;
     for (defs) |d| {
         if (d.kind == .constant or d.kind == .variable) continue;
+        if (d.depth > 0 and !(d.depth == 1 and d.kind == .method)) continue;
         if (kept.items.len == SYMBOLS_MAX) {
             row.more_symbols += 1;
             continue;
         }
         const signature = if (d.signature.len <= 160) d.signature else try arena.print("{s}…", .{d.signature[0..160]});
-        try kept.append(arena, .{ .name = d.name, .kind = d.kind, .line = d.first, .last = d.last, .signature = signature });
+        var name = d.name;
+        if (d.kind == .method and d.depth == 1 and d.parent.len > 0) {
+            const prefix = try arena.print("{s}.", .{d.parent});
+            if (!std.mem.startsWith(u8, name, prefix)) {
+                name = try std.mem.concat(arena, u8, &.{ prefix, name });
+            }
+        }
+        try kept.append(arena, .{
+            .name = name, .kind = d.kind, .line = d.first, .last = d.last, .signature = signature,
+        });
     }
     if (row.more_symbols > 0) row.outline = outline;
     if (kept.items.len == 0) return;
