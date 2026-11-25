@@ -66,7 +66,8 @@ pub const GREP_FILE_BYTES_MAX: usize = 4 << 20;
 pub const GREP_SHOWN_DEFAULT: u32 = 100;
 /// expand: match lines outside every definition listed after the rows at most.
 const GREP_OUTSIDE_MAX: u32 = 20;
-pub const FIND_SHOWN_DEFAULT: u32 = 200;
+/// find's paths shown when the call gives no limit.
+pub const FIND_SHOWN_DEFAULT: u32 = 1000;
 pub const LS_SHOWN_DEFAULT: u32 = 500;
 pub const SHOWN_MAX: u32 = 5000;
 /// Bytes of a hit line in the text; a longer line is cut and ends with "…".
@@ -6682,6 +6683,59 @@ test "harness files: grep rows and find paths sort by part, before the limit cut
         };
     }
 }
+
+/// Puts `count` files in `folder` and expects the exact find text for them: all of them, or the
+/// first `limit` with the shown line. The walk answers first, then rg and fff when they are here.
+fn expect_find_lists(fixture: *Fixture, folder: []const u8, count: u32, limit: ?u32) !void {
+    const arena = fixture.arena_state.allocator();
+    for (0..count) |i| try fixture.put(try arena.print("{s}/f{d:0>4}.txt", .{ folder, i }), "");
+    const shown = if (limit) |cut| @min(cut, count) else count;
+    var expected: Io.Writer.Allocating = .init(arena);
+    const w = &expected.writer;
+    try w.print("summary: {d} files in 1 folder\n", .{count});
+    if (shown < count)
+        try w.print("shown: {d} of {d} files (limit={d} shows all)\n", .{ shown, count, count });
+    try w.print("\"{s}/\"[{d}]: ", .{ folder, shown });
+    for (0..shown) |i| try w.print("{s}f{d:0>4}.txt", .{ if (i == 0) "" else ",", i });
+    try w.writeByte('\n');
+    const args = if (limit) |cut| try arena.print(
+        "{{\"pattern\":\"*.txt\",\"path\":\"{s}\",\"limit\":{d}}}",
+        .{ folder, cut },
+    ) else try arena.print("{{\"pattern\":\"*.txt\",\"path\":\"{s}\"}}", .{folder});
+    const walked = try fixture.search(find, args, false);
+    try testing.expectEqualStrings(expected.written(), walked.text);
+    const calls = [_]ParityCall{.{ .find = true, .args = args }};
+    _ = try expect_backends_agree(fixture, &calls, &.{walked.text});
+}
+
+test "harness files: find lists 150 files whole on every backend" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_find_lists(&fixture, "n150", 150, null);
+}
+
+test "harness files: find lists 201 files whole on every backend" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_find_lists(&fixture, "n201", 201, null);
+}
+
+test "harness files: find lists 500 files whole on every backend" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_find_lists(&fixture, "n500", 500, null);
+}
+
+test "harness files: find cuts 500 files at an explicit limit of 300 on every backend" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try expect_find_lists(&fixture, "n500", 500, 300);
+}
+
 
 test "harness files: a grep on a path that moved names the same name elsewhere in the checkout" {
     var fixture: Fixture = undefined;
