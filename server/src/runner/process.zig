@@ -9791,6 +9791,9 @@ fn expect_model_request(
     if (wire == .chat) try write_chat_request_tree(tmp.dir, io);
     const root = try std.fs.path.join(arena, &.{ home, "repo" });
     const worker = extension == .worker;
+    // An empty .git folder is no repository: Git would find the one around the temporary
+    // folder, and the trust would take that tree.
+    if (!worker) try test_git_init(arena, root);
     const launch = if (worker)
         try request_worker_checkout(arena, io, home, root)
     else if (wire == .chat)
