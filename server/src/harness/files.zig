@@ -1451,6 +1451,15 @@ fn list_matching(
             },
             .bytes => |bytes| {
                 var result: Walk = .{ .backend = .rg };
+                // rg enters no linked folder: a listed path is the real folder and its name.
+                const real_start = Io.Dir.cwd().realPathFileAlloc(
+                    context.io,
+                    start,
+                    arena,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return result,
+                };
                 var paths = std.mem.splitScalar(u8, bytes, 0);
                 while (paths.next()) |path| {
                     const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
@@ -1459,8 +1468,7 @@ fn list_matching(
                         .backend = .rg,
                         .failure = try listing_stopped(arena, .rg, err),
                     };
-                    const path_full = try std.fs.path.join(arena, &.{ start, name });
-                    if (!try search_admits(arena, context, path_full)) continue;
+                    if (!try listed_admits(arena, context, start, real_start, name)) continue;
                     if (result.files.items.len >= WALK_FILES_MAX) {
                         result.truncated = true;
                         break;
@@ -1480,6 +1488,53 @@ fn list_matching(
                 .failure = try stopped(arena, "find", cause),
             },
         };
+}
+
+/// `search_admits` for an entry of the walk folder `full` (`relative` from the start): a link
+/// is left out, and the real path of any other entry comes from the real start. An entry of
+/// unknown kind takes the full lookup.
+fn entry_admits(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    real_start: ?[]const u8,
+    relative: []const u8,
+    entry: Io.Dir.Entry,
+) error{OutOfMemory}!bool {
+    switch (entry.kind) {
+        .sym_link => return false,
+        .unknown => return search_admits(
+            arena,
+            context,
+            try std.fs.path.join(arena, &.{ full, entry.name }),
+        ),
+        else => {},
+    }
+    const base = real_start orelse return false;
+    const real = if (relative.len == 0)
+        try std.fs.path.join(arena, &.{ base, entry.name })
+    else
+        try std.fs.path.join(arena, &.{ base, relative, entry.name });
+    return canonical_search_admits(arena, context, real);
+}
+
+/// `search_admits` for a file that rg listed under `start`, whose real path is `real_start`:
+/// the file is still there and is not a link, and its path from the real folder is admitted.
+fn listed_admits(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    start: []const u8,
+    real_start: []const u8,
+    name: []const u8,
+) error{OutOfMemory}!bool {
+    const full = try std.fs.path.join(arena, &.{ start, name });
+    if (rules.env_file(full)) return false;
+    const stat = Io.Dir.cwd().statFile(context.io, full, .{ .follow_symlinks = false }) catch
+        return false;
+    if (stat.kind == .sym_link) return false;
+    return canonical_search_admits(arena, context, try std.fs.path.join(arena, &.{
+        real_start, name,
+    }));
 }
 
 fn search_admits(
@@ -1632,6 +1687,16 @@ fn walk_until(
     else
         .{};
     var result: Walk = .{};
+    // The walk enters no link: the real path of an entry is the real start, the folders
+    // between and the name. Resolved once; null admits no entry, as each lookup would fail.
+    const real_start: ?[]const u8 = if (access == null) null else Io.Dir.cwd().realPathFileAlloc(
+        io,
+        start,
+        arena,
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
     var stack: std.ArrayList(Pending) = .empty;
     try stack.append(arena, .{ .relative = "", .rules = outer });
     var opened: u32 = 0;
@@ -1677,8 +1742,8 @@ fn walk_until(
             if (std.mem.eql(u8, entry.name, ".git")) git_here = true;
             if (rules.env_file(entry.name)) continue;
             if (access) |context| {
-                const candidate = try std.fs.path.join(arena, &.{ full, entry.name });
-                if (!try search_admits(arena, context, candidate)) continue;
+                if (!try entry_admits(arena, context, full, real_start, relative, entry))
+                    continue;
             }
             if (library != null and entry.kind != .directory and entry.kind != .file) continue;
             const name = try arena.dupe(u8, entry.name);
@@ -5557,6 +5622,123 @@ test "harness files: rg deadline after EOF and folder listing failures reach the
     const canceled = try fixture.call(read, args, false);
     try testing.expect(canceled.failed);
     try testing.expectEqualStrings(catalog.INTERRUPTED, canceled.text);
+}
+
+test "harness files: find resolves no real path per file that rg lists" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    const Probe = struct {
+        threadlocal var paths: u32 = 0;
+
+        fn path(p: ?*anyopaque, f: Io.File, buf: []u8) Io.File.RealPathError!usize {
+            paths += 1;
+            return testing.io.vtable.fileRealPath(p, f, buf);
+        }
+
+        fn name_path(
+            p: ?*anyopaque,
+            d: Io.Dir,
+            name: []const u8,
+            buf: []u8,
+        ) Io.Dir.RealPathFileError!usize {
+            paths += 1;
+            return testing.io.vtable.dirRealPathFile(p, d, name, buf);
+        }
+    };
+    var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
+    defer searcher.deinit();
+    var vtable = testing.io.vtable.*;
+    vtable.fileRealPath = Probe.path;
+    vtable.dirRealPathFile = Probe.name_path;
+    fixture.context.io.vtable = &vtable;
+    const counts = [_]u32{ 2, 6 };
+    var resolved: [counts.len]u32 = undefined;
+    for (counts, &resolved) |count, *paths| {
+        var listing: std.ArrayList(u8) = .empty;
+        var expected: std.ArrayList(u8) = .empty;
+        try expected.print(arena, "summary: {d} files in 1 folder\n\"./\"[{d}]: ", .{
+            count, count,
+        });
+        for (0..count) |n| {
+            const name = try arena.print("f{d}.txt", .{n});
+            try fixture.put(name, "x\n");
+            try listing.print(arena, "./{s}\\0", .{name});
+            try expected.print(arena, "{s}{s}", .{ if (n == 0) "" else ",", name });
+        }
+        try expected.append(arena, '\n');
+        try fixture.tmp.dir.writeFile(io, .{
+            .sub_path = "rg",
+            .flags = .{ .permissions = .fromMode(0o700) },
+            .data = try arena.print("#!/bin/sh\nprintf '{s}'\n", .{listing.items}),
+        });
+        if (searcher.rg == null)
+            try searcher.configure(.{ .path_env = fixture.context.root, .order = .rg });
+        Probe.paths = 0;
+        const listed = try find(
+            arena,
+            &fixture.context,
+            Args.parse(arena, "{\"pattern\":\"*.txt\"}"),
+            false,
+            .{ .searcher = &searcher, .stop = .after_ms(io, null, 5_000) },
+        );
+        try testing.expectEqualStrings(expected.items, listed.text);
+        paths.* = Probe.paths;
+    }
+    // The real path of the search folder only: none per listed file.
+    try testing.expectEqual(resolved[0], resolved[1]);
+}
+
+test "harness files: the walk resolves no real path per file it lists" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const Probe = struct {
+        threadlocal var paths: u32 = 0;
+
+        fn path(p: ?*anyopaque, f: Io.File, buf: []u8) Io.File.RealPathError!usize {
+            paths += 1;
+            return testing.io.vtable.fileRealPath(p, f, buf);
+        }
+
+        fn name_path(
+            p: ?*anyopaque,
+            d: Io.Dir,
+            name: []const u8,
+            buf: []u8,
+        ) Io.Dir.RealPathFileError!usize {
+            paths += 1;
+            return testing.io.vtable.dirRealPathFile(p, d, name, buf);
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.fileRealPath = Probe.path;
+    vtable.dirRealPathFile = Probe.name_path;
+    fixture.context.io.vtable = &vtable;
+    const counts = [_]u32{ 2, 6 };
+    var resolved: [counts.len]u32 = undefined;
+    for (counts, &resolved) |count, *paths| {
+        var expected: std.ArrayList(u8) = .empty;
+        try expected.print(arena, "summary: {d} files in 1 folder\n\"sub/\"[{d}]: ", .{
+            count, count,
+        });
+        for (0..count) |n| {
+            const name = try arena.print("f{d}.txt", .{n});
+            try fixture.put(try arena.print("sub/{s}", .{name}), "x\n");
+            try expected.print(arena, "{s}{s}", .{ if (n == 0) "" else ",", name });
+        }
+        try expected.append(arena, '\n');
+        Probe.paths = 0;
+        const listed = try fixture.search(find, "{\"pattern\":\"*.txt\"}", false);
+        try testing.expectEqualStrings(expected.items, listed.text);
+        paths.* = Probe.paths;
+    }
+    // The real path of the search folder only: none per listed file.
+    try testing.expectEqual(resolved[0], resolved[1]);
 }
 
 test "harness files: rg records survive the enrichment limit with their context" {
