@@ -231,7 +231,7 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         const ready = try fixture.take();
         defer testing.allocator.free(ready);
         try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"param" ++
-            "s\":{\"session\":\"s_1\",\"last_seq\":0,\"trusted\":true}}\n", ready);
+            "s\":{\"session\":\"s_1\",\"last_seq\":0,\"trusted\":true,\"hosts\":null}}\n", ready);
 
         try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params" ++
             "\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");

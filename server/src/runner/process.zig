@@ -3678,7 +3678,8 @@ const SessionAnswer = struct {
     given: bool,
 };
 
-/// The one trust decision of a session. A worker with `YMIR_TRUST` takes its parent's answer;
+/// The one trust decision of a session. A worker with `YMIR_TRUST` takes its parent's answer
+/// and accepted hosts;
 /// a denial names the worker's own tree, whose files must stay out of its prompt. A grant counts
 /// only when it is the tree of both the project root and the launch folder. Saved trust must
 /// hold for both trees, as the files of both reach the agent. A worker without `YMIR_TRUST`
@@ -3693,8 +3694,14 @@ fn session_trust(
 ) std.mem.Allocator.Error!SessionAnswer {
     if (request.worker) {
         if (environ_map.get("YMIR_TRUST")) |worker_trust| {
-            if (std.mem.eql(u8, worker_trust, "1"))
-                return .{ .answer = .{ .trusted = true, .root = request.root }, .given = true };
+            if (std.mem.eql(u8, worker_trust, "1")) return .{
+                .answer = .{
+                    .trusted = true,
+                    .root = request.root,
+                    .hosts = try worker_hosts(arena, environ_map),
+                },
+                .given = true,
+            };
             return .{
                 .answer = .{ .trusted = false, .root = request.launch_root },
                 .given = true,
@@ -3713,6 +3720,22 @@ fn session_trust(
         return .{ .answer = project, .given = false };
     const own = try workspace_trust_of(arena, io, layout, environ_map, home, request.launch);
     return .{ .answer = if (own.trusted) project else own, .given = false };
+}
+
+/// The `net_allow` hosts that a trusted worker's parent accepted: `YMIR_TRUST_HOSTS`, a JSON
+/// list, or `null` for every host. A missing or bad value accepts none.
+fn worker_hosts(
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) std.mem.Allocator.Error!?[]const []const u8 {
+    const text = environ_map.get("YMIR_TRUST_HOSTS") orelse return &.{};
+    const hosts = std.json.parseFromSliceLeaky(?[]const []const u8, arena, text, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return &.{},
+        };
+    const list = hosts orelse return null;
+    return list[0..@min(list.len, @import("../settings/layers.zig").SHARED_HOSTS_MAX)];
 }
 
 /// Is `grant` the working-tree root of each of `folders`?
@@ -10450,6 +10473,70 @@ test "workspace trust: a worker denial names the worker's own tree" {
     try testing.expectEqualStrings(worktree, denied.root);
     try env.put("YMIR_TRUST", "1");
     try testing.expect((try session_trust(arena, io, &layout, &env, base, request)).answer.trusted);
+}
+
+test "workspace trust: a trusted worker's settings take the parent's accepted hosts and its prompt the tree's files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "project/.ymir", "state", "home" }) |folder| try tmp.dir.createDirPath(io, folder);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.ymir/settings.json",
+        .data = "{\"net_allow\":[\"a.example\",\"b.example\"]}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/AGENTS.md", .data = "WORKER-RULE" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const shared = try std.fs.path.join(arena, &.{ project, ".ymir", "settings.json" });
+    try test_git_init(arena, project);
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("YMIR_TRUST", "1");
+    try env.put("YMIR_TRUST_HOSTS", "[\"a.example\"]");
+    const request: SessionTrust = .{
+        .worker = true,
+        .root = project,
+        .launch = project,
+        .launch_root = project,
+        .grant = null,
+    };
+    const answer = (try session_trust(arena, io, &layout, &env, home, request)).answer;
+    try testing.expect(answer.trusted);
+    const loaded = try files.load(arena, io, .cwd(), .{ .shared = shared }, answer.tree());
+    try testing.expectEqualStrings(
+        "[\"a.example\"]",
+        loaded.stack.get(.project_shared).get("net_allow") orelse "",
+    );
+    const loads = try tree_loads(arena, io, "", project, project, project, home, answer);
+    var found = false;
+    for (loads.instructions) |item| {
+        if (std.mem.find(u8, item.text, "WORKER-RULE") != null) found = true;
+    }
+    try testing.expect(found);
+
+    // A parent trusted for every host (a process root or a grant) passes every host on.
+    try env.put("YMIR_TRUST_HOSTS", "null");
+    const every = (try session_trust(arena, io, &layout, &env, home, request)).answer;
+    try testing.expect(every.hosts == null);
+    // A list that is missing or does not read accepts no host.
+    for ([_][]const u8{ "[1]", "" }) |text| {
+        if (text.len == 0) {
+            _ = env.swapRemove("YMIR_TRUST_HOSTS");
+        } else try env.put("YMIR_TRUST_HOSTS", text);
+        const none = (try session_trust(arena, io, &layout, &env, home, request)).answer;
+        try testing.expectEqual(0, (none.hosts orelse return error.EveryHost).len);
+    }
 }
 
 test "runner process: the trust feed loads the tree's instructions, project checks and notes and trusts the secrets, the sandbox switch and the Claude child" {

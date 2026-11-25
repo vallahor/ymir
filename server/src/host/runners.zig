@@ -38,6 +38,8 @@ pub const REAP_GRACE_NS: u64 = 5 * std.time.ns_per_s;
 pub const EXIT_WAIT_NS: u64 = 200 * std.time.ns_per_ms;
 /// Client messages kept while a runner starts; past it a request gets overloaded.
 pub const BACKLOG_MAX: u32 = 1024;
+/// The most bytes of a runner's accepted hosts that the host keeps for its workers.
+pub const TRUST_HOSTS_BYTES_MAX: u32 = 64 * 1024;
 pub const BACKLOG_BYTES_MAX: u32 = 2 * frame.OUTPUT_BYTES_MAX;
 /// Bytes queued for one runner; past it a request gets overloaded.
 pub const RUNNER_OUT_BYTES: u32 = 2 * frame.OUTPUT_BYTES_MAX;
@@ -80,6 +82,9 @@ pub const Runner = struct {
     backlog: std.ArrayList(Backlog) = .empty,
     backlog_bytes: u32 = 0,
     workspace_trusted: bool = false,
+    /// The `net_allow` hosts that the trust accepted, as the runner sent them: a JSON list, or
+    /// `null` for every host; empty: none. The session's workers get them.
+    trust_hosts: []u8 = &.{},
     has_process: bool = false,
     child: process.Child = undefined,
     ready_timer: ?TimerId = null,
@@ -343,12 +348,16 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
         if (!entry.ready) {
             const params = host.object_members(list, "params", &params_buffer);
             if (members_module.find(params, "trusted")) |bit| entry.workspace_trusted = bit.kind == .true;
+            keep_hosts(h, entry, params);
             runner_ready(h, slot);
         }
         return;
     }
     if (note == .@"runner/trusted") {
-        if (entry.ready) entry.workspace_trusted = true;
+        if (entry.ready) {
+            entry.workspace_trusted = true;
+            keep_hosts(h, entry, host.object_members(list, "params", &params_buffer));
+        }
         return;
     }
     if (note == .@"runner/failed") {
@@ -383,6 +392,19 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     const id_member = members_module.find(list, "id") orelse return;
     const params_value = if (members_module.find(list, "params")) |params| params.value else "null";
     ask(h, slot, id_member.value, method, params_value);
+}
+
+/// Keeps the `hosts` member of a runner's trust note for its workers: a JSON list or null.
+fn keep_hosts(h: *Host, entry: *Runner, params: []const Member) void {
+    h.gpa.free(entry.trust_hosts);
+    entry.trust_hosts = &.{};
+    const hosts = members_module.find(params, "hosts") orelse return;
+    switch (hosts.kind) {
+        .array, .null => {},
+        .object, .string, .number, .true, .false => return,
+    }
+    if (hosts.value.len > TRUST_HOSTS_BYTES_MAX) return;
+    entry.trust_hosts = h.gpa.dupe(u8, hosts.value) catch &.{};
 }
 
 /// `runner/oracle {seed, generation, row}` of a main session (runner `slot`): the capture of
@@ -1118,6 +1140,7 @@ fn maybe_free(h: *Host, slot: u32) void {
     cancel_timer(h, &entry.exit_timer);
     cancel_timer(h, &entry.reap_timer);
     h.gpa.free(entry.session);
+    h.gpa.free(entry.trust_hosts);
     const gen = entry.gen;
     entry.* = .{ .gen = gen };
 }
