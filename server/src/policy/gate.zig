@@ -324,6 +324,39 @@ pub fn allows_read(
     );
 }
 
+pub const ReadRoots = check_module.ReadRoots;
+
+/// The roots of `allows_read_in`, resolved once for the paths of one call (a search lists
+/// many). The caller keeps them in that call's arena: they never outlive the call.
+pub fn read_roots(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+) std.mem.Allocator.Error!ReadRoots {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    return check_module.read_roots(arena, &gate.policy, try gate.resolver_now(arena));
+}
+
+/// `allows_read` with the roots that `read_roots` gave earlier in the same call.
+pub fn allows_read_in(
+    gate: *PolicyGate,
+    arena: std.mem.Allocator,
+    roots: *const ReadRoots,
+    path: []const u8,
+) std.mem.Allocator.Error!bool {
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const list: check_module.GrantList = .{ .items = gate.granted.items };
+    return check_module.allows_read_in(
+        arena,
+        &gate.policy,
+        path,
+        try gate.resolver_now(arena),
+        roots,
+        list.grants(),
+    );
+}
+
 /// Negative rg globs for a search rooted inside the workspace. Null means the decision needs
 /// file metadata, a grant, or layer precedence which a negative glob cannot represent.
 pub fn search_excludes(
