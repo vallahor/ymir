@@ -124,7 +124,9 @@ pub fn pin(
         const target = std.mem.print(&file_buffer, "{s}" ++ sep ++ fff.LIBRARY_NAME, .{tmp}) catch
             return error.NameTooLong;
         library.install(io, target) catch |err| {
-            cwd.deleteFile(io, target) catch |e| if (e != error.FileNotFound) return error.PinFailed;
+            cwd.deleteFile(io, target) catch |e| {
+                if (e != error.FileNotFound) return error.PinFailed;
+            };
             std.log.warn("workers: the pin has no fff library: {t}", .{err});
         };
     }
