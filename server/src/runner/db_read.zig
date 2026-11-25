@@ -1433,6 +1433,58 @@ test "db read: a syntax error needs no names or notes" {
     }
 }
 
+const CheckedNotes = struct {
+    threadlocal var checked = false;
+
+    fn real_path(
+        ctx: ?*anyopaque,
+        file: std.Io.File,
+        buffer: []u8,
+    ) std.Io.File.RealPathError!usize {
+        const size = try testing.io.vtable.fileRealPath(ctx, file, buffer);
+        if (std.mem.endsWith(u8, buffer[0..size], "notes.json")) checked = true;
+        return size;
+    }
+};
+
+test "project notes: db schema takes notes from its own tree" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var external = try fixture_db(tmp.dir, arena, "items.db");
+    defer external.close();
+    try external.exec("CREATE TABLE gadget(value)");
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const place: Query.Place = .{
+        .project = external,
+        .planner = external,
+        .session = "",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    try tmp.dir.createDirPath(testing.io, "tree/.ymir");
+    const notes: Notes = .{ .root = try tmp.dir.realPathFileAlloc(testing.io, "tree", arena) };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"name\":\"items.db\",\"schema\":true}";
+    const file = "tree/" ++ project_notes.FILE;
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = file, .data =
+        \\{"db":[{"name":"items.db","note":"fixture"}]}
+    });
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.fileRealPath = CheckedNotes.real_path;
+    io.vtable = &vtable;
+    CheckedNotes.checked = false;
+    const own = try db(place, io, arena, args, &stop, notes);
+    try testing.expectEqualStrings("gadget: value\nnote: fixture", own.text);
+    try testing.expect(CheckedNotes.checked);
+    try tmp.dir.rename(file, tmp.dir, "moved.json", testing.io);
+    try tmp.dir.symLink(testing.io, "../../moved.json", file, .{});
+    const moved = try db(place, testing.io, arena, args, &stop, notes);
+    try testing.expectEqualStrings("gadget: value", moved.text);
+}
+
 test "db read: external files cannot alias state or disclose credentials" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
