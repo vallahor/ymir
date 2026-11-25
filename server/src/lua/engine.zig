@@ -149,7 +149,7 @@ pub fn run(gpa: Allocator, h: host.Host, source: []const u8, options: Options) E
         return fail(h, if (m.len > 0) m else "the script does not parse");
     }
     var ev: Eval = undefined;
-    return run_tree_at(gpa, arena, &ev, h, p.ast, options);
+    return run_tree_at(arena, &ev, h, p.ast, options);
 }
 
 /// Runs a chunk the caller parsed already: the parse that checked the script is the one that
@@ -162,13 +162,12 @@ pub fn run_tree(gpa: Allocator, h: host.Host, tree: ast.Ast, options: Options) E
         .limit = MEM_BOUND_FACTOR * options.mem_limit,
     };
     var ev: Eval = undefined;
-    return run_tree_at(gpa, guard.allocator(), &ev, h, tree, options);
+    return run_tree_at(guard.allocator(), &ev, h, tree, options);
 }
 
 /// `run_tree` in the caller's run arena and evaluator: both outlive the call, so a failed run
 /// can go on (`resume_tree`). `tree` lives as long as the evaluator.
 pub fn run_tree_at(
-    gpa: Allocator,
     arena: Allocator,
     ev: *Eval,
     h: host.Host,
@@ -183,7 +182,8 @@ pub fn run_tree_at(
         return fail(h, m);
     }
     try ev.init(arena, h);
-    ev.io.core.gpa = gpa;
+    // the file buffers count against the run's memory bound, as its values do
+    ev.io.core.gpa = arena;
     defer if (!options.keep) ev.io.core.deinit_files();
     ev.lib_ctx = options.lib_ctx;
     ev.prelude_sites = options.prelude_sites;
@@ -411,7 +411,7 @@ pub fn run_streamed(
     defer p.deinit();
     var ev: Eval = undefined;
     try ev.init(arena, h);
-    ev.io.core.gpa = gpa;
+    ev.io.core.gpa = arena;
     defer ev.io.core.deinit_files();
     ev.lib_ctx = options.lib_ctx;
     ev.prelude_sites = options.prelude_sites;

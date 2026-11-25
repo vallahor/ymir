@@ -100,26 +100,52 @@ test "codemode os: a signed exit keeps the failure on the outer call" {
     }
 }
 
-test "codemode io: reused file slots keep closed tables separate" {
+test "codemode io: a run keeps more than 256 files open, and closed tables stay separate" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     var fake: Fake = .{ .arena = arena };
     var stop: std.atomic.Value(bool) = .init(false);
+    // 300 open files: past the old 256 handle limit. A tmpfile is a buffer, not an OS handle.
     const source =
         \\local first = assert(io.tmpfile()); assert(first:close())
         \\for i=1,300 do local f=assert(io.tmpfile()); assert(f:close()) end
-        \\local keep={}; for i=1,253 do keep[i]=assert(io.tmpfile()) end
-        \\assert(io.type(first)=='closed file' and io.type(keep[1])=='file')
+        \\local keep={}; for i=1,300 do keep[i]=assert(io.tmpfile()) end
+        \\assert(io.type(first)=='closed file' and io.type(keep[300])=='file')
         \\assert(not pcall(first.write,first,'old'))
-        \\local f, why, code = io.tmpfile()
-        \\assert(f == nil and code == 24); return why
+        \\assert(keep[300]:write('last')); assert(keep[300]:seek('set') == 0)
+        \\local last = keep[300]:read('a')
+        \\for i=1,300 do assert(keep[i]:close()) end
+        \\return #keep .. ' ' .. last .. ' ' .. io.type(keep[1])
     ;
     const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{
         .stop = &stop,
     });
-    try testing.expectEqualStrings("io: file handle limit reached", result.text);
+    try testing.expectEqualStrings("300 last closed file", result.text);
     try testing.expect(!result.failed);
+    try testing.expectEqual(0, fake.results.items.len);
+}
+
+test "codemode io: the bytes of io buffers count against the run's memory bound" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    // The bound is 4 MiB; the 64 KiB string is made once, and 100 writes put 6.4 MiB in the
+    // buffer, under the 64 MiB one file may hold.
+    const source =
+        \\local f = assert(io.tmpfile()); local s = string.rep('x', 1 << 16)
+        \\for i = 1, 100 do assert(f:write(s)) end
+        \\return f:seek('end')
+    ;
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{
+        .stop = &stop,
+        .mem_limit = 1 << 20,
+    });
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "not enough memory") != null);
     try testing.expectEqual(0, fake.results.items.len);
 }
 
