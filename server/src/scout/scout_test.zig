@@ -1228,6 +1228,61 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
     });
 }
 
+test "scout tool: a plain scout runs one orient, symbols or occurrences query" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    const inventory = "scout depth, offset, limit, mode, watch=true and an external path " ++
+        "without symbol or pattern need the inventory listing, which is not available; use " ++
+        "queries: tools.scout{path=\"src\",queries={{id=\"o\",op=\"orient\"}}}";
+    try check_refusals(&fixture, arena, &.{
+        .{
+            .request = "{\"symbol\":\"a\",\"pattern\":\"b\"}",
+            .text = "use queries to combine symbol and pattern",
+        },
+        .{ .request = "{\"path\":\"src\",\"depth\":2}", .text = inventory },
+        .{ .request = "{\"offset\":0}", .text = inventory },
+        .{ .request = "{\"limit\":5}", .text = inventory },
+        .{ .request = "{\"mode\":\"tree\"}", .text = inventory },
+        .{ .request = "{\"watch\":true}", .text = inventory },
+        .{ .request = "{\"path\":\"/elsewhere\"}", .text = inventory },
+        // With symbol or pattern the call is composed: watch=true is refused there.
+        .{
+            .request = "{\"symbol\":\"helper\",\"watch\":true}",
+            .text = "composed scout watch=true is unsupported",
+        },
+    });
+    // watch=false on a composed call stops after admission: no folder or file is read.
+    const stopped = try fixture.scout.call(
+        arena,
+        "{\"path\":\"src\",\"queries\":[{\"id\":\"o\",\"op\":\"orient\"}],\"watch\":false}",
+        false,
+    );
+    try testing.expect(!stopped.failed);
+    try expect_text("scout watch stopped", stopped.text);
+    try testing.expectEqual(0, fixture.memory.reads);
+    const Case = struct { request: []const u8, header: []const u8 };
+    for ([_]Case{
+        .{ .request = "{\"path\":\"src\"}", .header = "orientation (orient): ok" },
+        // No path: the project root.
+        .{ .request = "{}", .header = "orientation (orient): ok" },
+        .{ .request = "{\"symbol\":\"helper\"}", .header = "symbols (symbols): ok" },
+        .{
+            .request = "{\"path\":\"src\",\"pattern\":\"twice\"}",
+            .header = "occurrences (occurrences): ok",
+        },
+    }) |case| {
+        const result = try fixture.scout.call(arena, case.request, false);
+        try testing.expect(!result.failed);
+        if (std.mem.find(u8, result.text, case.header) == null) {
+            std.debug.print("Missing: {s}\nTool result:\n{s}\n", .{ case.header, result.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
 
 test "scout tool: expansion checks ownership, roots, target access and version" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);

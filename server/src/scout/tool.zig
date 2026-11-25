@@ -107,6 +107,10 @@ pub const Scout = struct {
         }
         var access: CallTree = .init(scout.access_tree());
         defer access.deinit(scout.io);
+        if (try plain_request(arena, request, access.base.checkout)) |plain| switch (plain) {
+            .composed => |composed| request = composed,
+            .failure => |reason| return failure(reason),
+        };
         var dispatch: LibraryRoots.Dispatch = .{ .request = request };
         if (scout.library_roots) |roots| {
             dispatch = try roots.prepare(arena, request, .scout);
@@ -233,6 +237,11 @@ pub const Scout = struct {
             return .{ .failure = reason };
         if (try followup.blocked_selectors(arena, tree, parsed.queries)) |reason|
             return .{ .failure = reason };
+        // A stop is admission only: no folder, ignore file or source is read
+        // (a0301b53d:src/harness/scout_query.odin:744-745).
+        if (query.get(request, "watch")) |watch| {
+            if (watch == .bool and !watch.bool) return .stopped;
+        }
         var result = switch (try query.run(
             arena,
             tree,
@@ -680,6 +689,78 @@ const CallTree = struct {
         }
     }
 };
+
+/// A plain scout made into a composed one, or why it cannot run.
+const Plain = union(enum) { composed: JsonValue, failure: []const u8 };
+
+/// The controls of the inventory listing, which a plain scout without symbol or pattern asks
+/// for. That listing is not built here yet: the call fails and names them.
+const INVENTORY_MISSING = "scout depth, offset, limit, mode, watch=true and an external path " ++
+    "without symbol or pattern need the inventory listing, which is not available; use " ++
+    "queries: tools.scout{path=\"src\",queries={{id=\"o\",op=\"orient\"}}}";
+
+/// A plain scout (no queries, expand, run, investigation_id or mode) as the reference reads it
+/// (a0301b53d:src/harness/scout_scopes.odin:128-145): `symbol` gives one symbols query,
+/// `pattern` one occurrences query, else one orient query with the id "orientation"; with no
+/// path or paths the path is ".". The other controls stay. null: not a plain scout.
+fn plain_request(
+    arena: Allocator,
+    request: JsonValue,
+    checkout: []const u8,
+) Allocator.Error!?Plain {
+    if (request != .object) return null;
+    const object = request.object;
+    for ([_][]const u8{ "queries", "expand", "run", "investigation_id" }) |key| {
+        if (object.get(key) != null) return null;
+    }
+    if (object.get("mode")) |mode| {
+        if (mode == .string and mode.string.len > 0) return .{ .failure = INVENTORY_MISSING };
+    }
+    const symbol = object.get("symbol");
+    const pattern = object.get("pattern");
+    if (symbol != null and pattern != null) {
+        return .{ .failure = "use queries to combine symbol and pattern" };
+    }
+    var composed: std.json.ObjectMap = .empty;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "symbol") or std.mem.eql(u8, key, "pattern")) continue;
+        try composed.put(arena, key, entry.value_ptr.*);
+    }
+    if (object.get("path") == null and object.get("paths") == null) {
+        try composed.put(arena, "path", .{ .string = "." });
+    }
+    if (symbol == null and pattern == null) {
+        // watch=false stops after admission, on the composed route.
+        const stop = if (object.get("watch")) |watch| watch == .bool and !watch.bool else false;
+        for ([_][]const u8{ "depth", "offset", "limit", "watch" }) |key| {
+            if (object.get(key) != null and !(stop and std.mem.eql(u8, key, "watch")))
+                return .{ .failure = INVENTORY_MISSING };
+        }
+        const roots = try query.parse_roots(arena, .{ .object = composed }, checkout);
+        if (roots == .request and has_external(roots.request.roots)) {
+            return .{ .failure = INVENTORY_MISSING };
+        }
+    }
+    var spec: std.json.ObjectMap = .empty;
+    if (symbol) |value| {
+        try spec.put(arena, "id", .{ .string = "symbols" });
+        try spec.put(arena, "op", .{ .string = "symbols" });
+        try spec.put(arena, "symbol", value);
+    } else if (pattern) |value| {
+        try spec.put(arena, "id", .{ .string = "occurrences" });
+        try spec.put(arena, "op", .{ .string = "occurrences" });
+        try spec.put(arena, "pattern", value);
+    } else {
+        try spec.put(arena, "id", .{ .string = "orientation" });
+        try spec.put(arena, "op", .{ .string = "orient" });
+    }
+    var queries = std.json.Array.init(arena);
+    try queries.append(.{ .object = spec });
+    try composed.put(arena, "queries", .{ .array = queries });
+    return .{ .composed = .{ .object = composed } };
+}
 
 fn has_external(roots: []const []const u8) bool {
     for (roots) |root| {
