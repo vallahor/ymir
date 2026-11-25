@@ -1452,11 +1452,14 @@ fn list_matching(
             .bytes => |bytes| {
                 var result: Walk = .{ .backend = .rg };
                 // rg enters no linked folder: a listed path is the real folder and its name.
-                const real_start = Io.Dir.cwd().realPathFileAlloc(context.io, start, arena) catch |err|
-                    switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => return result,
-                    };
+                const real_start = Io.Dir.cwd().realPathFileAlloc(
+                    context.io,
+                    start,
+                    arena,
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return result,
+                };
                 var paths = std.mem.splitScalar(u8, bytes, 0);
                 while (paths.next()) |path| {
                     const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
