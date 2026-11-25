@@ -244,6 +244,8 @@ const Phase = enum(u8) {
 /// plus one character of lookahead for the cut at a UTF-8 boundary.
 pub const CleanText = struct {
     head: []const u8,
+    tail: []const u8,
+    diagnostics: []const u8,
     bytes: u64,
     newlines: u64,
     ends_line: bool,
@@ -252,6 +254,8 @@ pub const CleanText = struct {
 
 const CleanCapture = struct {
     scanner: CleanScanner = .{},
+    tail: std.ArrayList(u8) = .empty,
+    diagnostics: @import("bash_known.zig").DiagnosticLines = .{},
     head: std.ArrayList(u8) = .empty,
     bytes: u64 = 0,
     newlines: u64 = 0,
@@ -261,6 +265,10 @@ const CleanCapture = struct {
     fn feed(capture: *CleanCapture, gpa: std.mem.Allocator, raw: []const u8, final: bool) void {
         var rest = raw;
         while (capture.scanner.next(&rest, final)) |part| {
+            keep_tail(&capture.tail, gpa, part);
+            capture.diagnostics.feed(gpa, part, false) catch {
+                capture.failed = true;
+            };
             const room = cap.OUT_MAX + 4 - capture.head.items.len;
             capture.head.appendSlice(gpa, part[0..@min(room, part.len)]) catch {
                 capture.failed = true;
@@ -269,6 +277,9 @@ const CleanCapture = struct {
             capture.newlines += std.mem.count(u8, part, "\n");
             capture.ends_line = part[part.len - 1] == '\n';
         }
+        if (final) capture.diagnostics.feed(gpa, "", true) catch {
+            capture.failed = true;
+        };
     }
 };
 
@@ -405,7 +416,11 @@ const Output = struct {
 
     fn deinit(output: *Output, gpa: std.mem.Allocator, io: Io) void {
         output.close(io);
-        if (output.clean) |*capture| capture.head.deinit(gpa);
+        if (output.clean) |*capture| {
+            capture.head.deinit(gpa);
+            capture.tail.deinit(gpa);
+            capture.diagnostics.deinit(gpa);
+        }
         output.mask.deinit(gpa);
         output.head.deinit(gpa);
         output.tail.deinit(gpa);
@@ -495,6 +510,9 @@ const Output = struct {
                 if (capture.failed) return error.OutOfMemory;
                 break :blk .{
                     .head = try arena.dupe(u8, capture.head.items),
+                    .tail = try arena.dupe(u8, capture.tail.items[capture.tail.items.len -|
+                        TAIL_MAX..]),
+                    .diagnostics = try arena.dupe(u8, capture.diagnostics.kept.items),
                     .bytes = capture.bytes,
                     .newlines = capture.newlines,
                     .ends_line = capture.ends_line,

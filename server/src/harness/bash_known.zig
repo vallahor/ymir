@@ -1000,6 +1000,60 @@ fn parse_err_line(l: []const u8) ?ErrLine {
     return .{ .file = t[0..c1], .line = n.n, .col = col, .text = message };
 }
 
+/// Error locations in a long stream, including lines outside its retained head and tail.
+/// Keep only lines accepted by the same parser as the short path. Pending rustc text
+/// and a partial input line are each bounded, including a line without a delimiter.
+pub const DiagnosticLines = struct {
+    const LINE_BYTES_MAX = 4096;
+    line: std.ArrayList(u8) = .empty,
+    pending: std.ArrayList(u8) = .empty,
+    kept: std.ArrayList(u8) = .empty,
+    errors: u32 = 0,
+    warnings: u32 = 0,
+
+    pub fn feed(d: *DiagnosticLines, gpa: Allocator, bytes: []const u8, final: bool) !void {
+        if (d.errors >= ERRORS_MAX) return;
+        var rest = bytes;
+        while (rest.len != 0) {
+            const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+            const room = LINE_BYTES_MAX - d.line.items.len;
+            try d.line.appendSlice(gpa, rest[0..@min(end, room)]);
+            if (end == rest.len) break;
+            try d.finish(gpa);
+            if (d.errors >= ERRORS_MAX) return;
+            rest = rest[end + 1 ..];
+        }
+        if (final) try d.finish(gpa);
+    }
+
+    fn finish(d: *DiagnosticLines, gpa: Allocator) !void {
+        const line = d.line.items;
+        defer d.line.clearRetainingCapacity();
+        if (std.mem.startsWith(u8, line, "error") or std.mem.startsWith(u8, line, "warning")) {
+            d.pending.clearRetainingCapacity();
+            try d.pending.appendSlice(gpa, line);
+        }
+        const loc = parse_err_line(line) orelse return;
+        const pending = loc.text.len == 0;
+        if (is_warning(if (pending) d.pending.items else loc.text)) {
+            if (d.warnings >= ERRORS_MAX) return;
+            d.warnings += 1;
+        } else d.errors += 1;
+        if (pending) {
+            try d.kept.appendSlice(gpa, d.pending.items);
+            try d.kept.append(gpa, '\n');
+        }
+        try d.kept.appendSlice(gpa, line);
+        try d.kept.append(gpa, '\n');
+    }
+
+    pub fn deinit(d: *DiagnosticLines, gpa: Allocator) void {
+        d.kept.deinit(gpa);
+        d.pending.deinit(gpa);
+        d.line.deinit(gpa);
+    }
+};
+
 /// The error locations in `text`, errors before warnings, at most ERRORS_MAX. For the
 /// `[errors: n]` lines of a failed bash call and the check block.
 pub fn error_lines(arena: Allocator, text: []const u8) Allocator.Error![]const ErrLine {

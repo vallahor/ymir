@@ -501,7 +501,117 @@ test "harness bash: a failed spill save keeps the clean counts and names no file
     const marker = "[ymir: output cut here; this text is incomplete: " ++
         "6,000 of 48,000 bytes, lines 1–2000 of 16000; the whole output was not saved]\n";
     try testing.expectEqual(6000 + marker.len, result.text.len);
+    for (0..2000) |i| try testing.expectEqualStrings("ab\n", result.text[i * 3 ..][0..3]);
     try testing.expectEqualStrings(marker, result.text[6000..]);
+}
+
+test "harness bash: a short stderr spill keeps the same clean cut" {
+    try skip_windows();
+    for ([_]bool{ false, true }) |short| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const arena = fixture.arena_state.allocator();
+        const command = "awk 'BEGIN {for(i=0;i<15997;i++) printf \"ab\\r\\n\"}' >&2";
+        // Replace the source of the final stderr copy with a real one-byte file.
+        const source = if (short) command ++
+            "; for i in {1..200}; do set -- ../spill/bash-*.log; " ++
+            "test -s \"$1\" && break; sleep .01; done; " ++
+            "mv \"$1\" \"$1.old\" && printf x >\"$1\"" else command;
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = source }, .{});
+        const result = fixture.bash(args);
+        try testing.expect(!result.failed);
+        const obj = (try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            result.details_json,
+            .{},
+        )).object;
+        const path = obj.get("spill");
+        try testing.expectEqual(!short, path != null);
+        const location = if (path) |value| blk: {
+            const raw = try Io.Dir.cwd().readFileAlloc(
+                testing.io,
+                value.string,
+                arena,
+                .limited(65536),
+            );
+            try testing.expectEqual(9 + 15997 * 4, raw.len);
+            break :blk try arena.print(
+                "whole output: {s}; read that file, not this text",
+                .{value.string},
+            );
+        } else "the whole output was not saved";
+        const prefix = "[stderr]\n";
+        try testing.expectEqualStrings(prefix, result.text[0..prefix.len]);
+        for (0..1999) |i| try testing.expectEqualStrings("ab\n", result.text[9 + 3 * i ..][0..3]);
+        const marker = try arena.print("[ymir: output cut here; this text is incomplete: " ++
+            "6,006 of 48,000 bytes, lines 1–2000 of 15998; {s}]\n", .{location});
+        try testing.expectEqualStrings(marker, result.text[6006..]);
+    }
+}
+
+test "harness bash: text and details use the same clean streams" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const Case = struct {
+        command: []const u8,
+        clean: []const u8,
+        raw: usize,
+        binary: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .command = "printf 'a\\033]x\\ny\\007b'", .clean = "ab", .raw = 8 },
+        .{ .command = "printf '\\000'", .clean = "", .raw = 1, .binary = true },
+        .{
+            .command = "printf '\\033]'; printf '%060000d' 0; printf '\\007ok'",
+            .clean = "ok",
+            .raw = 60005,
+        },
+        .{
+            .command = "printf 'start\\033]'; printf '%070000d' 0; printf '\\007end'",
+            .clean = "startend",
+            .raw = 70011,
+        },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = case.command }, .{});
+        for ([_]bash_module.Presentation{ .script, .direct }) |mode| {
+            const result = fixture.bash_as(args, mode);
+            try testing.expect(!result.failed);
+            const value = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                result.details_json,
+                .{},
+            );
+            const obj = value.object;
+            const ms = obj.get("ms").?.integer;
+            const path = if (case.binary) obj.get("spill").?.string else "";
+            const clean = if (case.binary)
+                try arena.print("[binary output: 1 bytes; whole output: {s}]\n", .{path})
+            else
+                case.clean;
+            const text = if (mode == .script) clean else try arena.print(
+                "{s}{s}[exit 0 · {d} ms]\n",
+                .{ clean, if (case.binary) "" else "\n", ms },
+            );
+            try testing.expectEqualStrings(text, result.text);
+            const spill = if (case.binary) try arena.print(",\"spill\":\"{s}\"", .{path}) else "";
+            const tail = if (mode == .script) try arena.print(",\"tail\":\"{s}\"", .{
+                std.mem.trimEnd(u8, clean, "\n"),
+            }) else "";
+            const expected = try arena.print(
+                "{{\"exit\":0,\"ms\":{d},\"stdout_bytes\":{d},\"stderr_bytes\":0,\"warm\":true," ++
+                    "\"lines\":1,\"bytes\":{d}{s}{s},\"cwd\":\"{s}\",\"files\":[],\"errors\":[]}}",
+                .{ ms, case.raw, case.raw, spill, tail, fixture.root },
+            );
+            try testing.expectEqualStrings(expected, result.details_json);
+        }
+    }
 }
 
 test "harness bash: script details keep the last whole character and the last thirty lines" {

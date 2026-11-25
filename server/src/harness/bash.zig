@@ -254,39 +254,24 @@ fn stderr_sep(out: cap.Parts) []const u8 {
     return if (out.tail[out.tail.len - 1] == '\n') "" else "\n";
 }
 
-/// One stream cut to its share: a quarter head, the rest from its end; null for binary data.
-/// `line0`: the lines of the spill file before this stream. `base`: as `preview_of`.
-fn stream_text(
+fn render_part(
     arena: std.mem.Allocator,
     parts: cap.Parts,
     max: u64,
-    lines_max: u64,
+    lines: u64,
     path: []const u8,
     line0: u64,
-    base: []const u8,
-) error{OutOfMemory}!?[]const u8 {
-    const bytes_max: u32 = @intCast(@min(max, cap.CAP));
+) error{OutOfMemory}![]const u8 {
     const kept = (try cap.cut(
         arena,
         parts,
-        bytes_max,
-        bytes_max / 4,
-        @intCast(@min(lines_max, cap.OUT_LINES)),
+        @intCast(max),
+        @intCast(max / 4),
+        @intCast(lines),
         path,
         line0,
-    )) orelse {
-        const cleaned = try model_text.clean(arena, parts.head);
-        if (cleaned.binary) return null;
-        return try cwd_relative(arena, cleaned.text, base);
-    };
-    const head = try model_text.clean(arena, kept.head);
-    const tail = try model_text.clean(arena, kept.tail);
-    if (head.binary or tail.binary) return null;
-    return try std.mem.concat(arena, u8, &.{
-        try cwd_relative(arena, head.text, base),
-        kept.note,
-        try cwd_relative(arena, tail.text, base),
-    });
+    )) orelse return parts.head;
+    return std.mem.concat(arena, u8, &.{ kept.head, kept.note, kept.tail });
 }
 
 /// The file with the whole raw output (stdout, `[stderr]`, stderr): the one the process thread
@@ -308,116 +293,83 @@ fn whole_spill(
     return (try spill.write(arena, kind, raw)) orelse "";
 }
 
-/// The output of a command with stderr apart: stdout, then `[stderr]` and stderr. Only both
-/// over the tool cap are cut: each stream keeps its share (`share`) of the bytes and of the
-/// lines, and the cut notes name the spill file with both streams. A spill file the process
-/// thread did not write (both under HEAD_MAX, too many lines) is written here. A binary stream
-/// is a note with its size and the spill file. `base`: as `preview_of`.
-fn preview_split(
+const Streams = struct {
+    out: Procs.CleanText,
+    err: Procs.CleanText,
+    path: []const u8,
+
+    fn read(
+        arena: std.mem.Allocator,
+        spill: *Spill,
+        kind: []const u8,
+        finished: Procs.Finished,
+    ) error{OutOfMemory}!Streams {
+        var out = try clean_stream(arena, finished.output, finished.cut, finished.clean);
+        const raw = finished.err;
+        var err = try clean_stream(arena, raw.output, raw.cut, raw.clean);
+        const path = if (out.binary or err.binary)
+            try whole_spill(arena, spill, kind, finished)
+        else
+            "";
+        if (out.binary) out = measured(try binary_note(arena, finished.total, path), false);
+        if (err.binary) err = measured(try binary_note(arena, finished.err.total, path), false);
+        return .{ .out = out, .err = err, .path = path };
+    }
+
+    fn label(streams: Streams) []const u8 {
+        return if (streams.err.bytes == 0) "" else if (streams.out.bytes == 0 or
+            streams.out.ends_line) "[stderr]\n" else "\n[stderr]\n";
+    }
+
+    fn size(streams: Streams) cap.Size {
+        const out = streams.out;
+        const err = streams.err;
+        return .{
+            .bytes = out.bytes + streams.label().len + err.bytes,
+            .lines = out.newlines + err.newlines + @intFromBool(out.bytes > 0 and !out.ends_line) +
+                @intFromBool(err.bytes > 0) + @intFromBool(err.bytes > 0 and !err.ends_line),
+        };
+    }
+};
+
+fn display_parts(
+    arena: std.mem.Allocator,
+    clean: Procs.CleanText,
+    base: []const u8,
+) error{OutOfMemory}!cap.Parts {
+    const head = try cwd_relative(arena, clean.head, base);
+    if (clean.head.len == clean.bytes) return .of_text(head);
+    return .{
+        .head = head,
+        .tail = try cwd_relative(arena, clean.tail, base),
+        .total = clean.bytes,
+        .newlines = clean.newlines,
+    };
+}
+
+fn direct_output(
     arena: std.mem.Allocator,
     spill: *Spill,
     kind: []const u8,
     finished: Procs.Finished,
+    streams: Streams,
     base: []const u8,
 ) error{OutOfMemory}!Preview {
-    if (!finished.cut and !finished.err.cut)
-        return preview_whole(arena, spill, kind, finished, base);
-    const out = parts_of(finished);
-    const err = stream_parts(finished.err);
-    if (err.total == 0) return preview_of(arena, spill, kind, out, finished.spill, base);
-    const sep = stderr_sep(out);
-    const over = out.total + err.total > cap.CAP or line_count(
-        out,
-    ) + line_count(err) > cap.OUT_LINES;
-    var path: []const u8 = "";
-    if (over) path = try whole_spill(arena, spill, kind, finished);
+    const out = try display_parts(arena, streams.out, base);
+    const err = try display_parts(arena, streams.err, base);
+    const total = out.total + err.total;
+    const over = total > cap.CAP or line_count(out) + line_count(err) > cap.OUT_LINES;
+    var path = streams.path;
+    if (over and path.len == 0) path = try whole_spill(arena, spill, kind, finished);
     const bytes = share(out.total, err.total, cap.CAP);
     const lines = share(line_count(out), line_count(err), cap.OUT_LINES);
-    const err_line0 = out.newlines + sep.len + 1;
-    const out_text = try stream_text(arena, out, bytes.out, lines.out, path, 0, base);
-    const err_text = try stream_text(arena, err, bytes.err, lines.err, path, err_line0, base);
-    if (path.len == 0 and (out_text == null or err_text == null))
-        path = try whole_spill(arena, spill, kind, finished);
-    const out_shown = out_text orelse
-        try cwd_relative(arena, try binary_note(arena, out.total, path), base);
-    const err_shown = err_text orelse
-        try cwd_relative(arena, try binary_note(arena, err.total, path), base);
-    const shown_sep = if (out_text == null) "" else sep;
-    return .{
-        .text = try std.mem.concat(arena, u8, &.{ out_shown, shown_sep, "[stderr]\n", err_shown }),
-        .cut = over,
-        .spill = path,
-    };
-}
-
-/// `preview_split` of two streams that memory kept whole: each is cleaned (a binary one is its
-/// note) and shows its paths relative first, so the cap decides on the text the model reads.
-fn preview_whole(
-    arena: std.mem.Allocator,
-    spill: *Spill,
-    kind: []const u8,
-    finished: Procs.Finished,
-    base: []const u8,
-) error{OutOfMemory}!Preview {
-    assert(!finished.cut and !finished.err.cut);
-    const out_clean = try model_text.clean(arena, finished.output);
-    const err_clean = try model_text.clean(arena, finished.err.output);
-    var path: []const u8 = "";
-    if (out_clean.binary or err_clean.binary) path = try whole_spill(arena, spill, kind, finished);
-    const out_text = try cwd_relative(arena, if (out_clean.binary)
-        try binary_note(arena, finished.total, path)
-    else
-        out_clean.text, base);
-    const err_text = try cwd_relative(arena, if (err_clean.binary)
-        try binary_note(arena, finished.err.total, path)
-    else
-        err_clean.text, base);
-    const out_size: cap.Size = .of_text(out_text);
-    const err_size: cap.Size = .of_text(err_text);
-    const sep = if (out_text.len > 0 and err_text.len > 0 and out_text[out_text.len - 1] != '\n')
-        "\n"
-    else
-        "";
-    const err_head = if (err_text.len > 0) "[stderr]\n" else "";
-    const over = out_size.bytes + err_size.bytes > cap.CAP or
-        out_size.lines + err_size.lines > cap.OUT_LINES;
-    if (!over) return .{
-        .text = try std.mem.concat(arena, u8, &.{ out_text, sep, err_head, err_text }),
-        .cut = false,
-        .spill = path,
-    };
-    if (path.len == 0) path = try whole_spill(arena, spill, kind, finished);
-    const bytes = share(out_size.bytes, err_size.bytes, cap.CAP);
-    const lines = share(out_size.lines, err_size.lines, cap.OUT_LINES);
-    const err_line0 = std.mem.count(u8, out_text, "\n") + sep.len + 1;
+    const label = streams.label();
+    const line0 = out.newlines + std.mem.count(u8, label, "\n");
     return .{ .text = try std.mem.concat(arena, u8, &.{
-        try cut_text(arena, out_text, bytes.out, lines.out, path, 0),
-        sep,
-        err_head,
-        try cut_text(arena, err_text, bytes.err, lines.err, path, err_line0),
-    }), .cut = true, .spill = path };
-}
-
-/// `text` cut to `max` bytes and `lines_max` lines, a quarter from its head; `text` when it fits.
-fn cut_text(
-    arena: std.mem.Allocator,
-    text: []const u8,
-    max: u64,
-    lines_max: u64,
-    path: []const u8,
-    line0: u64,
-) error{OutOfMemory}![]const u8 {
-    const bytes_max: u32 = @intCast(@min(max, cap.CAP));
-    const kept = (try cap.cut(
-        arena,
-        .of_text(text),
-        bytes_max,
-        bytes_max / 4,
-        @intCast(@min(lines_max, cap.OUT_LINES)),
-        path,
-        line0,
-    )) orelse return text;
-    return std.mem.concat(arena, u8, &.{ kept.head, kept.note, kept.tail });
+        try render_part(arena, out, bytes.out, lines.out, path, 0),
+        label,
+        try render_part(arena, err, bytes.err, lines.err, path, line0),
+    }), .cut = over, .spill = path };
 }
 
 /// A script's output and the end marker of its cut ("" when it is whole).
@@ -437,6 +389,8 @@ fn clean_stream(
 fn measured(text: []const u8, binary: bool) Procs.CleanText {
     return .{
         .head = text,
+        .tail = text,
+        .diagnostics = text,
         .bytes = text.len,
         .newlines = std.mem.count(u8, text, "\n"),
         .ends_line = std.mem.endsWith(u8, text, "\n"),
@@ -451,22 +405,13 @@ fn script_output(
     spill: *Spill,
     kind: []const u8,
     finished: Procs.Finished,
+    streams: Streams,
 ) error{OutOfMemory}!ScriptOutput {
-    var out = try clean_stream(arena, finished.output, finished.cut, finished.clean);
-    var err = try clean_stream(arena, finished.err.output, finished.err.cut, finished.err.clean);
-    var path: []const u8 = "";
-    if (out.binary or err.binary) path = try whole_spill(arena, spill, kind, finished);
-    if (out.binary) out = measured(try binary_note(arena, finished.total, path), false);
-    if (err.binary) err = measured(try binary_note(arena, finished.err.total, path), false);
-    const label = if (err.bytes == 0) "" else if (out.bytes == 0 or out.ends_line)
-        "[stderr]\n"
-    else
-        "\n[stderr]\n";
-    const size: cap.Size = .{
-        .bytes = out.bytes + label.len + err.bytes,
-        .lines = out.newlines + err.newlines + @intFromBool(out.bytes > 0 and !out.ends_line) +
-            @intFromBool(err.bytes > 0) + @intFromBool(err.bytes > 0 and !err.ends_line),
-    };
+    const out = streams.out;
+    const err = streams.err;
+    var path = streams.path;
+    const label = streams.label();
+    const size = streams.size();
     const text = if (err.bytes == 0 or out.head.len < out.bytes)
         out.head
     else
@@ -549,21 +494,30 @@ fn missing_capabilities(arena: std.mem.Allocator, finished: Procs.Finished) erro
     );
 }
 
-/// The preview with the sandbox lines (`notice`) and the process-wide notice about the outer
-/// sandbox as the end of stderr.
-fn with_notice(
+/// The notices belong to stderr, including its raw byte count and its cut decision.
+fn add_notice(
     arena: std.mem.Allocator,
-    preview: Preview,
-    finished: Procs.Finished,
+    original: Procs.Finished,
     notice: []const u8,
-) error{OutOfMemory}!Preview {
-    const inherited = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
-    if (notice.len + inherited.len == 0) return preview;
-    var shown = preview;
-    const separator = if (finished.err.total > 0) "" else if (shown.text.len == 0 or
-        std.mem.endsWith(u8, shown.text, "\n")) "[stderr]\n" else "\n[stderr]\n";
-    shown.text = try std.mem.concat(arena, u8, &.{ shown.text, separator, notice, inherited });
-    return shown;
+) error{OutOfMemory}!Procs.Finished {
+    const inherited = if (original.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
+    if (notice.len + inherited.len == 0) return original;
+    var result = original;
+    const suffix = try std.mem.concat(arena, u8, &.{ notice, inherited });
+    const err = &result.err;
+    err.total += suffix.len;
+    err.newlines += std.mem.count(u8, suffix, "\n");
+    err.output = try std.mem.concat(arena, u8, &.{ err.output, suffix });
+    if (err.clean) |*clean| {
+        clean.tail = try std.mem.concat(arena, u8, &.{ clean.tail, suffix });
+        clean.diagnostics = try std.mem.concat(arena, u8, &.{ clean.diagnostics, suffix });
+        if (clean.head.len == clean.bytes)
+            clean.head = try std.mem.concat(arena, u8, &.{ clean.head, suffix });
+        clean.bytes += suffix.len;
+        clean.newlines += std.mem.count(u8, suffix, "\n");
+        clean.ends_line = suffix[suffix.len - 1] == '\n';
+    }
+    return result;
 }
 
 /// The time limit of a foreground command.
@@ -634,7 +588,7 @@ fn command_end(
     spill: *Spill,
     kind: []const u8,
     command: []const u8,
-    finished: Procs.Finished,
+    raw: Procs.Finished,
     limit: Limit,
     want: DetailsWant,
     base: []const u8,
@@ -644,30 +598,29 @@ fn command_end(
     stack: []const u8,
     notice: []const u8,
 ) error{OutOfMemory}!Result {
+    const finished = try add_notice(arena, raw, notice);
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
+    const streams = try Streams.read(arena, spill, kind, finished);
     const script = if (presentation == .script)
-        try script_output(arena, spill, kind, finished)
+        try script_output(arena, spill, kind, finished, streams)
     else
         null;
     // A direct call shows the paths under the session's folder relative.
     const relative_base = if (presentation == .direct) base else "";
-    const preview = if (script) |cut| cut.preview else try preview_split(
+    const preview = if (script) |cut| cut.preview else try direct_output(
         arena,
         spill,
         kind,
         finished,
+        streams,
         relative_base,
     );
-    const shown = try with_notice(arena, preview, finished, notice);
+    const shown = preview;
     // The sandbox lines and the outer sandbox's notice are a part of stderr: output.
     const no_output = shown.text.len == 0;
     var facts = facts_of(finished, limit, base, no_output);
-    // The notice about the outer sandbox is a part of stderr.
-    const stderr = if (finished.inherited_sandbox)
-        try std.mem.concat(arena, u8, &.{ finished.err.output, INHERITED_SANDBOX_NOTICE })
-    else
-        finished.err.output;
+    const stderr = streams.err.tail;
     facts.command = command;
     facts.stderr = stderr;
     facts.files = changed;
@@ -682,8 +635,7 @@ fn command_end(
     );
     // The error lines and the known block read the whole output, not the cut text.
     const both = try arena.print("{s}\n{s}", .{
-        try whole_text(arena, finished.output),
-        try whole_text(arena, stderr),
+        streams.out.diagnostics, streams.err.diagnostics,
     });
     // The text's error lines and known block show paths as the text does; the details keep
     // them absolute.
@@ -721,16 +673,10 @@ fn command_end(
         writer.writeAll(USER_CUT) catch return error.OutOfMemory;
     }
     const details = if (want.structured)
-        try details_of(arena, finished, details_facts, preview, presentation, want.output)
+        try details_of(arena, finished, streams, details_facts, preview, presentation, want.output)
     else
         "";
     return .{ .text = out.written(), .details_json = details, .failed = facts.failed() };
-}
-
-/// `bytes` as the model reads them; "" for binary data, which has no error lines.
-fn whole_text(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]const u8 {
-    const clean = try model_text.clean(arena, bytes);
-    return if (clean.binary) "" else clean.text;
 }
 
 /// The details JSON of a foreground command: the facts of its end, the size of its whole
@@ -738,36 +684,18 @@ fn whole_text(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}![]
 fn details_of(
     arena: std.mem.Allocator,
     finished: Procs.Finished,
+    streams: Streams,
     facts: bash_facts.Facts,
     preview: Preview,
     presentation: Presentation,
     with_output: bool,
 ) error{OutOfMemory}![]const u8 {
-    // The notice about the outer sandbox is the end of stderr.
-    const notice = if (finished.inherited_sandbox) INHERITED_SANDBOX_NOTICE else "";
-    const err_total = finished.err.total + notice.len;
-    const has_err = err_total > 0;
-    const sep = if (has_err) stderr_sep(parts_of(finished)) else "";
-    const err_head = if (has_err) "[stderr]\n" else "";
-    const newlines = finished.newlines + sep.len + @intFromBool(has_err) +
-        finished.err.newlines + std.mem.count(u8, notice, "\n");
-    const last: ?u8 = if (notice.len > 0) notice[notice.len - 1] else if (has_err)
-        finished.err.output[finished.err.output.len - 1]
-    else if (finished.total > 0)
-        finished.output[finished.output.len - 1]
-    else
-        null;
-    var tail: ?[]const u8 = null;
-    if (presentation == .script and last != null) {
-        const end = try model_text.clean(arena, try std.mem.concat(arena, u8, &.{
-            finished.output, sep, err_head, finished.err.output, notice,
-        }));
-        if (!end.binary) tail = bash_facts.text_tail(
-            end.text,
-            bash_facts.TAIL_LINES,
-            bash_facts.TAIL_BYTES,
-        );
-    }
+    const size = streams.size();
+    const tail = if (presentation == .script and size.bytes > 0) bash_facts.text_tail(
+        try std.mem.concat(arena, u8, &.{ streams.out.tail, streams.label(), streams.err.tail }),
+        bash_facts.TAIL_LINES,
+        bash_facts.TAIL_BYTES,
+    ) else null;
     var extra: std.Io.Writer.Allocating = .init(arena);
     if (with_output) {
         extra.writer.writeAll(",\"output\":") catch return error.OutOfMemory;
@@ -778,10 +706,10 @@ fn details_of(
     bash_facts.write_details(&out.writer, .{
         .facts = facts,
         .stdout_bytes = finished.total,
-        .stderr_bytes = err_total,
+        .stderr_bytes = finished.err.total,
         // Every POSIX command runs in a shell of the pool: a warm one, or one started for it.
         .warm = builtin.os.tag != .windows,
-        .lines = newlines + @intFromBool(last != null and last.? != '\n'),
+        .lines = size.lines,
         .spill = preview.spill,
         .tail = tail,
         .cwd = finished.cwd,
@@ -1501,39 +1429,15 @@ fn split_finished(out: []const u8, err: []const u8, spill_path: []const u8) Proc
     };
 }
 
-test "harness bash: a short spill does not change the script cut counts" {
-    const testing = std.testing;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, 64_000);
-    for (0..16_000) |i| raw[i * 4 ..][0..4].* = "ab\r\n".*;
-    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const path = try std.fs.path.join(arena, &.{ dir, "out" });
-    var spill: Spill = .{ .io = testing.io, .dir = dir, .run = 1 };
-    var finished = split_finished(raw, "", path);
-    const clean = try model_text.clean(arena, raw);
-    finished.clean = measured(clean.text, clean.binary);
-    finished.head = raw[0..Procs.HEAD_MAX];
-    finished.output = raw[raw.len - Procs.TAIL_MAX ..];
-    finished.cut = true;
-    for ([_]usize{ raw.len, raw.len / 2 }) |len| {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = "out", .data = raw[0..len] });
-        // As in Procs.take, an incomplete capture supplies no whole-output path.
-        finished.spill = if (len == raw.len) path else "";
-        const result = try script_output(arena, &spill, "out", finished);
-        const saved = if (len == raw.len)
-            try arena.print("whole output: {s}; read that file, not this text", .{path})
-        else
-            "the whole output was not saved";
-        try testing.expectEqualStrings(try arena.print(
-            "[ymir: output cut here; this text is incomplete: 6,000 of 48,000 bytes, " ++
-                "lines 1–2000 of 16000; {s}]\n",
-            .{saved},
-        ), result.mark);
-    }
+fn preview_split(
+    arena: std.mem.Allocator,
+    spill: *Spill,
+    kind: []const u8,
+    finished: Procs.Finished,
+    base: []const u8,
+) error{OutOfMemory}!Preview {
+    const streams = try Streams.read(arena, spill, kind, finished);
+    return direct_output(arena, spill, kind, finished, streams, base);
 }
 
 test "harness bash: stdout, then [stderr] and stderr; both streams over the cap are cut apart" {
