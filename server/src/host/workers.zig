@@ -1572,8 +1572,8 @@ test "worker delete receiver: database failure, reply failure and a committed de
 
     // Reject only the result payload. The plain failure must still reach the caller.
     const db = fixture.project[0].db;
-    try db.exec("CREATE TEMP TRIGGER reject_delete_answer BEFORE INSERT ON mail " ++
-        "WHEN NEW.sender='host' AND json_type(NEW.text,'$.housekeep')='object' " ++
+    try db.exec("CREATE TEMP TRIGGER reject_delete_answer BEFORE INSERT ON reply " ++
+        "WHEN NEW.key LIKE 'scheduler-%' AND json_type(NEW.body,'$.housekeep')='object' " ++
         "BEGIN SELECT RAISE(ABORT,'fixture cannot write the answer'); END");
     // The rejected answer logs one warning (Constraint); the outcome asserts the plain failure.
     testing.log_level = .err;

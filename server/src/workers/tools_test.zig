@@ -210,6 +210,68 @@ test "workers tools: start without a step needs a name; with a name it starts" {
     try testing.expectEqual(run_module.State.running, run.state);
 }
 
+test "workers requests: start leaves the first two mail numbers for the worker and its end" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const started = try rig.go("return start{task='do',name='builder',scout_skip='no files'}");
+    try testing.expect(!started.failed);
+    const run = rig.scheduler.actor.get(0);
+    const first = try db_module.mail_send(rig.db, .{
+        .sender = run.id,
+        .recipient = run.parent,
+        .text = "ready",
+    }, 1);
+    try rig.scheduler.send(.{ .turn_ended = .{ .run = 0, .end = .{ .done = "done" } } });
+    const rows = try db_module.mail_take(rig.db, rig.arena.allocator(), "sup:s1", 3);
+    try testing.expectEqual(1, first);
+    try testing.expectEqual(2, rows.len);
+    try testing.expectEqual(1, rows[0].id);
+    try testing.expectEqualStrings("ready", rows[0].text);
+    try testing.expectEqual(2, rows[1].id);
+    try testing.expectEqualStrings(db_module.SENDER_YMIR, rows[1].sender);
+}
+
+test "workers requests: mail readers do not show queued requests or pending answers" {
+    const Coordination = @import("../runner/coordination.zig");
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    const started = try rig.go("return start{task='do',name='builder',scout_skip='no files'}");
+    try testing.expect(!started.failed);
+    const worker = rig.scheduler.actor.get(0);
+    var reader: Coordination = undefined;
+    try reader.open(testing.allocator, testing.io, rig.fake_clock.clock(), .{
+        .project_db = try arena.dupeSentinel(u8, rig.db.filename(), 0),
+        .planner_db = try arena.dupeSentinel(u8, rig.planner_db.filename(), 0),
+        .caller = .{ .id = worker.id, .session = "s1", .cwd = "/p", .role = .worker },
+    });
+    defer reader.deinit();
+    const catalog = try reader.catalog(.{
+        .context = &rig.context,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const options: codemode.Options = .{ .stop = &rig.stop, .coordination = reader.helpers() };
+    const request: requests.Request = .{ .kind = .cancel, .id = "private-request-marker" };
+    _ = try requests.send(rig.db, arena, worker.id, request, 1);
+    try testing.expectEqual(1, try requests.serve(&rig.scheduler));
+    _ = try requests.send(rig.db, arena, worker.id, request, 2);
+    for ([_][]const u8{
+        "return db{name='project',sql='SELECT sender,recipient,text FROM mail'}.text",
+        "return query{from='mail'}.text",
+        "return tools.worker_look{action='brief',id='builder'}",
+        "return tools.read_mail{timeout=0}",
+        "return tools.msg{action='read',timeout=0}",
+    }) |source| {
+        const result = try codemode.run(testing.allocator, arena, catalog, source, options);
+        errdefer std.debug.print("{s}: {s}\n", .{ source, result.text });
+        try testing.expect(!result.failed);
+        try testing.expect(std.mem.find(u8, result.text, "private-request-marker") == null);
+        try testing.expect(std.mem.find(u8, result.text, "no such run") == null);
+    }
+}
+
 test "workers tools: start refuses invalid scout recipes before admission" {
     var rig: Rig = undefined;
     try rig.init();
@@ -1040,7 +1102,7 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     rig.coordinator.caller.id = "yw_x";
     const replied = try rig.go("return tools.msg{action=\"reply\", id=1, text=\"because\"}");
     try testing.expect(std.mem.find(u8, replied.text, "Answered #1 (to sup:s1).") != null);
-    var reply = (try db_module.reply_take(rig.db, testing.allocator, 1)).?;
+    var reply = (try db_module.mail_reply_take(rig.db, testing.allocator, 1)).?;
     defer reply.deinit(testing.allocator);
     try testing.expectEqualStrings("because", reply.text);
     // The wait tool hands the worker's wait to the runner, which ends the turn with it.

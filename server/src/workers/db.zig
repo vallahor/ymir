@@ -560,7 +560,7 @@ pub const RequestRow = struct {
     reply: []const u8,
 };
 
-/// Writes one `request` row; ring `requests.HOST` after this returns.
+/// Writes one `request` row. Ring the scheduler after this returns.
 pub fn request_row_post(db: Db, row: RequestRow, now_ms: i64) Error!void {
     var statement = try db.prepare(
         "INSERT INTO request (at, op, sender, run, body, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -673,8 +673,21 @@ pub fn mail_pending(
     return buffer[0..text.len];
 }
 
-/// The reply to call `call_id`, marked read; null while none came.
+/// The caller and the scheduler derive the same key from the durable request sequence.
+pub fn control_key(gpa: std.mem.Allocator, seq: i64) Error![]u8 {
+    return gpa.print("scheduler-{d}", .{seq});
+}
+
+/// Takes the answer to a scheduler call. It is never a row of the mail table.
 pub fn reply_take(db: Db, gpa: std.mem.Allocator, call_id: i64) Error!?Mail {
+    const key = try control_key(gpa, call_id);
+    defer gpa.free(key);
+    const text = try reply_row_take(db, gpa, key) orelse return null;
+    return .{ .reply_to = call_id, .text = text };
+}
+
+/// The reply to a mail call, marked read; null while none came.
+pub fn mail_reply_take(db: Db, gpa: std.mem.Allocator, call_id: i64) Error!?Mail {
     // The read ends before the update. An open read holds its snapshot; when another
     // connection wrote since, its upgrade to a write fails at once with SQLITE_BUSY, with no
     // busy wait.
@@ -1396,7 +1409,7 @@ test "workers db: mail is taken once, urgent first; a delivered call is not answ
     const again = try mail_take(t.db, gpa, "yw_b", 10);
     defer Mail.free_all(gpa, again);
     try testing.expectEqual(@as(usize, 0), again.len);
-    try testing.expectEqual(@as(?Mail, null), try reply_take(t.db, gpa, call));
+    try testing.expectEqual(@as(?Mail, null), try mail_reply_take(t.db, gpa, call));
     _ = try mail_send(
         t.db,
         .{ .sender = "yw_b", .recipient = "yw_a", .text = "because", .reply_to = call },
@@ -1406,7 +1419,7 @@ test "workers db: mail is taken once, urgent first; a delivered call is not answ
     const plain = try mail_take(t.db, gpa, "yw_a", 10);
     defer Mail.free_all(gpa, plain);
     try testing.expectEqual(@as(usize, 0), plain.len);
-    var reply = (try reply_take(t.db, gpa, call)).?;
+    var reply = (try mail_reply_take(t.db, gpa, call)).?;
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("because", reply.text);
     try testing.expectEqual(MailKind.reply, reply.kind());
