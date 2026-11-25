@@ -44,6 +44,7 @@ const status = @import("status.zig");
 pub const group_records = @import("../process/group_records.zig");
 const home_secrets = @import("../platform/secrets.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
+const proc_tree = @import("../process/proc_tree.zig");
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -210,8 +211,6 @@ const POOL_WARM: u32 = 2;
 const SHELL_GRACE_NS: u64 = 2 * std.time.ns_per_s;
 /// The unparsed marker bytes of one stream: the longest marker is `P` with a folder.
 const MARKS_MAX: u32 = CWD_MAX + 64;
-/// The most processes one session scan reads.
-const SESSION_SCAN_MAX: u32 = 8192;
 /// The most markers one read can carry.
 const MARKS_PER_READ_MAX: u32 = 64;
 
@@ -848,6 +847,8 @@ const Slot = struct {
     pool_keep: bool = false,
     /// The script sent to the pooled shell; it keeps its memory between commands.
     pool_script: std.ArrayList(u8) = .empty,
+    /// The identity of the shell's end of its stdout socket (`proc_tree.socket_id`); 0: none.
+    pool_socket: u64 = 0,
 
     fn pool_reset(slot: *Slot) void {
         slot.pool_sent = false;
@@ -2319,6 +2320,7 @@ fn start_posix(
         },
     };
     procs.spawn(index, arena, profile, options);
+    slot.pool_socket = if (slot.pooled) proc_tree.socket_id(pair[1]) else 0;
     fd_module.close(pair[1]);
     fd_module.close(err_pipe[1]);
     fd_module.close(cwd_pipe[1]);
@@ -2643,19 +2645,28 @@ fn pool_end(procs: *Procs, index: usize) void {
                 slot.group_full = !procs.keep_group(group, null);
             } else procs.end_recorded(group, null);
         }
-    } else if (keep and session_others(procs.io, slot.child.os.pid, false)) keep = false;
+    } else if (keep and slot.pool_job > 1) {
+        // A process made since the job began that holds the shell's output (one that left the
+        // job's group or session too) can still write: the shell is not lent again.
+        const output: proc_tree.Output = .{
+            .pipe_read = slot.fds.get(.err),
+            .socket = slot.pool_socket,
+        };
+        if (proc_tree.pipe_writer_since(procs.io, output, slot.pool_job, slot.child.os.pid))
+            keep = false;
+    }
     // A process left behind can still write: its pipes go to the run, not the next command.
     if (!keep) procs.retire_channels(slot);
     slot.pool_keep = keep;
     procs.finish(index);
 }
 
-/// Kills every process of the pooled shell's session but the shell, then gives the shell
-/// SHELL_GRACE_NS to write its markers.
+/// Kills the pooled shell's descendants by their parent links (each child with its group),
+/// then gives the shell SHELL_GRACE_NS to write its markers.
 fn pool_kill(procs: *Procs, index: usize) void {
     const slot = &procs.slots[index];
     slot.pool_killed = true;
-    _ = session_others(procs.io, slot.child.os.pid, true);
+    _ = proc_tree.kill_descendants(procs.io, slot.child.os.pid);
     procs.cancel_timer(index);
     slot.timer = timer_or_null(procs.loop.timer_after(SHELL_GRACE_NS, token(index, PART_TIMER)));
     if (slot.timer == null) slot.child.kill();
@@ -2752,43 +2763,6 @@ fn pool_script(
         tok,                                       " %d\\036' $__ymir_r >&2\n",
     };
     for (tail) |part| try script.appendSlice(gpa, part);
-}
-
-extern "c" fn proc_listallpids(buffer: ?*anyopaque, size: c_int) c_int;
-extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
-
-/// Whether a process of the session `leader` other than the leader lives; with `kill`, each
-/// such process gets SIGKILL.
-fn session_others(io: Io, leader: i32, kill: bool) bool {
-    var found = false;
-    switch (builtin.os.tag) {
-        .macos => {
-            var pids: [SESSION_SCAN_MAX]i32 = undefined;
-            const got = proc_listallpids(&pids, @sizeOf(@TypeOf(pids)));
-            if (got <= 0) return false;
-            for (pids[0..@min(@as(usize, @intCast(got)), pids.len)]) |pid| {
-                if (session_member(pid, leader, kill)) found = true;
-            }
-        },
-        .linux => {
-            var dir = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return false;
-            defer dir.close(io);
-            var entries = dir.iterate();
-            for (0..SESSION_SCAN_MAX) |_| {
-                const item = (entries.next(io) catch break) orelse break;
-                const pid = std.fmt.parseInt(i32, item.name, 10) catch continue;
-                if (session_member(pid, leader, kill)) found = true;
-            }
-        },
-        else => {},
-    }
-    return found;
-}
-
-fn session_member(pid: i32, leader: i32, kill: bool) bool {
-    if (pid <= 1 or pid == leader or getsid(pid) != leader) return false;
-    if (kill) _ = std.c.kill(pid, .KILL);
-    return true;
 }
 
 fn send_all(socket: Fd, parts: []const []const u8) bool {

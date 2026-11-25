@@ -356,6 +356,64 @@ test "harness procs: a pooled shell stays after a timeout and goes after a backg
     try testing.expectEqualStrings(next.output, sub.output);
 }
 
+/// A child that leaves the shell's session, waits and writes `late` to stdout and stderr.
+const SETSID_LATE = "perl -MPOSIX -e 'POSIX::setsid(); sleep 1; " ++
+    "print STDOUT \"late\\n\"; print STDERR \"late\\n\"'";
+
+test "harness procs: a writer that left the session retires its pooled shell" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // It holds both streams, then stdout only, then stderr only.
+    const commands = [_][]const u8{
+        SETSID_LATE ++ " & sleep 0.3; echo $$",
+        SETSID_LATE ++ " 2>/dev/null & sleep 0.3; echo $$",
+        SETSID_LATE ++ " >/dev/null & sleep 0.3; echo $$",
+    };
+    for (commands) |command| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        try fixture.start(PLAIN, &.{null}, null);
+        defer fixture.deinit();
+        const first = try fixture.run(.{ .command = "echo $$", .streams = .split });
+        const left = try fixture.run(.{ .command = command, .streams = .split });
+        try testing.expectEqualStrings(first.output, left.output);
+        const next = try fixture.run(.{ .command = "sleep 1.5; echo $$", .streams = .split });
+        try testing.expect(!std.mem.eql(u8, first.output, next.output));
+        try testing.expect(std.mem.find(u8, next.output, "late") == null);
+        try testing.expectEqualStrings("", next.err.output);
+    }
+}
+
+test "harness procs: a timeout or a cancel kills a writer that left the session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    for ([_]Procs.Stop{ .timeout, .interrupt }) |stop| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        try fixture.start(PLAIN, &.{null}, null);
+        defer fixture.deinit();
+        const arena = fixture.arena_state.allocator();
+        const timeout_ms: u64 = if (stop == .timeout) 600 else 20_000;
+        const id = try fixture.procs.submit(.{
+            .command = SETSID_LATE ++ " & sleep 0.3; echo ready; sleep 30",
+            .streams = .split,
+            .timeout_ns = timeout_ms * std.time.ns_per_ms,
+        });
+        if (stop == .interrupt) {
+            for (0..500) |_| {
+                const peek = try fixture.procs.peek(id, arena);
+                if (std.mem.endsWith(u8, peek.tail, "ready\n")) break;
+                try testing.io.sleep(.fromMilliseconds(10), .awake);
+            } else return error.TestUnexpectedResult;
+            fixture.procs.cancel(id, .interrupt);
+        }
+        try testing.expect(fixture.procs.wait(id, &fixture.no_stop, WAIT_NS, true));
+        const ended = try fixture.procs.take(id, arena);
+        try testing.expectEqual(stop, ended.stop);
+        const next = try fixture.run(.{ .command = "sleep 1.5; echo next", .streams = .split });
+        try testing.expectEqualStrings("next\n", next.output);
+        try testing.expectEqualStrings("", next.err.output);
+    }
+}
+
 test "harness procs: a warm shell cannot grant another profile its write access" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
