@@ -121,21 +121,12 @@ pub const Scout = struct {
             if (scout.watches) |watches| watches.stop(key);
             return .{ .text = "Explore watch stopped." };
         };
-        if (request == .object and request.object.get("recall") != null) return scout.recall(
-            arena,
-            request,
-        );
-        if (request == .object and request.object.get("focus") != null) {
-            return failure(FOCUS_REMOVED);
+        if (query.get(request, "recall")) |field| {
+            if (field == .string) return scout.recall(arena, request);
         }
+        if (request != .object) return failure("scout arguments must be an object");
         var access: CallTree = .init(scout.access_tree());
         defer access.deinit(scout.io);
-        var inventory: ?inventory_controls.Options = null;
-        if (try plain_request(arena, request, access.base.checkout)) |plain| switch (plain) {
-            .composed => |composed| request = composed,
-            .inventory => |opts| inventory = opts,
-            .failure => |reason| return failure(reason),
-        };
         var dispatch: LibraryRoots.Dispatch = .{ .request = request };
         if (scout.library_roots) |roots| {
             dispatch = try roots.prepare(arena, request, .scout);
@@ -151,24 +142,34 @@ pub const Scout = struct {
             for (retained) |root| try add_library_root(arena, &dispatch, root);
         }
         // Scope follows the cleaned paths, not their spelling: `../`, case and drive forms.
-        if (inventory != null and query.get(request, "path") == null and
-            query.get(request, "paths") == null)
-        {
-            request.object = try request.object.clone(arena);
-            try request.object.put(arena, "path", .{ .string = "." });
+        var scope_request = request;
+        if (query.get(request, "path") == null and query.get(request, "paths") == null) {
+            scope_request.object = try request.object.clone(arena);
+            try scope_request.object.put(arena, "path", .{ .string = "." });
         }
-        const parsed = try query.parse_roots(arena, request, access.base.checkout);
-        const cleaned: []const []const u8 = if (parsed == .request) parsed.request.roots else &.{};
+        const parsed = try query.parse_roots(arena, scope_request, access.base.checkout);
+        const cleaned = switch (parsed) {
+            .request => |valid| valid.roots,
+            .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
+        };
         const full_policy = dispatch.used.items.len > 0 or has_external(cleaned);
         if (full_policy and access.full_scope == null) {
             access.use_full_policy(scout.full_read_scope());
         }
-        if (inventory != null) {
-            if (parsed == .failure)
-                return dispatch_failure(arena, &dispatch, parsed.failure);
-            if (try inventory_packet.blocked(arena, access.base, cleaned)) |reason|
-                return dispatch_failure(arena, &dispatch, reason);
+        if (try inventory_packet.blocked(arena, access.base, cleaned)) |reason|
+            return dispatch_failure(arena, &dispatch, reason);
+        if (explicit) |watch| {
+            if (watch == .bool and !watch.bool) return .{ .text = "scout watch stopped" };
         }
+        if (request == .object and request.object.get("focus") != null) {
+            return failure(FOCUS_REMOVED);
+        }
+        var inventory: ?inventory_controls.Options = null;
+        if (try plain_request(arena, request, access.base.checkout)) |plain| switch (plain) {
+            .composed => |composed| request = composed,
+            .inventory => |opts| inventory = opts,
+            .failure => |reason| return failure(reason),
+        };
         if (!try access.pin_libraries(arena, dispatch.used.items)) {
             return dispatch_failure(arena, &dispatch, "scout library root unavailable");
         }

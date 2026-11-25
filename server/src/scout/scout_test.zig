@@ -1496,13 +1496,17 @@ test "scout tool: watch=false on a plain scout stops the watch; watch=true on a 
         "{\"watch\":false}",
         "{\"path\":\"src\",\"watch\":false}",
         "{\"paths\":[\"src\"],\"watch\":false}",
-        // watch=false comes before the focus refusal.
-        "{\"path\":\"src\",\"focus\":\"target\",\"watch\":false}",
     }) |request| {
         const stopped = try fixture.scout.call(arena, request, false);
         try testing.expect(!stopped.failed);
         try expect_text("Explore watch stopped.", stopped.text);
     }
+    const focus = try fixture.scout.call(arena, "{\"path\":\".\",\"watch\":false,\"focus\":\"x\"}", false);
+    try testing.expect(!focus.failed);
+    try expect_text("scout watch stopped", focus.text);
+    try check_refusals(&fixture, arena, &.{
+        .{ .request = "{\"path\":0,\"depth\":0}", .text = "path must be a string" },
+    });
     // Bad roots are no plain scout: the stop does not apply.
     const bad = try fixture.scout.call(arena, "{\"path\":1,\"watch\":false}", false);
     try testing.expect(bad.failed);
