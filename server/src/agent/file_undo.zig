@@ -461,11 +461,12 @@ fn add_batch(
 fn take(undo: *Undo, scratch: std.mem.Allocator) ?TreeId {
     const store = &undo.store.?;
     // The prune is decided at the agent's first snapshot, before it makes the store.
-    if (undo.taken == 0 and !store.made(scratch)) undo.pruned = true;
+    const absent = undo.taken == 0 and store.presence(scratch) == .absent;
     const tree = store.take(scratch) catch |err| {
         undo.note_failure(err);
         return null;
     };
+    if (absent) undo.pruned = true;
     undo.taken += 1;
     return tree;
 }
@@ -1273,6 +1274,19 @@ test "file undo: the prune runs after the turn's end, not in a turn's hooks" {
     end_turn(&undo);
     turn_hooks.vtable.idle(turn_hooks.context, &no_stop);
     try testing.expect(!f.exists(stamp));
+}
+
+test "file undo: a failed first probe leaves maintenance due" {
+    var f: UndoFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var undo = try f.undo(f.agent());
+    defer undo.deinit();
+    var empty: std.heap.FixedBufferAllocator = .init(&.{});
+    try testing.expectEqual(.unknown, undo.store.?.presence(empty.allocator()));
+    try testing.expectEqual(null, undo.take(empty.allocator()));
+    try testing.expect(!undo.pruned);
+    try testing.expectEqual(0, undo.taken);
 }
 
 test "file undo: a worker, an oracle and YMIR_SNAPSHOTS=0 take no snapshot" {

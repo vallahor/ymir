@@ -646,11 +646,20 @@ pub fn prune_due(
     return try store.prune(scratch, now_ns, KEEP_AGE_NS, KEEP_BYTES_MAX, stop);
 }
 
-/// The store exists: its git folder has a HEAD.
-pub fn made(store: *const Store, scratch: Allocator) bool {
-    const head = std.fs.path.join(scratch, &.{ store.git_dir, "HEAD" }) catch return false;
-    Io.Dir.cwd().access(store.io, head, .{}) catch return false;
-    return true;
+pub const Presence = enum { absent, present, unknown };
+
+/// Only a missing HEAD proves the store absent. Keep maintenance due on a failed probe.
+pub fn presence(store: *const Store, scratch: Allocator) Presence {
+    const head = std.fs.path.join(scratch, &.{ store.git_dir, "HEAD" }) catch return .unknown;
+    Io.Dir.cwd().access(store.io, head, .{}) catch |err| return switch (err) {
+        error.FileNotFound => .absent,
+        else => .unknown,
+    };
+    return .present;
+}
+
+fn made(store: *const Store, scratch: Allocator) bool {
+    return store.presence(scratch) == .present;
 }
 
 /// Makes the store on first use.
