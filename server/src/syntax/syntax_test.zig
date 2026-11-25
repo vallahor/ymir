@@ -710,7 +710,7 @@ test "syntax read: C, Python and JSON symbols come from built-in grammars; nothi
             \\shown: all
             \\symbols[3]{lines,kind,name}:
             \\  1-3,struct,Point
-            \\  2-2,type,x
+            \\  2-2,variable,x
             \\  5-8,function,add
             \\
             ,

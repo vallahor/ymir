@@ -4369,3 +4369,16 @@ test "read defs: fractional and text offsets read as the defaults, a cancel flag
     try testing.expect(absent.failed);
     try testing.expect(std.mem.startsWith(u8, absent.text, "cannot read absent: Not_Exist"));
 }
+
+
+test "read defs: a C struct field is a variable in the outline, a nested struct a struct" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("n.c", "struct outer {\n    struct inner {\n        int a;\n    } in;\n" ++
+        "    int b;\n};\n\nint main(void) {\n    return 0;\n}\n");
+    const outline = try fixture.call(files.read, "{\"path\":\"n.c\",\"outline\":true}", false);
+    try testing.expectEqualStrings("summary: 6 definitions in n.c (10 lines, c)\nshown: all\n" ++
+        "symbols[6]{lines,kind,name}:\n  1-6,struct,outer\n  2-4,variable,in\n" ++
+        "  2-4,struct,inner\n  3-3,variable,a\n  5-5,variable,b\n  8-10,function,main\n", outline.text);
+}
