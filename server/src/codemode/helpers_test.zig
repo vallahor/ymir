@@ -3710,3 +3710,32 @@ test "codemode io: a secret path and a write outside the write roots are refused
     try testing.expectEqualStrings("key", kept);
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "outside.txt", .{}));
 }
+
+test "codemode files: chunk and module loaders check each file before reading" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: CapFixture = .{ .profile = .{
+        .cwd = "/fixture",
+        .policy = .{ .home = "/fixture" },
+    } };
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(),
+        \\local p = '/fixture/.ssh/a'
+        \\local _, m = loadfile(p)
+        \\local ok, d = pcall(dofile, p)
+        \\package.path = '/fixture/.ssh/?;/fixture/.ssh/?/init.lua'
+        \\local _, tried = package.searchpath('a', package.path)
+        \\local loaded, why = pcall(require, 'a')
+        \\assert(not ok and not loaded)
+        \\return m .. '|' .. d .. '|' .. tried .. '|' .. why
+    , .{ .stop = &stop, .cap_source = fixture.source() });
+    try testing.expectEqualStrings("", fake.calls.items);
+    try testing.expect(!result.failed);
+    const refusal = "cannot open /fixture/.ssh/a: ymir: /fixture/.ssh/a is hidden by the " ++
+        "sandbox (~/.ssh); no tool and no script reads or writes it.";
+    try testing.expectEqual(2, std.mem.count(u8, result.text, refusal));
+    const tried = "no file '/fixture/.ssh/a'\n\tno file '/fixture/.ssh/a/init.lua'";
+    try testing.expectEqual(2, std.mem.count(u8, result.text, tried));
+}

@@ -128,6 +128,10 @@ const Source = union(enum) { src: []const u8, fail: []const u8 };
 /// which is empty here.
 fn read_source(ev: *Eval, path: []const u8) Error!Source {
     if (path.len == 0) return .{ .src = "" };
+    const line = try cm_io.cap(&ev.io.core, ev.arena, .read, path);
+    if (line.len > 0) return .{
+        .fail = try ev.arena.print("cannot open {s}: {s}", .{ path, line }),
+    };
     switch (try ev.io.core.effects.?.load(ev.arena, path)) {
         .data => |data| return .{ .src = skip_comment(data) },
         .fail => |text| {
@@ -195,9 +199,12 @@ fn search_path(
     while (templates.next()) |template| {
         if (template.len == 0) continue;
         const file = try std.mem.replaceOwned(u8, ev.arena, template, "?", module);
-        switch (try ev.io.core.effects.?.load(ev.arena, file)) {
-            .data => |data| return .{ .file = file, .src = data },
-            .fail => {},
+        const line = try cm_io.cap(&ev.io.core, ev.arena, .read, file);
+        if (line.len == 0) {
+            switch (try ev.io.core.effects.?.load(ev.arena, file)) {
+                .data => |data| return .{ .file = file, .src = data },
+                .fail => {},
+            }
         }
         if (tried.items.len > 0) try tried.appendSlice(ev.arena, "\n\t");
         try tried.print(ev.arena, "no file '{s}'", .{file});

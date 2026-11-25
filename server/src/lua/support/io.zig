@@ -188,7 +188,7 @@ pub const Effects = struct {
 
 /// io_cap: "" allowed, else the refusal line without its line feed. With no effects the
 /// script library runs with the user's rights: nothing to check.
-fn cap(io: *const Io, arena: Allocator, op: CapOp, arg: []const u8) Effects.Error![]const u8 {
+pub fn cap(io: *const Io, arena: Allocator, op: CapOp, arg: []const u8) Effects.Error![]const u8 {
     const fx = io.effects orelse return "";
     return std.mem.trimEnd(u8, try fx.vtable.cap(fx.context, arena, op, arg), "\n");
 }
