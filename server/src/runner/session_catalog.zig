@@ -217,6 +217,7 @@ pub const SessionCatalog = struct {
             .session = inputs.session,
             .semantic = session.lsp.semantic(),
             .inventory_settings = &EMPTY_TABLE,
+            .inventory_client = &session.client,
             .read_scope = if (inputs.policy) |gate| .{
                 .context = gate,
                 .check = scout_read_refusal,

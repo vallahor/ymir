@@ -69,6 +69,7 @@ pub const Scout = struct {
     watches: ?*Watches = null,
     /// The language server's references; null: syntax answers.
     semantic: ?query.Semantic = null,
+    inventory_client: ?*@import("../lsp/client.zig").Client = null,
     inventory_settings: ?*const @import("../settings/languages.zig").Table = null,
     read_scope: ?tree_module.ReadScope = null,
     library_roots: ?*LibraryRoots = null,
@@ -183,6 +184,7 @@ pub const Scout = struct {
                 cleaned,
                 opts,
                 if (full_policy) null else scout.inventory_settings,
+                if (full_policy) null else scout.inventory_client,
             )) {
                 .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
                 .ready => |ready| ready,

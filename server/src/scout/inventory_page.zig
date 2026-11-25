@@ -82,17 +82,32 @@ pub const Next = struct {
     offset: u32 = 0,
     limit: u32 = 0,
 };
+pub const ServerSymbol = struct { name: []const u8, kind: []const u8, line: u32, last: u32 };
+pub const Relation = struct {
+    path: []const u8,
+    line: u32,
+    last: u32,
+    column: u32,
+    target_path: []const u8,
+    target_line: u32,
+    target_last: u32,
+    target_column: u32,
+    kind: enum { definition, references },
+    basis: []const u8 = "LSP confirmed",
+};
 pub const Lsp = struct {
     path: []const u8 = "",
     status: []const u8,
     detail: []const u8,
     recovery: []const u8 = "",
+    definitions: ?[]const ServerSymbol = null,
     relation_status: ?[]const u8 = null,
     relation_detail: ?[]const u8 = null,
 };
 pub const Page = struct {
     retrieval: Retrieval = .{},
     lsp: ?[]const Lsp = null,
+    relations: ?[]const Relation = null,
     path: []const u8,
     depth: u8 = 0,
     counts: Counts = .{},
@@ -132,11 +147,19 @@ fn write_rows(arena: Allocator, w: *Writer, p: *const Page) (Allocator.Error || 
     if (p.scan_partial) try w.writeAll("[partial scan: entry/depth/IO/ignore limit or read " ++
         "blocked; denied metadata omitted; offset pages only retained rows, NOT unscanned " ++
         "entries; narrow path for more coverage]\n");
+    if (p.relations) |edges| for (edges) |e| {
+        try w.print("[relation {s}:{d}-{d} -> {s}:{d}-{d}; {t}; {s}]\n", .{
+            e.path, e.line, e.last, e.target_path, e.target_line, e.target_last, e.kind, e.basis,
+        });
+    };
     if (p.lsp) |rows| for (rows) |row| {
         try w.print("[LSP {s}: {s}; {s}; {s}]\n", .{ row.path, row.status, row.detail, row.recovery });
         if (row.relation_status) |s| try w.print("  [navigation {s}: {s}]\n", .{
             s, row.relation_detail orelse "",
         });
+        if (row.definitions) |defs| for (defs) |d| {
+            try w.print("  {s}:{d}-{d} {s} {s}\n", .{ row.path, d.line, d.last, d.kind, d.name });
+        };
     };
     if (p.items.len == 0) for (p.next_calls) |call| try w.print("[next: {s}]\n", .{call});
     for (p.items) |row| try write_row(arena, w, row, p.mode);

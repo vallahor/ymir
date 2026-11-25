@@ -2905,7 +2905,7 @@ const WorkspaceHit = struct {
     }
 };
 
-fn symbol_kind_name(kind: u32) []const u8 {
+pub fn symbol_kind_name(kind: u32) []const u8 {
     return if (kind > 0 and kind <= SYMBOL_KINDS.len) SYMBOL_KINDS[kind - 1] else "?";
 }
 

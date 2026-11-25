@@ -24,7 +24,12 @@ const Frame = struct {
     levels: Rules.Levels,
     at: u32 = 0,
 };
+pub const Sources = struct {
+    base: []const u8 = "",
+    bytes: std.StringHashMapUnmanaged([]const u8) = .empty,
+};
 const Scan = struct {
+    sources: *Sources,
     rows: std.ArrayList(pages.Item) = .empty,
     entries_left: u32,
     rules: Rules,
@@ -35,11 +40,12 @@ const Scan = struct {
     started: std.Io.Timestamp,
 };
 
-pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []const u8, opts: Options) Allocator.Error!external.Outcome {
+pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []const u8, opts: Options, sources: *Sources) Allocator.Error!external.Outcome {
     const kind = ctx.tree.kind(path) orelse return .{ .failure = try arena.print("scout needs an existing non-symlink file or directory: {s}", .{entered}) };
-    var s: Scan = .{ .opts = opts, .entries_left = ctx.bounds.entries_max, .rules = .{ .source_left = ctx.bounds.source_bytes_max }, .started = .now(ctx.io, .awake) };
+    var s: Scan = .{ .sources = sources, .opts = opts, .entries_left = ctx.bounds.entries_max, .rules = .{ .source_left = ctx.bounds.source_bytes_max }, .started = .now(ctx.io, .awake) };
     const base = if (kind == .file) std.fs.path.dirname(path) orelse "." else path;
     const shown = if (kind == .file) std.fs.path.dirname(entered) orelse "." else entered;
+    sources.base = base;
     const above = try s.rules.above(arena, ctx.tree, base);
     try s.rows.append(arena, .{ .path = "", .kind = .directory });
     if (kind == .file) {
@@ -177,6 +183,8 @@ fn file(arena: Allocator, ctx: *const Context, s: *Scan, base: []const u8, shown
             row.lines = @intCast(std.mem.count(u8, data, "\n") +
                 @intFromBool(data.len > 0 and data[data.len - 1] != '\n'));
             row.measured_files = 1;
+            if (s.opts.mode == .definitions and data.len <= 256 * 1024)
+                try s.sources.bytes.put(arena, rel, data);
             row.role = ROLES.get(std.fs.path.extension(rel));
             s.bytes += @intCast(data.len);
             if (s.opts.mode == .definitions and depth <= s.opts.depth) {

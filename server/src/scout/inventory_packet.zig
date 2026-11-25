@@ -31,6 +31,7 @@ pub fn make(
     roots: []const []const u8,
     options: controls.Options,
     settings: ?*const @import("../settings/languages.zig").Table,
+    client: ?*@import("../lsp/client.zig").Client,
 ) Allocator.Error!Outcome {
     const multi = request.object.get("paths") != null;
     const selected = if (multi) options.offset / controls.ROOT_STRIDE else 0;
@@ -38,18 +39,19 @@ pub fn make(
     const names = try controls.entered_roots(arena, request);
     var opts = options;
     if (multi) opts.offset %= controls.ROOT_STRIDE;
+    var sources: local.Sources = .{};
     const result = if (std.fs.path.isAbsolute(roots[selected]))
         try external.page(arena, ctx.tree, roots[selected], names[selected], opts, ctx.bounds.entries_max, external.BYTES_MAX)
     else
-        try local.page(arena, ctx, roots[selected], names[selected], opts);
+        try local.page(arena, ctx, roots[selected], names[selected], opts, &sources);
     var page = switch (result) {
         .failure => |reason| return .{ .failure = reason },
         .page => |p| p,
     };
     if (opts.mode == .definitions and !std.fs.path.isAbsolute(roots[selected])) {
-        const base = if (ctx.tree.kind(roots[selected]) == .file)
-            std.fs.path.dirname(roots[selected]) orelse "." else roots[selected];
-        try @import("inventory_navigation.zig").append(arena, ctx.tree, base, settings, &page);
+        try @import("inventory_navigation.zig").append(
+            arena, ctx.tree, &sources, settings, client, &page,
+        );
         try pages.render(arena, &page);
     }
     const encoded = try std.json.Stringify.valueAlloc(arena, page, pages.ENCODE);
