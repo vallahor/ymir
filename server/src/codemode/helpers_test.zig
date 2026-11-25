@@ -3910,6 +3910,39 @@ test "codemode io: a secret path and a write outside the write roots are refused
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "outside.txt", .{}));
 }
 
+test "codemode io: rename checks the child of a destination folder" {
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "dest", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "item", .data = "new" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dest/item", .data = "keep" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const child = try tmp.dir.realPathFileAlloc(io, "dest/item", arena);
+    const sandbox: SandboxProfile = .{ .hide = &.{.{ .path = child, .tree = false }} };
+    var fixture: CapFixture = .{ .profile = .{ .cwd = cwd, .io = io, .sandbox = &sandbox } };
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "local ok, why, n=os.rename('item','dest'); " ++
+        "assert(ok==nil and n==13); return why";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+        .stop = &stop,
+        .cap_source = fixture.source(),
+    });
+    const want = try arena.print("dest/item: ymir: dest/item is hidden by the sandbox ({s}); " ++
+        "no tool and no script reads or writes it.", .{child});
+    try testing.expectEqualStrings(want, result.text);
+    try testing.expect(!result.failed);
+    try testing.expectEqual(0, fake.results.items.len);
+    const original = try tmp.dir.readFileAlloc(io, "item", arena, .limited(4));
+    try testing.expectEqualStrings("new", original);
+    const kept = try tmp.dir.readFileAlloc(io, "dest/item", arena, .limited(5));
+    try testing.expectEqualStrings("keep", kept);
+}
+
 test "codemode io: a dangling link and an unresolved effect path start no write" {
     const io = testing.io;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);

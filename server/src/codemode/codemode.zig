@@ -1703,9 +1703,28 @@ fn effects_rename(
 ) support_io.Effects.Error!?support_io.Fail {
     const ev: *Eval = @ptrCast(@alignCast(context));
     const profile = try cap_profile(runner_of(ev), arena);
+    const source = try capability.absolute(arena, profile, from);
+    const dest = try capability.absolute(arena, profile, to);
+    if (profile.io) |io| {
+        const stat = std.Io.Dir.cwd().statFile(io, dest, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => null,
+            else => return .{
+                .msg = "cannot check rename destination",
+                .errno = support_io.EACCES,
+            },
+        };
+        if (stat != null and stat.?.kind == .directory) {
+            const child = try std.fs.path.join(arena, &.{ to, std.fs.path.basename(source) });
+            const line = try effects_cap(context, arena, .write, child);
+            if (line.len > 0) return .{
+                .msg = try arena.print("{s}: {s}", .{ child, std.mem.trimEnd(u8, line, "\n") }),
+                .errno = support_io.EACCES,
+            };
+        }
+    }
     const command = try arena.print("mv -f -- {s} {s} 2>&1", .{
-        try shell_quote(arena, try capability.absolute(arena, profile, from)),
-        try shell_quote(arena, try capability.absolute(arena, profile, to)),
+        try shell_quote(arena, source),
+        try shell_quote(arena, dest),
     });
     return file_op(context, arena, command, from);
 }
