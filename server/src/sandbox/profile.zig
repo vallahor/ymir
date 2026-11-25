@@ -54,6 +54,7 @@ const Retry = struct {
     names: []const []const u8,
     raw: []const []const u8,
     files: []const []const u8,
+    file_retries: []const []const u8,
     own_names: []const []const u8,
     home: []const u8,
 };
@@ -72,13 +73,14 @@ pub fn for_launch(profile: Profile, arena: std.mem.Allocator) ResolveError!Profi
     const source = profile.source orelse return profile;
     var snapshot = profile;
     snapshot.source = null;
+    var verified: Verified = .empty;
     const sockets = try arena.alloc([]const u8, source.names.len);
     for (source.names, sockets) |name, *target| {
-        target.* = try required_path(arena, source.io, name);
+        target.* = try cached_path(arena, source.io, name, &verified);
     }
     snapshot.sockets_deny = sockets;
     if (source.retry) |retry| {
-        refresh_denials(arena, source.io, &snapshot, retry) catch |err| switch (err) {
+        refresh_denials(arena, source.io, &snapshot, retry, &verified) catch |err| switch (err) {
             error.TooManyEntries, error.PathUnresolved => return error.PathUnresolved,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -288,6 +290,14 @@ pub const BuildError = error{ OutOfMemory, TooManyEntries, PathUnresolved };
 /// folders and caches added, git's hooks and config kept read-only inside a writable `.git`,
 /// the deny rules that name a tree lowered to denials, and the guarded folders computed.
 pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Profile {
+    // Guard reconstruction retains each input hide, even one exempted by an own tree.
+    if (inputs.hide.len > LIST_MAX) return error.TooManyEntries;
+    var raw_count = inputs.hide.len;
+    for (inputs.rules) |rule| {
+        if (rule.write) continue;
+        if (raw_count == LIST_MAX) return error.TooManyEntries;
+        raw_count += 1;
+    }
     var unresolved: std.ArrayList([]const u8) = .empty;
     var write: std.ArrayList([]const u8) = .empty;
     var named: std.ArrayList([]const u8) = .empty;
@@ -339,6 +349,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     if (inputs.read_only_files.len > LIST_MAX) return error.TooManyEntries;
     const targets = try arena.alloc([]const u8, inputs.read_only_files.len);
     @memset(targets, "");
+    var file_retries: std.ArrayList([]const u8) = .empty;
     var protected: std.ArrayList([]const u8) = .empty;
     for (inputs.read_only_files, targets) |path, *target| {
         if (!std.fs.path.isAbsolute(path)) continue;
@@ -350,6 +361,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             .{ .path = target.* }
         else
             try marked_path(arena, io, path, &unresolved);
+        if (entry.retry_name) |name| try append_unique(arena, &file_retries, name);
         try append_unique(arena, &protected, entry.path);
         try rules.append(arena, .{
             .path = entry.path,
@@ -422,13 +434,14 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     for (inputs.rules) |rule| {
         if (!rule.write) try raw.append(arena, rule.path);
     }
-    profile.guarded = try guarded_folders(arena, io, &profile, raw.items, home, &unresolved);
+    profile.guarded = try guarded_folders(arena, io, &profile, raw.items, home, &unresolved, null);
     if (protected.items.len != 0) try protect_file_entries(
         arena,
         io,
         &profile,
         inputs.read_only_files,
         protected.items,
+        null,
     );
     if (names.len != 0 or unresolved.items.len != 0) profile.source = .{
         .io = io,
@@ -438,6 +451,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             .names = unresolved.items,
             .raw = try copy_names(arena, raw.items),
             .own_names = try copy_names(arena, own_names.items),
+            .file_retries = file_retries.items,
             .files = try copy_names(arena, inputs.read_only_files),
             .home = home,
         },
@@ -506,6 +520,7 @@ fn guarded_folders(
     given: []const []const u8,
     home: []const u8,
     unresolved: *std.ArrayList([]const u8),
+    verified: ?*Verified,
 ) BuildError![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var targets: std.ArrayList([]const u8) = .empty;
@@ -534,7 +549,10 @@ fn guarded_folders(
             if (depth >= DEPTH_MAX or at.len <= 1) break;
             if (is_link(io, at)) {
                 const parent = std.fs.path.dirname(at) orelse break;
-                const real_parent = try denial_path(arena, io, parent, unresolved);
+                const real_parent = if (verified) |cache|
+                    try cached_path(arena, io, parent, cache)
+                else
+                    try denial_path(arena, io, parent, unresolved);
                 const link = try std.fs.path.join(
                     arena,
                     &.{ real_parent, std.fs.path.basename(at) },
@@ -554,7 +572,9 @@ fn protect_file_entries(
     profile: *Profile,
     given: []const []const u8,
     canonical: []const []const u8,
+    verified: ?*Verified,
 ) BuildError!void {
+    var parents: std.StringHashMapUnmanaged([]const u8) = .empty;
     var guarded: std.ArrayList([]const u8) = .empty;
     try guarded.appendSlice(arena, profile.protected_entries);
     var mounts: std.ArrayList(Rule) = .empty;
@@ -574,7 +594,12 @@ fn protect_file_entries(
         var depth: u32 = 0;
         while (depth < DEPTH_MAX) : (depth += 1) {
             const parent = std.fs.path.dirname(entry) orelse break;
-            const real_parent = try bash.real_path(arena, io, parent);
+            const known = if (verified) |cache| cache.get(parent) else null;
+            const real_parent = known orelse parents.get(parent) orelse blk: {
+                const real = try bash.real_path(arena, io, parent);
+                try parents.put(arena, parent, real);
+                break :blk real;
+            };
             const link = is_link(io, entry);
             if (profile.writable(real_parent)) {
                 try append_unique(arena, &guarded, real_parent);
@@ -783,8 +808,12 @@ fn marked_path(
     const real = required_path(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathUnresolved => {
+            for (unresolved.items) |name| {
+                if (std.mem.eql(u8, name, path)) return .{ .path = name, .retry_name = name };
+            }
+            if (unresolved.items.len == LIST_MAX) return error.TooManyEntries;
             const name = try arena.dupe(u8, path);
-            try append_unique(arena, unresolved, name);
+            try unresolved.append(arena, name);
             return .{ .path = name, .retry_name = name };
         },
     };
@@ -798,15 +827,29 @@ fn required_path(arena: std.mem.Allocator, io: std.Io, name: []const u8) Resolve
     };
 }
 
+const Verified = std.StringHashMapUnmanaged([]const u8);
+
+fn cached_path(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    name: []const u8,
+    verified: *Verified,
+) ResolveError![]const u8 {
+    if (verified.get(name)) |target| return target;
+    const target = try required_path(arena, io, name);
+    try verified.put(arena, name, target);
+    return target;
+}
+
 /// Replace only the unverified denials; never resolve or extend a write grant at launch.
 fn refresh_denials(
     arena: std.mem.Allocator,
     io: std.Io,
     profile: *Profile,
     retry: Retry,
+    targets: *Verified,
 ) BuildError!void {
-    var targets: std.StringHashMapUnmanaged([]const u8) = .empty;
-    for (retry.names) |name| try targets.put(arena, name, try required_path(arena, io, name));
+    for (retry.names) |name| _ = try cached_path(arena, io, name, targets);
     const rules = try arena.dupe(Rule, profile.write_rules);
     for (rules) |*rule| {
         if (rule.retry_name) |name| {
@@ -837,18 +880,56 @@ fn refresh_denials(
     }
     profile.deny = denies;
     var failed: std.ArrayList([]const u8) = .empty;
-    profile.guarded = try guarded_folders(arena, io, profile, retry.raw, retry.home, &failed);
+    profile.guarded = try guarded_folders(
+        arena,
+        io,
+        profile,
+        retry.raw,
+        retry.home,
+        &failed,
+        targets,
+    );
     if (failed.items.len != 0) return error.PathUnresolved;
     var recovered: std.ArrayList([]const u8) = .empty;
-    for (retry.files) |file| {
-        if (targets.get(file)) |target| try recovered.append(arena, target);
-    }
+    for (retry.file_retries) |file| try recovered.append(arena, targets.get(file).?);
     if (recovered.items.len != 0) {
-        try protect_file_entries(arena, io, profile, retry.files, recovered.items);
+        try protect_file_entries(arena, io, profile, retry.files, recovered.items, targets);
     }
 }
 
 const testing = std.testing;
+
+test "sandbox profile bounds raw guard inputs before copying a retry" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    try tmp.dir.symLink(io, "pending", "pending", .{});
+    const name = try std.fs.path.join(arena, &.{ root, "pending" });
+    var hides: [LIST_MAX + 1]Hide = undefined;
+    for (&hides, 0..) |*hide, i| hide.* = .{
+        .path = try arena.print("{s}/own-{d}", .{ root, i }),
+        .tree = false,
+    };
+    var inputs: Inputs = .{
+        .write = &.{},
+        .own = &.{root},
+        .hide = hides[0..LIST_MAX],
+        .deny = &.{.{ .pattern = name, .read = true, .why = "fixture" }},
+    };
+    const profile = try build(arena, io, inputs);
+    try testing.expectError(error.PathUnresolved, profile.for_launch(arena));
+    inputs.hide = &hides;
+    try testing.expectError(error.TooManyEntries, build(arena, io, inputs));
+    try tmp.dir.deleteFile(io, "pending");
+    const snapshot = try profile.for_launch(arena);
+    try testing.expectEqual(1, snapshot.deny.len);
+    try testing.expectEqualStrings(name, snapshot.deny[0].path);
+}
 
 test "sandbox resolver ignores an empty readlink result" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
