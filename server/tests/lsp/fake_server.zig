@@ -226,6 +226,7 @@ fn references(arena: std.mem.Allocator, uri: []const u8) ![]const u8 {
         "\"character\":3}},\"end\":{{\"line\":0,\"character\":8}}}}}}", .{std.json.fmt(uri, .{})});
     const use = try arena.print("{{\"uri\":{f},\"range\":{{\"start\":{{\"line\":1," ++
         "\"character\":7}},\"end\":{{\"line\":1,\"character\":12}}}}}}", .{std.json.fmt(uri, .{})});
+    if (std.mem.endsWith(u8, uri, "/large_relations.zig")) return repeated_rows(arena, use, 3000);
     if (std.mem.endsWith(u8, uri, "/decl.zig")) return arena.print("[{s}]", .{decl});
     if (std.mem.endsWith(u8, uri, "/use.zig")) return arena.print("[{s}]", .{use});
     return arena.print("[{s},{s}]", .{ decl, use });

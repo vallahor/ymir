@@ -196,6 +196,41 @@ fn expect_contains(text: []const u8, part: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "scout client: reject an oversized relation result and changed targets" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.use_cached_definition_server();
+    const repo = try fixture.tmp.dir.openDir(testing.io, "ws", .{});
+    defer repo.close(testing.io);
+    var disk: DiskTree = .{ .io = testing.io, .root = repo };
+    var tree = disk.tree();
+    tree.checkout = fixture.workspace;
+    var finder: TreeFinder = .{ .io = testing.io };
+    defer finder.deinit();
+    var receiver: scout_tool.Scout = .{
+        .io = testing.io, .tree = tree, .finder = finder.finder(), .store = null, .session = "",
+        .inventory_settings = &fixture.table, .inventory_client = &fixture.client,
+    };
+    const data = "fn alpha() void {\n    _ = alpha;\n}\n";
+    try repo.writeFile(testing.io, .{ .sub_path = "large_relations.zig", .data = data });
+    const large = try receiver.call(arena, "{\"path\":\"large_relations.zig\",\"depth\":1}", false);
+    try testing.expect(!large.failed);
+    try expect_contains(large.text, "navigation error: relation response exceeds bounded parse limit");
+    try testing.expect(std.mem.find(u8, large.text, "[relation ") == null);
+    try repo.writeFile(testing.io, .{ .sub_path = "use.zig", .data = data });
+    const args = "{\"path\":\"use.zig\",\"depth\":1}";
+    const fresh = try receiver.call(arena, args, false);
+    try expect_contains(fresh.text, "[relation use.zig:1-1 -> use.zig:2-2");
+    try repo.writeFile(testing.io, .{ .sub_path = "use.zig", .data = data ++ "// edit\n" });
+    const stale = try receiver.call(arena, args, false);
+    try testing.expect(!stale.failed);
+    try testing.expect(std.mem.find(u8, stale.text, "[relation ") == null);
+    try expect_contains(stale.text, "rejected targets 2");
+}
+
 test "scout client: use admitted bytes when the file becomes a folder" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -215,7 +250,7 @@ test "scout client: use admitted bytes when the file becomes a folder" {
     }
     const answer = try fixture.client.scout_document(arena, &fixture.table, doc, .symbols, deadline);
     try testing.expect(answer == .ready);
-    try expect_contains(try std.json.Stringify.valueAlloc(arena, answer.ready, .{}), "alpha");
+    try expect_contains(try std.json.Stringify.valueAlloc(arena, answer.ready.value, .{}), "alpha");
     const refs = try fixture.client.scout_document(arena, &fixture.table, doc, .{ .references = .{ .line = 0, .character = 3 } }, deadline);
     try testing.expect(refs == .ready);
     try testing.expectEqual(1, fixture.servers.count());

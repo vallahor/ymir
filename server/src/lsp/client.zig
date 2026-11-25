@@ -304,7 +304,7 @@ pub const Client = struct {
         references: Position,
     };
     pub const ScoutReply = union(enum) {
-        ready: JsonValue,
+        ready: struct { value: JsonValue, changed: []const []const u8 },
         failed: struct { status: enum { busy, timeout, startup, unavailable, @"error" }, detail: []const u8 },
     };
     pub const ScoutDocument = struct {
@@ -385,7 +385,10 @@ pub const Client = struct {
         const reply = rpc: {
             _ = client.sync(arena, index, p.config.language, uri, doc.bytes, deadline) catch |err|
                 break :rpc @as((Allocator.Error || Broken)!Reply, err);
-            break :rpc client.call_reply(arena, index, method, params, deadline, client.options.request_ns);
+            break :rpc client.call_reply_bounded(
+                arena, index, method, params, deadline, client.options.request_ns,
+                if (action == .symbols) rpc.BODY_BYTES_MAX else 256 * 1024,
+            );
         };
         const response = reply catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -397,7 +400,15 @@ pub const Client = struct {
         };
         if (clock.monotonic_ns() >= deadline) return late;
         return switch (response) {
-            .result => |v| .{ .ready = v },
+            .result => |v| result: {
+                var changed: std.ArrayList([]const u8) = .empty;
+                if (action != .symbols) for (client.sessions.items[index].docs.items) |open| {
+                    if (open.definition_before != null) {
+                        try changed.append(arena, try arena.dupe(u8, open.uri));
+                    }
+                };
+                break :result .{ .ready = .{ .value = v, .changed = changed.items } };
+            },
             .rejected => |why| .{ .failed = .{ .status = .@"error", .detail = why } },
         };
     }
@@ -1819,6 +1830,20 @@ pub const Client = struct {
         params: []const u8,
         navigation_deadline: u64,
         reply_ns: u64,
+    ) (Allocator.Error || Broken)!Reply {        return client.call_reply_bounded(
+            arena, index, method, params, navigation_deadline, reply_ns, rpc.BODY_BYTES_MAX,
+        );
+    }
+
+    fn call_reply_bounded(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        method: []const u8,
+        params: []const u8,
+        navigation_deadline: u64,
+        reply_ns: u64,
+        result_max: usize,
     ) (Allocator.Error || Broken)!Reply {
         const session = &client.sessions.items[index];
         const id = session.next_id;
@@ -1832,7 +1857,13 @@ pub const Client = struct {
         const deadline = client.limit_wait(navigation_deadline, reply_ns);
         var messages: u32 = 0;
         while (messages < MESSAGES_MAX) : (messages += 1) {
-            const message = try client.receive(arena, index, deadline);
+            const bytes = try client.receive_body(arena, index, deadline);
+            if (bytes.len > result_max) {
+                if (try oversized_result(arena, bytes, id, result_max)) {
+                    return .{ .rejected = "relation response exceeds bounded parse limit" };
+                }
+            }
+            const message = try parse_received(arena, bytes);
             if (try client.handle(arena, index, message, deadline)) |response| {
                 if (response.id != id) continue;
                 return response.reply orelse return error.MissingResult;
@@ -1943,7 +1974,15 @@ pub const Client = struct {
         arena: Allocator,
         index: usize,
         deadline: u64,
-    ) (Allocator.Error || Broken)!JsonValue {
+    ) (Allocator.Error || Broken)!JsonValue {        return parse_received(arena, try client.receive_body(arena, index, deadline));
+    }
+
+    fn receive_body(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        deadline: u64,
+    ) (Allocator.Error || Broken)![]const u8 {
         const session = &client.sessions.items[index];
         var buffer: [READ_CHUNK]u8 = undefined;
         // Each read waits for data or the deadline; the inbox caps the message size.
@@ -1952,10 +1991,7 @@ pub const Client = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadHeader, error.TooLarge => return error.BadMessage,
             };
-            if (body) |text| return parse(arena, text) catch |err| switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.BadMessage => error.NonJson,
-            };
+            if (body) |text| return text;
             const n = try read_some(client.options.clock, session.socket, &buffer, deadline);
             session.inbox.push(client.options.gpa, buffer[0..n]) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2157,6 +2193,47 @@ fn rpc_rejected(arena: Allocator, method: []const u8, message: []const u8) Alloc
         .failed = true,
         .outcome = .failed,
     };
+}
+
+fn parse_received(arena: Allocator, bytes: []const u8) (Allocator.Error || Broken)!JsonValue {
+    return parse(arena, bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadMessage => error.NonJson,
+    };
+}
+
+/// Measure the raw result, not the envelope. Skip nested values without building a JSON tree.
+fn oversized_result(
+    arena: Allocator,
+    bytes: []const u8,
+    wanted: u32,
+    max: usize,
+) (Allocator.Error || Broken)!bool {
+    var scan = std.json.Scanner.initCompleteInput(arena, bytes);
+    defer scan.deinit();
+    if ((scan.next() catch return error.NonJson) != .object_begin) return error.BadMessage;
+    var matches = false;
+    var large = false;
+    while (scan.cursor < bytes.len) {
+        const key = scan.nextAllocMax(arena, .alloc_if_needed, 1024) catch return error.NonJson;
+        if (key == .object_end) break;
+        const name = switch (key) {
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return error.BadMessage,
+        };
+        const kind = scan.peekNextTokenType() catch return error.NonJson;
+        switch (kind) {
+            .object_end, .array_end, .end_of_document => return error.BadMessage,
+            else => {},
+        }
+        const start = scan.cursor;
+        scan.skipValue() catch return error.NonJson;
+        const raw = bytes[start..scan.cursor];
+        if (std.mem.eql(u8, name, "result")) large = raw.len > max;
+        if (std.mem.eql(u8, name, "id")) matches = (std.fmt.parseInt(u32, raw, 10) catch 0) == wanted;
+    }
+    return matches and large;
 }
 
 fn parse(arena: Allocator, text: []const u8) error{ OutOfMemory, BadMessage }!JsonValue {

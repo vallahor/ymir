@@ -39,7 +39,7 @@ pub fn fill(
             entry.detail = prefix(f.detail, 384);
             if (f.status == .busy) return;
         },
-        .ready => |v| try select_symbols(arena, entry, doc.path, v, seeds),
+        .ready => |v| try select_symbols(arena, entry, doc.path, v.value, seeds),
     }
     if (seeds.len == 0 or edges.items.len == EDGES_MAX) {
         entry.relation_status = "skipped";
@@ -70,9 +70,9 @@ pub fn fill(
                     break :seeds_loop;
                 },
             };
-            const locations: []const Value = switch (value) {
+            const locations: []const Value = switch (value.value) {
                 .array => |a| a.items,
-                .object => &.{value},
+                .object => &.{value.value},
                 .null => &.{},
                 else => {
                     status = "error";
@@ -85,7 +85,7 @@ pub fn fill(
                     omitted += locations.len - i;
                     break;
                 }
-                const edge = try location(arena, doc, loc, sources, tree, .{
+                const edge = try location(arena, doc, loc, sources, tree, value.changed, .{
                     .path = row.path,
                     .line = seed.line,
                     .last = seed.line,
@@ -149,15 +149,22 @@ fn location(
     v: Value,
     sources: *const Sources,
     tree: Tree,
+    changed: []const []const u8,
     origin: page.Relation,
 ) Allocator.Error!?page.Relation {
     const uri = if (get(v, "uri") != null) string(v, "uri") else string(v, "targetUri");
     if (uri.len > 3 * 4096 or !std.mem.startsWith(u8, uri, "file:///")) return null;
     const path = try lsp.path_of(arena, uri) orelse return null;
     const rel = @import("tree.zig").relative(doc.root, path) orelse return null;
+    if (path.len > 4096 or std.mem.count(u8, rel, "/") >= 64) return null;
     if (!sources.bytes.contains(rel)) return null;
+    for (changed) |old| if (std.mem.eql(u8, old, uri)) return null;
     const local = try @import("inventory_rules.zig").join(arena, sources.base, rel);
     if ((try tree.denied(arena, local)).len != 0) return null;
+    if (tree.kind(local) != .file) return null;
+    if (@import("inventory_external.zig").size(tree, local)) |size| {
+        if (size > 256 * 1024) return null;
+    }
     const range = get(v, "range") orelse get(v, "targetSelectionRange") orelse return null;
     const start = get(range, "start") orelse return null;
     const end = get(range, "end") orelse return null;
