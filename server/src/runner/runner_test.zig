@@ -6993,9 +6993,9 @@ test "runner: nested reads: the wire lines and the stored rows match the capture
     defer fixture.deinit();
     const args = "{\"path\":\"a.lua\"}";
     const output = "path: a.lua\n  1\tlocal n = 9\n";
+    const code = "{\"code\":\"for i=1,2 do tools.read{path='a.lua'} end\"}";
     const outputs = [_]agent_seam.Output{
-        .{ .tool_start = .{ .call_id = "p", .name = "codemode", .args =
-            "{\"code\":\"for i=1,2 do tools.read{path='a.lua'} end\"}" } },
+        .{ .tool_start = .{ .call_id = "p", .name = "codemode", .args = code } },
         .{ .tool_start = .{ .call_id = "p/1", .parent = "p", .name = "read", .args = args } },
         .{ .tool_end = .{ .call_id = "p/1", .output = output } },
         .{ .tool_start = .{ .call_id = "p/2", .parent = "p", .name = "read", .args = args } },
