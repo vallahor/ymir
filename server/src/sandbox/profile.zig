@@ -351,7 +351,8 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     @memset(targets, "");
     var file_retries: std.ArrayList([]const u8) = .empty;
     var protected: std.ArrayList([]const u8) = .empty;
-    for (inputs.read_only_files, targets) |path, *target| {
+    const protected_start = rules.items.len;
+    files: for (inputs.read_only_files, targets) |path, *target| {
         if (!std.fs.path.isAbsolute(path)) continue;
         target.* = paths.real_path(arena, io, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -361,7 +362,11 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             .{ .path = target.* }
         else
             try marked_path(arena, io, path, &unresolved);
-        if (entry.retry_name) |name| try append_unique(arena, &file_retries, name);
+        for (rules.items[protected_start..]) |rule| {
+            if ((rule.retry_name == null) != (entry.retry_name == null)) continue;
+            if (std.mem.eql(u8, rule.path, entry.path)) continue :files;
+        }
+        if (entry.retry_name) |name| try file_retries.append(arena, name);
         try append_unique(arena, &protected, entry.path);
         try rules.append(arena, .{
             .path = entry.path,
@@ -898,6 +903,31 @@ fn refresh_denials(
 }
 
 const testing = std.testing;
+
+test "sandbox profile counts duplicate protected files once" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "file", .data = "fixture" });
+    const file = try tmp.dir.realPathFileAlloc(testing.io, "file", arena);
+    const files: [LIST_MAX][]const u8 = @splat(file);
+    const profile = try build(arena, testing.io, .{
+        .write = &.{},
+        .rules = &.{.{ .path = file, .write = true }},
+        .read_only_files = &files,
+    });
+    try testing.expectEqual(2, profile.write_rules.len);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try @import("seatbelt.zig").write_profile(&out.writer, &profile);
+    const real = profile.read_only_targets[0];
+    const pair = try arena.print(
+        "(allow file-write* (subpath \"{s}\"))\n(deny file-write* (subpath \"{s}\"))\n",
+        .{ real, real },
+    );
+    try testing.expect(std.mem.find(u8, out.written(), pair) != null);
+}
 
 test "sandbox profile bounds raw guard inputs before copying a retry" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
