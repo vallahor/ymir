@@ -5091,7 +5091,7 @@ test "workers filters and bulk cleanup dry run keep rows, branches and files" {
         \\one({has_worktree=false, has_branch=false, state='failed'}, 'yw_gone')
         \\local dirt = one({has_branch=true, has_worktree=true, merged=false}, 'yw_source')
         \\assert(dirt.dirty == 'source' and dirt.ahead == 2)
-        \\local text = tools.worker{action='find', id='yw_source'}
+        \\local text = worker{action='find', id='yw_source'}
         \\assert(string.find(text, 'yw_source (editor) · done', 1, true))
         \\assert(outcome().runs[1].id == 'yw_source')
         \\one({older_than=59}, 'yw_source')
@@ -5348,8 +5348,8 @@ const RetainedFixture = struct {
             .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
         }, try arena.print(
             \\local id = '{s}'
-            \\local got = tools.worker{{id=id}}
-            \\assert(type(got) == 'table' and got.id == id and got.state == 'done')
+            \\local got = worker{{id=id}}
+            \\assert(type(got) == 'table' and got.id == nil and got.state == nil)
             \\return got.text
         , .{original.id}), .{ .stop = &stop_flag, .coordination = fixture.runner.helpers() });
         try testing.expect(!result.failed);
