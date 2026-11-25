@@ -981,6 +981,17 @@ local function run_arm(bin, case, dir)
     end
     if page_case then
       assert(next_read == 3 and #receipts == 3, "incomplete read item sequence")
+      -- Each arm on its own: the read completions in call order, each with its offset and
+      -- the digest of the fixture bytes at that offset, independent of the Lua text.
+      local bytes = case.tree["pages.bin"]
+      for i = 1, 3 do
+        local offset = (i - 1) * 1048512
+        local piece = bytes:sub(offset + 1, offset + 1048512)
+        local want = i .. ":" .. offset .. ":" .. fingerprint(piece)
+        if receipts[i] ~= want then
+          failed[#failed + 1] = ("read completion %d is %s; want %s"):format(i, receipts[i], want)
+        end
+      end
       text = text .. "\nread completions: " .. table.concat(receipts, ", ")
       -- Both Lua receivers report lossless runs after checking every byte, including NUL.
       for i, size, value in text:gmatch("piece (%d+):(%d+):(%d+)") do
