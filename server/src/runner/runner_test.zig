@@ -2629,66 +2629,6 @@ const ScriptCallsAgent = struct {
     }
 };
 
-test "runner: reconnect to a paused batch keeps tool results in call order" {
-    const fixture = try Fixture.init();
-    defer fixture.deinit();
-    const first = "first result\n\"exact\"";
-    const outputs = [_]agent_seam.Output{
-        .{ .tool_start = .{ .call_id = "first", .name = "read", .args = "{}" } },
-        .{ .tool_start = .{ .call_id = "second", .name = "read", .args = "{}" } },
-        .{ .tool_end = .{ .call_id = "second", .output = "second result" } },
-        .{ .tool_end = .{ .call_id = "first", .output = first } },
-        .{ .tool_start = .{ .call_id = "question", .name = "ask_user", .args = "{}" } },
-        .pending,
-    };
-    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
-    var runner = try open_script_agent(fixture, &script_agent);
-    defer runner.close();
-    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params\":{" ++
-        "\"session\":\"s_1\",\"input\":{\"text\":\"Exact prefix.\\n\"}}}");
-    for (outputs) |_| try runner.step();
-    try testing.expect(runner.busy());
-    const path = try fixture.db_path();
-    defer testing.allocator.free(path);
-    const request: session.SubscribeRead = .{
-        .db_path = path,
-        .session = "s_1",
-        .project_id = "",
-        .runner_ready = true,
-    };
-    var paused = try session.read_subscribe(testing.allocator, request);
-    defer paused.deinit(testing.allocator);
-    try testing.expectEqual(.none, paused.failure);
-    const Snapshot = struct {
-        session: struct { status: []const u8 },
-        items: []const struct {
-            status: protocol.ItemStatus,
-            data: struct {
-                @"x-ymir/call_id": []const u8 = "",
-                text: []const u8 = "",
-                output: []const u8 = "",
-            },
-        },
-    };
-    const decoded = try std.json.parseFromSlice(Snapshot, testing.allocator, paused.snapshot, .{
-        .ignore_unknown_fields = true,
-    });
-    defer decoded.deinit();
-    try testing.expectEqualStrings("running", decoded.value.session.status);
-    const items = decoded.value.items;
-    try testing.expectEqual(4, items.len);
-    try testing.expectEqualStrings("Exact prefix.\n", items[0].data.text);
-    try testing.expectEqualStrings("first", items[1].data.@"x-ymir/call_id");
-    try testing.expectEqualStrings(first, items[1].data.output);
-    try testing.expectEqualStrings("second", items[2].data.@"x-ymir/call_id");
-    try testing.expectEqualStrings("second result", items[2].data.output);
-    try testing.expectEqualStrings("question", items[3].data.@"x-ymir/call_id");
-    try testing.expectEqual(.running, items[3].status);
-    var again = try session.read_subscribe(testing.allocator, request);
-    defer again.deinit(testing.allocator);
-    try testing.expectEqualStrings(paused.snapshot, again.snapshot);
-}
-
 const COMPACT_REQUEST =
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"context/compact\"," ++
     "\"params\":{\"session\":\"s_1\"}}";

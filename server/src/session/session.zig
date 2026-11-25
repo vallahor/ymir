@@ -289,10 +289,7 @@ pub const Writer = struct {
     fn insert_item(writer: *Writer, seq: i64, id: []const u8, kind: protocol.ItemKind) !void {
         const statement = try writer.prepare(
             .item,
-            // A tool result updates its call in place, even when later calls ended first.
-            "INSERT INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?) ON CONFLICT(id) " ++
-                "DO UPDATE SET kind=excluded.kind, data=excluded.data, " ++
-                "seq=CASE WHEN excluded.kind='tool_call' THEN item.seq ELSE excluded.seq END",
+            "INSERT OR REPLACE INTO item (id, seq, kind, data) VALUES (?, ?, ?, ?)",
         );
         defer release(statement);
         try statement.bind_text(1, id);
