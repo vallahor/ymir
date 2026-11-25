@@ -1754,6 +1754,104 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expectEqualStrings("ls", probe.tool);
 }
 
+test "session catalog: Scout on an owner-only library root asks; a deny shows no file" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A private fake home: never the real one.
+    const open: Io.File.Permissions = .fromMode(0o755);
+    for ([_][]const u8{ "home", "home/proj", "home/proj/.ymir", "home/.priv" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+        try tmp.dir.setFilePermissions(io, dir, open, .{});
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.priv/b.txt", .data = "secret_value" });
+    try tmp.dir.setFilePermissions(io, "home/.priv/b.txt", .fromMode(0o644), .{});
+    try tmp.dir.setFilePermissions(io, "home/.priv", .fromMode(0o700), .{});
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/proj/.ymir/roots.json",
+        .data = "{\"roots\":{\"priv\":\"../.priv\"}}",
+    });
+    try tmp.dir.setFilePermissions(io, "home/proj/.ymir/roots.json", .fromMode(0o644), .{});
+    const home = try tmp.dir.realPathFileAlloc(io, "home", arena);
+    const root = try std.fs.path.join(arena, &.{ home, "proj" });
+    const priv = try std.fs.path.join(arena, &.{ home, ".priv" });
+    const guard: guard_module.Guard = .{ .kind = .passthrough, .available = false };
+    var clock: FakeClock = .{ .wall = 5 };
+    const policy = try Policy.load(gpa, &.{}, .{
+        .workspace = root,
+        .project = root,
+        .home = home,
+    });
+    var gate: PolicyGate = .init(gpa, io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = guard,
+        .profiles = &.{null},
+        .root = root,
+        .home = home,
+        .env = &.{},
+        .spill_dir = try std.fs.path.join(arena, &.{ home, "spill" }),
+        .bash = "",
+    });
+    defer harness.deinit();
+    var mcp_set: mcp.tools.Set = try .build(
+        arena,
+        @import("../harness/agent_tools.zig").of(&harness),
+        &.{},
+    );
+    var session: SessionCatalog = undefined;
+    try session.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &harness,
+        .mcp_set = &mcp_set,
+        .gate = gate.agent_gate(),
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ home, "grammars" }),
+        .env = &.{},
+        .path_env = "",
+        .guard = guard,
+        .session = "s_scout_deny",
+        .policy = &gate,
+    });
+    defer session.deinit();
+    const catalog = session.codemode.catalog;
+    var stop: std.atomic.Value(bool) = .init(false);
+    var set: @import("../platform/secrets.zig").Set = .init(gpa, io, home, &.{root});
+    defer set.deinit();
+    gate.secret_set = &set;
+    var probe: GrantProbe = .{ .answer = .deny, .arena = arena, .gate = &gate };
+    gate.secret_offer = probe.seam();
+    const scout_args = "{\"path\":\"priv:\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
+        "\"pattern\":\"value\"}]}";
+    // The user's Deny: the card names scout, and no row of the root's file comes back.
+    const denied = try catalog.wait(try catalog.start("scout", scout_args, false, &stop), arena);
+    errdefer std.debug.print("denied: {s}\n", .{denied.text});
+    try testing.expectEqual(1, probe.cards);
+    try testing.expectEqualStrings(priv, probe.path);
+    try testing.expectEqualStrings("scout", probe.tool);
+    try testing.expect(denied.failed);
+    try testing.expect(std.mem.find(u8, denied.text, "b.txt") == null);
+    try testing.expect(std.mem.find(u8, denied.text, "secret_value") == null);
+    // A grant: the same call gives the file's row.
+    probe.answer = .session;
+    const granted = try catalog.wait(try catalog.start("scout", scout_args, false, &stop), arena);
+    errdefer std.debug.print("granted: {s}\n", .{granted.text});
+    try testing.expectEqual(2, probe.cards);
+    try testing.expect(!granted.failed);
+    try testing.expect(std.mem.find(u8, granted.text, "b.txt") != null);
+}
+
 test "scout watch: replay admits each current directory member" {
     const gpa = testing.allocator;
     const io = testing.io;

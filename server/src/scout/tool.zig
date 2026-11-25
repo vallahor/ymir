@@ -191,7 +191,7 @@ pub const Scout = struct {
             access.base
         else
             scout.access_tree();
-        if (try admit(arena, admission, cleaned)) |reason|
+        if (try admit(arena, admission, cleaned, dispatch.used.items)) |reason|
             return dispatch_failure(arena, &dispatch, reason);
         if (explicit) |watch| {
             if (watch == .bool and !watch.bool) return .{ .text = "scout watch stopped" };
@@ -726,16 +726,28 @@ pub const Scout = struct {
 
 /// Owns only the extra root handles; the checkout handle belongs to the session.
 /// Why the read scope of `tree` refuses one of `roots`; null: all admitted.
+/// The admission checks a path as the model wrote it (a0301b53d:src/harness/scout_scopes.odin:
+/// 45-58). A root under a used library root was written as `NAME:path`: the library read
+/// policy on the route checks its real path, and an owner-only root can get a grant there.
 fn admit(
     arena: Allocator,
     tree: tree_module.Tree,
     roots: []const []const u8,
+    libraries: []const LibraryRoots.Root,
 ) Allocator.Error!?[]const u8 {
     for (roots) |root| {
+        if (under_library(libraries, root)) continue;
         const reason = try tree.denied(arena, root);
         if (reason.len != 0) return try arena.print("scout blocked: {s}", .{reason});
     }
     return null;
+}
+
+fn under_library(libraries: []const LibraryRoots.Root, path: []const u8) bool {
+    for (libraries) |library| {
+        if (LibraryRoots.relative(library.path, path) != null) return true;
+    }
+    return false;
 }
 
 const CallTree = struct {
