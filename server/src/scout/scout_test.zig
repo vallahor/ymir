@@ -1621,6 +1621,49 @@ test "scout inventory: tree page counts measured subtrees and excludes denied fi
         "(summarized subtrees excluded)");
 }
 
+const LARGE_SOURCE: [256 * 1024 + 1]u8 = @splat('x');
+
+test "scout core: tree skips .git, hidden and ignored paths and marks unread lines unknown" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = ".git/config", .data = "ignored" },
+        .{ .path = ".gitignore", .data = "ignored/\n" },
+        .{ .path = "ignored/secret.py", .data = "def hidden(): pass\n" },
+        .{ .path = "vendor/dependency.py", .data = "def hidden(): pass\n" },
+        .{ .path = "build/generated.py", .data = "def hidden(): pass\n" },
+        .{ .path = "src/a.py", .data = "def visible():\n    pass\n" },
+        .{ .path = "binary.dat", .data = "abc\x00def" },
+        .{ .path = "large.py", .data = &LARGE_SOURCE },
+    });
+    defer fixture.deinit();
+    const args = "{\"mode\":\"tree\",\"depth\":2,\"json\":true}";
+    const result = try fixture.scout.call(arena, args, false);
+    try testing.expect(!result.failed);
+    const obj = (try std.json.parseFromSliceLeaky(Value, arena, result.text, .{})).object;
+    const counts = obj.get("counts").?.object;
+    try testing.expectEqual(3, counts.get("files").?.integer);
+    try testing.expectEqual(1, counts.get("measured_files").?.integer);
+    try testing.expect(std.mem.find(u8, result.text, "partial line coverage") != null);
+    try testing.expect(std.mem.find(u8, result.text, "contents not scanned") != null);
+    for (obj.get("items").?.array.items) |item| {
+        const row = item.object;
+        const path = row.get("path").?.string;
+        try testing.expect(row.get("symbols") == null);
+        try testing.expect(std.mem.find(u8, path, "secret.py") == null);
+        try testing.expect(std.mem.find(u8, path, "dependency.py") == null);
+        try testing.expect(!std.mem.startsWith(u8, path, ".git"));
+        const unread = std.mem.eql(u8, path, "large.py") or std.mem.eql(u8, path, "binary.dat");
+        if (unread) {
+            const measured = if (row.get("measured_files")) |m| m.integer else 0;
+            try testing.expectEqual(0, measured);
+            try testing.expect(row.get("error").?.string.len > 0);
+        }
+    }
+}
+
 test "scout inventory: report a listing refusal for an admitted directory" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
