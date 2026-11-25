@@ -28,6 +28,8 @@ const Scan = struct {
     rows: std.ArrayList(pages.Item) = .empty,
     entries_left: u32,
     rules: Rules,
+    opts: Options,
+    outlines: u32 = 0,
     bytes: u32 = 0,
     partial: bool = false,
     started: std.Io.Timestamp,
@@ -35,7 +37,7 @@ const Scan = struct {
 
 pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []const u8, opts: Options) Allocator.Error!external.Outcome {
     const kind = ctx.tree.kind(path) orelse return .{ .failure = try arena.print("scout needs an existing non-symlink file or directory: {s}", .{entered}) };
-    var s: Scan = .{ .entries_left = ctx.bounds.entries_max, .rules = .{ .source_left = ctx.bounds.source_bytes_max }, .started = .now(ctx.io, .awake) };
+    var s: Scan = .{ .opts = opts, .entries_left = ctx.bounds.entries_max, .rules = .{ .source_left = ctx.bounds.source_bytes_max }, .started = .now(ctx.io, .awake) };
     const base = if (kind == .file) std.fs.path.dirname(path) orelse "." else path;
     const shown = if (kind == .file) std.fs.path.dirname(entered) orelse "." else entered;
     const above = try s.rules.above(arena, ctx.tree, base);
@@ -90,7 +92,7 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
         }
     }
     const root = s.rows.items[0];
-    var p: pages.Page = .{ .stage = .@"bounded-tree", .path = shown, .mode = opts.mode, .depth = opts.depth, .offset = opts.offset, .limit = opts.limit, .continued = opts.offset > 0, .note = if (kind == .file) try arena.print("file scope: {s}; row paths relative to {s}; " ++
+    var p: pages.Page = .{ .stage = if (opts.mode == .tree) .@"bounded-tree" else .@"tree-sitter", .path = shown, .mode = opts.mode, .depth = opts.depth, .offset = opts.offset, .limit = opts.limit, .continued = opts.offset > 0, .note = if (kind == .file) try arena.print("file scope: {s}; row paths relative to {s}; " ++
         pages.BACKEND_NOTE, .{ entered, shown }) else pages.BACKEND_NOTE, .counts = .{ .files = root.files, .directories = root.directories, .lines = root.lines, .measured_files = root.measured_files, .languages = root.languages orelse .{ .object = .empty } }, .scan_partial = s.partial or s.rules.partial };
     var n: usize = 0;
     for (s.rows.items[1..]) |row| {
@@ -104,7 +106,7 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
     }
     const rows = s.rows.items[0..n];
     std.mem.sort(pages.Item, rows, {}, before_row);
-    p.retrieval = .{ .backend = pages.BACKEND, .source_bytes = s.bytes, .io_bytes = ctx.bounds.source_bytes_max - s.rules.source_left, .measured_files = root.measured_files, .source_stop = if (p.scan_partial) "partial scan/admission" else if (root.files == root.measured_files) "complete measured source" else "unmeasured source (size/budget/binary/read limits)", .selection_stop = if (n > 32) "candidate cap" else "no additional candidates", .relation_stop = "not requested" };
+    p.retrieval = .{ .backend = pages.BACKEND, .outline_candidates = s.outlines, .source_bytes = s.bytes, .io_bytes = ctx.bounds.source_bytes_max - s.rules.source_left, .measured_files = root.measured_files, .source_stop = if (p.scan_partial) "partial scan/admission" else if (root.files == root.measured_files) "complete measured source" else "unmeasured source (size/budget/binary/read limits)", .selection_stop = if (n > 32) "candidate cap" else "no additional candidates", .relation_stop = "not requested" };
     const calls = try arena.alloc([]const u8, 1);
     const start = @min(opts.offset, n);
     calls[0] = if (start < n and rows[start].next_read != null) rows[start].next_read.? else try arena.print("grep{{path={f},pattern=\"\"}}", .{std.json.fmt(entered, .{})});
@@ -121,6 +123,8 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
         continuation(&p, entered, i, n);
         break;
     }
+    if (opts.mode == .definitions and p.items.len > 0 and ctx.semantic == null)
+        p.lsp = &.{.{ .status = "unavailable", .detail = "no native LSP callback; lexical evidence only" }};
     try pages.render(arena, &p);
     return .{ .page = p };
 }
@@ -177,6 +181,10 @@ fn file(arena: Allocator, ctx: *const Context, s: *Scan, base: []const u8, shown
             row.measured_files = 1;
             row.role = ROLES.get(std.fs.path.extension(rel));
             s.bytes += @intCast(data.len);
+            if (s.opts.mode == .definitions and depth <= s.opts.depth) {
+                s.outlines += 1;
+                try @import("inventory_defs.zig").fill(arena, ctx.finder, &row, path, data, try Rules.join(arena, shown, rel));
+            }
         }
     }
     return row;

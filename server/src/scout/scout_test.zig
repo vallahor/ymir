@@ -873,6 +873,31 @@ fn expect_line(text: []const u8, expected: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "scout inventory: declarations cite measured source and stop before the next page" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "src/readme.md", .data = "# target\n" },
+        .{ .path = "src/sub/t.txt", .data = "x\n" },
+    });
+    defer fixture.deinit();
+    const args = "{\"path\":\"src\",\"depth\":2,\"limit\":1}";
+    const got = try fixture.scout.call(arena, args, true);
+    try testing.expect(!got.failed);
+    try expect_line(got.text, "readme.md markdown [grounded: declares section target at 1-1; " ++
+        "documentation role inferred]");
+    try expect_line(got.text, "  1-1 section target");
+    try expect_line(got.text, "  1-1 [source; implementation role inferred] # target");
+    try expect_line(got.text, "  [next: read{path=\"src/readme.md\",offset=1,limit=160}]");
+    const obj = (try std.json.parseFromSliceLeaky(Value, arena, got.details_json, .{})).object;
+    try testing.expect(obj.get("more").?.bool);
+    try testing.expectEqual(1, obj.get("next").?.object.get("offset").?.integer);
+    try testing.expectEqual(2, obj.get("retrieval").?.object.get("outline_candidates").?.integer);
+    try testing.expectEqual(2, fixture.memory.reads);
+}
+
 test "scout inventory: tree page counts measured subtrees and excludes denied files" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
@@ -1355,18 +1380,11 @@ test "scout tool: a plain scout runs one orient, symbols or occurrences query" {
     var fixture: Fixture = undefined;
     fixture.init(&FILES);
     defer fixture.deinit();
-    const inventory = "scout depth, offset, limit, mode, watch=true and an external path " ++
-        "without symbol or pattern need the inventory listing, which is not available; use " ++
-        "queries: tools.scout{path=\"src\",queries={{id=\"o\",op=\"orient\"}}}";
     try check_refusals(&fixture, arena, &.{
         .{
             .request = "{\"symbol\":\"a\",\"pattern\":\"b\"}",
             .text = "use queries to combine symbol and pattern",
         },
-        .{ .request = "{\"path\":\"src\",\"depth\":2}", .text = inventory },
-        .{ .request = "{\"offset\":0}", .text = inventory },
-        .{ .request = "{\"limit\":5}", .text = inventory },
-        .{ .request = "{\"watch\":true}", .text = inventory },
         .{ .request = "{\"path\":\"/elsewhere\"}", .text = "external source requires read_scope" },
         // With symbol or pattern the call is composed: watch=true is refused there.
         .{
@@ -1385,6 +1403,10 @@ test "scout tool: a plain scout runs one orient, symbols or occurrences query" {
     try testing.expectEqual(0, fixture.memory.reads);
     const Case = struct { request: []const u8, header: []const u8 };
     for ([_]Case{
+        .{ .request = "{\"path\":\"src\",\"depth\":2}", .header = "[answer stage: tree-sitter]" },
+        .{ .request = "{\"offset\":0}", .header = "[answer stage: tree-sitter]" },
+        .{ .request = "{\"limit\":5}", .header = "[answer stage: tree-sitter]" },
+        .{ .request = "{\"watch\":true}", .header = "[answer stage: tree-sitter]" },
         .{ .request = "{\"path\":\"src\"}", .header = "orientation (orient): ok" },
         // No path: the project root.
         .{ .request = "{}", .header = "orientation (orient): ok" },

@@ -155,7 +155,7 @@ pub const Scout = struct {
         if (access.base.read_scope != null) try access.pin_external(arena, cleaned);
         const context = scout.followup_context(access.view(), dispatch.used.items, full_policy);
         if (inventory) |opts| {
-            if (cleaned.len != 1 or (!std.fs.path.isAbsolute(cleaned[0]) and opts.mode != .tree) or
+            if (cleaned.len != 1 or
                 query.get(request, "paths") != null)
                 return dispatch_failure(arena, &dispatch, INVENTORY_MISSING);
             if (try followup.blocked_source(arena, context.tree, cleaned)) |reason|
