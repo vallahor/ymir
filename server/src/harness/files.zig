@@ -1315,21 +1315,22 @@ fn list_matching(
     const stop = search.stop;
     if (library == null) if (search.searcher) |searcher| {
         const excludes = try rg_exclusions(arena, context, start);
+        var answering: Searcher.Backend = .rg;
         const output = (if (excludes) |globs|
             searcher.rg_paths(arena, start, pattern, globs, stop)
         else if (searcher.order.load(.acquire) != .builtin)
-            scoped_rg(arena, context, searcher, start, pattern, null, stop)
+            scoped_rg(arena, context, searcher, start, pattern, null, stop, &answering)
         else
             null) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |cause| return .{
-                .backend = .rg,
+                .backend = answering,
                 .failure = try listing_stopped(arena, .rg, cause),
             },
         };
         if (output) |answer| switch (answer) {
             .failure => |note| return .{
-                .backend = .rg,
+                .backend = answering,
                 .failure = .{ .failed = true, .text = note },
             },
             .bytes => |bytes| {
@@ -2665,7 +2666,12 @@ fn search_details(
 const Record = struct { line: u32, value: []const u8, matched: bool };
 const LineHits = std.ArrayList(Record);
 const PathHits = std.StringHashMapUnmanaged(LineHits);
-const GrepRoute = union(enum) { walk, fff: Searcher.Found, rg: PathHits, failure: []const u8 };
+const GrepRoute = union(enum) {
+    walk,
+    fff: Searcher.Found,
+    rg: PathHits,
+    failure: struct { backend: Searcher.Backend, text: []const u8 },
+};
 
 // An index cannot enforce the read floor before searching. For a scoped directory, enumerate
 // once with the same admission check as the walk. rg receives only the retained file names.
@@ -2677,8 +2683,10 @@ fn scoped_rg(
     pattern: []const u8,
     request: ?Searcher.GrepRequest,
     stop: Stop,
+    answering: *Searcher.Backend,
 ) Searcher.Error!?Searcher.Output {
     if (searcher.rg == null) return null;
+    answering.* = .builtin;
     const override = override_of(pattern, if (request == null) .find else .grep);
     const walked = try walk_until(arena, context.io, context.root, full, stop, context, override);
     if (walked.unlisted) |failure| {
@@ -2692,6 +2700,7 @@ fn scoped_rg(
         try stop.check();
         if (pattern.len == 0 or glob_keeps(pattern, file)) try allowed.append(arena, file);
     }
+    answering.* = .rg;
     return searcher.rg_admitted(arena, full, allowed.items, if (request) |g|
         .{ .grep = g }
     else
@@ -2710,13 +2719,16 @@ fn grep_route(
     const order = searcher.order.load(.acquire);
     if (request.one and order == .fff) return .walk;
     const excludes = try rg_exclusions(arena, context, full);
+    var answering: Searcher.Backend = .rg;
     const output = for (order.backends()) |backend| switch (backend) {
         .builtin => return .walk,
         .rg => {
             const output = if (excludes != null or request.one)
                 try searcher.rg_lines(arena, full, request, excludes orelse &.{}, search.stop)
             else
-                try scoped_rg(arena, context, searcher, full, request.glob, request, search.stop);
+                try scoped_rg(
+                    arena, context, searcher, full, request.glob, request, search.stop, &answering,
+                );
             if (output) |value| break value;
         },
         .fff => if (excludes != null and !request.one and request.glob.len == 0 and
@@ -2735,7 +2747,7 @@ fn grep_route(
         },
     } else return .walk;
     const bytes = switch (output) {
-        .failure => |message| return .{ .failure = message },
+        .failure => |message| return .{ .failure = .{ .backend = answering, .text = message } },
         .bytes => |data| data,
     };
     var paths: PathHits = .empty;
@@ -2844,7 +2856,8 @@ pub fn grep(
         error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
     };
     const used: Searcher.Backend = switch (route) {
-        .rg, .failure => .rg,
+        .rg => .rg,
+        .failure => |failed| failed.backend,
         .fff => .fff,
         .walk => .builtin,
     };
@@ -2854,7 +2867,7 @@ pub fn grep(
     const wanted = if (capable) first.backends()[0] else used;
     const backend_details = try search_details(arena, used, wanted);
     if (route == .failure) return .{
-        .text = route.failure,
+        .text = route.failure.text,
         .failed = true,
         .details_json = backend_details,
     };
@@ -4959,6 +4972,54 @@ test "harness files: internal byte reads return bounded pieces and the file size
     const ordinary = try fixture.call(read, "{\"path\":\".env\"}", false);
     try testing.expect(ordinary.failed);
     try testing.expectEqualStrings(ordinary.text, hidden.text);
+}
+
+test "harness files: scoped find reports failures from its admission walk" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .rg,
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (searcher.rg == null) return error.SkipZigTest;
+    var canceled: std.atomic.Value(bool) = .init(false);
+    fixture.context.search_scope = .{ .context = &canceled, .check = struct {
+        fn admit(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            path: []const u8,
+        ) error{OutOfMemory}![]const u8 {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(ptr));
+            if (std.mem.eql(u8, std.fs.path.basename(path), "trigger")) flag.store(true, .release);
+            return "";
+        }
+    }.admit };
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(io, &canceled, 5000) };
+    try fixture.put("locked/file", "x");
+    try fixture.tmp.dir.setFilePermissions(io, "locked", .fromMode(0), .{});
+    defer fixture.tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{}) catch unreachable;
+    const locked = try find(arena, &fixture.context, Args.parse(arena,
+        \\{"path":"locked","pattern":"*"}
+    ), false, search);
+    try fixture.put("open/trigger", "x");
+    const stopped_find = try find(arena, &fixture.context, Args.parse(arena,
+        \\{"path":"open","pattern":"*"}
+    ), false, search);
+    try testing.expect(locked.failed);
+    try testing.expect(stopped_find.failed);
+    try testing.expectEqualStrings(try arena.print("cannot list {s}/locked: {s}", .{
+        fixture.context.root, missing_path.word(error.AccessDenied),
+    }), locked.text);
+    try testing.expectEqualStrings("search cancelled", stopped_find.text);
+    const details = "{\"search\":\"odin\",\"wanted\":\"rg\"}";
+    try testing.expectEqualStrings(details, locked.details_json);
+    try testing.expectEqualStrings(details, stopped_find.details_json);
 }
 
 test "harness files: find failures report the backend that answered" {
