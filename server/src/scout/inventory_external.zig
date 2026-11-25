@@ -26,7 +26,10 @@ pub fn page(arena: Allocator, tree: Tree, root: []const u8, entered: []const u8,
             for (sorted) |e| {
                 if (e.name.len == 0 or e.name[0] == '.') continue;
                 const path = try Rules.join(arena, root, e.name);
-                if ((try tree.denied(arena, path)).len != 0) continue;
+                if ((try tree.denied(arena, path)).len != 0) {
+                    rules.partial = true;
+                    continue;
+                }
                 if (rules.ignores(levels, path, e.kind == .directory)) continue;
                 try rows.append(arena, .{ .path = e.name, .kind = if (e.kind == .directory) .directory else .file, .bytes = size(tree, path) orelse continue });
             }

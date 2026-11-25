@@ -10,6 +10,20 @@ const local = @import("inventory_local.zig");
 const Ready = struct { encoded: []const u8, text: []const u8 };
 pub const Outcome = union(enum) { ready: Ready, failure: []const u8 };
 
+pub fn blocked(
+    arena: Allocator,
+    tree: @import("tree.zig").Tree,
+    roots: []const []const u8,
+) Allocator.Error!?[]const u8 {
+    for (roots) |root| {
+        const reason = try tree.denied(arena, root);
+        if (reason.len != 0) return try arena.print("scout blocked: {s}", .{reason});
+        if (std.fs.path.isAbsolute(root) and tree.read_scope == null)
+            return "external source requires read_scope";
+    }
+    return null;
+}
+
 pub fn make(
     arena: Allocator,
     ctx: *const Context,

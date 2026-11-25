@@ -977,7 +977,7 @@ test "scout inventory: external page omits hidden bytes and checks the root" {
     var denied: Denied = .{ .path = "/outside" };
     fixture.scout.read_scope = .{ .context = &denied, .check = deny };
     const args = "{\"path\":\"/outside\",\"json\":true}";
-    try expect_refusal(&fixture.scout, arena, args, "scout source blocked: private source");
+    try expect_refusal(&fixture.scout, arena, args, "scout blocked: private source");
     denied.path = "/outside/.hidden";
     const result = try fixture.scout.call(arena, args, true);
     try testing.expect(!result.failed);

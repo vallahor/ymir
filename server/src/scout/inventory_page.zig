@@ -6,7 +6,7 @@ const Writer = std.Io.Writer;
 pub const Mode = @import("inventory_controls.zig").Mode;
 const Value = std.json.Value;
 
-// Model-visible label, fixed by parity with the pinned output; it names no implementation.
+// model-visible label, fixed by parity with the pinned output; it names no implementation
 pub const BACKEND = "odin";
 pub const BACKEND_NOTE = "candidate backend: Odin guarded scan; fff bypassed (cold git-root " ++
     "indexing; warm live search lacks admitted-input/cancel bounds); rg bypassed (runner lacks " ++

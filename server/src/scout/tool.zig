@@ -147,7 +147,7 @@ pub const Scout = struct {
         if (inventory != null) {
             if (parsed == .failure)
                 return dispatch_failure(arena, &dispatch, parsed.failure);
-            if (try followup.blocked_source(arena, access.base, cleaned)) |reason|
+            if (try inventory_packet.blocked(arena, access.base, cleaned)) |reason|
                 return dispatch_failure(arena, &dispatch, reason);
         }
         if (!try access.pin_libraries(arena, dispatch.used.items)) {
@@ -156,9 +156,9 @@ pub const Scout = struct {
         if (access.base.read_scope != null) try access.pin_external(arena, cleaned);
         const context = scout.followup_context(access.view(), dispatch.used.items, full_policy);
         if (inventory) |opts| {
-            if (try followup.blocked_source(arena, context.tree, cleaned)) |reason|
+            if (try inventory_packet.blocked(arena, context.tree, cleaned)) |reason|
                 return dispatch_failure(arena, &dispatch, reason);
-            const packet = switch (try @import("inventory_packet.zig").make(
+            const packet = switch (try inventory_packet.make(
                 arena,
                 &context,
                 request,
@@ -750,6 +750,7 @@ const CallTree = struct {
 
 /// A plain scout made into a composed one, or why it cannot run.
 const inventory_controls = @import("inventory_controls.zig");
+const inventory_packet = @import("inventory_packet.zig");
 const Plain = union(enum) {
     composed: JsonValue,
     inventory: inventory_controls.Options,
