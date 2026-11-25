@@ -106,6 +106,14 @@ test "lessons: native search source item is not a name" {
     }});
 }
 
+test "lessons: native find quotes the rejected date" {
+    try expect_calls(&.{.{
+        .source = "return select(2, pcall(tools.lesson_store, " ++
+            "{action='find',about=string.rep('a',513),since='x'..string.char(7)..'y'}))",
+        .text = "lessons: since \"x\\ay\": a day (2026-11-01) or an age (7d)",
+    }});
+}
+
 test "lessons: native find checks the date before the subject length" {
     try expect_calls(&.{.{
         .source = "return select(2, pcall(tools.lesson_store, " ++

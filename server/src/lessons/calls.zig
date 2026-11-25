@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const lesson = @import("lesson.zig");
+const quote_write = @import("../workers/link.zig").quote_write;
 const store = @import("store.zig");
 const search = @import("../search/search.zig");
 const sources = @import("../search/sources.zig");
@@ -267,11 +268,13 @@ pub fn lessons_answer(
     };
     const since = std.mem.trim(u8, text_of(args, "since") orelse "", SPACE);
     if (since.len > 0) {
-        filter.since = store.parse_since(since, place.now_ms) orelse return refused(
-            arena,
-            "lessons: since {f}: a day (2026-11-01) or an age (7d)",
-            .{std.json.fmt(since, .{})},
-        );
+        filter.since = store.parse_since(since, place.now_ms) orelse {
+            var quoted: Io.Writer.Allocating = .init(arena);
+            quote_write(&quoted.writer, since) catch return error.OutOfMemory;
+            return refused(arena, "lessons: since {s}: a day (2026-11-01) or an age (7d)", .{
+                quoted.written(),
+            });
+        };
     }
     if (filter.about.len > store.ABOUT_MAX)
         return refused(arena, "lessons: about is at most {d} bytes", .{store.ABOUT_MAX});
