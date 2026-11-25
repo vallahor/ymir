@@ -234,6 +234,31 @@ test "sandbox macos: retry an unresolved denial at child start" {
     try testing.expect(output.end.success());
 }
 
+test "sandbox macos: an own alias does not remove an explicit hide" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const io = testing.io;
+    const arena = f.arena_state.allocator();
+    try f.tmp.dir.symLink(io, "locked", "root/alias", .{});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/locked/private", .data = "private" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/locked/other", .data = "other" });
+    const hidden = try std.fs.path.join(arena, &.{ f.root, "locked/private" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{},
+        .own = &.{try std.fs.path.join(arena, &.{ f.root, "alias" })},
+        .hide = &.{.{ .path = hidden, .tree = false }},
+    });
+    try testing.expectEqual(1, profile.hide.len);
+    var denied = try f.bash(&profile, "cat locked/private");
+    defer denied.deinit(testing.allocator);
+    try testing.expect(refused(&denied));
+    var allowed = try f.bash(&profile, "cat locked/other");
+    defer allowed.deinit(testing.allocator);
+    try testing.expect(allowed.end.success());
+    try testing.expectEqualStrings("other", allowed.stdout);
+}
+
 test "sandbox macos: writes stay in the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;

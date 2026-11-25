@@ -348,14 +348,17 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     }
 
     var own: std.ArrayList([]const u8) = .empty;
+    var own_names: std.ArrayList([]const u8) = .empty;
     for (inputs.own) |tree| {
         const real = try grant_path(arena, io, tree) orelse continue;
         try own.append(arena, real);
+        try own_names.append(arena, tree);
     }
     var hide: std.ArrayList(Hide) = .empty;
     for (inputs.hide) |item| {
         const real = try denial_path(arena, io, item.path, &unresolved);
-        if (is_own(own.items, real)) continue;
+        // A grant through an alias must not exempt the real tree from a separate hide.
+        if (is_own(own_names.items, real)) continue;
         try hide.append(arena, .{ .path = real, .tree = item.tree });
     }
     var deny: std.ArrayList(Deny) = .empty;
