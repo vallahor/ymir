@@ -49,8 +49,8 @@ log_dir: []const u8 = "",
 secrets: ?*secret_mask.Known = null,
 /// The session's profile for codemode's io and os checks; null: the run's folder only.
 cap_source: ?codemode.CapSource = null,
-/// The environment bash gets: os.getenv reads it.
-env: []const []const u8 = &.{},
+/// The runner process environment, before the shell profile filters it.
+env: ?*const std.process.Environ.Map = null,
 /// The workspace a run's trace reads; null: the results have no trace.
 workspace: ?trace_module.Workspace = null,
 /// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.

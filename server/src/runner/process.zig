@@ -921,7 +921,7 @@ pub fn run(
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
     session_catalog.codemode.cap_source = session_tools.cap_source();
-    session_catalog.codemode.env = session_tools.env;
+    session_catalog.codemode.env = init.environ_map;
     // The items' code takes its colours from the built-in grammars and the store's.
     var highlighter: highlight_module.Highlighter = .init(gpa, io, &session_catalog.store);
     defer highlighter.deinit();
@@ -3137,8 +3137,6 @@ const SessionTools = struct {
     /// The home's secrets that the shells hide and the hard locks refuse, with the grants.
     secret_set: home_secrets.Set,
     harness: Harness,
-    /// The environment every shell gets: codemode's os.getenv reads it.
-    env: []const []const u8 = &.{},
 
     const Inputs = struct {
         root: []const u8,
@@ -3246,7 +3244,6 @@ const SessionTools = struct {
             .read_trusted = inputs.tree_trusted,
         };
         session_tools.guard = inputs.guard;
-        session_tools.env = inputs.env;
         const roots_file = inputs.policy.library_roots_file;
         const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
         // The project is never a secret to its own session, as named and as it resolves.
@@ -8484,6 +8481,7 @@ const PolicyScriptRun = struct {
 
 /// The one tool call of the fake model: a codemode script by default, or a direct tool call.
 const PolicyCall = struct {
+    process_env: ?*const std.process.Environ.Map = null,
     name: []const u8 = "codemode",
     arg: []const u8 = "code",
     value: []const u8 = "",
@@ -8551,6 +8549,10 @@ fn run_policy_call(
         if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
     }
     gate.db = db;
+    const shell_env: []const []const u8 = if (call.process_env) |map|
+        try env_of(arena, map)
+    else
+        &.{"PATH=/usr/bin:/bin"};
 
     var session_tools: SessionTools = undefined;
     try session_tools.start(gpa, io, system_clock.clock(), arena, .{
@@ -8558,7 +8560,7 @@ fn run_policy_call(
         .root = root,
         .home = home,
         .temp = base,
-        .env = &.{"PATH=/usr/bin:/bin"},
+        .env = shell_env,
         .policy = &gate.policy,
         .stack = &stack,
         .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
@@ -8587,6 +8589,7 @@ fn run_policy_call(
     });
     defer session_catalog.deinit();
 
+    session_catalog.codemode.env = call.process_env;
     if (call.stopped or call.direct) {
         const stop: std.atomic.Value(bool) = .init(call.stopped);
         const result = session_catalog.tools().run(arena, .{
@@ -8703,6 +8706,57 @@ fn policy_audit_rows(arena: std.mem.Allocator, db: sqlite.Db) ![]const []const u
         }));
     }
     return rows.items;
+}
+
+test "runner process: getenv uses the process environment on both routes" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var map: std.process.Environ.Map = .init(arena);
+    defer map.deinit();
+    try map.put(lifeline.OWNER_ENV, "fixture-owner");
+    try map.put("PROJECT_LABEL", "fixture");
+    try map.put("EMPTY", "");
+    try map.put("HTTP_PROXY", "http://fixture.invalid");
+    const marker = "fixture-child-only";
+    const profile: Profile = .{ .net = .{ .http_port = 80, .socks_port = 81, .token = marker } };
+    const child_env = try guard_module.environment(arena, &profile, try env_of(arena, &map), "");
+    var in_child = false;
+    for (child_env) |entry| {
+        if (std.mem.find(u8, entry, marker) != null) in_child = true;
+    }
+    try testing.expect(in_child);
+    for (map.values()) |entry| try testing.expect(std.mem.find(u8, entry, marker) == null);
+    const code =
+        \\local g = os.getenv
+        \\assert(g('MISSING') == nil and g('EMPTY') == nil)
+        \\assert(g('') == nil and g('A=B') == nil)
+        \\local ok, why = pcall(g, 'PROJECT_' .. 'TOKEN')
+        \\assert(not ok and why:find('looks like a credential', 1, true))
+        \\local owner = tostring(g('YMIR_PROC_OWNER'))
+        \\return table.concat({owner, g('PROJECT_LABEL'), g('HTTP_PROXY')}, '|')
+    ;
+    for ([_]bool{ true, false }) |direct| {
+        const received = try run_policy_call(arena, base, "{}", .{
+            .process_env = &map,
+            .direct = direct,
+            .value = if (direct)
+                try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{})
+            else
+                code,
+        });
+        const want = "fixture-owner|fixture|http://fixture.invalid";
+        try testing.expectEqualStrings(want, received.output);
+        try testing.expect(!received.is_error);
+        try testing.expectEqual(0, received.nested_ends.len);
+    }
 }
 
 test "runner process: git{} returns the fixture status" {

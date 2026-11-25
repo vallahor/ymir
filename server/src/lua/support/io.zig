@@ -173,7 +173,7 @@ pub const Effects = struct {
             from: []const u8,
             to: []const u8,
         ) Error!?Fail,
-        /// name's value in the environment bash gets; null: not set or empty.
+        /// The runner process value; null when unset or empty.
         getenv: *const fn (
             context: *anyopaque,
             arena: Allocator,
@@ -618,8 +618,7 @@ pub fn os_rename(
 
 pub const Env = union(enum) { value: ?[]const u8, refused: []const u8 };
 
-/// os.getenv: with effects the env check first (a credential name is refused), then bash's
-/// environment; else this process's.
+/// os.getenv: check the name before looking it up in the process environment.
 pub fn os_getenv(io: *const Io, arena: Allocator, name: []const u8) Effects.Error!Env {
     const fx = io.effects orelse return .{ .value = env_value(io, name) };
     const line = try cap(io, arena, .env, name);

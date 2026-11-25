@@ -190,8 +190,8 @@ pub const Options = struct {
     prerun_known: ?[]const u8 = null,
     /// The session's profile for the checks of io and os; null: the run's folder only.
     cap_source: ?CapSource = null,
-    /// The environment bash gets (NAME=VALUE): os.getenv reads it.
-    env: []const []const u8 = &.{},
+    /// The runner process environment, before the shell profile filters it.
+    env: ?*const std.process.Environ.Map = null,
     mem_limit: usize = MEM_LIMIT,
     calls_max: u32 = CALLS_MAX,
     /// The bytes of one result the script may take (JOB_BYTES).
@@ -1667,7 +1667,7 @@ fn effects_rename(
     return file_op(context, arena, command, from);
 }
 
-/// name's value in the environment bash gets; null: not set or empty.
+/// The runner process value; null when unset or empty.
 fn effects_getenv(
     context: *anyopaque,
     arena: Allocator,
@@ -1675,13 +1675,9 @@ fn effects_getenv(
 ) support_io.Effects.Error!?[]const u8 {
     _ = arena;
     const ev: *Eval = @ptrCast(@alignCast(context));
-    for (runner_of(ev).options.env) |entry| {
-        if (entry.len <= name.len or !std.mem.startsWith(u8, entry, name)) continue;
-        if (entry[name.len] != '=') continue;
-        const found = entry[name.len + 1 ..];
-        return if (found.len == 0) null else found;
-    }
-    return null;
+    const env = runner_of(ev).options.env orelse return null;
+    const found = env.get(name) orelse return null;
+    return if (found.len == 0) null else found;
 }
 
 /// path's exact bytes through the read tool (loadfile, dofile, require), or its failure text.

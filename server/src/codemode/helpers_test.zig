@@ -3683,12 +3683,15 @@ test "codemode io: a secret path and a write outside the write roots are refused
         "{s} .. '|' .. tostring(os.getenv('PROJECT_LABEL'))",
         .{source},
     ) }, .{});
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("PROJECT_LABEL", "public");
     var tool: @import("agent_tool.zig") = .{
         .gpa = testing.allocator,
         .io = testing.io,
         .catalog = fake.catalog(),
         .cap_source = fixture.source(),
-        .env = &.{"PROJECT_LABEL=public"},
+        .env = &env,
     };
     defer tool.deinit();
     const tools = tool.tools();
