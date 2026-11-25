@@ -5841,6 +5841,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = "sandbox", .value = "\"off\"" }} });
     const roots: PolicyGate.Roots = .{
         .home = home,
         .project = root,
