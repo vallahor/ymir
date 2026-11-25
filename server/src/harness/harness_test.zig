@@ -157,6 +157,7 @@ test "harness bash tool status: a writer that outlives its call cannot restore t
     const io = testing.io;
     // The writer stays in the command's group. It waits until the receiver has the finished result.
     const command = "(for ((i=0;i<500;i++)); do test -f go && break; sleep .01; done; " ++
+        "if ((i == 500)); then echo timeout >done; exit 2; fi; " ++
         "printf late >\"$YMIR_TOOL_STATUS\"; echo $? >done) >/dev/null 2>&1 & " ++
         "printf '%s' \"$YMIR_TOOL_STATUS\"";
     const args = try std.json.Stringify.valueAlloc(fixture.arena_state.allocator(), .{
