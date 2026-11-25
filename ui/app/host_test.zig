@@ -174,7 +174,7 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
         var dir = try std.Io.Dir.cwd().openDir(io, fixture.project(), .{});
         defer dir.close(io);
         try dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const a = 1;\n" });
-        try dir.writeFile(io, .{ .sub_path = "b.toml", .data = "a = 1\n" });
+        try dir.writeFile(io, .{ .sub_path = "b.swift", .data = "let a = 1\n" });
     }
 
     var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
