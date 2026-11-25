@@ -25,6 +25,8 @@ hide: []const Hide = &.{},
 deny: []const Deny = &.{},
 /// The sandboxed program's own trees: writable with their `name.*` siblings, never hidden.
 own: []const []const u8 = &.{},
+/// Accepted input spellings for selection when a hidden target becomes verifiable.
+own_names: []const []const u8 = &.{},
 /// Unix sockets no process may connect to (the ssh agent signs as the user).
 sockets_deny: []const []const u8 = &.{},
 /// Keep the names as well as the targets: a link can move before the next launch.
@@ -55,7 +57,6 @@ const Retry = struct {
     raw: []const []const u8,
     files: []const []const u8,
     file_retries: []const []const u8,
-    own_names: []const []const u8,
     home: []const u8,
 };
 
@@ -63,6 +64,12 @@ fn copy_names(arena: std.mem.Allocator, names: []const []const u8) error{OutOfMe
     const owned = try arena.alloc([]const u8, names.len);
     for (names, owned) |name, *copy| copy.* = try arena.dupe(u8, name);
     return owned;
+}
+
+pub fn set_own(profile: *Profile, trees: []const []const u8, names: []const []const u8) void {
+    assert(trees.len == names.len);
+    profile.own = trees;
+    profile.own_names = names;
 }
 
 pub const ResolveError = error{ OutOfMemory, PathUnresolved };
@@ -425,13 +432,13 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .write_rules = rules.items,
         .hide = hide.items,
         .deny = deny.items,
-        .own = own.items,
         .sockets_deny = sockets,
         .read_only_targets = targets,
         .net = inputs.net,
         .limits = inputs.limits,
         .env_allow = inputs.env_allow,
     };
+    profile.set_own(own.items, try copy_names(arena, own_names.items));
     assert(profile.write_roots.len <= LIST_MAX);
     assert(profile.deny.len <= LIST_MAX);
     var raw: std.ArrayList([]const u8) = .empty;
@@ -455,7 +462,6 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .retry = if (unresolved.items.len == 0) null else .{
             .names = unresolved.items,
             .raw = try copy_names(arena, raw.items),
-            .own_names = try copy_names(arena, own_names.items),
             .file_retries = file_retries.items,
             .files = try copy_names(arena, inputs.read_only_files),
             .home = home,
@@ -869,7 +875,7 @@ fn refresh_denials(
         var item = original;
         if (item.retry_name) |name| {
             item.path = targets.get(name).?;
-            if (is_own(retry.own_names, item.path)) continue;
+            if (is_own(profile.own_names, item.path)) continue;
             item.retry_name = null;
         }
         hides[kept] = item;

@@ -234,7 +234,7 @@ pub fn compile_profile(
     profile.* = base.*;
     profile.write_roots = try arena.dupe([]const u8, &.{writable});
     profile.write_rules = &.{};
-    profile.own = &.{};
+    profile.set_own(&.{}, &.{});
     profile.net = .{ .mode = .off };
     if (base.env_allow) |keys| profile.env_allow = try std.mem.concat(
         arena,

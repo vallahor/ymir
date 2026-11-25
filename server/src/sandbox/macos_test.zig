@@ -281,6 +281,35 @@ test "sandbox macos: select a recovered hide against own at launch" {
     try testing.expectEqualStrings("fixture", allowed.stdout);
 }
 
+test "sandbox macos: derived own trees select a recovered hide" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const io = testing.io;
+    try f.tmp.dir.symLink(io, "file", "root/file", .{});
+    const file = try std.fs.path.join(arena, &.{ f.root, "file" });
+    const hide = [_]Profile.Hide{.{ .path = file, .tree = false }};
+    var inputs: Profile.Inputs = .{ .write = &.{}, .own = &.{f.root}, .hide = &hide };
+    const base = try Profile.build(arena, io, inputs);
+    inputs.own = &.{f.home};
+    const other = try Profile.build(arena, io, inputs);
+    const compile = try @import("../syntax/install_tools.zig").compile_profile(arena, &base, f.root);
+    const child = @import("../runner/claude_settings.zig").sandbox_profile(other, &.{f.root});
+    try testing.expectError(error.PathUnresolved, compile.for_launch(arena));
+    try f.tmp.dir.deleteFile(io, "root/file");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/file", .data = "fixture" });
+    try testing.expectEqual(1, (try compile.for_launch(arena)).hide.len);
+    try testing.expectEqual(0, (try child.for_launch(arena)).hide.len);
+    var denied = try f.bash(compile, "cat file");
+    defer denied.deinit(testing.allocator);
+    try testing.expect(refused(&denied));
+    var allowed = try f.bash(&child, "cat file");
+    defer allowed.deinit(testing.allocator);
+    try testing.expect(allowed.end.success());
+    try testing.expectEqualStrings("fixture", allowed.stdout);
+}
+
 test "sandbox macos: an own alias does not remove an explicit hide" {
     var f: Fixture = undefined;
     if (!try f.init()) return error.SkipZigTest;
