@@ -277,6 +277,8 @@ pub const Client = struct {
     // The client belongs to one session; keep copies across calls and settings reloads.
     preferences: std.array_hash_map.String([]const u8) = .empty,
     mutex: Io.Mutex = .init,
+    /// The servers line was given: the first lsp answer of a session carries it.
+    introduced: std.atomic.Value(bool) = .init(false),
 
     pub fn init(options: Options) Client {
         assert(std.fs.path.isAbsolute(options.workspace));

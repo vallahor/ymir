@@ -128,6 +128,8 @@ const Fixture = struct {
             .fallback = fixture.line_finder.finder(),
             .request_ns = setup.request_ns,
         });
+        // The servers line has its own test; the other cases read later answers.
+        fixture.client.introduced.store(true, .release);
     }
 
     fn use_cached_definition_server(fixture: *Fixture) !void {
@@ -189,6 +191,7 @@ const Fixture = struct {
             .request_ns = 10 * std.time.ns_per_s,
         });
         defer client.deinit();
+        client.introduced.store(true, .release);
         var tool: tool_module.LspTool = .{ .client = &client, .table = &fixture.table };
         return tool.call(arena, args, false);
     }
@@ -1062,6 +1065,47 @@ test "lsp tool E11: no matching server lists the configured inventory and sugges
     try testing.expectEqual(0, fixture.servers.count());
 }
 
+test "lsp tool: the first answer of a session names the servers once" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const program = try Io.Dir.cwd().realPathFileAlloc(testing.io, FAKE_LSP, arena);
+    const fake = std.json.fmt(program, .{});
+    const settings = try arena.print(
+        \\ [{{"id":"route-alias","extensions":[".alt"],"lsp":{{"id":"ready"}}}},
+        \\  {{"id":"route-ready","extensions":[".fk",".fk2"],
+        \\    "lsp":{{"id":"ready","command":[{f},"serve"]}}}},
+        \\  {{"id":"route-missing","extensions":[".miss"],
+        \\    "lsp":{{"id":"missing","command":["missing-a"]}}}},
+        \\  {{"id":"route-off","extensions":[".off"],
+        \\    "lsp":{{"id":"off","enabled":false,"command":[{f}]}}}},
+        \\  {{"id":"route-files","files":["Marker"],"lsp":{{"id":"no-pattern","command":[{f}]}}}},
+        \\  {{"id":"go","lsp":null}},{{"id":"rust","lsp":null}},{{"id":"javascript","lsp":null}},
+        \\  {{"id":"python","lsp":null}},{{"id":"odin","lsp":null}},{{"id":"c","lsp":null}},
+        \\  {{"id":"swift","lsp":null}}]
+    , .{ fake, fake, fake });
+    var stack = layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = languages.KEY, .value = settings }} });
+    fixture.table = try languages.of_stack(arena, &stack);
+    fixture.client.introduced.store(false, .release);
+    try fixture.write("ws/sub/a.txt", "plain text\n");
+    const first = try fixture.call(
+        \\{"action":"hover","path":"sub/a.txt","line":1}
+    );
+    try testing.expect(first.failed);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        first.text,
+        " finds names.\n(servers: ready *.alt; not installed: missing)",
+    ));
+    const second = try fixture.call(
+        \\{"action":"hover","path":"sub/a.txt","line":1}
+    );
+    try testing.expect(std.mem.endsWith(u8, second.text, " finds names."));
+}
+
 test "lsp tool E17: no installed candidate reports missing and skipped servers before launch" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -1227,6 +1271,8 @@ test "lsp tool E16: equal markers ask for a choice and remember it per session a
     // A second session sees the same files and settings, but not the first session's choice.
     var other_client: Client = .init(fixture.client.options);
     defer other_client.deinit();
+    // The servers line depends on the host PATH; its own test covers it.
+    other_client.introduced.store(true, .release);
     var other_tool: tool_module.LspTool = .{ .client = &other_client, .table = &fixture.table };
     const answer = try other_tool.call(arena, implicit, false);
     try testing.expect(answer.failed);

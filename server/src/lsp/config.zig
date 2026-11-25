@@ -328,6 +328,63 @@ pub fn server_list(
     return if (text.items.len > 0) text.items else "none";
 }
 
+const LineServer = struct {
+    /// `*` and the first extension of the first entry that names the server.
+    pattern: ?[]const u8 = null,
+    described: bool = false,
+    /// The program of the first entry with a command; null: disabled or empty.
+    program: ?[]const u8 = null,
+};
+
+/// The servers of the table in the order of their first entry: the installed ones with their
+/// first pattern, then the ones whose program is not found. The first lsp answer of a session
+/// carries it, so a later `server=` names a known server.
+pub fn servers_line(
+    arena: Allocator,
+    io: Io,
+    path_env: []const u8,
+    table: *const languages.Table,
+) Allocator.Error![]const u8 {
+    var servers: std.array_hash_map.String(LineServer) = .empty;
+    for (table.entries) |*entry| {
+        const lsp = try parse_lsp(arena, entry) orelse continue;
+        const id = if (lsp.id.len > 0) lsp.id else entry.id;
+        const slot = try servers.getOrPut(arena, id);
+        if (!slot.found_existing) slot.value_ptr.* = .{};
+        const server = slot.value_ptr;
+        if (server.pattern == null) {
+            const extensions = try parse_names(arena, entry.get("extensions"));
+            if (extensions.len > 0) server.pattern = try arena.print("*{s}", .{extensions[0]});
+        }
+        if (server.described) continue;
+        const argv = lsp.command orelse continue;
+        server.described = true;
+        if ((lsp.enabled orelse true) and argv.len > 0 and argv[0].len > 0) {
+            server.program = argv[0];
+        }
+    }
+    var have: std.ArrayList([]const u8) = .empty;
+    var miss: std.ArrayList([]const u8) = .empty;
+    for (servers.keys(), servers.values()) |id, server| {
+        const program = server.program orelse continue;
+        const pattern = server.pattern orelse continue;
+        if (try find_program(arena, io, path_env, program) != null) {
+            try have.append(arena, try arena.print("{s} {s}", .{ id, pattern }));
+        } else {
+            try miss.append(arena, id);
+        }
+    }
+    const installed = if (have.items.len > 0)
+        try std.mem.join(arena, ", ", have.items)
+    else
+        "none installed";
+    if (miss.items.len == 0) return arena.print("servers: {s}", .{installed});
+    return arena.print("servers: {s}; not installed: {s}", .{
+        installed,
+        try std.mem.join(arena, ", ", miss.items),
+    });
+}
+
 /// Where `program` is: itself when it has a path separator, else the first PATH folder that
 /// holds it as a file; null: not installed. Package-local tools such as `node_modules/.bin/tsc`
 /// are found only when their directory is on PATH.
