@@ -97,13 +97,15 @@ ready: Io.Event = .unset,
 start_failed: bool = false,
 quit: std.atomic.Value(bool) = .init(false),
 mutex: Io.Mutex = .init,
-slots: [SLOTS_MAX]Slot = @splat(.{}),
+slots: [TOTAL_SLOTS]Slot = @splat(.{}),
 
 const IS_WINDOWS = builtin.os.tag == .windows;
 const Fd = if (IS_WINDOWS) i32 else std.c.fd_t;
 
 /// The most shells, jobs and warm shells at once.
 pub const SLOTS_MAX: u32 = 16;
+const MODEL_POOL_MAX: usize = 6;
+const TOTAL_SLOTS = SLOTS_MAX + @import("harness.zig").CALLS_MAX;
 /// The most background jobs at once; the rest of the slots stay for calls.
 pub const JOBS_MAX: u32 = 8;
 const GROUPS_MAX: u32 = 64;
@@ -157,7 +159,7 @@ const PARTS: Token = 8;
 const PART_TIMER: Token = 4;
 /// The first token part of the shell's channels, one part per `Channel`.
 const PART_CHANNEL: Token = 5;
-const TOKEN_WAKE: Token = SLOTS_MAX * PARTS;
+const TOKEN_WAKE: Token = TOTAL_SLOTS * PARTS;
 
 comptime {
     assert(process.Child.TOKEN_SPAN <= PART_TIMER);
@@ -176,6 +178,10 @@ const WARM_SCRIPT = "cd -- \"$1\" || exit 125; set --; " ++
     "125; " ++
     "exec </dev/null; [ \"$__ymir_streams\" = split ] || exec 2>&1; " ++
     "trap 'printf %s \"$PWD\" 2>/dev/null >&3' EXIT; eval \"$__ymir_command\" 3>&-";
+
+// The socket holds the command until the process thread records the group identity.
+const FRESH_SCRIPT = "IFS= read -r -d '' streams && IFS= read -r -d '' cmd || exit 125; " ++
+    "exec 2>&1 3>&- </dev/null; exec \"$0\" -c \"$cmd\"";
 
 pub const SlotId = enum(u32) { _ };
 pub const Stop = outcome.Stop;
@@ -552,6 +558,8 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
 
 const Slot = struct {
     group_file: ?group_records.Record = null,
+    eof_group: ?Child.Group = null,
+    fresh: bool = false,
     phase: Phase = .free,
     profile: u8 = 0,
     job: bool = false,
@@ -676,6 +684,7 @@ pub const Stream = struct {
 
 /// What a finished command left. Texts are in the arena of `take`.
 pub const Finished = struct {
+    fresh: bool = false,
     end: End,
     stop: outcome.Stop,
     machine: outcome.Machine,
@@ -944,9 +953,11 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
         }
         if (jobs >= JOBS_MAX) return error.TooManyJobs;
     }
+    const model = !IS_WINDOWS and request.keep_group and request.streams == .split;
+    const pool = procs.slots[0..if (model) MODEL_POOL_MAX else SLOTS_MAX];
     var chosen: ?usize = null;
     // A warm shell has the old environment while a new one waits.
-    for (procs.slots, 0..) |slot, index| {
+    for (pool, 0..) |slot, index| {
         if (slot.plain != plain) continue;
         if (procs.env_next == null and procs.secrets_seen() and
             slot.phase == .warm and slot.profile == request.profile)
@@ -957,7 +968,15 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     }
     const warm = chosen != null;
     if (chosen == null) {
-        for (procs.slots, 0..) |slot, index| {
+        for (pool, 0..) |slot, index| {
+            if (slot.phase == .free) {
+                chosen = index;
+                break;
+            }
+        }
+    }
+    if (chosen == null and model) {
+        for (procs.slots[SLOTS_MAX..], SLOTS_MAX..) |slot, index| {
             if (slot.phase == .free) {
                 chosen = index;
                 break;
@@ -980,7 +999,8 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.job = request.job;
     slot.keep_group = request.keep_group and !request.job;
     if (request.job) assert(request.streams == .merged);
-    slot.streams = request.streams;
+    slot.fresh = index >= SLOTS_MAX;
+    slot.streams = if (slot.fresh) .merged else request.streams;
     slot.plain = plain;
     slot.sandbox_change = if (request.track_sandbox) procs.sandbox_changed(index) else null;
     slot.cancel = .none;
@@ -1100,6 +1120,7 @@ pub fn take(procs: *Procs, id: SlotId, arena: std.mem.Allocator) error{OutOfMemo
     const out = try output.stream(arena);
     return .{
         .end = slot.end_of(),
+        .fresh = slot.fresh,
         .stop = slot.stop,
         .machine = if (output.machine != .none) output.machine else slot.err_output.machine,
         .missing = slot.missing,
@@ -1333,7 +1354,7 @@ fn thread_main(procs: *Procs) void {
         for (ready) |ev| procs.dispatch(ev);
         procs.service();
     }
-    for (0..SLOTS_MAX) |index| procs.release(index);
+    for (0..TOTAL_SLOTS) |index| procs.release(index);
     if (!IS_WINDOWS) {
         for (procs.groups, 0..) |entry, i| {
             if (entry) |group| procs.end_recorded(group, procs.group_files[i]);
@@ -1372,7 +1393,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
     }
     const index: usize = @intCast(ev.token / PARTS);
     const part = ev.token % PARTS;
-    if (index >= SLOTS_MAX) return;
+    if (index >= TOTAL_SLOTS) return;
     const slot = &procs.slots[index];
     if (part < process.Child.TOKEN_SPAN) {
         if (slot.child_live and slot.child.owns(ev.token)) {
@@ -1383,12 +1404,17 @@ fn dispatch(procs: *Procs, ev: Event) void {
                 procs.mutex.unlock(procs.io);
                 if (slot.stop != .none) slot.child.kill();
                 if (slot.child.take_group()) |group| {
-                    for (std.enums.values(Channel)) |channel| procs.read_channel(index, channel);
-                    if (procs.keep_group(group, slot.group_file)) |i| {
-                        procs.retire_channels(slot, i);
+                    if (slot.fresh) {
+                        // The waiter owns this group until every writer closes the pipe.
+                        slot.eof_group = group;
+                    } else {
+                        for (std.enums.values(Channel)) |ch| procs.read_channel(index, ch);
+                        if (procs.keep_group(group, slot.group_file)) |i| {
+                            procs.retire_channels(slot, i);
+                        }
+                        slot.group_file = null;
+                        procs.close_channels(index);
                     }
-                    slot.group_file = null;
-                    procs.close_channels(index);
                 }
             }
             slot.child.handle(ev);
@@ -1405,7 +1431,9 @@ fn dispatch(procs: *Procs, ev: Event) void {
                 }
             }
         }
-        if (slot.child_live and slot.child.end != null and slot.has_channels() and !slot.draining) {
+        if (slot.child_live and slot.child.end != null and slot.has_channels() and
+            !slot.draining and slot.eof_group == null)
+        {
             procs.cancel_timer(index);
             slot.draining = true;
             slot.timer = timer_or_null(procs.loop.timer_after(DRAIN_NS, token(index, PART_TIMER)));
@@ -1416,6 +1444,10 @@ fn dispatch(procs: *Procs, ev: Event) void {
     } else if (part == PART_TIMER) {
         slot.timer = null;
         if (slot.draining) {
+            procs.close_channels(index);
+        } else if (!IS_WINDOWS and slot.eof_group != null) {
+            slot.stop = .timeout;
+            procs.end_eof_group(slot);
             procs.close_channels(index);
         } else if (slot.phase == .running and slot.child_live and slot.child.end == null) {
             slot.stop = .timeout;
@@ -1504,10 +1536,10 @@ fn close_retired(procs: *Procs, i: usize) void {
 
 /// Acts on what callers asked: starts, sends, cancels, releases, and keeps warm shells.
 fn service(procs: *Procs) void {
-    var starts: [SLOTS_MAX]bool = @splat(false);
-    var sends: [SLOTS_MAX]bool = @splat(false);
-    var cancels: [SLOTS_MAX]outcome.Stop = @splat(.none);
-    var releases: [SLOTS_MAX]bool = @splat(false);
+    var starts: [TOTAL_SLOTS]bool = @splat(false);
+    var sends: [TOTAL_SLOTS]bool = @splat(false);
+    var cancels: [TOTAL_SLOTS]outcome.Stop = @splat(.none);
+    var releases: [TOTAL_SLOTS]bool = @splat(false);
     procs.mutex.lockUncancelable(procs.io);
     if (procs.env_next) |next| {
         procs.env = next;
@@ -1542,7 +1574,7 @@ fn service(procs: *Procs) void {
         }
     }
     procs.mutex.unlock(procs.io);
-    for (0..SLOTS_MAX) |index| {
+    for (0..TOTAL_SLOTS) |index| {
         if (releases[index]) {
             procs.release(index);
             procs.set_phase(index, .free);
@@ -1555,7 +1587,10 @@ fn service(procs: *Procs) void {
         if (cancels[index] != .none) {
             const slot = &procs.slots[index];
             slot.stop = cancels[index];
-            if (slot.child_live and slot.child.end == null) slot.child.cancel(GRACE_NS);
+            if (!IS_WINDOWS and slot.eof_group != null) {
+                procs.end_eof_group(slot);
+                procs.close_channels(index);
+            } else if (slot.child_live and slot.child.end == null) slot.child.cancel(GRACE_NS);
         }
         procs.check_end(index);
     }
@@ -1580,7 +1615,7 @@ fn refill(procs: *Procs) void {
             if (profile != procs.warm_profile) break :blk null;
             var free: u32 = 0;
             var first_free: ?usize = null;
-            for (procs.slots, 0..) |slot, index| {
+            for (procs.slots[0..MODEL_POOL_MAX], 0..) |slot, index| {
                 if ((slot.phase == .warm or slot.phase == .warming) and slot.profile == profile)
                     break :blk null;
                 if (slot.phase == .free) {
@@ -1588,7 +1623,7 @@ fn refill(procs: *Procs) void {
                     if (first_free == null) first_free = index;
                 }
             }
-            if (free <= SLOTS_MAX / 2) break :blk null;
+            if (free <= MODEL_POOL_MAX / 2) break :blk null;
             const index = first_free.?;
             procs.slots[index].phase = .warming;
             procs.slots[index].profile = @intCast(profile);
@@ -1714,7 +1749,7 @@ fn start_posix(
             "--noprofile",
             "--norc",
             "-c",
-            WARM_SCRIPT,
+            if (slot.fresh) FRESH_SCRIPT else WARM_SCRIPT,
             procs.bash,
             procs.root,
         },
@@ -1830,7 +1865,8 @@ fn send_command(procs: *Procs, index: usize) void {
     if (slot.inherited_sandbox) {
         const first = !inherited_sandbox_seen.swap(true, .monotonic);
         // A background job uses the outer profile but does not put the notice in its log.
-        slot.report_inherited_sandbox = first and !slot.job and slot.streams == .split;
+        const foreground = slot.fresh or slot.streams == .split;
+        slot.report_inherited_sandbox = first and !slot.job and foreground;
     }
     // A job's whole output goes to a file from its start: its status read names that file.
     // This thread reads the output only after this call, so the file gets every byte.
@@ -1918,6 +1954,11 @@ fn check_end(procs: *Procs, index: usize) void {
                     if (!slot.child.done()) return;
                 } else if (slot.has_channels()) return;
             }
+            if (!IS_WINDOWS) if (slot.eof_group) |group| {
+                _ = procs.keep_group(group, slot.group_file);
+                slot.eof_group = null;
+                slot.group_file = null;
+            };
             procs.finish(index);
         },
         else => {},
@@ -1939,11 +1980,18 @@ fn finish(procs: *Procs, index: usize) void {
     slot.done.set(procs.io);
 }
 
+fn end_eof_group(procs: *Procs, slot: *Slot) void {
+    if (slot.eof_group) |group| procs.end_recorded(group, slot.group_file);
+    slot.eof_group = null;
+    slot.group_file = null;
+}
+
 /// Frees what the slot holds; its phase is the caller's.
 fn release(procs: *Procs, index: usize) void {
     const slot = &procs.slots[index];
     procs.cancel_timer(index);
     procs.close_channels(index);
+    if (!IS_WINDOWS and slot.eof_group != null) procs.end_eof_group(slot);
     if (slot.child_live) {
         slot.pid.store(0, .release);
         slot.child.deinit();

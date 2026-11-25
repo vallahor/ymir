@@ -555,6 +555,53 @@ test "harness bash: a short stderr spill keeps the same clean cut" {
     }
 }
 
+test "harness bash: a full shell pool runs a fresh command until EOF" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const shells = fixture.harness.shells().?;
+    const arena = fixture.arena_state.allocator();
+    // Each request owns its slot until take, even if its command ends early.
+    const Procs = @import("procs.zig");
+    var held: [Procs.SLOTS_MAX]Procs.SlotId = undefined;
+    var count: usize = 0;
+    defer {
+        for (held[0..count]) |id| shells.cancel(id, .kill);
+        for (held[0..count]) |id| {
+            if (shells.wait(id, &fixture.no_stop, null, false)) _ = shells.take(id, arena) catch {};
+        }
+    }
+    for (&held) |*id| {
+        // A spare can still be starting. Wait until its slot accepts a command.
+        for (0..200) |_| {
+            id.* = shells.submit(.{ .command = "sleep 20" }) catch |err| switch (err) {
+                error.Busy => {
+                    try testing.io.sleep(.fromMilliseconds(10), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            break;
+        } else return error.Busy;
+        count += 1;
+    }
+    const result = fixture.bash(
+        \\{"command":"printf one; printf two >&2; (sleep .4; printf three) &"}
+    );
+    try testing.expectEqualStrings("onetwothree", result.text);
+    const obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        result.details_json,
+        .{},
+    )).object;
+    try testing.expect(!obj.get("warm").?.bool);
+    try testing.expectEqual(11, obj.get("stdout_bytes").?.integer);
+    try testing.expectEqual(0, obj.get("stderr_bytes").?.integer);
+    try testing.expect(obj.get("cwd") == null);
+}
+
 test "harness bash: a missing shell reports the spawn error" {
     try skip_windows();
     var fixture: Fixture = undefined;

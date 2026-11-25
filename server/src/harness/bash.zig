@@ -713,7 +713,7 @@ fn details_of(
         .facts = facts,
         .stdout_bytes = finished.total,
         .stderr_bytes = finished.err.total,
-        .warm = builtin.os.tag != .windows and finished.end != .failed_start,
+        .warm = builtin.os.tag != .windows and !finished.fresh and finished.end != .failed_start,
         .lines = size.lines,
         .spill = preview.spill,
         .tail = tail,
