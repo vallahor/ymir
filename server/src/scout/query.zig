@@ -729,8 +729,9 @@ const Rules = struct {
     }
 
     fn ignored(rules: *const Rules, levels: Ignore.Levels, path: []const u8, folder: bool) bool {
-        if (Ignore.levels_empty(levels)) return false;
-        return rules.ignore.ignored_by(levels, path, folder);
+        const name = base_name(path);
+        if (std.mem.eql(u8, name, ".git")) return true;
+        return rules.ignore.decision(levels, path, folder) orelse std.mem.startsWith(u8, name, ".");
     }
 };
 

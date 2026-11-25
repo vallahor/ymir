@@ -419,6 +419,11 @@ pub fn ignored(ignore: *const Ignore, level: Level, path: []const u8, folder: bo
 
 /// `path` is ignored at `levels`: the first kind with a matching rule decides.
 pub fn ignored_by(ignore: *const Ignore, levels: Levels, path: []const u8, folder: bool) bool {
+    return ignore.decision(levels, path, folder) orelse false;
+}
+
+/// The first matching rule decides. Null leaves the default to the caller.
+pub fn decision(ignore: *const Ignore, levels: Levels, path: []const u8, folder: bool) ?bool {
     for (std.enums.values(Kind)) |kind| {
         const found = ignore.matched(levels.get(kind), path, folder, null) catch |err|
             switch (err) {
@@ -427,7 +432,7 @@ pub fn ignored_by(ignore: *const Ignore, levels: Levels, path: []const u8, folde
             };
         if (found) |hidden| return hidden;
     }
-    return false;
+    return null;
 }
 
 /// No kind has a rule at `levels`.

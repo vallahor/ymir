@@ -60,7 +60,7 @@ const MemoryTree = struct {
             const entry_kind: tree_module.Kind = if (cut == null) .file else .directory;
             var seen = false;
             for (out.items) |e| seen = seen or std.mem.eql(u8, e.name, name);
-            if (seen or name.len == 0 or name[0] == '.') continue;
+            if (seen or name.len == 0) continue;
             if (out.items.len == entries_max) {
                 return .{ .entries = out.items, .examined = entries_max, .cut = true };
             }
@@ -593,6 +593,25 @@ test "scout catalog: advertise the query controls in the pinned schema" {
     };
     try testing.expectEqual(fields.len, advertised.fields.len);
     for (fields, advertised.fields) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "scout query: hidden file roots follow the folder visibility rules" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    for ([_][]const u8{ "", "!.hidden.py\n" }, 0..) |rule, kept| {
+        const files = [_]File{
+            .{ .path = "src/.ignore", .data = rule },
+            .{ .path = "src/.hidden.py", .data = "hit\n" },
+        };
+        for ([_][]const u8{ "src", "src/.hidden.py" }) |root| {
+            const request = try state.allocator().print(
+                "{{\"path\":{f},\"queries\":[{{\"id\":\"q\",\"op\":\"occurrences\",\"pattern\":\"hit\"}}]}}",
+                .{std.json.fmt(root, .{})},
+            );
+            const result = try run(state.allocator(), &files, request, .{});
+            try testing.expectEqual(kept, result.result.packet.queries.items[0].groups.items.len);
+        }
+    }
 }
 
 test "scout query: explicit file roots apply ignores and missing roots are partial" {

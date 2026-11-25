@@ -194,7 +194,7 @@ pub const DiskTree = struct {
                 return .{ .entries = out.items, .examined = examined, .cut = true };
             }
             examined += 1;
-            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            if (entry.name.len == 0) continue;
             // Directory enumeration alone need not distinguish Windows reparse points.
             const entry_kind = if (builtin.os.tag == .windows)
                 confine.kind_of(disk.io, dir, entry.name) catch continue
