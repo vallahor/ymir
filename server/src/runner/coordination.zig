@@ -1569,6 +1569,20 @@ fn plan(
                 }),
                 .failed = true,
             };
+            if (input != .object) continue;
+            const skills = input.object.get("skills") orelse continue;
+            if (skills != .array) return refused(
+                arena,
+                "plan.steps[{d}].skills must be an array. {s}",
+                .{ number, STEP_FORM },
+            );
+            for (skills.array.items, 1..) |item, index| {
+                if (item != .string) return refused(
+                    arena,
+                    "plan.steps[{d}].skills[{d}] must be string. {s}",
+                    .{ number, index, STEP_FORM },
+                );
+            }
         }
         if (std.mem.trim(u8, title.string, " \t\r\n").len == 0) {
             return .{ .text = "plan create needs a title.", .failed = true };
@@ -6535,7 +6549,10 @@ test "runner coordination: worker start and plan steps name only selected skills
     , .{ .stop = &stop, .coordination = coordination.helpers() });
     try testing.expectEqualStrings(
         "plan: skill other is not selected by the user; plan and worker metadata cannot " ++
-            "select it\nplan: skills must be an array of skill names\n" ++
+            "select it\nplan.steps[1].skills[1] must be string. A step is a string or " ++
+            "{title=\"...\" (required), summary?=\"...\", " ++
+            "accept?={\"criterion\", ...} (a list), " ++
+            "needs?={1}, uses?={1}, who?=\"...\"}.\n" ++
             "plan: skills: at most 4 names",
         helper.text[0 .. std.mem.findLast(u8, helper.text, "names").? + "names".len],
     );
