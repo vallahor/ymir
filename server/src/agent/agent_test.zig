@@ -434,16 +434,14 @@ const SteerTool = struct {
         context: *anyopaque,
         arena: std.mem.Allocator,
         _: tools_module.Call,
-        stop: *const std.atomic.Value(bool),
+        _: *const std.atomic.Value(bool),
     ) tools_module.Result {
         const self: *SteerTool = @ptrCast(@alignCast(context));
-        const helpers = self.sender.helpers();
-        const result = helpers.call(
-            helpers.context,
+        // The native worker tool steers; the worker{} helper takes no steer field.
+        const result = self.sender.coordinator.call(
             arena,
             .worker,
-            "{\"id\":\"yw_steer\",\"steer\":\"Switch to src/next.zig\"}",
-            stop,
+            "{\"action\":\"steer\",\"id\":\"yw_steer\",\"text\":\"Switch to src/next.zig\"}",
         ) catch return .{ .text = "could not steer", .is_error = true };
         return .{ .text = result.text, .is_error = result.failed };
     }
