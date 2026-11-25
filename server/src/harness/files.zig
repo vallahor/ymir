@@ -459,6 +459,70 @@ pub fn open_error(
     );
 }
 
+const ImageType = enum {
+    png,
+    jpeg,
+    gif,
+    webp,
+
+    /// The type of the file that starts with `head`; null: no image.
+    fn of(head: []const u8) ?ImageType {
+        if (std.mem.startsWith(u8, head, "\x89PNG\r\n\x1a\n")) return .png;
+        if (std.mem.startsWith(u8, head, "\xff\xd8\xff")) return .jpeg;
+        if (std.mem.startsWith(u8, head, "GIF87a") or std.mem.startsWith(u8, head, "GIF89a"))
+            return .gif;
+        if (head.len >= 12 and std.mem.eql(u8, head[0..4], "RIFF") and
+            std.mem.eql(u8, head[8..12], "WEBP")) return .webp;
+        return null;
+    }
+
+    fn mime(image: ImageType) []const u8 {
+        return switch (image) {
+            .png => "image/png",
+            .jpeg => "image/jpeg",
+            .gif => "image/gif",
+            .webp => "image/webp",
+        };
+    }
+};
+
+/// A read of an image fails with its type and size and names the text ways to look at it. The
+/// details name the file, so the agent can give the image to a model that takes one. Null: no
+/// image, or a file that does not open (the read names that failure).
+fn image_refusal(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    shown_path: []const u8,
+) error{OutOfMemory}!?Result {
+    const file = open_read(arena, context, full) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer file.close(context.io);
+    var head: [16]u8 = undefined;
+    var buffer: [64]u8 = undefined;
+    var reader = file.reader(context.io, &buffer);
+    const count = reader.interface.readSliceShort(&head) catch return null;
+    const image = ImageType.of(head[0..count]) orelse return null;
+    const size: u64 = if (file.stat(context.io)) |stat| stat.size else |_| 0;
+    return .{
+        .text = try arena.print("{s} is an image ({s}, {d} bytes), not text. Look at a headless " ++
+            "frame as text with dump and expect; crop a shot with shot F x y w h (scale <= 1) " ++
+            "and compare files with cmp; or ask the user to look.", .{
+            shown_path,
+            image.mime(),
+            size,
+        }),
+        .failed = true,
+        .details_json = try arena.print("{{\"image\":{f},\"mime\":\"{s}\",\"bytes\":{d}}}", .{
+            std.json.fmt(full, .{}),
+            image.mime(),
+            size,
+        }),
+    };
+}
+
 pub fn load(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -632,6 +696,10 @@ pub fn read(
     if (read_defs.wanted(args)) return read_defs.read(arena, context, args, structured);
     const full = try resolve(arena, context, path);
     const shown_path = try display_read(arena, context, full);
+    // read_all and its kin (whole with byte) take the bytes of any file, an image too.
+    if (!(args.boolean("whole") and args.get("byte") != null)) {
+        if (try image_refusal(arena, context, full, shown_path)) |refusal| return refusal;
+    }
     const raw = args.boolean("raw");
     if (raw) {
         if (args.int("offset")) |offset| {
@@ -1081,7 +1149,10 @@ pub const Walk = struct {
     pub const Unlisted = struct { path: []const u8, cause: Io.Dir.OpenError };
 };
 
-fn unlisted_failure(arena: std.mem.Allocator, unlisted: Walk.Unlisted) error{OutOfMemory}!Result {
+pub fn unlisted_failure(
+    arena: std.mem.Allocator,
+    unlisted: Walk.Unlisted,
+) error{OutOfMemory}!Result {
     return fail(arena, "cannot list {s}: {s}", .{
         unlisted.path,
         missing_path.word(unlisted.cause),
@@ -1089,7 +1160,7 @@ fn unlisted_failure(arena: std.mem.Allocator, unlisted: Walk.Unlisted) error{Out
 }
 
 /// A link in a walk: its target can be gone or a folder, and grep skips it.
-fn is_link(io: Io, full: []const u8) bool {
+pub fn is_link(io: Io, full: []const u8) bool {
     const stat = Io.Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch return false;
     return stat.kind == .sym_link;
 }
@@ -2373,7 +2444,7 @@ pub fn grep(
     arena: std.mem.Allocator,
     context: *const Context,
     args: Args,
-    structured: bool,
+    structured_asked: bool,
     search: Search,
 ) error{OutOfMemory}!Result {
     if (try nul_failure(arena, args, &.{ "pattern", "path", "glob" })) |failed| return failed;
@@ -2404,6 +2475,9 @@ pub fn grep(
     }
     const context_lines: u32 = @intCast(@min(context_given, CONTEXT_MAX));
     if (form != .plain and args.boolean("body")) form = .body;
+    // json=true with the bodies: the text is the structured result's JSON.
+    const json_text = !structured_asked and form == .body and args.boolean("json");
+    const structured = structured_asked or json_text;
     const default_limit = if (structured and form == .body) SHOWN_MAX else GREP_SHOWN_DEFAULT;
     const limit = search_limit(args, default_limit, SHOWN_MAX) orelse
         return fail(arena, LIMIT_INVALID, .{});
@@ -2583,7 +2657,7 @@ pub fn grep(
                 text = try arena.print(NO_MATCHES ++ ". {s}", .{hint});
             }
         }
-        const details = if (structured)
+        const details = if (structured_asked)
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
             "";
@@ -2649,6 +2723,7 @@ pub fn grep(
                 .{ .emit_null_optional_fields = false },
             ) catch return error.OutOfMemory;
     }
+    if (json_text) return .{ .text = details };
     return .{
         .text = text,
         .details_json = details,

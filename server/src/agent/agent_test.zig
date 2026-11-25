@@ -6926,3 +6926,303 @@ test "agent core: stream rules: a tool rule cuts on the call's arguments, not on
     // The cut answer's line counts no text.
     try testing.expectEqual(0, stats[0].get("textChars").?.integer);
 }
+
+/// The 16 bytes of a PNG head: the file that the image read tests send.
+const IMAGE_PNG = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+const IMAGE_BASE64 = "iVBORw0KGgoAAAANSUhEUg==";
+const IMAGE_ARGS = "{\"path\":\"shot.png\"}";
+
+/// One read call of `shot.png`, then a text answer, on `wire`.
+fn image_read_frames(wire: @import("../providers/descriptor.zig").Wire) [2]fake.Reply {
+    const args = "\"{\\\"path\\\":\\\"shot.png\\\"}\"";
+    return switch (wire) {
+        .chat => .{
+            .{ .script = .{ .tool_name = "read", .tool_args = IMAGE_ARGS } },
+            .{ .script = .{ .text = "done" } },
+        },
+        .anthropic => .{ .{ .recorded = "data: {\"type\":\"content_block_start\",\"index\":0," ++
+            "\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_fake_1\",\"name\":\"read\"," ++
+            "\"input\":{}}}\n\n" ++
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":" ++
+            "{\"type\":\"input_json_delta\",\"partial_json\":" ++ args ++ "}}\n\n" ++
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n" }, .{
+            .recorded = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":" ++
+                "{\"type\":\"text_delta\",\"text\":\"done\"}}\n\n" ++
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        } },
+        .responses => .{ .{ .recorded = "data: {\"type\":\"response.output_item.added\"," ++
+            "\"output_index\":0,\"item\":{\"type\":\"function_call\"," ++
+            "\"call_id\":\"call_fake_1\",\"name\":\"read\"}}\n\n" ++
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0," ++
+            "\"delta\":" ++ args ++ "}\n\n" ++
+            "data: {\"type\":\"response.function_call_arguments.done\",\"output_index\":0," ++
+            "\"arguments\":" ++ args ++ "}\n\n" ++ PROOF_RESPONSE_END }, .{
+            .recorded = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n" ++
+                PROOF_RESPONSE_END,
+        } },
+        .custom => unreachable,
+    };
+}
+
+/// A provider hook that sends the request and the answer on as they are.
+const PassHook = struct {
+    requests: u32 = 0,
+    responses: u32 = 0,
+
+    fn link(hook: *PassHook) provider_hook.Link {
+        return .{
+            .context = hook,
+            .owner = .{ .entry = @fromBackingInt(0), .generation = 1 },
+            .invoke_fn = invoke,
+        };
+    }
+
+    fn invoke(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+        _: provider_hook.Owner,
+        phase: provider_hook.Phase,
+        input: []const u8,
+    ) provider_hook.Error![]const u8 {
+        const hook: *PassHook = @ptrCast(@alignCast(context));
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ProviderHookRefused,
+            };
+        const object = value.object;
+        switch (phase) {
+            .request => {
+                hook.requests += 1;
+                return std.json.Stringify.valueAlloc(arena, .{
+                    .url = object.get("url").?,
+                    .headers = object.get("headers").?,
+                    .body = object.get("body").?,
+                }, .{});
+            },
+            .response => {
+                hook.responses += 1;
+                return std.json.Stringify.valueAlloc(arena, object.get("message").?, .{});
+            },
+            .models_request, .models_response => return error.ProviderHookRefused,
+        }
+    }
+};
+
+/// What a read of an image sent and showed.
+const ImageRead = struct {
+    /// The second request's body.
+    body: std.json.ObjectMap,
+    /// The agent's outputs, one line each (`pull`).
+    out: []const u8,
+    /// The image's absolute path.
+    path: []const u8,
+    /// The parts of the read's result in the history.
+    parts: usize,
+};
+
+/// The model reads `shot.png` with `file` in it; the read refuses the image as the harness
+/// read does: a failed result whose details name the file.
+fn image_read(
+    arena: std.mem.Allocator,
+    wire: @import("../providers/descriptor.zig").Wire,
+    images: @import("../providers/descriptor.zig").Images,
+    file: []const u8,
+    hook: ?provider_hook.Link,
+) !ImageRead {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shot.png", .data = file });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, "shot.png", arena);
+    var tools: TestTools = .{
+        .text = try arena.print("{s} is an image", .{path}),
+        .failed = true,
+        .details = try arena.print("{{\"image\":{f},\"mime\":\"image/png\",\"bytes\":{d}}}", .{
+            std.json.fmt(path, .{}),
+            file.len,
+        }),
+    };
+    defer tools.runs.deinit(testing.allocator);
+    const replies = image_read_frames(wire);
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor.wire = wire;
+    h.descriptor.quirks.images = images;
+    h.native.tools = tools.tools();
+    if (hook) |link| h.native.config.transport.provider = link;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try h.native.agent().prompt(.{ .text = "look at shot.png" });
+    try pull(&h.native, &out, null);
+    errdefer std.debug.print("image read ({t}):\n{s}\n", .{ wire, out.written() });
+    try testing.expectEqualStrings("read ", tools.runs.items);
+    const parts = h.native.history.items()[2].blocks[0].tool_result.parts.len;
+    try h.finish();
+    try testing.expectEqual(2, h.server.bodies.items.len);
+    const body = try arena.dupe(u8, h.server.bodies.items[1]);
+    return .{
+        .body = try row_object(arena, body),
+        .out = try arena.dupe(u8, out.written()),
+        .path = path,
+        .parts = parts,
+    };
+}
+
+/// The success text of a read of `IMAGE_PNG` at `path`.
+fn image_follows(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    return arena.print("{s} (image/png, 16 bytes): the image follows.", .{path});
+}
+
+/// The end event says success with the success text; the details stay the read's.
+fn expect_image_end(arena: std.mem.Allocator, read: ImageRead) !void {
+    const end = try arena.print("result {s}", .{try image_follows(arena, read.path)});
+    const at = std.mem.find(u8, read.out, end) orelse return error.TestUnexpectedResult;
+    const line_end = std.mem.findScalarPos(u8, read.out, at, '\n') orelse read.out.len;
+    try testing.expect(std.mem.find(u8, read.out[at..line_end], " (error)") == null);
+    try testing.expectEqual(2, read.parts);
+}
+
+/// The Anthropic tool_result of `body`: its content parts.
+fn anthropic_result(body: std.json.ObjectMap) !std.json.ObjectMap {
+    const message = body.get("messages").?.array.items[2].object;
+    return message.get("content").?.array.items[0].object;
+}
+
+fn expect_anthropic_image(arena: std.mem.Allocator, read: ImageRead) !void {
+    const result = try anthropic_result(read.body);
+    try testing.expectEqualStrings("tool_result", result.get("type").?.string);
+    if (result.get("is_error")) |is_error| try testing.expect(!is_error.bool);
+    const content = result.get("content").?.array.items;
+    try testing.expectEqual(2, content.len);
+    try testing.expectEqualStrings("text", content[0].object.get("type").?.string);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        content[0].object.get("text").?.string,
+        try image_follows(arena, read.path),
+    ));
+    try testing.expectEqualStrings("image", content[1].object.get("type").?.string);
+    const source = content[1].object.get("source").?.object;
+    try testing.expectEqualStrings("base64", source.get("type").?.string);
+    try testing.expectEqualStrings("image/png", source.get("media_type").?.string);
+    try testing.expectEqualStrings(IMAGE_BASE64, source.get("data").?.string);
+    try expect_image_end(arena, read);
+}
+
+test "agent core: a read of an image reaches an Anthropic model as an image block" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try expect_anthropic_image(arena, try image_read(arena, .anthropic, .all, IMAGE_PNG, null));
+}
+
+test "agent core: a hooked Anthropic route sends the image block of a read" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var hook: PassHook = .{};
+    const read = try image_read(arena, .anthropic, .all, IMAGE_PNG, hook.link());
+    try expect_anthropic_image(arena, read);
+    try testing.expectEqual(2, hook.requests);
+    try testing.expectEqual(2, hook.responses);
+}
+
+test "agent core: a read of an image reaches a Responses model as an input_image" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const read = try image_read(arena, .responses, .all, IMAGE_PNG, null);
+    const output = for (read.body.get("input").?.array.items) |item| {
+        const kind = item.object.get("type") orelse continue;
+        if (std.mem.eql(u8, kind.string, "function_call_output"))
+            break item.object.get("output").?.array.items;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(2, output.len);
+    try testing.expectEqualStrings("input_text", output[0].object.get("type").?.string);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        output[0].object.get("text").?.string,
+        try image_follows(arena, read.path),
+    ));
+    try testing.expectEqualStrings("input_image", output[1].object.get("type").?.string);
+    try testing.expectEqualStrings(
+        "data:image/png;base64," ++ IMAGE_BASE64,
+        output[1].object.get("image_url").?.string,
+    );
+    try expect_image_end(arena, read);
+}
+
+/// The chat messages of `body` from the tool message on.
+fn chat_tool_messages(body: std.json.ObjectMap) ![]const std.json.Value {
+    const messages = body.get("messages").?.array.items;
+    for (messages, 0..) |message, index| {
+        if (std.mem.eql(u8, message.object.get("role").?.string, "tool")) return messages[index..];
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "agent core: a read of an image reaches a chat model that takes images in a user message" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const read = try image_read(arena, .chat, .all, IMAGE_PNG, null);
+    const messages = try chat_tool_messages(read.body);
+    try testing.expectEqual(2, messages.len);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        messages[0].object.get("content").?.string,
+        try image_follows(arena, read.path),
+    ));
+    try testing.expectEqualStrings("user", messages[1].object.get("role").?.string);
+    const content = messages[1].object.get("content").?.array.items;
+    try testing.expectEqual(2, content.len);
+    try testing.expectEqualStrings(
+        "Image output of tool call call_fake_1:",
+        content[0].object.get("text").?.string,
+    );
+    try testing.expectEqualStrings(
+        "data:image/png;base64," ++ IMAGE_BASE64,
+        content[1].object.get("image_url").?.object.get("url").?.string,
+    );
+    try expect_image_end(arena, read);
+}
+
+test "agent core: a chat model without images keeps the refusal of a read of an image" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const read = try image_read(arena, .chat, .none, IMAGE_PNG, null);
+    const messages = try chat_tool_messages(read.body);
+    try testing.expectEqual(1, messages.len);
+    const refusal = try arena.print("{s} is an image", .{read.path});
+    const content = messages[0].object.get("content").?.string;
+    try testing.expect(std.mem.startsWith(u8, content, refusal));
+    try testing.expect(std.mem.find(u8, content, "the image follows") == null);
+    try testing.expect(std.mem.find(u8, content, "[image omitted") == null);
+    try testing.expectEqual(1, read.parts);
+    const end = try arena.print("result {s}", .{refusal});
+    try testing.expect(std.mem.find(u8, read.out, end) != null);
+    try testing.expect(std.mem.find(u8, read.out, " (error) details ") != null);
+}
+
+test "agent core: an image over 3750000 bytes keeps the refusal of its read" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const file = try arena.alloc(u8, 3_750_001);
+    @memset(file, 0);
+    @memcpy(file[0..IMAGE_PNG.len], IMAGE_PNG);
+    const read = try image_read(arena, .anthropic, .all, file, null);
+    const result = try anthropic_result(read.body);
+    try testing.expect(result.get("is_error").?.bool);
+    const content = result.get("content").?.array.items;
+    try testing.expectEqual(1, content.len);
+    try testing.expect(std.mem.startsWith(
+        u8,
+        content[0].object.get("text").?.string,
+        try arena.print("{s} is an image", .{read.path}),
+    ));
+    try testing.expectEqual(1, read.parts);
+    try testing.expect(std.mem.find(u8, read.out, " (error) details ") != null);
+}

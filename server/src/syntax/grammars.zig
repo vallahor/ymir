@@ -25,6 +25,8 @@ pub const Builtin = enum {
     c,
     python,
     json,
+    markdown,
+    bash,
 };
 
 /// The grammars ymir downloads and compiles when a file needs one: none is pinned now, so a
@@ -47,6 +49,8 @@ extern fn tree_sitter_typescript() *const ts.Language;
 extern fn tree_sitter_c() *const ts.Language;
 extern fn tree_sitter_python() *const ts.Language;
 extern fn tree_sitter_json() *const ts.Language;
+extern fn tree_sitter_markdown() *const ts.Language;
+extern fn tree_sitter_bash() *const ts.Language;
 
 /// Which of two highlight patterns that capture the same node wins: the first one in the
 /// query (the tree-sitter CLI convention) or the last one (the queries that list a general
@@ -55,7 +59,8 @@ pub const Precedence = enum { first, last };
 
 pub const BuiltinEntry = struct {
     language: *const fn () callconv(.c) *const ts.Language,
-    /// The outline query (Zed's `outline.scm` captures: @item, @name, @context).
+    /// The outline query (Zed's `outline.scm` captures: @item, @name, @context). "": the
+    /// grammar has no pinned outline, so the line finder gives the definitions.
     outline: []const u8,
     extensions: []const []const u8,
     /// The pinned highlight query (build.zig embeds it as `<dependency>_highlights`).
@@ -162,6 +167,20 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
         .outline = @embedFile("queries/json/outline.scm"),
         .extensions = &.{"json"},
         .highlights = @embedFile("grammar_json_highlights"),
+    },
+    .markdown = .{
+        .language = tree_sitter_markdown,
+        .outline = @embedFile("queries/markdown/outline.scm"),
+        .extensions = &.{ "md", "markdown", "mdx" },
+        .highlights = @embedFile("grammar_markdown_highlights"),
+    },
+    .bash = .{
+        .language = tree_sitter_bash,
+        .outline = "",
+        .extensions = &.{
+            "sh", "bash", "zsh", "bats", "command", "bashrc", "zshrc", "profile", "envrc",
+        },
+        .highlights = @embedFile("grammar_bash_highlights"),
     },
 });
 
@@ -310,6 +329,26 @@ pub const MANIFEST = [_]ManifestEntry{
         .package = "grammar_json",
         .path = "src/parser.c",
         .sha256 = "9a266ae4a0305b8a2769bee90a14ac06914bdc83a509f16428311eac2845637e",
+    },
+    .{
+        .package = "grammar_markdown",
+        .path = "tree-sitter-markdown/src/parser.c",
+        .sha256 = "65f50b1ecda5978d4926690cf69a2b655d53b2523de2cc4d98ff11c3e0831dd9",
+    },
+    .{
+        .package = "grammar_markdown",
+        .path = "tree-sitter-markdown/src/scanner.c",
+        .sha256 = "b4db01bb55acba0c1ccacf78450d1f58cde4a1bcbf4de0ea0afe64c39fc6b311",
+    },
+    .{
+        .package = "grammar_bash",
+        .path = "src/parser.c",
+        .sha256 = "5ad30bb1a260c76df5397490b8bd97e272e62ed9c99be36fa53da959d7667e7f",
+    },
+    .{
+        .package = "grammar_bash",
+        .path = "src/scanner.c",
+        .sha256 = "7cc25d70626f8939b35ecd504bf724e2001b817412aa29bceb4c4955a91558a9",
     },
 };
 
@@ -496,6 +535,9 @@ test "syntax grammars: ids, extensions and node kinds" {
     try testing.expectEqual(Known{ .builtin = .odin }, known_of_extension("odin").?);
     try testing.expectEqual(Known{ .builtin = .c }, known_of_extension("H").?);
     try testing.expectEqual(Known{ .builtin = .json }, known_of_extension("json").?);
+    try testing.expectEqual(Known{ .builtin = .markdown }, known_of_extension("md").?);
+    try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("sh").?);
+    try testing.expectEqual(Known{ .builtin = .bash }, known_of_extension("bashrc").?);
     try testing.expectEqual(@as(?Known, null), known_of_extension("a_very_long_extension_name"));
     // Each extension of a grammar maps back to it.
     for (std.enums.values(Builtin)) |builtin| {
