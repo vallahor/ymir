@@ -320,7 +320,7 @@ pub fn grammar_of(tree_finder: *TreeFinder, path: []const u8) ?Grammar {
     if (tree_finder.store) |store| {
         if (store.user_grammar(extension)) |grammar| return grammar;
     }
-    const known = grammars.known_of_extension(extension) orelse return null;
+    const known = grammars.known_of_path(path) orelse return null;
     return switch (known) {
         .builtin => |builtin| if (grammars.BUILTINS.get(builtin).outline.len > 0)
             grammars.builtin_grammar(builtin)
@@ -433,10 +433,9 @@ fn language_entry(context: *anyopaque, path: []const u8) ?[]const u8 {
 fn knows_entry(context: *anyopaque, path: []const u8) bool {
     const tree_finder: *TreeFinder = @ptrCast(@alignCast(context));
     if (line_finder.syntax_of(path) != null) return true;
-    const extension = grammars.extension_of(path);
-    if (grammars.known_of_extension(extension) != null) return true;
+    if (grammars.known_of_path(path) != null) return true;
     const store = tree_finder.store orelse return false;
-    return store.has_installed(extension);
+    return store.has_installed(grammars.extension_of(path));
 }
 
 fn parses_entry(context: *anyopaque, path: []const u8, data: []const u8) bool {

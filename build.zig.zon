@@ -65,6 +65,40 @@
             .url = "https://github.com/tree-sitter/tree-sitter-bash/archive/a06c2e4415e9bc0346c6b86d401879ffb44058f7.tar.gz",
             .hash = "N-V-__8AANjenwCy_cXlIbU8nqBzGxMlEHVokLZJYrmIXtoz",
         },
+        .grammar_toml = .{
+            .url = "https://github.com/tree-sitter/tree-sitter-toml/archive/342d9be207c2dba869b9967124c679b5e6fd0ebe.tar.gz",
+            .hash = "N-V-__8AAMtqCQCykAyf_lLiTrZxn8riQ5KXZIhej9Rop5Nw",
+        },
+        .grammar_html = .{
+            .url = "https://github.com/tree-sitter/tree-sitter-html/archive/bfa075d83c6b97cd48440b3829ab8d24a2319809.tar.gz",
+            .hash = "N-V-__8AAHt-AgCWwxnp-Lq4fRi4OsvdQ8pzIGb_Ku5Hefmh",
+        },
+        .grammar_css = .{
+            .url = "https://github.com/tree-sitter/tree-sitter-css/archive/dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f.tar.gz",
+            .hash = "N-V-__8AAKwvEACP3YMpMDoRyyZPOdDN1n-zdTZRWTc3uufz",
+        },
+        .grammar_gitignore = .{
+            .url = "https://github.com/shunsambongi/tree-sitter-gitignore/archive/f4685bf11ac466dd278449bcfe5fd014e94aa504.tar.gz",
+            .hash = "N-V-__8AAMagAQBYAM2YREeH8IYCaf7OjaKojrC_bgw69cQQ",
+        },
+        .grammar_gitattributes = .{
+            .url = "https://github.com/tree-sitter-grammars/tree-sitter-gitattributes/archive/1b7af09d45b579f9f288453b95ad555f1f431645.tar.gz",
+            .hash = "N-V-__8AANBEAwCwl7_Jht-oYIYyJ60LDOoJd8SmqyQ6ugVu",
+        },
+        .grammar_gitconfig = .{
+            .url = "https://github.com/the-mikedavis/tree-sitter-git-config/archive/3a61756a81a86291a0f48e3eeeaa0692b9981aa9.tar.gz",
+            .hash = "N-V-__8AADKRCwBbB-fkZOpqnneFOcqgcMRCDbVhW4GfzIBg",
+        },
+        // Release tag v0.2.0: server/vendor/tree_sitter/dockerfile/ORIGIN.md gives the reason.
+        .grammar_dockerfile = .{
+            .url = "https://github.com/camdencheek/tree-sitter-dockerfile/archive/868e44ce378deb68aac902a9db68ff82d2299dd0.tar.gz",
+            .hash = "N-V-__8AAHLFBgBf_PAMkRDRjf03KDFA7-u56Wb2Jpf_TiQD",
+        },
+        // Release tag v1.1.1: server/vendor/tree_sitter/make/ORIGIN.md gives the reason.
+        .grammar_make = .{
+            .url = "https://github.com/tree-sitter-grammars/tree-sitter-make/archive/5e9e8f8ff3387b0edcaa90f46ddf3629f4cfeb1d.tar.gz",
+            .hash = "N-V-__8AAD6dEwA9hwePYcn8FdDAJEeYqCBBlYI2Oey6O5g2",
+        },
         .tree_sitter = .{
             .url = "https://static.crates.io/crates/tree-sitter/tree-sitter-0.27.1.crate",
             .hash = "N-V-__8AALOwEQD2qyW5NVHOztOmKXPWlltSPpQ-c9XwtINF",

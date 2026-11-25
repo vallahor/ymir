@@ -27,11 +27,20 @@ pub const Builtin = enum {
     json,
     markdown,
     bash,
+    tsx,
+    toml,
+    html,
+    css,
+    dockerfile,
+    make,
+    gitignore,
+    gitattributes,
+    gitconfig,
 };
 
 /// The grammars ymir downloads and compiles after the user's consent (the Install notice) or
 /// with `auto_download` on.
-pub const Download = enum { toml, perl, html, kotlin, swift, css };
+pub const Download = enum { perl, kotlin, swift };
 
 extern fn tree_sitter_odin() *const ts.Language;
 extern fn tree_sitter_lua() *const ts.Language;
@@ -51,6 +60,15 @@ extern fn tree_sitter_python() *const ts.Language;
 extern fn tree_sitter_json() *const ts.Language;
 extern fn tree_sitter_markdown() *const ts.Language;
 extern fn tree_sitter_bash() *const ts.Language;
+extern fn tree_sitter_tsx() *const ts.Language;
+extern fn tree_sitter_toml() *const ts.Language;
+extern fn tree_sitter_html() *const ts.Language;
+extern fn tree_sitter_css() *const ts.Language;
+extern fn tree_sitter_dockerfile() *const ts.Language;
+extern fn tree_sitter_make() *const ts.Language;
+extern fn tree_sitter_gitignore() *const ts.Language;
+extern fn tree_sitter_gitattributes() *const ts.Language;
+extern fn tree_sitter_git_config() *const ts.Language;
 
 /// Which of two highlight patterns that capture the same node wins: the first one in the
 /// query (the tree-sitter CLI convention) or the last one (the queries that list a general
@@ -63,6 +81,8 @@ pub const BuiltinEntry = struct {
     /// grammar has no pinned outline, so the line finder gives the definitions.
     outline: []const u8,
     extensions: []const []const u8,
+    /// The file names the grammar reads whatever their extension (`Makefile`, `.gitignore`).
+    names: []const []const u8 = &.{},
     /// The pinned highlight query (build.zig embeds it as `<dependency>_highlights`).
     highlights: []const u8,
     precedence: Precedence = .first,
@@ -181,6 +201,69 @@ pub const BUILTINS = std.EnumArray(Builtin, BuiltinEntry).init(.{
             "sh", "bash", "zsh", "bats", "command", "bashrc", "zshrc", "profile", "envrc",
         },
         .highlights = @embedFile("grammar_bash_highlights"),
+    },
+    .tsx = .{
+        .language = tree_sitter_tsx,
+        .outline = "",
+        .extensions = &.{"tsx"},
+        .highlights = @embedFile("grammar_tsx_highlights"),
+    },
+    .toml = .{
+        .language = tree_sitter_toml,
+        .outline = "",
+        .extensions = &.{"toml"},
+        .names = &.{ "Cargo.lock", "Pipfile", "uv.lock", "poetry.lock" },
+        .highlights = @embedFile("grammar_toml_highlights"),
+    },
+    .html = .{
+        .language = tree_sitter_html,
+        .outline = @embedFile("queries/html/outline.scm"),
+        .extensions = &.{ "html", "htm", "shtml" },
+        .highlights = @embedFile("grammar_html_highlights"),
+    },
+    .css = .{
+        .language = tree_sitter_css,
+        .outline = @embedFile("queries/css/outline.scm"),
+        .extensions = &.{"css"},
+        .highlights = @embedFile("grammar_css_highlights"),
+    },
+    .dockerfile = .{
+        .language = tree_sitter_dockerfile,
+        .outline = "",
+        .extensions = &.{},
+        .names = &.{ "Dockerfile", "Containerfile" },
+        .highlights = @embedFile("grammar_dockerfile_highlights"),
+    },
+    .make = .{
+        .language = tree_sitter_make,
+        .outline = "",
+        .extensions = &.{ "mk", "mak" },
+        .names = &.{ "Makefile", "makefile", "GNUmakefile" },
+        .highlights = @embedFile("grammar_make_highlights"),
+    },
+    .gitignore = .{
+        .language = tree_sitter_gitignore,
+        .outline = "",
+        .extensions = &.{},
+        .names = &.{
+            ".gitignore", ".dockerignore",   ".containerignore", ".cursorignore",
+            ".npmignore", ".prettierignore", ".eslintignore",
+        },
+        .highlights = @embedFile("grammar_gitignore_highlights"),
+    },
+    .gitattributes = .{
+        .language = tree_sitter_gitattributes,
+        .outline = "",
+        .extensions = &.{},
+        .names = &.{".gitattributes"},
+        .highlights = @embedFile("grammar_gitattributes_highlights"),
+    },
+    .gitconfig = .{
+        .language = tree_sitter_git_config,
+        .outline = "",
+        .extensions = &.{},
+        .names = &.{ ".gitconfig", ".gitmodules", "config.worktree" },
+        .highlights = @embedFile("grammar_gitconfig_highlights"),
     },
 });
 
@@ -350,6 +433,76 @@ pub const MANIFEST = [_]ManifestEntry{
         .path = "src/scanner.c",
         .sha256 = "7cc25d70626f8939b35ecd504bf724e2001b817412aa29bceb4c4955a91558a9",
     },
+    .{
+        .package = "server/vendor/tree_sitter/typescript",
+        .path = "tsx/src/parser.c",
+        .sha256 = "1902cb53fa7ff5179df89b2eea863165e84c8cc866226419dc26921d8c055885",
+    },
+    .{
+        .package = "server/vendor/tree_sitter/typescript",
+        .path = "tsx/src/scanner.c",
+        .sha256 = "d563cd30b2f39718c9ae4292795c5ce03a2ad01954ba3a86ef84c2781a736673",
+    },
+    .{
+        .package = "grammar_toml",
+        .path = "src/parser.c",
+        .sha256 = "ad4d8d34ff35537ce029565132b97e04d3f77b4219b443fea5072965314193cc",
+    },
+    .{
+        .package = "grammar_toml",
+        .path = "src/scanner.c",
+        .sha256 = "59dcf6a51db3b53e4c33ac268221ce4e228c6855ca89d1e3f81786112120766f",
+    },
+    .{
+        .package = "grammar_html",
+        .path = "src/parser.c",
+        .sha256 = "75aea73263a2828ca4ac6b4dc572e9c062d66d7821c79f0d6e54447816f125f3",
+    },
+    .{
+        .package = "grammar_html",
+        .path = "src/scanner.c",
+        .sha256 = "fef80b4f34828718a8c72a7e42de3670e85402456e4cbe146915c83a6bac2b89",
+    },
+    .{
+        .package = "grammar_css",
+        .path = "src/parser.c",
+        .sha256 = "2e5150071220012ee635ac9e2119f4f3a93e0b51a7a3b69ab0cd87c18cf5e51e",
+    },
+    .{
+        .package = "grammar_css",
+        .path = "src/scanner.c",
+        .sha256 = "18dae8c8c4f515f28a3dc7ffb5bda259b06013a752921dc411a2fad8ecf78988",
+    },
+    .{
+        .package = "grammar_dockerfile",
+        .path = "src/parser.c",
+        .sha256 = "5ed4ed9ede55fbf4c3764419fdad6cbe6422547f398c1a01377dfbfacd3fadd2",
+    },
+    .{
+        .package = "grammar_dockerfile",
+        .path = "src/scanner.c",
+        .sha256 = "1080c2eb2ac41f102974e009cb62f644d9d638dd2468d0a700674d07d346fde7",
+    },
+    .{
+        .package = "grammar_make",
+        .path = "src/parser.c",
+        .sha256 = "659bb2a3712bc6ecf77a96c82de2bc3062141f405c96d52582b2e01bd8722152",
+    },
+    .{
+        .package = "grammar_gitignore",
+        .path = "src/parser.c",
+        .sha256 = "1fa0b00d83a6b489aee4ff95a734e75a8576c8020c2f35d02f909d8b9f00c897",
+    },
+    .{
+        .package = "grammar_gitattributes",
+        .path = "src/parser.c",
+        .sha256 = "c5ba37c47927b884d2716f572ee2ffd976b95456506ec5994e65d0d6df32ebbc",
+    },
+    .{
+        .package = "grammar_gitconfig",
+        .path = "src/parser.c",
+        .sha256 = "7b2a8d3f9f23f5b8500c62d2d82b443ef9021f93c9e79891e2b9f2328dc09452",
+    },
 };
 
 /// One pinned file of a downloaded grammar: its path in the repository at `rev`.
@@ -380,41 +533,8 @@ pub const HIGHLIGHTS_PATH = "queries/highlights.scm";
 const PARSER_H = "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2";
 const ALLOC_H = "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea";
 const ARRAY_H = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94";
-const MIT = "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1";
 
 pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
-    .toml = .{
-        .repo = "tree-sitter/tree-sitter-toml",
-        .rev = "342d9be207c2dba869b9967124c679b5e6fd0ebe",
-        .grammar = "toml",
-        .outline = "",
-        .extensions = &.{"toml"},
-        .files = &.{
-            .{
-                .path = "src/parser.c",
-                .sha256 = "ad4d8d34ff35537ce029565132b97e04d3f77b4219b443fea5072965314193cc",
-            },
-            .{
-                .path = "src/scanner.c",
-                .sha256 = "59dcf6a51db3b53e4c33ac268221ce4e228c6855ca89d1e3f81786112120766f",
-            },
-            .{
-                .path = "src/tree_sitter/parser.h",
-                .sha256 = "ab104936984904469572a4e868149f7a22fb2929347f837ae6a1f9b790f1b173",
-            },
-            .{
-                .path = "LICENSE",
-                .sha256 = "b727eee929bee836e8102cecf749a795b199f291b58c885bcd81cae727ac5a46",
-            },
-        },
-        .queries = &.{
-            .{
-                .path = HIGHLIGHTS_PATH,
-                .sha256 = "788d7f2a11ececbc4daa52d7ff3571d910f03dffe857bf3d258d4bc4dc65ab2f",
-            },
-        },
-        .bytes = 142_812,
-    },
     .perl = .{
         .repo = "tree-sitter-perl/tree-sitter-perl",
         .rev = "f48744e7ff7ae60b633fed4edf48151309901f3a",
@@ -472,47 +592,6 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
             },
         },
         .bytes = 29_313_654,
-    },
-    .html = .{
-        .repo = "tree-sitter/tree-sitter-html",
-        .rev = "bfa075d83c6b97cd48440b3829ab8d24a2319809",
-        .grammar = "html",
-        .outline = @embedFile("queries/html/outline.scm"),
-        .extensions = &.{ "html", "htm", "shtml" },
-        .files = &.{
-            .{
-                .path = "src/parser.c",
-                .sha256 = "75aea73263a2828ca4ac6b4dc572e9c062d66d7821c79f0d6e54447816f125f3",
-            },
-            .{
-                .path = "src/scanner.c",
-                .sha256 = "fef80b4f34828718a8c72a7e42de3670e85402456e4cbe146915c83a6bac2b89",
-            },
-            .{
-                .path = "src/tag.h",
-                .sha256 = "aaf1a10c8a2f685ef51a4aa6c01a2cbe166bff67eeccf6b9501a625b71f9ab70",
-            },
-            .{
-                .path = "src/tree_sitter/parser.h",
-                .sha256 = "8e819abdeba5866bf1aaf6e7b97522241c903d94a18395c6a75ed02984270ee8",
-            },
-            .{
-                .path = "src/tree_sitter/alloc.h",
-                .sha256 = "253b44a7b4313a7afd0c505c2fc6e7ce4b8e78955ebf4be3ea000532ec060673",
-            },
-            .{
-                .path = "src/tree_sitter/array.h",
-                .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
-            },
-            .{ .path = "LICENSE", .sha256 = MIT },
-        },
-        .queries = &.{
-            .{
-                .path = HIGHLIGHTS_PATH,
-                .sha256 = "1ebb3811a8cdc054385b847a3aac6fbf7079faefd5b3dfab5bbad256cd5afdcf",
-            },
-        },
-        .bytes = 103_764,
     },
     .kotlin = .{
         .repo = "fwcd/tree-sitter-kotlin",
@@ -600,37 +679,6 @@ pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
         },
         .bytes = 16_391_435,
     },
-    .css = .{
-        .repo = "tree-sitter/tree-sitter-css",
-        .rev = "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f",
-        .grammar = "css",
-        .outline = @embedFile("queries/css/outline.scm"),
-        .extensions = &.{"css"},
-        .files = &.{
-            .{
-                .path = "src/parser.c",
-                .sha256 = "2e5150071220012ee635ac9e2119f4f3a93e0b51a7a3b69ab0cd87c18cf5e51e",
-            },
-            .{
-                .path = "src/scanner.c",
-                .sha256 = "18dae8c8c4f515f28a3dc7ffb5bda259b06013a752921dc411a2fad8ecf78988",
-            },
-            .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
-            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
-            .{ .path = "src/tree_sitter/array.h", .sha256 = ARRAY_H },
-            .{
-                .path = "LICENSE",
-                .sha256 = "c5cfb43042b6b72045f4ba997834d0a7786d2793d91680868b5815b39f14fc78",
-            },
-        },
-        .queries = &.{
-            .{
-                .path = HIGHLIGHTS_PATH,
-                .sha256 = "23f7948a3817a0d06d7120158c3bee4ec5b58daa77e524985a4738b364db17b2",
-            },
-        },
-        .bytes = 529_028,
-    },
 });
 
 /// A grammar ready to parse: its id (a store folder name), its language, its outline query and
@@ -677,9 +725,14 @@ pub fn id_of(known: Known) []const u8 {
     };
 }
 
+/// The file name of a path: the part after its last separator.
+fn base_name_of(path: []const u8) []const u8 {
+    return if (std.mem.findLastAny(u8, path, "/\\")) |cut| path[cut + 1 ..] else path;
+}
+
 /// The extension of a path without its dot ("" for none).
 pub fn extension_of(path: []const u8) []const u8 {
-    const base = if (std.mem.findLastAny(u8, path, "/\\")) |cut| path[cut + 1 ..] else path;
+    const base = base_name_of(path);
     const dot = std.mem.findScalarLast(u8, base, '.') orelse return "";
     assert(std.mem.findAny(u8, base, "/\\") == null);
     return base[dot + 1 ..];
@@ -720,6 +773,30 @@ pub fn known_of_extension(extension: []const u8) ?Known {
     var buffer: [EXTENSION_BYTES_MAX]u8 = undefined;
     assert(extension.len <= buffer.len);
     return BY_EXTENSION.get(std.ascii.lowerString(&buffer, extension));
+}
+
+/// The table from a file name (exact case) to its built-in grammar, built from the names of
+/// BUILTINS: files such as `Makefile` or `.gitignore`, whose extension names no grammar.
+const BY_NAME = blk: {
+    var count: usize = 0;
+    for (std.enums.values(Builtin)) |builtin| count += BUILTINS.get(builtin).names.len;
+    var pairs: [count]struct { []const u8, Known } = undefined;
+    var index: usize = 0;
+    for (std.enums.values(Builtin)) |builtin| {
+        for (BUILTINS.get(builtin).names) |name| {
+            pairs[index] = .{ name, .{ .builtin = builtin } };
+            index += 1;
+        }
+    }
+    break :blk std.StaticStringMap(Known).initComptime(pairs);
+};
+
+/// The known grammar of a file: its file name first (`Makefile`, `.gitignore`), then its
+/// extension. The census, the tree finder and the highlighter read files through this one
+/// lookup.
+pub fn known_of_path(path: []const u8) ?Known {
+    if (BY_NAME.get(base_name_of(path))) |known| return known;
+    return known_of_extension(extension_of(path));
 }
 
 pub fn extensions_of(known: Known) []const []const u8 {
