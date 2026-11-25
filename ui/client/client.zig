@@ -189,6 +189,8 @@ pub const Client = struct {
     last_error: RemoteError = .{},
     /// Before the handshake assume legacy support. Experimental methods require opt-in.
     served: std.EnumSet(wire.Method) = served_of(&.{}),
+    /// One deadline for every wait from now on; null: each wait gets `config.timeout_ms`.
+    deadline: ?Io.Timeout = null,
 
     pub fn init(gpa: Allocator, io: Io, config: Config) error{OutOfMemory}!Client {
         const read_buffer = try gpa.alloc(u8, READ_BYTES_MAX);
@@ -458,6 +460,7 @@ pub const Client = struct {
     }
 
     fn deadline_from_now(client: *const Client) Io.Timeout {
+        if (client.deadline) |deadline| return deadline;
         const timeout: Io.Timeout = .{ .duration = .{
             .raw = .fromMilliseconds(client.config.timeout_ms),
             .clock = .awake,

@@ -675,12 +675,42 @@ pub fn run(
     return state.exit();
 }
 
+/// The most time that the close of a created session takes in all: connect, handshake, send
+/// and reply. A host that never accepts or never answers holds the run no longer.
+const CLOSE_DEADLINE_MS = 2_000;
+
 fn close_created(client: *const Client, arena: Allocator, session: []const u8) void {
-    const protection = client.io.swapCancelProtection(.blocked);
-    defer _ = client.io.swapCancelProtection(protection);
-    var closer = Client.init(client.gpa, client.io, client.config) catch return;
+    const io = client.io;
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    const limit: std.Io.Timeout = .{ .duration = .{
+        .raw = .fromMilliseconds(CLOSE_DEADLINE_MS),
+        .clock = .awake,
+    } };
+    var closer = Client.init(client.gpa, io, client.config) catch return;
     defer closer.deinit();
-    closer.connect(client.socket_path()) catch return;
+    const deadline = limit.toDeadline(io);
+    closer.deadline = deadline;
+    var done: std.Io.Event = .unset;
+    // A connect can block (a full listen queue): the close runs as its own task, and the
+    // deadline cancels it.
+    var task = io.concurrent(close_on, .{ &closer, arena, client.socket_path(), session, &done }) catch
+        return close_on(&closer, arena, client.socket_path(), session, &done);
+    done.waitTimeout(io, deadline) catch |err| switch (err) {
+        error.Timeout, error.Canceled => {},
+    };
+    task.cancel(io);
+}
+
+fn close_on(
+    closer: *Client,
+    arena: Allocator,
+    path: []const u8,
+    session: []const u8,
+    done: *std.Io.Event,
+) void {
+    defer done.set(closer.io);
+    closer.connect(path) catch return;
     _ = closer.handshake(arena) catch return;
     _ = closer.call(arena, .@"session/close", .{ .session = session, .force = false }) catch return;
 }
