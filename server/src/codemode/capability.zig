@@ -30,7 +30,7 @@ pub const WRITE_LINE = "ymir: the OS sandbox profile refuses this write ({s}). L
     "codemode may write only where bash may: the project, its worktrees, the temp dir and " ++
     "tool caches. Do not retry the same way: work inside the project, or ask the user to " ++
     "turn the sandbox off (Settings → Security → OS sandbox).\n";
-pub const ENV_LINE = "ymir: os.getenv(\"{s}\") is refused: the name looks like a credential " ++
+pub const ENV_LINE = "ymir: os.getenv({s}) is refused: the name looks like a credential " ++
     "(it holds KEY, TOKEN, SECRET or the like), and codemode does not read credentials.\n";
 
 /// What a check reads.
@@ -72,7 +72,11 @@ fn check_path_or_name(
         .process => return .{},
         .env => {
             if (!try env_secret(arena, arg)) return .{};
-            return .{ .line = try arena.print(ENV_LINE, .{arg}) };
+            var quoted: std.Io.Writer.Allocating = .init(arena);
+            defer quoted.deinit();
+            @import("../runner/coordination.zig").quote_write(&quoted.writer, arg) catch
+                return error.OutOfMemory;
+            return .{ .line = try arena.print(ENV_LINE, .{quoted.written()}) };
         },
     }
 }

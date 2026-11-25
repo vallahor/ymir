@@ -8751,6 +8751,7 @@ test "runner process: getenv uses the process environment on both routes" {
     try map.put(lifeline.OWNER_ENV, "fixture-owner");
     try map.put("PROJECT_LABEL", "fixture");
     try map.put("EMPTY", "");
+    try map.put("TMPDIR", base);
     try map.put("HTTP_PROXY", "http://fixture.invalid");
     const marker = "fixture-child-only";
     const profile: Profile = .{ .net = .{ .http_port = 80, .socks_port = 81, .token = marker } };
@@ -8767,8 +8768,12 @@ test "runner process: getenv uses the process environment on both routes" {
         \\assert(g('') == nil and g('A=B') == nil)
         \\local ok, why = pcall(g, 'PROJECT_' .. 'TOKEN')
         \\assert(not ok and why:find('looks like a credential', 1, true))
+        \\local q, e = pcall(g, 'Q"\n_' .. 'TOKEN')
+        \\assert(not q); local quoted = e:match('(ymir: os.getenv.*)')
+        \\local dir = assert(os.tmpname():match('^(.*)/lua_'))
+        \\assert(dir == g('TMPDIR'))
         \\local owner = tostring(g('YMIR_PROC_OWNER'))
-        \\return table.concat({owner, g('PROJECT_LABEL'), g('HTTP_PROXY')}, '|')
+        \\return table.concat({owner, g('PROJECT_LABEL'), g('HTTP_PROXY'), quoted}, '|')
     ;
     for ([_]bool{ true, false }) |direct| {
         const received = try run_policy_call(arena, base, "{}", .{
@@ -8779,7 +8784,10 @@ test "runner process: getenv uses the process environment on both routes" {
             else
                 code,
         });
-        const want = "fixture-owner|fixture|http://fixture.invalid";
+        const want = "fixture-owner|fixture|http://fixture.invalid|" ++
+            "ymir: os.getenv(\"Q\\\"\\n_" ++ "TOKEN\") is refused: the name looks like a " ++
+            "credential (it holds KEY, TOKEN, SECRET or the like), and codemode does not " ++
+            "read credentials.";
         try testing.expectEqualStrings(want, received.output);
         try testing.expect(!received.is_error);
         try testing.expectEqual(0, received.nested_ends.len);

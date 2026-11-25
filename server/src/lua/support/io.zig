@@ -636,12 +636,15 @@ fn env_value(io: *const Io, name: []const u8) ?[]const u8 {
 
 /// os.tmpname: a fresh name in the temp folder (TMPDIR, TEMP or TMP, else the system's); the
 /// file is not created.
-pub fn os_tmpname(io: *Io, arena: Allocator) Allocator.Error![]const u8 {
+pub fn os_tmpname(io: *Io, arena: Allocator) Effects.Error![]const u8 {
     const fallback = if (@import("builtin").os.tag == .windows) "." else "/tmp";
-    const dir = env_value(io, "TMPDIR") orelse env_value(io, "TEMP") orelse env_value(
-        io,
-        "TMP",
-    ) orelse fallback;
+    const dir = if (io.effects) |fx|
+        try fx.vtable.getenv(fx.context, arena, "TMPDIR") orelse fallback
+    else
+        env_value(io, "TMPDIR") orelse env_value(io, "TEMP") orelse env_value(
+            io,
+            "TMP",
+        ) orelse fallback;
     io.tmp_count += 1;
     const tag = @intFromPtr(io) & 0xffffff; // a short tag of this run
     return arena.print(

@@ -3615,7 +3615,7 @@ fn worker_text(
 
 /// `text` in double quotes: a printable character as itself, `"` and `\` escaped, a control
 /// by its letter (\n) or its code (\x01, \u0085, \U000e0001), a byte that is not UTF-8 as \x##.
-fn quote_write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+pub fn quote_write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     try w.writeByte('"');
     var index: usize = 0;
     while (index < text.len) {
