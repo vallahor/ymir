@@ -952,7 +952,7 @@ pub fn run(
         .status_export = export_line,
         .keep_group = !background,
         .command = command,
-        // A foreground command's limit is `wait_foreground`'s: it reads the stack first.
+        // The foreground waiter posts cancellation at its own deadline.
         .timeout_ns = @intFromFloat(job_limit_s * std.time.ns_per_s),
         .job = background,
         .streams = if (background) .merged else .split,
@@ -1010,8 +1010,8 @@ pub fn run(
     );
 }
 
-/// Waits for a foreground command until its limit. At the limit it reads the stack of the
-/// command's deepest process before the kill, then ends the command as a timeout. Gives the
+/// Waits for a foreground command until its limit. Post the timeout before attempting
+/// a diagnostic, so diagnostic failure cannot leave a command or its slot behind. Gives the
 /// stack ("" when the command ended in time or no tool read it); null: the wait gave up.
 fn wait_foreground(
     arena: std.mem.Allocator,
@@ -1027,11 +1027,61 @@ fn wait_foreground(
     var stack: []const u8 = "";
     // A stop asked an interrupt already: the command ends by it, with no stack.
     if (!stop.load(.acquire)) {
-        stack = try proc_stacks.hang_stack(arena, io, shells.shell_pid(id));
+        const pid = shells.shell_pid(id);
         shells.cancel(id, .timeout);
+        stack = proc_stacks.hang_stack(arena, io, pid) catch "";
     }
     if (!shells.wait(id, stop, null, true)) return null;
     return stack;
+}
+
+test "harness bash: timeout ends the slot if stack allocation fails" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock: @import("../clock.zig").SystemClock = .init(io);
+    var shells: Procs = undefined;
+    try shells.start(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/bin:/usr/bin"},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer shells.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    var call: status.Call = .{};
+    const id = try shells.submit(.{ .command = "exec sleep 300", .keep_group = true });
+    for (0..500) |_| {
+        if (shells.shell_pid(id) > 1) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    const stack = try wait_foreground(
+        testing.failing_allocator,
+        &shells,
+        id,
+        &stop,
+        .{ .seconds = 0.01 },
+        io,
+        &call,
+        null,
+    );
+    try testing.expectEqualStrings("", stack.?);
+    try testing.expectEqual(Procs.Stop.timeout, (try shells.take(id, arena)).stop);
+    const next = try shells.submit(.{ .command = "echo ready" });
+    try testing.expect(shells.wait(next, &stop, std.time.ns_per_s, true));
+    try testing.expectEqualStrings("ready\n", (try shells.take(next, arena)).output);
 }
 
 /// A user's shell line (`command/exec`) that ended, as its item keeps it.
