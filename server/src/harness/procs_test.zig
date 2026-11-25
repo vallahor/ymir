@@ -321,6 +321,48 @@ test "harness procs: a profile switch retires the previous idle shell" {
     try testing.expect(!std.mem.eql(u8, first.output, back.output));
 }
 
+test "harness procs: a pooled shell serves its profile again and never another profile" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{ null, null }, null);
+    defer fixture.deinit();
+    const first = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    for (0..50) |_| {
+        const again = try fixture.run(.{ .command = "echo $$", .streams = .split });
+        try testing.expectEqualStrings(first.output, again.output);
+    }
+    const other = try fixture.run(.{ .profile = 1, .command = "echo $$", .streams = .split });
+    try testing.expect(other.end.success());
+    try testing.expect(!std.mem.eql(u8, first.output, other.output));
+    const back = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    try testing.expect(!std.mem.eql(u8, other.output, back.output));
+}
+
+test "harness procs: a pooled shell stays after a timeout and goes after a background job" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    const first = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    const slow = try fixture.run(.{
+        .command = "sleep 30",
+        .streams = .split,
+        .timeout_ns = 300 * std.time.ns_per_ms,
+    });
+    try testing.expectEqual(Procs.Stop.timeout, slow.stop);
+    const kept = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    try testing.expectEqualStrings(first.output, kept.output);
+    const left = try fixture.run(.{ .command = "sleep 100 & echo $$", .streams = .split });
+    try testing.expectEqualStrings(first.output, left.output);
+    const next = try fixture.run(.{ .command = "echo $$", .streams = .split });
+    try testing.expect(!std.mem.eql(u8, first.output, next.output));
+    const sub = try fixture.run(.{ .command = "mkdir -p sub && cd sub && echo $$", .streams = .split });
+    try testing.expect(std.mem.endsWith(u8, sub.cwd, "/sub"));
+    try testing.expectEqualStrings(next.output, sub.output);
+}
+
 test "harness procs: a warm shell cannot grant another profile its write access" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const io = testing.io;
@@ -558,7 +600,8 @@ test "harness procs: a split command's error names its line as a new reference p
     try fixture.start(PLAIN, &.{null}, null);
     defer fixture.deinit();
 
-    // One line: line 6. An error on line 3 of three lines: line 10. $LINENO counts the same.
+    // One pooled shell counts its stdin lines: line 6, then line 18 for an error on line 3 of
+    // three lines, then 24. $LINENO counts the same.
     const one = try fixture.run(.{ .command = "echo x > /ymir-none/f", .streams = .split });
     try testing.expect(std.mem.endsWith(
         u8,
@@ -572,10 +615,10 @@ test "harness procs: a split command's error names its line as a new reference p
     try testing.expect(std.mem.endsWith(
         u8,
         three.err.output,
-        ": line 10: /ymir-none/f: No such file or directory\n",
+        ": line 18: /ymir-none/f: No such file or directory\n",
     ));
     const line = try fixture.run(.{ .command = "echo $LINENO", .streams = .split });
-    try testing.expectEqualStrings("6\n", line.output);
+    try testing.expectEqualStrings("24\n", line.output);
 }
 
 test "harness procs: a spill file is named for the call id, the time and a counter" {
@@ -886,9 +929,9 @@ fn left_sleep(fixture: *Fixture, hold_pipe: bool) !u32 {
     fixture.no_stop = .init(false);
     const result = try fixture.run(.{
         .command = if (hold_pipe)
-            "sleep 60 & echo $$ $!; exit 7"
+            "sleep 60 & echo $BASHPID $!; exit 7"
         else
-            "sleep 60 >/dev/null 2>&1 & echo $$ $!; exit 7",
+            "sleep 60 >/dev/null 2>&1 & echo $BASHPID $!; exit 7",
         .keep_group = true,
         .streams = .split,
     });

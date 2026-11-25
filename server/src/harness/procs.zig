@@ -4,11 +4,13 @@
 //! slot's event.
 //!
 //! Every shell starts through the sandbox layer (`guard.prepare`) with a profile of the harness,
-//! so the policy's deny paths and the network proxy apply. On POSIX a warm shell is a bash
-//! already started under its profile and waiting on a socket for its one command; a call takes
-//! the warm shell of its profile, and the thread starts a new one behind it. So the sandbox start
-//! cost is paid ahead of the call. Each shell and job runs in its own process group, so a cancel
-//! ends the whole group. Windows starts Git Bash per call, with captured pipes.
+//! so the policy's deny paths and the network proxy apply. On POSIX a `Streams.split` command
+//! runs in a pooled shell: a bash started under its profile that reads command after command on
+//! stdin. A call takes the idle pooled shell of its profile that came back last; the shell goes
+//! back to the pool after the command unless the command left processes behind. Other commands
+//! get a bash that waits on a socket for its one command. Each shell, job and pooled command runs
+//! in its own process group, so a cancel ends the whole group. Windows starts Git Bash per call,
+//! with captured pipes.
 //!
 //! A command keeps stderr apart from stdout (`Streams.split`) or in the same output, in write
 //! order (`Streams.merged`). On POSIX the shell also reports the folder the command ended in.
@@ -81,6 +83,10 @@ allow_inherited_sandbox: bool,
 /// null: none yet.
 sandbox_last: ?bool = null,
 warm_failures: u32 = 0,
+/// The order of the pooled shells that came back; under `mutex`.
+pool_order: u64 = 0,
+/// Changes when a new environment is in force: a pooled shell with another one stops.
+env_generation: u32 = 0,
 warm_profile: u8 = 0,
 warm_plain: bool = false,
 job_counter: u32 = 0,
@@ -186,6 +192,28 @@ const WARM_SCRIPT = "cd -- \"$1\" || exit 125; set --; " ++
     "if [ \"$__ymir_streams\" = split ]; then __ymir_pad=\"${__ymir_command//[!$'\\n']/}\"; " ++
     "__ymir_pad=$'\\n\\n\\n\\n\\n\\n'$__ymir_pad; fi; " ++
     "eval \"$__ymir_pad$__ymir_command\" 3>&-";
+
+/// What a pooled shell gets at its start: job control (each command a process group of its own)
+/// and the editor and pager settings, so that no command waits on an editor or a pager.
+const POOL_START = "set -m\n" ++ SHELL_ENV;
+const SHELL_ENV = "export GIT_EDITOR=true EDITOR=true VISUAL=true PAGER=cat GIT_PAGER=cat " ++
+    "GIT_TERMINAL_PROMPT=0\n";
+/// The start of a marker that a pooled shell writes after a command: then the kind, the call's
+/// token, a space, the value and `\x1e`. Kinds: `E` (the exit code, on stdout and on stderr),
+/// `P` (the folder, stderr), `B` (the job's pid, stderr) and `J` (the job's group outlived the
+/// command, stderr). The bytes from the first marker on are not the command's.
+const MARK = "\x1eYMIR";
+const POOL_TOKEN_LEN = 16;
+/// The idle pooled shells of one profile that stay; a shell that comes back past them stops.
+const POOL_WARM: u32 = 2;
+/// After a kill, a pooled shell writes its markers within this time, or it is replaced.
+const SHELL_GRACE_NS: u64 = 2 * std.time.ns_per_s;
+/// The unparsed marker bytes of one stream: the longest marker is `P` with a folder.
+const MARKS_MAX: u32 = CWD_MAX + 64;
+/// The most processes one session scan reads.
+const SESSION_SCAN_MAX: u32 = 8192;
+/// The most markers one read can carry.
+const MARKS_PER_READ_MAX: u32 = 64;
 
 // The socket holds the command until the process thread records the group identity.
 const FRESH_SCRIPT = "IFS= read -r -d '' streams && IFS= read -r -d '' cmd || exit 125; " ++
@@ -696,6 +724,43 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
     };
 }
 
+/// One stream of a pooled shell after a command was sent.
+const PoolStream = struct {
+    /// Before a marker: the last bytes, held back, that can start one. After: the bytes of the
+    /// markers not parsed yet.
+    marks: [MARKS_MAX]u8 = undefined,
+    len: u32 = 0,
+    /// A marker came: the later bytes are not the command's.
+    marked: bool = false,
+    /// The `E` marker came on this stream.
+    ended: bool = false,
+};
+
+const SETPGID_PREFIX = "/bin/bash: child setpgid (";
+const SETPGID_SUFFIX = "): Operation not permitted";
+
+/// Whether `line` is bash's whole note "child setpgid (N to N): Operation not permitted".
+fn setpgid_line(line: []const u8) bool {
+    if (!std.mem.startsWith(u8, line, SETPGID_PREFIX)) return false;
+    if (!std.mem.endsWith(u8, line, SETPGID_SUFFIX)) return false;
+    if (line.len < SETPGID_PREFIX.len + SETPGID_SUFFIX.len) return false;
+    const middle = line[SETPGID_PREFIX.len .. line.len - SETPGID_SUFFIX.len];
+    const a, const c = std.mem.cut(u8, middle, " to ") orelse return false;
+    if (a.len == 0 or c.len == 0) return false;
+    for (a) |byte| if (!std.ascii.isDigit(byte)) return false;
+    for (c) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
+/// The length of the longest end of `bytes` that is the start of a marker, shorter than one.
+fn mark_start_len(bytes: []const u8) usize {
+    var n: usize = @min(MARK.len - 1, bytes.len);
+    while (n > 0) : (n -= 1) {
+        if (std.mem.startsWith(u8, MARK, bytes[bytes.len - n ..])) return n;
+    }
+    return 0;
+}
+
 const Slot = struct {
     group_file: ?group_records.Record = null,
     eof_group: ?Child.Group = null,
@@ -759,12 +824,172 @@ const Slot = struct {
 
     spill_name: SpillName = .of(""),
 
+    /// A shell of the pool (POSIX, `Streams.split`): it runs command after command.
+    pooled: bool = false,
+    /// When the pooled shell came back idle (`Procs.pool_order`); the last one is lent first.
+    idle_order: u64 = 0,
+    /// The environment and secret generations the shell started with.
+    env_generation: u32 = 0,
+    secret_generation: u32 = 0,
+    /// The command went to the pooled shell: its output and markers are read.
+    pool_sent: bool = false,
+    pool_token: [POOL_TOKEN_LEN]u8 = @splat('0'),
+    /// stdout, then stderr.
+    pool_streams: [2]PoolStream = .{ .{}, .{} },
+    /// The exit code in the `E` marker on stdout; null: not yet.
+    pool_code: ?u32 = null,
+    /// The job's pid (`B` or `J` marker); 0: none.
+    pool_job: i32 = 0,
+    /// The `J` marker came: the job's group outlived the command.
+    pool_job_left: bool = false,
+    /// The command was killed: the shell has SHELL_GRACE_NS to write its markers.
+    pool_killed: bool = false,
+    /// The shell takes another command of its profile.
+    pool_keep: bool = false,
+    /// The script sent to the pooled shell; it keeps its memory between commands.
+    pool_script: std.ArrayList(u8) = .empty,
+
+    fn pool_reset(slot: *Slot) void {
+        slot.pool_sent = false;
+        slot.pool_streams = .{ .{}, .{} };
+        slot.pool_code = null;
+        slot.pool_job = 0;
+        slot.pool_job_left = false;
+        slot.pool_killed = false;
+    }
+
+    fn pool_done(slot: *const Slot) bool {
+        return slot.pooled and slot.pool_code != null and slot.pool_streams[1].ended;
+    }
+
+    /// Keeps the bytes of a pooled shell up to its first marker; parses the markers. The
+    /// caller holds the mutex.
+    fn pool_feed(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
+        // An idle shell's late output is no command's.
+        if (slot.phase != .running or !slot.pool_sent) return;
+        const k: usize = switch (channel) {
+            .socket => 0,
+            .err => 1,
+            .cwd => return,
+        };
+        const stream = &slot.pool_streams[k];
+        var rest = bytes;
+        if (k == 1 and !stream.marked) {
+            // bash's own note that job control could not set a group is not the command's.
+            if (std.mem.find(u8, rest, SETPGID_PREFIX)) |at| {
+                const line_start = if (std.mem.findScalarLast(u8, rest[0..at], '\n')) |n|
+                    n + 1
+                else
+                    0;
+                const line_end = std.mem.findScalarPos(u8, rest, at, '\n');
+                if (line_start == at and line_end != null and setpgid_line(rest[at..line_end.?])) {
+                    slot.pool_feed(procs, channel, rest[0..at]);
+                    slot.pool_feed(procs, channel, rest[line_end.? + 1 ..]);
+                    return;
+                }
+            }
+        }
+        if (!stream.marked) {
+            // The held bytes can start a marker with the first new ones.
+            var joint: [2 * MARK.len]u8 = undefined;
+            const held = stream.len;
+            const first = @min(rest.len, MARK.len);
+            @memcpy(joint[0..held], stream.marks[0..held]);
+            @memcpy(joint[held..][0..first], rest[0..first]);
+            const at_joint = std.mem.find(u8, joint[0 .. held + first], MARK);
+            if (at_joint != null and at_joint.? < held) {
+                const at = at_joint.?;
+                slot.keep(procs, channel, stream.marks[0..at]);
+                std.mem.copyForwards(u8, stream.marks[0..], stream.marks[at..held]);
+                stream.len = @intCast(held - at);
+                stream.marked = true;
+            } else {
+                slot.keep(procs, channel, stream.marks[0..held]);
+                stream.len = 0;
+                if (std.mem.find(u8, rest, MARK)) |at| {
+                    slot.keep(procs, channel, rest[0..at]);
+                    rest = rest[at..];
+                    stream.marked = true;
+                } else {
+                    const part = mark_start_len(rest);
+                    slot.keep(procs, channel, rest[0 .. rest.len - part]);
+                    @memcpy(stream.marks[0..part], rest[rest.len - part ..]);
+                    stream.len = @intCast(part);
+                    return;
+                }
+            }
+        }
+        for (0..MARKS_PER_READ_MAX) |_| {
+            if (rest.len == 0) break;
+            const room = MARKS_MAX - stream.len;
+            const n = @min(room, rest.len);
+            @memcpy(stream.marks[stream.len..][0..n], rest[0..n]);
+            stream.len += @intCast(n);
+            rest = rest[n..];
+            slot.pool_parse(procs, k);
+            // A full buffer with no whole marker: bytes between markers, dropped.
+            if (stream.len == MARKS_MAX) stream.len = 0;
+        }
+    }
+
+    fn pool_parse(slot: *Slot, procs: *Procs, k: usize) void {
+        const stream = &slot.pool_streams[k];
+        for (0..MARKS_PER_READ_MAX) |_| {
+            const buffer = stream.marks[0..stream.len];
+            const at = std.mem.find(u8, buffer, MARK) orelse {
+                const part = mark_start_len(buffer);
+                std.mem.copyForwards(u8, stream.marks[0..], buffer[buffer.len - part ..]);
+                stream.len = @intCast(part);
+                return;
+            };
+            const head = at + MARK.len + 1 + POOL_TOKEN_LEN + 1;
+            const end = if (buffer.len < head)
+                null
+            else
+                std.mem.findScalar(u8, buffer[head..], 0x1e);
+            if (end == null) {
+                std.mem.copyForwards(u8, stream.marks[0..], buffer[at..]);
+                stream.len = @intCast(buffer.len - at);
+                return;
+            }
+            const kind = buffer[at + MARK.len];
+            const token_text = buffer[at + MARK.len + 1 ..][0..POOL_TOKEN_LEN];
+            if (std.mem.eql(u8, token_text, &slot.pool_token) and buffer[head - 1] == ' ')
+                slot.pool_mark(procs, k, kind, buffer[head..][0..end.?]);
+            const next = head + end.? + 1;
+            std.mem.copyForwards(u8, stream.marks[0..], buffer[next..]);
+            stream.len = @intCast(buffer.len - next);
+        }
+    }
+
+    fn pool_mark(slot: *Slot, procs: *Procs, k: usize, kind: u8, value: []const u8) void {
+        switch (kind) {
+            'E' => {
+                slot.pool_streams[k].ended = true;
+                if (k == 0) slot.pool_code = std.fmt.parseInt(u32, value, 10) catch 255;
+            },
+            'P' => if (k == 1) {
+                slot.cwd.clearRetainingCapacity();
+                slot.cwd_over = value.len > CWD_MAX;
+                if (!slot.cwd_over) slot.cwd.appendSlice(procs.gpa, value) catch |err| switch (err) {
+                    error.OutOfMemory => slot.cwd_over = true,
+                };
+            },
+            'B', 'J' => if (k == 1) {
+                slot.pool_job = std.fmt.parseInt(i32, value, 10) catch 0;
+                if (kind == 'J') slot.pool_job_left = true;
+            },
+            else => {},
+        }
+    }
+
     fn fail_start(slot: *Slot, reason: process.Child.StartFailure.Reason) void {
         slot.failed = .{ .failed_start = .{ .reason = reason, .code = 0 } };
     }
 
     fn end_of(slot: *const Slot) End {
         if (slot.failed) |end| return end;
+        if (slot.pool_done()) return .{ .exited = slot.pool_code.? };
         return slot.child.end.?;
     }
 
@@ -1012,7 +1237,10 @@ pub fn deinit(procs: *Procs) void {
         procs.wake();
         thread.join();
     }
-    for (&procs.slots) |*slot| slot.command.deinit(procs.gpa);
+    for (&procs.slots) |*slot| {
+        slot.command.deinit(procs.gpa);
+        slot.pool_script.deinit(procs.gpa);
+    }
     procs.env_memory.deinit();
     procs.* = undefined;
 }
@@ -1101,23 +1329,35 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
         }
         if (jobs >= JOBS_MAX) return error.TooManyJobs;
     }
-    const model = !IS_WINDOWS and request.keep_group and request.streams == .split;
-    const pool = procs.slots[0..if (model) MODEL_POOL_MAX else SLOTS_MAX];
+    const pooled = !IS_WINDOWS and request.streams == .split and !request.job;
+    const model = pooled and request.keep_group;
     var chosen: ?usize = null;
-    // A warm shell has the old environment while a new one waits.
-    for (pool, 0..) |slot, index| {
-        if (slot.plain != plain) continue;
-        if (procs.env_next == null and procs.secrets_seen() and
-            slot.phase == .warm and slot.profile == request.profile)
-        {
-            chosen = index;
-            break;
+    // The pooled shell that came back last. One has the old environment while a new one waits.
+    var order: u64 = 0;
+    if (pooled and procs.env_next == null and procs.secrets_seen()) {
+        for (procs.slots[0..MODEL_POOL_MAX], 0..) |slot, index| {
+            if (slot.plain != plain or !slot.pooled or slot.phase != .warm) continue;
+            if (slot.profile != request.profile) continue;
+            if (chosen == null or slot.idle_order > order) {
+                chosen = index;
+                order = slot.idle_order;
+            }
         }
     }
     const warm = chosen != null;
     if (chosen == null) {
-        for (pool, 0..) |slot, index| {
+        // A full pool: a shell for this command only.
+        for (procs.slots[0..SLOTS_MAX], 0..) |slot, index| {
             if (slot.phase == .free) {
+                chosen = index;
+                break;
+            }
+        }
+    }
+    if (chosen == null) {
+        // No free slot: an idle pooled shell stops for this command (the thread ends it).
+        for (procs.slots[0..MODEL_POOL_MAX], 0..) |slot, index| {
+            if (slot.phase == .warm) {
                 chosen = index;
                 break;
             }
@@ -1152,6 +1392,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.keep_group = request.keep_group and !request.job;
     if (request.job) assert(request.streams == .merged);
     slot.fresh = index >= SLOTS_MAX;
+    slot.pooled = pooled and index < MODEL_POOL_MAX;
     slot.streams = if (slot.fresh) .merged else request.streams;
     slot.plain = plain;
     slot.sandbox_change = if (request.track_sandbox) procs.sandbox_changed(index) else null;
@@ -1308,7 +1549,9 @@ pub fn notice_input(procs: *Procs, id: SlotId) NoticeInput {
 }
 
 pub fn release_ended(procs: *Procs, id: SlotId) void {
-    procs.set_phase(@backingInt(id), .releasing);
+    // A pooled shell is back before the caller's next command, as the caller's own release.
+    const index: usize = @backingInt(id);
+    if (procs.pool_idle(index)) procs.pool_rest(index) else procs.set_phase(index, .releasing);
     procs.wake();
 }
 
@@ -1697,6 +1940,14 @@ fn dispatch(procs: *Procs, ev: Event) void {
             slot.stop = .timeout;
             procs.end_eof_group(slot);
             procs.close_channels(index);
+        } else if (slot.pooled and slot.phase == .running and slot.child_live and
+            slot.child.end == null)
+        {
+            // No markers within the grace: the shell is replaced.
+            if (slot.pool_killed) slot.child.kill() else {
+                slot.stop = .timeout;
+                procs.pool_kill(index);
+            }
         } else if (slot.phase == .running and slot.child_live and slot.child.end == null) {
             slot.stop = .timeout;
             slot.child.cancel(GRACE_NS);
@@ -1799,6 +2050,7 @@ fn service(procs: *Procs) void {
     if (procs.env_next) |next| {
         procs.env = next;
         procs.env_next = null;
+        procs.env_generation +%= 1;
         // The warm shells have the old environment: they go, and refill starts new ones.
         for (&procs.slots) |*slot| {
             if (slot.phase == .warm) slot.phase = .releasing;
@@ -1847,6 +2099,8 @@ fn service(procs: *Procs) void {
             continue;
         }
         if (starts[index]) {
+            // An idle pooled shell that a command took for a shell of its own.
+            if (procs.slots[index].child_live) procs.release(index);
             procs.start_shell(index);
             procs.send_command(index);
         }
@@ -1860,7 +2114,9 @@ fn service(procs: *Procs) void {
         if (cancels[index] != .none) {
             const slot = &procs.slots[index];
             slot.stop = cancels[index];
-            if (!IS_WINDOWS and slot.eof_group != null) {
+            if (slot.pooled and slot.child_live and slot.child.end == null) {
+                if (!slot.pool_killed) procs.pool_kill(index);
+            } else if (!IS_WINDOWS and slot.eof_group != null) {
                 procs.end_eof_group(slot);
                 procs.close_channels(index);
             } else if (slot.child_live and slot.child.end == null) slot.child.cancel(GRACE_NS);
@@ -1904,6 +2160,9 @@ fn refill(procs: *Procs) void {
             procs.slots[index].job = false;
             procs.slots[index].plain = procs.warm_plain;
             procs.slots[index].cancel = .none;
+            procs.slots[index].pooled = true;
+            procs.pool_order += 1;
+            procs.slots[index].idle_order = procs.pool_order;
             break :blk index;
         };
         const index = chosen orelse continue;
@@ -1952,6 +2211,11 @@ fn start_shell(procs: *Procs, index: usize) void {
     slot.draining = false;
     slot.failed = null;
     slot.started_ns = procs.clock.monotonic_ns();
+    slot.pool_keep = false;
+    slot.env_generation = procs.env_generation;
+    procs.mutex.lockUncancelable(procs.io);
+    slot.secret_generation = procs.secret_generation;
+    procs.mutex.unlock(procs.io);
     var arena_state: std.heap.ArenaAllocator = .init(procs.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2034,9 +2298,10 @@ fn start_posix(
         slot.fail_start(.system_resources);
         return;
     };
+    const pooled_argv = [_][]const u8{ procs.bash, "--noprofile", "--norc", "-s" };
     const options: process.Child.Options = .{
         // $0 stays the bash path (bash's own messages start with it); $1 is the root.
-        .argv = &.{
+        .argv = if (slot.pooled) &pooled_argv else &.{
             procs.bash,
             "--noprofile",
             "--norc",
@@ -2047,18 +2312,26 @@ fn start_posix(
         },
         .env = procs.env,
         .cwd = procs.root,
-        .stdio = .{ .in_out = pair[1], .err = err_pipe[1], .fd3 = cwd_pipe[1] },
+        .stdio = .{
+            .in_out = pair[1],
+            .err = err_pipe[1],
+            .fd3 = if (slot.pooled) null else cwd_pipe[1],
+        },
     };
     procs.spawn(index, arena, profile, options);
     fd_module.close(pair[1]);
     fd_module.close(err_pipe[1]);
     fd_module.close(cwd_pipe[1]);
-    const ends = std.EnumArray(Channel, Fd).init(
-        .{ .socket = pair[0], .err = err_pipe[0], .cwd = cwd_pipe[0] },
-    );
+    if (slot.pooled) fd_module.close(cwd_pipe[0]);
+    const ends = std.EnumArray(Channel, Fd).init(.{
+        .socket = pair[0],
+        .err = err_pipe[0],
+        .cwd = if (slot.pooled) -1 else cwd_pipe[0],
+    });
     const started = slot.child_live and slot.child.end == null;
     for (std.enums.values(Channel)) |channel| {
         const fd = ends.get(channel);
+        if (fd < 0) continue;
         if (started and slot.child.end == null) {
             if (fd_module.set_nonblock(fd)) |_| {
                 if (procs.loop.watch_fd(
@@ -2074,6 +2347,9 @@ fn start_posix(
             slot.child.kill();
         }
         fd_module.close(fd);
+    }
+    if (slot.pooled and slot.child_live and slot.child.end == null) {
+        if (!send_all(slot.fds.get(.socket), &.{POOL_START})) slot.child.kill();
     }
 }
 
@@ -2128,7 +2404,9 @@ fn send_command(procs: *Procs, index: usize) void {
             if (slot.failed != null) return;
             const socket = slot.fds.get(.socket);
             if (slot.child_live and slot.child.end == null and socket >= 0) {
-                if (slot.keep_group and procs.records_dir.len != 0 and builtin.os.tag == .macos) {
+                if (slot.keep_group and !slot.pooled and procs.records_dir.len != 0 and
+                    builtin.os.tag == .macos)
+                {
                     const Register = *const @TypeOf(group_records.session);
                     const register: Register = if (slot.fresh)
                         group_records.session
@@ -2145,11 +2423,12 @@ fn send_command(procs: *Procs, index: usize) void {
                     };
                 }
                 slot.started_ns = procs.clock.monotonic_ns();
-                if (send_all(
+                const sent = if (slot.pooled) procs.pool_send(index) else send_all(
                     socket,
                     &.{ @tagName(slot.streams), "\x00", slot.command.items, "\x00" },
-                )) {
-                    slot.child.os.keep_group = slot.keep_group;
+                );
+                if (sent) {
+                    slot.child.os.keep_group = slot.keep_group and !slot.pooled;
                     slot.child.os.keep_session = slot.fresh;
                     break;
                 }
@@ -2200,7 +2479,9 @@ fn read_channel(procs: *Procs, index: usize, channel: Channel) void {
         const n = std.c.read(fd, &buffer, buffer.len);
         if (n > 0) {
             procs.mutex.lockUncancelable(procs.io);
-            slot.keep(procs, channel, buffer[0..@intCast(n)]);
+            if (slot.pooled) {
+                slot.pool_feed(procs, channel, buffer[0..@intCast(n)]);
+            } else slot.keep(procs, channel, buffer[0..@intCast(n)]);
             procs.mutex.unlock(procs.io);
             continue;
         }
@@ -2253,6 +2534,10 @@ fn check_end(procs: *Procs, index: usize) void {
             }
         },
         .running => {
+            if (slot.failed == null and slot.pool_done()) {
+                procs.pool_end(index);
+                return;
+            }
             if (slot.failed == null) {
                 if (!slot.child_live) return;
                 if (slot.child.end == null) return;
@@ -2281,7 +2566,7 @@ fn check_end(procs: *Procs, index: usize) void {
 fn finish(procs: *Procs, index: usize) void {
     const slot = &procs.slots[index];
     procs.cancel_timer(index);
-    procs.close_channels(index);
+    if (!slot.pool_keep) procs.close_channels(index);
     procs.mutex.lockUncancelable(procs.io);
     if (!slot.add_stderr) finish_streams(procs, slot);
     slot.ended_ns = procs.clock.monotonic_ns();
@@ -2336,6 +2621,175 @@ fn release(procs: *Procs, index: usize) void {
     }
     slot.failed = null;
     slot.draining = false;
+    slot.pool_keep = false;
+    slot.pool_reset();
+}
+
+/// The pooled shell's command ended with its markers: its job's group goes to the run, and the
+/// shell stays for the next command unless the command left processes behind.
+fn pool_end(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    procs.cancel_timer(index);
+    procs.mutex.lockUncancelable(procs.io);
+    slot.completion = .committed;
+    if (slot.stop == .none) slot.stop = slot.cancel;
+    procs.mutex.unlock(procs.io);
+    var keep = slot.child_live and slot.child.end == null;
+    if (slot.pool_job_left and slot.pool_job > 1) {
+        keep = false;
+        if (!IS_WINDOWS) {
+            const group: Child.Group = .{ .leader = slot.pool_job };
+            if (slot.keep_group and slot.stop == .none) {
+                slot.group_full = !procs.keep_group(group, null);
+            } else procs.end_recorded(group, null);
+        }
+    } else if (keep and session_others(procs.io, slot.child.os.pid, false)) keep = false;
+    // A process left behind can still write: its pipes go to the run, not the next command.
+    if (!keep) procs.retire_channels(slot);
+    slot.pool_keep = keep;
+    procs.finish(index);
+}
+
+/// Kills every process of the pooled shell's session but the shell, then gives the shell
+/// SHELL_GRACE_NS to write its markers.
+fn pool_kill(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    slot.pool_killed = true;
+    _ = session_others(procs.io, slot.child.os.pid, true);
+    procs.cancel_timer(index);
+    slot.timer = timer_or_null(procs.loop.timer_after(SHELL_GRACE_NS, token(index, PART_TIMER)));
+    if (slot.timer == null) slot.child.kill();
+}
+
+/// Whether the pooled shell of `slots[index]` goes back to the pool after its command.
+fn pool_idle(procs: *Procs, index: usize) bool {
+    const slot = &procs.slots[index];
+    if (!slot.pooled or !slot.pool_keep or !slot.child_live or slot.child.end != null)
+        return false;
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    if (procs.env_next != null or slot.env_generation != procs.env_generation) return false;
+    if (slot.secret_generation != procs.secret_generation or !procs.secrets_seen()) return false;
+    var idle: u32 = 0;
+    for (procs.slots[0..MODEL_POOL_MAX]) |other| {
+        if (other.phase == .warm and other.pooled and other.profile == slot.profile and
+            other.plain == slot.plain) idle += 1;
+    }
+    return idle < POOL_WARM;
+}
+
+/// Puts the pooled shell of `slots[index]` back in the pool, with no output of its command.
+/// The caller owns the ended slot; its timer ended with the command.
+fn pool_rest(procs: *Procs, index: usize) void {
+    const slot = &procs.slots[index];
+    assert(slot.timer == null);
+    slot.output.deinit(procs.gpa, procs.io);
+    slot.err_output.deinit(procs.gpa, procs.io);
+    slot.cwd.clearRetainingCapacity();
+    slot.cwd_over = false;
+    slot.stop = .none;
+    slot.failed = null;
+    slot.group_full = false;
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    slot.recovery_tail.clearRetainingCapacity();
+    slot.recovery_mask.deinit(procs.gpa);
+    slot.recovery_mask = .{};
+    slot.recovery_failed = false;
+    slot.pool_keep = false;
+    slot.pool_reset();
+    procs.pool_order += 1;
+    slot.idle_order = procs.pool_order;
+    slot.phase = .warm;
+}
+
+/// Sends the slot's command to its pooled shell with a new token.
+fn pool_send(procs: *Procs, index: usize) bool {
+    const slot = &procs.slots[index];
+    var raw: [POOL_TOKEN_LEN / 2]u8 = undefined;
+    procs.io.random(&raw);
+    const script = &slot.pool_script;
+    script.clearRetainingCapacity();
+    pool_script(procs.gpa, script, &std.fmt.bytesToHex(raw, .lower), slot.command.items, procs.root) catch
+        return false;
+    procs.mutex.lockUncancelable(procs.io);
+    slot.pool_reset();
+    slot.pool_token = std.fmt.bytesToHex(raw, .lower);
+    slot.pool_sent = true;
+    procs.mutex.unlock(procs.io);
+    return send_all(slot.fds.get(.socket), &.{script.items});
+}
+
+/// The lines a pooled shell gets for one command: the command into a variable through a
+/// here-document, a job that enters `cwd` and evaluates it with no stdin, then the markers.
+fn pool_script(
+    gpa: std.mem.Allocator,
+    script: *std.ArrayList(u8),
+    tok: []const u8,
+    command: []const u8,
+    cwd: []const u8,
+) error{OutOfMemory}!void {
+    const parts = [_][]const u8{
+        "IFS= read -r -d '' __ymir_c <<'__YMIR_", tok,                            "'\n",
+        command,                                  "\n__YMIR_",                    tok,
+        "\n( cd -- ",
+    };
+    for (parts) |part| try script.appendSlice(gpa, part);
+    try script.append(gpa, '\'');
+    for (cwd) |byte| {
+        if (byte == '\'') try script.appendSlice(gpa, "'\\''") else try script.append(gpa, byte);
+    }
+    try script.append(gpa, '\'');
+    const tail = [_][]const u8{
+        " || exit 125; trap 'printf \"\\036YMIRP",        tok,
+        " %s\\036\" \"$PWD\" >&2' EXIT; eval \"$__ymir_c\" ) </dev/null &\n" ++
+            "__ymir_j=$!\nwait $__ymir_j 2>/dev/null\n__ymir_r=$?\nprintf '\\036YMIRE",
+        tok,
+        " %d\\036' $__ymir_r; printf '\\036YMIRB",       tok,
+        " %d\\036' $__ymir_j >&2; if kill -0 -- -$__ymir_j 2>/dev/null; then " ++
+            "printf '\\036YMIRJ",
+        tok,
+        " %d\\036' $__ymir_j >&2; fi; printf '\\036YMIRE", tok,
+        " %d\\036' $__ymir_r >&2\n",
+    };
+    for (tail) |part| try script.appendSlice(gpa, part);
+}
+
+extern "c" fn proc_listallpids(buffer: ?*anyopaque, size: c_int) c_int;
+extern "c" fn getsid(pid: std.c.pid_t) std.c.pid_t;
+
+/// Whether a process of the session `leader` other than the leader lives; with `kill`, each
+/// such process gets SIGKILL.
+fn session_others(io: Io, leader: i32, kill: bool) bool {
+    var found = false;
+    switch (builtin.os.tag) {
+        .macos => {
+            var pids: [SESSION_SCAN_MAX]i32 = undefined;
+            const got = proc_listallpids(&pids, @sizeOf(@TypeOf(pids)));
+            if (got <= 0) return false;
+            for (pids[0..@min(@as(usize, @intCast(got)), pids.len)]) |pid| {
+                if (session_member(pid, leader, kill)) found = true;
+            }
+        },
+        .linux => {
+            var dir = Io.Dir.cwd().openDir(io, "/proc", .{ .iterate = true }) catch return false;
+            defer dir.close(io);
+            var entries = dir.iterate();
+            for (0..SESSION_SCAN_MAX) |_| {
+                const item = (entries.next(io) catch break) orelse break;
+                const pid = std.fmt.parseInt(i32, item.name, 10) catch continue;
+                if (session_member(pid, leader, kill)) found = true;
+            }
+        },
+        else => {},
+    }
+    return found;
+}
+
+fn session_member(pid: i32, leader: i32, kill: bool) bool {
+    if (pid <= 1 or pid == leader or getsid(pid) != leader) return false;
+    if (kill) _ = std.c.kill(pid, .KILL);
+    return true;
 }
 
 fn send_all(socket: Fd, parts: []const []const u8) bool {
