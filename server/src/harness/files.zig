@@ -4202,6 +4202,26 @@ test "harness edit: the edit tool takes near at the top and in each edits item" 
         "when it overlaps no earlier item."));
 }
 
+test "harness files: grep falls back to the walk when the selected rg cannot start" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("Case Space/Keep.txt", "one\ntwo\nhit\n");
+    try fixture.put("Case Space/skip.py", "hit\n");
+    try fixture.put("Outside.txt", "hit\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .rg = "absent-rg", .path_env = fixture.context.root });
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const result = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"hit","path":"Case Space","glob":"*.txt","expand":"none"}
+    ), false, search);
+    try testing.expect(!result.failed);
+    try testing.expectEqualStrings("Case Space/Keep.txt:3:hit\n", result.text);
+    try testing.expectEqualStrings("{\"search\":\"odin\",\"wanted\":\"rg\"}", result.details_json);
+}
+
 test "harness files: rg supplies the matched lines and its errors" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
