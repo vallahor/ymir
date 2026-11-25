@@ -6581,6 +6581,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         }
     }
     if (git_flag(ev, t, "audit")) return git_audit_command(c, t, g, scope.items);
+    try git_option_refs(c, t);
     const files = git_flag(ev, t, "files");
     if ((files or symbols) and scope.items.len == 0) try scope.appendSlice(arena, " --");
     const log = try git_log_limit(c, t, files);
@@ -6588,6 +6589,9 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     const hunks = git_flag(ev, t, "hunks") or filtered;
     const show = get(ev, t, "show");
     if (show.kind == .string) {
+        if (std.mem.cutScalar(u8, value.as_str(&ev.o, show), ':')) |parts| {
+            try git_option_ref(c, parts[0]);
+        }
         if (symbols) return git_show_symbols_command(c, g, value.as_str(&ev.o, show));
         const from = try git_count(c, t, "from", 1);
         if (c.helper == .git_data) {
@@ -6690,6 +6694,26 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
     }
     if (hunks) try command.print(arena, " && {s} | head -n 2000", .{patch_of});
     return command.items;
+}
+
+/// Refuses a ref that git would read as an option, before any git runs: base, rev and both
+/// ends of a range, in this order (an empty range end is HEAD).
+fn git_option_refs(c: Call, t: TableId) LuaFailure!void {
+    const ev = c.ev;
+    for ([_][]const u8{ "base", "rev" }) |field| {
+        const v = get(ev, t, field);
+        if (v.kind == .string) try git_option_ref(c, value.as_str(&ev.o, v));
+    }
+    const range = get(ev, t, "range");
+    if (range.kind != .string) return;
+    const text = value.as_str(&ev.o, range);
+    const from, const rest = std.mem.cut(u8, text, "..") orelse return;
+    try git_option_ref(c, from);
+    try git_option_ref(c, if (std.mem.startsWith(u8, rest, ".")) rest[1..] else rest);
+}
+
+fn git_option_ref(c: Call, ref: []const u8) LuaFailure!void {
+    if (std.mem.startsWith(u8, ref, "-")) return c.failf("bad ref {f}", .{std.json.fmt(ref, .{})});
 }
 
 fn git_directory_check(ev: *Eval, dir: Value, g: []const u8) Allocator.Error![]const u8 {

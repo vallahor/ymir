@@ -3589,6 +3589,51 @@ test "codemode helpers: a Git range needs a separator" {
     });
 }
 
+test "codemode helpers: a Git ref that looks like an option is refused before git runs" {
+    try expect_cases(&.{
+        .{
+            .source = "return select(2, pcall(git, {rev='--output=x'}))",
+            .text = "bad ref \"--output=x\"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {base='-o'}))",
+            .text = "bad ref \"-o\"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {range='--output=x..HEAD'}))",
+            .text = "bad ref \"--output=x\"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {range='HEAD...--output=x'}))",
+            .text = "bad ref \"--output=x\"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {show='--output=x:y'}))",
+            .text = "bad ref \"--output=x\"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {show='--output=x:y', symbols=true}))",
+            .text = "bad ref \"--output=x\"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {show='--output=x'}))",
+            .text = "bad ref \"--output=x\"",
+            .calls = "",
+        },
+        .{
+            .source = "return select(2, pcall(git, {rev='-x\\n--output=y'}))",
+            .text = "bad ref \"-x\\n--output=y\"",
+            .calls = "",
+        },
+    });
+}
+
 test "codemode helpers: a Git query adds no shell trace, but direct bash does" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
