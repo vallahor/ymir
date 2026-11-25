@@ -213,6 +213,15 @@ pub fn start(
     if (Os.start(self, options)) |failure| self.end = .{ .failed_start = failure };
 }
 
+/// A POSIX shell with caller-owned streams can move its group to the run at exit.
+pub const Group = if (IS_WINDOWS) void else Os.Group;
+
+pub fn take_group(self: *Child) ?Group {
+    if (IS_WINDOWS) return null;
+    assert(!self.stdout.open and !self.stderr.open);
+    return Os.take_group(self);
+}
+
 pub fn owns(self: *const Child, token: Token) bool {
     return token >= self.token_base and token < self.token_base + TOKEN_SPAN;
 }

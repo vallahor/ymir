@@ -1021,6 +1021,7 @@ const Observed = struct {
     fn ended(
         context: *anyopaque,
         number: u32,
+        _: []const u8,
         text: []const u8,
         details_json: []const u8,
         failed: bool,
@@ -1818,7 +1819,14 @@ const Ended = struct {
 
     fn started(_: *anyopaque, _: u32, _: []const u8, _: []const u8) void {}
 
-    fn end(context: *anyopaque, _: u32, text: []const u8, _: []const u8, _: bool) void {
+    fn end(
+        context: *anyopaque,
+        _: u32,
+        _: []const u8,
+        text: []const u8,
+        _: []const u8,
+        _: bool,
+    ) void {
         const ended: *Ended = @ptrCast(@alignCast(context));
         const copy = testing.allocator.dupe(u8, text) catch return;
         ended.texts.append(testing.allocator, copy) catch testing.allocator.free(copy);

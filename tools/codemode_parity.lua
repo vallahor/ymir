@@ -10,7 +10,8 @@
 --
 -- Each case runs once per binary in the same fresh folder under a short /tmp root: a git repository with the golden
 -- tree in one commit, a private HOME, TMPDIR and state folder, and a host started with a clean environment (`env -i`),
--- so nothing of the user's ~/.ymir is read or written. The model is a fake provider on 127.0.0.1 (FILE, default
+-- so nothing of the user's ~/.ymir is read or written. The processes an arm leaves end
+-- before the next arm starts. The model is a fake provider on 127.0.0.1 (FILE, default
 -- `fake_provider` next to REF): a rule makes its first answer one codemode call with the case's code, and its log
 -- keeps each request body. The client connects to the host's socket, creates a session on the repository and starts
 -- one turn. The provider text of the call is the tool message of the request after the call; is_error is the state
@@ -634,6 +635,72 @@ local function mark(i)
   return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
 end
 
+-- Reject overflow at the producer. pipefail alone cannot distinguish pgrep's no-match
+-- status from an output limit, so check the two pipeline statuses separately.
+local ROWS_MAX, BYTES_MAX = 64, 65536
+local bounded_lookup = [[
+export LC_ALL=C
+rows=$1 bytes=$2; shift 2
+if [ "$1" = ps ]; then
+  # Include the shell so that a target that just exited is not a ps failure.
+  set -- /bin/ps -ww -p "$2,$$" -o pid=,pgid=,command=
+fi
+"$@" | /usr/bin/awk -v rows="$rows" -v bytes="$bytes" -v shell="$$" '
+  { n += length($0) + 1; if (NR > rows || n > bytes) exit 2; if ($1 != shell) print }'
+status=("${PIPESTATUS[@]}")
+[ "${status[1]}" -eq 0 ] || exit 2
+if [ "$1" = /usr/bin/pgrep ] && [ "${status[0]}" -eq 1 ]; then exit 0; fi
+exit "${status[0]}"
+]]
+local function lookup(...)
+  local r = proc.run({ "/bin/bash", "-c", bounded_lookup, "lookup",
+    tostring(ROWS_MAX), tostring(BYTES_MAX), ... }, { timeout = 5 })
+  if not r.ok or r.truncated or r.stderr ~= "" then return nil, "arm process lookup failed" end
+  return r.stdout
+end
+
+local function procs_in(dir)
+  -- The dot is the only ERE metacharacter in the guarded arm path. The resulting
+  -- pattern cannot match the lookup shell's argv. pgrep excludes its own pid.
+  local pattern = (dir .. "/"):gsub("%.", "[.]")
+  return lookup("/usr/bin/pgrep", "-f", pattern)
+end
+
+-- A worker can outlive its host and write into the next arm's repository.
+local KILL_WAIT_S = 5
+local function end_leftovers(dir)
+  local pids, why = procs_in(dir)
+  if not pids then return nil, why end
+  if pids == "" then return true end
+  for pid in pids:gmatch("[^\n]+") do
+    if not pid:match("^%d+$") or tonumber(pid) <= 1 then return nil, "invalid arm pid" end
+    local row, err = lookup("ps", pid)
+    if not row then return nil, err end
+    if row ~= "" then
+      local id, group, cmd = row:match("^%s*(%d+)%s+(%d+)%s+([^\n]*)\n$")
+      if id ~= pid then return nil, "invalid arm process row" end
+      if cmd:find(dir .. "/", 1, true) then
+        local target = pid
+        if id == group then
+          -- Do not signal an unverified member of a shared group.
+          local members, reason = lookup("/usr/bin/pgrep", "-g", group, ".*")
+          if not members then return nil, reason end
+          if members == pid .. "\n" then target = "-" .. group end
+        end
+        proc.run({ "/bin/kill", "-KILL", "--", target }, { timeout = 5 })
+      end
+    end
+  end
+  local deadline = time.now() + KILL_WAIT_S
+  repeat
+    pids, why = procs_in(dir)
+    if not pids then return nil, why end
+    if pids == "" then return true end
+    time.sleep(0.05)
+  until time.now() >= deadline
+  return nil, "processes of the arm still run"
+end
+
 -- One case on one binary in `dir`: { text, is_error } or nil and why it did not run.
 local function run_arm(bin, case, dir)
   local home, state, repo, tmp = path.join(dir, "h"), path.join(dir, "s"), path.join(dir, "r"), path.join(dir, "t")
@@ -886,6 +953,12 @@ local function run_arm(bin, case, dir)
     return { text = text, is_error = is_error, failed = failed }
   end)
   stop()
+  local ended, left = end_leftovers(dir)
+  if not ended then return nil, left end
+  if case.name == "start_worktree" or case.name == "plan_fan_out" then
+    print(("cleanup  %s %s: no arm processes remain"):format(
+      case.name, bin == ref and "ref" or "zig"))
+  end
   if not ok then return nil, tostring(result) end
   return result, why
 end

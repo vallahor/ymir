@@ -727,6 +727,7 @@ pub fn run(
             session_id,
         ),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
+        .records_dir = init.environ_map.get(Procs.group_records.ENV) orelse "",
         .secrets = &secrets.known,
         .worker_output = worker_run != null,
         .guard = sandbox_guard,
@@ -3251,6 +3252,7 @@ fn env_of(
         // The runner's own owner is not the shell's: a ymir process in the shell must not
         // take the host for its owner. The test harness marker stays (lifeline, safe_root).
         if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
+        if (std.mem.eql(u8, entry.key_ptr.*, Procs.group_records.ENV)) continue;
         try list.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
     return list.items;
@@ -3288,6 +3290,7 @@ const SessionTools = struct {
         stack: *const settings_layers.Stack,
         spill_dir: []const u8,
         spill_run: u64,
+        records_dir: []const u8 = "",
         /// The secret values masked in each spill file; null: the shapes only.
         secrets: ?*secret_mask.Known = null,
         worker_output: bool = false,
@@ -3422,6 +3425,7 @@ const SessionTools = struct {
             .env = inputs.env,
             .spill_dir = inputs.spill_dir,
             .spill_run = inputs.spill_run,
+            .records_dir = inputs.records_dir,
             .secrets = inputs.secrets,
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,
@@ -9713,7 +9717,7 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
     );
     try testing.expectEqualStrings(direct.output, child.output);
     try testing.expectEqualStrings("", direct.details);
-    try testing.expectEqualStrings("", child.details);
+    try testing.expectEqualStrings("{}", child.details);
     for ([_]PolicyScriptRun{ direct, nested }) |result| {
         try testing.expectEqual(@as(usize, 1), result.audit.len);
         try testing.expect(std.mem.endsWith(u8, result.audit[0], "|bash|deny|mode"));
@@ -9770,7 +9774,7 @@ test "inline_code_dispatch: each refusal category is an error with the gate's te
         const child = nested.nested_ends[0];
         try testing.expect(child.is_error);
         try testing.expectEqualStrings(direct.output, child.output);
-        try testing.expectEqualStrings("", child.details);
+        try testing.expectEqualStrings("{}", child.details);
     }
     // Ordinary output passes through: the tool end holds it.
     const ordinary = try run_policy_call(arena, base, "{}", .{

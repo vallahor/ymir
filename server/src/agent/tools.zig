@@ -49,6 +49,7 @@ pub const Call = struct {
     steered: ?*const std.atomic.Value(bool) = null,
     /// Sees each call a script runs inside this call; null: nobody.
     observer: ?Observer = null,
+    status: ?@import("../harness/status.zig").Observer = null,
     /// Checkpoint and rewind for a model's codemode call. Streaming may list these tools;
     /// the callback may only run after the outer call is admitted.
     rewind: ?seam.RewindTools = null,

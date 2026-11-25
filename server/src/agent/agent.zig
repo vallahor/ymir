@@ -380,6 +380,7 @@ const Kind = enum {
     delta,
     message_end,
     tool_start,
+    tool_status,
     tool_end,
     approval,
     failure,
@@ -459,6 +460,7 @@ const Item = struct {
                 .parent = item.d,
                 .pending = item.flag,
             } },
+            .tool_status => .{ .tool_status = .{ .call_id = item.a, .text = item.b } },
             .tool_end => .{ .tool_end = .{
                 .call_id = item.a,
                 .output = item.b,
@@ -3247,6 +3249,34 @@ const SCRIPT_CALL_ID_MAX = 256;
 
 /// Shows each call a script runs as its own tool item under the call that runs the script,
 /// while the script runs. Lives on the stack of one tool run.
+const SCRIPT_END_BYTES_MAX = 64 * 1024;
+const OMITTED_DETAILS = "{\"nestedCalls\":{\"calls\":[],\"complete\":false,\"omitted\":1}}";
+
+/// Count a quoted field in the nested execution frame, not in the client's tool item.
+fn quoted_bytes(bytes: []const u8) usize {
+    var size: usize = 2;
+    var i: usize = 0;
+    while (i < bytes.len and size <= SCRIPT_END_BYTES_MAX) {
+        const byte = bytes[i];
+        i += 1;
+        switch (byte) {
+            '"', '\\', '\n', '\r', '\t' => size += 2,
+            0...8, 11, 12, 14...31 => size += 6,
+            32...33, 35...91, 93...127 => size += 1,
+            else => {
+                const len = std.unicode.utf8ByteSequenceLength(byte) catch 0;
+                if (len > 1 and len <= bytes.len - (i - 1) and
+                    std.unicode.utf8ValidateSlice(bytes[i - 1 ..][0..len]))
+                {
+                    i += len - 1;
+                    size += len;
+                } else size += 3; // One replacement rune for an invalid byte.
+            },
+        }
+    }
+    return size;
+}
+
 const ScriptCalls = struct {
     native: *Native,
     /// The id of the call that runs the script.
@@ -3267,7 +3297,29 @@ const ScriptCalls = struct {
     }
 
     fn observer(calls: *ScriptCalls) tools_module.Observer {
-        return .{ .context = calls, .started = started, .ended = ended };
+        return .{ .context = calls, .started = started, .ended = ended, .status = child_status };
+    }
+
+    fn child_status(
+        context: *anyopaque,
+        arena: Allocator,
+        number: u32,
+    ) ?tools_module.Observer.Status {
+        const calls: *ScriptCalls = @ptrCast(@alignCast(context));
+        // The catalog job can run on another thread. Bind its id before start, in memory
+        // owned until after wait; the job must not retain the stack observer or its buffer.
+        const parts = .{ calls.parent, number };
+        if (std.fmt.count("{s}/{d}", parts) > SCRIPT_CALL_ID_MAX) return null;
+        const id = arena.print("{s}/{d}", parts) catch |err| {
+            calls.drop(number, err);
+            return null;
+        };
+        const status = arena.create(ToolStatus) catch |err| {
+            calls.drop(number, err);
+            return null;
+        };
+        status.* = .{ .native = calls.native, .call_id = id };
+        return .{ .context = status, .publish = ToolStatus.publish };
     }
 
     fn started(context: *anyopaque, number: u32, name: []const u8, args_json: []const u8) void {
@@ -3290,6 +3342,7 @@ const ScriptCalls = struct {
     fn ended(
         context: *anyopaque,
         number: u32,
+        name: []const u8,
         text: []const u8,
         details_json: []const u8,
         failed: bool,
@@ -3319,6 +3372,21 @@ const ScriptCalls = struct {
                 native.config.secrets,
             ) catch |err| return calls.drop(number, err)).text;
         }
+        // Keep details atomic. An end that still cannot fit leaves the child open.
+        const frame_head = "{\"type\":\"tool_execution_end\",\"toolCallId\":" ++
+            ",\"toolName\":" ++ ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" ++
+            "}],\"details\":";
+        const suffix = "},\"isError\":" ++ "}";
+        const status = if (failed) "true" else "false";
+        const parent_key = ",\"parentToolCallId\":";
+        const parent_size = if (calls.parent.len == 0) 0 else parent_key.len +
+            quoted_bytes(calls.parent);
+        const fixed = frame_head.len + quoted_bytes(id) + quoted_bytes(name) +
+            quoted_bytes(masked_text.text) + suffix.len + status.len + parent_size;
+        const room = SCRIPT_END_BYTES_MAX -| fixed;
+        if (masked_details.len == 0) masked_details = "{}";
+        if (masked_details.len > room) masked_details = OMITTED_DETAILS;
+        if (masked_details.len > room) return;
         var item = Item.copy(
             native.gpa,
             .tool_end,
@@ -3330,6 +3398,25 @@ const ScriptCalls = struct {
     }
 };
 
+const ToolStatus = struct {
+    native: *Native,
+    call_id: []const u8,
+
+    fn publish(context: *anyopaque, text: []const u8) void {
+        const status: *ToolStatus = @ptrCast(@alignCast(context));
+        status.enqueue(text) catch |err| std.log.warn("tool status not shown: {t}", .{err});
+    }
+
+    fn enqueue(status: *ToolStatus, text: []const u8) !void {
+        const native = status.native;
+        var scratch: std.heap.ArenaAllocator = .init(native.gpa);
+        defer scratch.deinit();
+        const masked = try secret_mask.replace(scratch.allocator(), text, native.config.secrets);
+        try native.push(try Item.copy(native.gpa, .tool_status, &.{ status.call_id, masked.text }));
+        native.wake.call();
+    }
+};
+
 /// Runs one call: checkpoint and rewind here, any other name with the tools.
 fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_module.Result {
     if (rewind_module.name_of(call.name)) |name| {
@@ -3337,6 +3424,8 @@ fn run_tool(native: *Native, arena: Allocator, call: tools_module.Call) tools_mo
         return .{ .text = result.text, .is_error = result.is_error };
     }
     var nested = call;
+    var status: ToolStatus = .{ .native = native, .call_id = call.id };
+    nested.status = .{ .context = &status, .publish = ToolStatus.publish };
     if (std.mem.eql(u8, call.name, CODEMODE_NAME)) nested.rewind = native.rewind_tools();
     return native.tools.run(arena, nested, &native.stop);
 }
@@ -3571,6 +3660,10 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
+        native.gate.sandbox_refused(
+            .{ .id = call.id, .name = call.name, .args = call.args_json },
+            slot.result.text,
+        );
         try native.read_image(slot);
     }
 }

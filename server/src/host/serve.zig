@@ -204,10 +204,12 @@ pub fn run(
     var env: std.ArrayList([]const u8) = .empty;
     var iterator = init.environ_map.iterator();
     while (iterator.next()) |entry| {
-        if (env.items.len >= ENV_MAX - 1) break;
+        if (env.items.len >= ENV_MAX - 2) break;
         if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
+        if (std.mem.eql(u8, entry.key_ptr.*, host.records.groups.ENV)) continue;
         try env.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
+    try env.append(arena, try arena.print("{s}={s}", .{ host.records.groups.ENV, records_dir }));
     if (lifeline.self(io)) |me| {
         var ident_buffer: [lifeline.IDENT_BYTES_MAX]u8 = undefined;
         try env.append(arena, try arena.print(

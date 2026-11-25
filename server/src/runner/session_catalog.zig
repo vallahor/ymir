@@ -3023,11 +3023,33 @@ test "session catalog: a refused tools.bash shows the sandbox hint in codemode" 
     var view: HarnessView = try .init(gpa, harness.tool_catalog());
     defer view.deinit(gpa);
     const stop: std.atomic.Value(bool) = .init(false);
+    // The gate sees the ended call with the hint: the audit row of a script's call.
+    const Seen = struct {
+        refused: u32 = 0,
+        fn check(
+            _: *anyopaque,
+            _: Allocator,
+            _: []const u8,
+            _: []const u8,
+        ) Allocator.Error![]const u8 {
+            return "";
+        }
+        fn ended(context: *anyopaque, name: []const u8, _: []const u8, text: []const u8) void {
+            const seen: *@This() = @ptrCast(@alignCast(context));
+            if (std.mem.eql(u8, name, "bash") and std.mem.find(u8, text, guard_module.HINT) != null)
+                seen.refused += 1;
+        }
+    };
+    var seen: Seen = .{};
     const code = "local ok, e = pcall(tools.bash, {command=\"touch ../out.txt\"}) text(e)";
-    const ran = try codemode_module.run(gpa, arena, view.catalog(), code, .{ .stop = &stop });
+    const ran = try codemode_module.run(gpa, arena, view.catalog(), code, .{
+        .stop = &stop,
+        .gate = .{ .context = &seen, .check = Seen.check, .ended = Seen.ended },
+    });
     try testing.expect(std.mem.find(u8, ran.text, guard_module.HINT) != null);
     try testing.expect(std.mem.find(u8, ran.text, "out.txt: it is outside the writable trees (") !=
         null);
+    try testing.expectEqual(1, seen.refused);
 }
 
 test "session catalog: every native tool is a fields tool; another tool is not" {

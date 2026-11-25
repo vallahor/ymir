@@ -30,6 +30,14 @@ const Fixture = struct {
     no_stop: std.atomic.Value(bool) = .init(false),
 
     fn init(fixture: *Fixture) !void {
+        return fixture.init_shell("/bin/bash");
+    }
+
+    fn init_shell(fixture: *Fixture, bash_path: []const u8) !void {
+        return fixture.init_profiles(bash_path, &.{null});
+    }
+
+    fn init_profiles(fixture: *Fixture, bash_path: []const u8, profiles: []const ?Profile) !void {
         const io = testing.io;
         fixture.system = .init(io);
         fixture.no_stop = .init(false);
@@ -55,12 +63,15 @@ const Fixture = struct {
             .gpa = testing.allocator,
             .io = io,
             .clock = fixture.system.clock(),
-            .guard = .{ .kind = .passthrough, .available = false },
-            .profiles = &.{null},
+            .guard = if (profiles.len > 1)
+                @import("../sandbox/guard.zig").detect(arena, io, .seatbelt)
+            else
+                .{ .kind = .passthrough, .available = false },
+            .profiles = profiles,
             .root = fixture.root,
             .env = env,
             .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
-            .bash = "/bin/bash",
+            .bash = bash_path,
         });
     }
 
@@ -107,6 +118,69 @@ const Fixture = struct {
 
 fn skip_windows() !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
+}
+
+test "harness bash tool status: private directories, file and late writer" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const format = if (builtin.os.tag == .macos) "stat -f %Lp" else "stat -c %a";
+    const script = try arena.print(
+        "s=$YMIR_TOOL_STATUS; d=${{s%/*}}; {s} \"${{d%/*}}\" \"$d\" \"$s\"; " ++
+            "touch \"$s.leftover\"; printf '%s' \"$s\"",
+        .{format},
+    );
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .command = script }, .{});
+    const checked = fixture.bash(args);
+    try testing.expect(!checked.failed);
+    const modes = "700\n700\n600\n";
+    try testing.expect(std.mem.startsWith(u8, checked.text, modes));
+    const path = checked.text[modes.len..];
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(path), "status-"));
+    const dir = std.fs.path.dirname(path).?;
+    try testing.expect(std.mem.startsWith(u8, std.fs.path.basename(dir), "call-"));
+    const owner = std.fs.path.basename(std.fs.path.dirname(dir).?);
+    const prefix = try arena.print("ymir-tool-status-{d}-", .{std.c.getpid()});
+    try testing.expect(std.mem.startsWith(u8, owner, prefix));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, dir, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, path, .{}));
+    const sibling = try arena.print("{s}.leftover", .{path});
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(testing.io, sibling, .{}));
+}
+
+test "harness bash tool status: a writer that outlives its call cannot restore the file" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const io = testing.io;
+    // The writer stays in the command's group. It waits until the receiver has the finished result.
+    const command = "(for ((i=0;i<500;i++)); do test -f go && break; sleep .01; done; " ++
+        "if ((i == 500)); then echo timeout >done; exit 2; fi; " ++
+        "printf late >\"$YMIR_TOOL_STATUS\"; echo $? >done) >/dev/null 2>&1 & " ++
+        "printf '%s' \"$YMIR_TOOL_STATUS\"";
+    const args = try std.json.Stringify.valueAlloc(fixture.arena_state.allocator(), .{
+        .command = command,
+    }, .{});
+    const result = fixture.bash(args);
+    try testing.expect(!result.failed);
+    try testing.expect(std.fs.path.isAbsolute(result.text));
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "root/go", .data = "" });
+    var buffer: [16]u8 = undefined;
+    for (0..500) |_| {
+        if (fixture.tmp.dir.readFile(io, "root/done", &buffer)) |data| {
+            if (data.len > 0) {
+                try testing.expectEqualStrings("1\n", data);
+                break;
+            }
+        } else |err| if (err != error.FileNotFound) return err;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    } else return error.TestUnexpectedResult;
+    const dir = std.fs.path.dirname(result.text).?;
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dir, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, result.text, .{}));
 }
 
 test "harness bash: output, exit, time limit and structured details" {
@@ -397,6 +471,16 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
     const whole = try Io.Dir.cwd().readFileAlloc(io, spill_path, arena, .limited(1 << 20));
     try testing.expectEqual(60_014, whole.len);
     try testing.expect(std.mem.endsWith(u8, whole, "line 6000\n[stderr]\nwarn\n"));
+    // Past HEAD_MAX the marker counts the clean text, not the raw bytes: each \r is dropped.
+    const carriage = fixture.bash_as(
+        \\{"command":"seq -f 'line %04g' 6000 | awk '{printf \"%s\\r\\n\", $0}'"}
+    , .script);
+    const carriage_at = std.mem.find(u8, carriage.text, marker).?;
+    try testing.expect(std.mem.startsWith(
+        u8,
+        carriage.text[carriage_at + marker.len ..],
+        "20,000 of 60,000 bytes, lines 1–2000 of 6000; whole output: ",
+    ));
     // Under HEAD_MAX with too many lines and a failure: the trailer, then the marker last;
     // the spill file is written here.
     const failed = fixture.bash_as(
@@ -416,6 +500,381 @@ test "harness bash: a script's call past the cap keeps its head and ends with th
         \\{"command":"printf 'a\\nb\\n'"}
     , .script);
     try testing.expectEqualStrings("a\nb\n", small.text);
+}
+
+test "harness bash: a change notice reaches the raw spill and the binary count" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |binary| {
+        var fixture: Fixture = undefined;
+        try fixture.init_profiles("/bin/bash", &.{ null, .{} });
+        defer fixture.deinit();
+        const shells = fixture.harness.shells().?;
+        if (!shells.guard.available) return error.SkipZigTest;
+        const arena = fixture.arena_state.allocator();
+        const id = try shells.submit(.{ .command = ":", .profile = 1, .track_sandbox = true });
+        try testing.expect(shells.wait(id, &fixture.no_stop, std.time.ns_per_s * 5, false));
+        try testing.expect((try shells.take(id, arena)).end.success());
+        const result = fixture.bash(if (binary)
+            \\{"command":"head -c 52000 /dev/zero >&2"}
+        else
+            \\{"command":"printf '%051190d' 0 >&2"}
+        );
+        const obj = (try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            result.details_json,
+            .{},
+        )).object;
+        const file = obj.get("spill") orelse return error.TestUnexpectedResult;
+        const raw = try Io.Dir.cwd().readFileAlloc(testing.io, file.string, arena, .limited(53000));
+        const notice = "ymir: the OS sandbox changed: off for new commands.\n";
+        const n: usize = if (binary) 52000 else 51190;
+        try testing.expectEqual(9 + n + notice.len, raw.len);
+        try testing.expect(std.mem.startsWith(u8, raw, "[stderr]\n"));
+        try testing.expectEqualStrings(notice, raw[9 + n ..]);
+        const count: i64 = @intCast(n + notice.len);
+        try testing.expectEqual(count, obj.get("stderr_bytes").?.integer);
+        if (binary) {
+            const note = try arena.print("[binary output: 52,052 bytes; whole output: {s}]", .{
+                file.string,
+            });
+            try testing.expect(std.mem.find(u8, result.text, note) != null);
+        }
+    }
+}
+
+test "harness bash: direct paths shrink before the output cut" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const result = fixture.bash_as(
+        \\{"command":"for ((i=0;i<1600;i++)); do printf '%s/x\\n' \"$PWD\"; done"}
+    , .direct);
+    try testing.expect(!result.failed);
+    const end = std.mem.find(u8, result.text, "[exit 0 · ") orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqual(3200, end);
+    for (0..1600) |i| try testing.expectEqualStrings("x\n", result.text[i * 2 ..][0..2]);
+    const obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        fixture.arena_state.allocator(),
+        result.details_json,
+        .{},
+    )).object;
+    const raw: i64 = @intCast(1600 * (fixture.root.len + 3));
+    try testing.expectEqual(raw, obj.get("stdout_bytes").?.integer);
+    try testing.expect(obj.get("spill") == null);
+}
+
+test "harness bash: a failed spill save keeps the clean counts and names no file" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // The capture cannot create a log under a regular file.
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "spill", .data = "blocked" });
+    const result = fixture.bash(
+        \\{"command":"awk 'BEGIN {for (i=0;i<16000;i++) printf \"ab\\r\\n\"}'"}
+    );
+    try testing.expect(!result.failed);
+    const marker = "[ymir: output cut here; this text is incomplete: " ++
+        "6,000 of 48,000 bytes, lines 1–2000 of 16000; the whole output was not saved]\n";
+    try testing.expectEqual(6000 + marker.len, result.text.len);
+    for (0..2000) |i| try testing.expectEqualStrings("ab\n", result.text[i * 3 ..][0..3]);
+    try testing.expectEqualStrings(marker, result.text[6000..]);
+}
+
+test "harness bash: a short stderr spill keeps the same clean cut" {
+    try skip_windows();
+    for ([_]bool{ false, true }) |short| {
+        var fixture: Fixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const arena = fixture.arena_state.allocator();
+        const command = "awk 'BEGIN {for(i=0;i<15997;i++) printf \"ab\\r\\n\"}' >&2";
+        // Replace the source of the final stderr copy with a real one-byte file.
+        const source = if (short) command ++
+            "; for i in {1..200}; do set -- ../spill/bash-*.log; " ++
+            "test -s \"$1\" && break; sleep .01; done; " ++
+            "mv \"$1\" \"$1.old\" && printf x >\"$1\"" else command;
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = source }, .{});
+        const result = fixture.bash(args);
+        try testing.expect(!result.failed);
+        const obj = (try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            result.details_json,
+            .{},
+        )).object;
+        const path = obj.get("spill");
+        try testing.expectEqual(!short, path != null);
+        const location = if (path) |value| blk: {
+            const raw = try Io.Dir.cwd().readFileAlloc(
+                testing.io,
+                value.string,
+                arena,
+                .limited(65536),
+            );
+            try testing.expectEqual(9 + 15997 * 4, raw.len);
+            break :blk try arena.print(
+                "whole output: {s}; read that file, not this text",
+                .{value.string},
+            );
+        } else "the whole output was not saved";
+        const prefix = "[stderr]\n";
+        try testing.expectEqualStrings(prefix, result.text[0..prefix.len]);
+        for (0..1999) |i| try testing.expectEqualStrings("ab\n", result.text[9 + 3 * i ..][0..3]);
+        const marker = try arena.print("[ymir: output cut here; this text is incomplete: " ++
+            "6,006 of 48,000 bytes, lines 1–2000 of 15998; {s}]\n", .{location});
+        try testing.expectEqualStrings(marker, result.text[6006..]);
+    }
+}
+
+test "harness bash: the 65th live group reports why its service ended" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const args = "{\"command\":\"sleep 300 & echo $!\"}";
+    for (0..64) |_| {
+        const kept = fixture.bash(args);
+        try testing.expect(!kept.failed);
+        const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, kept.text, "\n"), 10);
+        try testing.expectEqual(0, std.c.kill(pid, @fromBackingInt(0)));
+    }
+    for ([_]bash_module.Presentation{ .script, .direct }) |mode| {
+        const full = fixture.bash_as(args, mode);
+        try testing.expect(full.failed);
+        try testing.expectEqualStrings("bash ended the new background processes: " ++
+            "this run already keeps 64 live process groups", full.text);
+    }
+}
+
+test "harness bash: a full shell pool runs a fresh command until EOF" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const shells = fixture.harness.shells().?;
+    const arena = fixture.arena_state.allocator();
+    // Each request owns its slot until take, even if its command ends early.
+    const Procs = @import("procs.zig");
+    const status_args = "{\"command\":\"printf %s \\\"$YMIR_TOOL_STATUS\\\"\"}";
+    const warm_path = fixture.bash(status_args).text;
+    try testing.expect(std.fs.path.isAbsolute(warm_path));
+    var held: [Procs.SLOTS_MAX]Procs.SlotId = undefined;
+    var count: usize = 0;
+    defer {
+        for (held[0..count]) |id| shells.cancel(id, .kill);
+        for (held[0..count]) |id| {
+            if (shells.wait(id, &fixture.no_stop, null, false)) _ = shells.take(id, arena) catch {};
+        }
+    }
+    for (&held) |*id| {
+        // A spare can still be starting. Wait until its slot accepts a command.
+        for (0..200) |_| {
+            id.* = shells.submit(.{ .command = "sleep 20" }) catch |err| switch (err) {
+                error.Busy => {
+                    try testing.io.sleep(.fromMilliseconds(10), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            break;
+        } else return error.Busy;
+        count += 1;
+    }
+    const result = fixture.bash(
+        \\{"command":"printf one; printf two >&2; (sleep .4; printf three) &"}
+    );
+    try testing.expectEqualStrings("onetwothree", result.text);
+    const obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        result.details_json,
+        .{},
+    )).object;
+    try testing.expect(!obj.get("warm").?.bool);
+    try testing.expectEqual(11, obj.get("stdout_bytes").?.integer);
+    try testing.expectEqual(0, obj.get("stderr_bytes").?.integer);
+    try testing.expect(obj.get("cwd") == null);
+    const fresh_path = fixture.bash(status_args).text;
+    try testing.expect(std.fs.path.isAbsolute(fresh_path));
+    try testing.expect(!std.mem.eql(u8, warm_path, fresh_path));
+    const signalled = fixture.bash("{\"command\":\"kill -TERM $$\"}");
+    const signal = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        signalled.details_json,
+        .{},
+    )).object;
+    try testing.expect(signalled.failed);
+    try testing.expectEqual(15, signal.get("exit").?.integer);
+    try testing.expect(signal.get("shell_ended") == null);
+    try testing.expect(!signal.get("warm").?.bool);
+    const timed = fixture.bash("{\"command\":\"trap 'exit 23' TERM; sleep 20\",\"timeout\":0.5}");
+    const timeout = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        timed.details_json,
+        .{},
+    )).object;
+    try testing.expect(timed.failed);
+    try testing.expectEqual(23, timeout.get("exit").?.integer);
+    try testing.expectEqualStrings("timeout", timeout.get("killed").?.string);
+    try testing.expect(timeout.get("shell_ended") == null);
+    if (builtin.os.tag == .macos) {
+        const outside = fixture.bash(
+            \\{"command":"set -m; sleep 12 & echo $! >member; exit 4","timeout":0.5}
+        );
+        const end = (try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            outside.details_json,
+            .{},
+        )).object;
+        try testing.expectEqualStrings("timeout", end.get("killed").?.string);
+        try testing.expectEqual(4, end.get("exit").?.integer);
+        var buf: [32]u8 = undefined;
+        const value = try fixture.tmp.dir.readFile(testing.io, "root/member", &buf);
+        const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, value, "\n"), 10);
+        try testing.expectEqual(std.c.E.SRCH, std.c.errno(std.c.kill(pid, @fromBackingInt(0))));
+    }
+}
+
+test "harness bash: an unconfigured shell gives the foreground failure facts" {
+    var fixture: Fixture = undefined;
+    try fixture.init_shell("");
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    for ([_]bash_module.Presentation{ .direct, .script }) |mode| {
+        const result = fixture.bash_as("{\"command\":\"echo unreachable\"}", mode);
+        try testing.expect(result.failed);
+        const failure = "cannot start bash: ENOENT";
+        try testing.expectEqualStrings(failure ++ "\n[exit -1 · 0 ms]\n", result.text);
+        const json = result.details_json;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
+        const facts = value.object;
+        try testing.expectEqual(-1, facts.get("exit").?.integer);
+        try testing.expectEqual(@as(i64, failure.len), facts.get("stdout_bytes").?.integer);
+        try testing.expect(!facts.get("warm").?.bool);
+        if (mode == .script) try testing.expectEqualStrings(failure, facts.get("tail").?.string);
+    }
+}
+
+test "harness bash: a missing shell reports the spawn error" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init_shell("/no-such-ymir-test-folder/bash");
+    defer fixture.deinit();
+    const result = fixture.bash("{\"command\":\"printf unreachable\"}");
+    try testing.expect(result.failed);
+    const arena = fixture.arena_state.allocator();
+    const obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        result.details_json,
+        .{},
+    )).object;
+    const expected = try arena.print("cannot start bash: ENOENT\n[exit -1 · {d} ms]\n", .{
+        obj.get("ms").?.integer,
+    });
+    try testing.expectEqualStrings(expected, result.text);
+    try testing.expect(!obj.get("warm").?.bool);
+    try testing.expectEqualStrings("cannot start bash: ENOENT", obj.get("tail").?.string);
+}
+
+test "harness bash: text and details use the same clean streams" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const Case = struct {
+        command: []const u8,
+        clean: []const u8,
+        raw: usize,
+        binary: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .command = "printf 'a\\033]x\\ny\\007b'", .clean = "ab", .raw = 8 },
+        .{ .command = "printf '\\000'", .clean = "", .raw = 1, .binary = true },
+        .{
+            .command = "printf '\\033]'; printf '%060000d' 0; printf '\\007ok'",
+            .clean = "ok",
+            .raw = 60005,
+        },
+        .{
+            .command = "printf 'start\\033]'; printf '%070000d' 0; printf '\\007end'",
+            .clean = "startend",
+            .raw = 70011,
+        },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .command = case.command }, .{});
+        for ([_]bash_module.Presentation{ .script, .direct }) |mode| {
+            const result = fixture.bash_as(args, mode);
+            try testing.expect(!result.failed);
+            const value = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                result.details_json,
+                .{},
+            );
+            const obj = value.object;
+            const ms = obj.get("ms").?.integer;
+            const path = if (case.binary) obj.get("spill").?.string else "";
+            const clean = if (case.binary)
+                try arena.print("[binary output: 1 bytes; whole output: {s}]\n", .{path})
+            else
+                case.clean;
+            const text = if (mode == .script) clean else try arena.print(
+                "{s}{s}[exit 0 · {d} ms]\n",
+                .{ clean, if (case.binary) "" else "\n", ms },
+            );
+            try testing.expectEqualStrings(text, result.text);
+            const spill = if (case.binary) try arena.print(",\"spill\":\"{s}\"", .{path}) else "";
+            const tail = if (mode == .script) try arena.print(",\"tail\":\"{s}\"", .{
+                std.mem.trimEnd(u8, clean, "\n"),
+            }) else "";
+            const expected = try arena.print(
+                "{{\"exit\":0,\"ms\":{d},\"stdout_bytes\":{d},\"stderr_bytes\":0,\"warm\":true," ++
+                    "\"lines\":1,\"bytes\":{d}{s}{s},\"cwd\":\"{s}\",\"files\":[],\"errors\":[]}}",
+                .{ ms, case.raw, case.raw, spill, tail, fixture.root },
+            );
+            try testing.expectEqualStrings(expected, result.details_json);
+        }
+    }
+}
+
+test "harness bash: script details keep the last whole character and the last thirty lines" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const long = fixture.bash(
+        \\{"command":"for ((i=0;i<1024;i++)); do printf é; done; echo z"}
+    );
+    try testing.expect(!long.failed);
+    const bytes = try std.json.parseFromSlice(std.json.Value, arena, long.details_json, .{});
+    const tail = bytes.value.object.get("tail") orelse return error.MissingTail;
+    // The 2048-byte suffix starts inside the first é. Only the next 1023 and the z fit.
+    var expected: std.ArrayList(u8) = .empty;
+    for (0..1023) |_| try expected.appendSlice(arena, "é");
+    try expected.append(arena, 'z');
+    try testing.expectEqualStrings(expected.items, tail.string);
+
+    const lines = fixture.bash(
+        \\{"command":"seq 32"}
+    );
+    try testing.expect(!lines.failed);
+    const details = try std.json.parseFromSlice(std.json.Value, arena, lines.details_json, .{});
+    const last = details.value.object.get("tail") orelse return error.MissingTail;
+    const expected_lines = "3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16\n17\n18\n19\n" ++
+        "20\n21\n22\n23\n24\n25\n26\n27\n28\n29\n30\n31\n32";
+    try testing.expectEqualStrings(expected_lines, last.string);
 }
 
 test "harness bash: a direct call shows paths under its folder relative, a script's call not" {
@@ -743,6 +1202,8 @@ test "harness bash: a background job is started, read and killed" {
         &.{ "job", "state", "exit", "ms", "spill", "bytes", "tail", "lines", "killed" },
         killed_details.value.object,
     );
+    // A killed job's exit is the signal number of its shell's wait status: TERM ends it first.
+    try testing.expectEqual(@as(i64, 15), killed_details.value.object.get("exit").?.integer);
     // The ended job keeps its record: a later read gives the same end.
     const again = fixture.bash(
         \\{"job":"b1"}
@@ -785,6 +1246,19 @@ test "harness bash: a background job is started, read and killed" {
         bad_end.text,
         "bad\n[job b3 · exit 3 · ",
         try arena.print(" · whole output: {s}]\n", .{try job_file(bad.text)}),
+    );
+    // A shell that a signal ends: its exit is the signal number, not 128 + N.
+    const signaled = fixture.bash(
+        \\{"command":"echo sig; kill -KILL $$","background":true}
+    );
+    const signaled_end = fixture.bash(
+        \\{"job":"b4","wait":10}
+    );
+    try testing.expect(signaled_end.failed);
+    try expect_facts(
+        signaled_end.text,
+        "sig\n[job b4 · exit 9 · ",
+        try arena.print(" · whole output: {s}]\n", .{try job_file(signaled.text)}),
     );
 }
 
@@ -2507,4 +2981,112 @@ test "harness: a grep past the cap names its spill file; a read stops at the rea
         std.debug.print("READ END\n{s}\n", .{last});
         return error.TestUnexpectedResult;
     }
+}
+
+/// Lines 1 to `count` of nine digits each: "000000001\n" and on.
+fn numbered(arena: std.mem.Allocator, count: u32) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(arena);
+    for (1..count + 1) |line| try text.writer.print("{d:0>9}\n", .{line});
+    return text.written();
+}
+
+test "harness bash: past the cap a direct call names a spill file that read and grep open" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const result = fixture.bash_as(
+        "{\"command\":\"seq -f '%09g' 1 2000; " ++
+            "echo 'src/mid.odin:5:1: error: in the middle'; seq -f '%09g' 1 2000; " ++
+            "echo 'src/x.odin:12:3: error: boom'; echo 'FAILED 1 test'; " ++
+            "yes 'warning line' | head -2000 >&2; exit 1\"}",
+        .direct,
+    );
+    try testing.expect(result.failed);
+    try testing.expect(result.text.len < cap_module.CAP + 1000);
+    const facts = std.mem.find(u8, result.text, "[exit 1 · ").?;
+    // The tail's error lines stay in the text, before the facts line.
+    const tail = std.mem.find(u8, result.text, "src/x.odin:12:3: error: boom\nFAILED 1 test\n").?;
+    try testing.expect(tail < facts);
+    // stderr keeps 125 head lines: line 4004 of the spill file is [stderr].
+    try testing.expect(std.mem.find(u8, result.text, "bytes cut (lines 4130–") != null);
+    const marker_at = std.mem.find(u8, result.text, "; whole output: ").?;
+    const spill_start = marker_at + "; whole output: ".len;
+    const spill_end = std.mem.find(u8, result.text[spill_start..], " — read/grep it]").?;
+    const spill = result.text[spill_start..][0..spill_end];
+    const marker = try arena.print("; whole output: {s} — read/grep it]", .{spill});
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, result.text, marker));
+    try testing.expect(std.mem.find(u8, result.text[facts..], "\n[errors: 2]\n" ++
+        "  src/mid.odin:5:1 error: in the middle\n  src/x.odin:12:3 error: boom\n") != null);
+    const out = try arena.print(
+        "{s}src/mid.odin:5:1: error: in the middle\n{s}src/x.odin:12:3: error: boom\n" ++
+            "FAILED 1 test\n",
+        .{ try numbered(arena, 2000), try numbered(arena, 2000) },
+    );
+    var errs: std.Io.Writer.Allocating = .init(arena);
+    for (0..2000) |_| try errs.writer.writeAll("warning line\n");
+    const whole = try Io.Dir.cwd().readFileAlloc(testing.io, spill, arena, .unlimited);
+    const want = try arena.print("{s}[stderr]\n{s}", .{ out, errs.written() });
+    try testing.expectEqualStrings(want, whole);
+    // The spill file is a file the tools open.
+    const read = fixture.harness.run(
+        arena,
+        .read,
+        try arena.print("{{\"path\":\"{s}\",\"offset\":4001,\"limit\":3}}", .{spill}),
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(!read.failed);
+    try testing.expect(std.mem.find(u8, read.text, "src/x.odin:12:3: error: boom") != null);
+    const grep = fixture.harness.run(
+        arena,
+        .grep,
+        try arena.print("{{\"pattern\":\"error: boom\",\"path\":\"{s}\"}}", .{spill}),
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expect(!grep.failed);
+    try testing.expect(std.mem.find(u8, grep.text, "4002") != null);
+}
+
+test "harness bash: stdout and stderr share one cap; a stream's unused share goes to the other" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // 4,200 bytes on stderr only.
+    var errs: std.Io.Writer.Allocating = .init(arena);
+    for (0..200) |_| try errs.writer.writeAll("k.c:2:1: error: boom\n");
+    const only_err = fixture.bash_as(
+        \\{"command":"for i in $(seq 1 200); do echo 'k.c:2:1: error: boom'; done >&2; exit 1"}
+    , .direct);
+    const err_head = try arena.print("[stderr]\n{s}[exit 1", .{errs.written()});
+    try testing.expect(std.mem.startsWith(u8, only_err.text, err_head));
+    // 11,000 bytes in all: nothing is cut.
+    const both = fixture.bash_as(
+        "{\"command\":\"head -c 10000 /dev/zero | tr '\\\\0' o; " ++
+            "head -c 1000 /dev/zero | tr '\\\\0' e >&2\"}",
+        .direct,
+    );
+    const out: [10_000]u8 = @splat('o');
+    const small: [1_000]u8 = @splat('e');
+    try expect_facts(both.text, &out ++ "\n[stderr]\n" ++ &small ++ "\n[exit 0 · ", "]\n");
+    // 61,500 bytes on stderr, nothing on stdout: stderr gets the whole cap.
+    const big = fixture.bash_as(
+        "{\"command\":\"for i in $(seq 1 1500); " ++
+            "do echo e234567890123456789012345678901234567890; done >&2; exit 1\"}",
+        .direct,
+    );
+    try testing.expect(big.text.len > cap_module.CAP - 100);
+    try testing.expect(big.text.len < cap_module.CAP + 300);
+    // 4,400 lines on stderr: stderr gets all 2,000 lines.
+    const lines = fixture.bash_as(
+        \\{"command":"seq -f '%09g' 1 4400 >&2; exit 1"}
+    , .direct);
+    try testing.expect(std.mem.find(u8, lines.text, "000004400\n") != null);
+    try testing.expect(std.mem.count(u8, lines.text, "\n") < 2010);
 }

@@ -162,7 +162,7 @@ pub fn run(
     return run_with(harness, arena, kind, args_json, .{ .structured = structured }, stop, presentation);
 }
 
-fn run_with(
+pub fn run_with(
     harness: *Harness,
     arena: std.mem.Allocator,
     kind: catalog.Kind,
@@ -282,7 +282,7 @@ fn run_prepared(
             harness.shells(),
             &harness.spill,
             args,
-            .{ .structured = structured, .output = options.helper },
+            .{ .structured = structured, .output = options.helper, .status = options.status },
             stop,
             presentation,
             if (options.bash_purpose == .tool) harness.sandbox_lines else null,

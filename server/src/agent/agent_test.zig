@@ -172,6 +172,9 @@ fn pull(native: *Native, out: *std.Io.Writer.Allocating, answer: ?bool) !void {
                     try w.print(" in {s} as {s}", .{ start.parent, start.call_id });
                 try w.writeAll("\n");
             },
+            .tool_status => |status| try w.print("status {s}: {s}\n", .{
+                status.call_id, status.text,
+            }),
             .tool_end => |end| try w.print("result {s}{s}{s}{s}\n", .{ end.output, if (end.is_error)
                 " (error)"
             else
@@ -233,6 +236,7 @@ const TestTools = struct {
     failed: bool = false,
     /// Each call runs one call of its own, as a script does, and shows it to the observer.
     script_call: bool = false,
+    ends_fixture: []const tools_module.Result = &.{},
     /// The set also has codemode.
     with_codemode: bool = false,
     /// The idle hook waits for its stop.
@@ -335,10 +339,14 @@ const TestTools = struct {
         t.runs.appendSlice(testing.allocator, call.name) catch {};
         t.runs.append(testing.allocator, ' ') catch {};
         if (t.inner) |inner| return inner.run(arena, call, stop);
+        if (call.observer) |observer| for (t.ends_fixture, 1..) |end, n| {
+            observer.started(observer.context, @intCast(n), "read", "{}");
+            observer.ended(observer.context, @intCast(n), "read", end.text, end.details, false);
+        };
         if (t.script_call) {
             if (call.observer) |observer| {
                 observer.started(observer.context, 1, "read", "{\"path\":\"a\"}");
-                observer.ended(observer.context, 1, "alpha", "", false);
+                observer.ended(observer.context, 1, "read", "alpha", "", false);
             }
         }
         // A script with 3 nested calls.
@@ -869,7 +877,7 @@ test "agent core: nested script call: a script's call goes out under the call th
     // id, "/" and its number.
     try testing.expect(std.mem.startsWith(u8, out.written(), "asked bash {\"command\":\"ls\"}\n" ++
         "tool bash {\"command\":\"ls\"}\ntool read {\"path\":\"a\"} in call_fake_1 as " ++
-        "call_fake_1/1\nresult alpha\nresult ran {\"command\":\"ls\"}\n"));
+        "call_fake_1/1\nresult alpha details {}\nresult ran {\"command\":\"ls\"}\n"));
     try h.finish();
 }
 
@@ -5966,6 +5974,271 @@ test "agent core: metrics: fake prompt to first event and to completion" {
         RUNS,
     });
     try h.finish();
+}
+
+test "runner: nested ends fit the encoded frame or close interrupted" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const empty_frame =
+        \\{"type":"tool_execution_end","toolCallId":"call_fake_1/1","toolName":"read",
+    ++
+        \\"result":{"content":[{"type":"text","text":""}],"details":{}},
+    ++
+        \\"isError":false,"parentToolCallId":"call_fake_1"}
+    ;
+    const edge = try arena.alloc(u8, 65536 - empty_frame.len - 1);
+    @memset(edge, 'x');
+    // A newline needs two encoded bytes, so this frame exactly fills the budget.
+    edge[0] = '\n';
+    const details = try arena.print("{{\"large\":\"{s}{s}\"}}", .{ edge[1..], edge[1..] });
+    var t: TestTools = .{ .ends_fixture = &.{
+        .{ .text = edge, .details = "{}" },
+        .{ .text = "kept", .details = details },
+        .{ .text = try std.mem.concat(arena, u8, &.{ edge, "x" }), .details = "{}" },
+    } };
+    defer t.runs.deinit(gpa);
+    var h: Harness = undefined;
+    try h.start(&.{ .{ .script = .{ .tool = "ls" } }, .{ .script = .{ .text = "done" } } }, false);
+    defer h.close();
+    h.native.tools = t.tools();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, testing.io, &out.writer, .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = h.native.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1,\"params\":{" ++
+        "\"session\":\"s_test\",\"input\":{\"text\":\"go\"}}}");
+    for (0..10_000) |_| {
+        if (!runner.busy()) break;
+        try step_mention_turn(&runner);
+    }
+    try testing.expect(!runner.busy());
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    var seen: usize = 0;
+    while (lines.next()) |line| {
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+        const params = value.object.get("params") orelse continue;
+        const tag = params.object.get("type") orelse continue;
+        if (!std.mem.eql(u8, tag.string, "item.completed")) continue;
+        const item = params.object.get("data").?.object;
+        const data = item.get("data").?.object;
+        if (data.get("parent") == null) continue;
+        seen += 1;
+        const id = try arena.print("call_fake_1/{d}", .{seen});
+        try testing.expectEqualStrings(id, data.get("x-ymir/call_id").?.string);
+        if (seen < 3) {
+            try testing.expectEqualStrings("completed", item.get("status").?.string);
+            const expected = if (seen == 1) edge else "kept";
+            try testing.expectEqualStrings(expected, data.get("output").?.string);
+            const marker = "{\"nestedCalls\":{\"calls\":[],\"complete\":false,\"omitted\":1}}";
+            const result = try arena.print("\"result\":{s}", .{if (seen == 1) "{}" else marker});
+            try testing.expect(std.mem.find(u8, line, result) != null);
+        } else {
+            try testing.expectEqualStrings("failed", item.get("status").?.string);
+            try testing.expectEqualStrings("interrupted", data.get("error").?.string);
+            try testing.expect(data.get("output") == null);
+        }
+    }
+    try testing.expectEqual(3, seen);
+}
+
+test "runner: foreground bash publishes live status" {
+    try foreground_status(.direct);
+}
+
+test "runner: foreground bash publishes status on the nested item" {
+    try foreground_status(.nested);
+}
+
+test "runner: foreground bash does not replay status for a held nested item" {
+    try foreground_status(.held);
+}
+
+const StatusRoute = enum { direct, nested, held };
+
+fn foreground_status(route: StatusRoute) !void {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const home = try gpa.print("HOME={s}", .{root});
+    defer gpa.free(home);
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    // The status owner lasts for the test process, not just this tmpDir.
+    const temp = std.fs.path.dirname(root) orelse return error.NoTestTemp;
+    const env: []const []const u8 = &.{ "PATH=/usr/bin:/bin", home, try arena.print(
+        "TMPDIR={s}",
+        .{temp},
+    ) };
+    var system: @import("../clock.zig").SystemClock = .init(io);
+    var tools: @import("../harness/harness.zig") = undefined;
+    try tools.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = env,
+        .spill_dir = root,
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer tools.deinit();
+
+    // The shell cannot succeed until the receiver sees the update and releases it.
+    const command = "echo 'phase one' > \"$YMIR_TOOL_STATUS\" || exit 1; " ++
+        "for ((i=0;i<500;i++)); do test -f release && { echo released; exit 0; }; " ++
+        "sleep 0.02; done; exit 1";
+    const native_tools = @import("../harness/agent_tools.zig").of(&tools);
+    var mcp_set = try @import("../mcp/tools.zig").Set.build(arena, native_tools, &.{});
+    var session_tools: @import("../runner/session_catalog.zig").SessionCatalog = undefined;
+    try session_tools.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system.clock(),
+        .harness = &tools,
+        .mcp_set = &mcp_set,
+        .gate = .none,
+        .root = root,
+        .grammar_root = try std.fs.path.join(arena, &.{ root, "grammars" }),
+        .env = env,
+        .path_env = "/usr/bin:/bin",
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profile = null,
+        .session = "s_test",
+        .stream_mode = if (route == .held) .on else .off,
+    });
+    defer session_tools.deinit();
+    // A held call ends before its child item opens. Give it time to write live status.
+    const shell = if (route == .held)
+        "echo 'phase one' > \"$YMIR_TOOL_STATUS\" || exit 1; sleep 0.5; echo released"
+    else
+        command;
+    const script = try arena.print(
+        "tools.ls{{path='.'}}; return tools.bash{{command=[=[{s}]=]}}",
+        .{shell},
+    );
+    var h: Harness = undefined;
+    try h.start(&.{
+        .{ .script = if (route == .direct) .{ .tool = command } else .{
+            .tool = script,
+            .tool_name = "codemode",
+            .tool_arg = "code",
+        } },
+        .{ .script = .{ .text = "done" } },
+    }, false);
+    defer h.close();
+    h.native.config.parts.cwd = root;
+    h.native.tools = if (route == .direct) native_tools else session_tools.tools();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var runner = try Runner.open(gpa, io, &out.writer, .{
+        .root = root,
+        .session = "s_test",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = h.native.agent(),
+        .clock = h.clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"turn/start\",\"id\":1,\"params\":{" ++
+        "\"session\":\"s_test\",\"input\":{\"text\":\"run it\"}}}");
+    var released = false;
+    for (0..15_000) |_| {
+        if (!runner.busy()) break;
+        if (runner.waits_for_agent()) {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            runner.agent_woke();
+        }
+        const start = out.written().len;
+        try runner.step();
+        const event = out.written()[start..];
+        if (!released and std.mem.find(u8, event, "\"status_text\":\"phase one\"") != null) {
+            try testing.expect(route != .held);
+            const open = runner.open_tools.items;
+            const nested = route == .nested;
+            try testing.expectEqual(@as(usize, if (nested) 2 else 1), open.len);
+            const tool = open[open.len - 1];
+            if (nested) {
+                try testing.expectEqualStrings("codemode", open[0].name);
+                try testing.expectEqualStrings(open[0].item, tool.parent);
+                const child_id = try arena.print("{s}/2", .{open[0].call_id});
+                try testing.expectEqualStrings(child_id, tool.call_id);
+            }
+            try testing.expectEqualStrings("bash", tool.name);
+            try testing.expect(!tool.pending);
+            const envelope = try gpa.print(
+                "\"item\":\"{s}\",\"type\":\"item.updated\"",
+                .{tool.item},
+            );
+            defer gpa.free(envelope);
+            try testing.expect(std.mem.find(u8, event, envelope) != null);
+            const data = try gpa.print(
+                "\"data\":{{\"item\":\"{s}\",\"status_text\":",
+                .{tool.item},
+            );
+            defer gpa.free(data);
+            try testing.expect(std.mem.find(u8, event, data) != null);
+            try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "" });
+            released = true;
+        }
+    }
+    try testing.expectEqual(route != .held, released);
+    if (route == .held) {
+        try testing.expect(std.mem.find(u8, out.written(), "\"status_text\":") == null);
+        try testing.expect(std.mem.find(u8, out.written(), "\"parent\":") != null);
+    }
+    try testing.expect(!runner.busy());
+    try testing.expect(std.mem.find(u8, out.written(), "\"output\":\"released") != null);
+    if (route == .direct) {
+        var ends: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+        while (lines.next()) |line| {
+            const row = try std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{});
+            const params = row.object.get("params") orelse continue;
+            const tag = params.object.get("type") orelse continue;
+            if (!std.mem.eql(u8, tag.string, "item.completed")) continue;
+            const item = params.object.get("data").?.object;
+            const data = item.get("data").?.object;
+            const tool = data.get("tool") orelse continue;
+            if (!std.mem.eql(u8, tool.string, "bash")) continue;
+            ends += 1;
+            const result = data.get("result") orelse return error.MissingBashResult;
+            const facts = result.object;
+            try testing.expectEqual(0, facts.get("exit").?.integer);
+            try testing.expectEqual(9, facts.get("bytes").?.integer);
+            try testing.expectEqual(9, facts.get("stdout_bytes").?.integer);
+            try testing.expectEqual(0, facts.get("stderr_bytes").?.integer);
+            try testing.expectEqual(1, facts.get("lines").?.integer);
+            try testing.expect(facts.get("ms").?.integer >= 0);
+            try testing.expect(facts.get("warm").?.bool);
+            try testing.expectEqualStrings(root, facts.get("cwd").?.string);
+            try testing.expectEqual(0, facts.get("files").?.array.items.len);
+            try testing.expectEqual(0, facts.get("errors").?.array.items.len);
+            try testing.expectEqual(10, facts.count());
+        }
+        try testing.expectEqual(1, ends);
+    }
 }
 
 test "image input: the runner sends prompt, steer and queue images and stores their items" {

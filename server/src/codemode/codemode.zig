@@ -132,6 +132,14 @@ pub const Gate = struct {
         name: []const u8,
         args_json: []const u8,
     ) Allocator.Error![]const u8,
+    /// Sees each ended call's text: a bash result with the sandbox hint gets its audit row.
+    /// Null: none.
+    ended: ?*const fn (
+        context: *anyopaque,
+        name: []const u8,
+        args_json: []const u8,
+        text: []const u8,
+    ) void = null,
 };
 
 /// A read call that started while the arguments of the codemode call streamed (stream.zig).
@@ -2418,10 +2426,14 @@ fn record_nested(
     if (runner.options.observer) |observer| observer.ended(
         observer.context,
         call.number,
+        name,
         result.text,
         result.details_json,
         result.failed,
     );
+    if (runner.options.gate) |gate| {
+        if (gate.ended) |ended| ended(gate.context, name, args_json, result.text);
+    }
     const result_bytes = result.text.len + result.details_json.len;
     runner.largest_result_bytes = @max(runner.largest_result_bytes, result_bytes);
     if (runner.stop == null and result_bytes > runner.options.job_bytes) {
@@ -3715,6 +3727,12 @@ fn start_catalog(
             .bash_purpose = runner.bash_purpose,
             .script = true,
             .helper = runner.helper_call,
+            .status = status: {
+                if (harness_catalog.kind_of(name) != .bash) break :status null;
+                const observer = runner.options.observer orelse break :status null;
+                const bind = observer.status orelse break :status null;
+                break :status bind(observer.context, runner.arena, runner.observed + 1);
+            },
         },
         runner.options.stop,
     ) catch |e| switch (e) {

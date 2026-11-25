@@ -510,6 +510,16 @@ fn check_gate(
     return stream.config.gate.nested_refusal(arena, call, waiter, &stream.approval_denied);
 }
 
+fn ended_gate(context: *anyopaque, name: []const u8, args_json: []const u8, text: []const u8) void {
+    const stream: *Stream = @ptrCast(@alignCast(context));
+    stream.config.gate.sandbox_refused(.{
+        .id = stream.config.call_id,
+        .name = name,
+        .args = args_json,
+        .stop = &stream.stop,
+    }, text);
+}
+
 /// The owner's approval wait. A stop that ends it stops the run at once, not after the next
 /// forward of the turn's stop: the call that waited stays unfinished.
 fn approval_wait(
@@ -537,7 +547,7 @@ fn run_main(stream: *Stream) void {
         .observer = observer,
         .io = stream.io,
         .prerun = stream.config.prerun,
-        .gate = .{ .context = stream, .check = check_gate },
+        .gate = .{ .context = stream, .check = check_gate, .ended = ended_gate },
         .coordination = stream.config.coordination,
         .checks = stream.config.checks,
         .log_dir = stream.config.log_dir,
@@ -610,6 +620,7 @@ fn add_record(
 fn record_ended(
     context: *anyopaque,
     number: u32,
+    _: []const u8,
     text: []const u8,
     details_json: []const u8,
     failed: bool,

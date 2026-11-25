@@ -103,6 +103,8 @@ pub const Nested = struct {
 /// only.
 pub const Observer = struct {
     context: *anyopaque,
+    /// Bind progress to one visible child. A recorder for held items has no live sink.
+    status: ?*const fn (*anyopaque, std.mem.Allocator, u32) ?Status = null,
     started: *const fn (
         context: *anyopaque,
         number: u32,
@@ -112,10 +114,13 @@ pub const Observer = struct {
     ended: *const fn (
         context: *anyopaque,
         number: u32,
+        name: []const u8,
         text: []const u8,
         details_json: []const u8,
         failed: bool,
     ) void,
+
+    pub const Status = @import("../harness/status.zig").Observer;
 };
 
 pub const CallId = enum(u32) { _ };

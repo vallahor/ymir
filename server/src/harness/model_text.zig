@@ -362,41 +362,10 @@ pub const Clean = struct {
 pub fn clean(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Clean {
     if (is_clean(bytes)) return .{ .text = bytes, .binary = false };
     var out: std.ArrayList(u8) = try .initCapacity(arena, bytes.len);
-    var bad: usize = 0;
-    var nul = false;
-    var index: usize = 0;
-    while (index < bytes.len) {
-        const b = bytes[index];
-        if (b == '\n' or b == '\t' or (b >= 0x20 and b < 0x7f)) {
-            out.appendAssumeCapacity(b);
-            index += 1;
-        } else if (b == 0x1b) {
-            index = escape_end(bytes, index + 1);
-        } else if (b < 0x80) {
-            if (b == 0) nul = true;
-            if (b != '\r') bad += 1;
-            index += 1;
-        } else {
-            const length = std.unicode.utf8ByteSequenceLength(b) catch 0;
-            const codepoint: ?u21 = if (length > 0 and index + length <= bytes.len)
-                std.unicode.utf8Decode(bytes[index..][0..length]) catch null
-            else
-                null;
-            if (codepoint) |point| {
-                if (dropped(point)) {
-                    bad += 1;
-                } else try out.appendSlice(arena, bytes[index..][0..length]);
-                index += length;
-            } else {
-                try out.appendSlice(arena, "\u{FFFD}");
-                bad += 1;
-                index += 1;
-            }
-        }
-    }
-    assert(index == bytes.len);
-    assert(bad <= index);
-    return .{ .text = out.items, .binary = nul or bad * 4 > bytes.len };
+    var scanner: CleanScanner = .{};
+    var rest = bytes;
+    while (scanner.next(&rest, true)) |part| try out.appendSlice(arena, part);
+    return .{ .text = out.items, .binary = scanner.binary(bytes.len) };
 }
 
 fn is_clean(bytes: []const u8) bool {
@@ -417,34 +386,97 @@ fn is_clean(bytes: []const u8) bool {
     return true;
 }
 
-/// The index after an escape sequence whose ESC is just before `start`: a CSI (ESC [ ... final),
-/// an OSC (ESC ] ... BEL or ESC \) or a two-byte escape.
-fn escape_end(bytes: []const u8, start: usize) usize {
-    assert(start > 0);
-    assert(start <= bytes.len);
-    var index = start;
-    if (index >= bytes.len) return index;
-    switch (bytes[index]) {
-        '[' => {
-            index += 1;
-            while (index < bytes.len and (bytes[index] < 0x40 or bytes[index] > 0x7e) and
-                bytes[index] >= 0x20) index += 1;
-            if (index < bytes.len and bytes[index] >= 0x40 and bytes[index] <= 0x7e) index += 1;
-        },
-        ']' => {
-            index += 1;
-            while (index < bytes.len and bytes[index] != 0x07 and
-                !(bytes[index] == 0x1b and index + 1 < bytes.len and
-                    bytes[index + 1] == '\\')) index += 1;
-            if (index < bytes.len) index += if (bytes[index] == 0x07) 1 else 2;
-        },
-        else => {
-            while (index < bytes.len and bytes[index] >= 0x20 and bytes[index] <= 0x2f) index += 1;
-            if (index < bytes.len and bytes[index] >= 0x30 and bytes[index] < 0x7f) index += 1;
-        },
+/// Incremental cleaner. Even an unbounded OSC needs only its terminator state.
+pub const CleanScanner = struct {
+    state: enum { text, escape, intermediate, csi, osc, osc_escape } = .text,
+    rune: [4]u8 = undefined,
+    used: u8 = 0,
+    need: u8 = 0,
+    bad: u64 = 0,
+    nul: bool = false,
+
+    pub fn binary(scan: CleanScanner, raw_bytes: u64) bool {
+        return scan.nul or scan.bad > raw_bytes / 4;
     }
-    return @min(index, bytes.len);
-}
+
+    fn invalid(scan: *CleanScanner) []const u8 {
+        const n = scan.used;
+        scan.bad += n;
+        scan.used = 0;
+        return "����"[0 .. @as(usize, n) * 3];
+    }
+
+    /// The next clean piece, valid until the next call. `final` ends a partial character.
+    pub fn next(scan: *CleanScanner, input: *[]const u8, final: bool) ?[]const u8 {
+        while (input.*.len > 0) {
+            const b = input.*[0];
+            if (scan.used != 0) {
+                if (b & 0xc0 != 0x80) return scan.invalid();
+                input.* = input.*[1..];
+                scan.rune[scan.used] = b;
+                scan.used += 1;
+                if (scan.used < scan.need) continue;
+                const rune = scan.rune[0..scan.used];
+                const point = std.unicode.utf8Decode(rune) catch return scan.invalid();
+                scan.used = 0;
+                if (!dropped(point)) return rune;
+                scan.bad += 1;
+                continue;
+            }
+            switch (scan.state) {
+                .text => {
+                    var n: usize = 0;
+                    for (input.*) |byte| {
+                        if (byte != '\n' and byte != '\t' and (byte < 0x20 or byte >= 0x7f)) break;
+                        n += 1;
+                    }
+                    if (n > 0) {
+                        const part = input.*[0..n];
+                        input.* = input.*[n..];
+                        return part;
+                    }
+                    if (b == 0x1b) {
+                        scan.state = .escape;
+                    } else if (b >= 0x80) {
+                        input.* = input.*[1..];
+                        scan.used = 1;
+                        scan.rune[0] = b;
+                        scan.need = std.unicode.utf8ByteSequenceLength(b) catch
+                            return scan.invalid();
+                        continue;
+                    } else {
+                        if (b != '\r') scan.bad += 1;
+                        if (b == 0) scan.nul = true;
+                    }
+                },
+                .escape => switch (b) {
+                    '[' => scan.state = .csi,
+                    ']' => scan.state = .osc,
+                    else => {
+                        scan.state = .intermediate;
+                        continue;
+                    },
+                },
+                .intermediate => if (b < 0x20 or b > 0x2f) {
+                    scan.state = .text;
+                    if (b < 0x30 or b >= 0x7f) continue;
+                },
+                .csi => if (b < 0x20 or (b >= 0x40 and b <= 0x7e)) {
+                    scan.state = .text;
+                    if (b < 0x20) continue;
+                },
+                .osc, .osc_escape => scan.state = if (b == 7 or
+                    (scan.state == .osc_escape and b == '\\')) .text else if (b == 0x1b)
+                    .osc_escape
+                else
+                    .osc,
+            }
+            input.* = input.*[1..];
+        }
+        if (final and scan.used > 0) return scan.invalid();
+        return null;
+    }
+};
 
 /// C1 controls and the interlinear annotation characters (they break string width).
 fn dropped(point: u21) bool {
@@ -591,6 +623,23 @@ test "harness model text: list_line reads the paths of find and ls text back" {
     try testing.expectEqual(5, try list_line(arena, shown, &paths));
     try testing.expectEqual(null, try list_line(arena, "shown: all", &paths));
     try testing.expectEqual(want.len, paths.items.len);
+}
+
+test "harness model text: split reads keep escape and UTF-8 state" {
+    const input_bytes = "日\x1b[31m本\x1b]hide\nthis\x1b\\語\x1b(BA\r\n\xe2\x82!\xf0\x9f";
+    const expected = "日本語A\n��!��";
+    for (0..input_bytes.len + 1) |split| {
+        var scan: CleanScanner = .{};
+        var buffer: [expected.len]u8 = undefined;
+        var writer: Writer = .fixed(&buffer);
+        const halves = [_][]const u8{ input_bytes[0..split], input_bytes[split..] };
+        for (halves, [_]bool{ false, true }) |part, final| {
+            var input = part;
+            while (scan.next(&input, final)) |cleaned| try writer.writeAll(cleaned);
+        }
+        try testing.expectEqualStrings(expected, writer.buffered());
+        try testing.expect(!scan.binary(input_bytes.len));
+    }
 }
 
 test "harness model text: clean drops escapes and controls, keeps clean bytes" {

@@ -43,15 +43,18 @@ fn run(
 ) tools_module.Result {
     const harness: *Harness = @ptrCast(@alignCast(context));
     const kind = catalog.kind_of(call.name) orelse return unknown_tool(arena, call.name);
-    // A write and an edit give their details: the call's tool item shows their patch.
+    // A native tool item shows the command facts or the file patch.
     const structured = switch (kind) {
-        .write, .edit => true,
-        .read, .bash, .grep, .find, .ls => false,
+        .bash, .write, .edit => true,
+        .read, .grep, .find, .ls => false,
     };
     const result = if (call.mention_source_left) |source_left| result: {
         std.debug.assert(kind == .read);
         break :result harness.run_mention(arena, call.args_json, source_left, stop);
-    } else harness.run(arena, kind, call.args_json, structured, stop, .direct);
+    } else harness.run_with(arena, kind, call.args_json, .{
+        .structured = structured,
+        .status = call.status,
+    }, stop, .direct);
     const details = if (structured or kind == .grep or kind == .find) result.details_json else "";
     if (result.nav.len == 0) {
         return .{ .text = result.text, .is_error = result.failed, .details = details };

@@ -118,6 +118,7 @@ pub fn agent_gate(gate: *PolicyGate) agent_module.Gate {
         .settle_fn = settle_call,
         .codemode_stream = true,
         .preview_fn = preview_call,
+        .sandbox_fn = sandbox_call,
     };
 }
 
@@ -432,6 +433,62 @@ fn settle_call(
     const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
     const asked: *const Asked = @ptrCast(@alignCast(pending));
     return gate.ask_settle(arena, asked) catch .{ .deny = OUT_OF_MEMORY_TEXT };
+}
+
+fn sandbox_call(context: ?*anyopaque, call: agent_module.ToolCall) void {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context.?));
+    gate.write_sandbox_deny(call) catch |err| switch (err) {
+        error.OutOfMemory => std.log.warn("policy: no sandbox_deny row: out of memory", .{}),
+    };
+}
+
+/// The `sandbox_deny` row of a bash call that the OS sandbox refused: its first exec action,
+/// else its first action, else the tool and its command. Best effort, as every audit row.
+fn write_sandbox_deny(
+    gate: *PolicyGate,
+    call: agent_module.ToolCall,
+) std.mem.Allocator.Error!void {
+    if (!check_module.is_bash(call.name)) return;
+    const db = gate.db orelse return;
+    var scratch: std.heap.ArenaAllocator = .init(gate.gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    gate.mutex.lockUncancelable(gate.io);
+    defer gate.mutex.unlock(gate.io);
+    const found = try check_module.actions_of(arena, &gate.policy, .{
+        .tool = call.name,
+        .args = call.args,
+        .id = call.id,
+        .runs = gate.runs,
+    }, try gate.resolver_now(arena));
+    var chosen: ?action.Action = if (found.actions.len > 0) found.actions[0] else null;
+    for (found.actions) |item| {
+        if (item.kind != .exec) continue;
+        chosen = item;
+        break;
+    }
+    var subject: []const u8 = "";
+    if (chosen) |item| {
+        subject = try arena.print("{s} {s}", .{ action.kind_word(item.kind), item.target });
+    } else {
+        const Args = struct { command: []const u8 = "" };
+        const parsed = std.json.parseFromSliceLeaky(Args, arena, call.args, .{
+            .ignore_unknown_fields = true,
+        }) catch Args{};
+        subject = if (parsed.command.len == 0)
+            call.name
+        else
+            try arena.print("{s} {s}", .{ call.name, parsed.command });
+    }
+    _ = audit.write(db, .{
+        .at_ms = gate.clock.wall_ms(),
+        .run = gate.run,
+        .call_id = call.id,
+        .tool = call.name,
+        .action = subject,
+        .decision = .sandbox_deny,
+        .layer = "sandbox",
+    }) catch |err| return std.log.warn("policy: no sandbox_deny row: {t}", .{err});
 }
 
 fn check_user(context: ?*anyopaque, call: agent_module.ToolCall) agent_module.GateResult {
@@ -1135,6 +1192,7 @@ fn word_of(value: ?[]const u8) ?[]const u8 {
 
 const testing = std.testing;
 const FakeClock = @import("../clock.zig").FakeClock;
+const guard_module = @import("../sandbox/guard.zig");
 
 test "policy gate: the ask mode's sandbox rule for each sandbox_bash value, sandboxed or not" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1570,6 +1628,42 @@ test "policy gate: the pre-run check refuses a literal denied call and audits it
     defer statement.finalize();
     try testing.expect(try statement.step());
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
+}
+
+test "policy gate: a bash result with the sandbox hint writes one sandbox_deny row" {
+    var clock: FakeClock = .{ .wall = 7 };
+    const policy = try Policy.load(testing.allocator, &.{null}, .{ .workspace = "/p" });
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const seam = gate.agent_gate();
+    const call: agent_module.ToolCall = .{
+        .id = "call-9",
+        .name = "bash",
+        .args = "{\"command\":\"touch ../out.txt\"}",
+    };
+    const refused = "touch: ../out.txt: Operation not permitted\n" ++ guard_module.HINT;
+    // No hint, or a tool that is not bash: no row.
+    seam.sandbox_refused(call, "touch: done\n");
+    seam.sandbox_refused(.{ .id = "call-8", .name = "read", .args = "{}" }, refused);
+    seam.sandbox_refused(call, refused);
+    var rows = try db.prepare(
+        "SELECT call_id, tool, action, decision, layer, at FROM policy_event",
+    );
+    defer rows.finalize();
+    try testing.expect(try rows.step());
+    try testing.expectEqualStrings("call-9", rows.column_text(0));
+    try testing.expectEqualStrings("bash", rows.column_text(1));
+    try testing.expectEqualStrings("exec touch ../out.txt", rows.column_text(2));
+    try testing.expectEqualStrings("sandbox_deny", rows.column_text(3));
+    try testing.expectEqualStrings("sandbox", rows.column_text(4));
+    try testing.expectEqual(@as(i64, 7), rows.column_int(5));
+    try testing.expect(!try rows.step());
 }
 
 fn prerun_text(

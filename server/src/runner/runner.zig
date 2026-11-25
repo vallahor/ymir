@@ -659,6 +659,8 @@ const COMMAND_TIMEOUT_S: u32 = bash_tool.TIMEOUT_S_MAX;
 const COMMAND_CONTEXT_BYTES_MAX: u32 = 4 * @import("../harness/cap.zig").CAP;
 /// The head of each shell line in the next prompt.
 pub const COMMAND_CONTEXT_HEAD = "[the user ran a shell line]\n$ ";
+/// The line after the output of a shell line that exited with a code other than 0.
+pub const COMMAND_EXIT_LINE = "Command exited with code ";
 /// The output of a shell line whose card the user denied.
 pub const COMMAND_DENIED = "the user denied it";
 
@@ -2018,6 +2020,10 @@ pub fn step(runner: *Runner) !void {
         .approval => |approval| try runner.open_approval(approval),
         .pending => runner.agent_waiting = true,
         .tool_start => |start| try runner.tool_started(start),
+        .tool_status => |status| if (runner.open_tool_item(status.call_id)) |id| {
+            const update: protocol.ItemUpdatedData = .{ .item = id, .status_text = status.text };
+            _ = try runner.publish(.@"item.updated", runner.turn.items, id, null, update, null);
+        },
         .tool_end => |end| try runner.tool_ended(end),
         .notice => |text| try runner.publish_notice_item(text),
         .warning => |text| try runner.publish_warning_item(text),
@@ -5239,17 +5245,24 @@ fn finish_command(
         audit.end_bypass(runner.writer.db, bypass_row, exit, runner.clock.wall_ms()) catch |err|
             std.log.warn("runner: the end of a user_bypass row was not written: {t}", .{err});
     }
-    try runner.keep_command_context(output);
+    try runner.keep_command_context(output, exit);
     try runner.publish_command_item(.@"item.completed", status, output, exit);
 }
 
-/// Keeps the ended line for the next turn's prompt, unless it has `exclude`. A line past
-/// COMMAND_CONTEXT_BYTES_MAX is left out.
-fn keep_command_context(runner: *Runner, output: []const u8) !void {
+/// Keeps the ended line for the next turn's prompt, unless it has `exclude`: the command,
+/// its output as the item keeps it, then COMMAND_EXIT_LINE for an exit code other than 0. A
+/// line past COMMAND_CONTEXT_BYTES_MAX is left out.
+fn keep_command_context(runner: *Runner, output: []const u8, exit: ?i64) !void {
     const command = &runner.user_command.?;
     if (command.exclude) return;
+    var exit_buffer: [COMMAND_EXIT_LINE.len + 24]u8 = undefined;
+    const code = exit orelse 0;
+    const exit_line = if (code == 0)
+        ""
+    else
+        std.mem.print(&exit_buffer, COMMAND_EXIT_LINE ++ "{d}\n", .{code}) catch unreachable;
     const context = &runner.command_context;
-    const size = COMMAND_CONTEXT_HEAD.len + command.command.len + output.len + 3;
+    const size = COMMAND_CONTEXT_HEAD.len + command.command.len + output.len + exit_line.len + 3;
     if (context.items.len + size > COMMAND_CONTEXT_BYTES_MAX) return;
     try context.ensureUnusedCapacity(runner.gpa, size);
     context.appendSliceAssumeCapacity(COMMAND_CONTEXT_HEAD);
@@ -5257,6 +5270,7 @@ fn keep_command_context(runner: *Runner, output: []const u8) !void {
     context.appendAssumeCapacity('\n');
     context.appendSliceAssumeCapacity(output);
     if (output.len > 0 and output[output.len - 1] != '\n') context.appendAssumeCapacity('\n');
+    context.appendSliceAssumeCapacity(exit_line);
     context.appendAssumeCapacity('\n');
 }
 

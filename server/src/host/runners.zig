@@ -79,6 +79,7 @@ pub const Runner = struct {
     failed: []u8 = &.{},
     backlog: std.ArrayList(Backlog) = .empty,
     backlog_bytes: u32 = 0,
+    record: ?records.groups.Record = null,
     has_process: bool = false,
     child: process.Child = undefined,
     ready_timer: ?TimerId = null,
@@ -175,7 +176,13 @@ pub fn runner_for(
     entry.started_ns = now;
     entry.active_ns = now;
     entry.has_process = started.process;
-    if (started.process) records.add(h.io, h.config.records_dir, @intCast(entry.child.os.pid));
+    if (started.process and h.config.records_dir.len != 0) {
+        entry.record = records.groups.session(
+            h.io,
+            h.config.records_dir,
+            @intCast(entry.child.os.pid),
+        ) catch null;
+    }
     h.loop.watch_fd(started.fd, .{ .read = true }, host.token(.runner_fd, slot, gen, 0)) catch {
         gone(h, slot, "the session runner did not start", false);
         return null;
@@ -1085,8 +1092,9 @@ fn maybe_free(h: *Host, slot: u32) void {
     if (entry.pending_why.len > 0) return;
     if (entry.has_process) {
         if (!entry.child.done()) return;
-        records.drop(h.io, h.config.records_dir, @intCast(entry.child.os.pid));
         entry.child.deinit();
+        if (entry.record) |record| record.remove(h.io, h.config.records_dir);
+        h.reaper.soon(h.io, h.config.records_dir);
     }
     cancel_timer(h, &entry.exit_timer);
     cancel_timer(h, &entry.reap_timer);
@@ -1210,8 +1218,8 @@ pub fn release_all(h: *Host) void {
         h.gpa.free(entry.pending_why);
         entry.pending_why = &.{};
         if (entry.has_process) {
-            records.drop(h.io, h.config.records_dir, @intCast(entry.child.os.pid));
             entry.child.deinit();
+            if (entry.record) |record| record.remove(h.io, h.config.records_dir);
             entry.has_process = false;
         }
         maybe_free(h, @intCast(slot));

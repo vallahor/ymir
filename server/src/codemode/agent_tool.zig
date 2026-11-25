@@ -438,7 +438,11 @@ fn run(
         .observer = call.observer,
         .io = tool.io,
         .prerun = tool.prerun,
-        .gate = .{ .context = &policy, .check = NestedPolicy.check },
+        .gate = .{
+            .context = &policy,
+            .check = NestedPolicy.check,
+            .ended = NestedPolicy.ended,
+        },
         .coordination = tool.coordination,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
@@ -475,6 +479,7 @@ fn stream_result(
         if (recorded.ended) observer.ended(
             observer.context,
             recorded.number,
+            recorded.name,
             recorded.text,
             recorded.details_json,
             recorded.failed,
@@ -572,6 +577,16 @@ const NestedPolicy = struct {
             .args = args_json,
             .stop = policy.stop,
         }, policy.approval, &policy.approval_denied);
+    }
+
+    fn ended(context: *anyopaque, name: []const u8, args_json: []const u8, text: []const u8) void {
+        const policy: *NestedPolicy = @ptrCast(@alignCast(context));
+        policy.gate.sandbox_refused(.{
+            .id = policy.call_id,
+            .name = name,
+            .args = args_json,
+            .stop = policy.stop,
+        }, text);
     }
 };
 

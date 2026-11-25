@@ -380,6 +380,32 @@ test "tree print: after 32 MiB a small file still uses bytes, not modification t
     try testing.expect(!touched);
 }
 
+test "tree print: ignored state files are no change; tracked ones that change are a change" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    try tmp.dir.createDirPath(io, ".ymir/local");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/project.db-wal", .data = "w1" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(cwd);
+    run_git(io, cwd, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    // A state file in the first commit: its later writes are changes, as for any tracked file.
+    try run_git(io, cwd, &.{ "add", "-A" });
+    try run_git(io, cwd, &.{ "commit", "-q", "-m", "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/.gitignore", .data = "*\n" });
+    const first = try of(testing.allocator, io, cwd, .{});
+    try testing.expect(!try changed(testing.allocator, io, cwd, first));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/project.db-wal", .data = "w2" });
+    try testing.expect(try changed(testing.allocator, io, cwd, first));
+    // An untracked state file under the folder's own .gitignore is no part of the print.
+    const second = try of(testing.allocator, io, cwd, first);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/project.db-shm", .data = "s1" });
+    try testing.expect(!try changed(testing.allocator, io, cwd, second));
+    try tmp.dir.writeFile(io, .{ .sub_path = ".ymir/local/project.db-shm", .data = "s2" });
+    try testing.expect(!try changed(testing.allocator, io, cwd, second));
+}
+
 test "tree print: outside git the walk sees a new file and leaves hidden folders out" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
