@@ -8070,6 +8070,13 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try worker_db.run_put(
         db,
         gpa,
+        &.{ .id = "yw_c2", .parent = "yw_1", .state = .running },
+        "s_1",
+        null,
+    );
+    try worker_db.run_put(
+        db,
+        gpa,
         &.{ .id = "yw_o", .parent = "sup:s_1", .state = .running },
         "s_1",
         null,
@@ -8079,30 +8086,33 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
         \\local s = worker{id='fixer'}
         \\local b = worker{id='yw_c1', brief=true}
         \\local _, e = pcall(worker, {id='yw_o', cancel=true})
-        \\local _, f = pcall(worker, {id='yw_c1', cancel=true})
+        \\local _, f = pcall(worker, {id='yw_c2', cancel=true})
         \\local _, g = pcall(worker, {id='yw_zz'})
         \\local _, h = pcall(worker, {cancel=true})
-        \\return s.state .. ' ' .. s.text .. '|' .. b.text .. '|' .. tostring(e) .. '|' .. tostring(f) .. '|' .. tostring(g) .. '|' .. tostring(h)
+        \\local _, i = pcall(worker, {id='yw_c1', cancel=true})
+        \\return s.text .. '|' .. b.text .. '|' .. tostring(e) .. '|' .. tostring(f) .. '|' ..
+        \\  tostring(g) .. '|' .. tostring(h) .. '|' .. tostring(i)
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
-    // to the host as a request row.
-    try testing.expectEqualStrings("done yw_c1 (fixer) · worker · done · done: answered · " ++
+    // to the host as a request row; an ended child has nothing to cancel.
+    try testing.expectEqualStrings("yw_c1 (fixer) · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · " ++
         "fix the login\ncleanup: none\nworktree: none (worktree=false), works in \n\n" ++
         "fixed\nmore|fix the login|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
         "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
-        "id, cancel, model, effort, brief" ++ comptime trace_tail(
-        6,
+        "id, cancel, model, effort, brief|yw_c1 has ended: worker action=resume id=yw_c1 " ++
+        "text=... continues it with its context" ++ comptime trace_tail(
+        7,
         "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
-            "\n  5,worker,failed,-\n  6,worker,failed,-",
+            "\n  5,worker,failed,-\n  6,worker,failed,-\n  7,worker,failed,-",
     ), output.text);
     var statement = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_1' AND " ++
-        "recipient = ?1 AND text LIKE '%\"cancel\"%yw_c1%'");
+        "recipient = ?1 AND text LIKE '%\"cancel\"%yw_c%'");
     defer statement.finalize();
     try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     _ = try statement.step();
@@ -8423,13 +8433,13 @@ test "runner process: case 35 control refusals and the worker brief" {
         \\  assert(not ok and string.find(e, why, 1, true), tostring(e))
         \\end
         \\local parent_run, extra = parent()
-        \\assert(parent_run == nil and extra == nil)
+        \\assert(parent_run.id == 'sup:s_1' and parent_run.kind == 'session' and extra == nil)
         \\refuses(start, 'x', 'start refused: bad arguments')
         \\refuses(decide, {id=3}, 'result is required')
         \\refuses(decide, nil, 'what is required; why is required; evidence is required')
         \\refuses(close, {}, 'step= is required')
         \\local w = worker{id='yw_1', brief=true}
-        \\assert(w.id == 'yw_1' and w.text == 'look')
+        \\assert(w.id == nil and w.text == 'look')
         \\refuses(worker, {brief=true}, 'id is required')
         \\refuses(done, {}, 'status is required')
         \\refuses(done, {status='x'}, 'is not one of')

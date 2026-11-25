@@ -843,7 +843,9 @@ fn with_text(
     details: ForwardDetails,
 ) Allocator.Error!catalog_module.Result {
     const json = switch (details) {
-        inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{}),
+        inline else => |payload| try std.json.Stringify.valueAlloc(arena, payload, .{
+            .emit_null_optional_fields = false,
+        }),
     };
     return .{ .text = result.text, .details_json = json };
 }
@@ -1373,7 +1375,7 @@ const StepOut =
 const PlanArgs = struct {
     title: ?std.json.Value = null,
     summary: []const u8 = "",
-    steps: []const std.json.Value = &.{},
+    steps: ?std.json.Value = null,
     plan: i64 = 0,
     step: u32 = 0,
     state: []const u8 = "",
@@ -1427,18 +1429,39 @@ fn plan(
         return bad_args(arena, .plan, err);
     if (args.title) |title| {
         if (title != .string) return .{ .text = "plan.title must be string", .failed = true };
-        if (args.steps.len == 0) return .{
+        // Steps that are not a list are no steps, as the reference gives them.
+        const no_steps: []const std.json.Value = &.{};
+        const step_list = if (args.steps) |given| switch (given) {
+            .array => |array| array.items,
+            else => no_steps,
+        } else no_steps;
+        for (step_list, 1..) |input, number| {
+            if (input == .object and input.object.get("title") == null) return .{
+                .text = try arena.print("plan.steps[{d}].title is required. {s}", .{
+                    number,
+                    STEP_FORM,
+                }),
+                .failed = true,
+            };
+        }
+        if (std.mem.trim(u8, title.string, " \t\r\n").len == 0) {
+            return .{ .text = "plan create needs a title.", .failed = true };
+        }
+        if (step_list.len == 0) return .{
             .text = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).",
             .failed = true,
         };
-        if (args.steps.len > planner.PLAN_STEPS_MAX) {
-            return .{ .text = "plan refused: too_many_steps", .failed = true };
-        }
+        if (step_list.len > planner.PLAN_STEPS_MAX) return .{ .text = try arena.print(
+            "plan create: {d} steps (design steps count), the most a plan has is {d}: a " ++
+                "plan is one delivery. Split the work into plans of at most {d} steps, or " ++
+                "merge steps. No plan was made and none was replaced.",
+            .{ step_list.len, planner.PLAN_STEPS_MAX, planner.PLAN_STEPS_MAX },
+        ), .failed = true };
         if (coordination.coordinator.caller.role == .reviewer) {
             return .{ .text = REVIEWER_STARTS, .failed = true };
         }
-        const steps = try arena.alloc(StepOut, args.steps.len);
-        for (args.steps, steps, 1..) |input, *out, number| {
+        const steps = try arena.alloc(StepOut, step_list.len);
+        for (step_list, steps, 1..) |input, *out, number| {
             const in = (parse_plan_step(arena, input) catch |err|
                 return bad_args(arena, .plan, err)) orelse return invalid_plan_step(arena, number);
             out.* = .{
@@ -2014,65 +2037,130 @@ fn query(
     return coordination.coordinator.call(arena, .query, args_json);
 }
 
-/// me(), parent(), children(), siblings(): the caller's run, its parent run (each a
-/// table, or nil), its child runs or the other runs of its parent (each a list), as
-/// {id, name, state, plan, step}.
+/// The entry of a main session, which has no run row: me() in the session, and the parent()
+/// of a worker it started. The reference names it "main" with the state "session".
+const SESSION_NAME = "main";
+const SESSION_STATE = "session";
+/// The JSON of the runs stays below this size, so the codemode metadata stays below 4 KiB.
+const RUNS_JSON_MAX = 3800;
+
+/// me(), parent(), children(), siblings(): the caller's run, its parent run (each a table,
+/// or nil), its child runs or the other runs of its parent (each a list), as {id, name,
+/// state, kind, phase, reason, plan, step}. A main session is the entry of kind "session".
+/// Live runs come first (oldest first), then ended ones (newest first).
 fn runs_of(
     coordination: *Coordination,
     arena: Allocator,
     helper: helpers_module.Helper,
 ) Allocator.Error!catalog_module.Result {
+    const me = coordination.coordinator.caller.id;
+    const self = coordination.run_row(arena, me) catch |err|
+        return failed(arena, @tagName(helper), err);
+    const session_entry =
+        "{{\"id\":\"{s}\",\"name\":\"" ++ SESSION_NAME ++ "\",\"state\":\"" ++ SESSION_STATE ++
+        "\",\"kind\":\"session\",\"plan\":0,\"step\":0}}";
+    switch (helper) {
+        .me => if (self == null and std.mem.startsWith(u8, me, "sup:")) return .{
+            .text = try arena.print("{s} (" ++ SESSION_NAME ++ ") · " ++ SESSION_STATE ++
+                " · this session; msg to=\"{s}\" reaches it", .{ me, me }),
+            .details_json = try arena.print(session_entry, .{me}),
+        },
+        .parent => if (self) |run| if (run.parent.len > 0) {
+            const up = coordination.run_row(arena, run.parent) catch |err|
+                return failed(arena, @tagName(helper), err);
+            if (up == null) return .{
+                .text = try arena.print("{s} (" ++ SESSION_NAME ++ ") · " ++ SESSION_STATE ++
+                    " · the session that started you; msg to=\"{s}\" or to=\"supervisor\" " ++
+                    "reaches it", .{ run.parent, run.parent }),
+                .details_json = try arena.print(session_entry, .{run.parent}),
+            };
+        },
+        .children, .siblings => {},
+        else => unreachable,
+    }
     const sql = switch (helper) {
-        .me => "SELECT id, name, state, plan, step FROM run WHERE id = ?1",
-        .parent => "SELECT id, name, state, plan, step FROM run WHERE id = (SELECT parent FROM " ++
-            "run WHERE id = ?1)",
-        .children => "SELECT id, name, state, plan, step FROM run WHERE parent = ?1 ORDER BY " ++
-            "created, id",
-        .siblings => "SELECT id, name, state, plan, step FROM run WHERE parent = (SELECT parent " ++
-            "FROM run WHERE id = ?1) AND id <> ?1 ORDER BY created, id",
+        .me => "SELECT data FROM run WHERE id = ?1",
+        .parent => "SELECT data FROM run WHERE id = (SELECT parent FROM run WHERE id = ?1)",
+        .children => "SELECT data FROM run WHERE parent = ?1 ORDER BY created, id LIMIT ?2",
+        .siblings => "SELECT data FROM run WHERE parent = (SELECT parent FROM run WHERE " ++
+            "id = ?1) AND id <> ?1 ORDER BY created, id LIMIT ?2",
         else => unreachable,
     };
-    const one = helper == .me or helper == .parent;
-    var text: std.Io.Writer.Allocating = .init(arena);
-    var rows: std.Io.Writer.Allocating = .init(arena);
-    var count: u32 = 0;
+    var runs: std.ArrayList(run_module.Run) = .empty;
     {
         var statement = coordination.db.prepare(sql) catch |err|
             return failed(arena, @tagName(helper), err);
         defer statement.finalize();
-        statement.bind_text(
-            1,
-            coordination.coordinator.caller.id,
-        ) catch |err| return failed(arena, @tagName(helper), err);
+        statement.bind_text(1, me) catch |err| return failed(arena, @tagName(helper), err);
+        if (helper == .children or helper == .siblings) {
+            statement.bind_int(2, db_module.ROWS_MAX) catch |err|
+                return failed(arena, @tagName(helper), err);
+        }
         while (statement.step() catch |err| return failed(arena, @tagName(helper), err)) {
-            const row = .{
-                .id = statement.column_text(0),
-                .name = statement.column_text(1),
-                .state = statement.column_text(2),
-                .plan = statement.column_int(3),
-                .step = statement.column_int(4),
-            };
-            if (count > 0) rows.writer.writeByte(',') catch return error.OutOfMemory;
-            std.json.Stringify.value(row, .{}, &rows.writer) catch return error.OutOfMemory;
-            text.writer.print("{s}{s} {s}{s}{s}", .{
-                if (count > 0) "\n" else "",
-                row.id,
-                row.state,
-                if (row.name.len > 0) " " else "",
-                row.name,
-            }) catch return error.OutOfMemory;
-            count += 1;
-            if (one) break;
+            const run = run_module.Run.decode(arena, statement.column_text(0)) catch |err|
+                return failed(arena, @tagName(helper), err);
+            try runs.append(arena, run);
         }
     }
-    if (one) return .{ .text = if (count == 0)
-        "no run"
-    else
-        text.written(), .details_json = if (count == 0) "null" else rows.written() };
+    // Live runs in creation order, then ended runs, the newest first.
+    const ordered = try arena.alloc(run_module.Run, runs.items.len);
+    var count: usize = 0;
+    for (runs.items) |run| if (!run.state.terminal()) {
+        ordered[count] = run;
+        count += 1;
+    };
+    var index = runs.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (!runs.items[index].state.terminal()) continue;
+        ordered[count] = runs.items[index];
+        count += 1;
+    }
+    std.debug.assert(count == ordered.len);
+    var text: std.Io.Writer.Allocating = .init(arena);
+    var rows: std.Io.Writer.Allocating = .init(arena);
+    for (ordered, 0..) |*run, shown| {
+        const status = Status.read(run, .{}).status;
+        const row = try arena.print("{{\"id\":{f},\"name\":{f},\"state\":\"{t}\"," ++
+            "\"kind\":\"worker\",\"phase\":\"{t}\",\"reason\":\"{t}\",\"plan\":{d}," ++
+            "\"step\":{d}}}", .{
+            std.json.fmt(run.id, .{}), std.json.fmt(run.name, .{}), run.state, status.phase,
+            status.reason,             run.plan,                    run.step,
+        });
+        // One byte for the opening bracket of the list.
+        if (1 + rows.written().len + row.len > RUNS_JSON_MAX) {
+            text.writer.print("\n({d} more not listed: the oldest ended go first)", .{
+                ordered.len - shown,
+            }) catch return error.OutOfMemory;
+            break;
+        }
+        const tree = tree_usage(coordination.db, run.id) catch |err|
+            return failed(arena, @tagName(helper), err);
+        if (shown > 0) {
+            text.writer.writeByte('\n') catch return error.OutOfMemory;
+            rows.writer.writeByte(',') catch return error.OutOfMemory;
+        }
+        run_line_write(&text.writer, run, status, tree) catch return error.OutOfMemory;
+        rows.writer.writeAll(row) catch return error.OutOfMemory;
+    }
+    const empty = try arena.print("No {t}.", .{helper});
+    if (helper == .me or helper == .parent) return .{
+        .text = if (ordered.len == 0) empty else text.written(),
+        .details_json = if (ordered.len == 0) "null" else rows.written(),
+    };
     return .{
-        .text = if (count == 0) "no runs" else text.written(),
+        .text = if (ordered.len == 0) empty else text.written(),
         .details_json = try arena.print("[{s}]", .{rows.written()}),
     };
+}
+
+/// The decoded row of run `id`; null when there is none.
+fn run_row(coordination: *Coordination, arena: Allocator, id: []const u8) !?run_module.Run {
+    var statement = try coordination.db.prepare("SELECT data FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return null;
+    return try run_module.Run.decode(arena, statement.column_text(0));
 }
 
 const LookArgs = struct { id: []const u8 = "", minutes: f64 = 0 };
@@ -2548,6 +2636,11 @@ fn worker(
                 "worker cancel: {s} is not a run you started",
                 .{found.id},
             ), .failed = true };
+        // An ended run has nothing to cancel; a resume continues it.
+        if (state.terminal()) return .{ .text = try arena.print(
+            "{s} has ended: worker action=resume id={s} text=... continues it with its context",
+            .{ found.id, found.id },
+        ), .failed = true };
         const reply = request(
             coordination,
             arena,
@@ -2563,7 +2656,8 @@ fn worker(
             "worker cancel: {s}",
             .{reply.@"error"},
         ), .failed = true };
-        return .{ .text = try arena.print("Done: cancel {s}.", .{found.id}) };
+        const text = try arena.print("Done: cancel {s}.", .{found.id});
+        return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (act_model) {
         if (model.len > 0) {
@@ -2602,29 +2696,16 @@ fn worker(
                 id, model, thinking,
             });
         } else try arena.print("Done: {s} now runs on {s}.", .{ id, model });
-        return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .id = found.id, .state = state, .text = text },
-            .{},
-        ) };
+        return with_text(arena, .{ .text = text }, .{ .text = .{ .text = text } });
     }
     if (args.brief) {
         const task = coordination.task_of(arena, found.id) catch |err|
             return failed(arena, "worker", err);
-        return .{ .text = task, .details_json = try std.json.Stringify.valueAlloc(
-            arena,
-            .{ .id = found.id, .state = state, .text = task },
-            .{},
-        ) };
+        return with_text(arena, .{ .text = task }, .{ .text = .{ .text = task } });
     }
     const shown = coordination.worker_text(arena, &found, .status, 0, "") catch |err|
         return failed(arena, "worker", err);
-    const text = shown.text;
-    return .{ .text = text, .details_json = try std.json.Stringify.valueAlloc(
-        arena,
-        .{ .id = found.id, .state = state, .text = text },
-        .{},
-    ) };
+    return with_text(arena, .{ .text = shown.text }, .{ .text = .{ .text = shown.text } });
 }
 
 fn steer_worker(
@@ -4815,6 +4896,101 @@ test "codemode helpers: worker look reads the stored task, mail, branch and chil
     try testing.expectEqual(1, children.len);
     try testing.expectEqualStrings("reader", children[0].object.get("name").?.string);
     try testing.expectEqualStrings("sleeping", children[0].object.get("state").?.string);
+}
+
+test "runner coordination: plan create, the family and worker give the reference results" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var clock: clock_module.FakeClock = .{ .wall = 61_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .root = "/p",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p", .role = .main },
+    });
+    defer coordination.deinit();
+    const step_form = " A step is a string or {title=\"...\" (required), summary?=\"...\", " ++
+        "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
+    const no_steps = "plan create needs at least one step (steps={\"...\"} or {{title=\"...\"}}).";
+    const creates = [_]struct { args: []const u8, text: []const u8 }{
+        .{ .args = "{\"title\":\"t\"}", .text = no_steps },
+        // An empty script table is an object, not a list: no steps.
+        .{ .args = "{\"title\":\"t\",\"steps\":{}}", .text = no_steps },
+        .{
+            .args = "{\"title\":\" \",\"steps\":[{\"title\":\"a\"}]}",
+            .text = "plan create needs a title.",
+        },
+        .{
+            .args = "{\"title\":\"t\",\"steps\":[{\"accept\":[\"a\"]}]}",
+            .text = "plan.steps[1].title is required." ++ step_form,
+        },
+        .{
+            .args = "{\"title\":\"t\",\"steps\":" ++
+                "[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}",
+            .text = "plan create: 9 steps (design steps count), the most a plan has is 8: " ++
+                "a plan is one delivery. Split the work into plans of at most 8 steps, or " ++
+                "merge steps. No plan was made and none was replaced.",
+        },
+    };
+    for (creates) |case| {
+        const result = try coordination.plan(arena, case.args);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    // A start without a run or an error omits the key.
+    const starts = try with_text(arena, .{ .text = "x" }, .{ .plan = .{
+        .plan = 1,
+        .starts = &.{ .{ .step = 1, .run = "yw_a" }, .{ .step = 3, .@"error" = "no" } },
+        .text = "x",
+    } });
+    try testing.expectEqualStrings("{\"plan\":1,\"starts\":[{\"step\":1,\"run\":\"yw_a\"}," ++
+        "{\"step\":3,\"error\":\"no\"}],\"text\":\"x\"}", starts.details_json);
+
+    // A main session has no run: me() is its entry; it has no parent.
+    const me = try coordination.runs_of(arena, .me);
+    try testing.expectEqualStrings("{\"id\":\"sup:s_1\",\"name\":\"main\"," ++
+        "\"state\":\"session\",\"kind\":\"session\",\"plan\":0,\"step\":0}", me.details_json);
+    try testing.expectEqualStrings("sup:s_1 (main) · session · this session; " ++
+        "msg to=\"sup:s_1\" reaches it", me.text);
+    const parent = try coordination.runs_of(arena, .parent);
+    try testing.expectEqualStrings("null", parent.details_json);
+    try testing.expectEqualStrings("No parent.", parent.text);
+    const none = try coordination.runs_of(arena, .children);
+    try testing.expectEqualStrings("[]", none.details_json);
+    try testing.expectEqualStrings("No children.", none.text);
+    // Live children first (oldest first), then ended ones (newest first).
+    const rows = [_]run_module.Run{
+        .{ .id = "yw_old", .parent = "sup:s_1", .name = "old", .state = .done, .created_ms = 1 },
+        .{ .id = "yw_live", .parent = "sup:s_1", .name = "live", .state = .running },
+        .{ .id = "yw_new", .parent = "sup:s_1", .name = "new", .state = .done, .created_ms = 3 },
+    };
+    for (&rows) |*row| try db_module.run_put(coordination.db, gpa, row, "s_1", null);
+    const children = try coordination.runs_of(arena, .children);
+    const want_children = "[{\"id\":\"yw_live\",\"name\":\"live\"," ++
+        "\"state\":\"running\",\"kind\":\"worker\",\"phase\":\"running\"," ++
+        "\"reason\":\"working\",\"plan\":0,\"step\":0}," ++
+        "{\"id\":\"yw_new\",\"name\":\"new\",\"state\":\"done\",\"kind\":\"worker\"," ++
+        "\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}," ++
+        "{\"id\":\"yw_old\",\"name\":\"old\",\"state\":\"done\",\"kind\":\"worker\"," ++
+        "\"phase\":\"done\",\"reason\":\"answered\",\"plan\":0,\"step\":0}]";
+    try testing.expectEqualStrings(want_children, children.details_json);
+    const live_line = "yw_live (live) · worker · running";
+    try testing.expect(std.mem.startsWith(u8, children.text, live_line));
+
+    // An ended run has nothing to cancel; status gives only its text.
+    const cancel = try coordination.worker(arena, "{\"id\":\"yw_new\",\"cancel\":true}");
+    try testing.expect(cancel.failed);
+    try testing.expectEqualStrings("yw_new has ended: worker action=resume id=yw_new text=... " ++
+        "continues it with its context", cancel.text);
+    const status = try coordination.worker(arena, "{\"id\":\"yw_new\"}");
+    try testing.expect(!status.failed);
+    const status_data = (try parse_args(std.json.Value, arena, status.details_json)).object;
+    try testing.expectEqual(1, status_data.count());
+    try testing.expectEqualStrings(status.text, status_data.get("text").?.string);
 }
 
 test "workers filters and bulk cleanup dry run keep rows, branches and files" {
