@@ -8,6 +8,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const sqlite = @import("../store/sqlite.zig");
 const catalog_module = @import("../codemode/catalog.zig");
+const is_print = @import("../lua/support/unicode_print.zig").is_print;
 
 const Result = catalog_module.Result;
 
@@ -214,8 +215,12 @@ pub fn tool(
         };
     const text = string_field(value, "link");
     const link = try parse(arena, text) orelse {
-        const quoted = try quote(arena, text);
-        return failed(try arena.print("read_link: {s} is not a session link", .{quoted}));
+        var quoted: std.Io.Writer.Allocating = .init(arena);
+        quote_write(&quoted.writer, text) catch return error.OutOfMemory;
+        return failed(try arena.print(
+            "read_link: {s} is not a session link",
+            .{quoted.written()},
+        ));
     };
     const no_session = try arena.print("invalid link: no session {s}", .{link.id});
     const path = (if (io) |found_io| try find(arena, found_io, runs, link.id) else null) orelse
@@ -246,31 +251,50 @@ fn failed(text: []const u8) Result {
     return .{ .text = text, .failed = true };
 }
 
-/// The text in double quotes, with its quotes, backslashes and control bytes escaped.
-fn quote(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len + 2);
-    try out.append(arena, '"');
-    for (text) |byte| {
-        const escape: ?u8 = switch (byte) {
-            '"' => '"',
-            '\\' => '\\',
-            0x07 => 'a',
-            0x08 => 'b',
-            0x0c => 'f',
-            '\n' => 'n',
-            '\r' => 'r',
-            '\t' => 't',
-            0x0b => 'v',
-            else => null,
-        };
-        if (escape) |letter| {
-            try out.appendSlice(arena, &.{ '\\', letter });
-        } else if (byte < 0x20 or byte == 0x7f) {
-            try out.print(arena, "\\x{x:0>2}", .{byte});
-        } else try out.append(arena, byte);
+/// `text` in double quotes: a printable character (a letter, number, punctuation or symbol)
+/// as itself, `"` and `\` escaped, a control by its letter (\n), another character by its code
+/// (\x01, \u0301, \U000e0001), a byte that is not UTF-8 as \x##.
+pub fn quote_write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    var index: usize = 0;
+    while (index < text.len) {
+        const byte = text[index];
+        if (byte < 0x80) {
+            index += 1;
+            switch (byte) {
+                '"' => try w.writeAll("\\\""),
+                '\\' => try w.writeAll("\\\\"),
+                0x07 => try w.writeAll("\\a"),
+                0x08 => try w.writeAll("\\b"),
+                0x1b => try w.writeAll("\\e"),
+                0x0c => try w.writeAll("\\f"),
+                '\n' => try w.writeAll("\\n"),
+                '\r' => try w.writeAll("\\r"),
+                '\t' => try w.writeAll("\\t"),
+                0x0b => try w.writeAll("\\v"),
+                0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try w.writeByte(byte),
+                else => try w.print("\\x{x:0>2}", .{byte}),
+            }
+            continue;
+        }
+        const width = std.unicode.utf8ByteSequenceLength(byte) catch 0;
+        const rune: ?u21 = if (width > 0 and index + width <= text.len)
+            std.unicode.utf8Decode(text[index..][0..width]) catch null
+        else
+            null;
+        if (rune) |given| {
+            if (is_print(given)) {
+                try w.writeAll(text[index..][0..width]);
+            } else if (given <= 0xffff) {
+                try w.print("\\u{x:0>4}", .{given});
+            } else try w.print("\\U{x:0>8}", .{given});
+            index += width;
+        } else {
+            try w.print("\\x{x:0>2}", .{byte});
+            index += 1;
+        }
     }
-    try out.append(arena, '"');
-    return out.items;
+    try w.writeByte('"');
 }
 
 const testing = std.testing;
@@ -366,6 +390,22 @@ test "read_link: the tool texts; a link that does not parse; no session" {
         "read_link: \"a \\\"b\\\"\\\\\\x01\\n\" is not a session link",
         quoted.text,
     );
+    // Unicode that does not print is escaped by its code.
+    const unicode = try call(arena, runs, "\x1b\u{200b}\u{a0}é\u{e000}\u{1f600}\u{e0001}");
+    try testing.expectEqualStrings(
+        "read_link: \"\\e\\u200b\\u00a0é\\ue000\u{1f600}\\U000e0001\" is not a session link",
+        unicode.text,
+    );
+    // A combining mark does not print; U+0345 is a lowercase letter too.
+    const marks = try call(arena, runs, "e\u{301}\u{345}\u{85}\x7f");
+    try testing.expectEqualStrings(
+        "read_link: \"e\\u0301\u{345}\\u0085\\x7f\" is not a session link",
+        marks.text,
+    );
+    // A byte that is not UTF-8 by its value: a bad lead, a surrogate, a cut sequence.
+    var bytes: std.Io.Writer.Allocating = .init(arena);
+    try quote_write(&bytes.writer, "a\xffb\xed\xa0\x80\xe2\x82");
+    try testing.expectEqualStrings("\"a\\xffb\\xed\\xa0\\x80\\xe2\\x82\"", bytes.written());
     // A run folder's name starts with yw_: a hex id is never its prefix.
     const missing = try call(arena, runs, "ymir:019a2b3c");
     try testing.expect(missing.failed);
