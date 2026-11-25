@@ -240,7 +240,7 @@ test "one-shot session close: a new connection on a dropped link, cancel, late e
             } else return error.NoUnsubscribe;
         }
         var responder = try io.concurrent(serve_close, .{&listener});
-        defer responder.cancel(io) catch {};
+        defer responder.cancel(io) catch |err| std.log.debug("close responder: {t}", .{err});
         const ended = if (case == .canceled) run.cancel(io) else run.await(io);
         try responder.await(io);
         switch (case) {
