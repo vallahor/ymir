@@ -1507,9 +1507,11 @@ fn thread_main(procs: *Procs) void {
     };
     procs.ready.set(procs.io);
     var events: [32]Event = undefined;
-    procs.service();
     while (!procs.quit.load(.acquire)) {
-        const ready = procs.loop.wait(&events, null) catch |err| switch (err) {
+        // Sample before service so completion cannot strand a pending slot in an infinite wait.
+        const timeout: ?u64 = if (procs.guard.ps_ready()) null else POLL_MS * std.time.ns_per_ms;
+        procs.service();
+        const ready = procs.loop.wait(&events, timeout) catch |err| switch (err) {
             error.WrongThread => unreachable,
             error.SystemResources => {
                 procs.fail_all();
@@ -1517,7 +1519,6 @@ fn thread_main(procs: *Procs) void {
             },
         };
         for (ready) |ev| procs.dispatch(ev);
-        procs.service();
     }
     for (0..TOTAL_SLOTS) |index| procs.release(index);
     if (!IS_WINDOWS) {
@@ -1708,6 +1709,7 @@ fn close_retired(procs: *Procs, i: usize) void {
 
 /// Acts on what callers asked: starts, sends, cancels, releases, and keeps warm shells.
 fn service(procs: *Procs) void {
+    var stopped: [TOTAL_SLOTS]bool = @splat(false);
     var starts: [TOTAL_SLOTS]bool = @splat(false);
     var sends: [TOTAL_SLOTS]bool = @splat(false);
     var cancels: [TOTAL_SLOTS]outcome.Stop = @splat(.none);
@@ -1731,6 +1733,13 @@ fn service(procs: *Procs) void {
     for (&procs.slots, 0..) |*slot, index| {
         switch (slot.phase) {
             .start_pending => {
+                if (slot.cancel != .none) {
+                    slot.stop = slot.cancel;
+                    slot.fail_start(.system_resources);
+                    stopped[index] = true;
+                    continue;
+                }
+                if (procs.slot_profiled(slot) and !procs.guard.ps_ready()) continue;
                 slot.phase = .running;
                 starts[index] = true;
             },
@@ -1751,6 +1760,10 @@ fn service(procs: *Procs) void {
         if (releases[index]) {
             procs.release(index);
             procs.set_phase(index, .free);
+        }
+        if (stopped[index]) {
+            procs.finish(index);
+            continue;
         }
         if (starts[index]) {
             procs.start_shell(index);
@@ -1782,6 +1795,7 @@ fn refill(procs: *Procs) void {
         .acquire,
     )) return;
     for (0..procs.profiles.len) |profile| {
+        if (procs.profiles[profile] != null and !procs.guard.ps_ready()) continue;
         const chosen = blk: {
             procs.mutex.lockUncancelable(procs.io);
             defer procs.mutex.unlock(procs.io);

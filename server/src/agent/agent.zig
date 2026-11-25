@@ -225,6 +225,9 @@ answer_event: std.Io.Event = .unset,
 /// Set when the runner asks for output after the message boundary.
 boundary_event: std.Io.Event = .unset,
 answer_allow: ?bool = null,
+/// The user's note on a deny, guarded by the lock: `answer_note[0..answer_note_len]`.
+answer_note: [seam.NOTE_BYTES_MAX]u8 = undefined,
+answer_note_len: u32 = 0,
 
 /// The most model requests of one turn.
 pub const STEPS_MAX: u32 = 256;
@@ -652,6 +655,7 @@ const vtable: seam.Agent.VTable = .{
     .abort = vt_abort,
     .next = vt_next,
     .answer = vt_answer,
+    .deny_note = vt_deny_note,
     .stats = vt_stats,
     .capture = vt_capture,
     .payload = vt_payload,
@@ -901,13 +905,25 @@ fn vt_next(context: *anyopaque) ?seam.Output {
 }
 
 fn vt_answer(context: *anyopaque, key: seam.ApprovalKey, allow: bool) void {
-    const native = from(context);
+    from(context).answer_with(key, allow, "");
+}
+
+fn vt_deny_note(context: *anyopaque, key: seam.ApprovalKey, note: []const u8) void {
+    from(context).answer_with(key, false, note);
+}
+
+/// The answer to the waiting approval of `key`; a deny may carry the user's note.
+fn answer_with(native: *Native, key: seam.ApprovalKey, allow: bool, note: []const u8) void {
+    assert(note.len <= seam.NOTE_BYTES_MAX);
+    if (allow) assert(note.len == 0);
     native.lock();
     defer native.unlock();
     if (!native.waiting_approval or native.answer_allow != null) return;
     if (key.nonce != native.approval_nonce) return;
     if (!std.mem.eql(u8, native.waiting_call, key.call_id)) return;
     native.answer_allow = allow;
+    @memcpy(native.answer_note[0..note.len], note);
+    native.answer_note_len = @intCast(note.len);
     native.answer_event.set(native.io);
 }
 
@@ -2870,14 +2886,24 @@ fn run_batch(native: *Native) TurnError!bool {
         slot.allowed = try native.admit_result(slot, native.gate.settle(arena, pending));
     }
     // The tree before the batch: a change no edit explains shows after it.
-    const first_batch = native.guide.print == null;
     try native.guide.begin(native.io, native.config.parts.cwd);
     // A long round keeps the cache warm; its pings end with the round, before its results.
     native.ping_round_start(slots[0..count_calls]);
     defer native.ping_round_end();
     const plan = tools_module.plan_of(lanes[0..count_calls]);
     var calls_buffer: [CALLS_MAX]tools_module.Call = undefined;
+    // The state after the last writing step is taken once the ends went out: the results
+    // do not wait for it. A next step starts after the state of the step before it.
+    var after_calls: []const tools_module.Call = &.{};
+    errdefer if (after_calls.len > 0) native.hooks.vtable.after_writes(
+        native.hooks.context,
+        after_calls,
+    );
     for (plan.items()) |step| {
+        if (after_calls.len > 0) {
+            native.hooks.vtable.after_writes(native.hooks.context, after_calls);
+            after_calls = &.{};
+        }
         const order = plan.calls_of(step);
         if (native.stopped() and !native.stream_ready) break;
         switch (step.kind) {
@@ -2885,7 +2911,7 @@ fn run_batch(native: *Native) TurnError!bool {
                 for (order, 0..) |index, k| calls_buffer[k] = slots[index].call;
                 native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..order.len]);
                 for (order) |index| try native.run_one(&slots[index]);
-                native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..order.len]);
+                after_calls = calls_buffer[0..order.len];
             },
             .bash => {
                 // A shell command, codemode or an MCP tool may change files too: the hooks
@@ -2893,15 +2919,9 @@ fn run_batch(native: *Native) TurnError!bool {
                 calls_buffer[0] = slots[order[0]].call;
                 if (!native.stream_ready) native.hooks.vtable.before_writes(native.hooks.context, calls_buffer[0..1]);
                 const ran = native.run_one(&slots[order[0]]);
-                native.hooks.vtable.after_writes(native.hooks.context, calls_buffer[0..1]);
+                after_calls = calls_buffer[0..1];
                 native.stream_ready = false;
                 try ran;
-                if (first_batch and order[0] == 0 and slots[0].result.streamed) {
-                    // The first streamed script belongs to the answer. Its tree is the
-                    // batch baseline, but its explicit edits still count from its call rows.
-                    native.guide.print = null;
-                    try native.guide.begin(native.io, native.config.parts.cwd);
-                }
             },
             .reads => try native.run_reads(slots[0..count_calls], order),
         }
@@ -3010,6 +3030,10 @@ fn run_batch(native: *Native) TurnError!bool {
     for (slots[0..count_calls], blocks) |*slot, block| {
         try native.push_tool_end(slot, block.tool_result.parts[0].text);
     }
+    if (after_calls.len > 0) {
+        native.hooks.vtable.after_writes(native.hooks.context, after_calls);
+        after_calls = &.{};
+    }
     try native.history.append(.{ .role = .user, .blocks = blocks });
     saved_results = true;
     try native.rewind_after();
@@ -3098,17 +3122,10 @@ fn rewind_after(native: *Native) TurnError!void {
             state.force,
         ) else rewind_module.FILES_OFF;
         const report = try arena.dupe(u8, state.report.items);
-        const step = if (native.config.rewind_plan) |plan|
-            plan.apply(arena, state, native.clock.wall_ms()) catch |err| no_brief: {
-                std.log.warn("rewind: the step brief was not saved: {t}", .{err});
-                break :no_brief "";
-            }
-        else
-            "";
+        const step = try arena.dupe(u8, state.step_note.items);
         const mark = state.mark;
         state.report.clearRetainingCapacity();
-        state.brief.clearRetainingCapacity();
-        state.step_done = false;
+        state.step_note.clearRetainingCapacity();
         state.mark = .none;
         state.rewound = true;
         state.files = false;
@@ -3372,7 +3389,14 @@ fn run_rewind(
     args_json: []const u8,
 ) rewind_module.Result {
     const native: *Native = @ptrCast(@alignCast(context));
-    const result = native.rewind.call(native.gpa, arena, name, args_json) catch return .{
+    const result = native.rewind.call(
+        native.gpa,
+        arena,
+        name,
+        args_json,
+        native.config.rewind_plan,
+        native.clock.wall_ms(),
+    ) catch return .{
         .text = "out of memory",
         .is_error = true,
     };
@@ -3478,11 +3502,31 @@ fn admit_result(native: *Native, slot: *Slot, result: seam.GateResult) TurnError
             const refused = try arena.dupe(u8, approval.refused);
             // A stop during the wait refuses the call, as a deny: the user did not allow it.
             if (try native.wait_approval(approval)) return true;
-            slot.result = .{ .text = refused, .is_error = true };
+            const text = try native.refusal_with_note(arena, refused);
+            slot.result = .{ .text = text, .is_error = true };
             slot.refused = true;
             return false;
         },
     }
+}
+
+/// The refusal of a denied ask. The user's note, when one came, ends it in place of its
+/// last full stop: "Blocked: ... (the rule): note".
+fn refusal_with_note(
+    native: *Native,
+    arena: Allocator,
+    refused: []const u8,
+) Allocator.Error![]const u8 {
+    native.lock();
+    defer native.unlock();
+    if (native.answer_allow orelse true) return refused;
+    const note = native.answer_note[0..native.answer_note_len];
+    if (note.len == 0) return refused;
+    const head = if (std.mem.endsWith(u8, refused, "."))
+        refused[0 .. refused.len - 1]
+    else
+        refused;
+    return arena.print("{s}: {s}", .{ head, note });
 }
 
 fn wait_approval(
@@ -3494,6 +3538,7 @@ fn wait_approval(
     assert(!native.waiting_approval);
     native.answer_event.reset();
     native.answer_allow = null;
+    native.answer_note_len = 0;
     const nonce: seam.ApprovalNonce = @fromBackingInt(@backingInt(native.approval_nonce) + 1);
     native.approval_nonce = nonce;
     native.waiting_approval = true;
