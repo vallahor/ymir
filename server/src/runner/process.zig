@@ -10733,7 +10733,6 @@ test "bench request: chat bytes with a discovered MCP tool" {
     try expect_model_request(.all, .chat, capture, .mcp_tool);
 }
 
-
 test "workspace trust: a private state reads the HOME store and changes none of its files" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
