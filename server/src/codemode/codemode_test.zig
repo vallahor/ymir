@@ -834,6 +834,7 @@ fn refuse_writes(
     _: *anyopaque,
     arena: std.mem.Allocator,
     calls: []const prerun_module.LiteralCall,
+    _: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
         if (std.mem.eql(u8, call.name, "write")) return arena.print(
@@ -875,6 +876,7 @@ fn refuse_tools(
     _: *anyopaque,
     arena: std.mem.Allocator,
     calls: []const prerun_module.LiteralCall,
+    _: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
         if (call.native) return arena.print("{s} its tools.{s}{{...}} call.", .{
@@ -1938,6 +1940,7 @@ fn refuse_deny(
     _: *anyopaque,
     arena: std.mem.Allocator,
     calls: []const prerun_module.LiteralCall,
+    _: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
     for (calls) |call| {
         if (std.mem.find(u8, call.args, "DENY") != null) return arena.print(

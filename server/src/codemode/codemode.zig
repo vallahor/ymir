@@ -121,12 +121,20 @@ pub const Expect = enum { ok, fail, any };
 /// The pre-run check: the refusal text for the literal calls of the parse ("": the script may
 /// run). The policy check of the agent lives behind it (policy/prerun.zig).
 pub const Prerun = struct {
+    parent_id: []const u8 = "",
     context: *anyopaque,
     check: *const fn (
         context: *anyopaque,
         arena: Allocator,
         calls: []const prerun_module.LiteralCall,
+        parent_id: []const u8,
     ) Allocator.Error![]const u8,
+
+    pub fn bind(check: ?Prerun, id: []const u8) ?Prerun {
+        var bound = check orelse return null;
+        bound.parent_id = id;
+        return bound;
+    }
 };
 
 /// The check of one call before it starts: its refusal text, or "" when it may run.
@@ -635,7 +643,7 @@ fn prerun_refusal(
         if (call.native and !has_tool(tools, call.name)) continue;
         known.appendAssumeCapacity(call);
     }
-    return check.check(check.context, arena, known.items);
+    return check.check(check.context, arena, known.items, check.parent_id);
 }
 
 fn has_tool(tools: []const Tool, name: []const u8) bool {

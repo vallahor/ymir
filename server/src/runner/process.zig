@@ -9015,6 +9015,53 @@ test "runner process: a literal denied call refuses the script before it runs; o
     try testing.expectEqual(@as(usize, 1), script_run.audit.len);
 }
 
+test "policy_prerun: whole and streamed denials keep the parent or nested call id" {
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const policy = "{\"rules\":[{\"deny\":\"exec echo *\"}]}";
+    const literal = "tools.bash{command='echo fixture'}";
+    const Case = struct { code: []const u8, rows: usize = 1, prerun: bool = true };
+    for ([_]Case{
+        .{ .code = literal },
+        .{ .code = literal ++ "\n" ++ literal, .rows = 2 },
+        .{ .code = "pcall(function() " ++ literal ++ " end)" },
+        .{ .code = "pcall(tools.bash, {command='echo fixture'})", .prerun = false },
+        .{ .code = "pcall(os.execute, 'echo fixture')", .prerun = false },
+        .{ .code = "pcall(function() io.popen('echo fixture') end)", .prerun = false },
+    }) |case| {
+        for ([_]bool{ true, false }) |direct| {
+            const code = try std.mem.concat(arena, u8, &.{
+                "text('before')\n", case.code,
+            });
+            const received = try run_policy_call(arena, base, policy, .{
+                .direct = direct,
+                .value = if (direct)
+                    try std.json.Stringify.valueAlloc(arena, .{ .code = code }, .{})
+                else
+                    code,
+            });
+            const parent_id = if (direct) "direct" else "call_fake_1";
+            const id = if (case.prerun) parent_id else try arena.print("{s}/1", .{parent_id});
+            const want = try arena.print("{s}|bash|deny|session", .{id});
+            try testing.expectEqual(case.rows, received.audit.len);
+            for (received.audit) |row| try testing.expectEqualStrings(want, row);
+            try testing.expectEqual(case.prerun, received.is_error);
+            const prior_output = std.mem.startsWith(u8, received.output, "before");
+            // A streamed run can emit local text before the held tool calls are checked.
+            if (!case.prerun or direct) try testing.expectEqual(!case.prerun, prior_output);
+            if (case.prerun) try testing.expectEqual(0, received.nested_ends.len);
+        }
+    }
+}
+
 test "policy_prerun: a literal deny refuses the whole script; a computed one waits for its call" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -9193,7 +9240,7 @@ test "runner process: a literal inline-code bash call refuses the script; one in
     try testing.expect(std.mem.find(u8, script_run.output, instead) != null);
     // 4. One audit row, of layer inline_code, under the script's call id.
     try testing.expectEqual(@as(usize, 1), script_run.audit.len);
-    try testing.expectEqualStrings("codemode|bash|deny|inline_code", script_run.audit[0]);
+    try testing.expectEqualStrings("call_fake_1|bash|deny|inline_code", script_run.audit[0]);
 }
 
 test "runner process: a computed inline-code call is refused at dispatch and starts nothing" {

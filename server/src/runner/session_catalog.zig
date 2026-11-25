@@ -1067,9 +1067,6 @@ const PluginCatalog = struct {
 const PolicyHooks = struct {
     gate: *PolicyGate,
 
-    /// The call id of the audit rows of a pre-run refusal.
-    const CALL_ID = "codemode";
-
     fn prerun(hooks: *PolicyHooks) codemode_module.Prerun {
         return .{ .context = hooks, .check = prerun_check };
     }
@@ -1082,9 +1079,10 @@ const PolicyHooks = struct {
         context: *anyopaque,
         arena: Allocator,
         calls: []const prerun_module.LiteralCall,
+        parent_id: []const u8,
     ) Allocator.Error![]const u8 {
         const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
-        return hooks.gate.prerun(arena, calls, CALL_ID);
+        return hooks.gate.prerun(arena, calls, parent_id);
     }
 
     fn layered(context: *anyopaque) bool {
