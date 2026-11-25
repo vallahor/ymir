@@ -3294,6 +3294,7 @@ pub fn grep(
                 try json(arena, .{ .items = [_]GrepItem{}, .truncated = true })
             else
                 backend_details,
+            .wire_details = if (structured_asked) backend_details else "",
         };
         if (search.hint_from != null) return .{ .text = NO_MATCHES };
         const literal_hint = args.boolean("literal") and
@@ -3315,7 +3316,11 @@ pub fn grep(
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
             backend_details;
-        return .{ .text = text, .details_json = details };
+        return .{
+            .text = text,
+            .details_json = details,
+            .wire_details = if (structured_asked) backend_details else "",
+        };
     }
     var out: Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -3381,6 +3386,7 @@ pub fn grep(
     return .{
         .text = text,
         .details_json = details,
+        .wire_details = if (structured) backend_details else "",
         .outline_read = structured and form != .body and run.items.items.len > 0,
     };
 }

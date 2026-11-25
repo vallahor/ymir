@@ -40,6 +40,9 @@ pub const Result = struct {
     text: []const u8,
     /// The structured result as one JSON object; "" none.
     details_json: []const u8 = "",
+    /// The result of the call's wire item when it is not `details_json` ("": the same): a
+    /// structured grep's item shows the backend, as a text grep's does.
+    wire_details: []const u8 = "",
     /// The tool failed (an error, a nonzero exit, a refusal): `text` says why.
     failed: bool = false,
     /// Structured grep annotated a nonempty set of hits.

@@ -2775,12 +2775,16 @@ fn record_nested(
     const name = target.spelling();
     const args_json = call.args_json;
     const read = call.effect == .read;
+    const wire_details = if (result.wire_details.len > 0)
+        result.wire_details
+    else
+        result.details_json;
     if (runner.options.observer) |observer| observer.ended(
         observer.context,
         call.number,
         name,
         result.text,
-        result.details_json,
+        wire_details,
         result.failed,
     );
     if (runner.options.gate) |gate| {
