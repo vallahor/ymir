@@ -4309,3 +4309,28 @@ test "read defs: a real miss has no outline state, a missing grammar and a shell
         std.mem.find(u8, shell.details_json, "\"state\":\"no_upstream_outline\"") != null,
     );
 }
+
+test "read defs: a byte cut names the total and the next offset, a long line its length" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const lines = try arena.alloc(u8, 101 * 1000);
+    for (0..1000) |index| {
+        @memset(lines[index * 101 ..][0..100], 'y');
+        lines[index * 101 + 100] = '\n';
+    }
+    try fixture.put("a", lines);
+    const page = try fixture.call(files.read, "{\"path\":\"a\"}", false);
+    try testing.expect(!page.failed);
+    try testing.expect(std.mem.find(u8, page.text, " of 1000\ntext[") != null);
+    try testing.expect(
+        std.mem.find(u8, page.text, "[output cut at 51200 bytes; read on with offset=") != null,
+    );
+    const long = try arena.alloc(u8, 3000);
+    @memset(long, 'z');
+    try fixture.put("b", long);
+    const cut = try fixture.call(files.read, "{\"path\":\"b\"}", false);
+    try testing.expect(std.mem.find(u8, cut.text, "… [line cut: 2000 of 3000 bytes shown]\n" ++
+        "[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n") != null);
+}
