@@ -2637,6 +2637,7 @@ test "codemode notes: a script that rewrote 2 existing files whole gets no note"
 const Disk = struct {
     gpa: std.mem.Allocator,
     files: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    snapshot_reads: u32 = 0,
     pending: std.ArrayList(Result) = .empty,
 
     const TOOLS = [_]Tool{
@@ -2771,6 +2772,7 @@ const Disk = struct {
         path: []const u8,
     ) std.mem.Allocator.Error!Trace.Snapshot {
         const disk: *Disk = @ptrCast(@alignCast(context));
+        disk.snapshot_reads += 1;
         const content = disk.files.get(path) orelse return .absent;
         return .{ .content = try arena.dupe(u8, content) };
     }
@@ -2805,6 +2807,60 @@ const Disk = struct {
         );
     }
 };
+
+test "codemode: a denied write takes active snapshots before the gate but never dispatches" {
+    const Audit = struct {
+        disk: *Disk,
+        reads: ?u32 = null,
+        has_snapshot: bool = false,
+
+        fn check(
+            context: *anyopaque,
+            _: std.mem.Allocator,
+            _: []const u8,
+            args: []const u8,
+            _: u32,
+        ) std.mem.Allocator.Error![]const u8 {
+            const audit: *@This() = @ptrCast(@alignCast(context));
+            audit.reads = audit.disk.snapshot_reads;
+            audit.has_snapshot = std.mem.find(u8, args, "prior snapshot bytes") != null;
+            return "write refused";
+        }
+    };
+    const Case = struct { pieces: @import("../harness/outcome_pieces.zig").Pieces, reads: u32 };
+    for ([_]Case{
+        .{ .pieces = .initOne(.revert), .reads = 1 },
+        .{ .pieces = .initMany(&.{ .trace, .revert }), .reads = 2 },
+    }) |case| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        var disk: Disk = .{ .gpa = testing.allocator };
+        defer disk.deinit();
+        const prior = "prior snapshot bytes";
+        try disk.put("target", prior);
+        var audit: Audit = .{ .disk = &disk };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const result = try codemode.run(
+            testing.allocator,
+            memory.allocator(),
+            disk.catalog(),
+            "tools.write{path='target', content='next'}",
+            .{
+                .stop = &stop,
+                .files = disk.workspace(),
+                .gate = .{ .context = &audit, .check = Audit.check },
+                .outcome = case.pieces,
+            },
+        );
+        try testing.expect(result.failed);
+        try expect_has(result.text, "write refused");
+        try testing.expectEqual(case.reads, audit.reads.?);
+        try testing.expectEqual(0, disk.pending.items.len);
+        try testing.expectEqualStrings(prior, disk.files.get("target").?);
+        try testing.expect(std.mem.find(u8, result.text, prior) == null);
+        try testing.expect(!audit.has_snapshot);
+    }
+}
 
 fn expect_has(text: []const u8, part: []const u8) !void {
     if (std.mem.find(u8, text, part) == null) {
