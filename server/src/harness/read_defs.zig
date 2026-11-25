@@ -554,7 +554,8 @@ fn read_answer(
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
     if (try files.is_binary(arena, data))
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
-    const metadata = source_left != null or structured;
+    // An outline shows the type of a member variable from its label.
+    const metadata = source_left != null or structured or args.boolean("outline");
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
     if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
@@ -718,13 +719,39 @@ fn keep_kinds(
 
 /// One row per definition in line order, each at the same indent: the parent of a nested one
 /// is not shown.
-fn write_rows(w: *Writer, entries: []const Entry) Writer.Error!void {
+fn write_rows(w: *Writer, entries: []const Entry, typed: bool) Writer.Error!void {
     for (entries) |entry| {
         try w.writeAll("  ");
         try w.print("{d}-{d},{t},", .{ entry.first, entry.last, entry.kind });
         try model_text.cell(w, entry.name);
+        if (typed) {
+            try w.writeByte(',');
+            try model_text.raw(w, member_type(entry));
+        }
         try w.writeByte('\n');
     }
+}
+
+/// The type of a member variable: its label (or signature) after the name ("x int"); else "".
+fn member_type(entry: Entry) []const u8 {
+    if (entry.kind != .variable or entry.parent.len == 0) return "";
+    const text = if (entry.label.len > 0) entry.label else entry.signature;
+    if (!std.mem.startsWith(u8, text, entry.name)) return "";
+    const rest = text[entry.name.len..];
+    if (!std.mem.startsWith(u8, rest, " ")) return "";
+    return std.mem.trim(u8, rest, " \t\r\n");
+}
+
+/// The outline header names a type column when one row has a type.
+fn any_typed(entries: []const Entry) bool {
+    for (entries) |entry| {
+        if (member_type(entry).len > 0) return true;
+    }
+    return false;
+}
+
+fn outline_fields(typed: bool) []const u8 {
+    return if (typed) "{lines,kind,name,type:raw}" else "{lines,kind,name}";
 }
 
 fn outline_file(
@@ -756,7 +783,7 @@ pub fn long_outline(
     data: []const u8,
 ) Allocator.Error!?Result {
     if (finder.language(full) == null) return null;
-    const source = try source_of(arena, finder, full, shown, data, 0, false);
+    const source = try source_of(arena, finder, full, shown, data, 0, true);
     if (source.entries.len == 0) return null;
     var out: Io.Writer.Allocating = .init(arena);
     out.writer.print(
@@ -775,11 +802,12 @@ fn write_outline(w: *Writer, source: Source, lines: usize) Writer.Error!void {
     else
         "definitions", source.shown });
     if (lines > 0) try w.print("{d} lines, ", .{lines});
+    const typed = any_typed(source.entries);
     try w.print(
-        "{s})\nshown: all\nsymbols[{d}]{{lines,kind,name}}:\n",
-        .{ source.language orelse NO_GRAMMAR_LABEL, count },
+        "{s})\nshown: all\nsymbols[{d}]{s}:\n",
+        .{ source.language orelse NO_GRAMMAR_LABEL, count, outline_fields(typed) },
     );
-    try write_rows(w, source.entries);
+    try write_rows(w, source.entries, typed);
 }
 
 fn folder_outline(
@@ -823,10 +851,8 @@ fn folder_outline(
             files.GREP_FILE_BYTES_MAX,
         ) catch continue;
         if (data.len > files.GREP_FILE_BYTES_MAX or files.has_nul(data)) continue;
-        const found = if (structured)
-            try finder.defs_with_metadata(scratch, file_full, data)
-        else
-            try finder.defs(scratch, file_full, data);
+        // The labels give the type column of member variables.
+        const found = try finder.defs_with_metadata(scratch, file_full, data);
         const defs = found orelse continue;
         read_count += 1;
         if (defs.len == 0) continue;
@@ -893,12 +919,14 @@ fn write_folder_outline(
             .{ read_count, code_total },
         );
     } else try w.writeAll("shown: all\n");
+    var typed = false;
+    for (groups) |entries| typed = typed or any_typed(entries);
     for (groups, 0..) |entries, index| {
         try model_text.key(w, entries[0].path);
         try w.print("[{d}]", .{entries.len});
-        if (index == 0) try w.writeAll("{lines,kind,name}");
+        if (index == 0) try w.writeAll(outline_fields(typed));
         try w.writeAll(":\n");
-        try write_rows(w, entries);
+        try write_rows(w, entries, typed);
     }
 }
 
@@ -1669,8 +1697,8 @@ fn project_root(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]con
 }
 
 fn incomplete_search(arena: Allocator, why: []const u8) Allocator.Error!Result {
-    return files.fail(arena, "incomplete symbol search: {s}; absence is not established; " ++
-        "narrow the path or use LSP/text search", .{why});
+    return files.fail(arena, "incomplete symbol search: {s}; absence is not " ++
+        "established; narrow the path or use LSP/text search", .{why});
 }
 
 /// The lines one name's candidate search counts at most, as grep's line limit; more: the
@@ -4160,4 +4188,187 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             at += found + want.len;
         }
     }
+}
+
+test "read defs: a kinds body read over the read cap lists the rest with their ranges" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // The reference's fixture: 40 procedures of about 2 KB each.
+    var big: std.ArrayList(u8) = .empty;
+    try big.appendSlice(arena, "package big\n");
+    for (0..40) |index| {
+        try big.print(arena, "\nbig_{d:0>2} :: proc() {{\n", .{index});
+        for (0..40) |_| try big.appendSlice(
+            arena,
+            "\tx := \"padding padding padding padding padding\"\n",
+        );
+        try big.appendSlice(arena, "}\n");
+    }
+    try fixture.put("big.odin", big.items);
+    const body_args = "{\"path\":\"big.odin\",\"kinds\":[\"function\"],\"body\":true}";
+    const body = try fixture.call(files.read, body_args, false);
+    try testing.expect(!body.failed);
+    try testing.expect(body.text.len <= files.READ_TEXT_MAX + 4096);
+    try testing.expect(std.mem.find(u8, body.text, "big_00 · big.odin:3-44 · 42 lines\n") != null);
+    const note = std.mem.find(u8, body.text, " more definitions over the 50 KB read cap: " ++
+        "read them with symbols=[...] or offset/limit]\nbig_") orelse 0;
+    try testing.expect(note > 0);
+    try testing.expect(std.mem.endsWith(u8, body.text, "big_39 (function) big.odin:1680-1721\n"));
+    const named_args = "{\"path\":\"big.odin\",\"symbols\":[\"big_00\",\"big_39\"],\"json\":true}";
+    const named = try fixture.call(files.read, named_args, false);
+    try testing.expect(std.mem.find(u8, named.text, "\"name\":\"big_39\"") != null);
+    try testing.expect(std.mem.find(u8, named.text, "\"more\"") == null);
+    const listed_args = "{\"path\":\"big.odin\",\"kinds\":[\"function\"],\"body\":true," ++
+        "\"json\":true}";
+    const listed = try fixture.call(files.read, listed_args, false);
+    // JSON escapes add to the text.
+    try testing.expect(std.mem.find(
+        u8,
+        listed.text,
+        ",\"more\":[{\"path\":\"big.odin\",\"name\":\"big_",
+    ) != null);
+    try testing.expect(listed.text.len <= files.READ_TEXT_MAX * 5 / 4);
+    // A file over the outline size with a grammar: the outline.
+    const outline = try fixture.call(files.read, "{\"path\":\"big.odin\"}", false);
+    try testing.expect(std.mem.startsWith(u8, outline.text, "[big.odin is "));
+    try testing.expect(std.mem.find(u8, outline.text, " KB, 1721 lines: its outline; full=true " ++
+        "reads it all, symbols=[...] the definitions, offset/limit a range]\nsummary: 40 " ++
+        "definitions in big.odin (odin)\nshown: all\nsymbols[40]{lines,kind,name}:\n" ++
+        "  3-44,function,big_00\n") != null);
+    // full=true, an offset or a file with no grammar: the lines.
+    try fixture.put("big.txt", big.items);
+    const line_args = [_][]const u8{
+        "{\"path\":\"big.odin\",\"full\":true}",
+        "{\"path\":\"big.odin\",\"offset\":1}",
+        "{\"path\":\"big.txt\"}",
+    };
+    for (line_args) |args| {
+        const lines = try fixture.call(files.read, args, false);
+        try testing.expect(
+            std.mem.find(u8, lines.text, "{line\ttext:raw}:\n  1\tpackage big\n") != null,
+        );
+    }
+}
+
+test "read defs: a real miss has no outline state, a missing grammar and a shell outline do" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package a\nknown :: proc() {}\n");
+    try fixture.put("b.kt", "fun known() {}\n");
+    try fixture.put("c.sh", "known() { :; }\n");
+    const miss = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"absent\"}", false);
+    try testing.expect(miss.failed);
+    try testing.expect(std.mem.startsWith(u8, miss.text, "no definition"));
+    // A usable outline's real miss is not a capability failure.
+    try testing.expectEqualStrings("", miss.details_json);
+    const kotlin = try fixture.call(files.read, "{\"path\":\"b.kt\",\"symbol\":\"absent\"}", false);
+    try testing.expect(kotlin.failed);
+    try testing.expect(std.mem.find(u8, kotlin.text, "absence is not established") != null);
+    try testing.expect(
+        std.mem.find(u8, kotlin.details_json, "\"state\":\"missing_install\"") != null,
+    );
+    const shell_args = "{\"path\":\"c.sh\",\"outline\":true,\"json\":true}";
+    const shell = try fixture.call(files.read, shell_args, false);
+    try testing.expect(!shell.failed);
+    try testing.expect(std.mem.startsWith(u8, shell.text, "["));
+    try testing.expect(
+        std.mem.find(u8, shell.details_json, "\"state\":\"no_upstream_outline\"") != null,
+    );
+}
+
+test "read defs: a byte cut names the total and the next offset, a long line its length" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const lines = try arena.alloc(u8, 101 * 1000);
+    for (0..1000) |index| {
+        @memset(lines[index * 101 ..][0..100], 'y');
+        lines[index * 101 + 100] = '\n';
+    }
+    try fixture.put("a", lines);
+    const page = try fixture.call(files.read, "{\"path\":\"a\"}", false);
+    try testing.expect(!page.failed);
+    try testing.expect(std.mem.find(u8, page.text, " of 1000\ntext[") != null);
+    try testing.expect(
+        std.mem.find(u8, page.text, "[output cut at 51200 bytes; read on with offset=") != null,
+    );
+    const long = try arena.alloc(u8, 3000);
+    @memset(long, 'z');
+    try fixture.put("b", long);
+    const cut = try fixture.call(files.read, "{\"path\":\"b\"}", false);
+    try testing.expect(std.mem.find(u8, cut.text, "… [line cut: 2000 of 3000 bytes shown]\n" ++
+        "[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n") != null);
+}
+
+test "read defs: fractional and text offsets read as the defaults, a cancel flag is ignored" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a", "first\r\nsecond\n");
+    // A direct read never checks the cancel flag; a batch checks it before the start.
+    var stop: std.atomic.Value(bool) = .init(true);
+    fixture.context.stop = &stop;
+    const whole = "path: a\nlines: 1-2 of 2\ntext[2\t]{line\ttext:raw}:\n  1\tfirst\n  2\tsecond\n";
+    const Case = struct { args: []const u8, failed: bool, text: []const u8 };
+    const cases = [_]Case{
+        .{ .args = "{\"path\":\"a\"}", .failed = false, .text = whole },
+        .{
+            .args = "{\"path\":\"a\",\"offset\":1.9,\"limit\":1.1}",
+            .failed = false,
+            .text = "path: a\nlines: 1-1 of 2\ntext[1\t]{line\ttext:raw}:\n  1\tfirst\n",
+        },
+        .{ .args = "{\"path\":\"a\",\"offset\":\"bad\",\"limit\":\"bad\"}", .failed = false, .text = whole },
+        .{
+            .args = "{\"path\":\".\"}",
+            .failed = true,
+            .text = ". is a folder, not a file: list it with ls{path=...} or " ++
+                "find{pattern=\"dir/**/*.ext\"}",
+        },
+    };
+    for (cases) |case| {
+        const result = try fixture.call(files.read, case.args, false);
+        try testing.expectEqual(case.failed, result.failed);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    const absent = try fixture.call(files.read, "{\"path\":\"absent\"}", false);
+    try testing.expect(absent.failed);
+    try testing.expect(std.mem.startsWith(u8, absent.text, "cannot read absent: Not_Exist"));
+}
+
+test "read defs: a C struct field is a variable in the outline, a nested struct a struct" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("n.c", "struct outer {\n    struct inner {\n        int a;\n    } in;\n" ++
+        "    int b;\n};\n\nint main(void) {\n    return 0;\n}\n");
+    const outline = try fixture.call(files.read, "{\"path\":\"n.c\",\"outline\":true}", false);
+    try testing.expectEqualStrings("summary: 6 definitions in n.c (10 lines, c)\nshown: all\n" ++
+        "symbols[6]{lines,kind,name}:\n  1-6,struct,outer\n  2-4,variable,in\n" ++
+        "  2-4,struct,inner\n  3-3,variable,a\n  5-5,variable,b\n  8-10,function,main\n", outline.text);
+}
+test "read defs: a member variable's outline row carries its type in a type column" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // The folder of the reference fixture holds only its two files.
+    try fixture.tmp.dir.deleteTree(testing.io, "src");
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n}\n\n" ++
+        "Thing :: struct {}\n");
+    const one = try fixture.call(files.read, "{\"path\":\"a.odin\",\"outline\":true}", false);
+    try testing.expectEqualStrings("summary: 3 definitions in a.odin (10 lines, odin)\nshown: all\n" ++
+        "symbols[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n  8-10,struct,Thing,\n" ++
+        "  9-9,variable,x,int\n", one.text);
+    const folder = try fixture.call(files.read, "{\"path\":\".\",\"outline\":true}", false);
+    try testing.expect(!folder.failed);
+    // The whole text of the reference binary for the same folder.
+    try testing.expectEqualStrings("summary: 6 definitions in 2 files under .\nshown: all\n" ++
+        "\"a.odin\"[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n  8-10,struct,Thing,\n" ++
+        "  9-9,variable,x,int\n\"sub/b.odin\"[3]:\n  3-5,function,helper_two,\n" ++
+        "  4-4,function,inner,\n  7-7,struct,Thing,\n", folder.text);
 }

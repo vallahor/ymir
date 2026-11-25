@@ -1020,6 +1020,8 @@ fn declaration_of(node: ts.Node) ts.Node {
 fn kind_of(arena: Allocator, kinds: *KindMemo, declaration: ts.Node) Allocator.Error!DefKind {
     const kind = try kinds.of(arena, declaration);
     if (kind != .constant and kind != .variable) return kind;
+    // A field (`struct inner {...} in;`, `x: int`) keeps its own kind: its type is not a value.
+    if (std.mem.find(u8, ts.kind(declaration), "field") != null) return kind;
     const count = @min(ts.ts_node_named_child_count(declaration), 8);
     for (0..count) |index| {
         const child = ts.ts_node_named_child(declaration, @intCast(index));
