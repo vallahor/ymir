@@ -16,6 +16,7 @@ pub fn make(
     request: Value,
     roots: []const []const u8,
     options: controls.Options,
+    settings: ?*const @import("../settings/languages.zig").Table,
 ) Allocator.Error!Outcome {
     const multi = request.object.get("paths") != null;
     const selected = if (multi) options.offset / controls.ROOT_STRIDE else 0;
@@ -27,10 +28,16 @@ pub fn make(
         try external.page(arena, ctx.tree, roots[selected], names[selected], opts, ctx.bounds.entries_max, external.BYTES_MAX)
     else
         try local.page(arena, ctx, roots[selected], names[selected], opts);
-    const page = switch (result) {
+    var page = switch (result) {
         .failure => |reason| return .{ .failure = reason },
         .page => |p| p,
     };
+    if (opts.mode == .definitions and !std.fs.path.isAbsolute(roots[selected])) {
+        const base = if (ctx.tree.kind(roots[selected]) == .file)
+            std.fs.path.dirname(roots[selected]) orelse "." else roots[selected];
+        try @import("inventory_navigation.zig").append(arena, ctx.tree, base, settings, &page);
+        try pages.render(arena, &page);
+    }
     const encoded = try std.json.Stringify.valueAlloc(arena, page, pages.ENCODE);
     if (!multi) return bounded(page.text, encoded, ctx.bounds.packet_bytes_max, opts.json);
     var value = try decode(arena, encoded);

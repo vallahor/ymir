@@ -123,8 +123,6 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
         continuation(&p, entered, i, n);
         break;
     }
-    if (opts.mode == .definitions and p.items.len > 0 and ctx.semantic == null)
-        p.lsp = &.{.{ .status = "unavailable", .detail = "no native LSP callback; lexical evidence only" }};
     try pages.render(arena, &p);
     return .{ .page = p };
 }

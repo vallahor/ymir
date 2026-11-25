@@ -914,11 +914,15 @@ test "scout inventory: declarations cite measured source and stop before the nex
         .{ .path = "src/sub/t.txt", .data = "x\n" },
     });
     defer fixture.deinit();
+    const settings: @import("../settings/languages.zig").Table = .{};
+    fixture.scout.inventory_settings = &settings;
     const args = "{\"path\":\"src\",\"depth\":2,\"limit\":1}";
     const got = try fixture.scout.call(arena, args, true);
     try testing.expect(!got.failed);
     try expect_line(got.text, "readme.md markdown [grounded: declares section target at 1-1; " ++
         "documentation role inferred]");
+    const server = "[LSP readme.md: unavailable; no configured language server for this file; ";
+    try testing.expect(std.mem.find(u8, got.text, server) != null);
     try expect_line(got.text, "  1-1 section target");
     try expect_line(got.text, "  1-1 [source; implementation role inferred] # target");
     try expect_line(got.text, "  [next: read{path=\"src/readme.md\",offset=1,limit=160}]");

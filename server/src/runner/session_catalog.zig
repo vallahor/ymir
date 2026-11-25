@@ -213,6 +213,7 @@ pub const SessionCatalog = struct {
             .store = &session.recalls,
             .session = inputs.session,
             .semantic = session.lsp.semantic(),
+            .inventory_settings = &EMPTY_TABLE,
             .read_scope = if (inputs.policy) |gate| .{
                 .context = gate,
                 .check = scout_read_refusal,
@@ -324,6 +325,7 @@ pub const SessionCatalog = struct {
     /// The language table of the session's settings; it must outlive the catalog.
     pub fn set_table(session: *SessionCatalog, table: *const languages.Table) void {
         session.lsp.table = table;
+        session.scout.inventory_settings = table;
         session.codemode.checks.languages = table.*;
         session.probe.table = table;
     }

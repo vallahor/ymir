@@ -68,6 +68,7 @@ pub const Scout = struct {
     bounds: query.Bounds = .{},
     /// The language server's references; null: syntax answers.
     semantic: ?query.Semantic = null,
+    inventory_settings: ?*const @import("../settings/languages.zig").Table = null,
     read_scope: ?tree_module.ReadScope = null,
     library_roots: ?*LibraryRoots = null,
 
@@ -163,6 +164,7 @@ pub const Scout = struct {
                 request,
                 cleaned,
                 opts,
+                if (full_policy) null else scout.inventory_settings,
             )) {
                 .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
                 .ready => |ready| ready,
