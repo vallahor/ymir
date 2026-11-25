@@ -2397,27 +2397,37 @@ test "codemode helpers: tail, wait_for and procs read a log and the processes" {
     });
 }
 
-test "codemode helpers: parallel discovery matches the compatibility help and contract" {
-    const help = "parallel is gone: call tools directly; independent calls already run in parallel.";
-    const unknown = "parallel args: unknown (signature(\"parallel\") describes them)\n" ++
-        "parallel returns: unknown (signature(\"parallel\") describes it)";
-    try expect_cases(&.{
-        .{ .source = "return signature('parallel')", .text = help },
-        .{ .source = "return signature('tools.parallel')", .text = help },
-        .{ .source = "return signature('async.parallel')", .text = help },
-        .{ .source = "return tostring(contract('parallel'))", .text = unknown },
-        .{
-            .source = "return json.encode(contract('parallel'))",
-            .text = "{\"args\":{\"unknown\":true},\"kind\":\"helper\",\"name\":\"parallel\"," ++
-                "\"returns\":[{\"unknown\":true}],\"text\":\"parallel args: unknown " ++
-                "(signature(\\\"parallel\\\") describes them)\\nparallel returns: unknown " ++
-                "(signature(\\\"parallel\\\") describes it)\"}",
-        },
-        .{
-            .source = "return select(2, pcall(contract, 'tools.parallel'))",
-            .text = "contract: unknown tool tools.parallel; ALL_TOOLS lists the tools",
-        },
+/// The text of `source` run on a fresh fake.
+fn run_text(arena: std.mem.Allocator, source: []const u8) ![]const u8 {
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{
+        .stop = &stop,
     });
+    return result.text;
+}
+
+test "codemode helpers: parallel is an unknown name: discovery matches any unknown name" {
+    const templates = [_][]const u8{
+        "return signature('NAME')",
+        "return signature('tools.NAME')",
+        "return signature('async.NAME')",
+        "return tostring(contract('NAME'))",
+        "return json.encode(contract('NAME'))",
+        "return select(2, pcall(contract, 'NAME'))",
+        "return select(2, pcall(contract, 'tools.NAME'))",
+    };
+    for (templates) |template| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const source = try std.mem.replaceOwned(u8, arena, template, "NAME", "parallel");
+        const other = try std.mem.replaceOwned(u8, arena, template, "NAME", "zzz_unknown");
+        const got = try run_text(arena, source);
+        const unknown = try run_text(arena, other);
+        const want = try std.mem.replaceOwned(u8, arena, unknown, "zzz_unknown", "parallel");
+        try testing.expectEqualStrings(want, got);
+    }
 }
 
 test "codemode helpers: await is an unknown name; outcome" {

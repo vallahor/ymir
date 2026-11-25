@@ -67,7 +67,6 @@ pub const Helper = enum {
     lesson,
     // flow
     outcome,
-    parallel,
     // coordination (the Coordination interface)
     wait,
     start,
@@ -204,9 +203,6 @@ pub const CLAIM_USAGE = "claim{paths={\"src/a.odin\"}}";
 pub const PICK_USAGE = "pick(r, {\"path\",\"line\"}, max?): r is a structured result, a list of " ++
     "item tables or one record";
 
-// The compatibility name is callable but discovery recommends direct calls.
-const PARALLEL_HELP = "parallel is gone: call tools directly; independent calls already run in parallel.";
-
 const DECISION_FIELDS = [_][]const u8{ "what", "why", "evidence", "result", "step", "plan" };
 const WORKER_FIELDS = [_][]const u8{ "id", "cancel", "model", "effort", "brief" };
 const WAIT_WORKERS_USAGE = "wait_workers{ids={\"w1\"}, seconds=30}: fields ids, seconds";
@@ -268,7 +264,6 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .usage = "fmt(format, ...)",
         .returns = "string.format of the values",
     },
-    .parallel = .{ .fields = null, .usage = PARALLEL_HELP, .returns = "unknown" },
     .signature = .{
         .fields = null,
         .usage = "signature(name): a tool or helper name",
@@ -770,7 +765,6 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
     .read_json = lua_read_json,
     .jsonl = lua_jsonl,
     .fmt = null,
-    .parallel = null,
     .signature = lua_signature,
     .contract = lua_contract,
     .replace_all = null,
@@ -3200,7 +3194,6 @@ pub fn signature(
     tools: []const catalog_module.Tool,
     name: []const u8,
 ) Allocator.Error!Signature {
-    if (helper_of(tool_part(name)) == .parallel) return .{ .text = PARALLEL_HELP };
     const bare = tool_part(name);
     const native = bare.len < name.len;
     const lookup_name = SIGNATURE_ALIAS.get(bare) orelse bare;
