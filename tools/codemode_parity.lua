@@ -2,7 +2,7 @@
 -- of the codemode tool result text that each one gives the model.
 --
 --   ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [--known FILE]
---     [--record-known DECISION] [FILTER...]
+--     [--record-known DECISION] [--backend fff|rg|walk|all] [--fff-lib FILE] [FILTER...]
 --
 -- REF is the reference ymir-server, ZIG the ymir-server under test. Run the script from the repository root. The
 -- inputs are the existing cases: the codemode text golden file (its tree and its 40 scripts), the 60 scripts of the
@@ -31,9 +31,18 @@
 -- The case is `known` only when both arms give exactly the recorded texts; any other output differs, also when the
 -- two arms now agree (then remove the record). A known case never counts as same. --record-known DECISION writes a
 -- record with that decision for each selected case that is not the same; select only the approved cases.
+--
+-- Search arms: a case whose code calls grep, find, scout, where or refs runs once per search backend the release
+-- ships (--backend, default all: fff, rg and the walk); every other case runs once. On an arm both binaries get the
+-- same environment: YMIR_FFF_LIB=FILE (fff arm, --fff-lib), /opt/homebrew/bin first on PATH (rg arm), and the arm
+-- forced by each binary's own YMIR_SEARCH value. The case id gets the arm (`results/scout_ops@rg`) and the counts go
+-- to the set `SET@ARM`. Each binary reports the backend that answered a search call in the wire item's result
+-- (`{"search":"rg"}`, with "wanted" on a fallback). The case is void, a failure, when a call fell back from the
+-- arm on a binary; it differs when the two binaries do not both answer on the arm, both route the calls to other
+-- backends (a capability route, no "wanted") or both name no backend.
 
 local USAGE = "usage: ymir-server script tools/codemode_parity.lua REF ZIG [--fake FILE] [--out DIR] [--known FILE]" ..
-  " [--record-known DECISION] [FILTER...]\n"
+  " [--record-known DECISION] [--backend fff|rg|walk|all] [--fff-lib FILE] [FILTER...]\n"
 
 local function absolute(p)
   if p:sub(1, 1) == "/" then return p end
@@ -50,11 +59,18 @@ local fake_bin = path.join(path.dir(ref), "fake_provider")
 local out_dir
 local known_file = absolute("tools/codemode_parity_known.jsonl")
 local record_decision
+local backend = "all"
+-- --set SET: only the cases of one set (the driver gives it to the run of each set).
+local only_set
+local fff_lib = os.getenv("YMIR_FFF_LIB")
+if fff_lib == "" then fff_lib = nil end
+if fff_lib then fff_lib = absolute(fff_lib) end
 local filters = {}
 local at = 3
 while arg[at] do
   local a = arg[at]
-  if a == "--fake" or a == "--out" or a == "--known" or a == "--record-known" then
+  if a == "--fake" or a == "--out" or a == "--known" or a == "--record-known" or a == "--backend" or
+    a == "--fff-lib" or a == "--set" then
     if not arg[at + 1] then
       io.stderr:write(USAGE)
       os.exit(2)
@@ -62,6 +78,9 @@ while arg[at] do
     if a == "--fake" then fake_bin = absolute(arg[at + 1])
     elseif a == "--out" then out_dir = absolute(arg[at + 1])
     elseif a == "--known" then known_file = absolute(arg[at + 1])
+    elseif a == "--backend" then backend = arg[at + 1]
+    elseif a == "--fff-lib" then fff_lib = absolute(arg[at + 1])
+    elseif a == "--set" then only_set = arg[at + 1]
     else record_decision = arg[at + 1] end
     at = at + 2
   else
@@ -69,7 +88,36 @@ while arg[at] do
     at = at + 1
   end
 end
-for _, file in ipairs({ ref, zig, fake_bin }) do
+-- The search arms: the YMIR_SEARCH value of each binary and the "search" value that shows the arm answered.
+local ARM_NAMES = { "fff", "rg", "walk" }
+local ARMS = {
+  fff = { ref = "fff", zig = "fff", answered = "fff" },
+  rg = { ref = "rg", zig = "rg", answered = "rg" },
+  walk = { ref = "odin", zig = "builtin", answered = "odin" },
+}
+local RG_DIR = "/opt/homebrew/bin"
+local arms = {}
+if backend == "all" then
+  arms = ARM_NAMES
+elseif ARMS[backend] then
+  arms = { backend }
+else
+  io.stderr:write(USAGE)
+  os.exit(2)
+end
+local needs = { ref, zig, fake_bin }
+for _, a in ipairs(arms) do
+  if a == "fff" then
+    if not fff_lib then
+      io.stderr:write("codemode_parity: the fff arm needs --fff-lib FILE\n")
+      os.exit(2)
+    end
+    needs[#needs + 1] = fff_lib
+  elseif a == "rg" then
+    needs[#needs + 1] = path.join(RG_DIR, "rg")
+  end
+end
+for _, file in ipairs(needs) do
   if not fs.exists(file) then
     io.stderr:write("codemode_parity: no file " .. file .. "\n")
     os.exit(2)
@@ -95,23 +143,46 @@ local cases = {}
 local tree = {}
 -- The cases each filter selects: a filter that selects none stops the run.
 local selected = {}
+-- The sets in the order of their first case, and the filters that select a case of each set.
+local set_order, set_filters = {}, {}
 -- opts: kind ("description" or "cost"), rules (more fake provider rule lines), want (texts each arm's text must hold), child ({ marker, evidence }: a logged
 -- request whose first user message holds marker must hold evidence) and wire ({ [n] = method }: a wire call with
 -- the session after call n). The optional tree replaces the default source files.
-local function add(set, name, code, opts)
-  local id = set .. "/" .. name
-  local keep = #filters == 0
-  for i, f in ipairs(filters) do
-    if id:find(f, 1, true) ~= nil then
-      keep = true
-      selected[i] = (selected[i] or 0) + 1
-    end
+-- The calls that reach a search backend: the grep, find and scout tools and the where and refs helpers.
+local SEARCH_CALLS = { "tools%.grep%s*[{(]", "tools%.find%s*[{(]", "tools%.scout%s*[{(]",
+  "%f[%w_]where%s*[{(]", "%f[%w_]refs%s*[{(]", "pcall%(%s*where%s*,", "pcall%(%s*refs%s*," }
+local function searches(code)
+  local all = type(code) == "table" and table.concat(code, "\n") or code
+  for _, pattern in ipairs(SEARCH_CALLS) do
+    if all:find(pattern) then return true end
   end
-  if keep then
-    assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
-    opts = opts or {}
-    cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want, child = opts.child,
-      wire = opts.wire, rules = opts.rules, restart = opts.restart, checks = opts.checks, tree = opts.tree }
+  return false
+end
+local function add(set, name, code, opts)
+  if only_set and set ~= only_set then return end
+  local case_arms = searches(code) and arms or { false }
+  for _, arm in ipairs(case_arms) do
+    local id = set .. "/" .. name .. (arm and ("@" .. arm) or "")
+    local keep = #filters == 0
+    for i, f in ipairs(filters) do
+      if id:find(f, 1, true) ~= nil then
+        keep = true
+        selected[i] = (selected[i] or 0) + 1
+        set_filters[set] = set_filters[set] or {}
+        set_filters[set][i] = true
+      end
+    end
+    if keep and not set_filters[set .. "\0seen"] then
+      set_filters[set .. "\0seen"] = true
+      set_order[#set_order + 1] = set
+    end
+    if keep then
+      assert(#cases < CASES_MAX, "more than " .. CASES_MAX .. " cases")
+      opts = opts or {}
+      cases[#cases + 1] = { set = set, name = name, code = code, kind = opts.kind, want = opts.want,
+        child = opts.child, wire = opts.wire, rules = opts.rules, restart = opts.restart, checks = opts.checks,
+        tree = opts.tree, arm = arm or nil }
+    end
   end
 end
 local function lines_of(file)
@@ -413,6 +484,42 @@ end
 if path.sep == "\\" then
   print("blocked: the host does not run on Windows")
   os.exit(1)
+end
+
+-- A script run counts every byte it allocates against one bound (server/src/lua/engine.zig MEM_BOUND_FACTOR):
+-- all sets with the search arms do not fit in one run. With more than one set, each set runs in its own run of this
+-- script on ZIG, one after the other; this run prints their lines and fails when one of them fails.
+local SET_LINE_MS = 3600000
+if not only_set and #set_order > 1 then
+  local script = absolute(arg[0] or "tools/codemode_parity.lua")
+  local failed = 0
+  for _, set in ipairs(set_order) do
+    local argv = { zig, "script", script, ref, zig, "--fake", fake_bin, "--known", known_file,
+      "--backend", backend, "--set", set }
+    if out_dir then argv[#argv + 1] = "--out"; argv[#argv + 1] = out_dir end
+    if record_decision then argv[#argv + 1] = "--record-known"; argv[#argv + 1] = record_decision end
+    if fff_lib then argv[#argv + 1] = "--fff-lib"; argv[#argv + 1] = fff_lib end
+    for i, f in ipairs(filters) do
+      if set_filters[set] and set_filters[set][i] then argv[#argv + 1] = f end
+    end
+    local child = assert(proc.spawn(argv, { cwd = fs.cwd() }))
+    local ended = false
+    for _ = 1, LINES_MAX do
+      local line, why = child:read_line(SET_LINE_MS)
+      if line then print(line)
+      elseif why == "closed" then ended = true break
+      else break end
+    end
+    if not ended then child:kill() end
+    local code, why = child:wait(SET_LINE_MS)
+    if code ~= 0 then
+      failed = failed + 1
+      io.stderr:write(("codemode_parity: the run of set %s ended with %s %s\n"):format(set, tostring(code),
+        tostring(why)))
+      io.stderr:write(child:stderr())
+    end
+  end
+  os.exit(failed == 0 and 0 or 1)
 end
 
 -- A short root leaves room for the Unix socket path.
@@ -806,10 +913,15 @@ local function run_arm(bin, case, dir)
   end
   local ok, result, why = pcall(function()
     -- The fake provider ends when its stdin closes: a terminal keeps it open.
-    local clean = { "/usr/bin/env", "-i", ENV_PATH, "GIT_CONFIG_NOSYSTEM=1",
+    local env_path = case.arm == "rg" and ("PATH=" .. RG_DIR .. ":" .. ENV_PATH:sub(6)) or ENV_PATH
+    local clean = { "/usr/bin/env", "-i", env_path, "GIT_CONFIG_NOSYSTEM=1",
       "YMIR_PROC_HARNESS=" .. assert(safe_root.harness()),
       "HOME=" .. home, "TMPDIR=" .. tmp, "YMIR_STATE_DIR=" .. state }
     if checks_file then clean[#clean + 1] = "YMIR_CHECKS_FILE=" .. checks_file end
+    if case.arm then
+      clean[#clean + 1] = "YMIR_SEARCH=" .. ARMS[case.arm][bin == ref and "ref" or "zig"]
+      if case.arm == "fff" then clean[#clean + 1] = "YMIR_FFF_LIB=" .. fff_lib end
+    end
     local function cmd(...)
       local argv = { table.unpack(clean) }
       for _, word in ipairs({ ... }) do argv[#argv + 1] = word end
@@ -993,6 +1105,21 @@ local function run_arm(bin, case, dir)
         end
       end
     end
+    -- The search calls inside the codemode calls: the backend each one names in its result, once per item.
+    local calls, seen_call = {}, {}
+    for _, e in ipairs(events) do
+      local d = e.type == "item.completed" and e.data.kind == "tool_call" and e.data.data or nil
+      if d and d.tool ~= "codemode" and not seen_call[e.data.id] then
+        local r = type(d.result) == "table" and d.result or {}
+        if type(r.search) == "string" then
+          seen_call[e.data.id] = true
+          calls[#calls + 1] = { tool = d.tool, search = r.search, wanted = r.wanted }
+        elseif d.tool == "grep" or d.tool == "find" or d.tool == "scout" then
+          seen_call[e.data.id] = true
+          calls[#calls + 1] = { tool = d.tool }
+        end
+      end
+    end
     guard(repo, log)
     if #items == 0 then return nil, "no codemode tool item (turn " .. tostring(done.data.status) .. ")" end
     if case.kind == "cost" then
@@ -1010,12 +1137,12 @@ local function run_arm(bin, case, dir)
         end
       end
       m.logical_turns = turns
-      return { text = json.encode(m), cost = m, is_error = false, failed = failed }
+      return { text = json.encode(m), cost = m, is_error = false, failed = failed, calls = calls }
     end
     if case.kind == "description" then
       local text, missing = description_text(log)
       if not text then return nil, missing end
-      return { text = normal(text, { repo }), is_error = false, failed = {} }
+      return { text = normal(text, { repo }), is_error = false, failed = {}, calls = calls }
     end
     local texts, missing = provider_texts(log, prompts)
     if not texts then return nil, missing end
@@ -1088,7 +1215,7 @@ local function run_arm(bin, case, dir)
         failed[#failed + 1] = ("the first request of the child %q does not hold %q"):format(marker, evidence)
       end
     end
-    return { text = text, is_error = is_error, failed = failed }
+    return { text = text, is_error = is_error, failed = failed, calls = calls }
   end)
   stop()
   local ended, left = end_leftovers(dir)
@@ -1116,7 +1243,7 @@ end
 
 local function keep(case, arm, text)
   if not out_dir then return end
-  local name = case.name:gsub("[^%w_.-]", "_")
+  local name = (case.name .. (case.arm and ("@" .. case.arm) or "")):gsub("[^%w_.@-]", "_")
   local file = path.join(out_dir, ("%s_%s.%s.txt"):format(case.set, name, arm))
   assert(safe_root.check(out_dir, nil, file))
   assert(not fs.exists(path.join(out_dir, ".git")), "refuse output in a Git repository")
@@ -1225,16 +1352,41 @@ if fs.exists(known_file) then
 end
 local recorded = 0
 
+-- The search calls of one binary in a line: each call's backend, "-" when it names none.
+local function backends_of(calls)
+  local parts = {}
+  for _, c in ipairs(calls) do
+    if not c.search then parts[#parts + 1] = c.tool .. ":-"
+    elseif c.wanted then parts[#parts + 1] = ("%s(wanted %s)"):format(c.search, tostring(c.wanted))
+    else parts[#parts + 1] = c.search end
+  end
+  return #parts == 0 and "none" or table.concat(parts, ",")
+end
+-- "void" when a call fell back from the arm (its result has "wanted"), "ok" when the arm answered a call, "routed"
+-- when only other backends answered without a fallback (fff declines find, one file and some patterns), "none" when
+-- no call names a backend.
+local function arm_state(arm, calls)
+  local answered, other = false, false
+  for _, c in ipairs(calls) do
+    if c.wanted then return "void" end
+    if c.search == ARMS[arm].answered then answered = true
+    elseif c.search then other = true end
+  end
+  if answered then return "ok" end
+  return other and "routed" or "none"
+end
+
 local counts = {}
 local sets = {}
 local bad = 0
 for index, case in ipairs(cases) do
-  if not counts[case.set] then
-    counts[case.set] = { same = 0, differs = 0, not_run = 0, known = 0 }
-    sets[#sets + 1] = case.set
+  local set = case.arm and (case.set .. "@" .. case.arm) or case.set
+  if not counts[set] then
+    counts[set] = { same = 0, differs = 0, not_run = 0, known = 0, void = 0 }
+    sets[#sets + 1] = set
   end
-  local count = counts[case.set]
-  local id = case.set .. "/" .. case.name
+  local count = counts[set]
+  local id = case.set .. "/" .. case.name .. (case.arm and ("@" .. case.arm) or "")
   local dir = path.join(real_base, tostring(index))
   local got, why = {}, {}
   for _, arm in ipairs({ { "ref", ref }, { "zig", zig } }) do
@@ -1258,7 +1410,26 @@ for index, case in ipairs(cases) do
       print(("cost     %s: ref %s zig %s"):format(id, got.ref.text, got.zig.text))
     end
     local agree = rows_ok and not at and got.ref.is_error == got.zig.is_error
-    if #got.ref.failed + #got.zig.failed > 0 then
+    local ref_arm, zig_arm
+    if case.arm then
+      ref_arm, zig_arm = arm_state(case.arm, got.ref.calls), arm_state(case.arm, got.zig.calls)
+      print(("backend  %s: ref %s zig %s"):format(id, backends_of(got.ref.calls), backends_of(got.zig.calls)))
+    end
+    if ref_arm == "void" or zig_arm == "void" then
+      count.void = count.void + 1
+      bad = bad + 1
+      print(("void     %s: a call fell back from the %s arm (ref %s, zig %s)"):format(id, case.arm, ref_arm,
+        zig_arm))
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif ref_arm ~= zig_arm then
+      count.differs = count.differs + 1
+      bad = bad + 1
+      print(("differs  %s: the binaries name other backends (ref %s, zig %s)%s"):format(id, ref_arm,
+        zig_arm, at and (", first text difference at byte " .. at) or ""))
+      keep(case, "ref", got.ref.text)
+      keep(case, "zig", got.zig.text)
+    elseif #got.ref.failed + #got.zig.failed > 0 then
       count.differs = count.differs + 1
       bad = bad + 1
       print(("differs  %s: a state assertion failed%s"):format(id, at and (", first text difference at byte " .. at) or ""))
@@ -1323,7 +1494,7 @@ if recorded > 0 then
 end
 for _, set in ipairs(sets) do
   local c = counts[set]
-  print(("codemode_parity %s: %d same, %d known, %d differ, %d not run"):format(set, c.same, c.known, c.differs,
-    c.not_run))
+  print(("codemode_parity %s: %d same, %d known, %d differ, %d not run%s"):format(set, c.same, c.known, c.differs,
+    c.not_run, set:find("@", 1, true) and (", " .. c.void .. " void") or ""))
 end
 os.exit(bad == 0 and 0 or 1)
