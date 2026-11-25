@@ -17,6 +17,7 @@ pub const shell_hints = @import("shell_hints.zig");
 pub const Harness = @import("harness.zig");
 
 test {
+    _ = Harness;
     _ = catalog;
     _ = model_text;
     _ = files;

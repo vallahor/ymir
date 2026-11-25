@@ -78,6 +78,7 @@ pub const StartError = error{ OutOfMemory, UnknownTool, TooManyCalls };
 pub const BashPurpose = enum(u8) { tool, test_runner, git_query, stack_query };
 
 pub const StartOptions = struct {
+    file_lease: @import("file_cache.zig").Lease = .none,
     structured: bool = false,
     bash_purpose: BashPurpose = .tool,
     /// The call comes from a codemode script, not straight from the model.

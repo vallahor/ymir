@@ -205,6 +205,11 @@ fn run_prepared(
     var scoped = harness.context;
     defer if (scoped.library_handle) |handle| handle.close(scoped.io);
     scoped.stop = stop;
+    scoped.file_lease = options.file_lease;
+    defer switch (kind) {
+        .write, .edit, .bash => scoped.file_lease.clear(scoped.io),
+        .read, .grep, .find, .ls => {},
+    };
     scoped.guess_kind = kind;
     if (dispatch.used.items.len > 0) {
         const root = dispatch.used.items[0];
@@ -504,4 +509,92 @@ fn free_call(harness: *Harness, index: usize) void {
     harness.mutex.lockUncancelable(harness.context.io);
     defer harness.mutex.unlock(harness.context.io);
     harness.calls[index] = .{};
+}
+
+test "harness script byte cache: dispatch reads once and respects effects and admission" {
+    const t = std.testing;
+    const Probe = struct {
+        var reads: usize = 0;
+        var denied = false;
+
+        fn read(
+            ctx: ?*anyopaque,
+            file: Io.File,
+            data: []const []u8,
+            at: u64,
+        ) Io.File.ReadPositionalError!usize {
+            reads += 1;
+            return t.io.vtable.fileReadPositional(ctx, file, data, at);
+        }
+
+        fn open(
+            ctx: ?*anyopaque,
+            dir: Io.Dir,
+            path: []const u8,
+            opts: Io.Dir.OpenFileOptions,
+        ) Io.File.OpenError!Io.File {
+            if (denied and std.mem.endsWith(u8, path, "a.txt")) return error.AccessDenied;
+            return t.io.vtable.dirOpenFile(ctx, dir, path, opts);
+        }
+    };
+    Probe.reads = 0;
+    Probe.denied = false;
+    var io = t.io;
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = Probe.read;
+    vtable.dirOpenFile = Probe.open;
+    io.vtable = &vtable;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var memory: std.heap.ArenaAllocator = .init(t.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var clock = @import("../clock.zig").SystemClock.init(io);
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = t.allocator,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    const cat = harness.tool_catalog();
+    const lease = @import("file_cache.zig").Lease.acquire(io);
+    defer lease.release(io);
+    const opts: catalog.StartOptions = .{ .file_lease = lease, .script = true };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"path\":\"a.txt\",\"raw\":true}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one" });
+    const cold = try cat.wait(try cat.start_with("read", args, .{}, &stop), arena);
+    const first = try cat.wait(try cat.start_with("read", args, opts, &stop), arena);
+    try t.expectEqualDeep(cold, first);
+    Probe.reads = 0;
+    const second = try cat.wait(try cat.start_with("read", args, opts, &stop), arena);
+    try t.expectEqualDeep(cold, second);
+    try t.expectEqual(0, Probe.reads);
+    Probe.denied = true;
+    const refusal = try cat.wait(try cat.start_with("read", args, .{}, &stop), arena);
+    try t.expect(refusal.failed);
+    for (0..2) |_| {
+        const refused = try cat.wait(try cat.start_with("read", args, opts, &stop), arena);
+        try t.expectEqualDeep(refusal, refused);
+    }
+    Probe.denied = false;
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "edit", "{\"path\":\"a.txt\",\"oldText\":\"one\",\"newText\":\"two\"}", "two" },
+        .{ "write", "{\"path\":\"a.txt\",\"content\":\"three\"}", "three" },
+        .{ "bash", "{\"command\":\"printf four > a.txt\"}", "four" },
+    }) |row| {
+        const result = try cat.wait(try cat.start_with(row[0], row[1], opts, &stop), arena);
+        try t.expect(!result.failed);
+        const changed = try cat.wait(try cat.start_with("read", args, opts, &stop), arena);
+        try t.expectEqualStrings(row[2], changed.text);
+    }
 }

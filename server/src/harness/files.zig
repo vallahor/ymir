@@ -92,6 +92,7 @@ pub const Search = struct {
 const PolicyGate = @import("../policy/gate.zig");
 
 pub const Context = struct {
+    file_lease: @import("file_cache.zig").Lease = .none,
     io: Io,
     /// The working folder: an absolute path without a trailing separator.
     root: []const u8,
@@ -508,6 +509,9 @@ fn image_refusal(
     context: *const Context,
     full: []const u8,
     shown_path: []const u8,
+    hit: *?[]u8,
+    stamp: *?Stamp,
+    max: usize,
 ) error{OutOfMemory}!?Result {
     const file = open_read(arena, context, full) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -517,8 +521,17 @@ fn image_refusal(
     var head: [16]u8 = undefined;
     var buffer: [64]u8 = undefined;
     var reader = file.reader(context.io, &buffer);
-    const count = reader.interface.readSliceShort(&head) catch return null;
-    const image = ImageType.of(head[0..count]) orelse return null;
+    if (context.file_lease != .none and max > 0) {
+        if (file.stat(context.io)) |stat| {
+            hit.* = try context.file_lease.bytes(context.io, arena, full, stat, max);
+            if (hit.* != null) stamp.* = Stamp.from_stat(stat);
+        } else |_| {}
+    }
+    const prefix = if (hit.*) |data| data[0..@min(data.len, head.len)] else blk: {
+        const count = reader.interface.readSliceShort(&head) catch return null;
+        break :blk head[0..count];
+    };
+    const image = ImageType.of(prefix) orelse return null;
     const size: u64 = if (file.stat(context.io)) |stat| stat.size else |_| 0;
     return .{
         .text = try arena.print("{s} is an image ({s}, {d} bytes), not text. Look at a headless " ++
@@ -555,21 +568,34 @@ fn load_stamped(
     max: usize,
     stamp: ?*?Stamp,
 ) LoadError![]u8 {
-    if (stamp == null and context.library_root == null)
+    const direct = stamp == null and context.library_root == null;
+    if (direct and context.file_lease == .none)
         return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
-    const file = try open_read(arena, context, full);
+    const file = if (direct)
+        try Io.Dir.cwd().openFile(context.io, full, .{
+            .allow_directory = @import("builtin").os.tag != .windows,
+        })
+    else
+        try open_read(arena, context, full);
     defer file.close(context.io);
-    return load_opened(arena, context, file, max, stamp);
+    return load_opened(arena, context, full, file, max, stamp);
 }
 
 fn load_opened(
     arena: std.mem.Allocator,
     context: *const Context,
+    full: []const u8,
     file: Io.File,
     max: usize,
     stamp: ?*?Stamp,
 ) LoadError![]u8 {
-    const before = if (stamp != null) file.stat(context.io) catch null else null;
+    const before = file.stat(context.io) catch null;
+    if (before) |stat| {
+        if (try context.file_lease.bytes(context.io, arena, full, stat, max)) |data| {
+            if (stamp) |out| out.* = Stamp.from_stat(stat);
+            return data;
+        }
+    }
     var reader = file.reader(context.io, &.{});
     const bytes = reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
         error.ReadFailed => return reader.err.?,
@@ -579,7 +605,11 @@ fn load_opened(
         const after = file.stat(context.io) catch return bytes;
         if (first.kind == .file and first.size == bytes.len and first.inode == after.inode and
             first.size == after.size and first.mtime.nanoseconds == after.mtime.nanoseconds and
-            first.ctime.nanoseconds == after.ctime.nanoseconds) stamp.?.* = Stamp.from_stat(first);
+            first.ctime.nanoseconds == after.ctime.nanoseconds)
+        {
+            if (stamp) |out| out.* = Stamp.from_stat(first);
+            context.file_lease.remember(context.io, full, first, after, bytes);
+        }
     }
     return bytes;
 }
@@ -617,7 +647,7 @@ fn load_search(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.WrongObject,
     };
-    return load_opened(arena, context, file, GREP_FILE_BYTES_MAX, stamp);
+    return load_opened(arena, context, full, file, GREP_FILE_BYTES_MAX, stamp);
 }
 
 fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8) LoadError!void {
@@ -818,11 +848,16 @@ pub fn read(
     if (read_defs.wanted(args)) return read_defs.read(arena, context, args, structured);
     const full = try resolve(arena, context, path);
     const shown_path = try display_read(arena, context, full);
+    const raw = args.boolean("raw");
+    const max = if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX;
+    var hit: ?[]u8 = null;
+    var stamp: ?Stamp = null;
     // read_all and its kin (whole with byte) take the bytes of any file, an image too.
     if (!(args.boolean("whole") and args.get("byte") != null)) {
-        if (try image_refusal(arena, context, full, shown_path)) |refusal| return refusal;
+        const probe_max = if (raw and args.int("offset") != null) 0 else max;
+        if (try image_refusal(arena, context, full, shown_path, &hit, &stamp, probe_max)) |refusal|
+            return refusal;
     }
-    const raw = args.boolean("raw");
     if (raw) {
         if (args.int("offset")) |offset| {
             const first: u64 = if (offset < 1) 1 else @intCast(offset);
@@ -842,11 +877,15 @@ pub fn read(
         const at: u64 = @intCast(@max(0, args.int("byte") orelse 0));
         return read_piece(arena, context, full, shown_path, at, args.boolean("bytes"));
     }
-    var stamp: ?Stamp = null;
     const ranged = args.int("offset") != null or args.int("limit") != null;
     const with_nav = ranged and !structured and !raw;
-    const max = if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX;
-    const bytes = load_stamped(arena, context, full, max, if (with_nav) &stamp else null) catch |err| switch (err) {
+    const bytes = hit orelse load_stamped(
+        arena,
+        context,
+        full,
+        max,
+        if (with_nav) &stamp else null,
+    ) catch |err| switch (err) {
         error.StreamTooLong, error.FileTooBig => return if (raw)
             raw_too_big(arena, context, full, shown_path)
         else

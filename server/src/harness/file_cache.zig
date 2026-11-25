@@ -91,6 +91,82 @@ pub fn keep(
     std.debug.assert(cache.held <= BYTES_MAX);
 }
 
+/// Each generation owns one bounded set. A retired id never names a later script.
+pub const Lease = enum(u32) {
+    none = 0,
+    _,
+
+    const SLOTS_MAX = 32;
+    const Slot = struct {
+        lock: Io.Mutex = .init,
+        cache: Cache = .{},
+        generation: u32 = 0,
+        active: bool = false,
+    };
+    var slots: [SLOTS_MAX]Slot = @splat(.{});
+    const gpa = std.heap.smp_allocator;
+
+    pub fn acquire(io: Io) Lease {
+        for (&slots, 0..) |*slot, index| {
+            slot.lock.lockUncancelable(io);
+            defer slot.lock.unlock(io);
+            if (slot.active or slot.generation == std.math.maxInt(u32) / SLOTS_MAX) continue;
+            slot.generation += 1;
+            slot.active = true;
+            return @fromBackingInt(slot.generation * SLOTS_MAX + @as(u32, @intCast(index)));
+        }
+        return .none;
+    }
+
+    fn locked(id: Lease, io: Io) ?*Slot {
+        if (id == .none) return null;
+        const slot = &slots[@backingInt(id) % SLOTS_MAX];
+        slot.lock.lockUncancelable(io);
+        if (slot.active and slot.generation == @backingInt(id) / SLOTS_MAX) return slot;
+        slot.lock.unlock(io);
+        return null;
+    }
+
+    pub fn release(id: Lease, io: Io) void {
+        const slot = id.locked(io) orelse return;
+        defer slot.lock.unlock(io);
+        slot.cache.drop_all(gpa);
+        slot.active = false;
+    }
+
+    pub fn clear(id: Lease, io: Io) void {
+        const slot = id.locked(io) orelse return;
+        defer slot.lock.unlock(io);
+        slot.cache.drop_all(gpa);
+    }
+
+    pub fn bytes(
+        id: Lease,
+        io: Io,
+        arena: Allocator,
+        path: []const u8,
+        stat: Io.File.Stat,
+        max: usize,
+    ) Allocator.Error!?[]u8 {
+        const slot = id.locked(io) orelse return null;
+        defer slot.lock.unlock(io);
+        return slot.cache.get(io, arena, path, stat, max);
+    }
+
+    pub fn remember(
+        id: Lease,
+        io: Io,
+        path: []const u8,
+        before: Io.File.Stat,
+        after: Io.File.Stat,
+        data: []const u8,
+    ) void {
+        const slot = id.locked(io) orelse return;
+        defer slot.lock.unlock(io);
+        slot.cache.keep(io, gpa, path, before, after, data) catch return;
+    }
+};
+
 test "script file cache: hits own bytes, changed files miss, and clear invalidates" {
     const t = std.testing;
     var cache: Cache = .{};
