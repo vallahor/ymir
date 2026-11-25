@@ -2476,9 +2476,13 @@ test "one check: the shells' writable trees and the tool caches are never secret
     const stop: std.atomic.Value(bool) = .init(false);
     var found = try secrets_module.scan(testing.allocator, io, home, keep, &stop);
     defer found.deinit();
+    // Compare under the fixture's own home: the checkout itself can be under a .cache folder.
+    const home_cache = try std.fs.path.join(a, &.{ home, ".cache" });
     for (found.items.items) |item| {
         errdefer std.debug.print("walked: {s}\n", .{item.path});
-        try testing.expect(std.mem.find(u8, item.path, ".cache") == null);
+        const below = std.mem.startsWith(u8, item.path, home_cache) and
+            (item.path.len == home_cache.len or item.path[home_cache.len] == '/');
+        try testing.expect(!below);
     }
     // macOS: the folder above the temp folder is writable (T/ and C/); here it holds the home.
     if (@import("builtin").os.tag != .macos) return;
