@@ -850,9 +850,15 @@ fn collect(
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (roots) |root| {
         if (!try scan.admit(root)) continue;
-        const kind = scan.tree.kind(root) orelse continue;
+        const kind = scan.tree.kind(root) orelse {
+            scan.partial = true;
+            continue;
+        };
         if (kind == .file) {
             if (seen.contains(root)) continue;
+            var rules: Rules = .{};
+            const scope = try rules.above(scan, root);
+            if (rules.ignored(scope.levels, root, false)) continue;
             try seen.put(scan.arena, root, {});
             var source: Source = .{
                 .path = root,
@@ -1742,14 +1748,6 @@ pub fn run(
 ) Allocator.Error!Outcome {
     assert(request.roots.len > 0 and request.roots.len <= ROOTS_MAX);
     assert(request.queries.len > 0 and request.queries.len <= QUERIES_MAX);
-    for (request.roots) |root| {
-        if (tree.kind(root) == null) return .{
-            .failure = try arena.print(
-                "scout needs an existing non-symlink file or directory: {s}",
-                .{root},
-            ),
-        };
-    }
     var scan: Scan = .{
         .arena = arena,
         .tree = tree,

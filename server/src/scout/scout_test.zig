@@ -563,6 +563,50 @@ test "scout query: ignore files leave paths out and draw on the source bound" {
     try testing.expect(small.result.packet.queries.items[0].partial);
 }
 
+test "scout query: explicit file roots apply ignores and missing roots are partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const files = [_]File{
+        .{ .path = "src/.ignore", .data = "omit.py\n" },
+        .{ .path = "src/omit.py", .data = "hit\n" },
+    };
+    const ignored = try run(state.allocator(), &files,
+        \\{"path":"src/omit.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
+    , .{});
+    try testing.expectEqual(0, ignored.result.packet.queries.items[0].groups.items.len);
+    const missing = try run(state.allocator(), &files,
+        \\{"path":"src/gone.py","queries":[{"id":"q","op":"occurrences","pattern":"hit"}]}
+    , .{});
+    try testing.expect(missing.result.packet.queries.items[0].partial);
+}
+
+test "scout tool: a common control folder outside the checkout makes the scan partial" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "wk/meta");
+    try tmp.dir.createDirPath(io, "common/info");
+    try tmp.dir.writeFile(io, .{ .sub_path = "wk/.git", .data = "gitdir: meta\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wk/meta/commondir", .data = "../../common\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "common/info/exclude", .data = "visible.py\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "wk/visible.py", .data = "needle\n" });
+    const root = try tmp.dir.openDir(io, "wk", .{});
+    defer root.close(io);
+    var disk: tree_module.DiskTree = .{ .io = io, .root = root };
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.tree = disk.tree();
+    const result = try fixture.scout.call(state.allocator(),
+        \\{"path":".","queries":[{"id":"q","op":"occurrences","pattern":"needle"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "partial;") != null);
+    try testing.expect(std.mem.find(u8, result.text, "visible.py") != null);
+}
+
 test "scout query: a linked worktree takes excludes from its common folder" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
