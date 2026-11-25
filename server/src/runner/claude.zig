@@ -405,6 +405,67 @@ pub const SessionKeep = struct {
     }
 };
 
+const Profile = @import("../sandbox/profile.zig");
+const Guard = @import("../sandbox/guard.zig").Guard;
+const SandboxSwitch = @import("../harness/procs.zig").SandboxSwitch;
+
+pub const ChildSandbox = struct {
+    guard: *const Guard,
+    base: *const ?Profile,
+    own: []const []const u8,
+    setting: SandboxSwitch,
+
+    pub fn init(
+        guard: *const Guard,
+        base: *const ?Profile,
+        own: []const []const u8,
+        setting: SandboxSwitch,
+    ) ChildSandbox {
+        return .{ .guard = guard, .base = base, .own = own, .setting = setting };
+    }
+
+    fn at_start(
+        child: ChildSandbox,
+        arena: std.mem.Allocator,
+        storage: *Profile,
+    ) std.mem.Allocator.Error!?stdio.Sandbox {
+        if (!child.setting.on()) return null;
+        const base = child.base.* orelse return null;
+        storage.* = try claude_settings.sandbox_profile(arena, base, child.own);
+        return .{ .guard = child.guard, .profile = storage };
+    }
+};
+
+test "claude child reads the sandbox switch at launch" {
+    const Setting = struct {
+        on: bool = false,
+
+        fn read(context: *anyopaque) bool {
+            const setting: *@This() = @ptrCast(@alignCast(context));
+            return setting.on;
+        }
+    };
+    var setting: Setting = .{};
+    const guard: Guard = .{ .kind = .seatbelt, .available = true };
+    var base: ?Profile = .{ .sockets_deny = &.{"/old"} };
+    const child = ChildSandbox.init(&guard, &base, &.{"/own"}, .{
+        .context = &setting,
+        .on_fn = Setting.read,
+    });
+    var storage: Profile = undefined;
+    try std.testing.expect((try child.at_start(std.testing.allocator, &storage)) == null);
+    base = .{ .sockets_deny = &.{"/new"} };
+    setting.on = true;
+    const sandbox = (try child.at_start(std.testing.allocator, &storage)) orelse
+        return error.TestUnexpectedResult;
+    const profile = sandbox.profile orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/new", profile.sockets_deny[0]);
+    try std.testing.expectEqualStrings("/own", profile.own[0]);
+    try std.testing.expectEqual(Profile.NetMode.on, profile.net.mode);
+    setting.on = false;
+    try std.testing.expect((try child.at_start(std.testing.allocator, &storage)) == null);
+}
+
 pub const Config = struct {
     /// Set when the caller may not start a process that can read the account login.
     start_refusal: ?[]const u8 = null,
@@ -417,7 +478,7 @@ pub const Config = struct {
     /// The settings file's path; empty: no `--settings`.
     settings_path: []const u8 = "",
     /// The sandbox of the child; null: no sandbox.
-    sandbox: ?stdio.Sandbox = null,
+    sandbox: ?ChildSandbox = null,
     /// How long a cancel waits for Claude to end its turn.
     interrupt_wait_ms: u32 = INTERRUPT_WAIT_MS,
     /// The values ymir knows to be secret: masked in each tool result with the key shapes,
@@ -1324,12 +1385,13 @@ pub const ClaudeAgent = struct {
             .env = claude.config.env,
             .cwd = claude.config.cwd,
         };
+        var storage: Profile = undefined;
         claude.host.start(
             claude.gpa,
             claude.io,
             claude.clock,
             &.{spawn},
-            claude.config.sandbox,
+            if (claude.config.sandbox) |child| try child.at_start(arena, &storage) else null,
         ) catch return START_FAILED_TEXT;
         const fd = claude.host.socket(0) orelse {
             claude.host.deinit();
@@ -1489,6 +1551,88 @@ test "runner claude: tool map: NotebookEdit is not mapped: it keeps its name and
             "{\"notebook_path\":\"/p/a.ipynb\"}",
         ),
     );
+}
+
+test "runner claude: lever verdicts: the policy check answers each prompt; refusals audited" {
+    const testing = std.testing;
+    const PolicyGate = @import("../policy/gate.zig");
+    const sqlite = @import("../store/sqlite.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const policy = try policy_layers.Policy.load(testing.allocator, &.{
+        "{\"rules\":[{\"deny\":\"exec rm *\",\"why\":\"no deletes\"}," ++
+            "{\"allow\":\"exec git status\"}," ++
+            "{\"ask\":\"exec npm publish *\"},{\"deny\":\"file.write secret/**\"}," ++
+            "{\"deny\":\"exec curl *\"}]}",
+    }, .{ .workspace = "/p", .project = "/p", .home = "/h" });
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 3 };
+    var gate: PolicyGate = .init(testing.allocator, testing.io, policy, .main, clock.clock());
+    defer gate.deinit();
+    var db = try sqlite.Db.open(":memory:", .read_write_create);
+    defer db.close();
+    for (@import("../store/schema.zig").of(.run_session).objects) |object| {
+        if (std.mem.eql(u8, object.name, "policy_event")) try db.exec(object.sql);
+    }
+    gate.db = db;
+    const Prompt = struct { id: []const u8, tool: []const u8, input: []const u8 };
+    const prompts = [_]Prompt{
+        .{ .id = "toolu_1", .tool = "Bash", .input = "{\"command\":\"rm -rf x\"}" },
+        .{ .id = "toolu_2", .tool = "Write", .input = "{\"file_path\":\"/p/secret/k\"}" },
+        .{ .id = "toolu_3", .tool = "Bash", .input = "{\"command\":\"git status\"}" },
+        .{ .id = "toolu_4", .tool = "Bash", .input = "{\"command\":\"npm publish\"}" },
+        .{ .id = "toolu_5", .tool = "Bash", .input = "{\"command\":\"ls\"}" },
+        .{ .id = "toolu_6", .tool = "Bash", .input = "{\"command\":\"rm -rf x && curl y && " ++
+            "npm publish\"}" },
+        .{ .id = "toolu_7", .tool = "Bash", .input = "{\"command\":\"curl y\"}" },
+    };
+    var texts: [prompts.len][]const u8 = undefined;
+    var rows: [prompts.len]i64 = undefined;
+    for (prompts, 0..) |prompt, index| {
+        const input = try std.json.parseFromSliceLeaky(std.json.Value, arena, prompt.input, .{});
+        const mapped = try tool_call_of(arena, prompt.tool, prompt.id, input);
+        try testing.expect(mapped.checked);
+        texts[index] = switch (gate.agent_gate().check(mapped.call)) {
+            .allow => "allow",
+            .deny => |text| try arena.dupe(u8, text),
+            .ask => |asked| try arena.print("ask {s}", .{asked.call_id}),
+        };
+        var count = try db.prepare("SELECT count(*) FROM policy_event");
+        defer count.finalize();
+        try testing.expect(try count.step());
+        rows[index] = count.column_int(0);
+    }
+    const contains = struct {
+        fn in(text: []const u8, part: []const u8) bool {
+            return std.mem.find(u8, text, part) != null;
+        }
+    }.in;
+    // A deny gives the rule's why and the rule; an allow and a call with no rule add no row.
+    try testing.expect(contains(texts[0], "no deletes") and contains(texts[0], "deny exec rm *"));
+    try testing.expect(contains(texts[1], "\"deny file.write secret/**\""));
+    try testing.expectEqualStrings("allow", texts[2]);
+    try testing.expectEqualStrings("ask toolu_4", texts[3]);
+    try testing.expectEqualStrings("allow", texts[4]);
+    // A chain names both denies and the asked action.
+    try testing.expect(contains(texts[5], "deny exec rm *"));
+    try testing.expect(contains(texts[5], "deny exec curl *"));
+    try testing.expect(contains(texts[5], "also asks before exec npm publish"));
+    try testing.expect(!contains(texts[6], "also"));
+    try testing.expectEqual(1, std.mem.count(u8, texts[6], "Blocked"));
+    try testing.expectEqualSlices(i64, &.{ 1, 2, 2, 3, 3, 4, 5 }, &rows);
+    var audit = try db.prepare("SELECT call_id, decision, rule, tool, answer FROM policy_event " ++
+        "WHERE call_id IN ('toolu_1', 'toolu_4') ORDER BY id");
+    defer audit.finalize();
+    for ([_][5][]const u8{
+        .{ "toolu_1", "deny", "deny exec rm *", "bash", "" },
+        .{ "toolu_4", "ask", "ask exec npm publish *", "bash", "" },
+    }) |expected| {
+        try testing.expect(try audit.step());
+        for (expected, 0..) |value, column| {
+            try testing.expectEqualStrings(value, audit.column_text(@intCast(column)));
+        }
+    }
+    try testing.expect(!try audit.step());
 }
 
 test "runner claude: tool map: another tool keeps its name and raw input" {

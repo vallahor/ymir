@@ -326,6 +326,9 @@ pub const ToolCall = struct {
     stop: ?*const std.atomic.Value(bool) = null,
     /// A previous ask in this script was denied. Allows and policy denies still apply.
     ask_denied: bool = false,
+    /// The call's number in its codemode script (`id` is the script's call): its audit row
+    /// names `<id>/<number>`. 0: a direct call.
+    number: u32 = 0,
 };
 
 /// The agent's checkpoint/rewind engine. A script only schedules the history change.

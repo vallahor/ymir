@@ -47,6 +47,10 @@ log_dir: []const u8 = "",
 /// The secret values masked in a spill file besides the shapes; null: the shapes only.
 /// Must outlive the tool.
 secrets: ?*secret_mask.Known = null,
+/// The session's profile for codemode's io and os checks; null: the run's folder only.
+cap_source: ?codemode.CapSource = null,
+/// The runner process environment, before the shell profile filters it.
+env: ?std.process.Environ.Map = null,
 /// The workspace a run's trace reads; null: the results have no trace.
 workspace: ?trace_module.Workspace = null,
 /// False: the working tree is not trusted, so its `.ymir/notes.json` gives no hint lines.
@@ -274,7 +278,16 @@ fn settle_stream(
             else
                 false;
             admit_owner(slot, call, same, stop);
+            // A run that outlives its answer shows now, not after the join: the client
+            // sees a running call.
+            if (call.show) |show| {
+                if (same and !stop.load(.acquire) and s.running()) {
+                    // Its nested calls show from now on as they come.
+                    if (show.show_fn(show.context, call)) s.show_live(call.observer);
+                }
+            }
             s.join(same, stop);
+            s.show_live(null);
         }
         return null;
     }
@@ -312,12 +325,14 @@ fn open_stream(tool: *AgentTool, call: agent_tools.Call) ?*Streaming {
     tool.end_stream(pick);
     @memcpy(pick.id[0..id.len], id);
     const config: Stream.Config = .{
+        .cap_source = tool.cap_source,
+        .env = tool.env,
         .mode = tool.mode,
         .steered = call.steered,
         .gate = tool.gate,
         .call_id = pick.id[0..id.len],
         .approval = call.approval,
-        .prerun = tool.prerun,
+        .prerun = codemode.Prerun.bind(tool.prerun, pick.id[0..id.len]),
         .probe = tool.probe,
         .coordination = tool.coordination,
         .checks = tool.checks,
@@ -437,12 +452,15 @@ fn run(
         .steered = call.steered,
         .observer = call.observer,
         .io = tool.io,
-        .prerun = tool.prerun,
+        .prerun = codemode.Prerun.bind(tool.prerun, call.id),
         .gate = .{ .context = &policy, .check = NestedPolicy.check },
         .coordination = tool.coordination,
         .checks = tool.checks,
         .log_dir = tool.log_dir,
         .prefetched = if (streamed) |slot| slot.stream.?.reads() else &.{},
+        .prerun_known = if (streamed) |slot| slot.stream.?.prerun_refused(args.code) else null,
+        .cap_source = tool.cap_source,
+        .env = tool.env,
         .files = tool.files(),
         .root = tool.root(),
         .notes = tool.notes,
@@ -471,8 +489,13 @@ fn stream_result(
     tool.kept.drop(.call);
     // Publish the held nested rows once, under the outer call.
     if (call.observer) |observer| for (s.recorded_calls()) |recorded| {
-        observer.started(observer.context, recorded.number, recorded.name, recorded.args_json);
-        if (recorded.ended) observer.ended(
+        if (!recorded.shown_start) observer.started(
+            observer.context,
+            recorded.number,
+            recorded.name,
+            recorded.args_json,
+        );
+        if (recorded.ended and !recorded.shown_end) observer.ended(
             observer.context,
             recorded.number,
             recorded.text,
@@ -564,6 +587,7 @@ const NestedPolicy = struct {
         arena: Allocator,
         name: []const u8,
         args_json: []const u8,
+        number: u32,
     ) Allocator.Error![]const u8 {
         const policy: *NestedPolicy = @ptrCast(@alignCast(context));
         return policy.gate.nested_refusal(arena, .{
@@ -571,6 +595,7 @@ const NestedPolicy = struct {
             .name = name,
             .args = args_json,
             .stop = policy.stop,
+            .number = number,
         }, policy.approval, &policy.approval_denied);
     }
 };

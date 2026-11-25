@@ -292,11 +292,22 @@ pub const SessionCatalog = struct {
         session.file_types_arena = .init(gpa);
         // The read and grep definition forms use the same finder.
         inputs.harness.context.finder = session.trees.finder();
+        // A missing file's recovery search passes the same hard lock as grep.
+        inputs.harness.context.search_scope = if (inputs.policy) |gate| .{
+            .context = gate,
+            .check = search_read_refusal,
+        } else null;
+        inputs.harness.context.read_scope = if (inputs.policy) |gate| .{
+            .context = gate,
+            .check = scout_read_refusal,
+        } else null;
     }
 
     /// No call may be open: the agent is gone.
     pub fn deinit(session: *SessionCatalog) void {
         session.harness.context.finder = null;
+        session.harness.context.search_scope = null;
+        session.harness.context.read_scope = null;
         session.file_types_arena.deinit();
         session.probe.deinit();
         session.agent_tools.deinit(session.gpa);
@@ -1141,9 +1152,6 @@ const PluginCatalog = struct {
 const PolicyHooks = struct {
     gate: *PolicyGate,
 
-    /// The call id of the audit rows of a pre-run refusal.
-    const CALL_ID = "codemode";
-
     fn prerun(hooks: *PolicyHooks) codemode_module.Prerun {
         return .{ .context = hooks, .check = prerun_check };
     }
@@ -1156,9 +1164,10 @@ const PolicyHooks = struct {
         context: *anyopaque,
         arena: Allocator,
         calls: []const prerun_module.LiteralCall,
+        parent_id: []const u8,
     ) Allocator.Error![]const u8 {
         const hooks: *PolicyHooks = @ptrCast(@alignCast(context));
-        return hooks.gate.prerun(arena, calls, CALL_ID);
+        return hooks.gate.prerun(arena, calls, parent_id);
     }
 
     fn layered(context: *anyopaque) bool {
@@ -1166,6 +1175,15 @@ const PolicyHooks = struct {
         return hooks.gate.layered();
     }
 };
+
+fn search_read_refusal(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    return if (try gate.allows_read(arena, path)) "" else "read refused";
+}
 
 fn scout_read_refusal(
     context: *anyopaque,
@@ -2805,6 +2823,48 @@ test "session catalog: a settings change of the preference and a tooling change 
     sent = agent_tools.tools().schemas();
     try testing.expect(std.mem.startsWith(u8, sent[2].description, description.PREFERENCE_HEAD ++
         description.DIRECT_CLAUSE));
+}
+
+test "session catalog: a job argument allocation failure leaves no admitted calls" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var clock: FakeClock = .{ .wall = 1 };
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = failing.allocator(),
+        .io = testing.io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = root,
+        .bash = "",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    var tool: AgentTool = .{ .gpa = gpa, .io = testing.io, .catalog = view.catalog() };
+    defer tool.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    // Only the catalog allocator fails: setup and the receiver's refusal still have memory.
+    failing.fail_index = failing.alloc_index;
+    const refused = tool.tools().run(arena, .{
+        .name = "codemode",
+        .id = "script",
+        .args_json = "{\"code\":\"return tools.read{path='example'}\"}",
+    }, &stop);
+    try testing.expect(failing.has_induced_failure);
+    try testing.expect(refused.is_error);
+    try testing.expectEqualStrings(AgentTool.OUT_OF_MEMORY, refused.text);
+    for (&harness.calls) |*call| try testing.expect(!call.used);
 }
 
 test "session catalog: tests do not consume the runner hint for direct bash" {

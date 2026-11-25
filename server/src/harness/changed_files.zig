@@ -259,3 +259,91 @@ test "harness changed files: written and deleted files since the start, sorted" 
     const second = try changed.since(arena, root, next_start);
     try testing.expectEqual(0, second.len);
 }
+
+const ChangeStep = struct {
+    /// Files to write: path and content.
+    writes: []const [2][]const u8 = &.{},
+    delete: []const u8 = "",
+    stage: []const u8 = "",
+    rename: [2][]const u8 = .{ "", "" },
+    /// Files to write after the stage and the rename.
+    then: []const [2][]const u8 = &.{},
+    want: []const []const u8,
+};
+
+test "harness changed files: new, nested, same-size, deleted, staged and moved files" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const git = struct {
+        fn run(a: std.mem.Allocator, dir: []const u8, args: []const []const u8) !void {
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(a, &.{ "git", "-C", dir, "-c", "user.name=t" });
+            try argv.appendSlice(a, &.{ "-c", "user.email=t@t" });
+            try argv.appendSlice(a, args);
+            const result = try std.process.run(a, testing.io, .{ .argv = argv.items });
+            try testing.expect(result.term.success());
+        }
+        fn put(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+            if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(testing.io, parent);
+            try dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
+        }
+    };
+    git.run(arena, root, &.{ "init", "-q" }) catch return error.SkipZigTest;
+    try git.put(tmp.dir, "a.txt", "one\n");
+    try git.put(tmp.dir, "src/b.txt", "two\n");
+    try git.put(tmp.dir, "src/deep/c.txt", "three\n");
+    try git.run(arena, root, &.{ "add", "-A" });
+    try git.run(arena, root, &.{ "commit", "-q", "-m", "init" });
+    var changed: ChangedFiles = .init(testing.allocator, io);
+    defer changed.deinit();
+    try testing.expectEqual(0, (try changed.since(arena, root, Io.Timestamp.now(io, .real))).len);
+    const index_before = try tmp.dir.statFile(io, ".git/index", .{});
+    const steps = [_]ChangeStep{
+        .{ .writes = &.{.{ "src/new.txt", "n\n" }}, .want = &.{"src/new.txt"} },
+        .{ .writes = &.{.{ "fresh/dir/x.txt", "x\n" }}, .want = &.{"fresh/dir/x.txt"} },
+        .{ .writes = &.{.{ "src/deep/more/y.txt", "y\n" }}, .want = &.{"src/deep/more/y.txt"} },
+        // The same size as before.
+        .{ .writes = &.{.{ "src/b.txt", "TWO\n" }}, .want = &.{"src/b.txt"} },
+        .{ .delete = "a.txt", .want = &.{"a.txt"} },
+        .{
+            .writes = &.{.{ "staged.txt", "s\n" }},
+            .stage = "staged.txt",
+            .then = &.{.{ "staged.txt", "S2\n" }},
+            .want = &.{"staged.txt"},
+        },
+        // A moved file keeps its time: only the new file is listed.
+        .{
+            .rename = .{ "fresh", "moved" },
+            .then = &.{.{ "moved/dir/z.txt", "z\n" }},
+            .want = &.{"moved/dir/z.txt"},
+        },
+    };
+    for (steps, 0..) |step, index| {
+        const start = Io.Timestamp.now(io, .real);
+        // Linux stamps a file with a coarse clock: a write right after the start can get an
+        // earlier time.
+        try io.sleep(.fromMilliseconds(30), .awake);
+        for (step.writes) |write| try git.put(tmp.dir, write[0], write[1]);
+        if (step.delete.len > 0) try tmp.dir.deleteFile(io, step.delete);
+        if (step.stage.len > 0) try git.run(arena, root, &.{ "add", step.stage });
+        if (step.rename[0].len > 0) try tmp.dir.rename(step.rename[0], tmp.dir, step.rename[1], io);
+        for (step.then) |write| try git.put(tmp.dir, write[0], write[1]);
+        const got = try changed.since(arena, root, start);
+        if (got.len != step.want.len) {
+            std.debug.print("step {d}: got {d} paths\n", .{ index, got.len });
+            return error.TestUnexpectedResult;
+        }
+        for (step.want, got) |want, path| try testing.expectEqualStrings(want, path);
+        // Before the stage, the user's index is not written.
+        if (index == 4) {
+            const index_now = try tmp.dir.statFile(io, ".git/index", .{});
+            try testing.expectEqual(index_before.mtime.nanoseconds, index_now.mtime.nanoseconds);
+        }
+    }
+}

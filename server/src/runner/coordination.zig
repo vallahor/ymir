@@ -3676,7 +3676,7 @@ fn worker_text(
 
 /// `text` in double quotes: a printable character as itself, `"` and `\` escaped, a control
 /// by its letter (\n) or its code (\x01, \u0085, \U000e0001), a byte that is not UTF-8 as \x##.
-fn quote_write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+pub fn quote_write(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
     try w.writeByte('"');
     var index: usize = 0;
     while (index < text.len) {
@@ -3895,7 +3895,7 @@ fn status_head_write(
 
 /// `path` as a tool shows it: relative to `cwd` inside it ("." for `cwd` itself), else as
 /// it is.
-fn path_display(
+pub fn path_display(
     arena: Allocator,
     io: std.Io,
     cwd: []const u8,
@@ -3908,13 +3908,13 @@ fn path_display(
     if (path_under(root, full)) |relative| return relative;
     // A symlinked spelling of cwd or of the path (/tmp and /private/tmp on macOS) is inside
     // when their real paths are.
-    const real_root = profile.real_path_lenient(arena, io, root) catch |err| switch (err) {
+    const real_root = profile.resolve_following_path(arena, io, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAbsolute => return full,
+        error.NotAbsolute, error.PathUnresolved => return full,
     };
-    const real_full = profile.real_path_lenient(arena, io, full) catch |err| switch (err) {
+    const real_full = profile.resolve_following_path(arena, io, full) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAbsolute => return full,
+        error.NotAbsolute, error.PathUnresolved => return full,
     };
     return path_under(real_root, real_full) orelse full;
 }

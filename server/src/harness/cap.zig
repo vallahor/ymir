@@ -362,3 +362,84 @@ test "harness cap: a script's text past the cap keeps its head and gets the end 
     try testing.expect(std.mem.find(u8, kept_head.mark, "20,000 of 1,000,000 bytes, lines " ++
         "1–2000 of 100000;") != null);
 }
+
+fn numbered_lines(arena: std.mem.Allocator, count: u32) error{OutOfMemory}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (1..count + 1) |line| out.writer.print("{d:0>9}\n", .{line}) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn joined(arena: std.mem.Allocator, result: ?Cut) error{OutOfMemory}![]const u8 {
+    const kept = result orelse return "";
+    return std.mem.concat(arena, u8, &.{ kept.head, kept.note, kept.tail });
+}
+
+test "harness cap: the marker's words, a head-only cut, the line limit and the byte cut" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // 3,000 lines of 10 bytes: 30,000 bytes, over the line cap only.
+    const text = try numbered_lines(arena, 3000);
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{
+            text[0..5000],
+            "[… 10,000 bytes cut (lines 501–1500); whole output: /x/toolu_X.txt" ++
+                " — read/grep it]\n",
+            text[15000..],
+        }),
+        try cap_text(arena, text, "/x/toolu_X.txt"),
+    );
+    // grep, find and ls keep the head only.
+    const head_only = try cut(arena, .of_text(text), CAP, CAP, OUT_LINES, "/x/toolu_Y.txt", 0);
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{
+            text[0..20000],
+            "[… 10,000 bytes cut (lines 2001–3000); whole output: /x/toolu_Y.txt" ++
+                " — read/grep it]\n",
+        }),
+        try joined(arena, head_only),
+    );
+    const two_thousand = try numbered_lines(arena, 2000);
+    try testing.expectEqualStrings(two_thousand, try cap_text(arena, two_thousand, "/s"));
+    // Over the bytes, under the lines: the byte cut.
+    const short = try numbered_lines(arena, 1900);
+    const short_cut = try cut(arena, .of_text(short), 15_000, 3750, OUT_LINES, "", 0);
+    const by_bytes = try joined(arena, short_cut);
+    try testing.expect(std.mem.startsWith(u8, by_bytes, try numbered_lines(arena, 375)));
+    try testing.expect(std.mem.find(u8, by_bytes, "bytes cut (lines 376–775)") != null);
+    // CAP bytes exactly stay the same bytes.
+    var exact: std.ArrayList(u8) = .empty;
+    for (0..CAP / 2) |_| try exact.appendSlice(arena, "é");
+    try testing.expectEqual(@as(usize, CAP), exact.items.len);
+    try testing.expectEqualStrings(exact.items, try cap_text(arena, exact.items, "/x/y.txt"));
+}
+
+test "harness cap: a rune at the cut stays whole; one long line is one line; CRLF keeps its lines" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var runes: std.ArrayList(u8) = .empty;
+    for (0..5000) |_| try runes.appendSlice(arena, "日本語é");
+    const wide = try cap_text(arena, runes.items, "/x/u.txt");
+    try testing.expect(std.unicode.utf8ValidateSlice(wide));
+    try testing.expect(std.mem.find(u8, wide, "(lines 1–1); whole output: /x/u.txt") != null);
+    const long = try arena.alloc(u8, 100_000);
+    @memset(long, 'x');
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{
+            long[0..12_800],
+            "\n[… 48,800 bytes cut (lines 1–1); whole output: /x/l.txt — read/grep it]\n",
+            long[0..38_400],
+        }),
+        try cap_text(arena, long, "/x/l.txt"),
+    );
+    var crlf: std.ArrayList(u8) = .empty;
+    for (1..3001) |line| try crlf.print(arena, "line {d:0>4}\r\n", .{line});
+    const cut_crlf = try cap_text(arena, crlf.items, "/x/c.txt");
+    const marker = std.mem.find(u8, cut_crlf, "[… ").?;
+    try testing.expect(std.mem.endsWith(u8, cut_crlf[0..marker], "\r\n"));
+    const end = "read/grep it]\n";
+    const after = cut_crlf[std.mem.find(u8, cut_crlf, end).? + end.len ..];
+    try testing.expect(std.mem.startsWith(u8, after, "line "));
+    try testing.expect(std.mem.find(u8, cut_crlf, "(lines 501–1500)") != null);
+}

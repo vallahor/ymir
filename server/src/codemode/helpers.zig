@@ -19,6 +19,8 @@ const check_items = @import("check_items.zig");
 const tool_fields = @import("tool_fields.zig");
 const checks_config = @import("checks_config.zig");
 const test_report = @import("test_report.zig");
+const line_finder = @import("../scout/line_finder.zig");
+const LineDef = @import("../scout/finder.zig").Def;
 const lua_parsers = @import("lua_parsers.zig");
 const regex_call = @import("../regex/call.zig");
 const LspSource = @import("../lsp/client.zig").Source;
@@ -1303,6 +1305,29 @@ pub fn worker_look_result(ev: *Eval, details: Value) LuaFailure!Value {
         try value.raw_set(&ev.o, ev.arena, out, next.k, next.v);
     }
     return if (get(ev, out, "text").kind == .string) text_result(ev, out) else value.table_value(out);
+}
+
+/// db{} and query{} rows hold no null fields: a SQL NULL reads as nil, not json.null, so
+/// `row.x or default` works. Each row is replaced by a copy without them.
+pub fn rows_without_null(ev: *Eval, details: TableId) LuaFailure!void {
+    const rows = value.raw_get_str(&ev.o, details, "rows");
+    if (!is_table(ev, rows)) return;
+    const count = value.raw_len(&ev.o, rows.u.t);
+    var index: i64 = 1;
+    while (index <= count) : (index += 1) {
+        const row = value.raw_get(&ev.o, rows.u.t, value.int_value(index));
+        if (!is_table(ev, row)) continue;
+        const out = try new_table(ev);
+        var key = NIL;
+        while (value.table_next(&ev.o, row.u.t, key)) |next| {
+            if (next.k.kind == .nil) break;
+            key = next.k;
+            if (next.v.kind == .table and next.v.u.t == ev.json_null) continue;
+            try value.raw_set(&ev.o, ev.arena, out, next.k, next.v);
+        }
+        const slot = value.int_value(index);
+        try value.raw_set(&ev.o, ev.arena, rows.u.t, slot, value.table_value(out));
+    }
 }
 
 /// The named argument table of a coordination helper, as it goes to the Coordination
@@ -3638,7 +3663,7 @@ fn run_runner(
         },
     );
     const b = try c.call_tool_with("bash", value.table_value(bash_args), .test_runner);
-    const ran = try runner_report(c, kind, r, command, b);
+    const ran = try runner_report(c, kind, r, command, b, items, names);
     if (c.context.outcome_note) |note_of| {
         if (ran.parsed) {
             const text = try text_of(ev, try get_field(ev, value.table_value(ran.table), "text"));
@@ -3687,7 +3712,10 @@ fn run_runner(
             call,
             .{ .emit_null_optional_fields = false },
         );
-        const kept = ran.failures[0..@min(ran.failures.len, GUIDE_FAILURES_MAX)];
+        const kept = try guide_failures(
+            arena,
+            ran.failures[0..@min(ran.failures.len, GUIDE_FAILURES_MAX)],
+        );
         // The record replaces the runner's bash call: a failed run keeps that call's text,
         // where the guide finds the failure's place.
         const output = if (value.truthy(try get_field(ev, b, "ok")))
@@ -3706,6 +3734,45 @@ fn run_runner(
 
 /// The failures of a runner's report the guide's record keeps: its composites read the first.
 const GUIDE_FAILURES_MAX = 3;
+
+/// A failure in the guide's record: its place, message and frames, without the source that
+/// the model's report adds.
+const GuideFailure = struct {
+    name: []const u8,
+    pkg: []const u8,
+    path: []const u8,
+    line: u32,
+    message: []const u8,
+    log_excerpt: []const u8,
+    finished: bool,
+    frames: []const GuideFrame,
+};
+
+const GuideFrame = struct { path: []const u8, line: u32, symbol: []const u8 };
+
+fn guide_failures(
+    arena: Allocator,
+    failures: []const test_report.Failure,
+) Allocator.Error![]const GuideFailure {
+    const out = try arena.alloc(GuideFailure, failures.len);
+    for (failures, out) |f, *g| {
+        const frames = try arena.alloc(GuideFrame, f.frames.len);
+        for (f.frames, frames) |x, *y| {
+            y.* = .{ .path = x.path, .line = x.line, .symbol = x.symbol };
+        }
+        g.* = .{
+            .name = f.name,
+            .pkg = f.pkg,
+            .path = f.path,
+            .line = f.line,
+            .message = f.message,
+            .log_excerpt = f.log_excerpt,
+            .finished = f.finished,
+            .frames = frames,
+        };
+    }
+    return out;
+}
 
 /// The arguments of a tests{} or headless{} call in the guide's record.
 const RunnerCall = struct {
@@ -3777,6 +3844,8 @@ fn runner_report(
     r: *const checks_config.Runner,
     command: []const u8,
     b: Value,
+    items: []const []const u8,
+    names: []const []const u8,
 ) LuaFailure!Ran {
     const ev = c.ev;
     const arena = ev.arena;
@@ -3831,6 +3900,10 @@ fn runner_report(
         .{ .io = c.context.checks.io, .outer = ev.host },
     );
     if (timed_out) report.timed_out = true;
+    if (kind == .tests and report.cached > 0) {
+        const cached = if (report.cached_items.len > 0) report.cached_items else items;
+        try cached_check(c, r.dirs, cached, &report);
+    }
     if (exit_code != 0 and report.failed == 0 and report.failures.len == 0) {
         const cause: []const u8 = if (!timed_out) "" else if (std.mem.eql(u8, killed, "timeout"))
             test_report.TIMED_OUT
@@ -3847,6 +3920,9 @@ fn runner_report(
             command,
             output,
         );
+    }
+    if (kind == .tests and std.meta.stringToEnum(test_report.Format, format_name) == .odin) {
+        try runs_check(c, r.dirs, items, names, exit_code, &report);
     }
     const ok = exit_code == 0 and report.failed == 0 and report.failures.len == 0;
     try put(ev, out, "ok", bool_value(ok));
@@ -3866,15 +3942,18 @@ fn runner_report(
     );
     try put(ev, out, "ms", try get_field(ev, b, "ms"));
     if (report.not_ran.len > 0) try put_text(ev, out, "not_ran", report.not_ran);
-    try put(ev, out, "ran", value.int_value(@as(i64, report.passed) + report.failed));
+    const ran = @as(i64, report.passed) - report.cached_tests + report.failed;
+    try put(ev, out, "ran", value.int_value(ran));
+    if (report.cached_tests > 0) try put(
+        ev,
+        out,
+        "cached_tests",
+        value.int_value(report.cached_tests),
+    );
     const failures = try new_list(ev);
     const all = try arena.dupe(test_report.Failure, report.failures);
     const listed = all[0..@min(all.len, test_report.FAILURES_SHOWN_MAX)];
-    var line_counts: std.StringHashMapUnmanaged(u32) = .empty;
-    for (listed) |*failure| {
-        if (failure.frames.len > 0) continue;
-        failure.frames = try project_frames(c, r.dirs, failure.*, &line_counts);
-    }
+    try enrich(c, r.dirs, listed);
     report.failures = all;
     for (listed, 1..) |failure, i| {
         const row = try new_table(ev);
@@ -3894,12 +3973,21 @@ fn runner_report(
             "log_excerpt",
             utf8_cut(failure.log_excerpt, EXCERPT_BYTES_MAX),
         );
+        if (failure.body.len > 0) try put_text(ev, row, "body", failure.body);
+        if (failure.commit.len > 0) try put_text(ev, row, "commit", failure.commit);
         const frames = try new_list(ev);
         for (failure.frames, 1..) |frame, k| {
             const frame_row = try new_table(ev);
             try put_text(ev, frame_row, "path", frame.path);
             if (frame.line > 0) try put(ev, frame_row, "line", value.int_value(frame.line));
             if (frame.symbol.len > 0) try put_text(ev, frame_row, "symbol", frame.symbol);
+            if (frame.signature.len > 0) try put_text(
+                ev,
+                frame_row,
+                "signature",
+                frame.signature,
+            );
+            if (frame.text.len > 0) try put_text(ev, frame_row, "text", frame.text);
             try set_at(ev, frames, @intCast(k), value.table_value(frame_row));
         }
         try put(ev, row, "frames", value.table_value(frames));
@@ -3946,23 +4034,298 @@ fn runner_report(
     return .{ .table = out, .ok = ok, .failures = report.failures, .scripts = report.scripts };
 }
 
-/// The frames of a failure's log inside the project, for a parser that gave none: each path
-/// relative to the root (a bare file name in one of the runner's `dirs`), kept when its file
-/// has that line.
-fn project_frames(
+/// What a tests{} run of the odin format ran, from what it asked for. A package that passed
+/// without a test count or from the cache ran its named tests: those its dir defines count as
+/// passed (cached ones as cached_tests). A run where 0 tests ran (no name defined in the
+/// package, the runner's "no test matched", an ok with no pass at all) fails with that reason:
+/// "ok, passed 0" reads as a pass and costs a rerun.
+fn runs_check(
     c: Call,
     dirs: []const []const u8,
-    failure: test_report.Failure,
-    line_counts: *std.StringHashMapUnmanaged(u32),
-) Allocator.Error![]const test_report.Frame {
+    items: []const []const u8,
+    names: []const []const u8,
+    exit_code: i64,
+    report: *test_report.Report,
+) Allocator.Error!void {
     const arena = c.ev.arena;
-    const io = c.context.checks.io orelse return &.{};
     const root = std.mem.trimEnd(u8, c.context.root, "/");
-    if (root.len == 0) return &.{};
+    var failures: std.ArrayList(test_report.Failure) = .empty;
+    try failures.appendSlice(arena, report.failures);
+    var uncounted: std.ArrayList([]const u8) = .empty;
+    try uncounted.appendSlice(arena, report.uncounted_items);
+    const asked = std.math.cast(u32, names.len) orelse std.math.maxInt(u32);
+    if (names.len > 0) for (items) |item| {
+        var dir: []const u8 = "";
+        if (c.context.checks.io) |io| {
+            if (root.len > 0) dir = try runner_dir(arena, io, root, dirs, item);
+        }
+        var no_match = false;
+        for (failures.items) |f| {
+            if (std.mem.eql(u8, f.name, test_report.NO_MATCH) and std.mem.eql(u8, f.pkg, item)) {
+                no_match = true;
+            }
+        }
+        var found: u32 = 0;
+        if (dir.len > 0) for (names) |name| {
+            const dot = if (std.mem.findScalarLast(u8, name, '.')) |d| d + 1 else 0;
+            if (try defines_proc(arena, c.context.checks.io.?, root, dir, name[dot..])) found += 1;
+        };
+        if (no_match or (dir.len > 0 and found == 0)) {
+            const message = try arena.print("0 tests ran: no test named {s} in {s}", .{
+                try std.mem.join(arena, ", ", names),
+                if (dir.len > 0) dir else item,
+            });
+            try none_ran(arena, &failures, report, item, message);
+            continue;
+        }
+        // No dir to look in: the names asked for are the tests the package ran.
+        if (found == 0) found = asked;
+        if (index_of_text(uncounted.items, item)) |i| {
+            report.passed +|= found;
+            report.ok_uncounted -|= 1;
+            _ = uncounted.orderedRemove(i);
+        } else if (index_of_text(report.cached_items, item) != null) {
+            report.passed +|= found;
+            report.cached_tests +|= found;
+        }
+    };
+    report.uncounted_items = uncounted.items;
+    const nothing = report.passed == 0 and report.ok_uncounted == 0 and report.cached == 0;
+    if (exit_code == 0 and nothing and failures.items.len == 0) {
+        var places: std.ArrayList([]const u8) = .empty;
+        for (items) |item| {
+            var dir: []const u8 = "";
+            if (c.context.checks.io) |io| {
+                if (root.len > 0) dir = try runner_dir(arena, io, root, dirs, item);
+            }
+            try places.append(arena, if (dir.len > 0) dir else item);
+        }
+        const message = try arena.print("0 tests ran{s}{s}", .{
+            if (places.items.len > 0) " in " else "",
+            try std.mem.join(arena, ", ", places.items),
+        });
+        const pkg = try std.mem.join(arena, ",", items);
+        try none_ran(arena, &failures, report, pkg, message);
+    }
+    report.failures = failures.items;
+}
+
+/// The "no test matched" failure of `pkg` gets `message`; with none, one is added.
+fn none_ran(
+    arena: Allocator,
+    failures: *std.ArrayList(test_report.Failure),
+    report: *test_report.Report,
+    pkg: []const u8,
+    message: []const u8,
+) Allocator.Error!void {
+    for (failures.items) |*f| {
+        if (std.mem.eql(u8, f.name, test_report.NO_MATCH) and std.mem.eql(u8, f.pkg, pkg)) {
+            f.message = message;
+            return;
+        }
+    }
+    try failures.append(arena, .{ .name = test_report.NO_MATCH, .pkg = pkg, .message = message });
+    report.failed +|= 1;
+}
+
+fn index_of_text(list: []const []const u8, x: []const u8) ?usize {
+    for (list, 0..) |item, i| {
+        if (std.mem.eql(u8, item, x)) return i;
+    }
+    return null;
+}
+
+/// A file of `dir` declares `name` as a proc ("name :: proc", "@(test) name :: proc").
+fn defines_proc(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    dir: []const u8,
+    name: []const u8,
+) Allocator.Error!bool {
+    if (name.len == 0) return false;
+    const full = try std.mem.concat(arena, u8, &.{ root, "/", dir });
+    var listing = std.Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch return false;
+    defer listing.close(io);
+    var entries = listing.iterate();
+    for (0..BODY_DIR_FILES_MAX) |_| {
+        const entry = (entries.next(io) catch return false) orelse return false;
+        if (entry.kind != .file) continue;
+        const data = listing.readFileAlloc(
+            io,
+            entry.name,
+            arena,
+            .limited(FRAME_FILE_BYTES_MAX),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        var from: usize = 0;
+        while (std.mem.findPos(u8, data, from, name)) |i| {
+            from = i + name.len;
+            if (i > 0 and is_word_byte(data[i - 1])) continue;
+            const rest = std.mem.trimStart(u8, data[from..], " \t\r\n");
+            if (!std.mem.startsWith(u8, rest, "::")) continue;
+            if (std.mem.startsWith(u8, std.mem.trimStart(u8, rest[2..], " \t"), "proc")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn is_word_byte(b: u8) bool {
+    return std.ascii.isAlphanumeric(b) or b == '_';
+}
+
+/// A cached pass is the runner's result for the files as they were when it passed. The
+/// project's check of the cached packages' dirs tells whether the current code still compiles:
+/// each error is a "build" failure, so a stale cache entry never reads as a pass.
+fn cached_check(
+    c: Call,
+    dirs: []const []const u8,
+    names: []const []const u8,
+    report: *test_report.Report,
+) LuaFailure!void {
+    const ev = c.ev;
+    const arena = ev.arena;
+    const io = c.context.checks.io orelse return;
+    const root = std.mem.trimEnd(u8, c.context.root, "/");
+    if (root.len == 0 or !c.has_tool("check")) return;
+    var paths: std.ArrayList([]const u8) = .empty;
+    var of: std.ArrayList([]const u8) = .empty;
+    const list = try new_list(ev);
+    for (names) |name| {
+        const dir = try runner_dir(arena, io, root, dirs, name);
+        if (dir.len == 0) continue;
+        try paths.append(arena, dir);
+        try of.append(arena, name);
+        try set_at(ev, list, @intCast(paths.items.len), try value.str_copy(&ev.o, arena, dir));
+    }
+    if (paths.items.len == 0) return;
+    const args = try paths_table(ev, value.table_value(list));
+    const r = try c.call_tool_with("check", args, .structured);
+    const text = try text_of(ev, try get_field(ev, r, "text"));
+    var failures: std.ArrayList(test_report.Failure) = .empty;
+    try failures.appendSlice(arena, report.failures);
+    var bad: std.StringHashMapUnmanaged(void) = .empty;
+    for (try check_items.parse(arena, text)) |item| {
+        if (!std.mem.eql(u8, item.severity, "error")) continue;
+        var path = item.path;
+        if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') {
+            path = path[root.len + 1 ..];
+        }
+        var pkg: []const u8 = "";
+        for (paths.items, of.items) |dir, name| {
+            if (path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/') {
+                pkg = name;
+            }
+        }
+        try failures.append(arena, .{
+            .name = "build",
+            .pkg = pkg,
+            .path = path,
+            .line = std.math.cast(u32, item.line orelse 0) orelse 0,
+            .message = item.message,
+            .log_excerpt = "cached pass; the project's check of the current code fails",
+        });
+        if (!bad.contains(pkg)) report.failed +|= 1;
+        try bad.put(arena, pkg, {});
+    }
+    report.failures = failures.items;
+}
+
+/// The dir of a runner's package: the first of `dirs` that exists with {arg} = name; "." (the
+/// default package) takes the first dir without {arg}. No dirs: the name itself. "": none exists.
+fn runner_dir(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    dirs: []const []const u8,
+    name: []const u8,
+) Allocator.Error![]const u8 {
+    const default = std.mem.eql(u8, name, ".");
+    if (dirs.len == 0) {
+        if (default or name.len == 0) return "";
+        return if (try is_dir(arena, io, root, name)) name else "";
+    }
+    for (dirs) |dir| {
+        if ((std.mem.find(u8, dir, "{arg}") != null) == default) continue;
+        const named = try std.mem.replaceOwned(u8, arena, dir, "{arg}", name);
+        const folder = std.mem.trimEnd(u8, named, "/");
+        if (try is_dir(arena, io, root, folder)) return folder;
+    }
+    return "";
+}
+
+fn is_dir(arena: Allocator, io: std.Io, root: []const u8, path: []const u8) Allocator.Error!bool {
+    const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
+    const stat = std.Io.Dir.cwd().statFile(io, full, .{}) catch return false;
+    return stat.kind == .directory;
+}
+
+/// The failures whose test body a report gets.
+const BODIES_MAX = 3;
+/// The lines of one test body; a longer one ends with a cut line.
+const BODY_LINES_MAX = 25;
+/// The files whose last commit a report names.
+const COMMITS_MAX = 3;
+/// The files of one runner dir that the search for a test body reads.
+const BODY_DIR_FILES_MAX = 400;
+
+/// The project side of the listed failures: bare file names as project paths; per failure
+/// its frames (from its log when the parser gave none, else its own place) with their source
+/// line and enclosing definition, the test's body, and the last commit of the top frame's
+/// file. Nothing without a root.
+fn enrich(c: Call, dirs: []const []const u8, listed: []test_report.Failure) LuaFailure!void {
+    const arena = c.ev.arena;
+    const io = c.context.checks.io orelse return;
+    const root = std.mem.trimEnd(u8, c.context.root, "/");
+    if (root.len == 0) return;
+    var sources: Sources = .empty;
+    var commits: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (listed, 0..) |*failure, i| {
+        failure.path = try project_path(arena, io, root, failure.path, failure.pkg, dirs);
+        if (failure.frames.len == 0) {
+            failure.frames = try project_frames(arena, io, root, dirs, failure.*, &sources);
+        }
+        const frames = try arena.dupe(test_report.Frame, failure.frames);
+        for (frames) |*frame| try frame_source(arena, io, root, frame, &sources);
+        failure.frames = frames;
+        if (i < BODIES_MAX) {
+            failure.body = try test_body(arena, io, root, dirs, failure.*, &sources);
+        }
+        if (frames.len == 0) continue;
+        const path = frames[0].path;
+        if (commits.get(path)) |commit| {
+            failure.commit = commit;
+        } else if (commits.count() < COMMITS_MAX) {
+            failure.commit = try last_commit(c, path);
+            try commits.put(arena, path, failure.commit);
+        }
+    }
+}
+
+/// The frames of a failure's log inside the project (its own place when the log shows none):
+/// each path relative to the root (a bare file name in one of the runner's `dirs`), kept when
+/// its file has that line.
+fn project_frames(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    dirs: []const []const u8,
+    failure: test_report.Failure,
+    sources: *Sources,
+) Allocator.Error![]const test_report.Frame {
+    var raw = try test_report.log_frames(arena, failure.log_excerpt);
+    if (raw.len == 0 and failure.path.len > 0 and failure.line > 0) {
+        const own: test_report.Frame = .{ .path = failure.path, .line = failure.line };
+        raw = try arena.dupe(test_report.Frame, &.{own});
+    }
     var out: std.ArrayList(test_report.Frame) = .empty;
-    next: for (try test_report.log_frames(arena, failure.log_excerpt)) |frame| {
+    next: for (raw) |frame| {
         const path = try project_path(arena, io, root, frame.path, failure.pkg, dirs);
-        if (frame.line > try line_count(arena, io, root, path, line_counts)) continue;
+        if (frame.line > (try source_of(arena, io, root, path, sources)).lines.len) continue;
         for (out.items) |x| {
             if (x.line == frame.line and std.mem.eql(u8, x.path, path)) continue :next;
         }
@@ -3970,6 +4333,120 @@ fn project_frames(
     }
     return out.items;
 }
+
+/// A frame's source line and, when a line-based definition holds it, that definition's name
+/// and signature (its attribute lines first).
+fn frame_source(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    frame: *test_report.Frame,
+    sources: *Sources,
+) Allocator.Error!void {
+    const source = try source_of(arena, io, root, frame.path, sources);
+    if (frame.line == 0 or frame.line > source.lines.len) return;
+    frame.text = std.mem.trim(u8, source.lines[frame.line - 1], " \t\r");
+    var inner: ?LineDef = null;
+    for (source.defs) |def| {
+        if (def.first > frame.line or def.last < frame.line) continue;
+        if (inner == null or def.first >= inner.?.first) inner = def;
+    }
+    const def = inner orelse return;
+    frame.symbol = def.name;
+    var head_text: std.ArrayList(u8) = .empty;
+    for (source.lines[def.first - 1 - def.doc .. def.first - 1]) |line| {
+        const attribute = std.mem.trim(u8, line, " \t\r");
+        if (!std.mem.startsWith(u8, attribute, "@")) continue;
+        try head_text.appendSlice(arena, attribute);
+        try head_text.append(arena, ' ');
+    }
+    try head_text.appendSlice(arena, def.signature);
+    const text = head_text.items;
+    if (std.mem.eql(u8, text, def.name)) return;
+    if (text.len <= test_report.SIGNATURE_MAX) {
+        frame.signature = text;
+        return;
+    }
+    var cut: usize = test_report.SIGNATURE_MAX;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    const head = std.mem.trimEnd(u8, text[0..cut], " \t");
+    frame.signature = try std.mem.concat(arena, u8, &.{ head, "…" });
+}
+
+/// The definition of a failure's test (its name after the last "."): searched in its file,
+/// its frames' files, then the files of its package's runner dirs. At most BODY_LINES_MAX
+/// lines, then a cut line with the read that shows the rest.
+fn test_body(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    dirs: []const []const u8,
+    failure: test_report.Failure,
+    sources: *Sources,
+) Allocator.Error![]const u8 {
+    const dot = if (std.mem.findScalarLast(u8, failure.name, '.')) |d| d + 1 else 0;
+    const short = failure.name[dot..];
+    if (short.len == 0) return "";
+    var candidates: std.ArrayList([]const u8) = .empty;
+    if (failure.path.len > 0) try candidates.append(arena, failure.path);
+    for (failure.frames) |frame| try candidates.append(arena, frame.path);
+    if (failure.pkg.len > 0) {
+        for (dirs) |dir| {
+            const named = try std.mem.replaceOwned(u8, arena, dir, "{arg}", failure.pkg);
+            const folder = std.mem.trimEnd(u8, named, "/");
+            const full = try std.mem.concat(arena, u8, &.{ root, "/", folder });
+            var listing = std.Io.Dir.cwd().openDir(io, full, .{ .iterate = true }) catch continue;
+            defer listing.close(io);
+            var entries = listing.iterate();
+            for (0..BODY_DIR_FILES_MAX) |_| {
+                const entry = (entries.next(io) catch break) orelse break;
+                if (entry.kind != .file) continue;
+                try candidates.append(arena, try std.mem.concat(
+                    arena,
+                    u8,
+                    &.{ folder, "/", entry.name },
+                ));
+            }
+        }
+    }
+    for (candidates.items) |path| {
+        const source = try source_of(arena, io, root, path, sources);
+        for (source.defs) |def| {
+            if (!std.mem.eql(u8, def.name, short)) continue;
+            const count = def.last - def.first + 1;
+            const kept = source.lines[def.first - 1 ..][0..@min(count, BODY_LINES_MAX)];
+            const body = try std.mem.join(arena, "\n", kept);
+            if (count <= BODY_LINES_MAX) return body;
+            return try arena.print("{s}\n[cut: {d} of {d} lines; read path={s} offset={d}]", .{
+                body, BODY_LINES_MAX, count, path, def.first + BODY_LINES_MAX,
+            });
+        }
+    }
+    return "";
+}
+
+/// "abc1234 subject": the last commit of the project file `path`; "": none, or git failed.
+fn last_commit(c: Call, path: []const u8) LuaFailure![]const u8 {
+    if (path.len == 0 or std.fs.path.isAbsolute(path)) return "";
+    const ev = c.ev;
+    const args = try new_table(ev);
+    const quoted = try checks_config.shell_quote(ev.arena, path);
+    const command = try ev.arena.print("git log -1 --format='%h %s' -- {s}", .{quoted});
+    try put_text(ev, args, "command", command);
+    const r = try c.call_tool_with("bash", value.table_value(args), .git_query);
+    if (!value.truthy(try get_field(ev, r, "ok"))) return "";
+    const output = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
+    if (output.kind != .string) return "";
+    return std.mem.trim(u8, try text_of(ev, output), " \t\r\n");
+}
+
+/// A project file's lines and its line-based definitions, read once per report.
+const Source = struct {
+    lines: []const []const u8 = &.{},
+    defs: []const LineDef = &.{},
+};
+
+const Sources = std.StringHashMapUnmanaged(Source);
 
 /// A printed path as the project names it: an absolute one under the root without the root,
 /// a bare file name found in one of the runner's dirs ({arg}: the failure's package) with
@@ -4002,19 +4479,19 @@ fn project_path(
     return file;
 }
 
-/// The lines of a project file (its newlines + 1); 0: outside the project, unreadable or
-/// bigger than FRAME_FILE_BYTES_MAX.
-fn line_count(
+/// The lines and definitions of a project file; none: outside the project, unreadable, binary
+/// or bigger than FRAME_FILE_BYTES_MAX.
+fn source_of(
     arena: Allocator,
     io: std.Io,
     root: []const u8,
     path: []const u8,
-    line_counts: *std.StringHashMapUnmanaged(u32),
-) Allocator.Error!u32 {
+    sources: *Sources,
+) Allocator.Error!Source {
     if (path.len == 0 or std.fs.path.isAbsolute(path) or std.mem.find(u8, path, "..") != null) {
-        return 0;
+        return .{};
     }
-    if (line_counts.get(path)) |count| return count;
+    if (sources.get(path)) |source| return source;
     const full = try std.mem.concat(arena, u8, &.{ root, "/", path });
     const data = std.Io.Dir.cwd().readFileAlloc(
         io,
@@ -4025,9 +4502,15 @@ fn line_count(
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
-    const count: u32 = if (data) |bytes| @intCast(std.mem.countScalar(u8, bytes, '\n') + 1) else 0;
-    try line_counts.put(arena, path, count);
-    return count;
+    var source: Source = .{};
+    if (data) |bytes| {
+        if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, 8000)], 0) == null) source = .{
+            .lines = try line_finder.split_lines(arena, bytes),
+            .defs = try line_finder.guess_defs(arena, bytes),
+        };
+    }
+    try sources.put(arena, path, source);
+    return source;
 }
 
 /// The bytes of a file whose lines a frame may name at most.
@@ -4619,6 +5102,8 @@ fn gate_row(
         r,
         try checks_config.words(ev.arena, r, &.{}, &.{}),
         value.table_value(b),
+        &.{},
+        &.{},
     )).table;
     try put_text(ev, row, "runner", s.kind);
     const FIELDS = [_][2][]const u8{
@@ -4844,7 +5329,10 @@ fn lua_steps(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
                 try put(ev, row, "timed_out", bool_value(timed_out));
                 try put(ev, row, "spill", try get_field(ev, r, "spill"));
                 try put(ev, row, "lines", try get_field(ev, r, "lines"));
-                const output = either(try get_field(ev, r, "tail"), try get_field(ev, r, "text"));
+                // The public run supplies an empty tail even when no tail was sampled.
+                const metadata = try get_field(ev, r, "metadata");
+                const tail = if (metadata.kind == .table) get(ev, metadata.u.t, "tail") else NIL;
+                const output = either(tail, try get_field(ev, r, "text"));
                 try put_text(
                     ev,
                     row,
@@ -6033,6 +6521,7 @@ fn git_worktree(
     hunks: bool,
     files: bool,
     symbols: bool,
+    upstream_counts: bool,
 ) Allocator.Error![]const u8 {
     var cmd: std.ArrayList(u8) = .empty;
     try cmd.print(
@@ -6048,6 +6537,9 @@ fn git_worktree(
                 " && printf '%s\\n' \"$fork\" && {s} rev-list --left-right --count {s}...HEAD",
             .{ g, q, g, q },
         );
+    } else if (upstream_counts) {
+        try cmd.print(arena, " && {{ {s} rev-list --left-right --count '@{{upstream}}...HEAD'" ++
+            " 2>/dev/null || :; }}", .{g});
     }
     const sep = git_report.NEXT;
     const diff = if (base != null) "\"$fork\"" else "HEAD";
@@ -6232,6 +6724,7 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
             hunks,
             files,
             symbols,
+            c.helper == .git_data,
         );
         if (dir.kind != .string) return worktree;
         return std.mem.concat(arena, u8, &.{ try git_directory_check(ev, dir, g), worktree });
@@ -6663,9 +7156,14 @@ fn git_answer(
         else
             commits.len;
         const sep = git_report.BREAK;
+        var head_lines = std.mem.tokenizeScalar(u8, header, '\n');
+        _ = head_lines.next();
+        const head_id = head_lines.next() orelse return git_incomplete(c);
+        const end_id = @intFromPtr(head_id.ptr) - @intFromPtr(header.ptr) + head_id.len;
+        const shown_header = if (base.len == 0) header[0..end_id] else header;
         const work = try std.mem.concat(ev.arena, u8, &.{
-            header, sep,  status, sep,   if (files) "" else commits[0..log_end],
-            sep,    diff, sep,    check, end,
+            shown_header, sep,  status, sep,   if (files) "" else commits[0..log_end],
+            sep,          diff, sep,    check, end,
         });
         report = try git_worktree_text(c, work, base, false, file_log);
     } else if (out != null or files) {
@@ -6846,14 +7344,20 @@ fn git_data_header(
     var lines = std.mem.tokenizeScalar(u8, header, '\n');
     try put_text(ev, out, "branch", lines.next() orelse return git_incomplete(c));
     try put_text(ev, out, "head", lines.next() orelse return git_incomplete(c));
-    if (base.len == 0) return "HEAD";
-    const fork = lines.next() orelse return git_incomplete(c);
-    const counts = lines.next() orelse return git_incomplete(c);
+    const fork = if (base.len == 0) "HEAD" else lines.next() orelse return git_incomplete(c);
+    const counts = lines.next() orelse {
+        if (base.len != 0) return git_incomplete(c);
+        try put(ev, out, "ahead", value.int_value(-1));
+        try put(ev, out, "behind", value.int_value(-1));
+        return fork;
+    };
     var words = std.mem.tokenizeAny(u8, counts, " \t");
     const behind = words.next() orelse return git_incomplete(c);
     const ahead = words.next() orelse return git_incomplete(c);
-    try put_text(ev, out, "base", base);
-    try put_text(ev, out, "fork", fork);
+    if (base.len > 0) {
+        try put_text(ev, out, "base", base);
+        try put_text(ev, out, "fork", fork);
+    }
     try put(ev, out, "ahead", try git_number(c, ahead));
     try put(ev, out, "behind", try git_number(c, behind));
     return fork;

@@ -14,6 +14,7 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const catalog = @import("catalog.zig");
 const files = @import("files.zig");
+const missing_path = @import("missing.zig");
 const model_text = @import("model_text.zig");
 const finder_module = @import("../scout/finder.zig");
 const line_finder = @import("../scout/line_finder.zig");
@@ -40,8 +41,6 @@ pub const NAMES_MAX: u32 = 64;
 const NEAREST_MAX: u32 = 8;
 /// Nesting levels the parent names track; a deeper definition gets the deepest tracked parent.
 const DEPTH_MAX: u32 = 32;
-/// Indent levels an outline row shows.
-const INDENT_MAX: u32 = 8;
 /// Bytes of one signature.
 const SIGNATURE_BYTES_MAX: usize = 160;
 
@@ -211,14 +210,23 @@ fn source_of(
         try finder.defs_with_metadata(arena, full, data)
     else
         try finder.defs(arena, full, data);
-    const defs = parsed orelse try line_finder.guess_defs(arena, data);
+    const language = finder.language(full);
+    // A finder that names languages: a file with none gets the line-based guesses, with the
+    // comment lines above each as its doc, and not a per-syntax line finder.
+    const guess = language == null and finder.vtable.language != null;
+    const defs = if (guess) null else parsed;
     return .{
         .full = full,
         .shown = shown,
         .data = data,
         .lines = try line_finder.split_lines(arena, data),
-        .entries = try entries_of(arena, shown, defs, index),
-        .language = finder.language(full),
+        .entries = try entries_of(
+            arena,
+            shown,
+            defs orelse try line_finder.guess_defs(arena, data),
+            index,
+        ),
+        .language = language,
     };
 }
 
@@ -452,12 +460,7 @@ fn read_json(
     args: Args,
     source_left: ?*u32,
 ) Allocator.Error!Result {
-    var result = try read_form(arena, context, args, true, true, source_left);
-    if (result.details_json.len > 0) {
-        result.text = result.details_json;
-        result.details_json = "";
-    }
-    return result;
+    return read_form(arena, context, args, true, true, source_left);
 }
 
 /// `bare`: json=true, where a list of definitions is the details JSON itself.
@@ -468,6 +471,26 @@ fn read_form(
     structured: bool,
     bare: bool,
     source_left: ?*u32,
+) Allocator.Error!Result {
+    var support: ?OutlineSupport = null;
+    var result = try read_answer(arena, context, args, structured, bare, source_left, &support);
+    if (bare and result.details_json.len > 0) {
+        result.text = result.details_json;
+        result.details_json = "";
+    }
+    const found = support orelse return result;
+    return with_support(arena, result, found, structured, bare);
+}
+
+/// `support`: set when the answer comes from a file's line-based guesses.
+fn read_answer(
+    arena: Allocator,
+    context: *const files.Context,
+    args: Args,
+    structured: bool,
+    bare: bool,
+    source_left: ?*u32,
+    support: *?OutlineSupport,
 ) Allocator.Error!Result {
     var lines_state: line_finder.LineFinder = .{};
     const finder = context.finder orelse lines_state.finder();
@@ -494,16 +517,30 @@ fn read_form(
     const shape = shape_of(args, structured, bare);
     const body = args.boolean("body");
     const bodies: KindSelection = if (body) selection else .{};
-    if (kind == .directory) {
-        if (names.len > 0 or bodies.set.count() > 0) return name_search(
+    if (bodies.count > 0 and (source_left != null or names.len > 0 or kind == .directory)) {
+        return kind_union(
             arena,
             context,
             finder,
             full,
             names,
             bodies,
+            structured,
+            bare,
+            source_left,
+            kind == .directory,
+        );
+    }
+    if (kind == .directory) {
+        if (names.len > 0) return name_search(
+            arena,
+            context,
+            finder,
+            full,
+            names,
             shape,
             source_left,
+            bare,
         );
         if (body or region != null) return files.fail(arena, "{s} is a folder: body and region need a file; " ++
             "outline=true lists its files' definitions, symbol= searches it", .{shown});
@@ -511,10 +548,7 @@ fn read_form(
     }
     const data = if (source_left) |left| switch (try read_source(arena, context, full, left)) {
         .bytes => |bytes| bytes,
-        .failure => |failure| return if (bodies.set.count() > 0)
-            files.fail(arena, "incomplete kind scope: {s}", .{failure.text})
-        else
-            failure,
+        .failure => |failure| return failure,
     } else files.load(arena, context, full, files.FILE_BYTES_MAX) catch |err|
         return files.file_error(arena, shown, err);
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
@@ -522,6 +556,7 @@ fn read_form(
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
     const metadata = source_left != null or structured;
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
+    if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
         const sources = try arena.dupe(Source, &.{source});
         const all_bodies = body and bodies.count == 0 and names.len == 0 and source_left == null;
@@ -535,7 +570,7 @@ fn read_form(
             source.entries,
             shown,
             shape,
-            if (source_left != null) shown else null,
+            false,
         );
     }
     if (region) |line| return region_answer(arena, source, line, structured, bare);
@@ -562,6 +597,7 @@ fn shape_of(args: Args, structured: bool, bare: bool) Shape {
         .skeleton = single_symbol and args.boolean("skeleton"),
         .structured = structured,
         .bare_symbol = bare and single_symbol and !args.boolean("body"),
+        .single_symbol = single_symbol,
     };
 }
 
@@ -680,10 +716,11 @@ fn keep_kinds(
     return kept.items;
 }
 
+/// One row per definition in line order, each at the same indent: the parent of a nested one
+/// is not shown.
 fn write_rows(w: *Writer, entries: []const Entry) Writer.Error!void {
     for (entries) |entry| {
         try w.writeAll("  ");
-        for (0..@min(entry.depth, INDENT_MAX)) |_| try w.writeAll("  ");
         try w.print("{d}-{d},{t},", .{ entry.first, entry.last, entry.kind });
         try model_text.cell(w, entry.name);
         try w.writeByte('\n');
@@ -754,7 +791,9 @@ fn folder_outline(
     structured: bool,
     bare: bool,
 ) Allocator.Error!Result {
-    const walked = try files.walk_for(arena, context, full);
+    const walked = try files.walk_matching(arena, context, full, "**/*");
+    if (walked.failure) |failure| return failure;
+    if (walked.unlisted) |unlisted| return files.unlisted_failure(arena, unlisted);
     const prefix = try files.walk_prefix(arena, context, full);
     var shown_files: std.ArrayList([]const Entry) = .empty;
     var all: std.ArrayList(Entry) = .empty;
@@ -762,10 +801,13 @@ fn folder_outline(
     // The code files read, and all the code files under the folder (more when a cap cut the list).
     var read_count: usize = 0;
     var code_total: usize = 0;
-    for (walked.files.items, 0..) |relative, index| {
+    // Find shows at most 5000 candidates. Sort those paths before the outline caps.
+    const candidates = walked.files.items[0..@min(5000, walked.files.items.len)];
+    std.mem.sort([]const u8, candidates, {}, less_path);
+    for (candidates, 0..) |relative, index| {
         if (read_count >= OUTLINE_FILES_MAX or bytes > files.READ_TEXT_MAX) {
             code_total = read_count;
-            for (walked.files.items[index..]) |rest| {
+            for (candidates[index..]) |rest| {
                 if (finder.knows(rest)) code_total += 1;
             }
             break;
@@ -919,25 +961,35 @@ fn name_search(
     finder: Finder,
     full: []const u8,
     names: []const []const u8,
-    bodies: KindSelection,
     shape: Shape,
     source_left: ?*u32,
+    bare: bool,
 ) Allocator.Error!Result {
     var sources: std.ArrayList(Source) = .empty;
     var all: std.ArrayList(Entry) = .empty;
+    var guessed: ?[]const u8 = null;
     const failure = try collect(
         arena,
         context,
         finder,
         full,
         names,
-        bodies,
         shape,
         source_left,
         &sources,
         &all,
+        &guessed,
     );
-    if (failure) |result| return result;
+    if (failure) |why| return incomplete_search(arena, why);
+    // Guesses do not establish absence: with no exact match the search is incomplete.
+    if (guessed) |guess| {
+        var found = false;
+        for (names) |name| {
+            const at = try find(arena, all.items, name);
+            if (at.at.len > 0 and !at.partial) found = true;
+        }
+        if (!found) return incomplete_search(arena, guess);
+    }
     const scope = try files.display_read(arena, context, full);
     var where: Io.Writer.Allocating = .init(arena);
     write_where(
@@ -946,86 +998,398 @@ fn name_search(
         sources.items.len,
         names,
     ) catch return error.OutOfMemory;
-    return answer(
+    var tree = shape;
+    tree.tree = true;
+    var result = try answer(
         arena,
         context,
         finder,
         names,
-        bodies,
+        .{},
         sources.items,
         all.items,
         where.written(),
-        shape,
-        if (source_left != null) scope else null,
+        tree,
+        false,
     );
+    // The text notes the guesses; a JSON payload keeps its shape.
+    if (guessed) |guess| {
+        if (!bare and !result.failed and result.text.len > 0) result.text = try arena.print(
+            "{s}\n(note: incomplete symbol search: {s}; other definitions may be missed)",
+            .{ std.mem.trimEnd(u8, result.text, "\n"), guess },
+        );
+    }
+    return result;
 }
 
-/// The files under `full` that hold one of `names` (every code file with kinds), appended to
-/// `sources` and their definitions to `all`. A result: the search is incomplete.
-fn collect(
+/// Files one kind union lists in a folder; a longer listing fails as truncated.
+const UNION_LISTING_MAX: u32 = 1000;
+
+const UNION_SCOPE_NOTE = "Installed structural definitions only; unrecognized/non-code files " ++
+    "omitted. Directory listing respects normal ignore rules.";
+
+/// body=true with kinds on a folder, with names or in an eager mention: one snapshot per file,
+/// and the named definitions and the definitions of the kinds as one union in file order. Only
+/// grammar definitions count: a scope that is not complete fails whole and supplies no source.
+fn kind_union(
     arena: Allocator,
     context: *const files.Context,
     finder: Finder,
     full: []const u8,
     names: []const []const u8,
     bodies: KindSelection,
+    structured: bool,
+    bare: bool,
+    source_left: ?*u32,
+    folder: bool,
+) Allocator.Error!Result {
+    assert(bodies.count > 0);
+    const scope = try files.display_read(arena, context, full);
+    var paths: std.ArrayList([]const u8) = .empty;
+    var omitted: u32 = 0;
+    if (folder) {
+        const walked = try files.walk_for(arena, context, full);
+        if (walked.truncated or walked.files.items.len > UNION_LISTING_MAX) return files.fail(
+            arena,
+            "incomplete kind scope: file listing was truncated; narrow the directory; " ++
+                "source not supplied",
+            .{},
+        );
+        for (walked.files.items) |relative| {
+            const file_full = try std.fs.path.join(arena, &.{ full, relative });
+            if (finder.language(file_full) == null and hint_language(relative) == null) {
+                omitted += 1;
+                continue;
+            }
+            if (paths.items.len == OUTLINE_FILES_MAX) return files.fail(
+                arena,
+                "incomplete kind scope: more than {d} code files; narrow the directory; " ++
+                    "source not supplied",
+                .{OUTLINE_FILES_MAX},
+            );
+            try paths.append(arena, file_full);
+        }
+        std.mem.sort([]const u8, paths.items, {}, less_path);
+    } else try paths.append(arena, full);
+    assert(paths.items.len <= OUTLINE_FILES_MAX);
+
+    // A read that is not an eager mention reads each file whole, with no shared budget.
+    var unlimited: u32 = std.math.maxInt(u32);
+    const left = source_left orelse &unlimited;
+    var sources: std.ArrayList(Source) = .empty;
+    var all: std.ArrayList(Entry) = .empty;
+    for (paths.items) |file_full| {
+        const shown = try files.display_read(arena, context, file_full);
+        if (finder.language(file_full) == null) return files.fail(
+            arena,
+            "unavailable structural kind scope at {s}: {s}; source not supplied",
+            .{ shown, try kind_scope_hint(arena, file_full) },
+        );
+        const data = switch (try read_source(arena, context, file_full, left)) {
+            .bytes => |bytes| bytes,
+            .failure => |failure| return files.fail(
+                arena,
+                "incomplete kind scope: {s}",
+                .{failure.text},
+            ),
+        };
+        if (files.has_nul(data))
+            return files.fail(arena, "binary candidate {s}; source not supplied", .{shown});
+        const defs = try finder.defs_with_metadata(arena, file_full, data) orelse
+            return files.fail(
+                arena,
+                "unavailable structural definitions at {s}; line-based guesses are not kind " ++
+                    "results; source not supplied",
+                .{file_full},
+            );
+        const index: u32 = @intCast(sources.items.len);
+        const source: Source = .{
+            .full = file_full,
+            .shown = shown,
+            .data = data,
+            .lines = try line_finder.split_lines(arena, data),
+            .entries = try entries_of(arena, shown, defs, index),
+            .language = finder.language(file_full),
+        };
+        try sources.append(arena, source);
+        try all.appendSlice(arena, source.entries);
+    }
+
+    const selected = try arena.alloc(bool, all.items.len);
+    @memset(selected, false);
+    for (names) |name| {
+        const found = try find(arena, all.items, name);
+        if (found.at.len != 1 or found.partial) return files.fail(
+            arena,
+            "missing or ambiguous exact declaration \"{s}\" in kind union; source not supplied",
+            .{name},
+        );
+        selected[found.at[0]] = true;
+    }
+    for (bodies.order[0..bodies.count]) |wanted_kind| {
+        var one: KindSet = .empty;
+        one.insert(wanted_kind);
+        var present = false;
+        for (all.items, selected) |entry, *pick| {
+            if (kind_wanted(one, entry.kind)) {
+                pick.* = true;
+                present = true;
+            }
+        }
+        if (!present) return files.fail(
+            arena,
+            "no structural definitions of kind \"{t}\" in bounded scope {s}; source not supplied",
+            .{ wanted_kind, scope },
+        );
+    }
+    var kept: std.ArrayList(Entry) = .empty;
+    for (all.items, selected) |entry, pick| {
+        if (pick) try kept.append(arena, entry);
+    }
+    const shape: Shape = .{
+        .callers = false,
+        .callees = false,
+        .skeleton = false,
+        .structured = structured or bare,
+    };
+    var result = try answer(
+        arena,
+        context,
+        finder,
+        &.{},
+        .{ .set = .full },
+        sources.items,
+        kept.items,
+        scope,
+        shape,
+        true,
+    );
+    if (bare and !result.failed and result.details_json.len > 0) {
+        const object = result.details_json;
+        assert(object[object.len - 1] == '}');
+        const scope_json = std.json.Stringify.valueAlloc(arena, .{
+            .code_files = paths.items.len,
+            .omitted_unrecognized_files = omitted,
+            .note = UNION_SCOPE_NOTE,
+        }, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        result.details_json = try std.mem.concat(
+            arena,
+            u8,
+            &.{ object[0 .. object.len - 1], ",\"scope\":", scope_json, "}" },
+        );
+    }
+    return result;
+}
+
+fn less_path(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// A language with no built-in grammar that the kind-scope hint names: its grammar id, whether
+/// its pinned grammar comes with an outline query, and the extensions and file names it reads.
+const HintLanguage = struct {
+    id: []const u8,
+    outline: bool,
+    extensions: []const []const u8 = &.{},
+    names: []const []const u8 = &.{},
+};
+
+const HINT_LANGUAGES = [_]HintLanguage{
+    .{ .id = "bash", .outline = false, .extensions = &.{
+        "sh", "bash", "zsh", "bashrc", "zshrc", "bats", "envrc", "profile",
+    }, .names = &.{ "PKGBUILD", "APKBUILD" } },
+    .{ .id = "toml", .outline = false, .extensions = &.{"toml"}, .names = &.{
+        "Cargo.lock", "Pipfile", "uv.lock", "poetry.lock",
+    } },
+    .{ .id = "perl", .outline = false, .extensions = &.{ "pl", "pm", "t" } },
+    .{ .id = "gitignore", .outline = false, .names = &.{
+        ".gitignore", ".dockerignore",   ".containerignore", ".cursorignore",
+        ".npmignore", ".prettierignore", ".eslintignore",
+    } },
+    .{ .id = "gitattributes", .outline = false, .names = &.{".gitattributes"} },
+    .{ .id = "gitconfig", .outline = false, .names = &.{
+        ".gitconfig", ".gitmodules", "config.worktree",
+    } },
+    .{ .id = "html", .outline = true, .extensions = &.{ "html", "htm", "shtml" } },
+    .{ .id = "java", .outline = true, .extensions = &.{"java"} },
+    .{ .id = "php", .outline = true, .extensions = &.{ "php", "phtml", "phpt" } },
+    .{ .id = "ruby", .outline = true, .extensions = &.{
+        "rb", "rbi", "rake", "ru", "thor", "gemspec", "jbuilder", "rabl", "rxml", "builder",
+    }, .names = &.{
+        "Gemfile",   "Guardfile",   "Rakefile",   "Capfile",  "Steepfile", "Podfile",
+        "Brewfile",  "Vagrantfile", "Puppetfile", "Fastfile", "Appfile",   "Matchfile",
+        "Berksfile", "Thorfile",    "Dangerfile", ".irbrc",   ".pryrc",    ".simplecov",
+    } },
+    .{ .id = "csharp", .outline = true, .extensions = &.{"cs"} },
+    .{ .id = "kotlin", .outline = true, .extensions = &.{ "kt", "kts" } },
+    .{ .id = "swift", .outline = true, .extensions = &.{ "swift", "swiftinterface" } },
+    .{ .id = "zig", .outline = true, .extensions = &.{ "zig", "zon" } },
+    .{ .id = "go", .outline = true, .extensions = &.{"go"} },
+    .{ .id = "rust", .outline = true, .extensions = &.{"rs"} },
+    .{ .id = "cpp", .outline = true, .extensions = &.{
+        "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "tpp", "inl",
+    } },
+    .{ .id = "css", .outline = true, .extensions = &.{"css"} },
+    .{ .id = "yaml", .outline = true, .extensions = &.{ "yml", "yaml" } },
+    .{ .id = "dockerfile", .outline = false, .names = &.{ "Dockerfile", "Containerfile" } },
+    .{ .id = "make", .outline = false, .extensions = &.{ "mk", "mak" }, .names = &.{
+        "Makefile", "makefile", "GNUmakefile",
+    } },
+    .{ .id = "sql", .outline = false, .extensions = &.{"sql"} },
+    .{ .id = "nix", .outline = false, .extensions = &.{"nix"} },
+    .{ .id = "elixir", .outline = false, .extensions = &.{ "ex", "exs" } },
+    .{ .id = "haskell", .outline = false, .extensions = &.{ "hs", "lhs" } },
+    .{ .id = "scala", .outline = false, .extensions = &.{ "scala", "sbt", "sc" } },
+};
+
+/// The hint language of a path: by its file name, or by its extension in any case.
+fn hint_language(path: []const u8) ?HintLanguage {
+    const base = std.fs.path.basename(path);
+    const dot = std.mem.findScalarLast(u8, base, '.');
+    const extension = if (dot) |at| base[at + 1 ..] else "";
+    for (HINT_LANGUAGES) |language| {
+        for (language.names) |name| {
+            if (std.mem.eql(u8, name, base)) return language;
+        }
+        if (extension.len == 0) continue;
+        for (language.extensions) |known| {
+            if (std.ascii.eqlIgnoreCase(known, extension)) return language;
+        }
+    }
+    return null;
+}
+
+/// Why no grammar gives the definitions of a file: a pinned grammar with an outline that is not
+/// installed, a pinned grammar with no outline, or no pinned grammar.
+const OutlineState = enum { missing_install, no_upstream_outline, unavailable };
+
+const OutlineSupport = struct { state: OutlineState, hint: []const u8 };
+
+fn outline_support(arena: Allocator, path: []const u8) Allocator.Error!OutlineSupport {
+    const language = hint_language(path) orelse return .{
+        .state = .unavailable,
+        .hint = "no usable outline for this file; use LSP or text search; line-based guesses " ++
+            "do not establish symbol absence",
+    };
+    if (language.outline) return .{ .state = .missing_install, .hint = try arena.print(
+        "{s} grammar is not installed; fix: ask the user to press Install for {s} on the " ++
+            "grammar notice above the composer; line-based guesses do not establish symbol absence",
+        .{ language.id, language.id },
+    ) };
+    return .{ .state = .no_upstream_outline, .hint = try arena.print(
+        "{s} has no pinned upstream outline; use LSP or text search; line-based guesses do not " ++
+            "establish symbol absence",
+        .{language.id},
+    ) };
+}
+
+fn kind_scope_hint(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    return (try outline_support(arena, path)).hint;
+}
+
+/// A file read over line-based guesses: a hint line after the text (json=true keeps its
+/// list), and the outline state as the details. A structured read keeps its data shape.
+fn with_support(
+    arena: Allocator,
+    result: Result,
+    support: OutlineSupport,
+    structured: bool,
+    bare: bool,
+) Allocator.Error!Result {
+    var out = result;
+    if (!bare) out.text = try arena.print("{s}\nhint: {s}\n", .{ result.text, support.hint });
+    if (structured and !bare) return out;
+    const Details = struct {
+        outline: struct { state: OutlineState, fallback: bool, hint: []const u8 },
+    };
+    out.details_json = try to_json(arena, Details{ .outline = .{
+        .state = support.state,
+        .fallback = false,
+        .hint = support.hint,
+    } });
+    return out;
+}
+
+/// The files under `full` that hold one of `names`, appended to `sources` and their definitions
+/// to `all`. A result: the search is incomplete. A candidate with only line-based guesses sets
+/// `guessed` once and the search goes on; with no `guessed` it ends the search.
+fn collect(
+    arena: Allocator,
+    context: *const files.Context,
+    finder: Finder,
+    full: []const u8,
+    names: []const []const u8,
     shape: Shape,
     source_left: ?*u32,
     sources: *std.ArrayList(Source),
     all: *std.ArrayList(Entry),
-) Allocator.Error!?Result {
+    guessed: ?*?[]const u8,
+) Allocator.Error!?[]const u8 {
     const walked = try files.walk_for(arena, context, full);
+    // A folder the walk cannot open, or a file it cannot read, would hide its definitions.
+    if (walked.unlisted) |unlisted| return (try files.unlisted_failure(arena, unlisted)).text;
     const prefix = try files.walk_prefix(arena, context, full);
-    const sources_start = sources.items.len;
-    const has_kinds = bodies.count > 0;
+    // Discovery first, as a grep for each name: the files with a line that holds a name, in
+    // any case. The match count is checked before the candidate count.
+    const Candidate = struct { relative: []const u8, data: []const u8 };
+    var candidates: std.ArrayList(Candidate) = .empty;
+    var over_candidates = false;
+    const line_counts = try arena.alloc(u32, names.len);
+    @memset(line_counts, 0);
     for (walked.files.items) |relative| {
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         const file_full = try std.fs.path.join(arena, &.{ full, relative });
-        const probe = if (source_left == null or !has_kinds) probe: {
-            // Discovery nominates paths only. The bounded read supplies the eager snapshot.
-            const bytes = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX) catch continue;
-            if (source_left == null and
-                (bytes.len > files.GREP_FILE_BYTES_MAX or files.has_nul(bytes)))
-            {
-                if (has_kinds) return try files.fail(
-                    arena,
-                    "incomplete search: {s} is binary or over {d} bytes; narrow the path",
-                    .{ relative, files.GREP_FILE_BYTES_MAX },
+        // Discovery nominates paths only. The bounded read supplies the eager snapshot.
+        const loaded = files.load(scratch, context, file_full, files.GREP_FILE_BYTES_MAX);
+        const probe = loaded catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => continue,
+            else => |cause| {
+                if (context.library_root != null or files.is_link(context.io, file_full)) continue;
+                return try arena.print(
+                    "cannot read {s}: {s}",
+                    .{ file_full, missing_path.word(cause) },
                 );
-                continue;
-            }
-            if (!has_kinds and !holds_any(bytes, names)) continue;
-            break :probe bytes;
-        } else probe: {
-            if (finder.language(file_full) == null) continue;
-            break :probe &.{};
+            },
         };
-        if (sources.items.len - sources_start >= CANDIDATES_MAX) {
-            return try files.fail(
-                arena,
-                "incomplete search: more than {d} candidate files; narrow the path or symbols",
-                .{CANDIDATES_MAX},
-            );
+        if (source_left == null and
+            (probe.len > files.GREP_FILE_BYTES_MAX or files.has_nul(probe))) continue;
+        if (!holds_any(probe, names)) continue;
+        for (names, line_counts) |name, *count| {
+            count.* += matching_lines(probe, bare_of(name));
+            if (count.* > MATCHING_LINES_MAX) return "incomplete candidate search: " ++
+                "matching-line limit reached; narrow the path or symbols";
         }
+        if (candidates.items.len == CANDIDATES_MAX) over_candidates = true;
+        if (over_candidates) continue;
+        try candidates.append(arena, .{
+            .relative = relative,
+            .data = if (source_left == null) try arena.dupe(u8, probe) else "",
+        });
+    }
+    if (over_candidates) return try arena.print(
+        "incomplete search: more than {d} candidate files; narrow the path or symbols",
+        .{CANDIDATES_MAX},
+    );
+    for (candidates.items) |candidate| {
+        const relative = candidate.relative;
+        const file_full = try std.fs.path.join(arena, &.{ full, relative });
         const shown = try std.mem.concat(arena, u8, &.{ prefix, relative });
         const data = if (source_left) |left| switch (try read_source(arena, context, file_full, left)) {
             .bytes => |bytes| data: {
-                if (files.has_nul(bytes)) {
-                    const why = try arena.print("binary candidate {s}; source not supplied", .{shown});
-                    if (has_kinds) return .{ .text = why, .failed = true };
-                    return try eager_search_failure(arena, why);
-                }
+                if (files.has_nul(bytes))
+                    return try arena.print("binary candidate {s}; source not supplied", .{shown});
                 break :data bytes;
             },
-            .failure => |failure| {
-                if (has_kinds)
-                    return try files.fail(arena, "incomplete kind scope: {s}", .{failure.text});
-                const why = try arena.print("cannot read candidate {s}: {s}", .{ shown, failure.text });
-                return try eager_search_failure(arena, why);
-            },
-        } else try arena.dupe(u8, probe);
+            .failure => |failure| return try arena.print(
+                "cannot read candidate {s}: {s}",
+                .{ shown, failure.text },
+            ),
+        } else candidate.data;
         const source = try source_of(
             arena,
             finder,
@@ -1035,6 +1399,12 @@ fn collect(
             @intCast(sources.items.len),
             source_left != null or shape.structured,
         );
+        if (source.language == null) {
+            const guess = try arena.print("candidate {s} has only line-based guesses; symbol " ++
+                "absence is not established; {s}", .{ shown, try kind_scope_hint(arena, shown) });
+            const first = guessed orelse return guess;
+            if (first.* == null) first.* = guess;
+        }
         try sources.append(arena, source);
         try all.appendSlice(arena, source.entries);
     }
@@ -1080,7 +1450,14 @@ fn recover(
     var searched: std.ArrayList([]const u8) = .empty;
     var pending = names;
     for (dirs) |dir| {
-        try searched.append(arena, try files.display_read(arena, context, dir));
+        if (cancelled(context)) return try recovery_cancelled(arena, path);
+        const shown = try files.display_read(arena, context, dir);
+        if (try scope_refusal(arena, context, dir)) |why| return try files.fail(
+            arena,
+            "{s} does not exist; recovery search in {s} blocked: {s}",
+            .{ path, shown, why },
+        );
+        try searched.append(arena, shown);
         const start = all.items.len;
         const failure = try collect(
             arena,
@@ -1088,16 +1465,16 @@ fn recover(
             finder,
             dir,
             pending,
-            .{},
             shape,
             null,
             &sources,
             &all,
+            null,
         );
-        if (failure) |result| return try files.fail(
+        if (failure) |why| return try files.fail(
             arena,
             "{s} does not exist; recovery search failed: {s}",
-            .{ path, result.text },
+            .{ path, why },
         );
         const scope = all.items[start..];
         var next: std.ArrayList([]const u8) = .empty;
@@ -1123,6 +1500,7 @@ fn recover(
         pending = next.items;
         if (pending.len == 0) break;
     }
+    if (cancelled(context)) return try recovery_cancelled(arena, path);
     const joined = try std.mem.join(arena, " then ", searched.items);
     const missing = try arena.alloc(Miss, pending.len);
     for (pending, missing) |name, *miss|
@@ -1130,6 +1508,15 @@ fn recover(
     const shaped = args.boolean("skeleton") or args.boolean("callees") or args.boolean("callers");
     const one = names.len == 1 and picks.items.len == 1;
     var result = if (one and !args.boolean("json") and shaped) shaped: {
+        // The callers search covers the working folder, also when the definition is in a
+        // smaller folder.
+        if (args.boolean("callers")) {
+            if (try scope_refusal(arena, context, context.root)) |why| return try files.fail(
+                arena,
+                "{s} does not exist; recovery callers search blocked: {s}",
+                .{ path, why },
+            );
+        }
         // The shapes read the one file that holds the definition, as a read of that file does.
         const entry = picks.items[0].entry;
         const source = sources.items[entry.source];
@@ -1147,7 +1534,7 @@ fn recover(
             source.entries,
             source.shown,
             shape,
-            null,
+            false,
         );
     } else try recovered_answer(
         arena,
@@ -1159,6 +1546,8 @@ fn recover(
         try arena.print("recovery search under {s}", .{joined}),
         shape.structured,
     );
+    // A cancelled search does not establish absence.
+    if (cancelled(context)) return try recovery_cancelled(arena, path);
     if (result.details_json.len > 0) {
         const recovery = std.json.Stringify.valueAlloc(arena, .{
             .missing_path = path,
@@ -1183,6 +1572,26 @@ fn recover(
     return result;
 }
 
+fn cancelled(context: *const files.Context) bool {
+    const flag = context.stop orelse return false;
+    return flag.load(.acquire);
+}
+
+fn recovery_cancelled(arena: Allocator, path: []const u8) Allocator.Error!Result {
+    return files.fail(arena, "missing-file recovery cancelled for {s}", .{path});
+}
+
+/// The read scope's reason to refuse a search of `dir`; null: allowed, or no scope.
+fn scope_refusal(
+    arena: Allocator,
+    context: *const files.Context,
+    dir: []const u8,
+) Allocator.Error!?[]const u8 {
+    const scope = context.read_scope orelse return null;
+    const why = try scope.check(scope.context, arena, dir);
+    return if (why.len > 0) why else null;
+}
+
 fn recovered_answer(
     arena: Allocator,
     sources: []const Source,
@@ -1195,7 +1604,7 @@ fn recovered_answer(
 ) Allocator.Error!Result {
     if (structured) return answer_json(arena, sources, all, picks, many, missing, null);
     var out: Io.Writer.Allocating = .init(arena);
-    write_answer(&out.writer, sources, all, picks, many, missing, where) catch
+    write_answer(&out.writer, sources, all, picks, many, missing, where, false) catch
         return error.OutOfMemory;
     const failed = picks.len == 0 and many.len == 0;
     const text = out.written();
@@ -1257,16 +1666,32 @@ fn project_root(arena: Allocator, io: Io, dir: []const u8) Allocator.Error![]con
     return dir;
 }
 
-fn eager_search_failure(arena: Allocator, why: []const u8) Allocator.Error!Result {
+fn incomplete_search(arena: Allocator, why: []const u8) Allocator.Error!Result {
     return files.fail(arena, "incomplete symbol search: {s}; absence is not established; " ++
         "narrow the path or use LSP/text search", .{why});
 }
 
+/// The lines one name's candidate search counts at most, as grep's line limit; more: the
+/// search is incomplete.
+const MATCHING_LINES_MAX: u32 = 5000;
+
+/// A name, in any case, is in `data` (grep's literal, case-blind candidate search).
 fn holds_any(data: []const u8, names: []const []const u8) bool {
     for (names) |name| {
-        if (std.mem.find(u8, data, bare_of(name)) != null) return true;
+        if (std.ascii.findIgnoreCase(data, bare_of(name)) != null) return true;
     }
     return false;
+}
+
+/// The lines of `data` that hold `name` in any case.
+fn matching_lines(data: []const u8, name: []const u8) u32 {
+    assert(name.len > 0);
+    var count: u32 = 0;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        if (std.ascii.findIgnoreCase(line, name) != null) count += 1;
+    }
+    return count;
 }
 
 fn write_where(
@@ -1309,6 +1734,10 @@ const Shape = struct {
     structured: bool,
     /// json=true with one symbol: its matches as a bare list, or the text failure.
     bare_symbol: bool = false,
+    /// symbol= with no symbols=: a miss in a file guessed by lines is one line.
+    single_symbol: bool = false,
+    /// The sources are a folder's candidates: a missing name never reads as a guess miss.
+    tree: bool = false,
 };
 
 fn answer(
@@ -1321,21 +1750,14 @@ fn answer(
     all: []const Entry,
     where: []const u8,
     shape: Shape,
-    eager_scope: ?[]const u8,
+    /// A body inside another picked body is listed too (a kind union).
+    keep_nested: bool,
 ) Allocator.Error!Result {
     var picks: std.ArrayList(Pick) = .empty;
     var many: std.ArrayList(Miss) = .empty;
     var missing: std.ArrayList(Miss) = .empty;
-    const exact_union = eager_scope != null and bodies.count > 0;
     for (names) |name| {
         const found = try find(arena, all, name);
-        if (exact_union) {
-            if (found.at.len != 1 or found.partial) return files.fail(
-                arena,
-                "missing or ambiguous exact declaration \"{s}\" in kind union; source not supplied",
-                .{name},
-            );
-        }
         switch (found.at.len) {
             0 => try missing.append(arena, .{ .name = name, .near = try nearest(
                 arena,
@@ -1357,14 +1779,11 @@ fn answer(
         }
     }
     const named = picks.items.len;
-    var present: KindSet = .empty;
     var last_body: ?Entry = null;
     for (all) |entry| {
         if (!kind_wanted(bodies.set, entry.kind)) continue;
-        present.insert(entry.kind);
-        if (entry.kind == .procedure) present.insert(.function);
         if (has_pick(picks.items, entry)) continue;
-        if (eager_scope == null and names.len == 0) {
+        if (!keep_nested and names.len == 0) {
             if (last_body) |parent| {
                 if (entry.source == parent.source and entry.first >= parent.first and
                     entry.last <= parent.last) continue;
@@ -1373,17 +1792,7 @@ fn answer(
         try picks.append(arena, .{ .entry = entry, .asked = "" });
         last_body = entry;
     }
-    if (eager_scope != null and bodies.count > 0) {
-        for (sources) |source| {
-            if (source.language == null) return files.fail(
-                arena,
-                "unavailable structural definitions at {s}; line-based guesses are not kind " ++
-                    "results; source not supplied",
-                .{source.full},
-            );
-        }
-    }
-    const kinds_only = eager_scope == null and names.len == 0 and bodies.count > 0;
+    const kinds_only = !keep_nested and names.len == 0 and bodies.count > 0;
     if (kinds_only and picks.items.len == 0 and !shape.structured and sources.len == 1) {
         var kinds: Io.Writer.Allocating = .init(arena);
         for (bodies.order[0..bodies.count], 0..) |kind, index| {
@@ -1399,21 +1808,17 @@ fn answer(
             .{ where, kinds.written(), all.len },
         ) };
     }
-    if (eager_scope) |scope| {
-        for (bodies.order[0..bodies.count]) |kind| {
-            if (!present.contains(kind)) return files.fail(
-                arena,
-                "no structural definitions of kind \"{t}\" in bounded scope {s}; source not supplied",
-                .{ kind, scope },
-            );
-        }
-    }
     const caller_list: ?Callers = if (shape.callers and picks.items.len == 1)
         try find_callers(arena, context, finder, picks.items[0].entry.name)
     else
         null;
     if (caller_list != null) assert(picks.items.len == 1);
     assert(named + many.items.len + missing.items.len <= names.len);
+    const guessed = !shape.tree and guessed_only(sources);
+    if (shape.single_symbol and guessed and missing.items.len == 1 and names.len == 1) {
+        return files.fail(arena, "symbol \"{s}\" not resolved by line-based guesses in {s}; " ++
+            "absence is not established; use LSP or text search", .{ names[0], where });
+    }
     if (shape.bare_symbol and names.len == 1) {
         const found = try find(arena, all, names[0]);
         if (found.at.len > 0) return .{
@@ -1444,6 +1849,7 @@ fn answer(
             many.items,
             missing.items,
             where,
+            guessed,
         ) catch return error.OutOfMemory;
     }
     if (shape.callees and names.len == 1 and picks.items.len == 1) {
@@ -1656,6 +2062,8 @@ fn write_answer(
     many: []const Miss,
     missing: []const Miss,
     where: []const u8,
+    /// The one source was guessed by lines: a missing name is not resolved, not absent.
+    guessed: bool,
 ) Writer.Error!void {
     var used: usize = 0;
     var cut = picks.len;
@@ -1695,7 +2103,6 @@ fn write_answer(
     for (missing) |miss| {
         if (wrote) try w.writeByte('\n');
         wrote = true;
-        const guessed = guessed_only(sources);
         if (guessed) {
             try w.print(
                 "symbol \"{s}\" not resolved by line-based guesses in {s} ({d} guesses; absence " ++
@@ -2287,7 +2694,7 @@ const Fixture = struct {
     }
 };
 
-test "read defs: outline=true lists a file's definitions, nested by depth" {
+test "read defs: outline=true lists a file's definitions, a nested one at the same indent" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -2299,7 +2706,7 @@ test "read defs: outline=true lists a file's definitions, nested by depth" {
         \\  1-1,variable,std
         \\  3-5,function,run
         \\  7-11,struct,S
-        \\    8-10,method,go
+        \\  8-10,method,go
         \\
     , result.text);
 }
@@ -2350,7 +2757,7 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         \\  1-1,variable,std
         \\  3-5,function,run
         \\  7-11,struct,S
-        \\    8-10,method,go
+        \\  8-10,method,go
         \\"src/b.zig"[1]:
         \\  1-3,function,caller
         \\
@@ -2378,6 +2785,22 @@ test "read defs: outline=true on a folder groups the definitions per file" {
         "under src\nshown: 20 of 25 code files (path= a subfolder or a file narrows)\n\"src/a." ++
         "zig\"[4]{lines,kind,name}:\n"));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, capped.text, "{lines,kind,name}"));
+    // Files come in path order, not walk order: a file after a subfolder's files.
+    try fixture.put("order/z.zig", "fn z() void {}\n");
+    try fixture.put("order/lib/m.zig", "fn m() void {}\n");
+    try fixture.put("order/a.zig", "fn a() void {}\n");
+    const ordered = try fixture.call(files.read, "{\"path\":\"order\",\"outline\":true}", false);
+    try testing.expectEqualStrings(
+        \\summary: 3 definitions in 3 files under order
+        \\shown: all
+        \\"order/a.zig"[1]{lines,kind,name}:
+        \\  1-1,function,a
+        \\"order/lib/m.zig"[1]:
+        \\  1-1,function,m
+        \\"order/z.zig"[1]:
+        \\  1-1,function,z
+        \\
+    , ordered.text);
 }
 
 test "read defs: symbol= shows the definition's numbered lines" {
@@ -2452,11 +2875,11 @@ test "read defs: body=true with kinds takes every definition of those kinds with
     const body = items[0].object.get("text").?.string;
     try testing.expect(std.mem.startsWith(u8, body, "const S = struct {"));
     try testing.expect(std.mem.find(u8, body, "return run(1);") != null);
-    // A kind search fails whole when a file in the path cannot be searched.
+    // A kind union fails whole when a file in the path is binary.
     try fixture.put("src/c.zig", "\x00binary");
     const binary = try fixture.call(files.read, args, false);
     try testing.expect(binary.failed);
-    try testing.expect(std.mem.find(u8, binary.text, "incomplete search: ") != null);
+    try testing.expectEqualStrings("binary candidate src/c.zig; source not supplied", binary.text);
 }
 
 test "read defs: a missing symbol fails with the nearest names" {
@@ -2860,8 +3283,7 @@ test "read defs: a missing file with symbols searches its folder, then the proje
     );
     try fixture.put("src/local/a.odin", "package p\nA :: proc() {\n\tFoo :: proc() {}\n}\n");
     try fixture.put("src/other/b.odin", "package p\nB :: proc() {\n\tFoo :: proc() {}\n}\n");
-    // The search reads .gitignore files only (search/backends.zig); the rule is the same.
-    try fixture.put(".gitignore", "ignored/\n");
+    try fixture.put(".ignore", "ignored/\n");
     try fixture.put("ignored/secret.odin", "package p\nHidden :: proc() -> int { return 44 }\n");
     try fixture.put(".hidden/secret.odin", "package p\nHidden :: proc() -> int { return 55 }\n");
     const Case = struct { args: []const u8, want: []const u8, absent: []const u8, failed: bool };
@@ -2972,20 +3394,158 @@ test "read defs: a missing file with symbols searches its folder, then the proje
     try testing.expect(mention.failed);
     try testing.expect(std.mem.find(u8, mention.text, "return 11") == null);
     try testing.expect(std.mem.find(u8, mention.text, "searched") == null);
-    // A path outside the project is never widened.
+    // A cancelled search does not report absence.
+    var stop: std.atomic.Value(bool) = .init(true);
+    fixture.context.stop = &stop;
+    const cancelled_read = try fixture.call(files.read, local ++ "\"symbol\":\"Local\"}", false);
+    fixture.context.stop = null;
+    try testing.expect(cancelled_read.failed);
+    try testing.expectEqualStrings(
+        "missing-file recovery cancelled for src/local/guess.odin",
+        cancelled_read.text,
+    );
+    // A path outside the project, or a link out of it, is never widened.
     try fixture.tmp.dir.createDirPath(testing.io, "project/.git");
     try fixture.tmp.dir.createDirPath(testing.io, "outside");
+    try fixture.tmp.dir.symLink(testing.io, "../outside", "project/link", .{
+        .is_directory = true,
+    });
     const outer_root = fixture.context.root;
     fixture.context.root = try std.fs.path.join(arena, &.{ outer_root, "project" });
     defer fixture.context.root = outer_root;
     const absolute = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}/outside/missing.odin\"," ++
         "\"symbol\":\"Local\"}}", .{outer_root});
     const relative = "{\"path\":\"../outside/missing.odin\",\"symbol\":\"Local\"}";
-    for ([_][]const u8{ absolute, relative }) |args| {
+    const linked = "{\"path\":\"link/missing.odin\",\"symbol\":\"Local\"}";
+    for ([_][]const u8{ absolute, relative, linked }) |args| {
         const outside = try fixture.call(files.read, args, false);
         try testing.expect(outside.failed);
         try testing.expect(std.mem.find(u8, outside.text, "searched") == null);
     }
+}
+
+fn local_only(context: *anyopaque, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+    _ = context;
+    _ = arena;
+    return if (std.mem.endsWith(u8, path, "/local")) "" else "native read lock";
+}
+
+test "read defs: a missing file's project search and its callers search pass the read scope" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try fixture.put("remote.odin", "package p\nRemote :: proc() -> int { return 9876 }\n");
+    try fixture.put("local/real.odin", "package p\nLocal :: proc() {}\n");
+    fixture.context.read_scope = .{ .context = &fixture, .check = local_only };
+    const remote = "{\"path\":\"local/guess.odin\",\"symbol\":\"Remote\"}";
+    const blocked = try fixture.call(files.read, remote, false);
+    try testing.expect(blocked.failed);
+    try testing.expectEqualStrings(
+        "local/guess.odin does not exist; recovery search in . blocked: native read lock",
+        blocked.text,
+    );
+    const callers = "{\"path\":\"local/guess.odin\",\"symbol\":\"Local\",\"callers\":true}";
+    const callers_blocked = try fixture.call(files.read, callers, false);
+    try testing.expect(callers_blocked.failed);
+    try testing.expectEqualStrings(
+        "local/guess.odin does not exist; recovery callers search blocked: native read lock",
+        callers_blocked.text,
+    );
+}
+
+test "read defs: a file read over line-based guesses names its outline state" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const HINT_BASH = "bash has no pinned upstream outline; use LSP or text search; " ++
+        "line-based guesses do not establish symbol absence";
+    const DETAILS_BASH = "{\"outline\":{\"state\":\"no_upstream_outline\",\"fallback\":false," ++
+        "\"hint\":\"" ++ HINT_BASH ++ "\"}}";
+    try fixture.put("run.sh", "#!/bin/sh\n\n# Build it.\nbuild() {\n  make all\n}\n\n" ++
+        "function clean {\n  rm -rf out\n}\n");
+    try fixture.put("b.kt", "fun known() {}\n");
+    try fixture.put("notes.txt", "fn known() {}\n");
+    try fixture.put("conf.toml", "[server]\nport = 8080\n");
+    // The outline, then the hint; the comment above a guess is its doc.
+    const outline = try fixture.call(files.read, "{\"path\":\"run.sh\",\"outline\":true}", false);
+    try testing.expectEqualStrings(
+        "summary: 2 definitions in run.sh (10 lines, no grammar: line-based guesses)\n" ++
+            "shown: all\nsymbols[2]{lines,kind,name}:\n  4-6,function,build\n" ++
+            "  8-10,function,clean\n\nhint: " ++ HINT_BASH ++ "\n",
+        outline.text,
+    );
+    try testing.expectEqualStrings(DETAILS_BASH, outline.details_json);
+    const bodies = try fixture.call(
+        files.read,
+        "{\"path\":\"run.sh\",\"kinds\":[\"function\"],\"body\":true}",
+        false,
+    );
+    try testing.expectEqualStrings(
+        "build · run.sh:4-6 · 3 lines + 1 doc line  [no grammar: a line-based guess]\n" ++
+            "     3\t# Build it.\n     4\tbuild() {\n     5\t  make all\n     6\t}\n\n" ++
+            "clean · run.sh:8-10 · 3 lines  [no grammar: a line-based guess]\n" ++
+            "     8\tfunction clean {\n     9\t  rm -rf out\n    10\t}\n\nhint: " ++
+            HINT_BASH ++ "\n",
+        bodies.text,
+    );
+    // json=true keeps the list as the text; the details carry the state.
+    const listed = try fixture.call(
+        files.read,
+        "{\"path\":\"run.sh\",\"outline\":true,\"json\":true}",
+        false,
+    );
+    try testing.expect(!listed.failed);
+    try testing.expect(std.mem.startsWith(u8, listed.text, "["));
+    try testing.expectEqualStrings(DETAILS_BASH, listed.details_json);
+    // A pinned grammar with an outline that is not installed: a miss is not an absence.
+    const missed = try fixture.call(files.read, "{\"path\":\"b.kt\",\"symbol\":\"absent\"}", false);
+    try testing.expect(missed.failed);
+    try testing.expect(std.mem.find(u8, missed.text, "absence is not established") != null);
+    try testing.expect(std.mem.endsWith(u8, missed.text, "\nhint: kotlin grammar is not " ++
+        "installed; fix: ask the user to press Install for kotlin on the grammar notice above " ++
+        "the composer; line-based guesses do not establish symbol absence\n"));
+    try testing.expect(
+        std.mem.find(u8, missed.details_json, "\"state\":\"missing_install\"") != null,
+    );
+    // symbol= that no guess resolves: one line, then the hint; symbols= lists the misses.
+    const toml = try fixture.call(
+        files.read,
+        "{\"path\":\"conf.toml\",\"symbol\":\"server\"}",
+        false,
+    );
+    try testing.expect(toml.failed);
+    try testing.expectEqualStrings(
+        "symbol \"server\" not resolved by line-based guesses in conf.toml; absence is not " ++
+            "established; use LSP or text search\nhint: toml has no pinned upstream outline; " ++
+            "use LSP or text search; line-based guesses do not establish symbol absence\n",
+        toml.text,
+    );
+    const tomls = try fixture.call(
+        files.read,
+        "{\"path\":\"conf.toml\",\"symbols\":[\"server\"]}",
+        false,
+    );
+    try testing.expect(std.mem.startsWith(u8, tomls.text, "symbol \"server\" not resolved by " ++
+        "line-based guesses in conf.toml (0 guesses; absence is not established)"));
+    // No pinned grammar at all.
+    const plain = try fixture.call(files.read, "{\"path\":\"notes.txt\",\"outline\":true}", false);
+    try testing.expect(std.mem.endsWith(u8, plain.text, "\nhint: no usable outline for this " ++
+        "file; use LSP or text search; line-based guesses do not establish symbol absence\n"));
+    try testing.expect(std.mem.find(u8, plain.details_json, "\"state\":\"unavailable\"") != null);
+    // A file a grammar reads: a real miss, with no outline state.
+    const real = try fixture.call(
+        files.read,
+        "{\"path\":\"src/a.zig\",\"symbol\":\"absent\"}",
+        false,
+    );
+    try testing.expect(real.failed);
+    try testing.expect(std.mem.startsWith(u8, real.text, "no definition"));
+    try testing.expectEqualStrings("", real.details_json);
+    // A structured read keeps its data shape; the text still has the hint.
+    const shaped = try fixture.call(files.read, "{\"path\":\"run.sh\",\"outline\":true}", true);
+    try testing.expect(std.mem.endsWith(u8, shaped.text, "\nhint: " ++ HINT_BASH ++ "\n"));
+    try testing.expect(std.mem.startsWith(u8, shaped.details_json, "{\"path\":"));
 }
 
 test "read defs: kinds with no match in a file, and a kind union over line-based guesses" {
@@ -3010,20 +3570,80 @@ test "read defs: kinds with no match in a file, and a kind union over line-based
     );
     try testing.expect(!guessed.failed);
     try testing.expectEqualStrings(
-        "lib/m.swift: no line-based guess of kind class; absence is not established",
+        "lib/m.swift: no line-based guess of kind class; absence is not established\nhint: " ++
+            "swift grammar is not installed; fix: ask the user to press Install for swift on " ++
+            "the grammar notice above the composer; line-based guesses do not establish " ++
+            "symbol absence\n",
         guessed.text,
     );
-    // An eager mention is a kind union: line-based guesses are not kind results.
+    // An eager mention is a kind union: a file with no grammar fails it with the hint.
     var left: u32 = 1 << 20;
     const arena = fixture.arena_state.allocator();
     const kind_args = "{\"path\":\"lib/m.swift\",\"kinds\":[\"function\"],\"body\":true}";
     const args = Args.parse(arena, kind_args);
     const union_result = try read_mention(arena, &fixture.context, args, &left);
     try testing.expect(union_result.failed);
-    const full = try std.fs.path.join(arena, &.{ fixture.context.root, "lib/m.swift" });
-    const want = try std.fmt.allocPrint(arena, "unavailable structural definitions at {s}; " ++
-        "line-based guesses are not kind results; source not supplied", .{full});
-    try testing.expectEqualStrings(want, union_result.text);
+    try testing.expectEqualStrings("unavailable structural kind scope at lib/m.swift: swift " ++
+        "grammar is not installed; fix: ask the user to press Install for swift on the grammar " ++
+        "notice above the composer; line-based guesses do not establish symbol absence; source " ++
+        "not supplied", union_result.text);
+}
+
+test "read defs: kind union bounds: one copy, a file with no grammar, the code-file limit" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("union/a.lua", "function first() -- UNION_SOURCE\n return 1\nend\n");
+    try fixture.put("union/notes.txt", "not structurally indexed");
+    // A name and a kind that select the same definition give it once; the text file is omitted.
+    var budget: u32 = 4 * EAGER_FILE_BYTES_MAX;
+    const both = try read_mention(arena, &fixture.context, Args.parse(
+        arena,
+        "{\"path\":\"union/\",\"symbols\":[\"first\"],\"kinds\":[\"functions\"],\"body\":true," ++
+            "\"json\":true}",
+    ), &budget);
+    try testing.expect(!both.failed);
+    try testing.expectEqual(1, std.mem.count(u8, both.text, "\"name\":\"first\""));
+    try testing.expect(std.mem.find(u8, both.text, "UNION_SOURCE") != null);
+    try testing.expect(std.mem.endsWith(u8, both.text, ",\"scope\":{\"code_files\":1," ++
+        "\"omitted_unrecognized_files\":1,\"note\":\"Installed structural definitions only; " ++
+        "unrecognized/non-code files omitted. Directory listing respects normal ignore " ++
+        "rules.\"}}"));
+    // A file of a known language with no grammar fails the union; no source is supplied.
+    try fixture.put("union/missing.kt", "class Missing {}\n");
+    var unlimited: u32 = std.math.maxInt(u32);
+    const kotlin = try read_mention(arena, &fixture.context, Args.parse(
+        arena,
+        "{\"path\":\"union/\",\"kinds\":[\"function\"],\"body\":true,\"json\":true}",
+    ), &unlimited);
+    try testing.expect(kotlin.failed);
+    try testing.expect(std.mem.find(u8, kotlin.text, "UNION_SOURCE") == null);
+    try testing.expectEqualStrings("unavailable structural kind scope at union/missing.kt: " ++
+        "kotlin grammar is not installed; fix: ask the user to press Install for kotlin on the " ++
+        "grammar notice above the composer; line-based guesses do not establish symbol absence; " ++
+        "source not supplied", kotlin.text);
+    // More code files than a folder outline shows: the scope is incomplete.
+    var name_buffer: [32]u8 = undefined;
+    for (0..OUTLINE_FILES_MAX + 1) |index| {
+        const name = try std.mem.print(&name_buffer, "many/f{d}.lua", .{index});
+        try fixture.put(name, "function helper() end\n");
+    }
+    unlimited = std.math.maxInt(u32);
+    const many = try read_mention(arena, &fixture.context, Args.parse(
+        arena,
+        "{\"path\":\"many/\",\"kinds\":[\"function\"],\"body\":true,\"json\":true}",
+    ), &unlimited);
+    try testing.expect(many.failed);
+    try testing.expectEqualStrings("incomplete kind scope: more than 20 code files; narrow the " ++
+        "directory; source not supplied", many.text);
+    // A read that is not a mention takes the same union on a folder.
+    const folder = try fixture.call(
+        files.read,
+        "{\"path\":\"many\",\"kinds\":[\"function\"],\"body\":true}",
+        false,
+    );
+    try testing.expectEqualStrings(many.text, folder.text);
 }
 
 test "read defs: a missing file's recovery search over the candidate limit is incomplete" {
@@ -3041,6 +3661,63 @@ test "read defs: a missing file's recovery search over the candidate limit is in
     try testing.expect(std.mem.find(u8, result.text, "does not exist; recovery search failed: " ++
         "incomplete search") != null);
     try testing.expect(std.mem.find(u8, result.text, "Target ·") == null);
+    // Enough references to fill the line limit before a declaration in a later file.
+    const references = try fixture.arena_state.allocator().alloc(u8, 20 * 5001);
+    for (0..5001) |index| @memcpy(references[index * 20 ..][0..20], "// Target reference\n");
+    try fixture.put("lines/a.odin", references);
+    try fixture.put("lines/z.odin", "package p\nTarget :: proc() {}\n");
+    const lines_args = "{\"path\":\"lines/guess.odin\",\"symbol\":\"Target\"}";
+    const lines = try fixture.call(files.read, lines_args, false);
+    try testing.expect(lines.failed);
+    const limit = "incomplete candidate search: matching-line limit reached; narrow the path " ++
+        "or symbols";
+    const lines_failure = "lines/guess.odin does not exist; recovery search failed: " ++ limit;
+    try testing.expectEqualStrings(lines_failure, lines.text);
+    // A folder's symbol search fails whole, as an incomplete search.
+    const folder_args = "{\"path\":\"lines\",\"symbol\":\"Target\"}";
+    const folder = try fixture.call(files.read, folder_args, false);
+    try testing.expect(folder.failed);
+    try testing.expectEqualStrings("incomplete symbol search: " ++ limit ++ "; absence is not " ++
+        "established; narrow the path or use LSP/text search", folder.text);
+    // At the limit the search is complete.
+    try fixture.put("lines/a.odin", references[0 .. 20 * 4999]);
+    const complete = try fixture.call(files.read, lines_args, false);
+    try testing.expect(!complete.failed);
+    try testing.expect(std.mem.find(u8, complete.text, "Target · lines/z.odin:2") != null);
+}
+
+test "read defs: a candidate with only line-based guesses leaves a symbol search incomplete" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("g/a.foo", "Target here\n");
+    try fixture.put("g/b.zig", "fn Target() void {}\n");
+    try fixture.put("h/a.foo", "Target here\n");
+    const guess = "only line-based guesses; symbol absence is not established; no usable " ++
+        "outline for this file; use LSP or text search; line-based guesses do not establish " ++
+        "symbol absence";
+    // Found in a parsed file: the answer, with a note in the text.
+    const found = try fixture.call(files.read, "{\"path\":\"g\",\"symbol\":\"Target\"}", false);
+    try testing.expect(!found.failed);
+    try testing.expectEqualStrings("Target · g/b.zig:1-1 · 1 line\n" ++
+        "     1\tfn Target() void {}\n(note: incomplete symbol search: candidate g/a.foo " ++
+        "has " ++ guess ++ "; other definitions may be missed)", found.text);
+    // json=true keeps the payload's shape.
+    const json_args = "{\"path\":\"g\",\"symbols\":[\"Target\"],\"json\":true}";
+    const json = try fixture.call(files.read, json_args, false);
+    try testing.expect(!json.failed);
+    try testing.expect(std.mem.find(u8, json.text, "(note:") == null);
+    // Not found: the search is incomplete, not a miss.
+    const absent = try fixture.call(files.read, "{\"path\":\"h\",\"symbol\":\"Target\"}", false);
+    try testing.expect(absent.failed);
+    try testing.expectEqualStrings("incomplete symbol search: candidate h/a.foo has " ++ guess ++
+        "; absence is not established; narrow the path or use LSP/text search", absent.text);
+    // A missing file's recovery search ends at the first guessed candidate.
+    const missing_args = "{\"path\":\"h/gone.zig\",\"symbol\":\"Target\"}";
+    const missing = try fixture.call(files.read, missing_args, false);
+    try testing.expect(missing.failed);
+    try testing.expectEqualStrings("h/gone.zig does not exist; recovery search failed: " ++
+        "candidate h/a.foo has " ++ guess, missing.text);
 }
 
 test "read defs: refs_skip of a file with no grammar" {
@@ -3210,8 +3887,8 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
     try fixture.init();
     defer fixture.deinit();
     try put_lang_files(&fixture);
-    // The cases of the reference whose files have a built-in grammar or none (line-based
-    // guesses); C and Python grammars are downloads.
+    // The cases of the reference: Odin, Python, TypeScript and C have built-in grammars; the
+    // Swift file has none (line-based guesses).
     const Case = struct { args: []const u8, bad: bool, want: []const []const u8 };
     const cases = [_]Case{
         // case 1
@@ -3364,6 +4041,97 @@ test "read defs: symbols, kinds, outline and body across languages, folders and 
             .want = &.{
                 "{\"items\":[],\"ambiguous\":[{\"name\":\"Thing\",\"items\":[{\"path\":\"" ++
                     "a.odin\",\"name\":\"Thing\"",
+            },
+        },
+        // The Python and C cases.
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"symbols\":[\"top\",\"Box.put\",\"nope\"]}",
+            .bad = false,
+            .want = &.{
+                "top · lib/m.py:4-5 · 2 lines + 1 doc line\n     3\t# Doc of top.\n",
+                "Box.put · lib/m.py:14-15 · 2 lines\n    14\t    def put(self, x):\n",
+                "no definition \"nope\" in lib/m.py (4 definitions); nearest:\n" ++
+                    "top (function) lib/m.py:4-5",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"kinds\":[\"class\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 1 definition in lib/m.py (15 lines, python)\nshown: all\n" ++
+                    "symbols[1]{lines,kind,name}:\n  8-15,class,Box\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"kinds\":[\"method\"],\"body\":true}",
+            .bad = false,
+            .want = &.{
+                "Box.get · lib/m.py:11-12 · 2 lines\n    11\t",
+                "Box.put · lib/m.py:14-15 · 2 lines\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"symbols\":[\"sum\",\"helper\"]}",
+            .bad = false,
+            .want = &.{
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n     3\t// Doc of sum.\n",
+                "helper · lib/m.c:12-12 · 1 line\n    12\tstatic void helper(void) {}\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"kinds\":[\"struct\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 1 definition in lib/m.c (12 lines, c)\n",
+                "  8-10,struct,point\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\".\",\"symbols\":[\"helper\",\"sum\",\"Thing\"]}",
+            .bad = false,
+            .want = &.{
+                "sum · lib/m.c:4-6 · 3 lines + 1 doc line\n",
+                "2 definitions of \"helper\"; name one with Parent.Name or path=\n" ++
+                    "helper (function) a.odin:4-6\nhelper (function) lib/m.c:12-12\n",
+                "2 definitions of \"Thing\"",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib\",\"symbols\":[\"Box.get\",\"Shape\"]}",
+            .bad = false,
+            .want = &.{
+                "Box.get · lib/m.py:11-12 · 2 lines\n",
+                "Shape · lib/m.ts:6-10 · 5 lines\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib\",\"kinds\":[\"function\"],\"outline\":true}",
+            .bad = false,
+            .want = &.{
+                "summary: 4 definitions in 3 files under lib\nshown: all\n",
+                "\"lib/m.c\"[2]{lines,kind,name}:\n  4-6,function,sum\n" ++
+                    "  12-12,function,helper\n",
+                "\"lib/m.py\"[1]:\n  4-5,function,top\n",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.py\",\"symbols\":[\"top\",\"nope\"],\"json\":true}",
+            .bad = false,
+            .want = &.{
+                "{\"items\":[{\"path\":\"lib/m.py\",\"name\":\"top\",\"kind\":\"function\"," ++
+                    "\"first\":3,\"last\":5,\"line\":4,\"signature\":\"def top(a):\"," ++
+                    "\"label\":\"def top\",\"depth\":0,\"text\":\"# Doc of top.\\ndef top(a):" ++
+                    "\\n    return a\"}],\"missing\":[{\"name\":\"nope\",\"nearest\":[{\"path\":" ++
+                    "\"lib/m.py\",\"name\":\"top\"",
+            },
+        },
+        .{
+            .args = "{\"path\":\"lib/m.c\",\"kinds\":[\"function\"],\"body\":true,\"json\":true}",
+            .bad = false,
+            .want = &.{
+                "\"name\":\"sum\"",
+                "\"text\":\"// Doc of sum.\\nint sum(int a, int b) {\\n\\treturn a + b;\\n}\"",
+                "\"name\":\"helper\"",
             },
         },
     };

@@ -11,6 +11,8 @@ const helpers = @import("helpers.zig");
 const help_module = @import("help.zig");
 const file_helpers = @import("file_helpers.zig");
 const checks_config = @import("checks_config.zig");
+const capability = @import("capability.zig");
+const SandboxProfile = @import("../sandbox/profile.zig");
 
 const Tool = catalog_module.Tool;
 const Result = catalog_module.Result;
@@ -70,8 +72,149 @@ const Rule = struct {
     failed: bool = false,
 };
 
+test "codemode os: a signed exit keeps the failure on the outer call" {
+    const expressions = [_][]const u8{
+        "os.execute('signed-exit')",
+        "assert(io.popen('signed-exit')):close()",
+    };
+    for (expressions) |expression| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fake: Fake = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const code = try arena.print(
+            "local ok, why, code = {s}\n" ++
+                "assert(ok == nil and why == 'exit' and code == -1); text('signed tuple')\n" ++
+                "tools.bash{{command='after'}}",
+            .{expression},
+        );
+        const received = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+            .stop = &stop,
+        });
+        errdefer std.debug.print("{s}\n", .{received.text});
+        try testing.expect(received.failed);
+        try testing.expect(std.mem.find(u8, received.text, "signed tuple") != null);
+        try testing.expect(std.mem.find(u8, received.text, "bash failed (expected ok)") != null);
+        try testing.expectEqual(1, fake.results.items.len);
+    }
+}
+
+test "codemode io: reused file slots keep closed tables separate" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const source =
+        \\local first = assert(io.tmpfile()); assert(first:close())
+        \\for i=1,300 do local f=assert(io.tmpfile()); assert(f:close()) end
+        \\local keep={}; for i=1,253 do keep[i]=assert(io.tmpfile()) end
+        \\assert(io.type(first)=='closed file' and io.type(keep[1])=='file')
+        \\assert(not pcall(first.write,first,'old'))
+        \\local f, why, code = io.tmpfile()
+        \\assert(f == nil and code == 24); return why
+    ;
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{
+        .stop = &stop,
+    });
+    try testing.expectEqualStrings("io: file handle limit reached", result.text);
+    try testing.expect(!result.failed);
+    try testing.expectEqual(0, fake.results.items.len);
+}
+
+test "codemode os: completed commands return exit tuples and file errors" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const received = try codemode.run(testing.allocator, arena, fake.catalog(),
+        \\local s, why, n = os.execute("'gone.log'")
+        \\assert(s == nil and why == 'exit' and n == 2)
+        \\local pipe = assert(io.popen("'gone.log'"))
+        \\assert(pipe:read('a') == 'no such file: gone.log\n[exit 2 · 3 ms]')
+        \\s, why, n = pipe:close()
+        \\assert(s == nil and why == 'exit' and n == 2)
+        \\s, why, n = os.remove('/fixture/gone.log')
+        \\assert(s == nil and why == '/fixture/gone.log: No such file or directory' and n == 2)
+        \\s, why, n = os.rename('/fixture/read-error', '/fixture/dest')
+        \\assert(s == nil and why == 'cannot move object' and n == 13)
+        \\assert(not pcall(os.execute, "'no-access'"))
+        \\return 'end of checks'
+    , .{ .stop = &stop, .outcome = .{} });
+    errdefer std.debug.print("receiver: {s}\n", .{received.text});
+    try testing.expect(!received.failed);
+    try testing.expect(std.mem.find(u8, received.text, "end of checks") != null);
+    try testing.expect(std.mem.find(u8, received.text, "no such file: gone.log\n[exit 2") != null);
+    try testing.expectEqual(5, fake.results.items.len);
+    for (fake.results.items) |r| try testing.expect(r.failed);
+}
+
+test "codemode os: exit closes dirty files and ends even a protected call" {
+    for ([_]u8{ 0, 3 }) |code| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fake: Fake = .{ .arena = arena };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const source = try arena.print(
+            \\local f = assert(io.open('marker', 'w')); f:write('kept')
+            \\text('earlier'); pcall(os.exit, {d}); text('late')
+        , .{code});
+        const received = try codemode.run(testing.allocator, arena, fake.catalog(), source, .{
+            .stop = &stop,
+        });
+        try testing.expectEqual(code != 0, received.failed);
+        const want = if (code == 0)
+            "earlier\nos.exit(0): the script ended here (success)."
+        else
+            "earlier\n\n[script error]\nos.exit(3): the script ended here with exit code 3.";
+        try testing.expect(std.mem.startsWith(u8, received.text, want));
+        try testing.expect(std.mem.find(u8, received.text, "\nlate") == null);
+        try testing.expectEqual(1, fake.results.items.len);
+        try testing.expect(std.mem.find(u8, fake.calls.items, "\"content\":\"kept\"") != null);
+    }
+}
+
+test "codemode files: require uses the installed io and os tables without reads" {
+    try expect_cases(&.{.{
+        .source = "return require('io') == io and require('os') == os",
+        .text = "true",
+        .calls = "",
+    }});
+}
+
 const RULES = [_]Rule{
+    .{
+        .name = "bash",
+        .has = "'/fixture/gone.log'",
+        .text = "rm: No such file or directory",
+        .details = "{\"exit\":1}",
+        .failed = true,
+    },
+    .{
+        .name = "bash",
+        .has = "'/fixture/read-error'",
+        .text = "cannot move object\n",
+        .details = "{\"exit\":1}",
+        .failed = true,
+    },
     .{ .name = "read", .has = "\"missing\"", .text = "missing: no such file", .failed = true },
+    // The modules and the chunk of loadfile, dofile and require.
+    .{
+        .name = "read",
+        .has = "\"./mod.lua\"",
+        .details = "{\"path\":\"./mod.lua\",\"content\":\"#!/bin/lua\\nlocal name, file = ...\\n" ++
+            "return {name = name, file = file}\\n\"}",
+    },
+    .{ .name = "read", .has = "\"./bad.lua\"", .details = "{\"content\":\"return +\\n\"}" },
+    .{ .name = "read", .has = "\"./nope", .text = "no such file", .failed = true },
+    .{
+        .name = "read",
+        .has = "\"lib.lua\"",
+        .details = "{\"content\":\"#!/bin/lua\\ngreet = 'hi'\\nreturn 1, 2\\n\"}",
+    },
     .{ .name = "read", .has = "\"[exit 0]\"", .text = "no such file", .failed = true },
     .{
         .name = "read",
@@ -294,6 +437,14 @@ const RULES = [_]Rule{
         .text = "__TIMEOUT__ 1\nlog a",
         .details = "{\"exit\":0}",
     },
+    // The last commit of a failure's file: the fake's root is no repository.
+    .{
+        .name = "bash",
+        .has = "git log -1 --format=",
+        .text = "fatal: not a git repository",
+        .details = "{\"exit\":128}",
+        .failed = true,
+    },
     // wait_for{pid=7, seconds=4}: ps of an ended pid exits 1; seconds=6: the loop ends with no
     // marker.
     .{
@@ -342,6 +493,13 @@ const RULES = [_]Rule{
         .has = "'cut-preview'",
         .text = "preview",
         .details = "{\"exit\":0,\"spill\":\"/tmp/cut.log\"}",
+    },
+    .{
+        .name = "bash",
+        .has = "signed-exit",
+        .text = "no exit status",
+        .details = "{\"exit\":-1}",
+        .failed = true,
     },
     .{ .name = "bash", .has = "'no-access'", .text = "access denied", .failed = true },
     .{
@@ -468,6 +626,31 @@ fn answer(arena: Allocator, name: []const u8, args: []const u8) Allocator.Error!
                 .{content},
             ),
         };
+    }
+    if (std.mem.eql(u8, name, "read") and std.mem.find(u8, args, "\"bytes\":true") != null) {
+        const Page = struct { path: []const u8, byte: usize, bytes: bool, whole: bool };
+        const page = std.json.parseFromSliceLeaky(Page, arena, args, .{}) catch
+            return .{ .text = "invalid read form", .failed = true };
+        if (std.mem.eql(u8, page.path, "piece.bin")) {
+            const data = "A\x00\xffB\r\nC";
+            const at = @min(page.byte, data.len);
+            const part = data[at..][0..@min(3, data.len - at)];
+            return .{ .text = try arena.print("{d}\n{s}", .{ data.len, part }) };
+        }
+        if (std.mem.eql(u8, page.path, "empty.bin")) return .{ .text = "0\n" };
+        for (RULES) |rule| {
+            if (!std.mem.eql(u8, rule.name, name)) continue;
+            if (std.mem.find(u8, args, rule.has) == null) continue;
+            if (rule.failed) return .{ .text = rule.text, .failed = true };
+            const file = std.json.parseFromSliceLeaky(
+                struct { content: []const u8 },
+                arena,
+                rule.details,
+                .{ .ignore_unknown_fields = true },
+            ) catch continue;
+            return .{ .text = try arena.print("{d}\n{s}", .{ file.content.len, file.content }) };
+        }
+        return .{ .text = "no such file", .failed = true };
     }
     for (RULES) |rule| {
         if (std.mem.eql(u8, rule.name, name) and std.mem.find(u8, args, rule.has) != null) {
@@ -837,7 +1020,8 @@ test "codemode helpers: a failure without frames gets the frames of its log in t
     // of its file and a file not in the project are no frames.
     try testing.expectEqualStrings(
         "[{\"line\":7,\"path\":\"a_test.go\"}," ++
-            "{\"line\":2,\"path\":\"code.go\",\"symbol\":\"check\"}]",
+            "{\"line\":2,\"path\":\"code.go\",\"signature\":\"func check() {}\"," ++
+            "\"symbol\":\"check\",\"text\":\"func check() {}\"}]",
         r.text,
     );
     // Without a root: no frames.
@@ -1061,6 +1245,88 @@ test "codemode helpers: a file helper takes the exact bytes of one raw read, wit
         .{
             .source = "return select(2, pcall(read_all, 'bin.dat'))",
             .text = "[string \"codemode\"]:1: read_all(bin.dat): is a binary file",
+        },
+    });
+}
+
+test "codemode io: read binary pieces by byte offset and stop at EOF" {
+    const prefix = "read {\"path\":\"piece.bin\",\"whole\":true,\"byte\":";
+    const end = ",\"bytes\":true}\n";
+    try expect_cases(&.{
+        .{
+            .source = "local f = assert(io.open('piece.bin','rb')); " ++
+                "return f:read('*a') == string.char(65,0,255,66,13,10,67)",
+            .text = "true",
+            .calls = prefix ++ "0" ++ end ++ prefix ++ "3" ++ end ++ prefix ++ "6" ++ end,
+        },
+        .{
+            .source = "local f = assert(io.open('empty.bin','rb')); return #f:read('*a')",
+            .text = "0",
+            .calls = "read {\"path\":\"empty.bin\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+        },
+    });
+}
+
+test "codemode files: absent module shows candidates and clean read row paths" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "local m = require('nope')\ntext(tostring(m))";
+    const received = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+        .stop = &stop,
+    });
+    try testing.expect(received.failed);
+    const candidates = "no file './nope.lua'\n\tno file './nope/init.lua'";
+    const rows = "1,failed,read,nope.lua\n  2,failed,read,nope/init.lua";
+    try testing.expect(std.mem.find(u8, received.text, candidates) != null);
+    try testing.expect(std.mem.find(u8, received.text, rows) != null);
+}
+
+test "codemode files: loadfile, dofile and require read each file through the read tool" {
+    try expect_cases(&.{
+        .{
+            .source = "return select(2, loadfile('missing'))",
+            .text = "cannot open missing: No such file or directory",
+            .calls = "read {\"path\":\"missing\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+        },
+        .{
+            .source = "return select(2, pcall(dofile, 'missing'))",
+            .text = "cannot open missing: No such file or directory",
+        },
+        .{ .source = "local a, b = dofile('lib.lua') return greet..a..b", .text = "hi12" },
+        .{
+            .source = "local m, f = require('mod') local m2 = require('mod') " ++
+                "return m.name..' '..m.file..' '..f..' '..tostring(m == m2)",
+            .text = "mod ./mod.lua ./mod.lua true",
+            .calls = "read {\"path\":\"./mod.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+        },
+        .{
+            .source = "return select(2, pcall(require, 'nope'))",
+            .text = "module 'nope' not found:\n\tno field package.preload['nope']\n\t" ++
+                "no file './nope.lua'\n\tno file './nope/init.lua'",
+            .calls = "read {\"path\":\"./nope.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n" ++
+                "read {\"path\":\"./nope/init.lua\",\"whole\":true,\"byte\":0,\"bytes\":true}\n",
+        },
+        .{
+            .source = "return (select(2, pcall(require, 'bad')):match('^[^\\n]*\\n\\t[^:]*:1:'))",
+            .text = "error loading module 'bad' from file './bad.lua':\n\t./bad.lua:1:",
+        },
+        .{
+            .source = "package.preload.p = function(n, d) return n..d end " ++
+                "local v, d = require('p') return v..' '..d..' '..require('p')",
+            .text = "p:preload: :preload: p:preload:",
+        },
+        .{
+            .source = "return select(2, package.searchpath('a.b', 'nope/?.zz;;./nope?'))",
+            .text = "no file 'nope/a/b.zz'\n\tno file './nopea/b'",
+        },
+        .{
+            .source = "return package.path..'|'..package.cpath..'|'..tostring(package.loaded." ++
+                "string == string)..tostring(package.loaded._G == _G)..tostring(package." ++
+                "searchers)",
+            .text = "./?.lua;./?/init.lua||truetruenil",
         },
     });
 }
@@ -3271,6 +3537,14 @@ test "codemode helpers: git rejects invalid fields before bash" {
     }
 }
 
+test "codemode helpers: git data reports counts without an upstream" {
+    try expect_cases(&.{.{
+        .source = "local r=git_data{}; return r.branch..' '..tostring(r.ahead)..' '.." ++
+            "tostring(r.behind)",
+        .text = "main -1 -1",
+    }});
+}
+
 test "codemode helpers: git and git_data run git through bash" {
     try expect_cases(&.{
         // no fields, nil or false: the uncommitted work against HEAD
@@ -3715,4 +3989,271 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
                 "zz; fields: path, n, match, regex",
         },
     });
+}
+
+/// A fixed capability profile for the io and os checks.
+const CapFixture = struct {
+    profile: capability.Profile,
+    probes: u32 = 0,
+
+    fn source(fixture: *CapFixture) codemode.CapSource {
+        return .{ .context = fixture, .profile = profile_of };
+    }
+
+    fn profile_of(
+        context: *anyopaque,
+        arena: std.mem.Allocator,
+    ) std.mem.Allocator.Error!capability.Profile {
+        _ = arena;
+        const fixture: *CapFixture = @ptrCast(@alignCast(context));
+        fixture.probes += 1;
+        return fixture.profile;
+    }
+};
+
+test "codemode io: a secret path and a write outside the write roots are refused; no file changes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "home/.ssh");
+    try tmp.dir.createDirPath(testing.io, "work");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.ssh/id_rsa", .data = "key" });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const home = try std.fs.path.join(arena, &.{ root, "home" });
+    const work = try std.fs.path.join(arena, &.{ root, "work" });
+    const secret = try std.fs.path.join(arena, &.{ home, ".ssh", "id_rsa" });
+    const outside = try std.fs.path.join(arena, &.{ root, "outside.txt" });
+    const sandbox: SandboxProfile = .{ .write_roots = &.{work} };
+    var fixture: CapFixture = .{ .profile = .{
+        .cwd = work,
+        .io = testing.io,
+        .sandbox = sandbox,
+        .on = true,
+        .policy = .{ .home = home },
+    } };
+    const source = try arena.print(
+        "local _, a = io.open('{s}') local f, b = io.open('{s}', 'w') return a .. '|' .. b",
+        .{ secret, outside },
+    );
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(
+        testing.allocator,
+        arena,
+        fake.catalog(),
+        source,
+        .{ .stop = &stop, .cap_source = fixture.source() },
+    );
+    const want = try arena.print("{s}: ymir: {s} is hidden by the sandbox (~/.ssh); no tool and " ++
+        "no script reads or writes it.|{s}: ymir: the OS sandbox profile refuses this write " ++
+        "({s}). Lua in codemode may write only where bash may: the project, its worktrees, the " ++
+        "temp dir and tool caches. Do not retry the same way: work inside the project, or ask " ++
+        "the user to turn the sandbox off (Settings → Security → OS sandbox).", .{
+        secret,
+        secret,
+        outside,
+        outside,
+    });
+    try testing.expectEqualStrings(want, result.text);
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .code = try arena.print(
+        "{s} .. '|' .. tostring(os.getenv('PROJECT_LABEL'))",
+        .{source},
+    ) }, .{});
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("PROJECT_LABEL", "public");
+    var tool: @import("agent_tool.zig") = .{
+        .gpa = testing.allocator,
+        .io = testing.io,
+        .catalog = fake.catalog(),
+        .cap_source = fixture.source(),
+        .env = try codemode.capture_env(arena, &env),
+    };
+    defer tool.deinit();
+    try env.put("PROJECT_LABEL", "changed after capture");
+    const tools = tool.tools();
+    for ([_]bool{ false, true }) |streamed| {
+        const call = @import("../agent/tools.zig").Call{
+            .name = "codemode",
+            .id = if (streamed) "stream" else "whole",
+            .args_json = args,
+        };
+        if (streamed) _ = tools.stream(call);
+        const received = tools.run(arena, call, &stop);
+        try testing.expectEqualStrings(try arena.print("{s}|public", .{want}), received.text);
+        try testing.expect(!received.is_error);
+        try testing.expectEqualStrings("", fake.calls.items);
+    }
+    // No tool ran, the secret is as it was and no file came outside the write roots.
+    try testing.expectEqualStrings("", fake.calls.items);
+    const kept = try tmp.dir.readFileAlloc(testing.io, "home/.ssh/id_rsa", arena, .limited(16));
+    try testing.expectEqualStrings("key", kept);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "outside.txt", .{}));
+}
+
+test "codemode io: rename checks the child of a destination folder" {
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "dest", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "item", .data = "new" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dest/item", .data = "keep" });
+    const cwd = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const child = try tmp.dir.realPathFileAlloc(io, "dest/item", arena);
+    const sandbox: SandboxProfile = .{ .hide = &.{.{ .path = child, .tree = false }} };
+    var fixture: CapFixture = .{ .profile = .{ .cwd = cwd, .io = io, .sandbox = sandbox } };
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "local ok, why, n=os.rename('item','dest'); " ++
+        "assert(ok==nil and n==13); return why";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+        .stop = &stop,
+        .cap_source = fixture.source(),
+    });
+    const want = try arena.print("dest/item: ymir: dest/item is hidden by the sandbox ({s}); " ++
+        "no tool and no script reads or writes it.", .{child});
+    try testing.expectEqualStrings(want, result.text);
+    try testing.expect(!result.failed);
+    try testing.expectEqual(0, fake.results.items.len);
+    const original = try tmp.dir.readFileAlloc(io, "item", arena, .limited(4));
+    try testing.expectEqualStrings("new", original);
+    const kept = try tmp.dir.readFileAlloc(io, "dest/item", arena, .limited(5));
+    try testing.expectEqualStrings("keep", kept);
+}
+
+test "codemode io: a dangling link and an unresolved effect path start no write" {
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "work", .default_dir);
+    try tmp.dir.symLink(io, "../outside", "work/link", .{});
+    try tmp.dir.symLink(io, "loop", "work/loop", .{});
+    const work = try tmp.dir.realPathFileAlloc(io, "work", arena);
+    const sandbox: SandboxProfile = .{ .write_roots = &.{work} };
+    var fixture: CapFixture = .{ .profile = .{
+        .cwd = work,
+        .io = io,
+        .sandbox = sandbox,
+        .on = true,
+    } };
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "local f, a = io.open('link', 'w'); local g, b = io.open('loop', 'w'); " ++
+        "return tostring(f)..'|'..a..'|'..tostring(g)..'|'..b";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+        .stop = &stop,
+        .cap_source = fixture.source(),
+    });
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.startsWith(u8, result.text, "nil|link: ymir: the OS sandbox"));
+    const unresolved = "|nil|loop: ymir: the sandbox cannot resolve this path";
+    try testing.expect(std.mem.find(u8, result.text, unresolved) != null);
+    try testing.expectEqualStrings("", fake.calls.items);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside", .{}));
+}
+
+test "codemode io: a grant card refreshes the profile once and a decline does not read" {
+    const cards = @import("../runner/ask_card.zig");
+    const path = "/fixture/.private/item";
+    const Client = struct {
+        arena: Allocator,
+        card: *cards.Card,
+        fixture: *CapFixture,
+        allow: bool,
+        posted: ?cards.Card.Posted = null,
+        fn respond(context: ?*anyopaque) void {
+            const client: *@This() = @ptrCast(@alignCast(context.?));
+            client.posted = client.card.take_posted_card(client.arena) catch return;
+            if (client.allow) client.fixture.profile.policy.allow = &.{path};
+            client.card.resolve(if (client.allow) "session" else "deny") catch return;
+        }
+    };
+    for ([_]bool{ false, true }) |allow| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fake: Fake = .{ .arena = arena };
+        var fixture: CapFixture = .{ .profile = .{ .cwd = "/fixture", .policy = .{
+            .home = "/fixture",
+            .items = &.{.{ .path = path, .tree = false }},
+        } } };
+        var card: cards.Card = .init(testing.allocator, testing.io);
+        defer card.deinit();
+        var grant: cards.GrantCard = .{
+            .card = &card,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .wait_ms_max = 100,
+        };
+        defer grant.deinit();
+        var client: Client = .{
+            .arena = arena,
+            .card = &card,
+            .fixture = &fixture,
+            .allow = allow,
+        };
+        card.wake = .{ .context = &client, .function = Client.respond };
+        var source = fixture.source();
+        source.offer = grant.seam();
+        var stop: std.atomic.Value(bool) = .init(false);
+        const code = "local f, note = io.open('" ++ path ++ "', 'w'); " ++
+            "return f and 'allowed' or note";
+        const received = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+            .cap_source = source,
+            .stop = &stop,
+        });
+        const posted = client.posted orelse return error.TestExpectedCard;
+        try testing.expectEqualStrings(path, posted.grant);
+        try testing.expect(std.mem.find(u8, posted.text, "write: " ++ path) != null);
+        try testing.expect(!received.failed);
+        if (allow) {
+            try testing.expectEqualStrings("allowed", received.text);
+            // One retry at open and one new check at implicit close.
+            try testing.expectEqual(3, fixture.probes);
+            try testing.expectEqual(1, fake.results.items.len);
+        } else {
+            const want = path ++ ": ymir: " ++ path ++ " is hidden by the sandbox " ++
+                "(only its owner can read it); the user denied access to it.";
+            try testing.expectEqualStrings(want, received.text);
+            try testing.expectEqual(1, fixture.probes);
+            try testing.expectEqual(0, fake.results.items.len);
+        }
+    }
+}
+
+test "codemode files: chunk and module loaders check each file before reading" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fixture: CapFixture = .{ .profile = .{
+        .cwd = "/fixture",
+        .policy = .{ .home = "/fixture" },
+    } };
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(),
+        \\local p = '/fixture/.ssh/a'
+        \\local _, m = loadfile(p)
+        \\local ok, d = pcall(dofile, p)
+        \\package.path = '/fixture/.ssh/?;/fixture/.ssh/?/init.lua'
+        \\local _, tried = package.searchpath('a', package.path)
+        \\local loaded, why = pcall(require, 'a')
+        \\assert(not ok and not loaded)
+        \\return m .. '|' .. d .. '|' .. tried .. '|' .. why
+    , .{ .stop = &stop, .cap_source = fixture.source() });
+    try testing.expectEqualStrings("", fake.calls.items);
+    try testing.expect(!result.failed);
+    const refusal = "cannot open /fixture/.ssh/a: ymir: /fixture/.ssh/a is hidden by the " ++
+        "sandbox (~/.ssh); no tool and no script reads or writes it.";
+    try testing.expectEqual(2, std.mem.count(u8, result.text, refusal));
+    const tried = "no file '/fixture/.ssh/a'\n\tno file '/fixture/.ssh/a/init.lua'";
+    try testing.expectEqual(2, std.mem.count(u8, result.text, tried));
 }

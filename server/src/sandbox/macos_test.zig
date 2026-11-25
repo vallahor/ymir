@@ -114,6 +114,151 @@ fn refused(output: *const process.Child.Output) bool {
     ) != null;
 }
 
+test "sandbox macos: resolve the agent link before the listener starts" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try testing.expect(try f.init());
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    try f.tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+    try f.tmp.dir.symLink(testing.io, "agent", "root/link", .{});
+    const p = try Profile.build(arena, testing.io, .{
+        .write = &.{f.root},
+        .sockets_deny = &.{try std.fs.path.join(arena, &.{ f.root, "link" })},
+        .net = .{ .mode = .on },
+    });
+    const target = try std.fs.path.join(arena, &.{ f.root, "agent" });
+    try testing.expectEqualStrings(target, p.sockets_deny[0]);
+    const unix = @import("../loop/unix_socket.zig");
+    const fd = try unix.listen(try arena.print(".zig-cache/tmp/{s}/root/agent", .{f.tmp.sub_path}));
+    defer @import("../loop/fd.zig").close(fd);
+    var output = try f.bash(&p, "/usr/bin/perl -MSocket -e '" ++
+        "socket(S, AF_UNIX, SOCK_STREAM, 0) or die $!; " ++
+        "connect(S, sockaddr_un(\"link\")) and exit 1; exit($!{EPERM} ? 0 : 2)'");
+    defer output.deinit(testing.allocator);
+    try testing.expect(output.end.success());
+    try testing.expect(try unix.accept(fd) == null);
+}
+
+test "sandbox macos: a socket directory can appear after child start" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    try f.tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+    try f.tmp.dir.symLink(testing.io, "./second/", "root/first", .{});
+    try f.tmp.dir.symLink(testing.io, "future", "root/second", .{});
+    const profile = try Profile.build(arena, testing.io, .{
+        .write = &.{f.root},
+        .sockets_deny = &.{try std.fs.path.join(arena, &.{ f.root, "first/socket" })},
+        .net = .{ .mode = .on },
+    });
+    const expected = try std.fs.path.join(arena, &.{ f.root, "future/socket" });
+    try testing.expectEqualStrings(expected, profile.sockets_deny[0]);
+    // Both the directory and the private listener are created by the already confined child.
+    var output = try f.bash(&profile,
+        \\/usr/bin/python3 - <<'PY'
+        \\import errno, os, select, socket
+        \\os.mkdir('future', 0o700)
+        \\with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
+        \\    listener.bind('future/socket')
+        \\    listener.listen(1)
+        \\    assert client.connect_ex('future/socket') == errno.EPERM
+        \\    assert not select.select([listener], [], [], 0)[0]
+        \\PY
+    );
+    defer output.deinit(testing.allocator);
+    errdefer std.debug.print("{s}\n", .{output.stderr});
+    try testing.expect(output.end.success());
+}
+
+test "sandbox macos: a missing temp target does not grant its parent" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const io = testing.io;
+    try f.tmp.dir.createDirPath(io, "temp/T");
+    try f.tmp.dir.symLink(io, "../out/missing", "temp/link", .{});
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{},
+        .temp = try std.fs.path.join(arena, &.{ f.base, "temp/link" }),
+    });
+    const sibling = try std.fs.path.join(arena, &.{ f.base, "out/sibling" });
+    try testing.expect(!profile.writable(sibling));
+    var allowed = try f.bash(&profile, "touch ../temp/T/inside");
+    defer allowed.deinit(testing.allocator);
+    try testing.expect(allowed.end.success());
+    try testing.expect(f.exists("temp/T/inside"));
+    var denied = try f.bash(&profile, "touch ../out/sibling");
+    defer denied.deinit(testing.allocator);
+    try testing.expect(refused(&denied));
+    try testing.expect(!f.exists("out/sibling"));
+}
+
+test "sandbox macos: retry an unresolved denial at child start" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const io = testing.io;
+    try f.tmp.dir.symLink(io, "../file", "root/locked/alias", .{});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/file", .data = "fixture" });
+    const dir = try f.tmp.dir.openDir(io, "root/locked", .{});
+    defer dir.close(io);
+    const mode = (try dir.stat(io)).permissions;
+    try dir.setPermissions(io, .fromMode(0));
+    defer dir.setPermissions(io, mode) catch |err| {
+        std.debug.panic("could not restore fixture permissions: {t}", .{err});
+    };
+    const alias = try std.fs.path.join(arena, &.{ f.root, "locked/alias" });
+    if (paths.real_path(arena, io, alias)) |_| return error.SkipZigTest else |err| {
+        try testing.expectEqual(error.AccessDenied, err);
+    }
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{f.root},
+        .deny = &.{.{ .pattern = alias, .read = false, .why = "fixture" }},
+    });
+    try testing.expectEqualStrings(alias, profile.deny[0].path);
+    var missing: guard.Capabilities = .empty;
+    try testing.expectError(error.PathUnresolved, guard.prepare(arena, &f.seatbelt, .{
+        .profile = &profile,
+        .options = .{ .argv = &.{"/usr/bin/true"}, .env = &.{}, .cwd = f.root },
+    }, &missing));
+    try dir.setPermissions(io, mode);
+    const snapshot = try profile.for_launch(arena);
+    const target = try std.fs.path.join(arena, &.{ f.root, "file" });
+    try testing.expectEqualStrings(target, snapshot.deny[0].path);
+    var output = try f.bash(&profile, "true");
+    defer output.deinit(testing.allocator);
+    try testing.expect(output.end.success());
+}
+
+test "sandbox macos: an own alias does not remove an explicit hide" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const io = testing.io;
+    const arena = f.arena_state.allocator();
+    try f.tmp.dir.symLink(io, "locked", "root/alias", .{});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/locked/private", .data = "private" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "root/locked/other", .data = "other" });
+    const hidden = try std.fs.path.join(arena, &.{ f.root, "locked/private" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{},
+        .own = &.{try std.fs.path.join(arena, &.{ f.root, "alias" })},
+        .hide = &.{.{ .path = hidden, .tree = false }},
+    });
+    try testing.expectEqual(1, profile.hide.len);
+    var denied = try f.bash(&profile, "cat locked/private");
+    defer denied.deinit(testing.allocator);
+    try testing.expect(refused(&denied));
+    var allowed = try f.bash(&profile, "cat locked/other");
+    defer allowed.deinit(testing.allocator);
+    try testing.expect(allowed.end.success());
+    try testing.expectEqualStrings("other", allowed.stdout);
+}
+
 test "sandbox macos: writes stay in the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;

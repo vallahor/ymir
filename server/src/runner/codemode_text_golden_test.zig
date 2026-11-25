@@ -96,6 +96,7 @@ const FixtureConfig = struct {
     language_files: []const []const u8 = &.{},
     double_slash: bool = false,
     verify_provider_result: bool = false,
+    absent: ?[]const u8 = null,
 };
 
 fn run_configured_case(
@@ -218,6 +219,9 @@ fn run_configured_case(
     const messages = native.history.items();
     if (messages.len < 3) return error.NoToolResult;
     const result = messages[2].blocks[0].tool_result;
+    if (options.absent) |path| {
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, path, .{}));
+    }
     if (options.verify_provider_result) {
         try serving.await(io);
         try testing.expectEqual(2, server.bodies.items.len);
@@ -718,6 +722,488 @@ test "codemode receiver: a script reads a job's id, state, exit and tail, a fail
     }
 }
 
+/// One chained example of the codemode description, run on the real tools.
+const Example = struct {
+    /// The start of the description line whose rest is the script.
+    label: []const u8 = "",
+    /// A call of the description's shell table, as written there. With no `code` it runs, as
+    /// `text(desc)` when it is an expression.
+    desc: []const u8 = "",
+    /// The script: a former example of the text, kept as a test of the same chain.
+    code: []const u8 = "",
+    /// Lua that runs after the script: it prints the file the example changes.
+    after: []const u8 = "",
+    /// Each text the result holds.
+    want: []const []const u8,
+};
+
+/// The fixture of the description examples: a 40-line C file with main on line 2.
+fn example_tree(arena: Allocator) !std.json.ObjectMap {
+    var a_c: std.Io.Writer.Allocating = .init(arena);
+    try a_c.writer.writeAll("#include <stdio.h>\nint main(void)\n");
+    for (3..41) |i| try a_c.writer.print("line {d}\n", .{i});
+    const text = try std.json.Stringify.valueAlloc(arena, .{
+        .@"src/a.go" = "package a\n\nfunc old_name() {}\n\nfunc use() { old_name() }\n",
+        .@"src/b.go" = "package a\n\nfunc b() { old_name() }\n",
+        .@"src/pkg/name.go" = "package fixture\n\n" ++
+            "func Name() { /* retry SCOUT_BODY_ORACLE */ }\n\nfunc send() {}\n",
+        .@"bench.json" = "{\"runs\":[{\"model\":\"haiku\",\"seconds\":12.5,\"errors\":2}]}",
+        .@"f.jsonl" = "{\"a\":1}\n\n{\"a\":2}\n",
+        .Makefile = "all:\n\t@printf 'build evidence\\n'\n",
+        .@"src/a.c" = a_c.written(),
+        .@"src/r.c" = "#include <stdio.h>\n#include <stddef.h>\n// old_name stays in comments\n" ++
+            "int old_name(void);\nint use(void) { return old_name(); }\n",
+        .@"src/s.c" = "#include <stdio.h>\nint s(void) { return old_name(); }\n",
+    }, .{});
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{})).object;
+}
+
+test "codemode description examples: each published chain runs on the real tools" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const desc = @import("../codemode/description.zig").DESC_HEAD;
+    const path_env = "/usr/bin:/bin:/usr/sbin:/sbin";
+    // The refusal of inline code names these helper forms: the policy example runs them.
+    const inline_code = @import("../policy/inline_code.zig");
+    const why = (try inline_code.refusal(
+        arena,
+        .{ .io = testing.io, .cwd = "/tmp" },
+        "python3 -c 'print(1)'",
+    )).?;
+    try testing.expect(std.mem.find(u8, why, "%!") == null);
+    for ([_][]const u8{
+        "local v=read_json(\"f.json\")",
+        "for v in jsonl(\"f.jsonl\") do ... end",
+        "re.gsub(s,[=[\\d+]=],\"N\")",
+        "fmt(\"%-8s %5.1f\",name,x)",
+    }) |form| try testing.expect(std.mem.find(u8, why, form) != null);
+    const examples = [_]Example{
+        .{
+            .code =
+            \\for _,i in ipairs(tools.grep({pattern=[=[old_name\(]=],path="src"},
+            \\  {structured=true}).items) do
+            \\  text(tools.read{path=i.path,offset=math.max(i.line-2,1),limit=5})
+            \\  tools.edit{path=i.path,oldText=i.text,
+            \\    newText=(i.text:gsub("old_name%(","new_name("))}
+            \\end
+            ,
+            .after = "text(read_all('src/b.go'))",
+            .want = &.{"package a\n\nfunc b() { new_name() }\n"},
+        },
+        .{
+            .code =
+            \\for _,r in ipairs(read_json("bench.json").runs) do
+            \\  text(fmt("%-10s %5.1f s %3d errors",r.model,r.seconds,r.errors))
+            \\end
+            ,
+            .want = &.{"haiku       12.5 s   2 errors"},
+        },
+        .{
+            .label = "Refactor: ",
+            .after = "text(read_all('src/r.c'))",
+            .want = &.{
+                "3 replacements, 2 inserts and 0 deleted lines in 2 files\n" ++
+                    "skipped by kind: 1 (comment 1)",
+                "#include <stdio.h>\n#include <stddef.h>\n#include <new.h>\n" ++
+                    "// old_name stays in comments\nint new_name(void);\n" ++
+                    "int use(void) { return new_name(); }\n",
+            },
+        },
+        .{
+            .code =
+            \\local v=read_json("bench.json"); local r=v.runs[1]; local n=0
+            \\for v in jsonl("f.jsonl") do n=n+1 end
+            \\local s="v12"; local name,x=r.model,r.seconds
+            \\text(r.model.." "..r.seconds.."|"..n.." lines|"..re.gsub(s,[=[\d+]=],"N").." "..
+            \\  select(2,re.gsub(s,[=[\d+]=],"N")).."|"..fmt("%-8s %5.1f",name,x))
+            ,
+            .want = &.{"haiku 12.5|2 lines|vN 1|haiku     12.5"},
+        },
+        .{
+            .desc = "tools.read{path=\"src/a.c\",offset=10,limit=31}",
+            .want = &.{"\n  10\tline 10\n"},
+        },
+        .{
+            .desc = "tools.read({path=\"src/a.c\",limit=1},{structured=true}).total",
+            .want = &.{"40"},
+        },
+        .{
+            .desc = "tools.grep{pattern=\"main\",path=\"src\",glob=\"*.c\"}",
+            // The C definition row has no enclosing column, as in the reference.
+            .want = &.{"\n  2,def,int main(void)\n"},
+        },
+        .{
+            .code =
+            \\local r=tools.grep({pattern="main",path="src"},{structured=true})
+            \\for _,i in ipairs(r.items) do text(i.path..":"..i.line.." "..i.text) end
+            ,
+            .want = &.{"src/a.c:2 int main(void)"},
+        },
+        .{ .desc = "tools.ls{path=\"src\"}", .want = &.{"a.c"} },
+        .{ .desc = "tools.find{path=\"src\",pattern=\"*.c\"}", .want = &.{"a.c"} },
+        .{
+            .code =
+            \\local r=tools.find({path='src',pattern='*.c',limit=1},{structured=true})
+            \\assert(r.shown==1 and #r.items==1 and r.total==3 and r.truncated,json.encode(r))
+            \\local s=tools.find{path='src',pattern='*.c',limit=1}
+            \\assert(s.total==3 and s.shown==1 and s.truncated and #s.items==1); return 'ok'
+            ,
+            .want = &.{"ok"},
+        },
+        .{
+            .code =
+            \\local a=tools.read{path="src/a.c",offset=1,limit=20}
+            \\local b=tools.read{path="src/r.c",offset=1,limit=20}; text(a); text(b)
+            ,
+            .want = &.{ "int main(void)", "int old_name(void);" },
+        },
+        .{ .label = "Small projection: ", .want = &.{"a.c"} },
+        .{ .label = "  Scout: ", .want = &.{"SCOUT_BODY_ORACLE"} },
+        .{
+            .code =
+            \\local r=tools.read({path="src/a.go",symbol="old_name"},{structured=true})
+            \\assert(r.lines==nil and r.text==nil); local i=r.items[1]
+            \\text(i.path..":"..i.first.."-"..i.last)
+            ,
+            .want = &.{"src/a.go:3-3"},
+        },
+        .{
+            .code =
+            \\local s=[==[literal ]=] here]==]; assert(s=="literal ]=] here")
+            \\local a,b=1,2; assert(a+b==3); local n=0; for _,v in ipairs({1,2}) do n=n+v end
+            \\for k,v in pairs({a=1}) do assert(k=="a" and v==1) end
+            \\for line in string.lines("a\nb") do assert(type(line)=="string"); n=n+1 end
+            \\assert(n==5)
+            \\assert(re.match("v12",[=[\d+]=])=="12" and string.match("v12","%d+")=="12")
+            \\return "ok"
+            ,
+            .want = &.{"ok"},
+        },
+        .{
+            .code =
+            \\local r=tools.read({path="src/a.go",symbols={"old_name"}},{structured=true})
+            \\text(r.items[1].text)
+            ,
+            .want = &.{"func old_name() {}"},
+        },
+        .{
+            .code =
+            \\local ok,e=pcall(function() return ("plain text").items end)
+            \\assert(not ok and e:find("symbol/outline/region read: .items",1,true),e)
+            \\assert(e:find("bash: .exit, .text, .tail, .spill",1,true),e)
+            \\assert(not e:find(".out",1,true),e)
+            \\local r=tools.bash({command="printf actual"},{structured=true})
+            \\assert(r.exit==0 and type(r.text)=="string" and r.out==nil); return "ok"
+            ,
+            .want = &.{"ok"},
+        },
+        .{
+            .code =
+            \\local r=tools.bash({command="make"},{structured=true})
+            \\assert(r.ok and r.exit==0 and type(r.tail)=="string")
+            \\text({ok=r.ok,exit=r.exit,tail=r.tail,spill=r.spill})
+            ,
+            .want = &.{"build evidence"},
+        },
+        .{
+            .desc = "tail{path=\"run.log\",n=30,match=\"ERROR\"}",
+            .code =
+            \\local c="seq 1 40 > run.log; echo ERROR x >> run.log"
+            \\tools.bash{command=c.."; echo EXIT 0 >> run.log"}
+            \\text(tail{path="run.log",n=30,match="ERROR"})
+            \\text(wait_for{path="run.log",match="EXIT",seconds=120}.line)
+            ,
+            .want = &.{"EXIT 0"},
+        },
+        .{ .desc = "procs{match=\"X\"}", .code = "text(procs{match=\"X\"})", .want = &.{"pid"} },
+        .{
+            .code =
+            \\tools.write{path="src/a.c",content="int x = old_name(1);\n"}
+            \\local r=replace_all{paths={"src/a.c"},find=[=[old_name\(]=],with="new_name(",
+            \\  regex=true,expect=1}; text(r.text)
+            ,
+            .want = &.{"1 replacements in 1 files"},
+        },
+        .{
+            .desc = "local j=tools.bash({command=\"sleep 9; make\",background=true}," ++
+                "{structured=true}).job; ...; " ++
+                "local r=tools.bash({job=j,wait=120},{structured=true})",
+            .code =
+            \\local j=tools.bash({command="sleep 1; true",background=true},{structured=true}).job
+            \\local r=tools.bash({job=j,wait=120},{structured=true}); text(r.state.." "..r.exit)
+            ,
+            .want = &.{"ended 0"},
+        },
+    };
+    var failed: u32 = 0;
+    for (examples, 1..) |example, number| {
+        if (example.desc.len > 0 and std.mem.find(u8, desc, example.desc) == null) {
+            std.debug.print("example {d}: the description lacks {s}\n", .{ number, example.desc });
+            failed += 1;
+            continue;
+        }
+        var code = example.code;
+        if (code.len == 0 and example.desc.len > 0) {
+            const statement = std.mem.startsWith(u8, example.desc, "for ") or
+                std.mem.startsWith(u8, example.desc, "local ");
+            code = if (statement) example.desc else try arena.print("text({s})", .{example.desc});
+        }
+        if (code.len == 0) {
+            var lines = std.mem.splitScalar(u8, desc, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.startsWith(u8, line, example.label)) code = line[example.label.len..];
+            }
+        }
+        if (code.len == 0) {
+            std.debug.print("example {d}: no line {s}\n", .{ number, example.label });
+            failed += 1;
+            continue;
+        }
+        if (example.after.len > 0) code = try arena.print("{s}\n{s}", .{ code, example.after });
+        // A clean root: scout takes a doubled '/' for a folder outside the project.
+        const got = try run_configured_case(arena, try example_tree(arena), code, .{
+            .path_env = path_env,
+        });
+        var ok = !got.is_error;
+        for (example.want) |want| ok = ok and std.mem.find(u8, got.text, want) != null;
+        if (!ok) {
+            std.debug.print("example {d}: {s}\ngot: {s}\n", .{ number, code, got.text });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(0, failed);
+}
+
+/// A project with a tests runner `run.sh`: it prints `out.txt` and exits with `rc.txt`.
+fn runner_tree(arena: Allocator, files: []const [2][]const u8) !std.json.ObjectMap {
+    var tree: std.json.ObjectMap = .empty;
+    try tree.put(arena, "run.sh", .{ .string = "cat out.txt; echo \"names=$NAMES args=$*\"; " ++
+        "exit $(cat rc.txt)\n" });
+    for (files) |file| try tree.put(arena, file[0], .{ .string = file[1] });
+    return tree;
+}
+
+const RUNNER_CHECKS = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"sh\",\"run.sh\",\"{args}\"]," ++
+    "\"env\":{\"NAMES\":\"{names}\"},\"format\":\"odin\",\"dirs\":[\"src/{arg}\"]}]";
+
+test "tests helper: a failure has its body, the last commit and the code of its top frame" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try runner_tree(arena, &.{
+        .{ ".ymir/checks.json", RUNNER_CHECKS ++ "}" },
+        .{ "src/pk/p_test.odin", "package pk\n\nimport \"core:testing\"\n\n@(test)\n" ++
+            "test_one :: proc(t: ^testing.T) {\n\tx := 1\n\ttesting.expect_value(t, x, 2)\n}\n" },
+        .{ "out.txt", "FAIL pk (1s)\n[ERROR] --- [d] [p_test.odin:8:test_one()] want 2, got 1" ++
+            "\n\nFinished 2 tests in 1ms. 1 test failed.\n - pk.test_one\twant 2, got 1\n" },
+        .{ "rc.txt", "1\n" },
+    });
+    const got = try run_configured_case(arena, tree,
+        \\local t=tests{packages={'pk'},names={'pk.test_one','pk.b'}}
+        \\local f=t.failures[1] or {}
+        \\local fr=(f.frames or {})[1] or {}
+        \\local want='FAIL 1 of 2 tests\n"src/pk/p_test.odin"[1]'..
+        \\  '{line,test,message,last_change,code:raw}:\n  8,pk.test_one,"want 2, got 1",'..
+        \\  tostring(f.commit)..',testing.expect_value(t, x, 2)'
+        \\local rows={'ok='..tostring(t.ok),'exit='..tostring(t.exit_code),
+        \\  'passed='..tostring(t.passed),'failed='..tostring(t.failed),'ran='..tostring(t.ran),
+        \\  'failures='..#t.failures,'path='..tostring(f.path),'line='..tostring(f.line),
+        \\  'message='..tostring(f.message),'frame='..tostring(fr.path)..':'..tostring(fr.line)..
+        \\  ' '..tostring(fr.symbol)..' | '..tostring(fr.text)..' | '..tostring(fr.signature),
+        \\  'commit_init='..tostring(type(f.commit)=='string' and #f.commit>8
+        \\    and f.commit:sub(-5)==' init'),
+        \\  'text_equal='..tostring((t.text:match('^(.-)\n\nSource at the failures:\n')
+        \\    or t.text)==want),
+        \\  'log='..tostring(read_all(t.log):find('names=pk.test_one,pk.b args=pk',1,true)~=nil),
+        \\  'body=['..tostring(f.body)..']'}
+        \\text(table.concat(rows,'\n')..'\n--\n'..t.text)
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    errdefer std.debug.print("got: {s}\n", .{got.text});
+    const want = "ok=false\nexit=1\npassed=1\nfailed=1\nran=2\nfailures=1\n" ++
+        "path=src/pk/p_test.odin\nline=8\nmessage=want 2, got 1\n" ++
+        "frame=src/pk/p_test.odin:8 test_one | testing.expect_value(t, x, 2) | " ++
+        "@(test) test_one :: proc(t: ^testing.T)\n" ++
+        "commit_init=true\ntext_equal=true\nlog=true\n" ++
+        "body=[test_one :: proc(t: ^testing.T) {\n\tx := 1\n" ++
+        "\ttesting.expect_value(t, x, 2)\n}]\n--\n";
+    try testing.expect(!got.is_error);
+    try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
+}
+
+test "tests helper: a cached pass of a package that no longer compiles is a failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try runner_tree(arena, &.{
+        .{ ".ymir/checks.json", "{\"checks\":[{\"id\":\"pk\",\"include\":[\"*.pk\"]," ++
+            "\"run\":[\"sh\",\"chk.sh\",\"{dir}\"],\"per\":\"dir\"}]," ++
+            RUNNER_CHECKS[1..] ++ "}" },
+        .{ "chk.sh", "case \"$1\" in *src/pk*) " ++
+            "echo 'src/pk/p.pk:3:6: error: Undeclared name: undefined_x'; exit 1;; esac\n" },
+        .{ "src/pk/p.pk", "a\nb\nc := undefined_x\n" },
+        .{ "src/ok/o.pk", "fine\n" },
+        .{ "out.txt", "cached pk\ncached ok\n" },
+        .{ "rc.txt", "0\n" },
+    });
+    const got = try run_configured_case(arena, tree,
+        \\local t=tests{packages={'pk','ok'}}
+        \\local f=t.failures[1] or {}
+        \\text('ok='..tostring(t.ok)..' exit='..tostring(t.exit_code)..' cached='..t.cached..
+        \\  ' failed='..t.failed..' failures='..#t.failures..'\n'..tostring(f.pkg)..' '..
+        \\  tostring(f.path)..':'..tostring(f.line)..' '..tostring(f.message))
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    errdefer std.debug.print("got: {s}\n", .{got.text});
+    try testing.expect(!got.is_error);
+    const want = "ok=false exit=0 cached=2 failed=1 failures=1\n" ++
+        "pk src/pk/p.pk:3 Undeclared name: undefined_x\n";
+    try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
+}
+
+test "tests helper: named tests count when the runner printed no count; none ran is a failure" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const tree = try runner_tree(arena, &.{
+        .{ ".ymir/checks.json", RUNNER_CHECKS ++ "}" },
+        .{ "src/pk/p_test.odin", "package pk\n\nimport \"core:testing\"\n\n@(test)\n" ++
+            "test_one :: proc(t: ^testing.T) {}\n\n@(test) test_two :: proc(t: ^testing.T) {}\n" },
+        .{ "out.txt", "" },
+        .{ "rc.txt", "0\n" },
+    });
+    const got = try run_configured_case(arena, tree,
+        \\local function run(out, rc, packages, names)
+        \\  tools.write{path='out.txt',content=out}
+        \\  tools.write{path='rc.txt',content=rc..'\n'}
+        \\  local t=tests{packages=packages,names=names}
+        \\  local f=t.failures[1] or {}
+        \\  local rows={'ok='..tostring(t.ok),'passed='..t.passed,'failed='..t.failed,
+        \\    'ran='..t.ran,'cached='..t.cached,'cached_tests='..tostring(t.cached_tests),
+        \\    'uncounted='..tostring(t.uncounted),'message='..tostring(f.message),
+        \\    'text='..t.text:match('^[^\n]*')}
+        \\  return table.concat(rows,' ')
+        \\end
+        \\local fin='Fin'..'ished'
+        \\text(table.concat({
+        \\  run('ok   pk (1s) \n',0,{'pk'},{'test_one','pk.test_two'}),
+        \\  run('cached pk\n',0,{'pk'},{'pk.test_one'}),
+        \\  run('cached zz\n',0,{'zz'},{'test_one'}),
+        \\  run('ok   pk (1s) \n',0,{'pk'},{'test_nope'}),
+        \\  run('FAIL pk (1s)\nNo tests to run.\nno test matched NAMES=test_nope\nFAILED: pk\n',
+        \\    1,{'pk'},{'test_nope'}),
+        \\  run('ok   pk (1s) '..fin..' 0 tests in 1ms.\n',0,{'pk'},{}),
+        \\  run('ok   pk (1s) '..fin..' 1 test in 1ms.\n',0,{'pk'},{'test_one'}),
+        \\},'\n')..'\n--')
+    , .{ .path_env = "/usr/bin:/bin:/usr/sbin:/sbin" });
+    errdefer std.debug.print("got: {s}\n", .{got.text});
+    const cached = "(1 cached: passed before with these same files; not run again)";
+    const none = "0 tests ran: no test named test_nope in src/pk";
+    const want = "ok=true passed=2 failed=0 ran=2 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=nil text=ok 2 tests, 0 leaks\n" ++
+        "ok=true passed=1 failed=0 ran=0 cached=1 cached_tests=1 uncounted=nil " ++
+        "message=nil text=ok 1 test " ++ cached ++ ", 0 leaks\n" ++
+        "ok=true passed=1 failed=0 ran=0 cached=1 cached_tests=1 uncounted=nil " ++
+        "message=nil text=ok 1 test " ++ cached ++ ", 0 leaks\n" ++
+        "ok=false passed=0 failed=1 ran=1 cached=0 cached_tests=nil uncounted=1 " ++
+        "message=" ++ none ++ " text=FAIL 0 tests ran\n" ++
+        "ok=false passed=0 failed=1 ran=1 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=" ++ none ++ " text=FAIL 0 tests ran\n" ++
+        "ok=false passed=0 failed=1 ran=1 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=0 tests ran in src/pk text=FAIL 0 tests ran\n" ++
+        "ok=true passed=1 failed=0 ran=1 cached=0 cached_tests=nil uncounted=nil " ++
+        "message=nil text=ok 1 test, 0 leaks\n--";
+    try testing.expect(!got.is_error);
+    try testing.expectEqualStrings(want, got.text[0..@min(want.len, got.text.len)]);
+}
+
+test "codemode find and ls: file names that look like result marks stay paths in every form" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"No files.txt":"text\n","[notes].txt":"text\n","[cut: notes].txt":"text\n",
+        \\ "No files":"text\n"}
+    , .{});
+    const got = try run_case(arena, fixture.object,
+        \\for _,name in ipairs({'find','ls'}) do
+        \\  for _,structured in ipairs({false,true}) do
+        \\    local args={path='.'}; if name=='find' then args.pattern='*' end
+        \\    local r=tools[name](args,{structured=structured})
+        \\    assert(r.total==#r.items and r.shown==#r.items and not r.truncated,tostring(r))
+        \\    local found={}; for _,p in ipairs(r.items) do found[p]=true end
+        \\    for _,p in ipairs({'No files.txt','[notes].txt','[cut: notes].txt','No files'}) do
+        \\      assert(found[p],p..': '..tostring(r))
+        \\    end
+        \\  end
+        \\end
+        \\return 'ok'
+    , "/usr/bin:/bin:/usr/sbin:/sbin");
+    if (got.is_error or !std.mem.startsWith(u8, got.text, "ok")) {
+        std.debug.print("got: {s}\n", .{got.text});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "description: Edit and check keeps the edit and runs the test only on a pass" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const desc = @import("../codemode/description.zig").DESC_HEAD;
+    const label = "Edit and check: ";
+    var example: []const u8 = "";
+    var lines = std.mem.splitScalar(u8, desc, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, label)) example = line[label.len..];
+    }
+    try testing.expect(example.len > 0);
+    // Only the fixture path, the claim (tested apart) and the project test command change.
+    var code = try std.mem.replaceOwned(u8, arena, example, "src/a.c", "src/a.fixture");
+    code = try std.mem.replaceOwned(u8, arena, code, "claim{paths={p}}; ", "");
+    code = try std.mem.replaceOwned(u8, arena, code, "<test>", "printf tested > tested");
+    // The example ends the chunk on a failed check: it runs in a function, then the disk shows.
+    const script = try arena.print(
+        \\(function() {s} end)()
+        \\text(read_all("src/a.fixture"))
+        \\text("tested=" .. tostring((pcall(read_all, "tested"))))
+    , .{code});
+    for ([_]bool{ true, false }) |pass| {
+        var tree: std.json.ObjectMap = .empty;
+        try tree.put(arena, ".ymir/checks.json", .{ .string = "{checks:[{id:'fixture-check'," ++
+            " include:['*.fixture'], run:['cat','check-result'], per:'root'}]}" });
+        try tree.put(arena, "src/a.fixture", .{ .string = "a = 1\n" });
+        try tree.put(arena, "check-result", .{
+            .string = if (pass) "" else "src/a.fixture:1:1: error: fixture failure\n",
+        });
+        const got = try run_case(arena, tree, script, "/usr/bin:/bin:/usr/sbin:/sbin");
+        errdefer std.debug.print("pass={}\ngot: {s}\n", .{ pass, got.text });
+        try testing.expect(!got.is_error);
+        try testing.expect(std.mem.find(u8, got.text, "fixture-check") != null);
+        try testing.expectEqual(!pass, std.mem.find(u8, got.text, "fixture failure") != null);
+        // A failed check does not roll back the edit, and it skips the test command.
+        try testing.expect(std.mem.find(u8, got.text, "a = 3\n") != null);
+        const tested = if (pass) "tested=true" else "tested=false";
+        try testing.expect(std.mem.find(u8, got.text, tested) != null);
+        // Reading items from check's first value: both correction clauses, no older advice.
+        const misuse = try run_case(arena, tree,
+            \\local out=check{paths={"src/a.fixture"}}; text(out.items)
+        , "/usr/bin:/bin:/usr/sbin:/sbin");
+        errdefer std.debug.print("misuse: {s}\n", .{misuse.text});
+        try testing.expect(misuse.is_error);
+        const clauses = [_][]const u8{
+            "check{...} returns ok, report, items",
+            "report is text, not a table",
+        };
+        for (clauses) |clause| try testing.expect(std.mem.find(u8, misuse.text, clause) != null);
+        try testing.expect(std.mem.find(u8, misuse.text, "out.items: the diagnostics") == null);
+    }
+}
+
 test "write_edit_string_validation: a wrong write or edit argument names its field" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -726,7 +1212,7 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
     const fixture = try std.json.parseFromSliceLeaky(std.json.Value, arena,
         \\{"victim.txt":"preserve sentinel"}
     , .{});
-    const got = try run_case(arena, fixture.object,
+    const got = try run_configured_case(arena, fixture.object,
         \\local function e(f, a) local ok, err = pcall(f, a); assert(not ok); text(err) end
         \\e(tools.write, {path='victim.txt', content=17})
         \\e(tools.write, {path='new.txt', content=false})
@@ -743,7 +1229,7 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
         \\tools.edit{path='victim.txt', oldText='kept sentinel', newText=''}
         \\tools.write{path='empty.txt', content=''}
         \\text('[' .. read_all('victim.txt') .. read_all('empty.txt') .. ']')
-    , "/usr/bin:/bin");
+    , .{ .path_env = "/usr/bin:/bin", .double_slash = true, .absent = "repo/new.txt" });
     errdefer std.debug.print("{s}\n", .{got.text});
     const nothing = " Nothing from this call was written to the target file.\n";
     const expected = "invalid write arguments: content must be a string\n" ++

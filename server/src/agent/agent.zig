@@ -60,6 +60,7 @@ const payload_module = @import("payload.zig");
 const secret_mask = @import("secret_mask.zig");
 const notes_module = @import("notes.zig");
 const notice_nonce = @import("notice.zig");
+const read_image_module = @import("read_image.zig");
 const explore = @import("../harness/explore.zig");
 const rewind_module = @import("rewind.zig");
 const rules_module = @import("rules.zig");
@@ -116,6 +117,8 @@ cache_ttl_ms: i64 = 0,
 cache_seen: cache_watch.Seen = .{},
 /// The first call of the current batch has already joined its stream.
 stream_ready: bool = false,
+/// The first call of the current batch showed before its join (`show_streamed`).
+stream_shown: bool = false,
 stream_answer_ms: ?i64 = null,
 skill_fold_floor: ?i64 = null,
 skill_last_thinking: ?thinking_module.Level = null,
@@ -2330,7 +2333,13 @@ fn request_answer(
             if (collect.early) {
                 // The answer ends after its streamed run, not before its tool batch.
                 const args = if (collect.mismatch) "" else collect.calls[0].args.?;
-                _ = native.tools.settle_stream(arena, collect.stream_call(args), &native.stop, true);
+                var streamed = collect.stream_call(args);
+                streamed.show = .{ .context = native, .show_fn = show_streamed };
+                // Once the call shows, its nested calls show as they run.
+                var script_calls: ScriptCalls = .{ .native = native, .parent = streamed.id };
+                streamed.observer = script_calls.observer();
+                native.stream_shown = false;
+                _ = native.tools.settle_stream(arena, streamed, &native.stop, true);
             }
         },
     }
@@ -2795,6 +2804,8 @@ const Slot = struct {
     /// stream, so a codemode call runs and reports as a streamed run, as when it starts while
     /// the answer streams; the later calls of the answer run whole.
     first: bool = false,
+    /// The image part of a read of an image, for a model that takes images; null: none.
+    image: ?types.Image = null,
     arena: std.heap.ArenaAllocator,
 };
 
@@ -2827,9 +2838,10 @@ fn run_batch(native: *Native) TurnError!bool {
                 keep_stream_result(native, slot, slot.arena.allocator()) catch |err| {
                     std.log.warn("agent: the streamed result was not kept: {t}", .{err});
                 };
-                native.publish_orphan(slot, shown_calls > 0);
+                native.publish_orphan(slot, shown_calls > 0 or native.stream_shown);
             }
         }
+        native.stream_shown = false;
         native.stream_answer_ms = null;
         for (slots[0..count_calls]) |*slot| slot.arena.deinit();
     }
@@ -2864,7 +2876,7 @@ fn run_batch(native: *Native) TurnError!bool {
     // in call order, until the batch starts it.
     const streamed_first = native.stream_ready;
     if (streamed_first) {
-        try native.push_tool_start(&slots[0], false);
+        if (!native.stream_shown) try native.push_tool_start(&slots[0], false);
         slots[0].allowed = true;
         shown_calls = 1;
     }
@@ -3012,8 +3024,9 @@ fn run_batch(native: *Native) TurnError!bool {
         }
         var text = texts[index];
         if (notes.len > 0) text = try std.mem.concat(arena, u8, &.{ text, "\n", notes });
-        const parts = try arena.alloc(types.ResultPart, 1);
+        const parts = try arena.alloc(types.ResultPart, if (slot.image == null) 1 else 2);
         parts[0] = .{ .text = text };
+        if (slot.image) |image| parts[1] = .{ .image = image };
         block.* = .{ .tool_result = .{
             .call_id = slot.call.id,
             .parts = parts,
@@ -3519,6 +3532,7 @@ fn run_one(native: *Native, slot: *Slot) TurnError!void {
         }
         slot.result = native.run_tool(slot.arena.allocator(), call);
         try native.mask(slot);
+        try native.read_image(slot);
     }
 }
 
@@ -3550,7 +3564,20 @@ fn run_read(native: *Native, slot: *Slot) void {
     slot.result = native.run_tool(slot.arena.allocator(), call);
     native.mask(slot) catch {
         slot.result = .{ .text = MASK_OUT_OF_MEMORY, .is_error = true };
+        return;
     };
+    // Without memory for the image the read keeps its refusal, which names the text ways.
+    native.read_image(slot) catch |err| switch (err) {
+        error.OutOfMemory => slot.image = null,
+    };
+}
+
+/// A read of an image becomes the image for a model that takes images (read_image.zig).
+/// The conversion comes before the end event, so the event and the history say success.
+fn read_image(native: *Native, slot: *Slot) error{OutOfMemory}!void {
+    if (!std.mem.eql(u8, slot.call.name, "read")) return;
+    if (!native.takes_images()) return;
+    slot.image = try read_image_module.convert(slot.arena.allocator(), native.io, &slot.result);
 }
 
 /// Masks the secrets in a result before its end event, the history and the session see it.
@@ -3573,13 +3600,26 @@ fn publish_orphan(native: *Native, slot: *Slot, shown: bool) void {
     };
 }
 
+/// A streamed call whose run outlives its answer shows before the join; its batch does not
+/// show it again: one start, one end.
+fn show_streamed(context: *anyopaque, call: tools_module.Call) bool {
+    const native: *Native = @ptrCast(@alignCast(context));
+    assert(!native.stream_shown);
+    native.push_call_start(call, false) catch |err| {
+        std.log.warn("agent: the running streamed call did not show: {t}", .{err});
+        return false;
+    };
+    native.stream_shown = true;
+    return true;
+}
+
 /// `pending`: the model asked for the call and it has not started.
 fn push_tool_start(native: *Native, slot: *const Slot, pending: bool) TurnError!void {
-    var item = try Item.copy(
-        native.gpa,
-        .tool_start,
-        &.{ slot.call.id, slot.call.name, slot.call.args_json },
-    );
+    return native.push_call_start(slot.call, pending);
+}
+
+fn push_call_start(native: *Native, call: tools_module.Call, pending: bool) TurnError!void {
+    var item = try Item.copy(native.gpa, .tool_start, &.{ call.id, call.name, call.args_json });
     item.flag = pending;
     try native.push(item);
     native.wake.call();

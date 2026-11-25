@@ -218,7 +218,10 @@ fn stored(
 }
 
 /// Read only explicit consent in the older HOME store. Its implicit migration never grants
-/// trust here, and a legacy record grants no shared network hosts.
+/// trust here, and a legacy record grants no shared network hosts. The store is another
+/// program's WAL database: a read-only connection still makes or changes its `-shm` file, so
+/// it opens immutable and writes nothing. A consent that is only in the `-wal` file is not
+/// seen; the tree then stays untrusted.
 pub fn reference_consent(
     arena: std.mem.Allocator,
     home: []const u8,
@@ -229,7 +232,7 @@ pub fn reference_consent(
     const path = try std.fs.path.joinZ(arena, &.{ dir, STORE_FILE });
     private.check_existing(path) catch return false;
     const sqlite = @import("../store/sqlite.zig");
-    var db = sqlite.Db.open(path, .read_only) catch return false;
+    var db = sqlite.Db.open_uri_read_only(try immutable_uri(arena, path)) catch return false;
     defer db.close();
     if ((db.user_version() catch return false) != 0) return false;
     var row = db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1 AND how = 'user'") catch
@@ -237,6 +240,21 @@ pub fn reference_consent(
     defer row.finalize();
     row.bind_text(1, root) catch return false;
     return row.step() catch false;
+}
+
+/// The SQLite URI filename that opens `path` immutable: `%`, `?` and `#` are escaped so that
+/// the path stays one path.
+fn immutable_uri(arena: std.mem.Allocator, path: []const u8) error{OutOfMemory}![:0]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "file:");
+    for (path) |byte| switch (byte) {
+        '%' => try out.appendSlice(arena, "%25"),
+        '?' => try out.appendSlice(arena, "%3f"),
+        '#' => try out.appendSlice(arena, "%23"),
+        else => try out.append(arena, byte),
+    };
+    try out.appendSlice(arena, "?immutable=1");
+    return out.toOwnedSliceSentinel(arena, 0);
 }
 
 /// `root` is one of the roots of `list` (an `ENV` value), at most `ENV_ROOTS_MAX` read.

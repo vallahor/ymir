@@ -54,6 +54,15 @@ pub const Call = struct {
     rewind: ?seam.RewindTools = null,
     /// The turn that answers nested asks. A streamed call may ask only after acceptance.
     approval: ?seam.ApprovalWait = null,
+    /// Shows a streamed call whose run still runs when its answer ends, before the join.
+    /// Null: the call shows with its batch.
+    show: ?Show = null,
+};
+
+/// Sends a call's start to the client. False: it did not show.
+pub const Show = struct {
+    context: *anyopaque,
+    show_fn: *const fn (context: *anyopaque, call: Call) bool,
 };
 
 pub const Result = struct {

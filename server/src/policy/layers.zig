@@ -936,7 +936,7 @@ const Builder = struct {
             for (try floor_paths(arena, roots)) |entry| {
                 if (entry.set == set) try builder.add_glob(entry.glob);
             }
-            if (set == .secrets) rule.env_files = true;
+            if (set == .secrets) rule.secret_names = true;
             return;
         }
         if (std.meta.stringToEnum(enum { @"**", @"*" }, pattern) != null) {

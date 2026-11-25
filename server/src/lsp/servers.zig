@@ -372,6 +372,7 @@ fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
         fd_module.close(pair[0]);
         return switch (err) {
             error.CapabilityMissing => .{ .sandbox = missing },
+            error.PathUnresolved => .{ .start = .{ .reason = .access_denied, .code = 0 } },
             error.OutOfMemory => .{ .start = .{ .reason = .system_resources, .code = 0 } },
         };
     };

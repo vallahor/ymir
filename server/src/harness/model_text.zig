@@ -57,7 +57,12 @@ pub fn key(w: *Writer, text: []const u8) Writer.Error!void {
 
 /// A rawtail value: one line, the outer blanks trimmed, line breaks as " / ".
 pub fn raw(w: *Writer, text: []const u8) Writer.Error!void {
-    var rest = std.mem.trim(u8, text, " \t\r\n");
+    try raw_untrimmed(w, std.mem.trim(u8, text, " \t\r\n"));
+}
+
+/// A rawtail value that keeps its outer blanks (a grep pattern), line breaks as " / ".
+fn raw_untrimmed(w: *Writer, text: []const u8) Writer.Error!void {
+    var rest = text;
     while (rest.len > 0) {
         const at = std.mem.findAny(u8, rest, "\r\n") orelse {
             try w.writeAll(rest);
@@ -132,7 +137,7 @@ pub fn grep(
         has_enclosing = has_enclosing or hit.enclosing.len > 0;
     }
     try w.print("summary: {d} {s} of ", .{ total, plural(total, "occurrence", "occurrences") });
-    try raw(w, pattern);
+    try raw_untrimmed(w, pattern);
     try w.print(" in {d} {s}\n", .{ files, plural(files, "file", "files") });
     if (shown < total) {
         try w.print("shown: {d} of {d} matches (limit={d} shows all)\n", .{ shown, total, total });
@@ -192,12 +197,19 @@ pub fn find(
     total: u64,
     library_name_bytes: usize,
 ) (Writer.Error || error{OutOfMemory})!void {
-    var folders: u64 = 0;
-    for (paths, 0..) |path, index| {
-        const folder = folder_of(path, library_name_bytes);
-        if (index == 0 or !std.mem.eql(u8, folder_of(paths[index - 1], library_name_bytes), folder))
-            folders += 1;
+    // A folder's group sits where its first file is; its later files join it.
+    var groups: std.array_hash_map.String(std.ArrayList([]const u8)) = .empty;
+    defer {
+        for (groups.values()) |*names| names.deinit(scratch);
+        groups.deinit(scratch);
     }
+    for (paths) |path| {
+        const folder = folder_of(path, library_name_bytes);
+        const entry = try groups.getOrPut(scratch, folder);
+        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        try entry.value_ptr.append(scratch, path[folder.len..]);
+    }
+    const folders: u64 = groups.count();
     try w.print(
         "summary: {d} {s} in {d} {s}\n",
         .{ total, plural(total, "file", "files"), folders, plural(folders, "folder", "folders") },
@@ -207,24 +219,12 @@ pub fn find(
             "shown: {d} of {d} files (limit={d} shows all)\n",
             .{ paths.len, total, total },
         );
-    var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(scratch);
-    var start: usize = 0;
-    while (start < paths.len) {
-        const folder = folder_of(paths[start], library_name_bytes);
-        names.clearRetainingCapacity();
-        var end = start;
-        while (end < paths.len) : (end += 1) {
-            if (!std.mem.eql(u8, folder_of(paths[end], library_name_bytes), folder)) break;
-            try names.append(scratch, paths[end][folder.len..]);
-        }
-        assert(end > start);
-        assert(names.items.len == end - start);
+    for (groups.keys(), groups.values()) |folder, names| {
+        assert(names.items.len > 0);
         var label: Writer.Allocating = .init(scratch);
         defer label.deinit();
         try key(&label.writer, if (folder.len == 0) "./" else folder);
         try inline_array(w, label.written(), names.items);
-        start = end;
     }
 }
 
@@ -545,14 +545,15 @@ test "harness model text: grep rows have no column" {
 }
 
 test "harness model text: find groups per folder, ls splits folders and files" {
-    const paths = [_][]const u8{ "a.zig", "b.zig", "src/c.zig", "src/x,y.zig" };
+    // A folder's files after another folder's join the group of its first file.
+    const paths = [_][]const u8{ "a.zig", "src/c.zig", "src/x,y.zig", "z.zig" };
     var found: Writer.Allocating = .init(testing.allocator);
     defer found.deinit();
     try find(&found.writer, testing.allocator, &paths, 5, 0);
     try testing.expectEqualStrings(
         \\summary: 5 files in 2 folders
         \\shown: 4 of 5 files (limit=5 shows all)
-        \\"./"[2]: a.zig,b.zig
+        \\"./"[2]: a.zig,z.zig
         \\"src/"[2]: c.zig,"x,y.zig"
         \\
     , found.written());
