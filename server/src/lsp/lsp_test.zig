@@ -196,6 +196,31 @@ fn expect_contains(text: []const u8, part: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "scout client: use admitted bytes when the file becomes a folder" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.tmp.dir.deleteFile(testing.io, "ws/a.fk");
+    try fixture.tmp.dir.createDir(testing.io, "ws/a.fk", .default_dir);
+    const doc: Client.ScoutDocument = .{ .path = try std.fs.path.join(arena, &.{ fixture.workspace, "a.fk" }), .root = fixture.workspace, .bytes = SOURCE };
+    const deadline = fixture.system.clock().monotonic_ns() + 5 * std.time.ns_per_s;
+    {
+        fixture.client.mutex.lockUncancelable(testing.io);
+        defer fixture.client.mutex.unlock(testing.io);
+        const busy = try fixture.client.scout_document(arena, &fixture.table, doc, .symbols, deadline);
+        try testing.expectEqual(.busy, busy.failed.status);
+        try testing.expectEqual(0, fixture.servers.count());
+    }
+    const answer = try fixture.client.scout_document(arena, &fixture.table, doc, .symbols, deadline);
+    try testing.expect(answer == .ready);
+    try expect_contains(try std.json.Stringify.valueAlloc(arena, answer.ready, .{}), "alpha");
+    const refs = try fixture.client.scout_document(arena, &fixture.table, doc, .{ .references = .{ .line = 0, .character = 3 } }, deadline);
+    try testing.expect(refs == .ready);
+    try testing.expectEqual(1, fixture.servers.count());
+}
+
 test "lsp client: initialize sends the table's init options; the root comes from the markers" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

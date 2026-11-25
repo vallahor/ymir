@@ -298,6 +298,110 @@ pub const Client = struct {
         client.* = undefined;
     }
 
+    pub const ScoutAction = union(enum) {
+        symbols,
+        definition: Position,
+        references: Position,
+    };
+    pub const ScoutReply = union(enum) {
+        ready: JsonValue,
+        failed: struct { status: enum { busy, timeout, startup, unavailable, @"error" }, detail: []const u8 },
+    };
+    pub const ScoutDocument = struct {
+        root: []const u8,
+        path: []const u8,
+        bytes: []const u8,
+    };
+
+    /// Ask only about this admitted snapshot. Never resolve a returned location or its text.
+    pub fn scout_document(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        doc: ScoutDocument,
+        action: ScoutAction,
+        deadline: u64,
+    ) Allocator.Error!ScoutReply {
+        const late: ScoutReply = .{ .failed = .{
+            .status = .timeout,
+            .detail = "navigation deadline reached",
+        } };
+        const clock = client.options.clock;
+        if (clock.monotonic_ns() >= deadline) return late;
+        if (!client.mutex.tryLock()) return .{ .failed = .{
+            .status = .busy,
+            .detail = "language server is in use; bounded scout did not wait",
+        } };
+        defer client.mutex.unlock(client.options.io);
+        if (doc.bytes.len > 256 * 1024 or !std.fs.path.isAbsolute(doc.path)) return .{ .failed = .{
+            .status = .@"error",
+            .detail = "file is not bounded regular source",
+        } };
+        var picked: ?Probe = null;
+        var installed: u32 = 0;
+        var absent: Absence = .{};
+        const preferred = client.preferences.get(std.fs.path.extension(doc.path)) orelse "";
+        for (try config_module.candidates(arena, table, doc.path)) |candidate| {
+            const config = candidate.config;
+            if (clock.monotonic_ns() >= deadline) return late;
+            if (skipped_folder(client.options.workspace, doc.path, config.skip)) |folder| {
+                try absent.skipped.append(arena, .{ .server = config.server, .detail = folder });
+                continue;
+            }
+            const program = try client.find_program(arena, config) orelse {
+                try absent.missing.append(arena, .{ .server = config.server, .detail = config.command[0] });
+                continue;
+            };
+            installed += 1;
+            if (picked == null or std.mem.eql(u8, preferred, config.server))
+                picked = .{ .config = config, .program = program, .root = doc.root };
+        }
+        const p = picked orelse {
+            const why = try client.no_installed_text(arena, doc.path, absent);
+            return .{ .failed = .{ .status = .unavailable, .detail = if (why.len != 0) why else "no configured language server for this file" } };
+        };
+        if (installed > 1 and !std.mem.eql(u8, preferred, p.config.server))
+            return .{ .failed = .{ .status = .unavailable, .detail = SCOUT_AMBIGUOUS } };
+        var notes: StartupNotes = .{};
+        const index = try client.session_of(arena, p.config, p.program, doc.root, deadline, &notes) orelse {
+            if (clock.monotonic_ns() >= deadline) return late;
+            return .{ .failed = .{ .status = .startup, .detail = notes.reason } };
+        };
+        const uri = try uri_of(arena, doc.path);
+        const method = switch (action) {
+            .symbols => METHODS.get(.symbols),
+            .definition => METHODS.get(.definition),
+            .references => METHODS.get(.references),
+        };
+        const params = switch (action) {
+            .symbols => try std.json.Stringify.valueAlloc(arena, .{ .textDocument = .{ .uri = uri } }, .{}),
+            .definition => |pos| try std.json.Stringify.valueAlloc(arena, .{ .textDocument = .{ .uri = uri }, .position = pos }, .{}),
+            .references => |pos| try std.json.Stringify.valueAlloc(arena, .{
+                .textDocument = .{ .uri = uri },
+                .position = pos,
+                .context = .{ .includeDeclaration = false },
+            }, .{}),
+        };
+        const reply = rpc: {
+            _ = client.sync(arena, index, p.config.language, uri, doc.bytes, deadline) catch |err|
+                break :rpc @as((Allocator.Error || Broken)!Reply, err);
+            break :rpc client.call_reply(arena, index, method, params, deadline, client.options.request_ns);
+        };
+        const response = reply catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |why| {
+                const line = try client.broken(arena, index, why, method, client.options.request_ns);
+                if (clock.monotonic_ns() >= deadline) return late;
+                return .{ .failed = .{ .status = .@"error", .detail = line } };
+            },
+        };
+        if (clock.monotonic_ns() >= deadline) return late;
+        return switch (response) {
+            .result => |v| .{ .ready = v },
+            .rejected => |why| .{ .failed = .{ .status = .@"error", .detail = why } },
+        };
+    }
+
     /// One `lsp{}` call. Texts live in `arena`.
     pub fn ask(
         client: *Client,
