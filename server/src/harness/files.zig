@@ -969,9 +969,13 @@ pub fn read(
     if (total == 0) return .{ .text = try arena.print("({s} is empty)", .{shown_path}) };
     const offset_arg = args.int("offset") orelse 1;
     const offset: u32 = if (offset_arg < 1) 1 else @intCast(@min(offset_arg, @as(i64, LINES_MAX)));
-    const limit = count_arg(args, "limit", READ_LINES_MAX, READ_LINES_MAX);
+    // The limit has no clamp: below 1 a page shows no line, above the default it shows more
+    // lines, up to READ_TEXT_MAX bytes.
+    const limit_arg = args.int("limit") orelse READ_LINES_MAX;
+    const asked: u32 = if (limit_arg < 1) 0 else @intCast(@min(limit_arg, @as(i64, LINES_MAX)));
     // Past the end: the last page, said once (a retry with a smaller offset costs a round trip).
     const clamped = offset > total;
+    const limit: u32 = if (clamped) @max(asked, 1) else asked;
     const first: u32 = if (clamped) (total -| limit) + 1 else offset;
 
     var shown: std.ArrayList([]const u8) = .empty;
@@ -7064,4 +7068,47 @@ test "read: the binary check reads the first 8000 bytes of a file" {
     const binary = try fixture.call(read, "{\"path\":\"r/n7999\",\"offset\":1,\"limit\":1}", false);
     try testing.expect(binary.failed);
     try testing.expectEqualStrings("r/n7999 is a binary file (8004 bytes)", binary.text);
+}
+
+test "read: a limit below 1 shows no line, a limit over the default shows more" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // The fixtures of the reference's bounded read table with one line or more, and their line counts.
+    const Case = struct { data: []const u8, total: u32 };
+    const cases = [_]Case{
+        .{ .data = "\n", .total = 1 },
+        .{ .data = "\r", .total = 1 },
+        .{ .data = "\r\n", .total = 1 },
+        .{ .data = "a\r\nb\n\nend\r", .total = 4 },
+        .{ .data = "a\n", .total = 1 },
+        .{ .data = "a", .total = 1 },
+    };
+    const pages = [_][]const u8{
+        "\"offset\":-1,\"limit\":-1", "\"offset\":-1,\"limit\":0", "\"offset\":1,\"limit\":-1",
+        "\"offset\":1,\"limit\":0",   "\"offset\":1,\"limit\":0.5", "\"offset\":1,\"limit\":-0.5",
+    };
+    const arena = fixture.arena_state.allocator();
+    for (cases) |case| {
+        try fixture.put("a", case.data);
+        for (pages) |page| {
+            const args = try arena.print("{{\"path\":\"a\",{s}}}", .{page});
+            const got = try fixture.call(read, args, false);
+            try testing.expect(!got.failed);
+            const want = try arena.print("path: a\nlines: none of {d}\n", .{case.total});
+            try testing.expectEqualStrings(want, got.text);
+        }
+    }
+    try fixture.put("a", "a\r\nb\n\nend\r");
+    const second = try fixture.call(read, "{\"path\":\"a\",\"offset\":2.5,\"limit\":-3}", false);
+    try testing.expectEqualStrings("path: a\nlines: none of 4\n", second.text);
+    // Past the end a limit below 1 still gives the last line.
+    const past = try fixture.call(read, "{\"path\":\"a\",\"offset\":50000,\"limit\":0}", false);
+    try testing.expectEqualStrings("[offset 50000 clamped: the file has 4 lines; its last lines " ++
+        "follow]\npath: a\nlines: 4-4 of 4\ntext[1\t]{line\ttext:raw}:\n  4\tend\n", past.text);
+    var many: [80000]u8 = undefined;
+    for (0..40000) |i| @memcpy(many[i * 2 ..][0..2], "x\n");
+    try fixture.put("a", &many);
+    const long = try fixture.call(read, "{\"path\":\"a\",\"offset\":1,\"limit\":5000}", false);
+    try testing.expect(std.mem.startsWith(u8, long.text, "path: a\nlines: 1-5000 of 40000\n"));
 }
