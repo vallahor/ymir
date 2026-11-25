@@ -6387,10 +6387,11 @@ test "runner: files/undo puts the last turn back, writes the note and replies wi
         "\"left\":[],\"text\":\"Files restored (1): a.txt\",\"seq\":{d}}}", .{seq_before + 1});
     defer testing.allocator.free(result);
     try testing.expectEqual(@as(usize, 1), count(reply, result));
-    // The note: a completed notice item that other clients see.
+    // The note: a completed notice item that other clients see, code notify, no author.
     try testing.expectEqual(@as(usize, 1), count(reply, "\"type\":\"item.completed\""));
     try testing.expectEqual(@as(usize, 1), count(reply, "\"data\":" ++
-        "{\"level\":\"info\",\"text\":\"Files restored (1): a.txt\",\"code\":\"file_undo\"}"));
+        "{\"level\":\"info\",\"text\":\"Files restored (1): a.txt\",\"code\":\"notify\"}"));
+    try testing.expectEqual(@as(usize, 0), count(reply, "\"author\":"));
 }
 
 test "runner: files/history lists the undo first, then the turn, with id, at and each change" {
@@ -6600,7 +6601,8 @@ test "runner: a /ymir-undo turn/start text is a files/undo with item \"\" and no
         "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
     ));
     try testing.expectEqual(@as(usize, 0), count(undone, "\"type\":\"turn.started\""));
-    try testing.expectEqual(@as(usize, 1), count(undone, "\"code\":\"file_undo\""));
+    try testing.expectEqual(@as(usize, 1), count(undone, "\"code\":\"notify\""));
+    try testing.expectEqual(@as(usize, 0), count(undone, "\"author\":"));
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
     // The words: redo with a path is refused; force and redo together redo.
