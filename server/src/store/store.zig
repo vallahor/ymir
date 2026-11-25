@@ -90,6 +90,12 @@ test "store: each schema creates on an empty folder at its version" {
         defer db.close();
         try testing.expectEqual(s.version, try db.user_version());
         try expect_schema_rows(db, s.objects);
+        if (kind == .ymir) {
+            var count = try db.prepare("SELECT count(*) FROM kv");
+            defer count.finalize();
+            try testing.expect(try count.step());
+            try testing.expectEqual(0, count.column_int(0));
+        }
 
         var journal = try db.prepare("PRAGMA journal_mode");
         defer journal.finalize();

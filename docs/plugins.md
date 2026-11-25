@@ -48,7 +48,8 @@ header cannot differ.
 - **Strings.** A `ymir_plugin_string` is a UTF-8 byte span (`data`, `len`), with no NUL needed. It is borrowed: it is
   valid only until the call that gets it returns. Copy what you keep.
 - **Emit.** `invoke` calls `emit` exactly once before it returns, also on an error (`is_error` 1). Zero or two emits
-  fail the call. The server copies the bytes at once; your storage stays yours. The output is at most 1 MiB.
+  fail the call. The server copies the bytes at once; your storage stays yours. The output is at most 1 MiB; the
+  output of `provider.<id>.request` and `provider.<id>.response` on a built wire is at most 65 MiB (see Provider).
 - **Errors.** A failure is an emit with `is_error` 1, or a nonzero return. No exception, panic or unwind may cross
   the boundary.
 - **Threads.** The server calls one instance at a time: never two calls at once, never from inside `emit`. No thread
@@ -74,7 +75,8 @@ The chunk gets the pure libraries of the evaluator (`string`, `table`, `math`, `
 `io`, `os`, `require` and `package` are not there. A chunk that names one of them is refused at load, before any of
 its code runs, with the call and its line: `plugin.lua:3: io.open is not available to a plugin: files go through
 ymir.call with the read, write and edit tools` (`server/src/plugin/lua_plugin.zig:removed_call`). A call has a memory
-limit of 64 MiB and at most 256 harness calls.
+limit of 64 MiB and at most 256 harness calls. A provider hook call on a built wire adds 130 MiB to the memory limit,
+and its `ymir.json` texts and the strings in them are at most 65 MiB, not 1 MiB.
 
 ## Life cycle
 
@@ -143,8 +145,11 @@ The input of `provider.<id>.request` depends on the wire (`server/src/plugin/cus
 `openai`, `responses` or `anthropic` it is the request the server built:
 `{"url","headers":[{"name","value"}],"body","model","credential"}`. On `custom` it is the normalized request of step 1
 below. Both return `{"url","headers":[{"name","value"}],"body"}`. The url starts with `http://` or `https://`; a header
-name is not empty and has no CR, LF or `:`; a header value has no CR or LF. Input and output are each at most 1 MiB.
-Each failure fails the request.
+name is not empty and has no CR, LF or `:`; a header value has no CR or LF. On `custom` the input and output are
+each at most 1 MiB. On a built wire the body the server built and the body you return are each at most 32 MiB (the
+request size limit of the Anthropic Messages API), and the input and output are each at most 65 MiB: the body escaped
+as a JSON string, with the other fields. A body over 32 MiB fails the request with "the request body is over 32 MiB".
+The input and output of `provider.<id>.response` are each at most 65 MiB too. Each failure fails the request.
 
 The call sequence of one request on the custom wire (`server/src/plugin/custom_wire.zig`):
 

@@ -1710,7 +1710,7 @@ test "settings merge: removed workers_budget" {
         .{ .members = &.{.{ .key = "workers_budget", .value = "{\"rounds\":4}" }} },
     );
     try testing.expect((try merge(gpa, &stack, "workers_budget")).value == null);
-    for ([_]Layer{ .global, .project, .session }) |layer| {
+    for (std.enums.values(Layer)) |layer| {
         try testing.expectEqual(
             WriteCheck.removed,
             try write_check(gpa, layer, "workers_budget", "{}"),

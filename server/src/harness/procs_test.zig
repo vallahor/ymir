@@ -126,6 +126,27 @@ test "harness procs: output, exit code and the warm shell" {
     try testing.expectEqualStrings("", second.output);
 }
 
+test "harness procs: cancel a sandboxed start while its ps setup is pending" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    // Hold publication from the external setup until after the interrupted command ends.
+    var pair: [2]i32 = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer @import("../loop/fd.zig").close(pair[0]);
+    const sb: guard.Guard = .{ .available = true, .kind = .seatbelt, .ps_signal = pair[0] };
+    try fixture.start(sb, &.{Profile{ .write_roots = &.{fixture.root} }}, null);
+    defer fixture.deinit();
+    defer @import("../loop/fd.zig").close(pair[1]);
+    const id = try fixture.procs.submit(.{ .command = "echo dispatched > marker" });
+    fixture.procs.cancel(id, .interrupt);
+    try testing.expect(fixture.procs.wait(id, &fixture.no_stop, std.time.ns_per_s, false));
+    const ended = try fixture.procs.take(id, fixture.arena_state.allocator());
+    try testing.expectEqual(Procs.Stop.interrupt, ended.stop);
+    const marker = fixture.tmp.dir.access(testing.io, "root/marker", .{});
+    try testing.expectError(error.FileNotFound, marker);
+}
+
 const FakeSwitch = struct {
     on: bool,
 

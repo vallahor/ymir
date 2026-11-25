@@ -338,6 +338,7 @@ test {
     _ = @import("agent/read_image.zig");
     _ = @import("agent/agent_test.zig");
     _ = @import("runner/runner_test.zig");
+    _ = @import("runner/reload_slot.zig");
     _ = @import("runner/symbols.zig");
     _ = @import("runner/codemode_text_golden_test.zig");
     _ = @import("runner/claude.zig");

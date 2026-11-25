@@ -291,6 +291,7 @@ const FakeRequest = struct {
         arena: Allocator,
         _: []const u8,
         input: []const u8,
+        _: Plugin.Payload,
     ) Allocator.Error!Plugin.Outcome {
         const fake: *FakeRequest = @ptrCast(@alignCast(context));
         fake.input = try arena.dupe(u8, input);
