@@ -2636,6 +2636,7 @@ const Disk = struct {
         .{ .name = "write", .description = "", .schema_json = "{}", .effect = .write },
         .{ .name = "edit", .description = "", .schema_json = "{}", .effect = .write },
         .{ .name = "bash", .description = "", .schema_json = "{}", .effect = .process },
+        .{ .name = "proc_stack", .description = "", .schema_json = "{}", .effect = .process },
     };
 
     fn deinit(disk: *Disk) void {
@@ -2712,6 +2713,8 @@ const Disk = struct {
                 const path, const content = std.mem.cutScalar(u8, command["put ".len..], ' ').?;
                 try disk.put(path, content);
             } else return "exit 1";
+        } else if (std.mem.eql(u8, name, "proc_stack")) {
+            return "stacks: pid 3 is not a running process this agent started";
         }
         return "";
     }
@@ -2911,6 +2914,25 @@ test "codemode trace: a helper's failed call is a failure of its row; the script
     const result = try disk.go(arena_state.allocator(), source, true);
     try expect_has(result.text, "not found in 1 s (the process still runs)\nexit 1");
     try expect_has(result.text, "  1,wait_for,failed,-\n  2,bash,expected fail,-\n");
+}
+
+test "codemode trace: a helper's own call without file or process effect gets no row" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var disk: Disk = .{ .gpa = testing.allocator };
+    defer disk.deinit();
+    const source =
+        \\pcall(stacks, 3)
+        \\tools.bash({command="x"}, {structured=true, expect="any"})
+        \\tools.proc_stack({pid=3}, {expect="any"})
+        \\return "end"
+    ;
+    const result = try disk.go(arena_state.allocator(), source, true);
+    try expect_has(
+        result.text,
+        "trace[2]{line,call,outcome,effect:raw}:\n  2,bash,expected fail,-\n" ++
+            "  3,proc_stack,expected fail,-\n",
+    );
 }
 
 test "codemode revert: e:revert() restores the file one edit changed; a second call reverts nothing" {
