@@ -10,6 +10,8 @@ const NOT_RAN_LINES_MAX = 10;
 const ENCLOSING_MAX = 10;
 const SOURCE_BYTES_MAX = 1024 * 1024;
 const SKIPPED_MAX = 8;
+/// The most signature bytes in a diagnostic's `[in ...]` context.
+const SIGNATURE_BRIEF_MAX = 80;
 const SPACE = &std.ascii.whitespace;
 const Severity = enum { @"error", warning, note, issue };
 
@@ -115,7 +117,18 @@ fn write_line(arena: Allocator, writer: *std.ArrayList(u8), state: *State, job: 
     if (diagnostic.severity == .@"error") {
         if (state.shown <= ENCLOSING_MAX) {
             if (try enclosing(arena, state, job, file, diagnostic.line)) |definition| {
-                try writer.print(arena, " [in {t} {s}]", .{ definition.kind, definition.name });
+                const brief = signature_brief(definition);
+                if (brief.len > 0) {
+                    try writer.print(arena, " [in {t} {s}: {s}", .{
+                        definition.kind,
+                        definition.name,
+                        brief,
+                    });
+                    if (brief.len < definition.signature.len) try writer.appendSlice(arena, "…");
+                    try writer.appendSlice(arena, "]");
+                } else {
+                    try writer.print(arena, " [in {t} {s}]", .{ definition.kind, definition.name });
+                }
             }
         }
         if (state.missing.len == 0) {
@@ -140,13 +153,27 @@ fn enclosing(arena: Allocator, state: *State, job: Unit, file: []const u8, line:
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    const parsed = if (job.finder) |finder| try finder.defs(arena, file, data) else null;
+    const parsed = if (job.finder) |finder|
+        try finder.defs_with_metadata(arena, file, data)
+    else
+        null;
     const definitions = parsed orelse if (line_finder.syntax_of(file)) |syntax|
         try line_finder.defs(arena, syntax, data)
     else
         &.{};
     try state.definitions.put(arena, file, definitions);
     return Finder.enclosing(definitions, line);
+}
+
+/// The signature of a context line, cut to `SIGNATURE_BRIEF_MAX` bytes at a UTF-8 boundary with
+/// the trailing space removed; "" when it says no more than the name. A cut text gets "…".
+fn signature_brief(definition: Finder.Def) []const u8 {
+    const text = definition.signature;
+    if (std.mem.eql(u8, text, definition.name)) return "";
+    if (text.len <= SIGNATURE_BRIEF_MAX) return text;
+    var end: usize = SIGNATURE_BRIEF_MAX;
+    while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
+    return std.mem.trimEnd(u8, text[0..end], SPACE);
 }
 
 pub fn read_refusal(arena: Allocator, gate: Gate, path: []const u8) Allocator.Error!?[]const u8 {
@@ -311,6 +338,48 @@ fn exit_cause(arena: Allocator, code: i32, text: []const u8) Allocator.Error!?[]
         return try arena.print("killed by signal {s} (exit {d})", .{ name, code });
     }
     return null;
+}
+
+test "an error line names its definition with a signature brief" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = "int long_one(int a, int b, int c, int d, int e, int f, int g, int h, " ++
+        "int i, int j, int k, int l, int z)";
+    var state: State = .{};
+    try state.definitions.put(arena, "/w/a.c", &.{
+        .{
+            .name = "main",
+            .kind = .function,
+            .first = 1,
+            .last = 1,
+            .signature = "int main(void)",
+        },
+        .{ .name = "bare", .kind = .function, .first = 2, .last = 2, .signature = "bare" },
+        .{ .name = "long_one", .kind = .function, .first = 3, .last = 3, .signature = long },
+    });
+    var writer: std.ArrayList(u8) = .empty;
+    try unit(arena, &writer, &state, .{
+        .label = "c .",
+        .id = "c",
+        .cwd = "/w",
+        .root = "/w",
+        .argv = &.{"cc"},
+        .text = "a.c:1:26: error: one\na.c:2:1: error: two\na.c:3:1: error: three\n",
+        .code = 1,
+        .seconds = 0.5,
+        .single = false,
+        .io = std.testing.io,
+        .finder = null,
+        .gate = .{},
+    });
+    try std.testing.expectEqualStrings(
+        "c .: 3 errors, 0 warnings, 0 other (exit 1, 0.5 s)\n" ++
+            "a.c:1:26: [in function main: int main(void)] error: one\n" ++
+            "a.c:2:1: [in function bare] error: two\n" ++
+            "a.c:3:1: [in function long_one: " ++ long[0..79] ++ "…] error: three\n",
+        writer.items,
+    );
 }
 
 fn contains_any(text: []const u8, words: []const []const u8) bool {

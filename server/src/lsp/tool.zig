@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const catalog_module = @import("../codemode/catalog.zig");
 const languages = @import("../settings/languages.zig");
 const client_module = @import("client.zig");
+const config_module = @import("config.zig");
 const query = @import("../scout/query.zig");
 
 const Catalog = catalog_module.Catalog;
@@ -83,6 +84,28 @@ pub const LspTool = struct {
                 try arena.print("lsp: the arguments do not fit ({t}); {s}", .{ err, USAGE }),
             ),
         };
+        var result = try tool.respond(arena, args, structured);
+        // The first answer of a session names the servers (one line), so a later server= is a
+        // known name.
+        if (!tool.client.introduced.swap(true, .acq_rel)) {
+            const options = tool.client.options;
+            const line = try config_module.servers_line(
+                arena,
+                options.io,
+                options.path_env,
+                tool.table,
+            );
+            result.text = try arena.print("{s}\n({s})", .{ result.text, line });
+        }
+        return result;
+    }
+
+    fn respond(
+        tool: *LspTool,
+        arena: Allocator,
+        args: Args,
+        structured: bool,
+    ) Allocator.Error!Result {
         const kind = std.meta.stringToEnum(Kind, args.action) orelse {
             return failure(
                 try arena.print(
