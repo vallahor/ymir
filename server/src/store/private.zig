@@ -97,6 +97,31 @@ pub fn own_closed_folder(path: [*:0]const u8) bool {
         meta.mode & 0o077 == 0;
 }
 
+/// The most folders `safe_folders` walks up.
+const FOLDER_LEVELS_MAX = 256;
+
+/// The one folder policy of a consent store, on each read and each save: every folder from
+/// `folder` (absolute) up to the file-system root is a folder, not a link, and not writable by
+/// group or others; `folder` is the user's, and each folder above it is the user's or root's.
+/// The check names paths and does not pin them: a folder that the same user renames after the
+/// check is not detected. POSIX only.
+pub fn safe_folders(folder: []const u8) bool {
+    if (IS_WINDOWS) return false;
+    if (!std.fs.path.isAbsolutePosix(folder)) return false;
+    const uid = std.c.getuid();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var current = folder;
+    for (0..FOLDER_LEVELS_MAX) |level| {
+        const path_z = std.mem.printSentinel(&buffer, "{s}", .{current}, 0) catch return false;
+        const meta = meta_of(path_z) orelse return false;
+        if (meta.mode & std.c.S.IFMT != std.c.S.IFDIR) return false;
+        if (meta.mode & 0o022 != 0) return false;
+        if (meta.uid != uid and (level == 0 or meta.uid != 0)) return false;
+        current = std.fs.path.dirnamePosix(current) orelse return true;
+    }
+    return false;
+}
+
 /// Consent folders may be readable but not writable by other users.
 pub fn safe_folder(path: [:0]const u8) bool {
     if (IS_WINDOWS) return false;

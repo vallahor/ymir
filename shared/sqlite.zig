@@ -182,7 +182,13 @@ pub fn sleep_ms(ms: u31) void {
     _ = c.sqlite3_sleep(ms);
 }
 
-pub const OpenMode = enum { read_only, read_write, read_write_create };
+pub const OpenMode = enum {
+    read_only,
+    read_write,
+    read_write_create,
+    /// As `read_write_create`, and a link at the file's own name is refused.
+    read_write_create_no_follow,
+};
 
 /// The longest statement text `prepare` accepts; SQLite takes the length as a C int.
 pub const SQL_BYTES_MAX: u32 = std.math.maxInt(i32);
@@ -239,6 +245,7 @@ pub const Db = struct {
             .read_only => c.OPEN_READONLY,
             .read_write => c.OPEN_READWRITE,
             .read_write_create => c.OPEN_READWRITE | c.OPEN_CREATE,
+            .read_write_create_no_follow => c.OPEN_READWRITE | c.OPEN_CREATE | c.OPEN_NOFOLLOW,
         };
         return open_flags(path, flags);
     }

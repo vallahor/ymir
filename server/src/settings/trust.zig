@@ -156,7 +156,13 @@ pub fn trust(
     folder: []const u8,
     now_ns: i64,
 ) TrustError!Answer {
-    return trust_root(arena, io, store_path, try tree_root(arena, io, folder), now_ns);
+    const root = try tree_root(arena, io, folder);
+    const state = std.fs.path.dirname(store_path) orelse return error.Unsafe;
+    prepare_save(arena, io, state, store_path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Unsafe,
+    };
+    return trust_root(arena, io, store_path, root, now_ns);
 }
 
 fn trust_root(
@@ -167,8 +173,6 @@ fn trust_root(
     now_ns: i64,
 ) TrustError!Answer {
     const hosts = try shared_hosts(arena, io, root);
-    if (std.fs.path.dirname(store_path)) |state|
-        std.Io.Dir.cwd().createDirPath(io, state) catch return error.Unsafe;
     const path_z = try arena.dupeSentinel(u8, store_path, 0);
     var refusal: store.Refusal = .{};
     var db = try private.open_consent(.trust, path_z, &refusal);
@@ -283,6 +287,8 @@ fn stored(
 ) (private.OpenError || error{OutOfMemory})!Answer {
     assert(root.len > 0);
     const path_z = try arena.dupeSentinel(u8, store_path, 0);
+    if (!private.safe_folders(std.fs.path.dirname(store_path) orelse return error.Unsafe))
+        return error.Unsafe;
     try private.check_existing(path_z);
     if (!private.safe_consent_file(path_z)) return error.Unsafe;
     if (!checkpointed(io, path_z)) return error.Busy;
@@ -463,9 +469,18 @@ fn save(
 
 const SaveError = error{ UnsafeHome, LinkedFolder, UnsafeFolder, CreateFolder, CreateFile, SetPermissions };
 
-fn prepare_save(arena: std.mem.Allocator, io: std.Io, state: []const u8, path: []const u8) (SaveError || error{ Unsafe, OutOfMemory })!void {
-    if (IS_WINDOWS) return error.Unsafe;
+/// The folder policy of every save (`--trust-save` and `/ymir-trust`): the state folder is made
+/// without a link, `private.safe_folders` holds for it, and the store and its side files are
+/// the user's files, not links. A new store is made with mode 0600; an existing one is not
+/// repaired. Windows has only the owner and DACL checks of `private.open_consent`.
+fn prepare_save(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    state: []const u8,
+    path: []const u8,
+) (SaveError || error{ Unsafe, OutOfMemory })!void {
     const cwd = std.Io.Dir.cwd();
+    if (IS_WINDOWS) return cwd.createDirPath(io, state) catch error.CreateFolder;
     // Do not create even an intermediate directory through a symlink. Resolve the
     // first existing ancestor before createDirPathOpen can change anything.
     var ancestor = state;
@@ -493,7 +508,7 @@ fn prepare_save(arena: std.mem.Allocator, io: std.Io, state: []const u8, path: [
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const n = dir.realPath(io, &buffer) catch return error.UnsafeFolder;
     if (!std.mem.eql(u8, buffer[0..n], state)) return error.LinkedFolder;
-    if (!private.safe_folder(try arena.dupeSentinel(u8, state, 0))) return error.UnsafeFolder;
+    if (!private.safe_folders(state)) return error.UnsafeFolder;
     for ([_][]const u8{ "", "-wal", "-shm", "-journal" }) |suffix| {
         const file = try std.mem.concatWithSentinel(arena, u8, &.{ path, suffix }, 0);
         _ = cwd.statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -503,14 +518,21 @@ fn prepare_save(arena: std.mem.Allocator, io: std.Io, state: []const u8, path: [
         if (!private.safe_consent_file(file)) return error.Unsafe;
     }
     const path_z = try arena.dupeSentinel(u8, path, 0);
-    const fd = std.c.open(path_z, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
-    const owned = if (fd >= 0) fd else existing: {
-        if (std.c.errno(fd) != .EXIST) return error.CreateFile;
-        break :existing std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+    const flags: std.c.O = .{
+        .ACCMODE = .RDWR,
+        .CREAT = true,
+        .EXCL = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
     };
-    if (owned < 0) return error.SetPermissions;
-    defer _ = std.c.close(owned);
-    if (std.c.fchmod(owned, 0o600) != 0) return error.SetPermissions;
+    const fd = std.c.open(path_z, flags, @as(std.c.mode_t, 0o600));
+    if (fd < 0) {
+        // An existing store keeps its mode: `private.open_consent` refuses one open to others.
+        if (std.c.errno(fd) == .EXIST) return;
+        return error.CreateFile;
+    }
+    defer _ = std.c.close(fd);
+    if (std.c.fchmod(fd, 0o600) != 0) return error.SetPermissions;
 }
 
 const testing = std.testing;
@@ -787,6 +809,69 @@ test "workspace trust: no known-before rule: a project.db older than the store t
     try testing.expect(
         !(try check(arena, testing.io, store_path, try fixture.path(arena, "repo"), .{})).trusted,
     );
+}
+
+/// The names, sizes, change times and bytes of the files in `folder`, in name order.
+fn folder_snapshot(arena: std.mem.Allocator, folder: []const u8) ![]const u8 {
+    const io = testing.io;
+    var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less);
+    var out: std.ArrayList(u8) = .empty;
+    for (names.items) |name| {
+        const stat = try dir.statFile(io, name, .{ .follow_symlinks = false });
+        const data = try dir.readFileAlloc(io, name, arena, .limited(1024 * 1024));
+        try out.appendSlice(arena, try arena.print("{s} {d} {d} ", .{
+            name, stat.size, stat.mtime.nanoseconds,
+        }));
+        try out.appendSlice(arena, data);
+        try out.append(arena, '\n');
+    }
+    return out.items;
+}
+
+test "workspace trust: a read, a save and /ymir-trust refuse a store under a folder open to others" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const state = try fixture.path(arena, "state");
+    const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const repo = try fixture.path(arena, "repo");
+    const other = try fixture.path(arena, "other");
+    _ = try trust(arena, io, store_path, repo, 1);
+    try testing.expect((try check(arena, io, store_path, repo, .{})).trusted);
+    // The folder above the state folder, as HOME above HOME/.ymir, is open to its group; the
+    // state folder and the store themselves stay private.
+    const base_z = try arena.dupeSentinel(u8, fixture.base, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.chmod(base_z, 0o775));
+    defer _ = std.c.chmod(base_z, 0o755);
+    const before = try folder_snapshot(arena, state);
+    const answer = try check(arena, io, store_path, repo, .{});
+    try testing.expect(!answer.trusted);
+    try testing.expectEqual(Failure.store_unsafe, answer.failure.?);
+    // The writer of /ymir-trust refuses.
+    try testing.expectError(error.Unsafe, trust(arena, io, store_path, other, 2));
+    // The CLI save refuses with its message.
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", state);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const code = try run_in(arena, io, &env, .save, &.{other}, .{ .state = state }, 3, &err.writer);
+    try testing.expectEqual(@as(u8, 1), code);
+    try testing.expectEqualStrings("ymir-server --trust-save: Workspace trust user directory " ++
+        "ownership or permissions are unsafe\n", err.written());
+    try testing.expectEqualStrings(before, try folder_snapshot(arena, state));
 }
 
 test "workspace trust: an unsafe store is untrusted, fails closed and is not written" {
