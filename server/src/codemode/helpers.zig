@@ -2513,6 +2513,55 @@ fn int_field(ev: *Eval, t: TableId, key: []const u8) i64 {
     return if (v.kind == .int) v.u.i else 0;
 }
 
+/// The first grep of where and refs as the reference sends it: a plain literal grep of the path
+/// ("." when it is nil or false) with no expansion; its text lists the hit lines.
+fn literal_grep(
+    c: Call,
+    pattern: Value,
+    path: Value,
+    glob: Value,
+    limit: i64,
+) LuaFailure![]const u8 {
+    const ev = c.ev;
+    const grep_args = try new_table(ev);
+    try put(ev, grep_args, "pattern", pattern);
+    if (value.truthy(path)) try put(ev, grep_args, "path", path) else try put_text(
+        ev,
+        grep_args,
+        "path",
+        ".",
+    );
+    try put(ev, grep_args, "glob", glob);
+    try put(ev, grep_args, "literal", value.TRUE);
+    try put(ev, grep_args, "limit", value.int_value(limit));
+    try put_text(ev, grep_args, "expand", "none");
+    return tostring(ev, try c.call_tool("grep", value.table_value(grep_args), false));
+}
+
+/// True when a plain grep text has a hit line: "path:N:..." or, for one file, "N:...".
+fn has_hit_line(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        for (line, 0..) |ch, colon| {
+            if (ch != ':') continue;
+            const digits = digit_count(line[colon + 1 ..]);
+            const end = colon + 1 + digits;
+            if (digits > 0 and end < line.len and line[end] == ':') return true;
+        }
+        const digits = digit_count(line);
+        if (digits > 0 and digits < line.len and line[digits] == ':') return true;
+    }
+    return false;
+}
+
+/// The count of the decimal digits at the start of `text`.
+fn digit_count(text: []const u8) usize {
+    for (text, 0..) |ch, index| {
+        if (!std.ascii.isDigit(ch)) return index;
+    }
+    return text.len;
+}
+
 /// The hits of a grep answer, in its order.
 fn code_hits(ev: *Eval, found: Value) LuaFailure![]const CodeHit {
     const items = try get_field(ev, found, "items");
@@ -2650,8 +2699,15 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
     try pattern.appendSlice(ev.arena, "\\b");
     const pattern_value = try value.str_copy(&ev.o, ev.arena, pattern.items);
     const path = get(ev, t, "path");
-    const plain = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, false);
-    const hits = try code_hits(ev, plain);
+    // The word grep runs only when the literal grep of the name has a hit line.
+    const listed = try literal_grep(c, name_value, path, NIL, REFS_GREP_LIMIT);
+    var hits: []const CodeHit = &.{};
+    var partial = false;
+    if (has_hit_line(listed)) {
+        const plain = try code_grep(c, pattern_value, false, path, NIL, REFS_GREP_LIMIT, false);
+        hits = try code_hits(ev, plain);
+        partial = value.truthy(try get_field(ev, plain, "truncated"));
+    }
     var defs: std.StringHashMapUnmanaged(HitDef) = .empty;
     var unparsed: []const []const u8 = &.{};
     if (hits.len > 0) {
@@ -2659,7 +2715,6 @@ fn lua_refs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value 
         defs = try hit_defs(ev, expanded);
         unparsed = try strings_of(ev, try get_field(ev, expanded, "unparsed"));
     }
-    var partial = value.truthy(try get_field(ev, plain, "truncated"));
     // No hit file parses: the word grep answers alone, and every row is a use.
     const grep_only = for (hits) |hit| {
         if (!contains_text(unparsed, hit.path)) break false;
@@ -2875,6 +2930,14 @@ fn lua_where(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     ) else WHERE_DEFS_DEFAULT;
     const path = get(ev, t, "path");
     const glob = get(ev, t, "glob");
+    const listed = try literal_grep(c, needle, path, glob, WHERE_GREP_LIMIT);
+    if (!has_hit_line(listed)) {
+        const out = try new_table(ev);
+        try put_text(ev, out, "text", listed);
+        try put(ev, out, "items", value.table_value(try new_list(ev)));
+        try put(ev, out, "outside", value.table_value(try new_list(ev)));
+        return lib.ret1(ev, text_result(ev, out));
+    }
     const plain = try code_grep(c, needle, true, path, glob, WHERE_GREP_LIMIT, false);
     const hits = try code_hits(ev, plain);
     if (hits.len == 0) {
