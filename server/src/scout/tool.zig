@@ -96,7 +96,7 @@ pub const Scout = struct {
         structured: bool,
     ) Allocator.Error!Result {
         var ticket: ?Watches.Registration = null;
-        const result = try scout.execute(arena, args_json, structured, &ticket);
+        const result = try scout.execute(arena, args_json, structured, &ticket, .agent);
         if (ticket) |registration| try scout.watches.?.accept(&.{registration});
         return result;
     }
@@ -107,6 +107,7 @@ pub const Scout = struct {
         args_json: []const u8,
         structured: bool,
         ticket: ?*?Watches.Registration,
+        receiver: enum { agent, worker },
     ) Allocator.Error!Result {
         var request = std.json.parseFromSliceLeaky(
             JsonValue,
@@ -125,7 +126,10 @@ pub const Scout = struct {
             null;
         if (id) |key| if (!explicit.?.bool) {
             if (scout.watches) |watches| watches.stop(key);
-            return .{ .text = "Explore watch stopped." };
+            return .{ .text = switch (receiver) {
+                .agent => "Explore watch stopped.",
+                .worker => "scout watch stopped",
+            } };
         };
         if (query.get(request, "recall")) |field| {
             if (field == .string) return scout.recall(arena, request);
@@ -293,7 +297,7 @@ pub const Scout = struct {
                 .allow => {},
                 .deny, .ask => continue,
             }
-            const result = try scout.execute(arena, entry.args, false, null);
+            const result = try scout.execute(arena, entry.args, false, null, .agent);
             if (result.failed or stop.load(.acquire)) continue;
             const body = try watch_body(arena, entry.json, result.text);
             if (try w.changed(arena, index, body)) |change| {
@@ -1144,6 +1148,7 @@ pub const ScoutCatalog = struct {
                     args_json,
                     options.structured,
                     &slot.ticket,
+                    .agent,
                 );
             slot.used = true;
             return @fromBackingInt(SCOUT_BIT | @as(u32, @intCast(index)));

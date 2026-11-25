@@ -312,7 +312,7 @@ fn receive_packets(
                     .name = "scout",
                     .args = args,
                 })) {
-                    .allow => try context.scout.execute(arena, args, false, &ticket),
+                    .allow => try context.scout.execute(arena, args, false, &ticket, .worker),
                     .deny => |why| refusal(why),
                     .ask => refusal("the receiver's scout policy needs approval"),
                 };
