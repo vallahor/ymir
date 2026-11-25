@@ -873,6 +873,32 @@ fn expect_line(text: []const u8, expected: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "scout inventory: external page omits hidden bytes and checks the root" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{.{ .path = "/outside/.hidden", .data = "private" }});
+    defer fixture.deinit();
+    var denied: Denied = .{ .path = "/outside" };
+    fixture.scout.read_scope = .{ .context = &denied, .check = deny };
+    const args = "{\"path\":\"/outside\",\"json\":true}";
+    try expect_refusal(&fixture.scout, arena, args, "scout source blocked: private source");
+    denied.path = "/outside/.hidden";
+    const result = try fixture.scout.call(arena, args, true);
+    try testing.expect(!result.failed);
+    const packet = try std.json.parseFromSliceLeaky(Value, arena, result.text, .{});
+    try testing.expectEqualStrings("inventory", packet.object.get("stage").?.string);
+    try testing.expectEqual(0, packet.object.get("items").?.array.items.len);
+    try testing.expectEqualStrings(result.text, result.details_json);
+    try testing.expectEqualStrings("[answer stage: inventory]\n/outside: 0 files, 0 folders; " ++
+        "0 lines in 0 measured text files (summarized subtrees excluded)\n" ++
+        "[explicit external scope: shallow metadata only; hidden entries and symlinks omitted; " ++
+        "no file contents or LSP]\n[end of selected rows; narrow path/focus or " ++
+        "read{path=...,outline=true} for precise detail]\n", packet.object.get("text").?.string);
+    try testing.expectEqual(0, fixture.memory.reads);
+}
+
 const Denied = struct { path: []const u8 };
 
 fn deny(context: *anyopaque, _: Allocator, path: []const u8) Allocator.Error![]const u8 {
@@ -1308,7 +1334,7 @@ test "scout tool: a plain scout runs one orient, symbols or occurrences query" {
         .{ .request = "{\"limit\":5}", .text = inventory },
         .{ .request = "{\"mode\":\"tree\"}", .text = inventory },
         .{ .request = "{\"watch\":true}", .text = inventory },
-        .{ .request = "{\"path\":\"/elsewhere\"}", .text = inventory },
+        .{ .request = "{\"path\":\"/elsewhere\"}", .text = "external source requires read_scope" },
         // With symbol or pattern the call is composed: watch=true is refused there.
         .{
             .request = "{\"symbol\":\"helper\",\"watch\":true}",

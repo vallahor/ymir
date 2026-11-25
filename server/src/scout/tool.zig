@@ -44,8 +44,8 @@ pub const TOOL: Tool = .{
     .schema_json = SCHEMA,
     .effect = .read,
     .fields = &.{
-        "path", "paths", "queries", "view", "json", "watch", "recall", "run",
-        "investigation_id", "expand", "symbol", "pattern", "depth", "offset", "limit", "mode",
+        "path",             "paths",  "queries", "view",    "json",  "watch",  "recall", "run",
+        "investigation_id", "expand", "symbol",  "pattern", "depth", "offset", "limit",  "mode",
     },
 };
 
@@ -110,8 +110,10 @@ pub const Scout = struct {
         }
         var access: CallTree = .init(scout.access_tree());
         defer access.deinit(scout.io);
+        var inventory: ?inventory_controls.Options = null;
         if (try plain_request(arena, request, access.base.checkout)) |plain| switch (plain) {
             .composed => |composed| request = composed,
+            .inventory => |opts| inventory = opts,
             .failure => |reason| return failure(reason),
         };
         var dispatch: LibraryRoots.Dispatch = .{ .request = request };
@@ -135,11 +137,56 @@ pub const Scout = struct {
         if (full_policy and access.full_scope == null) {
             access.use_full_policy(scout.full_read_scope());
         }
+        if (inventory != null) {
+            if (parsed == .failure and query.get(request, "path") != null)
+                return dispatch_failure(arena, &dispatch, parsed.failure);
+            if (try followup.blocked_source(arena, access.base, cleaned)) |reason|
+                return dispatch_failure(arena, &dispatch, reason);
+        }
         if (!try access.pin_libraries(arena, dispatch.used.items)) {
             return dispatch_failure(arena, &dispatch, "scout library root unavailable");
         }
         if (access.base.read_scope != null) try access.pin_external(arena, cleaned);
         const context = scout.followup_context(access.view(), dispatch.used.items, full_policy);
+        if (inventory) |opts| {
+            if (cleaned.len != 1 or !std.fs.path.isAbsolute(cleaned[0]) or
+                query.get(request, "paths") != null)
+                return dispatch_failure(arena, &dispatch, INVENTORY_MISSING);
+            if (try followup.blocked_source(arena, context.tree, cleaned)) |reason|
+                return dispatch_failure(arena, &dispatch, reason);
+            const external = @import("inventory_external.zig");
+            const entered = try inventory_controls.entered_roots(arena, request);
+            const result = try external.page(arena, context.tree, cleaned[0], entered[0], opts, scout.bounds.entries_max, external.BYTES_MAX);
+            const page = switch (result) {
+                .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
+                .page => |p| p,
+            };
+            const encoded = try std.json.Stringify.valueAlloc(arena, page, @import("inventory_page.zig").ENCODE);
+            const rows = if (opts.json) encoded else page.text;
+            if (rows.len > scout.bounds.packet_bytes_max)
+                return dispatch_failure(arena, &dispatch, "scout packet exceeds output bound; narrow scopes");
+            var shown = rows;
+            if (!opts.json and !opts.watch and scout.session.len != 0) if (scout.store) |store| {
+                const scope = try request_scope(arena, &dispatch, context.tree.checkout, cleaned);
+                if (try store.put_evidence(arena, .{
+                    .text = rows,
+                    .scope = scope,
+                    .session = scout.session,
+                    .roots = cleaned,
+                    .library_rooted = dispatch.used.items.len != 0,
+                    .library_roots = dispatch.used.items,
+                }, scout.now_ms())) |short| {
+                    var out: std.Io.Writer.Allocating = .init(arena);
+                    write_evidence(&out.writer, arena, short, scope) catch return error.OutOfMemory;
+                    out.writer.writeAll(rows) catch return error.OutOfMemory;
+                    shown = out.written();
+                }
+            };
+            return scout_result(try dispatch.with_problems(arena, .{
+                .text = shown,
+                .details_json = if (structured) encoded else "",
+            }));
+        }
         const outcome = if (query.get(request, "investigation_id") != null or
             query.get(request, "run") != null)
             try followup.investigate(&context, arena, request)
@@ -694,7 +741,12 @@ const CallTree = struct {
 };
 
 /// A plain scout made into a composed one, or why it cannot run.
-const Plain = union(enum) { composed: JsonValue, failure: []const u8 };
+const inventory_controls = @import("inventory_controls.zig");
+const Plain = union(enum) {
+    composed: JsonValue,
+    inventory: inventory_controls.Options,
+    failure: []const u8,
+};
 
 /// The controls of the inventory listing, which a plain scout without symbol or pattern asks
 /// for. That listing is not built here yet: the call fails and names them.
@@ -768,7 +820,7 @@ fn plain_request(
 fn inventory_request(arena: Allocator, request: JsonValue) Allocator.Error!?Plain {
     return switch (try @import("inventory_controls.zig").parse(arena, request)) {
         .failure => |reason| .{ .failure = reason },
-        .ready => .{ .failure = INVENTORY_MISSING },
+        .ready => |opts| .{ .inventory = opts },
     };
 }
 
