@@ -2994,6 +2994,35 @@ test "runner: a direct edit's completed tool item has its patch in the result" {
     try testing.expectEqual(@as(usize, 0), count(lines, "\"x-ymir/nested\":"));
 }
 
+test "runner: a failed call with no details has an empty object as its result, live and stored" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const outputs = [_]agent_seam.Output{
+        .{ .tool_start = .{ .call_id = "c1", .name = "read", .args = "{\"path\":\"a.lua\"}" } },
+        .{ .tool_end = .{ .call_id = "c1", .output = "no definition", .is_error = true } },
+    };
+    var script_agent: ScriptCallsAgent = .{ .fake = &fixture.fake, .outputs = &outputs };
+    var options = fixture.options(fixture.root, null);
+    options.agent = script_agent.agent();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\"," ++
+        "\"params\":{\"session\":\"s_1\",\"input\":{\"text\":\"go\"}}}");
+    try run_turn(&runner);
+    const lines = try fixture.take();
+    defer testing.allocator.free(lines);
+    const result = "\"output\":\"no definition\",\"result\":{},\"error\":\"no definition\"";
+    try testing.expectEqual(@as(usize, 1), count(lines, result));
+    // The started item has no result.
+    try testing.expectEqual(@as(usize, 1), count(lines, "\"result\":{}"));
+    var statement = try runner.writer.db.prepare(
+        "SELECT data FROM item WHERE kind = 'tool_call'",
+    );
+    defer statement.finalize();
+    try testing.expect(try statement.step());
+    try testing.expectEqual(@as(usize, 1), count(statement.column_text(0), result));
+}
+
 test "runner: a call the model asked for opens its item as pending; its start reuses the item" {
     const fixture = try Fixture.init();
     defer fixture.deinit();
@@ -6387,10 +6416,11 @@ test "runner: files/undo puts the last turn back, writes the note and replies wi
         "\"left\":[],\"text\":\"Files restored (1): a.txt\",\"seq\":{d}}}", .{seq_before + 1});
     defer testing.allocator.free(result);
     try testing.expectEqual(@as(usize, 1), count(reply, result));
-    // The note: a completed notice item that other clients see.
+    // The note: a completed notice item that other clients see, code notify, no author.
     try testing.expectEqual(@as(usize, 1), count(reply, "\"type\":\"item.completed\""));
     try testing.expectEqual(@as(usize, 1), count(reply, "\"data\":" ++
-        "{\"level\":\"info\",\"text\":\"Files restored (1): a.txt\",\"code\":\"file_undo\"}"));
+        "{\"level\":\"info\",\"text\":\"Files restored (1): a.txt\",\"code\":\"notify\"}"));
+    try testing.expectEqual(@as(usize, 0), count(reply, "\"author\":"));
 }
 
 test "runner: files/history lists the undo first, then the turn, with id, at and each change" {
@@ -6600,7 +6630,8 @@ test "runner: a /ymir-undo turn/start text is a files/undo with item \"\" and no
         "\"id\":1,\"result\":{\"item\":\"\",\"queued\":false,\"seq\":",
     ));
     try testing.expectEqual(@as(usize, 0), count(undone, "\"type\":\"turn.started\""));
-    try testing.expectEqual(@as(usize, 1), count(undone, "\"code\":\"file_undo\""));
+    try testing.expectEqual(@as(usize, 1), count(undone, "\"code\":\"notify\""));
+    try testing.expectEqual(@as(usize, 0), count(undone, "\"author\":"));
     var buffer: [16]u8 = undefined;
     try testing.expectEqualStrings("1\n", try file_text(fixture, "a.txt", &buffer));
     // The words: redo with a path is refused; force and redo together redo.

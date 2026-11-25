@@ -340,8 +340,6 @@ const FIND_LIMIT_DEFAULT = 50;
 const FIND_LIMIT_MAX = 500;
 const FS_READ_BYTES_MAX = 64 * 1024;
 const FIND_RETRY_AFTER_MS: i64 = 500;
-/// The code of the note an undo writes to the log.
-const UNDO_NOTE_CODE = "file_undo";
 /// `/ymir-skill {"name","path"}` (the client's skills menu): the skill's text goes to the agent
 /// as a hidden text of its next request; no turn and no user item. The reply has item "".
 const SKILL_COMMAND = "/ymir-skill ";
@@ -1821,10 +1819,12 @@ fn tool_ended(runner: *Runner, end: agent_module.ToolEnd) !void {
         var taken = runner.open_tools.orderedRemove(index);
         defer taken.free(runner.gpa);
         const status: protocol.ItemStatus = if (end.is_error) .failed else .completed;
+        // A failed call always has a result: its details, else an empty object.
+        const no_details = end.is_error and end.details.len == 0;
         return runner.publish_tool_item(.@"item.completed", &taken, status, .{
             .output = end.output,
             .error_text = if (end.is_error) end.output else null,
-            .details = end.details,
+            .details = if (no_details) "{}" else end.details,
             .nested = end.nested,
         });
     }
@@ -3531,7 +3531,7 @@ pub fn handle_line(runner: *Runner, line: []const u8) !void {
         .@"model/list" => runner.model_list(arena, message),
         .@"commands/list" => runner.commands_list(arena, message),
         .@"files/history" => runner.files_history(arena, message),
-        .@"files/undo" => runner.files_undo(arena, message, caller),
+        .@"files/undo" => runner.files_undo(arena, message),
         .@"x-ymir/payload" => runner.payload(arena, message),
         .@"x-ymir/usage" => runner.provider_usage(arena, message),
         .@"x-ymir/continuation" => runner.continuation_rpc(arena, message, caller),
@@ -4034,7 +4034,7 @@ fn turn_start(
     // Local commands do not consume attachments. An attached input is a model prompt.
     if (input.images.len == 0) {
         if (undo_words(input.text)) |words|
-            return runner.undo_command(arena, message, caller, words);
+            return runner.undo_command(arena, message, words);
         if (command_rest(input.text, SANDBOX_COMMAND)) |rest| {
             const word = std.mem.trim(u8, rest, " \t\r\n");
             return runner.sandbox_command(arena, message, caller, word);
@@ -4931,7 +4931,6 @@ fn files_undo(
     runner: *Runner,
     arena: std.mem.Allocator,
     message: envelope.Message,
-    caller: Caller,
 ) !void {
     const params = try runner.params_of(protocol.FilesUndoParams, arena, message) orelse return;
     if (params.files.len > UNDO_FILES_MAX) return runner.reply_path(
@@ -4944,7 +4943,7 @@ fn files_undo(
         .force = params.force,
         .files = params.files,
     };
-    return runner.run_undo(arena, message.id, request, .files_undo, caller.author);
+    return runner.run_undo(arena, message.id, request, .files_undo);
 }
 
 /// The option words of `/ymir-undo`; another word is a file.
@@ -4955,7 +4954,6 @@ fn undo_command(
     runner: *Runner,
     arena: std.mem.Allocator,
     message: envelope.Message,
-    caller: Caller,
     words: []const u8,
 ) !void {
     var request: Undo.Request = .{};
@@ -4975,7 +4973,7 @@ fn undo_command(
         }
     }
     request.files = names.items;
-    return runner.run_undo(arena, message.id, request, .turn_start, caller.author);
+    return runner.run_undo(arena, message.id, request, .turn_start);
 }
 
 const UndoReply = enum { files_undo, turn_start };
@@ -4988,7 +4986,6 @@ fn run_undo(
     id: codec.Raw,
     request: Undo.Request,
     reply_as: UndoReply,
-    author: protocol.Author,
 ) !void {
     if (runner.busy() or runner.user_command != null) {
         var rpc_error = errors.rpc_error(.conflict, "a turn is running; undo after it ends");
@@ -5020,7 +5017,7 @@ fn run_undo(
         },
         .failed => return runner.reply_kind(id, .internal, try outcome.refusal(arena)),
     };
-    const seq = try runner.publish_undo_note(done.text, author);
+    const seq = try runner.publish_undo_note(done.text);
     switch (reply_as) {
         .files_undo => try runner.reply(id, protocol.FilesUndoResult{
             .restored = done.restored,
@@ -5035,8 +5032,9 @@ fn run_undo(
     }
 }
 
-/// An undo's report as a completed `notice` item outside any turn: other clients see it.
-fn publish_undo_note(runner: *Runner, text: []const u8, author: protocol.Author) !i64 {
+/// An undo's report as a completed `notice` item outside any turn: other clients see it. It
+/// has the code of a plain note and no author.
+fn publish_undo_note(runner: *Runner, text: []const u8) !i64 {
     var id_buffer: [ID_BYTES]u8 = undefined;
     const id = runner.new_id(&id_buffer, "i");
     var time_buffer: [24]u8 = undefined;
@@ -5044,12 +5042,11 @@ fn publish_undo_note(runner: *Runner, text: []const u8, author: protocol.Author)
     const item: Item = .{
         .id = id,
         .kind = .notice,
-        .author = author,
         .status = .completed,
         .at = runner.now_text(&time_buffer),
-        .data = .{ .level = .info, .text = text, .code = UNDO_NOTE_CODE },
+        .data = .{ .level = .info, .text = text, .code = "notify" },
     };
-    return runner.publish(.@"item.completed", null, id, author, item, item);
+    return runner.publish(.@"item.completed", null, id, null, item, item);
 }
 
 /// `/ymir-skill` and `/ymir-skill-off`: the hidden text goes to the agent, idle or busy. A
