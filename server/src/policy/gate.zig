@@ -344,6 +344,27 @@ pub fn search_excludes(
         const end = rule.glob_start + rule.glob_count;
         for (policy.globs[rule.glob_start..end]) |glob| {
             const head = std.mem.trimEnd(u8, glob.text[0..glob.head], "/");
+            // A candidate glob cannot prevent rg from loading an ignore file.
+            if (rule.decision != .allow) {
+                const leaf = std.fs.path.basename(glob.text);
+                const controls = [_][]const u8{
+                    ".ignore",
+                    ".gitignore",
+                    ".rgignore",
+                    ".git/info/exclude",
+                };
+                for (controls) |control| {
+                    if (!rules_module.glob_match(leaf, std.fs.path.basename(control))) continue;
+                    if (head.len == 0 or secrets_module.inside(head, root) or
+                        secrets_module.inside(root, head)) return null;
+                    // An ignore file above a nested search root also controls traversal.
+                    var parent = std.fs.path.dirname(root);
+                    while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+                        if (glob.match(try std.fs.path.join(arena, &.{ dir, control })))
+                            return null;
+                    }
+                }
+            }
             if (head.len != 0 and !secrets_module.inside(root, head) and
                 !secrets_module.inside(head, root)) continue;
             switch (rule.decision) {
@@ -351,10 +372,15 @@ pub fn search_excludes(
                 .allow => allow = true,
                 .deny => {
                     if (rule.layer != .floor) deny = true;
+                    const tail = glob.text[glob.head..];
                     const path = if (secrets_module.inside(glob.text, root))
                         std.mem.trimStart(u8, glob.text[root.len..], "/")
                     else if (std.mem.startsWith(u8, glob.text, "**/"))
                         glob.text
+                    else if (std.mem.startsWith(u8, tail, "**/") and
+                        std.mem.findScalar(u8, tail[3..], '/') == null and
+                        secrets_module.inside(root, head))
+                        tail
                     else
                         return null;
                     if (path.len == 0 or std.mem.findAny(u8, path, "|{}[]?!\\") != null)

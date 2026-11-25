@@ -79,6 +79,7 @@ pub const BashPurpose = enum(u8) { tool, test_runner, git_query };
 
 pub const StartOptions = struct {
     status: ?@import("status.zig").Observer = null,
+    file_lease: @import("file_cache.zig").Lease = .none,
     structured: bool = false,
     bash_purpose: BashPurpose = .tool,
     /// The call comes from a codemode script, not straight from the model.
