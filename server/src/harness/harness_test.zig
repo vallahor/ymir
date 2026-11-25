@@ -29,6 +29,10 @@ const Fixture = struct {
     no_stop: std.atomic.Value(bool) = .init(false),
 
     fn init(fixture: *Fixture) !void {
+        return fixture.init_shell("/bin/bash");
+    }
+
+    fn init_shell(fixture: *Fixture, bash_path: []const u8) !void {
         const io = testing.io;
         fixture.system = .init(io);
         fixture.no_stop = .init(false);
@@ -59,7 +63,7 @@ const Fixture = struct {
             .root = fixture.root,
             .env = env,
             .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
-            .bash = "/bin/bash",
+            .bash = bash_path,
         });
     }
 
@@ -549,6 +553,28 @@ test "harness bash: a short stderr spill keeps the same clean cut" {
             "6,006 of 48,000 bytes, lines 1–2000 of 15998; {s}]\n", .{location});
         try testing.expectEqualStrings(marker, result.text[6006..]);
     }
+}
+
+test "harness bash: a missing shell reports the spawn error" {
+    try skip_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init_shell("/no-such-ymir-test-folder/bash");
+    defer fixture.deinit();
+    const result = fixture.bash("{\"command\":\"printf unreachable\"}");
+    try testing.expect(result.failed);
+    const arena = fixture.arena_state.allocator();
+    const obj = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        result.details_json,
+        .{},
+    )).object;
+    const expected = try arena.print("cannot start bash: ENOENT\n[exit -1 · {d} ms]\n", .{
+        obj.get("ms").?.integer,
+    });
+    try testing.expectEqualStrings(expected, result.text);
+    try testing.expect(!obj.get("warm").?.bool);
+    try testing.expectEqualStrings("cannot start bash: ENOENT", obj.get("tail").?.string);
 }
 
 test "harness bash: text and details use the same clean streams" {

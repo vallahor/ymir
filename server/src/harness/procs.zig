@@ -2049,16 +2049,16 @@ fn is_wsl_launcher(path: []const u8) bool {
     return std.ascii.findIgnoreCase(path, "system32") != null;
 }
 
-/// The bash program: POSIX the usual places, then PATH; Windows Git Bash in its install
-/// folders, then PATH. Null: no bash here, and the bash tool says so.
+/// POSIX starts /bin/bash and reports the actual spawn error. Windows looks for Git Bash.
 pub fn find_bash(
     arena: std.mem.Allocator,
     io: Io,
     env: []const []const u8,
 ) error{OutOfMemory}!?[]const u8 {
+    if (!IS_WINDOWS) return "/bin/bash";
     var candidates: std.ArrayList([]const u8) = .empty;
-    const name = if (IS_WINDOWS) "bash.exe" else "bash";
-    if (IS_WINDOWS) {
+    const name = "bash.exe";
+    {
         const roots = [_]struct { key: []const u8, sub: []const u8 }{
             .{ .key = "ProgramW6432", .sub = "Git\\bin\\bash.exe" },
             .{ .key = "ProgramFiles", .sub = "Git\\bin\\bash.exe" },
@@ -2069,11 +2069,6 @@ pub fn find_bash(
             const value = env_value(env, root.key) orelse continue;
             try candidates.append(arena, try std.fs.path.join(arena, &.{ value, root.sub }));
         }
-    } else {
-        try candidates.appendSlice(
-            arena,
-            &.{ "/bin/bash", "/usr/bin/bash", "/usr/local/bin/bash", "/opt/homebrew/bin/bash" },
-        );
     }
     if (env_value(env, "PATH")) |path| {
         var folders = std.mem.tokenizeScalar(u8, path, std.fs.path.delimiter);

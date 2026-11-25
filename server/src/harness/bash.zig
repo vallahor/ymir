@@ -32,7 +32,7 @@ comptime {
 /// A kill waits this long for the job's end.
 const KILL_WAIT_NS: u64 = 5 * std.time.ns_per_s;
 /// The bash tool's text when the machine has no bash (Windows without Git Bash).
-pub const NO_BASH = "no bash on this machine; use tools.pwsh";
+pub const NO_BASH = "cannot start bash: ENOENT";
 const KILL_REASON = "the call asked to kill the job";
 /// `user`: a user's shell line (`command/exec`). The item keeps the output as the command
 /// wrote it: absolute paths, the direct cut and then USER_CUT when it is cut; no trailer, as the
@@ -598,7 +598,13 @@ fn command_end(
     stack: []const u8,
     notice: []const u8,
 ) error{OutOfMemory}!Result {
-    const finished = try add_notice(arena, raw, notice);
+    var ended = raw;
+    if (raw.end == .failed_start and raw.missing.count() == 0) {
+        const errno = errno_name(raw.end.failed_start);
+        ended.output = try arena.print("cannot start bash: E{s}", .{errno});
+        ended.total = ended.output.len;
+    }
+    const finished = try add_notice(arena, ended, notice);
     if (finished.stop == .interrupt) return interrupted();
     if (finished.missing.count() > 0) return missing_capabilities(arena, finished);
     const streams = try Streams.read(arena, spill, kind, finished);
@@ -707,8 +713,7 @@ fn details_of(
         .facts = facts,
         .stdout_bytes = finished.total,
         .stderr_bytes = finished.err.total,
-        // Every POSIX command runs in a shell of the pool: a warm one, or one started for it.
-        .warm = builtin.os.tag != .windows,
+        .warm = builtin.os.tag != .windows and finished.end != .failed_start,
         .lines = size.lines,
         .spill = preview.spill,
         .tail = tail,
