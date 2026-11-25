@@ -20,8 +20,16 @@ pub const DEPTH_MAX = 64;
 pub const NODES_MAX = 65536;
 pub const ARRAY_ITEMS_MAX = 16384;
 pub const OBJECT_KEYS_MAX = 4096;
-/// The longest string, key and JSON text (1 MiB).
-pub const TEXT_MAX = 1 << 20;
+/// The default of `Eval.json_text_max_mib`: the longest string, key and JSON text.
+pub const TEXT_MAX_MIB: u32 = 1;
+/// The most `Eval.json_text_max_mib` can be: a JSON text fits a u32 length.
+pub const TEXT_MAX_MIB_MAX: u32 = 1 << 11;
+
+fn text_max(ev: *const Eval) u32 {
+    assert(ev.json_text_max_mib >= 1);
+    assert(ev.json_text_max_mib < TEXT_MAX_MIB_MAX);
+    return ev.json_text_max_mib << 20;
+}
 
 /// A key of an object being written, in `Eval.json_pairs` (a stack shared by the nesting).
 pub const Pair = struct { key: value.Str, v: Value };
@@ -29,6 +37,7 @@ pub const Pair = struct { key: value.Str, v: Value };
 /// The first walk.
 const Walk = struct {
     null_table: TableId,
+    text_max: u32,
     nodes: u32 = 1, // the registry's node of the argument list
     ancestors: [DEPTH_MAX + 1]TableId = undefined,
     /// The first error json_from_nodes gives, in node order: it counts only when the walk
@@ -100,7 +109,7 @@ fn extract(o: *const Objects, w: *Walk, v: Value, depth: u32) ?[]const u8 {
             return null;
         },
         .string => {
-            if (v.n > TEXT_MAX) w.fail_late("oversized JSON string");
+            if (v.n > w.text_max) w.fail_late("oversized JSON string");
             return null;
         },
         .nil, .function, .thread, .pending => {
@@ -150,7 +159,7 @@ fn extract_table(o: *const Objects, w: *Walk, t: TableId, depth: u32) ?[]const u
         var it: Entries = .{};
         while (it.next(o, t)) |e| {
             if (e.k.kind != .string) return "object keys must be strings";
-            if (e.k.n > TEXT_MAX) w.fail_late("oversized JSON key");
+            if (e.k.n > w.text_max) w.fail_late("oversized JSON key");
             if (extract(o, w, e.v, depth + 1)) |x| return x;
         }
         return null;
@@ -183,7 +192,7 @@ pub fn is_object(o: *const Objects, t: TableId) bool {
 pub fn encode(ev: *Eval, args: []const Value) Error![]const u8 {
     const from_lua = ev.builtin_lua; // error(msg, 2) has no position when a builtin called it
     try eval.check_stop(ev, 0);
-    var w: Walk = .{ .null_table = ev.json_null };
+    var w: Walk = .{ .null_table = ev.json_null, .text_max = text_max(ev) };
     for (args, 0..) |a, i| {
         w.record = i == 0;
         if (extract(&ev.o, &w, a, 0)) |msg| return eval.throw(ev, msg);
@@ -202,8 +211,11 @@ pub fn encode(ev: *Eval, args: []const Value) Error![]const u8 {
     }
     if (w.late) |msg| return eval.throw(ev, msg);
     ev.json_buf.clearRetainingCapacity();
-    if (!try write(ev, v)) return eval.throw(ev, "JSON value limit (1 MiB)");
-    assert(ev.json_buf.items.len <= TEXT_MAX);
+    if (!try write(ev, v)) return eval.throw(
+        ev,
+        try ev.arena.print("JSON value limit ({d} MiB)", .{ev.json_text_max_mib}),
+    );
+    assert(ev.json_buf.items.len <= text_max(ev));
     return ev.json_buf.items;
 }
 
@@ -233,7 +245,7 @@ fn write(ev: *Eval, v: Value) Error!bool {
         },
         .nil, .function, .thread, .pending => unreachable, // extract refused them
     }
-    return out.items.len <= TEXT_MAX;
+    return out.items.len <= text_max(ev);
 }
 
 fn write_array(ev: *Eval, t: TableId) Error!bool {
@@ -537,7 +549,9 @@ fn decode_error(ev: *Eval, s: Value, len: u32, parse_error: []const u8) Decoded 
 
 /// json_decode_text: the value of the first len bytes of string s, or the error text.
 pub fn decode_text(ev: *Eval, s: Value, len: u32) Error!Decoded {
-    if (len > TEXT_MAX) return .{ .err = "value exceeds 1 MiB" };
+    if (len > text_max(ev)) return .{
+        .err = try ev.arena.print("value exceeds {d} MiB", .{ev.json_text_max_mib}),
+    };
     const range = "JSON number out of supported range (past a 64-bit float)";
     return parse(ev, s, len, true) catch |e| switch (e) {
         // An integer past i64: every number read as a float.

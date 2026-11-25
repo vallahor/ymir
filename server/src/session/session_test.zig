@@ -501,6 +501,40 @@ test "session: the snapshot has a turn only when its turn.started is at most the
     try testing.expect(std.mem.find(u8, after.snapshot, "\"turn\":{\"id\":\"t_2\"}") != null);
 }
 
+test "session: a plain folder owns its session and rejects a bad id" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const root = try @import("safe_root").create(gpa, io, null);
+    defer gpa.free(root);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch |err|
+        std.log.warn("session test: {s}: {t}", .{ root, err });
+    const real = try paths.real_path(gpa, io, root);
+    defer gpa.free(real);
+    // Do not create project state if this machine has a git root above its temp folder.
+    const probe: paths.FileSystemProbe = .{ .io = io };
+    const found = try paths.project_root(gpa, .native, real, probe.probe());
+    defer gpa.free(found);
+    try testing.expectEqualStrings(real, found);
+    var resolved = try project.resolve(gpa, io, root, true);
+    defer resolved.deinit(gpa);
+    try testing.expectEqualStrings(real, resolved.root);
+    try testing.expect(project.valid_id(&resolved.id));
+    for ([_][]const u8{ "", "../x", "a/b", "a.b" }) |id| {
+        try testing.expectError(error.BadName, session.db_path(gpa, resolved.root, id));
+    }
+    const id = "2026-11-11_abc-123";
+    const path = try session.db_path(gpa, resolved.root, id);
+    defer gpa.free(path);
+    var writer = try session.Writer.open(gpa, io, path, id, T0);
+    defer writer.close();
+    const seq = try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null);
+    try testing.expectEqual(1, seq);
+    const folder = try std.Io.Dir.openDirAbsolute(io, real, .{});
+    defer folder.close(io);
+    try folder.access(io, ".ymir/local/sessions/2026-11-11_abc-123/session.db", .{});
+}
+
 test "session: a bad session id is refused; a good one gets session.db at its path; host.db opens read-write, then read-only" {
     const gpa = testing.allocator;
     var dir = try TestDir.init();
@@ -735,11 +769,18 @@ test "session: settings go to the project's local file and the session's file, n
             .text = "\"bad\": the value is not JSON",
         },
         .{
+            .path = local,
+            .layer = .project,
+            .key = "bad",
+            .value = "1e400",
+            .text = "\"bad\": the value is not JSON",
+        },
+        .{
             .path = own,
             .layer = .session,
             .key = "x-ymir/start",
             .value = "{}",
-            .text = "the session layer may not set \"x-ymir/start\"",
+            .text = "x-ymir/start: not stored (Bad_Value)",
         },
         .{
             .path = local,

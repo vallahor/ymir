@@ -11,6 +11,23 @@ pub const Entry = enum(u32) { _ };
 pub const Owner = struct { entry: Entry, generation: u32 };
 pub const Phase = enum { request, response, models_request, models_response };
 pub const Error = Allocator.Error || error{ProviderHookRefused};
+/// `RequestTooLarge`: the built body or the hook's body is over `invoke.REQUEST_BODY_BYTES_MAX`.
+pub const RequestError = Error || error{RequestTooLarge};
+
+/// The failure text of `error.RequestTooLarge`.
+pub const REQUEST_TOO_LARGE = std.fmt.comptimePrint(
+    "the request body is over {d} MiB",
+    .{@divExact(invoke.REQUEST_BODY_BYTES_MAX, 1 << 20)},
+);
+
+/// The size class of a phase's input and output: the request holds a request body, the
+/// response the answer and the request's tools.
+pub fn payload_of(phase: Phase) invoke.Payload {
+    return switch (phase) {
+        .request, .response => .provider_call,
+        .models_request, .models_response => .standard,
+    };
+}
 pub const Link = struct {
     context: *anyopaque,
     owner: Owner,
@@ -22,19 +39,23 @@ pub const Link = struct {
         phase: Phase,
         input: []const u8,
     ) Error![]const u8 {
-        if (input.len > invoke.PAYLOAD_BYTES_MAX) return error.ProviderHookRefused;
+        if (input.len > payload_of(phase).bytes_max()) return error.ProviderHookRefused;
         return link.invoke_fn(link.context, arena, link.owner, phase, input);
     }
 };
 
-pub fn request(link: Link, arena: Allocator, built: wire.Built) Error!wire.Request {
-    if (built.body.len > invoke.PAYLOAD_BYTES_MAX) return error.ProviderHookRefused;
+/// The request the hook maps from `built`. A built body or a mapped body over
+/// `invoke.REQUEST_BODY_BYTES_MAX` is `error.RequestTooLarge`: the provider API refuses it.
+pub fn request(link: Link, arena: Allocator, built: wire.Built) RequestError!wire.Request {
+    if (built.body.len > invoke.REQUEST_BODY_BYTES_MAX) return error.RequestTooLarge;
     const input = try wire.input_json(arena, .{ .built = built });
     const result = try link.call(arena, .request, input);
-    return switch (try wire.parse_request(arena, result)) {
+    const mapped = switch (try wire.parse_request(arena, result)) {
         .request => |value| value,
-        .failed => error.ProviderHookRefused,
+        .failed => return error.ProviderHookRefused,
     };
+    if (mapped.body.len > invoke.REQUEST_BODY_BYTES_MAX) return error.RequestTooLarge;
+    return mapped;
 }
 
 const BLOCKS_MAX = 4096;
@@ -89,10 +110,10 @@ fn response_input(
     blocks: []const types.Block,
     tools: []const types.ToolSchema,
 ) Error![]const u8 {
-    const bytes = try arena.alloc(u8, invoke.PAYLOAD_BYTES_MAX);
-    var out: std.Io.Writer = .fixed(bytes);
-    write_response(&out, blocks, tools) catch return error.ProviderHookRefused;
-    return out.buffered();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    write_response(&out.writer, blocks, tools) catch return error.OutOfMemory;
+    if (out.written().len > payload_of(.response).bytes_max()) return error.ProviderHookRefused;
+    return out.written();
 }
 
 fn write_response(

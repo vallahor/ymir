@@ -965,7 +965,11 @@ test "host workers: tools.worker_start inherits the one-shot model override" {
     try expect_worker_model(.one_shot);
 }
 
-const WorkerModelInput = enum { session_file, one_shot };
+test "host workers: settings refuse a worker id before and after a model pick and restart" {
+    try expect_worker_model(.worker_pick);
+}
+
+const WorkerModelInput = enum { session_file, one_shot, worker_pick };
 
 const WorkerModelError = @import("safe_root").Error || project.Error || paths.Error ||
     session_module.OpenError || @import("../store/store.zig").OpenError ||
@@ -1029,6 +1033,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = try arena.print("{s}/settings.json", .{parent_folder}),
         .data = switch (input) {
+            .worker_pick => "{}",
             .session_file => "{\"model\":\"loopback/m-variant\",\"thinking\":\"high\"}",
             .one_shot => "{\"thinking\":\"high\"}",
         },
@@ -1052,7 +1057,7 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const replies = [_]fake.Reply{
         .{ .script = .{
             .tool = switch (input) {
-                .session_file => script,
+                .session_file, .worker_pick => script,
                 .one_shot => direct_script,
             },
             .tool_name = "codemode",
@@ -1061,10 +1066,14 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         .{ .script = .{ .text = "Worker finished" } },
         .{ .script = .{ .text = "Parent finished" } },
     };
-    var provider = try fake.Server.init(io, 0, &replies);
+    const pick_replies = [_]fake.Reply{
+        .{ .script = .{ .tool = "return 1", .tool_name = "codemode", .tool_arg = "code" } },
+        .hang,
+        .{ .script = .{ .text = "Worker finished" } },
+    };
+    const responses = if (input == .worker_pick) &pick_replies else &replies;
+    var provider = try fake.Server.init(io, 0, responses);
     defer provider.deinit(io, gpa);
-    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
-    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     var url: [64]u8 = undefined;
     const endpoint = provider.url(&url);
     const base_env: []const []const u8 = &.{
@@ -1077,14 +1086,14 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
         try arena.print("YMIR_PROVIDER_FAKE_URL={s}", .{endpoint}),
         try arena.print("YMIR_PROC_HARNESS={d}", .{c.getpid()}),
         "YMIR_PROVIDER_LOOPBACK_KEY=receiver-key",
-        "YMIR_PROVIDER_LOOPBACK_MODELS=m-variant",
+        "YMIR_PROVIDER_LOOPBACK_MODELS=m-variant,m-picked",
         "YMIR_WORKERS={\"worker\":{\"thinking\":\"high\"}}",
         "YMIR_KEEPWARM=0",
         "PATH=/usr/bin:/bin",
     };
     const extra_env: []const []const u8 = switch (input) {
         .session_file => &.{ "YMIR_TOOLS=all", "YMIR_MODEL=fake/m-default" },
-        .one_shot => &.{"YMIR_TOOLS=codemode"},
+        .one_shot, .worker_pick => &.{"YMIR_TOOLS=codemode"},
     };
     const env = try std.mem.concat(arena, []const u8, &.{ base_env, extra_env });
     var starter: @import("runners.zig").ProcessStarter = .{
@@ -1124,6 +1133,12 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     var buffer: [1024]u8 = undefined;
     _ = try result_of(try send_request(&client, &buffer, 1, "initialize", "{\"protocol_version\":1}"));
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
+    if (input == .worker_pick) {
+        try expect_pick_restart(arena, root, &client, &provider);
+        return;
+    }
+    var serving = try io.concurrent(fake.Server.serve, .{ &provider, io, gpa });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
     const subscribe_params = "{\"session\":\"s_1\",\"snapshot\":\"none\"}";
     _ = try result_of(try send_request(&client, &buffer, 2, "session/subscribe", subscribe_params));
     if (input == .one_shot) {
@@ -1162,6 +1177,96 @@ fn expect_worker_model(input: WorkerModelInput) WorkerModelError!void {
     const run_folder = try paths.run_file(arena, .native, root, .run, runs[0].id);
     const worker_db = try paths.join(arena, .native, &.{ run_folder, "session.db" });
     try expect_worker_model_stats(arena, stats_path, parent_db, worker_db);
+}
+
+fn expect_pick_restart(
+    arena: std.mem.Allocator,
+    root: []const u8,
+    client: *LineIn,
+    provider: *@import("../providers/fake.zig").Server,
+) WorkerModelError!void {
+    const fake = @import("../providers/fake.zig");
+    const store = @import("../store/store.zig");
+    const requests = @import("../workers/requests.zig");
+    const db_module = @import("../workers/db.zig");
+    const io = testing.io;
+    var buffer: [1024]u8 = undefined;
+    const started = try result_of(try send_request(client, &buffer, 4, "workers/start",
+        \\{"session":"s_1","task":"Check the receiver","model":"loopback/m-variant"}
+    ));
+    const run = try std.json.parseFromSliceLeaky(struct { session: []const u8 }, arena, started, .{
+        .allocate = .alloc_always,
+    });
+    const params = try std.json.Stringify.valueAlloc(arena, run, .{});
+    // Leave the first request waiting at the provider until the scheduler accepts the pick.
+    var fd = [1]c.pollfd{.{
+        .fd = provider.listener.socket.handle,
+        .events = c.POLL.IN,
+        .revents = 0,
+    }};
+    if (c.poll(&fd, 1, WAIT_MS) <= 0) return error.Timeout;
+    try expect_worker_settings_refused(arena, client, run.session);
+    var refusal: store.Refusal = .{};
+    const path = try arena.printSentinel("{s}/.ymir/local/project.db", .{root}, 0);
+    var db = try store.open(.project, path, .read_write, &refusal);
+    defer db.close();
+    const call = try requests.send(db, arena, "sup:s_1", .{
+        .kind = .model,
+        .id = run.session,
+        .model = "loopback/m-picked",
+    }, 1);
+    for (0..500) |_| {
+        if (try db_module.reply_take(db, arena, call)) |mail| {
+            try testing.expect((try requests.parse_reply(arena, mail.text)).ok);
+            break;
+        }
+        sleep_ms(10);
+    } else return error.Timeout;
+    try expect_worker_settings_refused(arena, client, run.session);
+    var serving = try io.concurrent(fake.Server.serve, .{ provider, io, testing.allocator });
+    defer serving.cancel(io) catch |err| std.log.debug("fake provider: {t}", .{err});
+    try provider.hanging.waitTimeout(io, .{ .duration = .{
+        .raw = .fromMilliseconds(WAIT_MS),
+        .clock = .awake,
+    } });
+    _ = try result_of(try send_request(client, &buffer, 8, "workers/pause", params));
+    var id: u32 = 100;
+    try list_until_run(client, &buffer, &id, run.session, "sleeping");
+    _ = try result_of(try send_request(client, &buffer, 9, "workers/resume", params));
+    try serving.await(io);
+    try expect_worker_settings_refused(arena, client, run.session);
+    try testing.expectEqual(3, provider.bodies.items.len);
+    const expected = [_][]const u8{ "m-variant", "m-picked", "m-picked" };
+    for (provider.bodies.items, expected) |body, model| {
+        const request = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+        const field = request.object.get("model") orelse return error.NotFound;
+        try testing.expectEqualStrings(model, field.string);
+    }
+}
+
+fn expect_worker_settings_refused(
+    arena: std.mem.Allocator,
+    client: *LineIn,
+    run: []const u8,
+) WorkerModelError!void {
+    var buffer: [512]u8 = undefined;
+    const read = try std.json.Stringify.valueAlloc(arena, .{
+        .session = run,
+        .scope = "session",
+        .keys = &.{"model"},
+    }, .{});
+    const write = try std.json.Stringify.valueAlloc(arena, .{
+        .session = run,
+        .scope = "session",
+        .key = "model",
+        .value = "loopback/m-variant",
+    }, .{});
+    const expected = "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32008," ++
+        "\"message\":\"no such session\",\"data\":{\"kind\":\"not_found\"}}}";
+    const got_read = try send_request(client, &buffer, 7, "settings/read", read);
+    try testing.expectEqualStrings(expected, got_read);
+    const got_write = try send_request(client, &buffer, 7, "settings/write", write);
+    try testing.expectEqualStrings(expected, got_write);
 }
 
 fn expect_worker_model_stats(
