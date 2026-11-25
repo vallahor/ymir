@@ -127,6 +127,17 @@ pub const Page = struct {
     note: ?[]const u8 = null,
 };
 
+pub const FRAME_RESERVE = 128;
+pub const NAVIGATION_RESERVE = 1024;
+const OUTPUT_BYTES_MAX = 12 * 1024;
+
+pub fn fits(page: Page, reserve: usize) Allocator.Error!bool {
+    if (page.text.len + reserve > OUTPUT_BYTES_MAX) return false;
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    std.json.Stringify.value(page, ENCODE, &sink.writer) catch return error.OutOfMemory;
+    return sink.count + sink.writer.end + reserve <= OUTPUT_BYTES_MAX;
+}
+
 pub fn render(arena: Allocator, page: *Page) Allocator.Error!void {
     var out: Writer.Allocating = .init(arena);
     try write_page(arena, &out.writer, page);

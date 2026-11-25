@@ -43,7 +43,8 @@ pub fn make(
     const result = if (std.fs.path.isAbsolute(roots[selected]))
         try external.page(arena, ctx.tree, roots[selected], names[selected], opts, ctx.bounds.entries_max, external.BYTES_MAX)
     else
-        try local.page(arena, ctx, roots[selected], names[selected], opts, &sources);
+        try local.page(arena, ctx, roots[selected], names[selected], opts, &sources,
+            settings != null and opts.mode == .definitions);
     var page = switch (result) {
         .failure => |reason| return .{ .failure = reason },
         .page => |p| p,
@@ -53,6 +54,21 @@ pub fn make(
             arena, ctx.tree, &sources, settings, client, &page,
         );
         try pages.render(arena, &page);
+        if (!try pages.fits(page, pages.FRAME_RESERVE)) {
+            if (page.lsp) |entries| {
+                const reduced = try arena.dupe(pages.Lsp, entries);
+                for (reduced) |*entry| {
+                    entry.definitions = null;
+                    entry.detail = "detail omitted by output bound; status retained";
+                    entry.recovery = "use lsp on this path for detail";
+                }
+                page.lsp = reduced;
+                try pages.render(arena, &page);
+            }
+            if (!try pages.fits(page, pages.FRAME_RESERVE)) return .{
+                .failure = "scout metadata exceeds output limit; narrow path/focus",
+            };
+        }
     }
     const encoded = try std.json.Stringify.valueAlloc(arena, page, pages.ENCODE);
     if (!multi) return bounded(page.text, encoded, ctx.bounds.packet_bytes_max, opts.json);

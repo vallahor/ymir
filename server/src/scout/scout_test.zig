@@ -1179,6 +1179,38 @@ test "scout inventory: a cursor advances to the next root without reading past i
     try testing.expectEqual(2, fixture.memory.reads);
 }
 
+test "scout inventory: trim the first rich row and reserve source for enrichment" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var data: std.Io.Writer.Allocating = .init(arena);
+    const name: [400]u8 = @splat('x');
+    for (0..12) |i| {
+        try data.writer.print("pub fn {s}{d}() void {{\n    // {s}\n}}\n", .{ &name, i, &name });
+    }
+    var files = [_]File{.{ .path = "rich.zig", .data = data.written() }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    const args = "{\"path\":\"rich.zig\",\"depth\":1,\"watch\":true}";
+    const trimmed = try fixture.scout.call(arena, args, true);
+    try testing.expect(!trimmed.failed);
+    try testing.expect(trimmed.details_json.len + 128 <= 12 * 1024);
+    const page = try std.json.parseFromSliceLeaky(Value, arena, trimmed.details_json, .{});
+    const item = page.object.get("items").?.array.items[0].object;
+    try testing.expect(item.get("evidence") == null);
+    try testing.expect(item.get("symbols").?.array.items.len > 0);
+    try testing.expect(item.get("symbols").?.array.items.len < 12);
+    try testing.expect(item.get("more_symbols").?.integer > 0);
+    const settings: @import("../settings/languages.zig").Table = .{};
+    fixture.scout.inventory_settings = &settings;
+    fixture.scout.bounds.source_bytes_max = 1024;
+    files[0].data = "fn tiny() void {}\n";
+    const reserved = try fixture.scout.call(arena, args, false);
+    try testing.expect(!reserved.failed);
+    try testing.expect(std.mem.find(u8, reserved.text, "source size/budget limit;") != null);
+}
+
 test "scout inventory: declarations cite measured source and stop before the next page" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

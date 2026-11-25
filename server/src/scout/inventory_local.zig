@@ -40,11 +40,13 @@ const Scan = struct {
     started: std.Io.Timestamp,
 };
 
-pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []const u8, opts: Options, sources: *Sources) Allocator.Error!external.Outcome {
+pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []const u8, opts: Options, sources: *Sources, enrich: bool) Allocator.Error!external.Outcome {
     const kind = ctx.tree.kind(path) orelse return .{ .failure = try arena.print("scout needs an existing non-symlink file or directory: {s}", .{entered}) };
-    var s: Scan = .{ .sources = sources, .opts = opts, .entries_left = ctx.bounds.entries_max, .rules = .{ .source_left = ctx.bounds.source_bytes_max }, .started = .now(ctx.io, .awake) };
+    const reserved: u32 = 2 * (256 * 1024 + 1) + 3 * (64 * 1024 + 1);
+    const initial = if (enrich) ctx.bounds.source_bytes_max -| reserved else ctx.bounds.source_bytes_max;
+    var s: Scan = .{ .sources = sources, .opts = opts, .entries_left = ctx.bounds.entries_max, .rules = .{ .source_left = initial }, .started = .now(ctx.io, .awake) };
     const base = if (kind == .file) std.fs.path.dirname(path) orelse "." else path;
-    const shown = if (kind == .file) std.fs.path.dirname(entered) orelse "." else entered;
+    const shown = if (kind == .file) std.fs.path.dirname(entered) orelse "" else entered;
     sources.base = base;
     const above = try s.rules.above(arena, ctx.tree, base);
     try s.rows.append(arena, .{ .path = "", .kind = .directory });
@@ -112,7 +114,7 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
     }
     const rows = s.rows.items[0..n];
     std.mem.sort(pages.Item, rows, {}, before_row);
-    p.retrieval = .{ .backend = pages.BACKEND, .outline_candidates = s.outlines, .source_bytes = s.bytes, .io_bytes = ctx.bounds.source_bytes_max - s.rules.source_left, .measured_files = root.measured_files, .source_stop = if (p.scan_partial) "partial scan/admission" else if (root.files == root.measured_files) "complete measured source" else "unmeasured source (size/budget/binary/read limits)", .selection_stop = if (n > 32) "candidate cap" else "no additional candidates", .relation_stop = "not requested" };
+    p.retrieval = .{ .backend = pages.BACKEND, .outline_candidates = s.outlines, .source_bytes = s.bytes, .io_bytes = initial - s.rules.source_left, .measured_files = root.measured_files, .source_stop = if (p.scan_partial) "partial scan/admission" else if (root.files == root.measured_files) "complete measured source" else "unmeasured source (size/budget/binary/read limits)", .selection_stop = if (n > 32) "candidate cap" else "no additional candidates", .relation_stop = "not requested" };
     const calls = try arena.alloc([]const u8, 1);
     const start = @min(opts.offset, n);
     calls[0] = if (start < n and rows[start].next_read != null) rows[start].next_read.? else try arena.print("grep{{path={f},pattern=\"\"}}", .{std.json.fmt(entered, .{})});
@@ -120,11 +122,26 @@ pub fn page(arena: Allocator, ctx: *const Context, path: []const u8, entered: []
     for (start..@min(n, start + opts.limit)) |i| {
         p.items = rows[start .. i + 1];
         continuation(&p, entered, i + 1, n);
-        try pages.render(arena, &p);
-        var sink: std.Io.Writer.Discarding = .init(&.{});
-        std.json.Stringify.value(p, pages.ENCODE, &sink.writer) catch return error.OutOfMemory;
-        if (sink.count + sink.writer.end + 1152 <= 12288) continue;
-        if (i == start) return .{ .failure = "scout row cannot be shown; narrow path/focus or read its outline" };
+        const fits = while (true) {
+            try pages.render(arena, &p);
+            if (try pages.fits(p, pages.FRAME_RESERVE + pages.NAVIGATION_RESERVE)) break true;
+            if (i != start) break false;
+            const row = &rows[start];
+            if (row.evidence != null) {
+                row.evidence = null;
+                continue;
+            }
+            const symbols = row.symbols orelse break false;
+            if (symbols.len == 0) break false;
+            row.symbols = if (symbols.len == 1) null else symbols[0 .. symbols.len - 1];
+            row.more_symbols += 1;
+            const name = try Rules.join(arena, shown, row.path);
+            row.outline = try arena.print("read{{path={f},outline=true}}", .{std.json.fmt(name, .{})});
+        };
+        if (fits) continue;
+        if (i == start) return .{
+            .failure = "scout row cannot be shown; narrow path/focus or read its outline",
+        };
         p.items = rows[start..i];
         continuation(&p, entered, i, n);
         break;
