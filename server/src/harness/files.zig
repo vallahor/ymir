@@ -559,6 +559,16 @@ fn load_stamped(
         return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
     const file = try open_read(arena, context, full);
     defer file.close(context.io);
+    return load_opened(arena, context, file, max, stamp);
+}
+
+fn load_opened(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    file: Io.File,
+    max: usize,
+    stamp: ?*?Stamp,
+) LoadError![]u8 {
     const before = if (stamp != null) file.stat(context.io) catch null else null;
     var reader = file.reader(context.io, &.{});
     const bytes = reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
@@ -572,6 +582,42 @@ fn load_stamped(
             first.ctime.nanoseconds == after.ctime.nanoseconds) stamp.?.* = Stamp.from_stat(first);
     }
     return bytes;
+}
+
+/// Walk to the admitted canonical name without following links. If the open yields a
+/// different object, do not use the search backend's records for this path either.
+fn load_search(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    real: []const u8,
+    stamp: *?Stamp,
+) (LoadError || error{WrongObject})![]u8 {
+    if (context.library_root != null)
+        return load_stamped(arena, context, full, GREP_FILE_BYTES_MAX, stamp);
+    const dir = std.fs.path.dirname(real) orelse return error.WrongObject;
+    const parent = confine.open_absolute_dir(context.io, dir) catch return error.WrongObject;
+    defer parent.close(context.io);
+    const entry = confine.open_child(context.io, parent, std.fs.path.basename(real)) catch |err|
+        switch (err) {
+            error.Skipped => return error.WrongObject,
+            else => return confine_error(err),
+        };
+    const file = switch (entry) {
+        .file => |file| file,
+        .folder => |folder| {
+            folder.close(context.io);
+            return error.WrongObject;
+        },
+    };
+    defer file.close(context.io);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const len = file.realPath(context.io, &buffer) catch return error.WrongObject;
+    checked_path(arena, buffer[0..len], real) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.WrongObject,
+    };
+    return load_opened(arena, context, file, GREP_FILE_BYTES_MAX, stamp);
 }
 
 fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8) LoadError!void {
@@ -1370,14 +1416,24 @@ fn search_admits(
     context: *const Context,
     full: []const u8,
 ) error{OutOfMemory}!bool {
-    if (rules.env_file(full)) return false;
+    return try search_path(arena, context, full) != null;
+}
+
+fn search_path(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+) error{OutOfMemory}!?[]const u8 {
+    if (rules.env_file(full)) return null;
     const real = Io.Dir.cwd().realPathFileAlloc(context.io, full, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+        else => return null,
     };
-    if (rules.env_file(real) or is_link(context.io, full)) return false;
-    const scope = context.search_scope orelse context.library_scope orelse return true;
-    return (try scope.check(scope.context, arena, real)).len == 0;
+    if (rules.env_file(real) or is_link(context.io, full)) return null;
+    if (context.search_scope orelse context.library_scope) |scope| {
+        if ((try scope.check(scope.context, arena, real)).len > 0) return null;
+    }
+    return real;
 }
 
 fn listing_stopped(
@@ -2963,11 +3019,12 @@ pub fn grep(
         var scratch_state: std.heap.ArenaAllocator = .init(arena);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
-        if (!try search_admits(scratch, context, file_full)) continue;
+        const real = try search_path(scratch, context, file_full) orelse continue;
         var stamp: ?Stamp = null;
-        const loaded = load_stamped(scratch, context, file_full, GREP_FILE_BYTES_MAX, &stamp);
+        const loaded = load_search(scratch, context, file_full, real, &stamp);
         const records = if (route == .rg) route.rg.get(file).?.items else null;
         const data = loaded catch |err| switch (err) {
+            error.WrongObject => continue,
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => if (records != null) "" else continue,
             else => |cause| if (records != null) "" else {
@@ -4608,6 +4665,29 @@ test "harness files: a refused rg hit changes no count" {
     const without = try grep(arena, &fixture.context, args, true, search);
     try testing.expectEqualStrings(without.text, with.text);
     try testing.expectEqualStrings(without.details_json, with.details_json);
+}
+
+test "harness files: grep rejects a handle that does not match the admitted path" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("src/a.zig", "const marker = 123;\n");
+    const args = "{\"path\":\"src/a.zig\",\"pattern\":\"marker\",\"expand\":\"definition\"}";
+    const cold = try fixture.search(grep, args, true);
+    try testing.expect(std.mem.find(u8, cold.text, "marker") != null);
+    const Probe = struct {
+        fn path(_: ?*anyopaque, _: Io.File, buffer: []u8) Io.File.RealPathError!usize {
+            const actual = "/other/file.zig";
+            @memcpy(buffer[0..actual.len], actual);
+            return actual.len;
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.fileRealPath = Probe.path;
+    fixture.context.io.vtable = &vtable;
+    const held = try fixture.search(grep, args, true);
+    try testing.expect(std.mem.find(u8, held.text, "const marker") == null);
+    try testing.expect(std.mem.find(u8, held.details_json, "const marker") == null);
 }
 
 test "harness files: searches omit a refused descendant and keep the admitted sibling" {
