@@ -3082,7 +3082,7 @@ test "agent core: tools mode all: every tool goes to the provider" {
     );
 }
 
-test "agent core: streamed codemode guide starts from the first script's tree" {
+test "agent core: finishing a streamed result keeps the tree observed at batch start" {
     const ShellScript = struct {
         dir: std.Io.Dir,
         streamed: bool,
@@ -3098,7 +3098,8 @@ test "agent core: streamed codemode guide starts from the first script's tree" {
             _: *const std.atomic.Value(bool),
         ) tools_module.Result {
             const script: *@This() = @ptrCast(@alignCast(context));
-            script.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "an effect" }) catch
+            // A save after the answer joined, while the batch receives the script result.
+            script.dir.writeFile(testing.io, .{ .sub_path = "new.txt", .data = "a save" }) catch
                 return .{ .text = "could not write new.txt", .is_error = true };
             return .{ .text = "shell result", .streamed = script.streamed };
         }
@@ -3136,10 +3137,7 @@ test "agent core: streamed codemode guide starts from the first script's tree" {
         try h.finish();
         try testing.expectEqual(2, h.server.bodies.items.len);
         const body = h.server.bodies.items[1];
-        const guide = if (streamed)
-            "[ymir guide] No change yet. Next: the remaining reads in one call."
-        else
-            "[ymir guide] Changed since the last verification: files a command changed.";
+        const guide = "[ymir guide] Changed since the last verification: files a command changed.";
         try testing.expect(std.mem.find(u8, body, "shell result") != null);
         if (std.mem.find(u8, body, guide) == null) {
             std.debug.print("streamed={}: expected {s} in {s}\n", .{ streamed, guide, body });

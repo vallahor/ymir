@@ -2868,7 +2868,6 @@ fn run_batch(native: *Native) TurnError!bool {
         slot.allowed = try native.admit_result(slot, native.gate.settle(arena, pending));
     }
     // The tree before the batch: a change no edit explains shows after it.
-    const first_batch = native.guide.print == null;
     try native.guide.begin(native.io, native.config.parts.cwd);
     // A long round keeps the cache warm; its pings end with the round, before its results.
     native.ping_round_start(slots[0..count_calls]);
@@ -2905,12 +2904,6 @@ fn run_batch(native: *Native) TurnError!bool {
                 after_calls = calls_buffer[0..1];
                 native.stream_ready = false;
                 try ran;
-                if (first_batch and order[0] == 0 and slots[0].result.streamed) {
-                    // The first streamed script belongs to the answer. Its tree is the
-                    // batch baseline, but its explicit edits still count from its call rows.
-                    native.guide.print = null;
-                    try native.guide.begin(native.io, native.config.parts.cwd);
-                }
             },
             .reads => try native.run_reads(slots[0..count_calls], order),
         }
