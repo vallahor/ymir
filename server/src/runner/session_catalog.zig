@@ -214,6 +214,7 @@ pub const SessionCatalog = struct {
             .finder = session.trees.finder(),
             .store = &session.recalls,
             .watches = &session.watches,
+            .secrets = inputs.harness.spill.secrets,
             .session = inputs.session,
             .semantic = session.lsp.semantic(),
             .inventory_settings = &EMPTY_TABLE,

@@ -81,23 +81,55 @@ pub fn stop(w: *Watches, id: []const u8) void {
     }
 }
 
-pub fn capture(w: *Watches, id: []const u8, args: []const u8, json: bool, text: []const u8) Allocator.Error!void {
-    std.debug.assert(id.len <= QUERY_MAX);
-    std.debug.assert(args.len <= QUERY_MAX);
+pub const Registration = struct {
+    key: []const u8,
+    args: []const u8,
+    json: bool,
+    body: []const u8,
+};
+
+pub fn capture(
+    w: *Watches,
+    id: []const u8,
+    args: []const u8,
+    json: bool,
+    text: []const u8,
+) Allocator.Error!void {
+    try w.accept(&.{.{ .key = id, .args = args, .json = json, .body = text }});
+}
+
+/// A worker packet can deliver up to four recipes. Install them together.
+pub fn accept(w: *Watches, registrations: []const Registration) Allocator.Error!void {
     w.mutex.lockUncancelable(w.io);
     defer w.mutex.unlock(w.io);
-    var at: usize = w.count;
-    for (w.items[0..w.count], 0..) |entry, i| {
-        if (std.mem.eql(u8, entry.key, id)) at = i;
+    var staged: [COUNT_MAX]?Entry = @splat(null);
+    defer for (staged) |entry| {
+        if (entry) |e| w.free(e);
+    };
+    var count = w.count;
+    for (registrations) |registration| {
+        const at = for (staged[0..count], 0..) |entry, i| {
+            const key_bytes = if (entry) |e| e.key else w.items[i].key;
+            if (std.mem.eql(u8, key_bytes, registration.key)) break i;
+        } else count;
+        if (at == COUNT_MAX) continue;
+        const kept = try w.gpa.dupe(u8, registration.key);
+        errdefer w.gpa.free(kept);
+        const args = try w.gpa.dupe(u8, registration.args);
+        errdefer w.gpa.free(args);
+        const body = try w.gpa.dupe(u8, clipped(registration.body));
+        if (staged[at]) |old| w.free(old);
+        staged[at] = .{ .key = kept, .args = args, .json = registration.json, .body = body };
+        if (at == count) count += 1;
     }
-    if (at == COUNT_MAX) return;
-    const kept = try w.gpa.dupe(u8, id);
-    errdefer w.gpa.free(kept);
-    const recipe = try w.gpa.dupe(u8, args);
-    errdefer w.gpa.free(recipe);
-    const body = try w.gpa.dupe(u8, clipped(text));
-    if (at < w.count) w.free(w.items[at]) else w.count += 1;
-    w.items[at] = .{ .key = kept, .args = recipe, .json = json, .body = body };
+    for (staged[0..count], 0..) |*entry, at| {
+        if (entry.*) |e| {
+            if (at < w.count) w.free(w.items[at]);
+            w.items[at] = e;
+            entry.* = null;
+        }
+    }
+    w.count = count;
 }
 fn clipped(text: []const u8) []const u8 {
     var end = @min(text.len, BYTES_MAX);

@@ -951,6 +951,63 @@ test "scout watch: stop waits for a staged notice and prevents another replay" {
     try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
 }
 
+test "scout watch: do not capture omitted worker output" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files: [64]File = undefined;
+    for (&files, 0..) |*file, i| file.* = .{
+        .path = try arena.print("src/orientation-evidence-file-{d}.md", .{i}),
+        .data = "# Evidence\n",
+    };
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    const worker = @import("../workers/start_scout.zig");
+    const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
+    const recipes = try std.json.parseFromSliceLeaky(Value, arena,
+        "[{\"path\":\"src\",\"mode\":\"tree\",\"watch\":true}]", .{});
+    const seed = try worker.prepare(arena, receiver, recipes, null);
+    try testing.expect(!seed.failed);
+    const omitted = try worker.receive_bounded(arena, receiver, seed.text, "", 22_000);
+    try testing.expect(std.mem.find(u8, omitted, "\n[remaining queries omitted]\n") != null);
+    try testing.expect(fixture.memory.reads > 0);
+    try testing.expectEqual(0, watches.count);
+    const accepted = try worker.receive_bounded(arena, receiver, seed.text, "", 0);
+    try testing.expect(std.mem.find(u8, accepted, "orientation-evidence-file-0.md") != null);
+    try testing.expectEqual(1, watches.count);
+}
+
+test "scout watch: mask the delivered baseline and the changed notice" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const token = "ghp_" ++ "1234567890abcdefghijklmnopqrstuv12345678";
+    var files = [_]File{.{ .path = "file.md", .data = "# Alpha " ++ token ++ "\n" }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    const args = "{\"path\":\"file.md\",\"watch\":true}";
+    const result = try fixture.scout.call(arena, args, false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "[secret: github_token]") != null);
+    try testing.expect(std.mem.find(u8, result.text, token) == null);
+    try testing.expectEqualStrings(result.text, watches.items[0].body);
+    files[0].data = "# Bravo " ++ token ++ "\n";
+    var stop: std.atomic.Value(bool) = .init(false);
+    const changed = try fixture.scout.refresh(arena, .none, &stop);
+    try testing.expectEqual(1, changed.len);
+    try testing.expect(std.mem.find(u8, changed[0], "Bravo") != null);
+    try testing.expect(std.mem.find(u8, changed[0], "[secret: github_token]") != null);
+    try testing.expect(std.mem.find(u8, changed[0], token) == null);
+}
+
 test "scout watch: bound the recipes and ignore navigation changes" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

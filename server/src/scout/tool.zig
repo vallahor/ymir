@@ -5,6 +5,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const secret_mask = @import("../agent/secret_mask.zig");
 const JsonValue = std.json.Value;
 const catalog_module = @import("../codemode/catalog.zig");
 const tree_module = @import("tree.zig");
@@ -67,6 +68,7 @@ pub const Scout = struct {
     session: []const u8,
     bounds: query.Bounds = .{},
     watches: ?*Watches = null,
+    secrets: ?*secret_mask.Known = null,
     /// The language server's references; null: syntax answers.
     semantic: ?query.Semantic = null,
     inventory_client: ?*@import("../lsp/client.zig").Client = null,
@@ -92,15 +94,18 @@ pub const Scout = struct {
         args_json: []const u8,
         structured: bool,
     ) Allocator.Error!Result {
-        return scout.execute(arena, args_json, structured, true);
+        var ticket: ?Watches.Registration = null;
+        const result = try scout.execute(arena, args_json, structured, &ticket);
+        if (ticket) |registration| try scout.watches.?.accept(&.{registration});
+        return result;
     }
 
-    fn execute(
+    pub fn execute(
         scout: *Scout,
         arena: Allocator,
         args_json: []const u8,
         structured: bool,
-        capture: bool,
+        ticket: ?*?Watches.Registration,
     ) Allocator.Error!Result {
         var request = std.json.parseFromSliceLeaky(
             JsonValue,
@@ -112,7 +117,7 @@ pub const Scout = struct {
             else => return failure("scout arguments must be a JSON object"),
         };
         const explicit = query.get(request, "watch");
-        const id = if (capture and args_json.len <= Watches.QUERY_MAX and
+        const id = if (ticket != null and args_json.len <= Watches.QUERY_MAX and
             explicit != null and explicit.? == .bool)
             try Watches.key(arena, scout.access_tree().checkout, request)
         else
@@ -211,14 +216,24 @@ pub const Scout = struct {
                     shown = out.written();
                 }
             };
-            const result = scout_result(try dispatch.with_problems(arena, .{
+            var result = scout_result(try dispatch.with_problems(arena, .{
                 .text = shown,
                 .details_json = if (structured) encoded else "",
             }));
-            if (id) |key| if (scout.watches) |watches| {
-                const body = try watch_body(arena, opts.json, result.text);
-                try watches.capture(key, args_json, opts.json, body);
-            };
+            if (opts.watch) {
+                result.text = (try secret_mask.mask(arena, result.text, scout.secrets)).text;
+                if (structured) result.details_json = (try secret_mask.mask_json(
+                    arena, result.details_json, scout.secrets,
+                )).text;
+                if (id) |key| if (scout.watches != null) {
+                    ticket.?.* = .{
+                        .key = key,
+                        .args = try arena.dupe(u8, args_json),
+                        .json = opts.json,
+                        .body = try watch_body(arena, opts.json, result.text),
+                    };
+                };
+            }
             return result;
         }
         const outcome = if (query.get(request, "investigation_id") != null or
@@ -269,7 +284,7 @@ pub const Scout = struct {
                 .allow => {},
                 .deny, .ask => continue,
             }
-            const result = try scout.execute(arena, entry.args, false, false);
+            const result = try scout.execute(arena, entry.args, false, null);
             if (result.failed or stop.load(.acquire)) continue;
             const body = try watch_body(arena, entry.json, result.text);
             if (try w.changed(arena, index, body)) |change| {
@@ -1048,6 +1063,7 @@ pub const ScoutCatalog = struct {
         used: bool = false,
         memory: std.heap.ArenaAllocator,
         result: Result = .{ .text = "" },
+        ticket: ?Watches.Registration = null,
     };
 
     const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
@@ -1099,10 +1115,13 @@ pub const ScoutCatalog = struct {
         for (&scout_catalog.slots, 0..) |*slot, index| {
             if (slot.used) continue;
             _ = slot.memory.reset(.retain_capacity);
+            slot.ticket = null;
             slot.result = if (stop.load(.acquire))
                 failure("interrupted")
             else
-                try scout_catalog.scout.call(slot.memory.allocator(), args_json, options.structured);
+                try scout_catalog.scout.execute(
+                    slot.memory.allocator(), args_json, options.structured, &slot.ticket,
+                );
             slot.used = true;
             return @fromBackingInt(SCOUT_BIT | @as(u32, @intCast(index)));
         }
@@ -1118,10 +1137,12 @@ pub const ScoutCatalog = struct {
         const slot = &scout_catalog.slots[index];
         assert(slot.used);
         slot.used = false;
-        return .{
+        const result: Result = .{
             .text = try arena.dupe(u8, slot.result.text),
             .details_json = try arena.dupe(u8, slot.result.details_json),
             .failed = slot.result.failed,
         };
+        if (slot.ticket) |registration| try scout_catalog.scout.watches.?.accept(&.{registration});
+        return result;
     }
 };
