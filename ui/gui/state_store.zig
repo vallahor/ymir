@@ -136,8 +136,17 @@ pub fn start_at(
     defer dir.close(io);
     if (dir.statFile(io, "ymir.db", .{ .follow_symlinks = false })) |_| {
         if (!journals_empty(dir, io)) return .launch;
-        const db_path = try std.fs.path.join(arena, &.{ path, "ymir.db" });
-        var db = state_db.Db.open_checkpoint(arena, try arena.dupeSentinel(u8, db_path, 0)) catch |err|
+        // The immutable view refuses a link in any component (macOS /var, /tmp), so it
+        // opens through the real path of the folder already open.
+        const real = dir.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.StateUnreadable,
+        };
+        const db_path = try std.fs.path.join(arena, &.{ real, "ymir.db" });
+        var db = state_db.Db.open_checkpoint(
+            arena,
+            try arena.dupeSentinel(u8, db_path, 0),
+        ) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.StateUnreadable,
@@ -162,7 +171,11 @@ pub fn start_at(
 /// True when no journal of ymir.db holds data, so the immutable view is the database.
 fn journals_empty(dir: Dir, io: Io) bool {
     for ([_][]const u8{ "ymir.db-wal", "ymir.db-journal" }) |name| {
-        const stat = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const stat = dir.statFile(
+            io,
+            name,
+            .{ .follow_symlinks = false },
+        ) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return false,
         };
