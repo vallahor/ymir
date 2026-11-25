@@ -229,9 +229,56 @@ test "sandbox macos: retry an unresolved denial at child start" {
     const snapshot = try profile.for_launch(arena);
     const target = try std.fs.path.join(arena, &.{ f.root, "file" });
     try testing.expectEqualStrings(target, snapshot.deny[0].path);
-    var output = try f.bash(&profile, "true");
+    var output = try f.bash(&profile, "echo changed > file");
     defer output.deinit(testing.allocator);
-    try testing.expect(output.end.success());
+    try testing.expect(refused(&output));
+    var control = try f.bash(&profile, "echo ok > neighbor && cat file");
+    defer control.deinit(testing.allocator);
+    try testing.expect(control.end.success());
+    try testing.expectEqualStrings("fixture", control.stdout);
+}
+
+test "sandbox macos: select a recovered hide against own at launch" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const io = testing.io;
+    try f.tmp.dir.symLink(io, "../../out/file", "root/locked/name", .{});
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "out/file", .data = "fixture" });
+    const dir = try f.tmp.dir.openDir(io, "root/locked", .{});
+    defer dir.close(io);
+    const mode = (try dir.stat(io)).permissions;
+    try dir.setPermissions(io, .fromMode(0));
+    defer dir.setPermissions(io, mode) catch |err| {
+        std.debug.panic("could not restore fixture permissions: {t}", .{err});
+    };
+    const name = try std.fs.path.join(arena, &.{ f.root, "locked/name" });
+    if (paths.real_path(arena, io, name)) |_| return error.SkipZigTest else |err| {
+        try testing.expectEqual(error.AccessDenied, err);
+    }
+    const out = try std.fs.path.join(arena, &.{ f.base, "out" });
+    var profiles: [2]Profile = undefined;
+    for ([2][]const u8{ f.root, out }, &profiles) |own, *profile| {
+        profile.* = try Profile.build(arena, io, .{
+            .write = &.{},
+            .own = &.{own},
+            .hide = &.{.{ .path = name, .tree = false }},
+        });
+        try testing.expectError(error.PathUnresolved, profile.for_launch(arena));
+    }
+    try dir.setPermissions(io, mode);
+    const outside = try profiles[0].for_launch(arena);
+    try testing.expectEqual(1, outside.hide.len);
+    const inside = try profiles[1].for_launch(arena);
+    try testing.expectEqual(0, inside.hide.len);
+    var denied = try f.bash(&profiles[0], "cat ../out/file");
+    defer denied.deinit(testing.allocator);
+    try testing.expect(refused(&denied));
+    var allowed = try f.bash(&profiles[1], "cat ../out/file");
+    defer allowed.deinit(testing.allocator);
+    try testing.expect(allowed.end.success());
+    try testing.expectEqualStrings("fixture", allowed.stdout);
 }
 
 test "sandbox macos: an own alias does not remove an explicit hide" {

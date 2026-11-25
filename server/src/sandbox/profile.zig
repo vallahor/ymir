@@ -54,6 +54,7 @@ const Retry = struct {
     names: []const []const u8,
     raw: []const []const u8,
     files: []const []const u8,
+    own_names: []const []const u8,
     home: []const u8,
 };
 
@@ -102,6 +103,7 @@ pub const NetMode = enum {
 
 /// An ordered rule on a tree under the write roots: a later rule wins.
 pub const Rule = struct {
+    retry_name: ?[]const u8 = null,
     path: []const u8,
     write: bool,
 };
@@ -109,6 +111,7 @@ pub const Rule = struct {
 /// A tree that a `deny file.write` (`read` false) or `deny file.read` (`read` true: no read and
 /// no write) rule denies. `why` names the rule and its layer for the refusal's hint line.
 pub const Deny = struct {
+    retry_name: ?[]const u8 = null,
     path: []const u8,
     read: bool,
     why: []const u8,
@@ -116,6 +119,7 @@ pub const Deny = struct {
 
 /// A path no process may read or write: a tree, or one file.
 pub const Hide = struct {
+    retry_name: ?[]const u8 = null,
     path: []const u8,
     tree: bool,
 };
@@ -321,11 +325,15 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         }
     }
     for (inputs.rules) |rule| {
-        const path = if (rule.write)
-            try grant_path(arena, io, rule.path) orelse continue
+        const entry: DenialPath = if (rule.write)
+            .{ .path = try grant_path(arena, io, rule.path) orelse continue }
         else
-            try denial_path(arena, io, rule.path, &unresolved);
-        try rules.append(arena, .{ .path = path, .write = rule.write });
+            try marked_path(arena, io, rule.path, &unresolved);
+        try rules.append(arena, .{
+            .path = entry.path,
+            .retry_name = entry.retry_name,
+            .write = rule.write,
+        });
     }
 
     if (inputs.read_only_files.len > LIST_MAX) return error.TooManyEntries;
@@ -338,13 +346,16 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             error.OutOfMemory => return error.OutOfMemory,
             else => "",
         };
-        const real = if (target.len != 0)
-            target.*
+        const entry: DenialPath = if (target.len != 0)
+            .{ .path = target.* }
         else
-            try denial_path(arena, io, path, &unresolved);
-        if (contains(protected.items, real)) continue;
-        try protected.append(arena, real);
-        try rules.append(arena, .{ .path = real, .write = false });
+            try marked_path(arena, io, path, &unresolved);
+        try append_unique(arena, &protected, entry.path);
+        try rules.append(arena, .{
+            .path = entry.path,
+            .retry_name = entry.retry_name,
+            .write = false,
+        });
     }
 
     var own: std.ArrayList([]const u8) = .empty;
@@ -356,24 +367,26 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     }
     var hide: std.ArrayList(Hide) = .empty;
     for (inputs.hide) |item| {
-        const real = try denial_path(arena, io, item.path, &unresolved);
+        const entry = try marked_path(arena, io, item.path, &unresolved);
         // A grant through an alias must not exempt the real tree from a separate hide.
-        if (is_own(own_names.items, real)) continue;
-        try hide.append(arena, .{ .path = real, .tree = item.tree });
+        if (entry.retry_name == null and is_own(own_names.items, entry.path)) continue;
+        try hide.append(arena, .{
+            .path = entry.path,
+            .retry_name = entry.retry_name,
+            .tree = item.tree,
+        });
     }
     var deny: std.ArrayList(Deny) = .empty;
     for (inputs.deny) |item| {
         const folder = is_folder(io, item.pattern);
         const tree = glob_tree(item.pattern, folder) orelse continue;
-        try deny.append(
-            arena,
-            .{ .path = try denial_path(
-                arena,
-                io,
-                tree,
-                &unresolved,
-            ), .read = item.read, .why = item.why },
-        );
+        const entry = try marked_path(arena, io, tree, &unresolved);
+        try deny.append(arena, .{
+            .path = entry.path,
+            .retry_name = entry.retry_name,
+            .read = item.read,
+            .why = item.why,
+        });
     }
     if (inputs.sockets_deny.len > LIST_MAX) return error.TooManyEntries;
     const names = try copy_names(arena, inputs.sockets_deny);
@@ -424,6 +437,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         .retry = if (unresolved.items.len == 0) null else .{
             .names = unresolved.items,
             .raw = try copy_names(arena, raw.items),
+            .own_names = try copy_names(arena, own_names.items),
             .files = try copy_names(arena, inputs.read_only_files),
             .home = home,
         },
@@ -755,14 +769,26 @@ fn denial_path(
     path: []const u8,
     unresolved: *std.ArrayList([]const u8),
 ) BuildError![]const u8 {
-    return required_path(arena, io, path) catch |err| switch (err) {
+    return (try marked_path(arena, io, path, unresolved)).path;
+}
+
+const DenialPath = struct { path: []const u8, retry_name: ?[]const u8 = null };
+
+fn marked_path(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    unresolved: *std.ArrayList([]const u8),
+) BuildError!DenialPath {
+    const real = required_path(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PathUnresolved => {
             const name = try arena.dupe(u8, path);
             try append_unique(arena, unresolved, name);
-            return name;
+            return .{ .path = name, .retry_name = name };
         },
     };
+    return .{ .path = real };
 }
 
 fn required_path(arena: std.mem.Allocator, io: std.Io, name: []const u8) ResolveError![]const u8 {
@@ -783,14 +809,32 @@ fn refresh_denials(
     for (retry.names) |name| try targets.put(arena, name, try required_path(arena, io, name));
     const rules = try arena.dupe(Rule, profile.write_rules);
     for (rules) |*rule| {
-        if (!rule.write) rule.path = targets.get(rule.path) orelse rule.path;
+        if (rule.retry_name) |name| {
+            rule.path = targets.get(name).?;
+            rule.retry_name = null;
+        }
     }
     profile.write_rules = rules;
     const hides = try arena.dupe(Hide, profile.hide);
-    for (hides) |*item| item.path = targets.get(item.path) orelse item.path;
-    profile.hide = hides;
+    var kept: usize = 0;
+    for (profile.hide) |original| {
+        var item = original;
+        if (item.retry_name) |name| {
+            item.path = targets.get(name).?;
+            if (is_own(retry.own_names, item.path)) continue;
+            item.retry_name = null;
+        }
+        hides[kept] = item;
+        kept += 1;
+    }
+    profile.hide = hides[0..kept];
     const denies = try arena.dupe(Deny, profile.deny);
-    for (denies) |*item| item.path = targets.get(item.path) orelse item.path;
+    for (denies) |*item| {
+        if (item.retry_name) |name| {
+            item.path = targets.get(name).?;
+            item.retry_name = null;
+        }
+    }
     profile.deny = denies;
     var failed: std.ArrayList([]const u8) = .empty;
     profile.guarded = try guarded_folders(arena, io, profile, retry.raw, retry.home, &failed);
