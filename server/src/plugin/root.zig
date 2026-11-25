@@ -27,6 +27,7 @@ test {
     _ = check;
     _ = consent;
     _ = Host;
+    _ = cli;
     _ = service;
     _ = @import("custom_wire_test.zig");
     _ = @import("service_test.zig");

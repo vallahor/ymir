@@ -95,7 +95,13 @@ const Flag = enum { @"--listen", @"--project", @"--state" };
 
 const Options = struct { listen: ?[]const u8, state: ?[]const u8, roots: std.ArrayList([]const u8) };
 
-pub fn parse(arena: std.mem.Allocator, args: []const []const u8, err_out: *std.Io.Writer) !?Options {
+pub const ParseError = std.Io.Writer.Error || std.mem.Allocator.Error;
+
+pub fn parse(
+    arena: std.mem.Allocator,
+    args: []const []const u8,
+    err_out: *std.Io.Writer,
+) ParseError!?Options {
     var listen: ?[]const u8 = null;
     var state: ?[]const u8 = null;
     var roots: std.ArrayList([]const u8) = .empty;
@@ -299,4 +305,9 @@ test "host serve: a bench variable at the start gives one warning line; none giv
     const line = BENCH_HEAD ++ " YMIR_TOOLS=codemode, CTX_AT=24?000, YMIR_RUN_STATS=/w/" ++
         kept ++ BENCH_TAIL;
     try testing.expectEqualStrings(line, out.written());
+}
+
+test "host flags: parse names its error set" {
+    const Return = @typeInfo(@TypeOf(parse)).@"fn".return_type.?;
+    try std.testing.expect(Return == ParseError!?Options);
 }

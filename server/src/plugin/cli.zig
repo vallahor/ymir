@@ -23,7 +23,9 @@ const POSITIONAL_MAX = 3;
 
 const Options = struct { positional: [POSITIONAL_MAX][]const u8, action: Action, root: []const u8, state: ?[]const u8 };
 
-pub fn parse(args: []const []const u8, err: *Writer) !?Options {
+pub const ParseError = Writer.Error;
+
+pub fn parse(args: []const []const u8, err: *Writer) ParseError!?Options {
     var positional: [POSITIONAL_MAX][]const u8 = undefined;
     var count: usize = 0;
     var root_flag: []const u8 = ".";
@@ -115,7 +117,12 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
     return 0;
 }
 
-fn usage(err: *Writer, why: []const u8) !?Options {
+fn usage(err: *Writer, why: []const u8) ParseError!?Options {
     try err.print("plugin: {s}\n" ++ USAGE, .{why});
     return null;
+}
+
+test "plugin flags: parse names its error set" {
+    const Return = @typeInfo(@TypeOf(parse)).@"fn".return_type.?;
+    try std.testing.expect(Return == ParseError!?Options);
 }
