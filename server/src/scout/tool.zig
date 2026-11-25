@@ -155,27 +155,24 @@ pub const Scout = struct {
         if (access.base.read_scope != null) try access.pin_external(arena, cleaned);
         const context = scout.followup_context(access.view(), dispatch.used.items, full_policy);
         if (inventory) |opts| {
-            if (cleaned.len != 1 or
-                query.get(request, "paths") != null)
-                return dispatch_failure(arena, &dispatch, INVENTORY_MISSING);
             if (try followup.blocked_source(arena, context.tree, cleaned)) |reason|
                 return dispatch_failure(arena, &dispatch, reason);
-            const external = @import("inventory_external.zig");
-            const entered = try inventory_controls.entered_roots(arena, request);
-            const result = if (std.fs.path.isAbsolute(cleaned[0]))
-                try external.page(arena, context.tree, cleaned[0], entered[0], opts, scout.bounds.entries_max, external.BYTES_MAX)
-            else
-                try @import("inventory_local.zig").page(arena, &context, cleaned[0], entered[0], opts);
-            const page = switch (result) {
+            const packet = switch (try @import("inventory_packet.zig").make(
+                arena,
+                &context,
+                request,
+                cleaned,
+                opts,
+            )) {
                 .failure => |reason| return dispatch_failure(arena, &dispatch, reason),
-                .page => |p| p,
+                .ready => |ready| ready,
             };
-            const encoded = try std.json.Stringify.valueAlloc(arena, page, @import("inventory_page.zig").ENCODE);
-            const rows = if (opts.json) encoded else page.text;
-            if (rows.len > scout.bounds.packet_bytes_max)
-                return dispatch_failure(arena, &dispatch, "scout packet exceeds output bound; narrow scopes");
+            const encoded = packet.encoded;
+            const rows = if (opts.json) encoded else packet.text;
             var shown = rows;
-            if (!opts.json and !opts.watch and scout.session.len != 0) if (scout.store) |store| {
+            if (!opts.json and !opts.watch and scout.session.len != 0 and
+                rows.len + RECALL_FRAME_BYTES <= scout.bounds.packet_bytes_max) if (scout.store) |store|
+            {
                 const scope = try request_scope(arena, &dispatch, context.tree.checkout, cleaned);
                 if (try store.put_evidence(arena, .{
                     .text = rows,
@@ -756,12 +753,6 @@ const Plain = union(enum) {
     inventory: inventory_controls.Options,
     failure: []const u8,
 };
-
-/// The controls of the inventory listing, which a plain scout without symbol or pattern asks
-/// for. That listing is not built here yet: the call fails and names them.
-const INVENTORY_MISSING = "scout depth, offset, limit, mode, watch=true and an external path " ++
-    "without symbol or pattern need the inventory listing, which is not available; use " ++
-    "queries: tools.scout{path=\"src\",queries={{id=\"o\",op=\"orient\"}}}";
 
 /// A plain scout (no queries, expand, run, investigation_id or mode) as the reference reads it
 /// (a0301b53d:src/harness/scout_scopes.odin:128-145): `symbol` gives one symbols query,

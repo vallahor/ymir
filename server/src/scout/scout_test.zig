@@ -873,6 +873,37 @@ fn expect_line(text: []const u8, expected: []const u8) !void {
     return error.TestUnexpectedResult;
 }
 
+test "scout inventory: a cursor advances to the next root without reading past it" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&.{
+        .{ .path = "a/f.txt", .data = "one" },
+        .{ .path = "b/g.txt", .data = "two" },
+    });
+    defer fixture.deinit();
+    const prefix = "{\"paths\":[\"a\",\"b\"],\"json\":true,\"mode\":\"tree\",\"offset\":";
+    try expect_refusal(&fixture.scout, arena, prefix ++ "40002}", "offset exceeds selected roots");
+    try testing.expectEqual(0, fixture.memory.reads);
+    const first = try fixture.scout.call(arena, prefix ++ "0}", false);
+    try testing.expect(!first.failed);
+    const a = (try std.json.parseFromSliceLeaky(Value, arena, first.text, .{})).object;
+    try testing.expectEqualStrings("a", a.get("path").?.string);
+    const next = a.get("next").?.object;
+    try testing.expectEqual(20001, next.get("offset").?.integer);
+    try testing.expect(next.get("json") == null);
+    try testing.expectEqual(2, next.get("paths").?.array.items.len);
+    try testing.expectEqual(1, fixture.memory.reads);
+    const second = try fixture.scout.call(arena, prefix ++ "20001}", false);
+    try testing.expect(!second.failed);
+    const b = (try std.json.parseFromSliceLeaky(Value, arena, second.text, .{})).object;
+    try testing.expectEqualStrings("b", b.get("path").?.string);
+    try testing.expect(b.get("next") == null);
+    try testing.expect(!b.get("more").?.bool);
+    try testing.expectEqual(2, fixture.memory.reads);
+}
+
 test "scout inventory: declarations cite measured source and stop before the next page" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
