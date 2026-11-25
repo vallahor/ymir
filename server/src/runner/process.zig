@@ -2331,7 +2331,6 @@ const TrustFeed = struct {
         feed.models.set_parts(parts);
         feed.parts.admitted_root = launch_root;
         feed.parts.admitted_mark = mark;
-        feed.parts.mark_unread.store(false, .monotonic);
         feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
@@ -2364,9 +2363,6 @@ const PartsFeed = struct {
     /// The mark of `admitted_root` at the trust; null: it did not read or named another tree.
     /// Written before `trusted`.
     admitted_mark: ?TreeMark = null,
-    /// A request did not read the launch tree's mark: no later request loads the tree's files
-    /// until the next trust, so each request gives the same prompt.
-    mark_unread: std.atomic.Value(bool) = .init(false),
 
     fn source(feed: *PartsFeed) Native.PartsSource {
         return .{ .context = feed, .fresh_fn = fresh };
@@ -2409,8 +2405,8 @@ const PartsFeed = struct {
     }
 
     /// The tree whose files do not load when the launch folder's tree is not the admitted one
-    /// now; null: it is. A mark that did not read gives the admitted root on each request
-    /// until the next trust.
+    /// now; null: it is. A mark that does not read now gives the admitted root for this
+    /// request only: the next request reads the mark again.
     fn tree_change(
         feed: *PartsFeed,
         arena: std.mem.Allocator,
@@ -2418,11 +2414,7 @@ const PartsFeed = struct {
         admitted: ?TreeMark,
     ) error{OutOfMemory}!?[]const u8 {
         const before = admitted orelse return admitted_root;
-        if (feed.mark_unread.load(.acquire)) return admitted_root;
-        const now = try tree_mark(arena, feed.io, feed.launch) orelse {
-            feed.mark_unread.store(true, .release);
-            return admitted_root;
-        };
+        const now = try tree_mark(arena, feed.io, feed.launch) orelse return admitted_root;
         return if (before.equal(now)) null else now.root;
     }
 };
@@ -11504,6 +11496,63 @@ test "runner process: a mark of another tree than the resolved root admits no fi
             try testing.expect(std.mem.find(u8, tail, "OUTER-RULES-318") == null);
         }
     }
+}
+
+test "runner process: a launch folder away for one request loads its tree again at the next" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "ROOT-RULES-845" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "SUB-RULES-273" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    try test_git_init(arena, root);
+    // The start marks and resolves the launch tree once, as `run` does.
+    const start_read = try tree_mark(arena, io, launch);
+    try testing.expect(start_read != null);
+    const start_root = try launch_tree(arena, io, launch);
+    try testing.expectEqualStrings(root, start_root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var parts_feed: PartsFeed = .{
+        .io = TestSpawns.io(io),
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = start_root,
+        .start_mark = mark_at_root(start_read, start_root),
+        .home = "",
+        .answer = .{ .trusted = true, .root = root },
+    };
+    const source = parts_feed.source();
+    TestSpawns.count = 0;
+    // A tool step removes the launch folder (`git switch`, `git stash -u`), then makes it again.
+    for (0..3) |index| {
+        if (index == 1) try tmp.dir.deleteTree(io, "repo/sub");
+        if (index == 2) {
+            try tmp.dir.createDirPath(io, "repo/sub");
+            const file: std.Io.Dir.WriteFileOptions = .{
+                .sub_path = "repo/sub/AGENTS.md",
+                .data = "SUB-RULES-273",
+            };
+            try tmp.dir.writeFile(io, file);
+        }
+        var request: prompt.Parts = .{ .cwd = launch, .date = "2026-11-22" };
+        try source.fresh_fn(source.context, arena, &request);
+        var written: std.Io.Writer.Allocating = .init(arena);
+        try prompt.write_tail(&written.writer, request);
+        const tail = written.written();
+        const loads = index != 1;
+        try testing.expectEqual(loads, std.mem.find(u8, tail, "ROOT-RULES-845") != null);
+        try testing.expectEqual(loads, std.mem.find(u8, tail, "SUB-RULES-273") != null);
+    }
+    try testing.expectEqual(0, TestSpawns.count);
 }
 
 const HandoffProcess = struct {
