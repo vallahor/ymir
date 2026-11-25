@@ -699,6 +699,7 @@ const Rules = struct {
         const room = @min(scan.bounds.file_bytes_max, scan.source_left -| 1);
         const read = try scan.tree.read(scan.arena, path, room);
         if (read.missing) {
+            if (read.refused) scan.partial = true;
             rules.ignore.release();
             return null;
         }

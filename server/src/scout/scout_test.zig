@@ -886,6 +886,29 @@ test "scout tool: a denied ignore file is not read and stops the scan as partial
     try testing.expectEqual(1, fixture.memory.reads);
 }
 
+test "scout tool: a linked ignore file leaves the visible hit and marks the scan partial" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules", .data = "visible.py\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "visible.py", .data = "needle\n" });
+    try tmp.dir.symLink(io, "rules", ".ignore", .{});
+    var disk: tree_module.DiskTree = .{ .io = io, .root = tmp.dir };
+    var fixture: Fixture = undefined;
+    fixture.init(&.{});
+    defer fixture.deinit();
+    fixture.scout.tree = disk.tree();
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const result = try fixture.scout.call(state.allocator(),
+        \\{"path":".","queries":[{"id":"o","op":"occurrences","pattern":"needle"}]}
+    , false);
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.find(u8, result.text, "o (occurrences): ok; partial;") != null);
+    try testing.expect(std.mem.find(u8, result.text, "visible.py") != null);
+}
+
 const DISCOVER =
     \\{"path":"src","queries":[{"id":"s","op":"symbols","symbol":"use"}]}
 ;
