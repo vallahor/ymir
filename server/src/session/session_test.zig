@@ -96,6 +96,35 @@ test "session: the writer lock refuses a second writer before it writes a byte" 
     try testing.expectEqualSlices(u8, before[1], after[1]);
 }
 
+test "session: an append after a row written outside the writer goes on after the last seq" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.db("s_1");
+    defer testing.allocator.free(path);
+    var writer = try session.Writer.open(testing.allocator, testing.io, path, "s_1", T0);
+    defer writer.close();
+    try testing.expectEqual(
+        @as(i64, 1),
+        try writer.append(T0, raw_event(.@"turn.started", "t_1", "{}"), null),
+    );
+    try writer.db.exec("INSERT INTO event (seq, type, turn, item, author, at, data) " ++
+        "VALUES (2, 'turn.completed', 't_1', '', '', 0, '{}'), " ++
+        "(3, 'turn.started', 't_2', '', '', 0, '{}')");
+    try testing.expectEqual(@as(i64, 1), writer.last_seq);
+    try testing.expectEqual(
+        @as(i64, 4),
+        try writer.append(T0, raw_event(.@"turn.completed", "t_2", "{}"), null),
+    );
+    try testing.expectEqual(@as(i64, 4), writer.last_seq);
+    try testing.expectEqualStrings(
+        \\{"seq":4,"session":"s_1","turn":"t_2","type":"turn.completed","at":"2026-01-02T03:05:00.000Z","data":{}}
+    , writer.params_json());
+    try testing.expectEqual(
+        @as(i64, 5),
+        try writer.append(T0, raw_event(.@"turn.started", "t_3", "{}"), null),
+    );
+}
+
 test "session: seq goes on after a reopen; meta keeps its first created" {
     var dir = try TestDir.init();
     defer dir.deinit();

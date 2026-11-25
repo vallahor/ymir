@@ -209,39 +209,38 @@ pub const Writer = struct {
         writer.db.begin_immediate() catch return error.Store;
         errdefer writer.db.rollback();
         // Another writer cannot hold the lock, but a seq past `last_seq` (a file changed
-        // while no runner held it) must not break the insert.
-        const top = top: {
-            const query = writer.prepare(.top, "SELECT COALESCE(MAX(seq), 0) FROM event") catch
-                return error.Store;
-            defer release(query);
-            const has_row = query.step() catch return error.Store;
-            assert(has_row);
-            break :top query.column_int(0);
-        };
-        const seq = @max(writer.last_seq, top) + 1;
-        event.seq = seq;
-        writer.params.clearRetainingCapacity();
-        writer.scratch.clearRetainingCapacity();
-        if (@TypeOf(item) == ItemSource) {
-            try codec.encode(&writer.scratch.writer, event.data);
-            const envelope: protocol.Event = .{
-                .seq = event.seq,
-                .session = event.session,
+        // while no runner held it) must not break the insert: after a failed insert the
+        // table's last seq is read, and the insert goes on after it once.
+        var seq = writer.last_seq + 1;
+        for (0..2) |attempt| {
+            event.seq = seq;
+            writer.params.clearRetainingCapacity();
+            writer.scratch.clearRetainingCapacity();
+            if (@TypeOf(item) == ItemSource) {
+                try codec.encode(&writer.scratch.writer, event.data);
+                const envelope: protocol.Event = .{
+                    .seq = event.seq,
+                    .session = event.session,
+                    .turn = event.turn,
+                    .item = event.item,
+                    .type = event.type,
+                    .author = event.author,
+                    .at = event.at,
+                    .data = .{ .json = writer.scratch.written() },
+                };
+                try codec.encode(&writer.params.writer, envelope);
+            } else try codec.encode(&writer.params.writer, event);
+            const fields: EventFields = .{
+                .type = event.type,
                 .turn = event.turn,
                 .item = event.item,
-                .type = event.type,
                 .author = event.author,
-                .at = event.at,
-                .data = .{ .json = writer.scratch.written() },
             };
-            try codec.encode(&writer.params.writer, envelope);
-        } else try codec.encode(&writer.params.writer, event);
-        writer.insert_event(seq, at_ms, .{
-            .type = event.type,
-            .turn = event.turn,
-            .item = event.item,
-            .author = event.author,
-        }) catch return error.Store;
+            if (writer.insert_event(seq, at_ms, fields)) |_| break else |_| {}
+            const top = writer.seq_top() catch return error.Store;
+            if (attempt > 0 or top < seq) return error.Store;
+            seq = top + 1;
+        } else unreachable;
         if (@TypeOf(item) == ItemSource) {
             writer.insert_item(seq, event.data.id, event.data.kind) catch return error.Store;
         } else if (@TypeOf(item) != @TypeOf(null)) {
@@ -276,6 +275,15 @@ pub const Writer = struct {
         try statement.bind_int(6, at_ms);
         try statement.bind_text(7, writer.params.written());
         _ = try statement.step();
+    }
+
+    /// The table's last seq (0: no event), with the reused statement.
+    fn seq_top(writer: *Writer) sqlite.Error!i64 {
+        const query = try writer.prepare(.top, "SELECT COALESCE(MAX(seq), 0) FROM event");
+        defer release(query);
+        const has_row = try query.step();
+        assert(has_row);
+        return query.column_int(0);
     }
 
     fn insert_item(writer: *Writer, seq: i64, id: []const u8, kind: protocol.ItemKind) !void {
