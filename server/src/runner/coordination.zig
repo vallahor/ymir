@@ -1763,7 +1763,7 @@ fn plan_create(
         .title = title,
         .summary = summary,
         .steps = steps,
-    }, .{});
+    }, .{ .emit_null_optional_fields = false });
     const created = try coordination.plan(arena, shaped);
     if (created.failed) return created;
     const id = coordination.coordinator.caller.plan;
@@ -4176,6 +4176,12 @@ fn expect_coordination_refusal(
         .coordination = coordination.helpers(),
     });
     try testing.expectEqualStrings(expected, result.text);
+}
+
+test "runner coordination: reference plan_create takes a string step" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(plan_create, {title = "parity", steps = {"one"}}))
+    , "1");
 }
 
 test "runner coordination: oracle refusal precedes start skills" {
