@@ -3643,13 +3643,11 @@ fn workspace_trust_of(
         folder,
         .from_env(environ_map),
     );
-    if (!answer.trusted and answer.root.len > 0) {
-        // An older store at this exact path has no current schema. A different unreadable
-        // store remains a refusal; a private HOME store cannot override that failure.
+    if (!answer.trusted and answer.failure == null and answer.root.len > 0) {
+        // A private state also takes the explicit consent of the HOME store. A store that gave
+        // no answer stays a refusal: it is never read again as another layout.
         const home_state = try std.fs.path.join(arena, &.{ home, ".ymir" });
-        const legacy_here = answer.failure == .store_unreadable and
-            paths.equal(.native, layout.root, home_state);
-        if (answer.failure == null or legacy_here) {
+        if (!paths.equal(.native, layout.root, home_state)) {
             if (try trust.reference_consent(arena, io, home, answer.root)) {
                 return .{ .trusted = true, .root = answer.root };
             }
@@ -10114,6 +10112,165 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         trust_folder(false, root, worktree),
         .{},
     )).trusted);
+}
+
+/// The names, sizes and change times of the files in `folder`, one line each, in name order.
+fn folder_state(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    const order = struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less;
+    std.mem.sort([]const u8, names.items, {}, order);
+    var out: std.ArrayList(u8) = .empty;
+    for (names.items) |name| {
+        const stat = try dir.statFile(io, name, .{});
+        try out.appendSlice(arena, try arena.print("{s} {d} {d}\n", .{
+            name, stat.size, stat.mtime.nanoseconds,
+        }));
+    }
+    return out.items;
+}
+
+/// A closed rollback-journal store at `path`, made private, with the objects and rows of `sql`.
+fn test_trust_store(path: [:0]const u8, sql: [:0]const u8) !void {
+    try @import("../store/private.zig").ensure_private(path);
+    var db = try sqlite.Db.open(path, .read_write);
+    defer db.close();
+    try db.exec(sql);
+}
+
+/// Makes `folder` a new Git repository, so its working-tree root is itself.
+fn test_git_init(arena: std.mem.Allocator, folder: []const u8) !void {
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", folder);
+    const result = try std.process.run(arena, std.testing.io, .{
+        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", folder },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    if (!result.term.success()) return error.GitFailed;
+}
+
+/// The earlier program's store: exactly its two tables.
+const LEGACY_TRUST_TABLES =
+    "CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID; " ++
+    "CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, " ++
+    "at INTEGER NOT NULL) WITHOUT ROWID; ";
+
+test "workspace trust: a store refused as current is never read as legacy consent" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "h/.ymir");
+    try tmp.dir.createDirPath(io, "h/repo");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const home = try std.fs.path.join(arena, &.{ base, "h" });
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    try test_git_init(arena, root);
+    const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const path = try std.fs.path.joinZ(arena, &.{ state, trust.STORE_FILE });
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    // A refused store logs one warning per check.
+    const level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = level;
+    // The default layout: the state is HOME/.ymir, so the HOME store is the primary store.
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    const user_row = try arena.print(
+        "INSERT INTO trusted_root (root, how, at) VALUES ('{s}', 'user', 1);",
+        .{root},
+    );
+    const cases = [_]struct { sql: []const u8, trusted: bool }{
+        // A view that gives a user row: refused as current, and never read again as legacy.
+        .{ .sql = "CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) " ++
+            "WITHOUT ROWID; CREATE VIEW trusted_root AS SELECT '{s}' AS root, 'user' AS how, " ++
+            "1 AS at;", .trusted = false },
+        // The exact legacy layout with an explicit consent row trusts, with no hosts.
+        .{ .sql = LEGACY_TRUST_TABLES ++ "{s}", .trusted = true },
+        // The legacy layout with one more object is no layout the reader knows.
+        .{ .sql = LEGACY_TRUST_TABLES ++ "CREATE TABLE extra (x); {s}", .trusted = false },
+        // Another column in the legacy table is refused too.
+        .{ .sql = "CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT " ++
+            "ROWID; CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, at " ++
+            "INTEGER NOT NULL, x) WITHOUT ROWID; {s}", .trusted = false },
+    };
+    for (cases) |case| {
+        tmp.dir.deleteFile(io, "h/.ymir/" ++ trust.STORE_FILE) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |rest| return rest,
+        };
+        const filled = try std.mem.replaceOwned(u8, arena, case.sql, "{s}", if (std.mem.find(
+            u8,
+            case.sql,
+            "VIEW",
+        ) != null) root else user_row);
+        try test_trust_store(path, try arena.dupeSentinel(u8, filled, 0));
+        const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
+        try testing.expectEqualStrings(root, answer.root);
+        try testing.expectEqual(case.trusted, answer.trusted);
+        if (case.trusted) try testing.expectEqual(0, answer.hosts.?.len);
+    }
+}
+
+test "workspace trust: a private state reads a closed HOME store and changes none of its files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "h/.ymir");
+    try tmp.dir.createDirPath(io, "h/repo");
+    try tmp.dir.createDirPath(io, "state");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const home = try std.fs.path.join(arena, &.{ base, "h" });
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const store_dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const reference = try std.fs.path.joinZ(arena, &.{ store_dir, trust.STORE_FILE });
+    try test_git_init(arena, root);
+    // The earlier program's store with the user's consent for repo, closed.
+    try test_trust_store(reference, try arena.printSentinel(
+        LEGACY_TRUST_TABLES ++ "INSERT INTO trusted_root VALUES ('{s}', 'user', 1);",
+        .{root},
+        0,
+    ));
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const state = try std.fs.path.join(arena, &.{ base, "state" });
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    // The store is closed: only trust.db is there, and no -shm comes.
+    const closed = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, closed, "-shm") == null);
+    try testing.expect((try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(closed, try folder_state(arena, io, store_dir));
+    // The earlier program has the store open, with a live WAL that changes another root: the
+    // immutable view could predate a revocation, so it grants nothing and changes no file.
+    var open = try sqlite.Db.open(reference, .read_write);
+    defer open.close();
+    try open.exec("PRAGMA journal_mode = WAL");
+    try open.exec("INSERT INTO trusted_root (root, how, at) VALUES ('/other', 'user', 2)");
+    const live = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, live, "-wal") != null);
+    try testing.expect(!(try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(live, try folder_state(arena, io, store_dir));
 }
 
 test "runner process: the trust feed loads the tree's instructions, project checks and notes and trusts the secrets, the sandbox switch and the Claude child" {

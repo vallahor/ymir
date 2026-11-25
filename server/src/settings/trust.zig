@@ -243,6 +243,37 @@ fn checkpointed(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+/// The two store layouts this reader accepts, told apart only by their exact objects.
+const Layout = enum {
+    /// `trust_meta`, `trusted_root` and `trusted_host`, as this server makes them.
+    current,
+    /// `trust_meta` and `trusted_root` only: a store of the earlier program, with no accepted
+    /// hosts.
+    legacy,
+};
+
+/// The layout of an open store: version 0 and `sqlite_schema` exactly the current objects, or
+/// exactly their first two (each a table with its known text, in creation order). Any other
+/// object, a view or another column refuses the file: it is never read as consent.
+fn layout_of(db: store.Db) store.OpenError!Layout {
+    const objects = store.schema.of(.trust).objects;
+    if (try db.user_version() != 0) return error.VersionNewer;
+    var rows = try db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY rowid");
+    defer rows.finalize();
+    var count: usize = 0;
+    while (try rows.step()) : (count += 1) {
+        if (count == objects.len) return error.ObjectMismatch;
+        const object = objects[count];
+        if (!std.mem.eql(u8, rows.column_text(0), "table") or
+            !std.mem.eql(u8, rows.column_text(1), object.name) or
+            !std.mem.eql(u8, rows.column_text(2), object.name) or
+            !std.mem.eql(u8, rows.column_text(3), object.sql)) return error.ObjectMismatch;
+    }
+    if (count == objects.len) return .current;
+    if (count == objects.len - 1) return .legacy;
+    return error.ObjectMismatch;
+}
+
 /// The store's answer for `root`, with its accepted hosts.
 fn stored(
     arena: std.mem.Allocator,
@@ -257,13 +288,17 @@ fn stored(
     if (!checkpointed(io, path_z)) return error.Busy;
     var db = try @import("../store/sqlite.zig").Db.open_checkpoint(arena, path_z);
     defer db.close();
-    try store.require_schema(db, .trust);
+    const layout = try layout_of(db);
     // Only explicit consent trusts: a migrated or implicit row of an older store never does.
     var statement = try db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1 AND how = 'user'");
     defer statement.finalize();
     try statement.bind_text(1, root);
     if (!try statement.step()) return .{ .trusted = false, .root = root };
     var hosts: std.ArrayList([]const u8) = .empty;
+    if (layout == .legacy) {
+        if (!checkpointed(io, path_z)) return error.Busy;
+        return .{ .trusted = true, .root = root, .hosts = hosts.items };
+    }
     var rows = try db.prepare("SELECT host FROM trusted_host WHERE root = ?1 ORDER BY host");
     defer rows.finalize();
     try rows.bind_text(1, root);
@@ -274,8 +309,8 @@ fn stored(
     return .{ .trusted = true, .root = root, .hosts = hosts.items };
 }
 
-/// Read only explicit consent in the older HOME store. Its implicit migration never grants
-/// trust here, and a legacy record grants no shared network hosts.
+/// Read only explicit consent in the HOME store, through the same reader as the primary
+/// store: a layout it does not identify exactly grants nothing.
 pub fn reference_consent(
     arena: std.mem.Allocator,
     io: std.Io,
@@ -287,18 +322,11 @@ pub fn reference_consent(
     if (!private.safe_folder(home_z)) return false;
     const dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
     const path = try std.fs.path.joinZ(arena, &.{ dir, STORE_FILE });
-    private.check_existing(path) catch return false;
-    if (!private.safe_consent_file(path)) return false;
-    const sqlite = @import("../store/sqlite.zig");
-    if (!checkpointed(io, path)) return false;
-    var db = sqlite.Db.open_checkpoint(arena, path) catch return false;
-    defer db.close();
-    if ((db.user_version() catch return false) != 0) return false;
-    var row = db.prepare("SELECT 1 FROM trusted_root WHERE root = ?1 AND how = 'user'") catch
-        return false;
-    defer row.finalize();
-    row.bind_text(1, root) catch return false;
-    return (row.step() catch false) and checkpointed(io, path);
+    const answer = stored(arena, io, path, root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return answer.trusted;
 }
 
 /// `root` is one of the roots of `list` (an `ENV` value), at most `ENV_ROOTS_MAX` read.
@@ -663,7 +691,8 @@ test "workspace trust: a private reference store grants only explicit user conse
     try private.ensure_private(path);
     var db = try @import("../store/sqlite.zig").Db.open(path, .read_write);
     defer db.close();
-    try db.exec("CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, " ++
+    try db.exec("CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT " ++
+        "ROWID; CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, " ++
         "at INTEGER NOT NULL) WITHOUT ROWID");
     var row = try db.prepare("INSERT INTO trusted_root (root, how, at) VALUES (?1, 'known', 1)");
     defer row.finalize();
