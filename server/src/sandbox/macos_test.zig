@@ -177,17 +177,42 @@ test "sandbox macos: ps runs in the sandbox from the signed copy first on PATH" 
     try testing.expectEqualStrings(fixture.seatbelt.ps_dir, again.ps_dir);
 }
 
+test "sandbox macos: failure to allocate the ps path fails setup" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const sb: guard.Guard = .{ .kind = .seatbelt, .available = true };
+    var empty: std.heap.FixedBufferAllocator = .init(&.{});
+    try testing.expectError(error.OutOfMemory, guard.PsCopy.init(
+        &sb,
+        empty.allocator(),
+        testing.allocator,
+        testing.io,
+        "/unused",
+    ));
+}
+
 test "sandbox macos: the ps copy comes at the first sandboxed start, once" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });
     // A copy that no start asked for makes nothing and leaves nothing to end.
-    var unused: guard.PsCopy = .{ .gpa = testing.allocator, .io = testing.io, .home = fixture.home };
+    var unused = try guard.PsCopy.init(
+        &fixture.seatbelt,
+        fixture.arena_state.allocator(),
+        testing.allocator,
+        testing.io,
+        fixture.home,
+    );
     fixture.seatbelt.ps = &unused;
     try testing.expect(!fixture.exists("home/Library/Caches/ymir/sandbox-bin/ps"));
 
-    var copy: guard.PsCopy = .{ .gpa = testing.allocator, .io = testing.io, .home = fixture.home };
+    var copy = try guard.PsCopy.init(
+        &fixture.seatbelt,
+        fixture.arena_state.allocator(),
+        testing.allocator,
+        testing.io,
+        fixture.home,
+    );
     fixture.seatbelt.ps = &copy;
     var first = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
     defer first.deinit(testing.allocator);

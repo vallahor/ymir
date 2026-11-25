@@ -290,84 +290,81 @@ pub fn add_ps(
     io: std.Io,
     home: []const u8,
 ) error{OutOfMemory}!void {
-    if (builtin.os.tag != .macos) return;
-    if (!guard.available or guard.kind != .seatbelt or home.len == 0) return;
-    var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
-    parts[0] = home;
-    @memcpy(parts[1..], &seatbelt.PS_FOLDER);
-    const dir = try std.fs.path.join(arena, &parts);
-    const ps = try std.fs.path.join(arena, &.{ dir, "ps" });
-    if (file_exists(io, ps)) {
-        guard.ps_dir = dir;
-        return;
-    }
-    std.Io.Dir.cwd().createDirPath(io, dir) catch return;
-    // A private name, then one rename: another process sees no half copy.
-    const temp = try arena.print("{s}.{d}", .{ ps, std.c.getpid() });
-    const steps = [_][]const []const u8{
-        &.{ "/usr/bin/install", "-m", "0755", "/bin/ps", temp },
-        &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
-    };
-    for (steps) |argv| {
-        const result = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch |err| {
-            std.log.debug("sandbox: {s}: {t}", .{ argv[0], err });
-            remove_temp(io, temp);
-            return;
-        };
-        defer gpa.free(result.stdout);
-        defer gpa.free(result.stderr);
-        if (!result.term.success()) {
-            remove_temp(io, temp);
-            return;
-        }
-    }
-    std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), ps, io) catch {
-        remove_temp(io, temp);
-        return;
-    };
-    guard.ps_dir = dir;
+    var copy = try PsCopy.init(guard, arena, gpa, io, home);
+    guard.ps_dir = copy.folder();
 }
 
-/// The most bytes of the `ps` copy's folder.
-pub const PS_DIR_MAX = 1024;
-
-/// Seatbelt: the signed `ps` copy under `home`, made once, at the first sandboxed start, not
-/// at the session start. The session runner owns it and keeps it alive while a guard that
-/// points at it is in use. The copy runs on the thread of that start, so no work of it is
-/// left at shutdown and nothing ends it.
+/// The runner owns this state and the path strings. Its stack slot never moves. All tools
+/// stop before the runner releases the state or its arena.
 pub const PsCopy = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    home: []const u8,
+    dir: []const u8 = "",
+    ps: []const u8 = "",
+    temp: []const u8 = "",
     mutex: std.Io.Mutex = .init,
     done: bool = false,
-    dir: [PS_DIR_MAX]u8 = undefined,
-    dir_len: u32 = 0,
 
-    /// The folder of the copy; empty: none. The first call makes the copy when it is missing;
-    /// a call at the same time waits for it.
+    pub fn init(
+        guard: *const Guard,
+        arena: std.mem.Allocator,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        home: []const u8,
+    ) error{OutOfMemory}!PsCopy {
+        var copy: PsCopy = .{ .gpa = gpa, .io = io, .done = true };
+        if (builtin.os.tag != .macos or !guard.available or guard.kind != .seatbelt or
+            home.len == 0) return copy;
+        var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
+        parts[0] = home;
+        @memcpy(parts[1..], &seatbelt.PS_FOLDER);
+        copy.dir = try std.fs.path.join(arena, &parts);
+        copy.ps = try std.fs.path.join(arena, &.{ copy.dir, "ps" });
+        if (file_exists(io, copy.ps)) return copy;
+        copy.temp = try arena.print("{s}.{d}", .{ copy.ps, std.c.getpid() });
+        copy.done = false;
+        return copy;
+    }
+
     pub fn folder(copy: *PsCopy) []const u8 {
         copy.mutex.lockUncancelable(copy.io);
         defer copy.mutex.unlock(copy.io);
         if (!copy.done) {
+            copy.dir = copy.install();
             copy.done = true;
-            copy.make();
         }
-        return copy.dir[0..copy.dir_len];
+        return copy.dir;
     }
 
-    fn make(copy: *PsCopy) void {
-        var arena_state: std.heap.ArenaAllocator = .init(copy.gpa);
-        defer arena_state.deinit();
-        var made: Guard = .{ .kind = .seatbelt, .available = true };
-        // No memory: no copy, as when the copy cannot be made.
-        add_ps(&made, arena_state.allocator(), copy.gpa, copy.io, copy.home) catch |err|
-            switch (err) {
-                error.OutOfMemory => return,
+    fn install(copy: *const PsCopy) []const u8 {
+        const gpa = copy.gpa;
+        const io = copy.io;
+        const dir = copy.dir;
+        const ps = copy.ps;
+        const temp = copy.temp;
+        std.Io.Dir.cwd().createDirPath(io, dir) catch return "";
+        const steps = [_][]const []const u8{
+            &.{ "/usr/bin/install", "-m", "0755", "/bin/ps", temp },
+            &.{ "/usr/bin/codesign", "-s", "-", "-f", temp },
+        };
+        for (steps) |argv| {
+            const result = run_once(gpa, io, argv, PS_STEP_TIMEOUT_MS) catch |err| {
+                std.log.debug("sandbox: {s}: {t}", .{ argv[0], err });
+                remove_temp(io, temp);
+                return "";
             };
-        if (made.ps_dir.len > copy.dir.len) return;
-        @memcpy(copy.dir[0..made.ps_dir.len], made.ps_dir);
-        copy.dir_len = @intCast(made.ps_dir.len);
+            defer gpa.free(result.stdout);
+            defer gpa.free(result.stderr);
+            if (!result.term.success()) {
+                remove_temp(io, temp);
+                return "";
+            }
+        }
+        std.Io.Dir.rename(std.Io.Dir.cwd(), temp, std.Io.Dir.cwd(), ps, io) catch {
+            remove_temp(io, temp);
+            return "";
+        };
+        return dir;
     }
 };
 

@@ -694,7 +694,7 @@ pub fn run(
     var sandbox_guard = guard_module.detect(gpa, io, .native());
     // The signed `ps` copy comes at the first sandboxed start, not here. It lives as long as
     // the guard's copies, which end with this function.
-    var ps_copy: guard_module.PsCopy = .{ .gpa = gpa, .io = io, .home = folders.home };
+    var ps_copy = try guard_module.PsCopy.init(&sandbox_guard, arena, gpa, io, folders.home);
     sandbox_guard.ps = &ps_copy;
     // The known secret values, masked in each tool result of both agents and in each spill
     // file; built again before each batch. They outlive the tools and the agents.
