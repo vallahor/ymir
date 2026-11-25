@@ -4528,11 +4528,12 @@ test "harness files: internal byte reads return bounded pieces and the file size
     try fixture.init();
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
-    const data = try arena.alloc(u8, RAW_PAGE_BYTES_MAX + 1);
+    const three_parts = 2 * RAW_PAGE_BYTES_MAX + 1;
+    const data = try arena.alloc(u8, three_parts);
     for (data, 0..) |*byte, i| byte.* = @truncate(i);
-    for ([_]usize{ 3, RAW_PAGE_BYTES_MAX, RAW_PAGE_BYTES_MAX + 1 }) |size| {
+    for ([_]usize{ 3, RAW_PAGE_BYTES_MAX, RAW_PAGE_BYTES_MAX + 1, three_parts }) |size| {
         try fixture.put("piece.bin", data[0..size]);
-        for ([_]usize{ 0, RAW_PAGE_BYTES_MAX, size, size + 1 }) |byte| {
+        for ([_]usize{ 0, RAW_PAGE_BYTES_MAX, 2 * RAW_PAGE_BYTES_MAX, size, size + 1 }) |byte| {
             const args = try json(arena, .{
                 .path = "piece.bin",
                 .whole = true,
@@ -4579,6 +4580,9 @@ test "harness files: internal byte reads return bounded pieces and the file size
         \\{"path":".env","whole":true,"byte":0,"bytes":true}
     , false);
     try testing.expect(hidden.failed);
+    const ordinary = try fixture.call(read, "{\"path\":\".env\"}", false);
+    try testing.expect(ordinary.failed);
+    try testing.expectEqualStrings(ordinary.text, hidden.text);
 }
 
 test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
