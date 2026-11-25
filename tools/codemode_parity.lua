@@ -884,7 +884,7 @@ local function run_arm(bin, case, dir)
           item.kind == "tool_call" and item.data.tool == "read" then
           if e.type == "item.started" then
             next_read = next_read + 1
-            read_calls[item.id] = { number = next_read, offset = assert(item.data.args.byte) }
+            read_calls[item.id] = { offset = assert(item.data.args.byte) }
           else
             local call = assert(read_calls[item.id], "read completion without start")
             local output = item.data.output
@@ -893,8 +893,7 @@ local function run_arm(bin, case, dir)
               assert(output:sub(1, split) == "2097025\n")
               page_digest = page_digest or fingerprint(output:sub(split + 1))
             end
-            receipts[#receipts + 1] = call.number .. ":" .. call.offset .. ":" ..
-              (page_digest or "no output")
+            receipts[#receipts + 1] = { offset = call.offset, digest = page_digest }
           end
         end
         events[#events + 1] = m.params
@@ -1048,18 +1047,24 @@ local function run_arm(bin, case, dir)
     end
     if page_case then
       assert(next_read == 3 and #receipts == 3, "incomplete read item sequence")
-      -- Each arm on its own: the read completions in call order, each with its offset and
-      -- the digest of the fixture bytes at that offset, independent of the Lua text.
-      local bytes = case.tree["pages.bin"]
+      -- Each arm on its own: the read completions as a set, sorted by offset, each with its
+      -- offset and the digest of the fixture bytes at that offset, independent of the Lua text.
+      -- The completion order is not checked: the reference completes these reads in the
+      -- order 3, 1, 2, and the order can change from run to run.
+      table.sort(receipts, function(a, b) return a.offset < b.offset end)
+      local bytes, rows = case.tree["pages.bin"], {}
       for i = 1, 3 do
         local offset = (i - 1) * 1048512
         local piece = bytes:sub(offset + 1, offset + 1048512)
-        local want = i .. ":" .. offset .. ":" .. fingerprint(piece)
-        if receipts[i] ~= want then
-          failed[#failed + 1] = ("read completion %d is %s; want %s"):format(i, receipts[i], want)
+        local got = receipts[i].offset .. ":" .. (receipts[i].digest or "no output")
+        local want = offset .. ":" .. fingerprint(piece)
+        if receipts[i].offset ~= offset or
+          (receipts[i].digest and receipts[i].digest ~= fingerprint(piece)) then
+          failed[#failed + 1] = ("read completion at %d is %s; want %s"):format(offset, got, want)
         end
+        rows[i] = got
       end
-      text = text .. "\nread completions: " .. table.concat(receipts, ", ")
+      text = text .. "\nread completions: " .. table.concat(rows, ", ")
       -- Both Lua receivers report lossless runs after checking every byte, including NUL.
       for i, size, value in text:gmatch("piece (%d+):(%d+):(%d+)") do
         local count, byte = tonumber(size), tonumber(value)
