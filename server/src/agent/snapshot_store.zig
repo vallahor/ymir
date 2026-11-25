@@ -69,6 +69,8 @@ const GIT_OUTPUT_MAX: usize = 64 << 20;
 const GIT_ERROR_MAX: usize = 64 << 10;
 const GIT_TIMEOUT_S: i64 = 300;
 const GIT_ARGS_MAX = 32;
+/// Use a packed check-in for this many paths in a new private index.
+const PACK_FILES_MIN = 256;
 const BINARY_PROBE_BYTES = 8000;
 const WHY_BYTES_MAX = 512;
 const REF_PREFIX = "refs/ymir/";
@@ -295,8 +297,22 @@ pub fn take(store: *Store, scratch: Allocator) Error!TreeId {
     }
     if (adds.items.len > 0) {
         try store.write_input(adds.items);
-        const spec = try scratch.print("--pathspec-from-file={s}", .{store.input});
-        _ = try store.run_ok(scratch, &.{ "add", "-A", "-f", spec, "--pathspec-file-nul" }, null);
+        const new_index = if (files >= PACK_FILES_MIN) missing: {
+            Io.Dir.cwd().access(store.io, store.index, .{}) catch |err|
+                break :missing err == error.FileNotFound;
+            break :missing false;
+        } else false;
+        if (new_index) {
+            // Each path was admitted above. Pass file names, not thousands of pathspecs
+            // for Git to match again. Stream blobs to one pack in our own object store.
+            _ = try store.run_ok(scratch, &.{
+                "-c",           "core.bigFileThreshold=1", "-c", "core.compression=1",
+                "update-index", "--add",                   "-z", "--stdin",
+            }, store.input);
+        } else {
+            const spec = try scratch.print("--pathspec-from-file={s}", .{store.input});
+            _ = try store.run_ok(scratch, &.{ "add", "-A", "-f", spec, "--pathspec-file-nul" }, null);
+        }
     }
     const written = try store.run_ok(scratch, &.{"write-tree"}, null);
     return store.tree_of(written);
@@ -1089,6 +1105,57 @@ test "snapshot store: a snapshot, a change and a restore give the old bytes" {
     // The same state again: the same tree, nothing to restore.
     try testing.expectEqualSlices(u8, &before, &(try store.take(f.arena())));
     try testing.expectEqual(0, (try store.restore(f.arena(), before, null, false)).restored.len);
+}
+
+test "snapshot store: packed first take has the literal add tree and keeps its restore base" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const arena = f.arena();
+    var paths: std.ArrayList(u8) = .empty;
+    for (0..PACK_FILES_MIN) |i| {
+        const path = try arena.print("files/{d}", .{i});
+        try f.put(path, "contents for the packed check-in\n");
+        try append_path(arena, &paths, path);
+    }
+    try f.put(".gitignore", "*.ignored\n");
+    try f.put(".gitattributes", "*.txt text eol=lf\n");
+    try f.put("[x].txt", "one\r\n");
+    try f.put("keep", "bytes before the edit\n");
+    try f.put("skip.ignored", "not in the base");
+    for ([_][]const u8{ ".gitignore", ".gitattributes", "[x].txt", "keep" }) |path|
+        try append_path(arena, &paths, path);
+    var oracle = try f.store("literal", .{});
+    defer oracle.deinit();
+    try oracle.ensure(arena);
+    try oracle.write_input(paths.items);
+    _ = try oracle.run_ok(arena, &.{ "add", "-A", "-f", "--pathspec-from-file=-", "--pathspec-file-nul" }, oracle.input);
+    const expected = try oracle.tree_of(try oracle.run_ok(arena, &.{"write-tree"}, null));
+    var plain = try f.store("plain", .{});
+    defer plain.deinit();
+    try testing.expectEqual(expected, try plain.take(arena));
+    _ = try f.user_git(&.{ "init", "-q" });
+    try f.put("keep", "commit bytes\n");
+    try f.put("deleted", "delete this\n");
+    _ = try f.user_git(&.{ "add", "keep", "deleted" });
+    _ = try f.user_git(&.{ "commit", "-qm", "base" });
+    try f.put("keep", "staged\n");
+    _ = try f.user_git(&.{ "add", "keep" });
+    try f.put("keep", "bytes before the edit\n");
+    try f.tmp.dir.deleteFile(testing.io, "deleted");
+    const index = try f.get(".git/index");
+    var repo = try f.store("dirty", .{});
+    defer repo.deinit();
+    const before = try repo.take(arena);
+    try testing.expectEqual(expected, before);
+    try testing.expectEqualStrings(index, try f.get(".git/index"));
+    _ = try f.user_git(&.{ "commit", "-qm", "move HEAD" });
+    _ = try f.user_git(&.{ "gc", "--prune=now" });
+    try f.put("keep", "after the write\n");
+    const restored = try repo.restore(arena, before, null, false);
+    try expect_paths(&.{"keep"}, restored.restored);
+    try testing.expectEqualStrings("bytes before the edit\n", try f.get("keep"));
+    try testing.expectEqualStrings("not in the base", try f.get("skip.ignored"));
 }
 
 test "snapshot store: a file made after the snapshot is removed; an ignored one stays" {
