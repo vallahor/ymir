@@ -356,6 +356,41 @@ test "harness procs: a pooled shell stays after a timeout and goes after a backg
     try testing.expectEqualStrings(next.output, sub.output);
 }
 
+test "harness procs: a pooled shell drops only whole setpgid lines of bash in any reads" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const line = "/bin/bash: child setpgid (1 to 1): Operation not permitted";
+    const Case = struct { command: []const u8, err: []const u8 };
+    const cases = [_]Case{
+        // The line comes in two reads.
+        .{
+            .command = "printf '/bin/bash: child setp' >&2; sleep 0.1; " ++
+                "printf 'gid (1 to 1): Operation not permitted\\nreal\\n' >&2",
+            .err = "real\n",
+        },
+        // The first occurrence does not start a line; the next line is whole.
+        .{
+            .command = "printf 'x " ++ line ++ "\\n" ++ line ++ "\\nreal\\n' >&2",
+            .err = "x " ++ line ++ "\nreal\n",
+        },
+        // A read that starts mid-line.
+        .{
+            .command = "printf 'x ' >&2; sleep 0.1; printf '" ++ line ++ "\\n' >&2",
+            .err = "x " ++ line ++ "\n",
+        },
+        // The last line has no newline.
+        .{ .command = "printf 'a\\n" ++ line ++ "' >&2", .err = "a\n" },
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    for (cases) |case| {
+        try fixture.wait_warm(1);
+        const done = try fixture.run(.{ .command = case.command, .streams = .split });
+        try testing.expectEqualStrings(case.err, done.err.output);
+    }
+}
+
 /// A child that leaves the shell's session, waits and writes `late` to stdout and stderr.
 const SETSID_LATE = "perl -MPOSIX -e 'POSIX::setsid(); sleep 1; " ++
     "print STDOUT \"late\\n\"; print STDERR \"late\\n\"'";

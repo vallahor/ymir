@@ -751,6 +751,69 @@ fn setpgid_line(line: []const u8) bool {
     return true;
 }
 
+/// Whether `line` can be the start of bash's note (`setpgid_line`).
+fn setpgid_start(line: []const u8) bool {
+    if (line.len <= SETPGID_PREFIX.len) return std.mem.startsWith(u8, SETPGID_PREFIX, line);
+    return std.mem.startsWith(u8, line, SETPGID_PREFIX);
+}
+
+/// The longest line start that `SetpgidFilter` holds back.
+const SETPGID_LINE_MAX = 128;
+
+/// Drops bash's whole note lines (`setpgid_line`) from a stream that comes in reads of any
+/// size; every other line passes as it is.
+const SetpgidFilter = struct {
+    /// The start of the current line, held back while it can still be a note.
+    held: [SETPGID_LINE_MAX]u8 = undefined,
+    len: u8 = 0,
+    /// The current line is not a note: its other bytes pass.
+    passing: bool = false,
+
+    /// The next bytes to keep, from `rest` or from the held line; it advances `rest`. The
+    /// result is valid until the next call.
+    fn next(filter: *SetpgidFilter, rest: *[]const u8) []const u8 {
+        if (rest.len == 0) return "";
+        const newline = std.mem.findScalar(u8, rest.*, '\n');
+        if (filter.passing) {
+            const end = if (newline) |n| n + 1 else rest.len;
+            filter.passing = newline == null;
+            const piece = rest.*[0..end];
+            rest.* = rest.*[end..];
+            return piece;
+        }
+        const part = rest.*[0 .. newline orelse rest.len];
+        const held: usize = filter.len;
+        filter.len = 0;
+        if (held + part.len > SETPGID_LINE_MAX) {
+            filter.passing = true;
+            return filter.held[0..held];
+        }
+        @memcpy(filter.held[held..][0..part.len], part);
+        const line = filter.held[0 .. held + part.len];
+        rest.* = rest.*[part.len..];
+        if (newline != null) {
+            // The newline goes with a dropped line and passes after a kept one.
+            if (setpgid_line(line)) {
+                rest.* = rest.*[1..];
+                return "";
+            }
+        } else if (setpgid_start(line)) {
+            filter.len = @intCast(line.len);
+            return "";
+        }
+        filter.passing = true;
+        return line;
+    }
+
+    /// The end of the stream: the held line, unless it is a whole note.
+    fn finish(filter: *SetpgidFilter) []const u8 {
+        const line = filter.held[0..filter.len];
+        filter.len = 0;
+        filter.passing = false;
+        return if (setpgid_line(line)) "" else line;
+    }
+};
+
 /// The length of the longest end of `bytes` that is the start of a marker, shorter than one.
 fn mark_start_len(bytes: []const u8) usize {
     var n: usize = @min(MARK.len - 1, bytes.len);
@@ -849,9 +912,12 @@ const Slot = struct {
     pool_script: std.ArrayList(u8) = .empty,
     /// The identity of the shell's end of its stdout socket (`proc_tree.socket_id`); 0: none.
     pool_socket: u64 = 0,
+    /// Takes bash's setpgid notes out of the command's stderr.
+    pool_setpgid: SetpgidFilter = .{},
 
     fn pool_reset(slot: *Slot) void {
         slot.pool_sent = false;
+        slot.pool_setpgid = .{};
         slot.pool_streams = .{ .{}, .{} };
         slot.pool_code = null;
         slot.pool_job = 0;
@@ -875,21 +941,6 @@ const Slot = struct {
         };
         const stream = &slot.pool_streams[k];
         var rest = bytes;
-        if (k == 1 and !stream.marked) {
-            // bash's own note that job control could not set a group is not the command's.
-            if (std.mem.find(u8, rest, SETPGID_PREFIX)) |at| {
-                const line_start = if (std.mem.findScalarLast(u8, rest[0..at], '\n')) |n|
-                    n + 1
-                else
-                    0;
-                const line_end = std.mem.findScalarPos(u8, rest, at, '\n');
-                if (line_start == at and line_end != null and setpgid_line(rest[at..line_end.?])) {
-                    slot.pool_feed(procs, channel, rest[0..at]);
-                    slot.pool_feed(procs, channel, rest[line_end.? + 1 ..]);
-                    return;
-                }
-            }
-        }
         if (!stream.marked) {
             // The held bytes can start a marker with the first new ones.
             var joint: [2 * MARK.len]u8 = undefined;
@@ -900,20 +951,20 @@ const Slot = struct {
             const at_joint = std.mem.find(u8, joint[0 .. held + first], MARK);
             if (at_joint != null and at_joint.? < held) {
                 const at = at_joint.?;
-                slot.keep(procs, channel, stream.marks[0..at]);
+                slot.pool_keep_bytes(procs, channel, stream.marks[0..at]);
                 std.mem.copyForwards(u8, stream.marks[0..], stream.marks[at..held]);
                 stream.len = @intCast(held - at);
-                stream.marked = true;
+                slot.pool_marked(procs, channel);
             } else {
-                slot.keep(procs, channel, stream.marks[0..held]);
+                slot.pool_keep_bytes(procs, channel, stream.marks[0..held]);
                 stream.len = 0;
                 if (std.mem.find(u8, rest, MARK)) |at| {
-                    slot.keep(procs, channel, rest[0..at]);
+                    slot.pool_keep_bytes(procs, channel, rest[0..at]);
                     rest = rest[at..];
-                    stream.marked = true;
+                    slot.pool_marked(procs, channel);
                 } else {
                     const part = mark_start_len(rest);
-                    slot.keep(procs, channel, rest[0 .. rest.len - part]);
+                    slot.pool_keep_bytes(procs, channel, rest[0 .. rest.len - part]);
                     @memcpy(stream.marks[0..part], rest[rest.len - part ..]);
                     stream.len = @intCast(part);
                     return;
@@ -931,6 +982,27 @@ const Slot = struct {
             // A full buffer with no whole marker: bytes between markers, dropped.
             if (stream.len == MARKS_MAX) stream.len = 0;
         }
+    }
+
+    /// Keeps a pooled command's bytes; bash's setpgid notes leave its stderr.
+    fn pool_keep_bytes(slot: *Slot, procs: *Procs, channel: Channel, bytes: []const u8) void {
+        if (channel != .err) return slot.keep(procs, channel, bytes);
+        var rest = bytes;
+        // Each step takes a byte or ends a held line.
+        for (0..2 * bytes.len + 1) |_| {
+            if (rest.len == 0) break;
+            const piece = slot.pool_setpgid.next(&rest);
+            if (piece.len > 0) slot.keep(procs, channel, piece);
+        }
+    }
+
+    /// The first marker came on `channel`: the command's bytes end there.
+    fn pool_marked(slot: *Slot, procs: *Procs, channel: Channel) void {
+        const k: usize = if (channel == .err) 1 else 0;
+        slot.pool_streams[k].marked = true;
+        if (channel != .err) return;
+        const last = slot.pool_setpgid.finish();
+        if (last.len > 0) slot.keep(procs, channel, last);
     }
 
     fn pool_parse(slot: *Slot, procs: *Procs, k: usize) void {
@@ -2915,6 +2987,41 @@ test {
     _ = &Procs.find_job;
     _ = &Procs.warm_count;
     _ = &find_bash;
+}
+
+/// `input` through a `SetpgidFilter` in two reads split at `split`, into `out`.
+fn filter_setpgid(input: []const u8, split: usize, out: []u8) []const u8 {
+    var filter: SetpgidFilter = .{};
+    var len: usize = 0;
+    for ([_][]const u8{ input[0..split], input[split..] }) |read| {
+        var rest = read;
+        for (0..2 * read.len + 1) |_| {
+            if (rest.len == 0) break;
+            const piece = filter.next(&rest);
+            @memcpy(out[len..][0..piece.len], piece);
+            len += piece.len;
+        }
+    }
+    const last = filter.finish();
+    @memcpy(out[len..][0..last.len], last);
+    return out[0 .. len + last.len];
+}
+
+test "harness procs: drop setpgid line" {
+    const note = "/bin/bash: child setpgid (4451 to 4451): Operation not permitted\nreal\n";
+    const keep = "x /bin/bash: child setpgid (1 to 1): Operation not permitted\n" ++
+        "/bin/bash: child setpgid (a to 1): Operation not permitted\n";
+    const cases = [_][2][]const u8{
+        .{ note, "real\n" },
+        .{ "a\n/bin/bash: child setpgid (1 to 2): Operation not permitted", "a\n" },
+        .{ keep, keep },
+        .{ "plain\n", "plain\n" },
+    };
+    var buffer: [256]u8 = undefined;
+    // Each split point: whole, split lines, reads that start mid-line.
+    for (cases) |case| for (0..case[0].len + 1) |split| {
+        try std.testing.expectEqualStrings(case[1], filter_setpgid(case[0], split, &buffer));
+    };
 }
 
 test "harness procs: find_bash finds a bash and never the WSL launcher" {
