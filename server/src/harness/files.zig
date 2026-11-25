@@ -3147,6 +3147,8 @@ pub fn grep(
         const records = if (route == .rg) route.rg.get(file).?.items else null;
         const data = loaded catch |err| switch (err) {
             error.WrongObject => continue,
+            // A file gone since the walk listed it is not searched; rg's rows print as given.
+            error.FileNotFound => if (records != null) "" else continue,
             error.OutOfMemory => return error.OutOfMemory,
             error.StreamTooLong => if (records != null) "" else continue,
             else => |cause| if (records != null) "" else {
@@ -5546,6 +5548,37 @@ test "harness files: rg records survive the enrichment limit with their context"
     ), false, .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) });
     try testing.expectEqualStrings("big.txt-4000000-before\nbig.txt:4000001:hit\n" ++
         "big.txt-4000002-after\n", result.text);
+}
+
+test "harness files: walk grep skips a file gone before its open under a held folder" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.put("src/a.txt", "needle\n");
+    try fixture.put("src/b.txt", "needle\n");
+    // The walk lists b.txt; the open of a.txt removes it, so its open under the held folder
+    // misses.
+    const Probe = struct {
+        threadlocal var gone: ?[]const u8 = null;
+
+        fn path(p: ?*anyopaque, f: Io.File, buffer: []u8) Io.File.RealPathError!usize {
+            if (gone) |name| {
+                gone = null;
+                Io.Dir.cwd().deleteFile(testing.io, name) catch return error.Unexpected;
+            }
+            return testing.io.vtable.fileRealPath(p, f, buffer);
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.fileRealPath = Probe.path;
+    fixture.context.io.vtable = &vtable;
+    Probe.gone = try std.fs.path.join(arena, &.{ fixture.context.root, "src/b.txt" });
+    const args = "{\"path\":\"src\",\"pattern\":\"needle\",\"expand\":\"none\"}";
+    const walked = try fixture.search(grep, args, false);
+    try testing.expect(Probe.gone == null);
+    try testing.expectEqualStrings("src/a.txt:1:needle\n", walked.text);
 }
 
 test "harness files: real rg keeps sample names and excludes protected names" {
