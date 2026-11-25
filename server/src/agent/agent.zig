@@ -3112,17 +3112,10 @@ fn rewind_after(native: *Native) TurnError!void {
             state.force,
         ) else rewind_module.FILES_OFF;
         const report = try arena.dupe(u8, state.report.items);
-        const step = if (native.config.rewind_plan) |plan|
-            plan.apply(arena, state, native.clock.wall_ms()) catch |err| no_brief: {
-                std.log.warn("rewind: the step brief was not saved: {t}", .{err});
-                break :no_brief "";
-            }
-        else
-            "";
+        const step = try arena.dupe(u8, state.step_note.items);
         const mark = state.mark;
         state.report.clearRetainingCapacity();
-        state.brief.clearRetainingCapacity();
-        state.step_done = false;
+        state.step_note.clearRetainingCapacity();
         state.mark = .none;
         state.rewound = true;
         state.files = false;
@@ -3299,7 +3292,14 @@ fn run_rewind(
     args_json: []const u8,
 ) rewind_module.Result {
     const native: *Native = @ptrCast(@alignCast(context));
-    const result = native.rewind.call(native.gpa, arena, name, args_json) catch return .{
+    const result = native.rewind.call(
+        native.gpa,
+        arena,
+        name,
+        args_json,
+        native.config.rewind_plan,
+        native.clock.wall_ms(),
+    ) catch return .{
         .text = "out of memory",
         .is_error = true,
     };

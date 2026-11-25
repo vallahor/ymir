@@ -82,6 +82,7 @@ const guard_module = @import("../sandbox/guard.zig");
 pub const Agent = agent_module.Agent;
 const claude_module = @import("claude.zig");
 const ask_card_module = @import("ask_card.zig");
+const reload_slot_module = @import("reload_slot.zig");
 const backlog_module = @import("../workers/backlog.zig");
 pub const Backend = claude_module.Backend;
 pub const Queue = @import("queue.zig");
@@ -95,6 +96,7 @@ agent: Agent,
 grants: agent_module.GrantSink,
 policy: agent_module.PolicySink,
 trust: agent_module.TrustSink,
+reload: agent_module.ReloadSink,
 backend_sink: agent_module.BackendSink,
 writer: session.Writer,
 project_db: store.Db,
@@ -173,6 +175,10 @@ queue_card: QueueCard = .{},
 resolved_request: std.ArrayList(u8) = .empty,
 /// The user's question card of ask_user{} (ask_card.zig); null: this runner has none.
 ask_card: ?*ask_card_module.Card = null,
+/// The agent's reload_settings{} call (reload_slot.zig); null: this runner has none.
+reload_slot: ?*reload_slot_module.Slot = null,
+/// reload_settings{} ran in a turn: the MCP servers start again at the next turn's start.
+mcp_reload: bool = false,
 /// The open question card: its request id (empty: none) and its `request/dialog` call id.
 ask_request: std.ArrayList(u8) = .empty,
 ask_rpc: u64 = 0,
@@ -436,6 +442,8 @@ pub const Options = struct {
     policy: agent_module.PolicySink = .none,
     /// Where `/ymir-trust` goes after the store recorded the tree; none: no file loads more.
     trust: agent_module.TrustSink = .none,
+    /// Where reload_settings{} reads the skills and the MCP servers again; none: neither.
+    reload: agent_module.ReloadSink = .none,
     /// session.db in another place than the session folder (a worker run's); null: the
     /// session folder's.
     db_path: ?[]const u8 = null,
@@ -723,6 +731,7 @@ pub fn open(
         .grants = options.grants,
         .policy = options.policy,
         .trust = options.trust,
+        .reload = options.reload,
         .backend_sink = options.backend_sink,
         .writer = writer,
         .project_db = project_db,
@@ -1839,6 +1848,11 @@ fn begin_prompt(
     defer arena_state.deinit();
     // The turn runs with the files as they are now and the model of that set.
     try runner.refresh_settings(arena_state.allocator());
+    // reload_settings{} in the last turn: the MCP servers start again at this idle point.
+    if (runner.mcp_reload) {
+        runner.mcp_reload = false;
+        try runner.reload.mcp();
+    }
     try runner.agent.select_model(try runner.model_in_force(arena_state.allocator()));
     var id_buffer: [ID_BYTES]u8 = undefined;
     const turn_id = runner.new_id(&id_buffer, "t");
@@ -4225,7 +4239,7 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     // The shared settings file applies whole from now on; a bad file keeps the set in force.
     switch (try runner.reload_checked(arena)) {
         // The files are the same, the set in force is not: a new revision.
-        .changed => |changed| if (!changed) {
+        .changed => |changed| if (!changed.any) {
             runner.settings_rev += 1;
         },
         .refused => |text| _ = try runner.publish(
@@ -5735,7 +5749,7 @@ fn reload_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.M
     const line: []const u8, const level: protocol.NoticeLevel = switch (reloaded) {
         .refused => |text| .{ text, .warning },
         .changed => |changed| .{
-            if (changed) "settings: reloaded" else "settings: no key changed",
+            if (changed.any) "settings: reloaded" else "settings: no key changed",
             .info,
         },
     };
@@ -5776,12 +5790,12 @@ fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.
             const value = if (checks.problems.len > 0)
                 try arena.print(
                     "{{\"rev\":{d},\"changed\":{},\"x-ymir/checks\":{f}}}",
-                    .{ runner.settings_rev, changed, std.json.fmt(checks.problems, .{}) },
+                    .{ runner.settings_rev, changed.any, std.json.fmt(checks.problems, .{}) },
                 )
             else
                 try arena.print(
                     "{{\"rev\":{d},\"changed\":{}}}",
-                    .{ runner.settings_rev, changed },
+                    .{ runner.settings_rev, changed.any },
                 );
             try runner.reply(message.id, protocol.XResult{ .value = .{ .json = value } });
         },
@@ -5791,8 +5805,15 @@ fn settings_reload(runner: *Runner, arena: std.mem.Allocator, message: envelope.
 const Reloaded = union(enum) {
     /// The text that names each bad file and its error; the set in force stays.
     refused: []const u8,
-    /// The new set is in force; true: it differs from the old one.
-    changed: bool,
+    /// The new set is in force.
+    changed: Changed,
+
+    const Changed = struct {
+        /// The new set differs from the old one.
+        any: bool,
+        /// `LAYER KEY` of each key set, changed or removed, sorted.
+        keys: []const []const u8,
+    };
 };
 
 /// Reads and checks every layer, then puts the new set in force at once, or keeps the
@@ -5816,11 +5837,150 @@ fn reload_checked(runner: *Runner, arena: std.mem.Allocator) !Reloaded {
         return .{ .refused = text.written() };
     }
     const changed = !same_raw(&raw, &runner.settings.raw);
+    const keys = try changed_keys(arena, &runner.settings.raw, &raw);
     try runner.install_settings(&raw, false);
     runner.refused_stamps = null;
     if (changed) runner.settings_rev += 1;
     try runner.warn_roots_file(arena);
-    return .{ .changed = changed };
+    return .{ .changed = .{ .any = changed, .keys = keys } };
+}
+
+/// `LAYER KEY` of each key that `now` sets, changes or removes against `then`, sorted.
+fn changed_keys(
+    arena: std.mem.Allocator,
+    then: *const files.Raw,
+    now: *const files.Raw,
+) error{OutOfMemory}![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (std.enums.values(table.Layer)) |layer| {
+        const old = then.values.get(layer).members;
+        const new = now.values.get(layer).members;
+        for (old) |member| {
+            const value = member_value(new, member.key);
+            if (value == null or !std.mem.eql(u8, value.?, member.value)) {
+                try out.append(arena, try arena.print("{t} {s}", .{ layer, member.key }));
+            }
+        }
+        for (new) |member| {
+            if (member_value(old, member.key) == null) {
+                try out.append(arena, try arena.print("{t} {s}", .{ layer, member.key }));
+            }
+        }
+    }
+    std.mem.sort([]const u8, out.items, {}, text_less);
+    return out.items;
+}
+
+fn member_value(members: []const layers.Member, key: []const u8) ?[]const u8 {
+    for (members) |member| {
+        if (std.mem.eql(u8, member.key, key)) return member.value;
+    }
+    return null;
+}
+
+fn text_less(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// reload_settings{}: the agent's reload, taken from its slot at the loop's poll. The summary
+/// goes back to the waiting call.
+pub fn reload_poll(runner: *Runner) !void {
+    const slot = runner.reload_slot orelse return;
+    if (!slot.take()) return;
+    var arena_state: std.heap.ArenaAllocator = .init(runner.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const summary = runner.reload_summary(arena) catch |err| switch (err) {
+        error.OutOfMemory => {
+            try slot.finish("reload_settings: out of memory");
+            return error.OutOfMemory;
+        },
+        else => try arena.print("reload_settings: {t}", .{err}),
+    };
+    try slot.finish(summary);
+}
+
+/// The settings files with their checked reload (a bad layer keeps the whole set in force and
+/// names the file and its error), the skills, checks.json and the plugins at once; the MCP
+/// servers at the next turn's start.
+fn reload_summary(runner: *Runner, arena: std.mem.Allocator) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    switch (try runner.reload_checked(arena)) {
+        .refused => |text| try w.writeAll(text),
+        .changed => |changed| if (changed.keys.len == 0) {
+            try w.writeAll("settings: no key changed");
+        } else {
+            try w.print("settings: {d} changed: ", .{changed.keys.len});
+            for (changed.keys, 0..) |key, index| {
+                if (index > 0) try w.writeAll(", ");
+                try w.writeAll(key);
+            }
+        },
+    }
+    const work = if (runner.untrusted_root == null) runner.work else "";
+    const skills = try runner.reload.skills(work);
+    try w.print("\nskills: {d} (before: {d})", .{ skills.after, skills.before });
+    const checks = try checks_config.load(arena, runner.io, runner.checks_files);
+    if (checks.problems.len > 0) try w.print("\n{s}", .{checks.problems});
+    try runner.reload_plugins(arena, w);
+    runner.mcp_reload = true;
+    try w.writeAll("\nMCP servers: reload at the start of the next turn");
+    return out.written();
+}
+
+/// The plugins line of reload_settings{}: the plugins loaded and unloaded, the count active,
+/// and the error of a set that did not load (the old set stays).
+fn reload_plugins(runner: *Runner, arena: std.mem.Allocator, w: *std.Io.Writer) !void {
+    const host = runner.plugins orelse return w.writeAll("\nplugins: off");
+    const before = try plugin_ids(arena, host);
+    var refused: Host.Diagnostics = .{};
+    const failure: ?[]const u8 = if (host.reload(arena, &refused)) null else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => |refusal| try Host.describe(arena, refusal, refused),
+    };
+    const after = try plugin_ids(arena, host);
+    try w.writeAll("\nplugins:");
+    try write_missing(w, " loaded ", after, before);
+    try write_missing(w, " unloaded ", before, after);
+    try w.print(" active: {d}", .{after.len});
+    if (failure) |text| try w.print(
+        "\nplugins: error ({s}): {s}; the previous set stays",
+        .{ host.plugins_dir, text },
+    );
+}
+
+/// The ids of the active plugins, in id order.
+fn plugin_ids(arena: std.mem.Allocator, host: *Host) error{OutOfMemory}![]const []const u8 {
+    host.mutex.lockUncancelable(host.io);
+    defer host.mutex.unlock(host.io);
+    const ids = try arena.alloc([]const u8, host.active.len);
+    for (host.active, ids) |package, *id| id.* = try arena.dupe(u8, package.manifest.id);
+    return ids;
+}
+
+/// `LABEL a, b;` of the ids of `from` that `other` lacks; nothing when there are none.
+fn write_missing(
+    w: *std.Io.Writer,
+    label: []const u8,
+    from: []const []const u8,
+    other: []const []const u8,
+) std.Io.Writer.Error!void {
+    var count: u32 = 0;
+    for (from) |id| {
+        if (contains_text(other, id)) continue;
+        try w.writeAll(if (count == 0) label else ", ");
+        try w.writeAll(id);
+        count += 1;
+    }
+    if (count > 0) try w.writeByte(';');
+}
+
+fn contains_text(items: []const []const u8, text: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, text)) return true;
+    }
+    return false;
 }
 
 /// A roots file in the settings that no shell protected at session start is not used: the

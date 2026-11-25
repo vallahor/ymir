@@ -220,7 +220,7 @@ pub fn is_bash(tool: []const u8) bool {
 }
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },      .{ "skill", .free },       .{ "db_query", .free },
+    .{ "ask_user", .free },      .{ "skill", .free },           .{ "db_query", .free },
     .{
         "lesson_store",
         .free,
@@ -230,7 +230,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "lessons",
         .free,
     },
-    .{ "search_index", .free },  .{ "claim", .free },       .{ "store", .free },
+    .{ "search_index", .free },  .{ "claim", .free },           .{ "store", .free },
     .{ "load", .free },          .{ "pick", .free },
     .{
         "json",
@@ -241,10 +241,10 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "tests",
         .free,
     },
-    .{ "gate", .free },          .{ "steps", .free },       .{ "headless", .free },
+    .{ "gate", .free },          .{ "steps", .free },           .{ "headless", .free },
     .{ "test_run", .free },      .{ "query", .free },
     // The checker asks the gate for each path, command and formatter write.
-          .{ "check", .free },
+              .{ "check", .free },
     .{
         "transcript",
         .free,
@@ -254,7 +254,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "wait_for",
         .free,
     },
-    .{ "procs", .free },         .{ "me", .free },          .{ "parent", .free },
+    .{ "procs", .free },         .{ "me", .free },              .{ "parent", .free },
     .{ "children", .free },      .{ "siblings", .free },
     .{
         "checkpoint",
@@ -270,7 +270,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "grep",
         .read,
     },
-    .{ "find", .read },          .{ "ls", .read },          .{ "scout", .read },
+    .{ "find", .read },          .{ "ls", .read },              .{ "scout", .read },
     .{ "lsp", .read },
     .{
         "read_lines",
@@ -281,7 +281,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "region",
         .read,
     },
-    .{ "refs", .read },          .{ "where", .read },       .{ "search", .read },
+    .{ "refs", .read },          .{ "where", .read },           .{ "search", .read },
     .{ "tail", .read },
     .{
         "read_all",
@@ -292,8 +292,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "replace_all",
         .write,
     },
-    .{ "bash", .bash },          .{ "git", .git },          .{ "git_data", .git },
-    .{ "git_state", .git },      .{ "msg", .msg },          .{ "plan", .plan },
+    .{ "bash", .bash },          .{ "git", .git },              .{ "git_data", .git },
+    .{ "git_state", .git },      .{ "msg", .msg },              .{ "plan", .plan },
     .{
         "close",
         .plan_verb,
@@ -303,7 +303,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "decide",
         .plan_verb,
     },
-    .{ "done", .plan_verb },     .{ "report", .plan_verb }, .{ "step_done", .plan_verb },
+    .{ "done", .plan_verb },     .{ "report", .plan_verb },     .{ "step_done", .plan_verb },
     .{ "decision", .plan_verb },
     .{
         "plan_create",
@@ -314,8 +314,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "worker_start",
         .start,
     },
-    .{ "consult", .consult },    .{ "approval", .free },    .{ "proc_stack", .free },
-    .{ "worker_look", .look },
+    .{ "consult", .consult },    .{ "approval", .free },        .{ "proc_stack", .free },
+    .{ "worker_look", .look },   .{ "reload_settings", .free }, .{ "read_link", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
