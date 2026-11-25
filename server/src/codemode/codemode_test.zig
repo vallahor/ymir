@@ -78,6 +78,7 @@ const Fake = struct {
     ) catalog_module.StartError!CallId {
         const structured = options.structured;
         const fake: *Fake = @ptrCast(@alignCast(context));
+        if (std.mem.eql(u8, name, "gone")) return error.UnknownTool;
         const call = try fake.gpa.print("{s} {s}", .{ name, args_json });
         errdefer fake.gpa.free(call);
         try fake.calls.append(fake.gpa, call);
@@ -1158,6 +1159,34 @@ test "codemode parallel: refuse a bad list, a duplicate and a handle taken by an
     try testing.expectEqualStrings("read {\"path\":\"one\"}", r.fake.calls.items[0]);
     try testing.expectEqualStrings("read {\"path\":\"two\"}", r.fake.calls.items[1]);
     try testing.expectEqual(2, r.result.nested[1].number);
+}
+
+test "codemode parallel: a failed start has one result and no event after its handle is taken" {
+    var r: Run = .init();
+    defer r.deinit();
+    // The tool disappears between the catalog listing and dispatch.
+    r.fake.tools = &.{.{ .name = "gone", .description = "", .schema_json = "{}", .effect = .read }};
+    var observed: Observed = .{};
+    defer observed.lines.deinit(testing.allocator);
+    var options = r.opts();
+    options.observer = observed.observer();
+    try r.go(
+        \\local begin = rawget(_G, "async")
+        \\local h = begin.gone{expect="fail"}
+        \\local function take() return h end
+        \\local result = parallel{take}
+        \\assert(result[1] == "no tool named gone")
+        \\local ok, err = pcall(parallel, {take})
+        \\assert(not ok and err == "parallel callback must return a distinct live tool handle")
+        \\return result[1]
+    , options);
+    errdefer std.debug.print("{s}\n", .{r.result.text});
+    try testing.expect(!r.result.failed);
+    try testing.expectEqualStrings("no tool named gone", r.result.text);
+    try testing.expectEqual(0, r.fake.pending.items.len);
+    try testing.expectEqual(1, r.result.nested.len);
+    const events = "start 1 gone {}\nend 1 no tool named gone [] failed\n";
+    try testing.expectEqualStrings(events, observed.lines.items);
 }
 
 test "codemode parallel: a failed read raises at the join and skips a later effect" {
