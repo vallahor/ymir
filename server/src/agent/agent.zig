@@ -170,6 +170,7 @@ tooling_source: ?tooling_module.Source = null,
 tooling_checked_ns: u64 = 0,
 /// The session's live scout records; the tools and the fold use these on the same thread.
 fold_scout_store: ?*const ScoutStore = null,
+watch_scout: ?*@import("../scout/tool.zig").Scout = null,
 /// The session's syntax finder, with the grammars available in this checkout.
 fold_trees: ?*TreeFinder = null,
 fold_policy: ?*PolicyGate = null,
@@ -2156,6 +2157,41 @@ fn account(
     return cost;
 }
 
+fn refresh_scout(native: *Native, arena: Allocator) TurnError!void {
+    const scout = native.watch_scout orelse return;
+    native.config.secrets_refresh.run();
+    var batch = try scout.stage(arena, native.gate, &native.stop);
+    defer batch.deinit();
+    for (batch.changes[0..batch.count]) |*change| {
+        try native.save(false);
+        const index = native.history.items().len;
+        try native.history.append_text(.user, change.notice);
+        if (native.log.append_fn) |append| {
+            // Roll back the volatile insertion unless its single transcript row commits.
+            var stored = false;
+            defer if (!stored) {
+                native.history.messages.items.len = index;
+            };
+            const messages = native.history.items();
+            const at_ms = native.clock.wall_ms();
+            const rows = try transcript.rows_of(arena, messages[index], null, .{
+                .notice = true,
+                .apart = index > 0 and messages[index - 1].role == .user,
+            }, at_ms);
+            assert(rows.len == 1);
+            try native.message_rows.ensureUnusedCapacity(native.gpa, 1);
+            const row = append(native.log.context, at_ms, rows[0], 0) orelse return;
+            native.note_row(row);
+            native.message_rows.appendAssumeCapacity(row);
+            native.saved_messages = @intCast(index + 1);
+            native.saved_blocks = 1;
+            stored = true;
+        }
+        batch.commit(change);
+        try native.push_text(.notice, change.notice);
+    }
+}
+
 fn telemetry_meta(native: *const Native) telemetry.Meta {
     return .{
         .ts_ms = native.clock.wall_ms(),
@@ -2178,6 +2214,7 @@ fn request_answer(
     native.keepwarm.forget();
     _ = native.request_arena.reset(.free_all);
     const arena = native.request_arena.allocator();
+    try native.refresh_scout(arena);
     try native.tooling_recheck(arena);
     const pin = try native.prefix(arena);
     call.pre_end_ns = native.clock.monotonic_ns();
@@ -2695,6 +2732,7 @@ fn fold_run(
     native.fold_bare = @intCast(1 + (cut.bare -| keep));
     native.fold_cache_row = cut.cache_row;
     native.tools.folded();
+    if (native.watch_scout) |receiver| if (receiver.watches) |w| w.folded();
     native.rewind.folded();
     try native.save_fold(keep, cut.keep_row);
     native.folds += 1;

@@ -2803,6 +2803,7 @@ const Models = struct {
             models.native.fold_plugins = models.fold_plugins;
             if (models.catalog) |catalog| {
                 models.native.fold_scout_store = &catalog.recalls;
+                models.native.watch_scout = &catalog.scout;
                 models.native.fold_trees = &catalog.trees;
             }
             // No memory for the block: the agent runs without it.

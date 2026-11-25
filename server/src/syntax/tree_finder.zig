@@ -1059,7 +1059,7 @@ const KindMemo = struct {
 
 /// One open item while the items nest: `kept` false is a dropped local, and what it holds is
 /// dropped too.
-const Open = struct { end: u32, start: u32, kept: bool, kind: DefKind };
+const Open = struct { end: u32, start: u32, kept: bool, kind: DefKind, name: []const u8 = "" };
 
 /// The definitions of sorted items. A constant or a variable inside a function body is a local
 /// and is left out; a function inside a type is a method.
@@ -1092,11 +1092,15 @@ fn nest(arena: Allocator, items: []const Item, data: []const u8) Allocator.Error
             if (kind == .function and p.kind != .function and p.kind != .method and
                 p.kind != .module and p.kind != .section) kind = .method;
         }
+        const name = try squash(arena, data[item.name_start..item.name_end]);
+        const depth: u16 = @intCast(stack.items.len);
         stack.appendBounded(
-            .{ .start = item.start, .end = item.end, .kept = true, .kind = kind },
+            .{ .start = item.start, .end = item.end, .kept = true, .kind = kind, .name = name },
         ) catch continue;
         out.appendAssumeCapacity(.{
-            .name = try squash(arena, data[item.name_start..item.name_end]),
+            .name = name,
+            .depth = depth,
+            .parent = if (parent) |p| p.name else "",
             .kind = kind,
             .first = item.first_row + 1,
             .last = item.last_row + 1,

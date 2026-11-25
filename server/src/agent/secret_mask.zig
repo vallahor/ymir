@@ -417,10 +417,26 @@ pub const Masked = struct {
 
 /// `text` with each secret masked and the count line, in `arena`.
 pub fn mask(arena: Allocator, text: []const u8, known: ?*Known) Allocator.Error!Masked {
+    return mask_text(arena, text, known, .ordinary);
+}
+
+const Boundary = enum { ordinary, path_component };
+
+/// Watch frames can name a secret at the start of a path component.
+pub fn mask_watch(arena: Allocator, text: []const u8, known: ?*Known) Allocator.Error!Masked {
+    return mask_text(arena, text, known, .path_component);
+}
+
+fn mask_text(
+    arena: Allocator,
+    text: []const u8,
+    known: ?*Known,
+    boundary: Boundary,
+) Allocator.Error!Masked {
     Known.hold(known);
     defer Known.release(known);
     var out: std.ArrayList(u8) = .empty;
-    const scanned = try scan(arena, &out, text, 0, known, false);
+    const scanned = try scan(arena, &out, text, 0, known, false, boundary);
     assert(scanned.cut == text.len);
     if (scanned.count == 0) return .{ .text = text, .count = 0 };
     try out.print(arena, "\n[ymir: {d} secret{s} masked]", .{ scanned.count, if (scanned.count == 1)
@@ -441,7 +457,7 @@ pub fn replace(arena: Allocator, text: []const u8, known: ?*Known) Allocator.Err
 /// `replace` with the lock of `known` held by the caller.
 fn replace_held(arena: Allocator, text: []const u8, known: ?*const Known) Allocator.Error!Masked {
     var out: std.ArrayList(u8) = .empty;
-    const scanned = try scan(arena, &out, text, 0, known, false);
+    const scanned = try scan(arena, &out, text, 0, known, false, .ordinary);
     assert(scanned.cut == text.len);
     if (scanned.count == 0) return .{ .text = text, .count = 0 };
     return .{ .text = out.items, .count = scanned.count };
@@ -561,7 +577,7 @@ fn stream_held(
 ) Allocator.Error!Streamed {
     assert(from <= text.len);
     var out: std.ArrayList(u8) = .empty;
-    const scanned = try scan(arena, &out, text, from, known, !final);
+    const scanned = try scan(arena, &out, text, from, known, !final, .ordinary);
     if (final) assert(scanned.cut == text.len);
     if (scanned.count == 0) return .{ .text = text[from..scanned.cut], .cut = scanned.cut };
     return .{ .text = out.items, .cut = scanned.cut };
@@ -594,6 +610,7 @@ fn scan(
     from: usize,
     known: ?*const Known,
     hold: bool,
+    boundary: Boundary,
 ) Allocator.Error!Scanned {
     var cut = if (hold) open_from(s, from, known) else s.len;
     const t = s[0..cut];
@@ -601,10 +618,14 @@ fn scan(
     var count: u32 = 0;
     var i: usize = 0;
     while (i < t.len) {
-        const found = find(t, i, known) orelse {
+        const offset = if (boundary == .path_component and i > 0 and
+            (t[i - 1] == '/' or t[i - 1] == '\\')) i else 0;
+        var found = find(t[offset..], i - offset, known) orelse {
             i += 1;
             continue;
         };
+        found.start += offset;
+        found.end += offset;
         assert(found.end > i);
         i = found.end;
         if (found.end <= from) continue;

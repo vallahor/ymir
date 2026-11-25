@@ -38,6 +38,8 @@ pub const Def = struct {
     kind: DefKind,
     first: u32,
     last: u32,
+    depth: u16 = 0,
+    parent: []const u8 = "",
     /// The comment lines right above `first` that document it.
     doc: u32 = 0,
     /// Filled by `defs_with_metadata` for prompt source records.

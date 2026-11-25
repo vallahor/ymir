@@ -118,6 +118,7 @@ pub const SessionCatalog = struct {
     root_dir: Io.Dir,
     disk: DiskTree,
     recalls: RecallStore,
+    watches: scout_tool.Watches,
     harness_view: HarnessView,
     scout: scout_tool.Scout,
     scout_catalog: scout_tool.ScoutCatalog,
@@ -182,6 +183,7 @@ pub const SessionCatalog = struct {
         session.disk = .{ .io = io, .root = session.root_dir };
         session.recalls = .init(gpa, tag[0..RecallStore.TAG_BYTES].*);
         session.recalls.root = inputs.root;
+        session.watches = .{ .gpa = gpa, .io = io };
         errdefer session.recalls.deinit();
         try session.servers.start(.{
             .gpa = gpa,
@@ -215,8 +217,16 @@ pub const SessionCatalog = struct {
             .tree = session.disk.tree(),
             .finder = session.trees.finder(),
             .store = &session.recalls,
+            .watches = &session.watches,
+            .secrets = inputs.harness.spill.secrets,
             .session = inputs.session,
             .semantic = session.lsp.semantic(),
+            .inventory_settings = &EMPTY_TABLE,
+            .inventory_client = &session.client,
+            .watch_scope = if (inputs.policy) |gate| .{
+                .context = gate,
+                .check = watch_read_refusal,
+            } else null,
             .read_scope = if (inputs.policy) |gate| .{
                 .context = gate,
                 .check = scout_read_refusal,
@@ -322,6 +332,7 @@ pub const SessionCatalog = struct {
         session.harness_view.deinit(session.gpa);
         session.client.deinit();
         session.servers.deinit();
+        session.watches.clear();
         session.recalls.deinit();
         session.root_dir.close(session.io);
         session.trees.deinit();
@@ -337,6 +348,7 @@ pub const SessionCatalog = struct {
     /// The language table of the session's settings; it must outlive the catalog.
     pub fn set_table(session: *SessionCatalog, table: *const languages.Table) void {
         session.lsp.table = table;
+        session.scout.inventory_settings = table;
         session.codemode.checks.languages = table.*;
         session.probe.table = table;
     }
@@ -1190,6 +1202,17 @@ fn search_read_refusal(
     return if (try gate.allows_read(arena, path)) "" else "read refused";
 }
 
+/// Background replay never opens an approval card for a selected file.
+fn watch_read_refusal(
+    context: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+) Allocator.Error![]const u8 {
+    const gate: *PolicyGate = @ptrCast(@alignCast(context));
+    if (try gate.allows_read(arena, path)) return "";
+    return "the policy does not allow reads here";
+}
+
 fn scout_read_refusal(
     context: *anyopaque,
     arena: Allocator,
@@ -1669,6 +1692,77 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expectEqual(5, probe.cards);
     try testing.expectEqualStrings(priv, probe.path);
     try testing.expectEqualStrings("grep", probe.tool);
+}
+
+test "scout watch: replay admits each current directory member" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/src");
+    const root = try tmp.dir.realPathFileAlloc(io, "repo", arena);
+    const home = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    for ([_][]const u8{ "visible.md", "revoked.md", ".env" }) |name| {
+        try tmp.dir.writeFile(io, .{
+            .sub_path = try std.fs.path.join(arena, &.{ "repo/src", name }),
+            .data = "# Receiver evidence\n",
+        });
+    }
+    const paths: @import("../policy/layers.zig").Roots = .{
+        .workspace = root,
+        .project = root,
+        .home = home,
+    };
+    var clock: FakeClock = .{ .wall = 5 };
+    var gate: PolicyGate = .init(gpa, io, try Policy.load(gpa, &.{}, paths), .main, clock.clock());
+    defer gate.deinit();
+    const repo = try tmp.dir.openDir(io, "repo", .{});
+    defer repo.close(io);
+    var disk: DiskTree = .{ .io = io, .root = repo };
+    var tree = disk.tree();
+    tree.checkout = root;
+    var lines: @import("../scout/line_finder.zig").LineFinder = .{};
+    var watches: scout_tool.Watches = .{ .gpa = gpa, .io = io };
+    defer watches.clear();
+    var receiver: scout_tool.Scout = .{
+        .io = io,
+        .tree = tree,
+        .finder = lines.finder(),
+        .watches = &watches,
+        .store = null,
+        .session = "receiver",
+        .watch_scope = .{ .context = &gate, .check = watch_read_refusal },
+        .read_scope = .{ .context = &gate, .check = scout_read_refusal },
+    };
+    const args = "{\"path\":\"src\",\"mode\":\"tree\",\"watch\":true}";
+    const first = try receiver.call(arena, args, false);
+    try testing.expect(!first.failed);
+    try testing.expect(std.mem.find(u8, first.text, "revoked.md") != null);
+    var stop: std.atomic.Value(bool) = .init(false);
+    gate.put(try Policy.load(gpa, &.{
+        null,
+        \\{"rules":[{"deny":"file.read ~/repo/src/revoked.md"}]}
+    }, paths), false);
+    watches.folded();
+    const changed = try receiver.refresh(arena, .none, &stop);
+    try testing.expectEqual(1, changed.len);
+    try testing.expect(std.mem.find(u8, changed[0], "visible.md") != null);
+    try testing.expect(std.mem.find(u8, changed[0], "revoked.md") == null);
+    try testing.expect(std.mem.find(u8, changed[0], ".env") == null);
+    watches.folded();
+    gate.put(try Policy.load(gpa, &.{
+        null,
+        \\{"rules":[{"deny":"file.read ~/repo/src"}]}
+    }, paths), false);
+    try testing.expectEqual(0, (try receiver.refresh(arena, .none, &stop)).len);
+    try testing.expect(watches.items[0].pending);
+    gate.put(try Policy.load(gpa, &.{}, paths), false);
+    const restored = try receiver.refresh(arena, .none, &stop);
+    try testing.expectEqual(1, restored.len);
+    try testing.expect(std.mem.find(u8, restored[0], "revoked.md") != null);
 }
 
 test "session catalog: rooted Scout handles use the receiver's current read policy" {

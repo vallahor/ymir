@@ -515,7 +515,7 @@ fn match_heading(line: []const u8) ?Found {
     var level: usize = 0;
     while (level < line.len and line[level] == '#') level += 1;
     if (level == 0 or level > 6 or level >= line.len or line[level] != ' ') return null;
-    return named(std.mem.trim(u8, line[level..], " \t#"), .heading);
+    return named(std.mem.trim(u8, line[level..], " \t#"), .section);
 }
 
 fn heading_level(line: []const u8) usize {
@@ -1130,6 +1130,7 @@ test "line finder: zig, lua, python and markdown definitions with their last lin
     try std.testing.expectEqual(@as(u32, 6), m[0].last);
     try std.testing.expectEqual(@as(u32, 6), m[1].last);
     try std.testing.expectEqualStrings("Next", m[2].name);
+    try std.testing.expectEqual(DefKind.section, m[2].kind);
 }
 
 test "line finder: go types without braces end on their line; C signatures; references by kind" {

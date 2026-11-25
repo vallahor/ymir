@@ -298,6 +298,185 @@ pub const Client = struct {
         client.* = undefined;
     }
 
+    pub const ScoutAction = union(enum) {
+        symbols,
+        definition: Position,
+        references: Position,
+    };
+    pub const ScoutReply = union(enum) {
+        ready: struct { value: JsonValue, changed: []const []const u8 },
+        failed: struct { status: enum {
+            busy,
+            timeout,
+            startup,
+            unavailable,
+            @"error",
+        }, detail: []const u8 },
+    };
+    pub const ScoutDocument = struct {
+        root: []const u8,
+        path: []const u8,
+        bytes: []const u8,
+    };
+
+    /// Ask only about this admitted snapshot. Never resolve a returned location or its text.
+    pub fn scout_document(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        doc: ScoutDocument,
+        action: ScoutAction,
+        deadline: u64,
+    ) Allocator.Error!ScoutReply {
+        if (!client.mutex.tryLock()) return .{ .failed = .{
+            .status = .busy,
+            .detail = "language server is in use; bounded scout did not wait",
+        } };
+        defer client.mutex.unlock(client.options.io);
+        return client.scout_locked(arena, table, doc, action, deadline);
+    }
+
+    pub fn scout_locked(
+        client: *Client,
+        arena: Allocator,
+        table: *const languages.Table,
+        doc: ScoutDocument,
+        action: ScoutAction,
+        deadline: u64,
+    ) Allocator.Error!ScoutReply {
+        const late: ScoutReply = .{ .failed = .{
+            .status = .timeout,
+            .detail = "exploration deadline reached",
+        } };
+        const clock = client.options.clock;
+        if (clock.monotonic_ns() >= deadline) return late;
+        if (doc.bytes.len > 256 * 1024 or !std.fs.path.isAbsolute(doc.path)) return .{ .failed = .{
+            .status = .@"error",
+            .detail = "file is not bounded regular source",
+        } };
+        var picked: ?Probe = null;
+        var installed: u32 = 0;
+        var absent: Absence = .{};
+        const preferred = client.preferences.get(std.fs.path.extension(doc.path)) orelse "";
+        for (try config_module.candidates(arena, table, doc.path)) |candidate| {
+            const config = candidate.config;
+            if (clock.monotonic_ns() >= deadline) return late;
+            if (skipped_folder(client.options.workspace, doc.path, config.skip)) |folder| {
+                try absent.skipped.append(arena, .{ .server = config.server, .detail = folder });
+                continue;
+            }
+            const program = try client.find_program(arena, config) orelse {
+                try absent.missing.append(
+                    arena,
+                    .{
+                        .server = config.server,
+                        .detail = config.command[0],
+                    },
+                );
+                continue;
+            };
+            installed += 1;
+            if (picked == null or std.mem.eql(u8, preferred, config.server))
+                picked = .{ .config = config, .program = program, .root = doc.root };
+        }
+        const p = picked orelse {
+            const why = try client.no_installed_text(arena, doc.path, absent);
+            return .{ .failed = .{
+                .status = .unavailable,
+                .detail = if (why.len != 0) why else "no configured language server for this file",
+            } };
+        };
+        if (installed > 1 and !std.mem.eql(u8, preferred, p.config.server))
+            return .{ .failed = .{ .status = .unavailable, .detail = SCOUT_AMBIGUOUS } };
+        var notes: StartupNotes = .{};
+        const index = try client.session_of(
+            arena,
+            p.config,
+            p.program,
+            doc.root,
+            deadline,
+            &notes,
+        ) orelse {
+            if (clock.monotonic_ns() >= deadline) return late;
+            return .{ .failed = .{ .status = .startup, .detail = notes.reason } };
+        };
+        const uri = try uri_of(arena, doc.path);
+        const method = switch (action) {
+            .symbols => METHODS.get(.symbols),
+            .definition => METHODS.get(.definition),
+            .references => METHODS.get(.references),
+        };
+        const params = switch (action) {
+            .symbols => try std.json.Stringify.valueAlloc(
+                arena,
+                .{ .textDocument = .{ .uri = uri } },
+                .{},
+            ),
+            .definition => |pos| try std.json.Stringify.valueAlloc(
+                arena,
+                .{
+                    .textDocument = .{ .uri = uri },
+                    .position = pos,
+                },
+                .{},
+            ),
+            .references => |pos| try std.json.Stringify.valueAlloc(arena, .{
+                .textDocument = .{ .uri = uri },
+                .position = pos,
+                .context = .{ .includeDeclaration = false },
+            }, .{}),
+        };
+        const reply = rpc: {
+            _ = client.sync(arena, index, p.config.language, uri, doc.bytes, deadline) catch |err|
+                break :rpc @as((Allocator.Error || Broken)!Reply, err);
+            break :rpc client.call_reply_bounded(
+                arena,
+                index,
+                method,
+                params,
+                deadline,
+                client.options.request_ns,
+                if (action == .symbols) rpc.BODY_BYTES_MAX else 256 * 1024,
+            );
+        };
+        const response = reply catch |err| switch (err) {
+            error.RelationLimit => return .{ .failed = .{
+                .status = .@"error",
+                .detail = "relation response exceeds bounded parse limit",
+            } },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |why| {
+                const line = if (try request_failure(
+                    arena,
+                    why,
+                    method,
+                    client.options.request_ns,
+                )) |detail| report: {
+                    client.drop(index);
+                    break :report detail;
+                } else try client.broken(arena, index, why, method, client.options.request_ns);
+                if (clock.monotonic_ns() >= deadline) return late;
+                return .{ .failed = .{ .status = .@"error", .detail = line } };
+            },
+        };
+        if (clock.monotonic_ns() >= deadline) return late;
+        return switch (response) {
+            .result => |v| result: {
+                var changed: std.ArrayList([]const u8) = .empty;
+                if (action != .symbols) for (client.sessions.items[index].docs.items) |open| {
+                    if (open.definition_before != null) {
+                        try changed.append(arena, try arena.dupe(u8, open.uri));
+                    }
+                };
+                break :result .{ .ready = .{ .value = v, .changed = changed.items } };
+            },
+            .rejected => |why| .{ .failed = .{
+                .status = .@"error",
+                .detail = try arena.print("{s}: {s}", .{ method, why }),
+            } },
+        };
+    }
+
     /// One `lsp{}` call. Texts live in `arena`.
     pub fn ask(
         client: *Client,
@@ -1716,6 +1895,30 @@ pub const Client = struct {
         navigation_deadline: u64,
         reply_ns: u64,
     ) (Allocator.Error || Broken)!Reply {
+        return client.call_reply_bounded(
+            arena,
+            index,
+            method,
+            params,
+            navigation_deadline,
+            reply_ns,
+            rpc.BODY_BYTES_MAX,
+        ) catch |err| switch (err) {
+            error.RelationLimit => unreachable,
+            else => |rest| return rest,
+        };
+    }
+
+    fn call_reply_bounded(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        method: []const u8,
+        params: []const u8,
+        navigation_deadline: u64,
+        reply_ns: u64,
+        result_max: usize,
+    ) (Allocator.Error || Broken || error{RelationLimit})!Reply {
         const session = &client.sessions.items[index];
         const id = session.next_id;
         session.next_id += 1;
@@ -1728,7 +1931,15 @@ pub const Client = struct {
         const deadline = client.limit_wait(navigation_deadline, reply_ns);
         var messages: u32 = 0;
         while (messages < MESSAGES_MAX) : (messages += 1) {
-            const message = try client.receive(arena, index, deadline);
+            const bytes = try client.receive_body(arena, index, deadline);
+            if (client.options.clock.monotonic_ns() >= deadline) return error.Timeout;
+            if (bytes.len > result_max) {
+                if (try oversized_result(arena, bytes, id, result_max)) {
+                    return error.RelationLimit;
+                }
+            }
+            if (client.options.clock.monotonic_ns() >= deadline) return error.Timeout;
+            const message = try parse_received(arena, bytes);
             if (try client.handle(arena, index, message, deadline)) |response| {
                 if (response.id != id) continue;
                 return response.reply orelse return error.MissingResult;
@@ -1840,18 +2051,32 @@ pub const Client = struct {
         index: usize,
         deadline: u64,
     ) (Allocator.Error || Broken)!JsonValue {
+        return parse_received(
+            arena,
+            try client.receive_body(
+                arena,
+                index,
+                deadline,
+            ),
+        );
+    }
+
+    fn receive_body(
+        client: *Client,
+        arena: Allocator,
+        index: usize,
+        deadline: u64,
+    ) (Allocator.Error || Broken)![]const u8 {
         const session = &client.sessions.items[index];
         var buffer: [READ_CHUNK]u8 = undefined;
         // Each read waits for data or the deadline; the inbox caps the message size.
         while (true) {
+            if (client.options.clock.monotonic_ns() >= deadline) return error.Timeout;
             const body = session.inbox.next(arena) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.BadHeader, error.TooLarge => return error.BadMessage,
             };
-            if (body) |text| return parse(arena, text) catch |err| switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.BadMessage => error.NonJson,
-            };
+            if (body) |text| return text;
             const n = try read_some(client.options.clock, session.socket, &buffer, deadline);
             session.inbox.push(client.options.gpa, buffer[0..n]) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2053,6 +2278,55 @@ fn rpc_rejected(arena: Allocator, method: []const u8, message: []const u8) Alloc
         .failed = true,
         .outcome = .failed,
     };
+}
+
+fn parse_received(arena: Allocator, bytes: []const u8) (Allocator.Error || Broken)!JsonValue {
+    return parse(arena, bytes) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadMessage => error.NonJson,
+    };
+}
+
+/// Measure the raw result, not the envelope. Skip nested values without building a JSON tree.
+fn oversized_result(
+    arena: Allocator,
+    bytes: []const u8,
+    wanted: u32,
+    max: usize,
+) (Allocator.Error || Broken)!bool {
+    var scan = std.json.Scanner.initCompleteInput(arena, bytes);
+    defer scan.deinit();
+    if ((scan.next() catch return error.NonJson) != .object_begin) return error.BadMessage;
+    var matches = false;
+    var large = false;
+    while (scan.cursor < bytes.len) {
+        const key = scan.nextAllocMax(arena, .alloc_if_needed, 1024) catch return error.NonJson;
+        if (key == .object_end) break;
+        const name = switch (key) {
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return error.BadMessage,
+        };
+        const kind = scan.peekNextTokenType() catch return error.NonJson;
+        switch (kind) {
+            .object_end, .array_end, .end_of_document => return error.BadMessage,
+            else => {},
+        }
+        const start = scan.cursor;
+        scan.skipValue() catch return error.NonJson;
+        const raw = bytes[start..scan.cursor];
+        if (std.mem.eql(u8, name, "result")) large = raw.len > max;
+        if (std.mem.eql(
+            u8,
+            name,
+            "id",
+        )) matches = (std.fmt.parseInt(
+            u32,
+            raw,
+            10,
+        ) catch 0) == wanted;
+    }
+    return matches and large;
 }
 
 fn parse(arena: Allocator, text: []const u8) error{ OutOfMemory, BadMessage }!JsonValue {
@@ -2801,7 +3075,7 @@ const WorkspaceHit = struct {
     }
 };
 
-fn symbol_kind_name(kind: u32) []const u8 {
+pub fn symbol_kind_name(kind: u32) []const u8 {
     return if (kind > 0 and kind <= SYMBOL_KINDS.len) SYMBOL_KINDS[kind - 1] else "?";
 }
 
@@ -3251,6 +3525,7 @@ fn read_some(clock: Clock, socket: Fd, buffer: []u8, deadline: u64) Broken!usize
     if (IS_WINDOWS) return error.Closed;
     // Wait for socket data or close. If the socket is not ready, poll to the deadline.
     while (true) {
+        if (clock.monotonic_ns() >= deadline) return error.Timeout;
         const n = std.c.read(socket, buffer.ptr, buffer.len);
         if (n > 0) return @intCast(n);
         if (n == 0) return error.Closed;
