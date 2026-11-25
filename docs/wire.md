@@ -226,7 +226,7 @@ Notes on the served methods:
   `left`. `files` names uncertain files that go back too; right after an undo, `files` alone puts that undo's
   uncertain files back. `redo: true` undoes the last undo. `force: true` puts back files that changed outside ymir
   after the agent's last write. `text` is the report; it also goes to the log as a completed `notice` item (code
-  `file_undo`), and `seq` is that event's. An error restores nothing: a turn or a `command/exec` line runs:
+  `notify`), and `seq` is that event's. An error restores nothing: a turn or a `command/exec` line runs:
   `conflict` with `reason: "busy"`; a file changed outside: `conflict` with `reason: "changed_outside"` and `files`;
   no turn to undo, or `redo` with no undo: `not_found`; a name that is not an uncertain file, or `redo` with `files`:
   `invalid_params` with `path: "files"`; snapshots off: `unsupported` with `capability: "file_undo"`; a store
