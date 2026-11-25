@@ -4385,7 +4385,9 @@ fn structured_value(
     text: []const u8,
     form: CallForm,
 ) LuaFailure!Value {
-    if (kept == .bash) {
+    // Native helpers consume the catalog details, including job state before an exit.
+    // A script that calls bash directly gets only the public completion fields.
+    if (kept == .bash and !runner_of(ev).helper_call) {
         return bash_run(ev, result.details_json, text, !result.failed, form.status_only);
     }
     var t: TableId = undefined;
