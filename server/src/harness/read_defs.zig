@@ -287,28 +287,55 @@ const Found = struct {
     partial: bool,
 };
 
-/// The definitions named `symbol` (`Parent.Name` names the parent too); none: the names that
-/// hold it.
+/// The passes of `find`, in order: the first one with a hit answers.
+const FindPass = enum { exact, any_case, parent_exact, parent_any_case, heading };
+
+/// The definitions named `symbol` ("Name", or "Parent.Name" when Name alone has none): exact,
+/// else in any case, else by the heading text without inline Markdown. None: the names that
+/// hold the name in any case (and whose parent holds the Parent), `partial` when some do.
 fn find(arena: Allocator, all: []const Entry, symbol: []const u8) Allocator.Error!Found {
     var at: std.ArrayList(u32) = .empty;
     const dot = std.mem.findScalarLast(u8, symbol, '.');
-    for (all, 0..) |entry, index| {
-        const hit = if (dot) |d|
-            std.mem.eql(
-                u8,
-                entry.name,
-                symbol[d + 1 ..],
-            ) and std.mem.eql(u8, entry.parent, symbol[0..d])
-        else
-            std.mem.eql(u8, entry.name, symbol);
-        if (hit) try at.append(arena, @intCast(index));
+    for (std.enums.values(FindPass)) |pass| {
+        switch (pass) {
+            .exact, .any_case => for (all, 0..) |entry, index| {
+                if (same_name(entry.name, symbol, pass == .any_case))
+                    try at.append(arena, @intCast(index));
+            },
+            .parent_exact, .parent_any_case => {
+                const d = dot orelse continue;
+                if (d == 0) continue;
+                const fold = pass == .parent_any_case;
+                for (all, 0..) |entry, index| {
+                    if (!same_name(entry.name, symbol[d + 1 ..], fold)) continue;
+                    if (!same_name(entry.parent, symbol[0..d], fold)) continue;
+                    try at.append(arena, @intCast(index));
+                }
+            },
+            .heading => {
+                const query = try plain_name(arena, symbol);
+                if (query.len > 0) for (all, 0..) |entry, index| {
+                    if (std.ascii.eqlIgnoreCase(try plain_name(arena, entry.name), query))
+                        try at.append(arena, @intCast(index));
+                };
+            },
+        }
+        if (at.items.len > 0) return .{ .at = at.items, .partial = false };
     }
-    if (at.items.len > 0) return .{ .at = at.items, .partial = false };
-    const bare = bare_of(symbol);
+    const name = try plain_name(arena, if (dot) |d| symbol[d + 1 ..] else symbol);
+    const parent = if (dot) |d| symbol[0..d] else "";
+    if (name.len == 0) return .{ .at = at.items, .partial = false };
     for (all, 0..) |entry, index| {
-        if (std.mem.find(u8, entry.name, bare) != null) try at.append(arena, @intCast(index));
+        const entry_name = try plain_name(arena, entry.name);
+        if (std.ascii.findIgnoreCase(entry_name, name) == null) continue;
+        if (parent.len > 0 and std.ascii.findIgnoreCase(entry.parent, parent) == null) continue;
+        try at.append(arena, @intCast(index));
     }
-    return .{ .at = at.items, .partial = true };
+    return .{ .at = at.items, .partial = at.items.len > 0 };
+}
+
+fn same_name(a: []const u8, b: []const u8, fold: bool) bool {
+    return if (fold) std.ascii.eqlIgnoreCase(a, b) else std.mem.eql(u8, a, b);
 }
 
 /// Names close to `symbol` (its part after the last `.`, in any case), closest first: an edit
@@ -4371,4 +4398,33 @@ test "read defs: a member variable's outline row carries its type in a type colu
         "\"a.odin\"[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n  8-10,struct,Thing,\n" ++
         "  9-9,variable,x,int\n\"sub/b.odin\"[3]:\n  3-5,function,helper_two,\n" ++
         "  4-4,function,inner,\n  7-7,struct,Thing,\n", folder.text);
+}
+
+test "read defs: a symbol matches its name in any case, a name with two definitions lists both" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n" ++
+        "}\n\nThing :: struct {}\n");
+    const upper = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"HELPER\"}", false);
+    try testing.expect(!upper.failed);
+    try testing.expectEqualStrings("helper · a.odin:4-6 · 3 lines + 1 doc line\n" ++
+        "     3\t// Doc of helper.\n     4\thelper :: proc(n: int) -> int {\n" ++
+        "     5\t\treturn n * 2\n     6\t}\n", upper.text);
+    const lower = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"thing\"}", false);
+    try testing.expect(!lower.failed);
+    try testing.expectEqualStrings("2 definitions of \"thing\"; name one with Parent.Name or " ++
+        "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", lower.text);
+    const exact = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"Thing\"}", false);
+    try testing.expectEqualStrings("2 definitions of \"Thing\"; name one with Parent.Name or " ++
+        "path=\nThing (struct) a.odin:8-10\nThing (struct) sub/b.odin:7-7\n", exact.text);
+    const part = try fixture.call(files.read, "{\"path\":\"a.odin\",\"symbol\":\"elp\"}", false);
+    try testing.expect(std.mem.startsWith(u8, part.text, "helper · a.odin:4-6 · 3 lines + " ++
+        "1 doc line  [no exact \"elp\"]\n     3\t"));
+    const held = try fixture.call(files.read, "{\"path\":\".\",\"symbol\":\"help\"}", false);
+    try testing.expect(std.mem.startsWith(u8, held.text, "no definition named \"help\"; 2 names " ++
+        "hold it (symbol= one of them):\nhelper (function) a.odin:4-6\n" ++
+        "helper_two (function) sub/b.odin:3-5\n"));
 }
