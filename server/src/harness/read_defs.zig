@@ -1070,6 +1070,13 @@ fn name_search(
         tree,
         false,
     );
+    // The first file with definitions from line-based guesses gives the hint and the details.
+    for (sources.items) |source| {
+        if (source.language != null or source.entries.len == 0) continue;
+        const support = try outline_support(arena, source.full);
+        result = try with_support(arena, result, support, shape.structured, bare);
+        break;
+    }
     // The text notes the guesses; a JSON payload keeps its shape.
     if (guessed) |guess| {
         if (!bare and !result.failed and result.text.len > 0) result.text = try arena.print(
@@ -1664,7 +1671,7 @@ fn recovered_answer(
 ) Allocator.Error!Result {
     if (structured) return answer_json(arena, sources, all, picks, many, missing, null);
     var out: Io.Writer.Allocating = .init(arena);
-    write_answer(&out.writer, sources, all, picks, many, missing, where, false) catch
+    write_answer(&out.writer, sources, all, picks, many, missing, where, false, true) catch
         return error.OutOfMemory;
     const failed = picks.len == 0 and many.len == 0;
     const text = out.written();
@@ -1910,6 +1917,7 @@ fn answer(
             missing.items,
             where,
             guessed,
+            !shape.tree,
         ) catch return error.OutOfMemory;
     }
     if (shape.callees and names.len == 1 and picks.items.len == 1) {
@@ -2060,10 +2068,16 @@ fn kind_wanted(bodies: KindSet, kind: DefKind) bool {
 /// The head and the lines of one definition with its doc comment, each line as `%6d\t` and the
 /// text; a line starts only while the text written so far is at most `budget` bytes. Returns
 /// the bytes written.
-fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Error!usize {
+fn write_body(
+    w: *Writer,
+    source: Source,
+    pick: Pick,
+    note: bool,
+    budget: usize,
+) Writer.Error!usize {
     var count: Io.Writer.Discarding = .init(&.{});
-    try write_body_head(&count.writer, source, pick);
-    try write_body_head(w, source, pick);
+    try write_body_head(&count.writer, source, pick, note);
+    try write_body_head(w, source, pick, note);
     const entry = pick.entry;
     const first = entry.first - @min(entry.doc, entry.first -| 1);
     const end: u32 = @intCast(@min(entry.last, source.lines.len));
@@ -2081,10 +2095,10 @@ fn write_body(w: *Writer, source: Source, pick: Pick, budget: usize) Writer.Erro
     return @intCast(count.fullCount());
 }
 
-fn write_body_head(w: *Writer, source: Source, pick: Pick) Writer.Error!void {
+fn write_body_head(w: *Writer, source: Source, pick: Pick, note: bool) Writer.Error!void {
     try write_head(w, pick.entry);
     if (pick.asked.len > 0) try w.print("  [no exact \"{s}\"]", .{pick.asked});
-    if (source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
+    if (note and source.language == null) try w.writeAll(NO_GRAMMAR_NOTE);
     try w.writeByte('\n');
 }
 
@@ -2128,6 +2142,8 @@ fn write_answer(
     where: []const u8,
     /// The one source was guessed by lines: a missing name is not resolved, not absent.
     guessed: bool,
+    /// A body of line-based guesses says so in its head (not in a folder search).
+    note: bool,
 ) Writer.Error!void {
     var used: usize = 0;
     var cut = picks.len;
@@ -2136,7 +2152,8 @@ fn write_answer(
         const source = sources[pick.entry.source];
         if (index > 0) {
             var count: Io.Writer.Discarding = .init(&.{});
-            const bytes = try write_body(&count.writer, source, pick, std.math.maxInt(usize));
+            const bytes =
+                try write_body(&count.writer, source, pick, note, std.math.maxInt(usize));
             if (used + bytes > files.READ_TEXT_MAX) {
                 cut = index;
                 break;
@@ -2144,7 +2161,7 @@ fn write_answer(
             try w.writeByte('\n');
         }
         const budget = if (index == 0) files.READ_TEXT_MAX else std.math.maxInt(usize);
-        used += try write_body(w, source, pick, budget);
+        used += try write_body(w, source, pick, note, budget);
     }
     if (cut < picks.len) {
         try w.print(
@@ -4490,4 +4507,29 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
     try testing.expect(std.mem.endsWith(u8, result.text, "\n   901\t    x = 'padding padding " ++
         "padding padding padding'\n[cut at the 50 KB read cap: lines 3-901 shown, 1102 of 2001 " ++
         "left out; read on with offset=902]\n"));
+}
+
+test "read defs: a folder symbol found in a file without a grammar ends with the grammar hint" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("guessed/a_test.swift", "// needle is used here\n");
+    try fixture.put("guessed/b.swift", "func needle() {}\n");
+    const hint = "hint: swift grammar is not installed; fix: ask the user to press Install for " ++
+        "swift on the grammar notice above the composer; line-based guesses do not establish " ++
+        "symbol absence";
+    const note = "(note: incomplete symbol search: candidate guessed/a_test.swift has only " ++
+        "line-based guesses; symbol absence is not established; swift grammar is not " ++
+        "installed; fix: ask the user to press Install for swift on the grammar notice above " ++
+        "the composer; line-based guesses do not establish symbol absence; other definitions " ++
+        "may be missed)";
+    const expected = "needle · guessed/b.swift:1-1 · 1 line\n     1\tfunc needle() {}\n\n" ++
+        hint ++ "\n" ++ note;
+    for ([_][]const u8{
+        "{\"path\":\"guessed\",\"symbol\":\"needle\"}",
+        "{\"path\":\"guessed\",\"symbols\":[\"needle\"]}",
+    }) |args| {
+        const result = try fixture.call(files.read, args, false);
+        try testing.expectEqualStrings(expected, result.text);
+    }
 }
