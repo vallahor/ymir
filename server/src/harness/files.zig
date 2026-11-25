@@ -688,6 +688,35 @@ fn change_patch(
 
 // read ---------------------------------------------------------------------------------------
 
+// A byte piece reports the size from the same file that supplies the bytes.
+fn read_piece(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    shown: []const u8,
+    at: u64,
+    binary: bool,
+) error{OutOfMemory}!Result {
+    const file = open_read(arena, context, full) catch |err|
+        return open_error(arena, context, "read", full, err);
+    defer file.close(context.io);
+    const stat = file.stat(context.io) catch |err| return file_error(arena, shown, err);
+    if (stat.kind != .file) return file_error(arena, shown, error.IsDir);
+    if (stat.size > RAW_BYTES_MAX) return raw_too_big(arena, context, full, shown);
+    const count: usize = @intCast(@min(stat.size -| at, RAW_PAGE_BYTES_MAX));
+    const header = try arena.print("{d}\n", .{stat.size});
+    const page = try arena.alloc(u8, header.len + count);
+    @memcpy(page[0..header.len], header);
+    const n = if (count == 0) 0 else file.readPositionalAll(context.io, page[header.len..], at) catch |err|
+        switch (err) {
+            error.Unseekable => return file_error(arena, shown, error.InputOutput),
+            else => |rest| return file_error(arena, shown, rest),
+        };
+    if (!binary and at == 0 and has_nul(page[header.len..][0..n]))
+        return fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, stat.size });
+    return .{ .text = page[0 .. header.len + n] };
+}
+
 pub fn read(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -717,6 +746,10 @@ pub fn read(
                 structured,
             );
         }
+    }
+    if (!raw and args.boolean("whole") and args.get("byte") != null) {
+        const at: u64 = @intCast(@max(0, args.int("byte") orelse 0));
+        return read_piece(arena, context, full, shown_path, at, args.boolean("bytes"));
     }
     const bytes = load(arena, context, full, if (raw)
         RAW_BYTES_MAX
@@ -4366,6 +4399,51 @@ test "harness files: searches omit a refused descendant and keep the admitted si
         try testing.expect(std.mem.find(u8, outline.text, "omitted") == null);
         try testing.expect(std.mem.find(u8, outline.text, "visible") != null);
     }
+}
+
+test "harness files: internal byte reads return bounded pieces and the file size" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const data = try arena.alloc(u8, RAW_PAGE_BYTES_MAX + 1);
+    for (data, 0..) |*byte, i| byte.* = @truncate(i);
+    for ([_]usize{ 3, RAW_PAGE_BYTES_MAX, RAW_PAGE_BYTES_MAX + 1 }) |size| {
+        try fixture.put("piece.bin", data[0..size]);
+        for ([_]usize{ 0, RAW_PAGE_BYTES_MAX, size, size + 1 }) |byte| {
+            const args = try json(arena, .{ .path = "piece.bin", .whole = true, .byte = byte, .bytes = true });
+            const result = try fixture.call(read, args, false);
+            try testing.expect(!result.failed);
+            const head, const part = std.mem.cutScalar(u8, result.text, '\n') orelse
+                return error.TestUnexpectedResult;
+            try testing.expectEqual(size, try std.fmt.parseUnsigned(usize, head, 10));
+            const start = @min(byte, size);
+            try testing.expectEqualSlices(u8, data[start..@min(start + RAW_PAGE_BYTES_MAX, size)], part);
+        }
+    }
+    const raw = try fixture.call(read, "{\"path\":\"piece.bin\",\"whole\":true,\"byte\":0}", false);
+    try testing.expect(raw.failed);
+    try testing.expect(std.mem.find(u8, raw.text, "binary file") != null);
+    const large = try fixture.tmp.dir.createFile(testing.io, "large.bin", .{});
+    defer large.close(testing.io);
+    try large.setLength(testing.io, RAW_BYTES_MAX + 1);
+    const refused = try fixture.call(read,
+        \\{"path":"large.bin","whole":true,"byte":0,"bytes":true}
+    , false);
+    try testing.expect(refused.failed);
+    try testing.expect(std.mem.find(u8, refused.text, "nothing read") != null);
+    try fixture.put(".env", "refused bytes");
+    fixture.context.library_root = fixture.context.root;
+    fixture.context.library_name = "lib";
+    fixture.context.library_scope = .{ .context = &fixture, .check = struct {
+        fn refuse(_: *anyopaque, _: std.mem.Allocator, _: []const u8) error{OutOfMemory}![]const u8 {
+            return "denied";
+        }
+    }.refuse };
+    const hidden = try fixture.call(read,
+        \\{"path":".env","whole":true,"byte":0,"bytes":true}
+    , false);
+    try testing.expect(hidden.failed);
 }
 
 test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
