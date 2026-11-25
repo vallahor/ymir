@@ -87,6 +87,8 @@ pub const Search = struct {
     /// The backends before the walk; null: the walk alone.
     searcher: ?*Searcher = null,
     stop: Stop,
+    /// A folded hint starts with the backend that answered, without another miss hint.
+    hint_from: ?Searcher.Backend = null,
 };
 
 const PolicyGate = @import("../policy/gate.zig");
@@ -2718,7 +2720,10 @@ fn grep_route(
 ) Searcher.Error!GrepRoute {
     const searcher = search.searcher orelse return .walk;
     if (context.library_root != null) return .walk;
-    const order = searcher.order.load(.acquire);
+    const order: Searcher.Order = if (search.hint_from) |used| switch (used) {
+        .fff, .rg => .rg, // fff cannot search with folded case.
+        .builtin => .builtin,
+    } else searcher.order.load(.acquire);
     if (request.one and order == .fff) return .walk;
     const excludes = try rg_exclusions(arena, context, full);
     var answering: Searcher.Backend = .rg;
@@ -2729,7 +2734,14 @@ fn grep_route(
                 try searcher.rg_lines(arena, full, request, excludes orelse &.{}, search.stop)
             else
                 try scoped_rg(
-                    arena, context, searcher, full, request.glob, request, search.stop, &answering,
+                    arena,
+                    context,
+                    searcher,
+                    full,
+                    request.glob,
+                    request,
+                    search.stop,
+                    &answering,
                 );
             if (output) |value| break value;
         },
@@ -3063,6 +3075,7 @@ pub fn grep(
             else
                 backend_details,
         };
+        if (search.hint_from != null) return .{ .text = NO_MATCHES };
         const literal_hint = args.boolean("literal") and
             std.mem.findAny(u8, pattern, "|*+?()[]\\") != null;
         var text: []const u8 = if (literal_hint)
@@ -3072,7 +3085,9 @@ pub fn grep(
         else
             NO_MATCHES;
         if (text.ptr == NO_MATCHES.ptr and !matcher.ignore_case) {
-            if (try case_hint(arena, context, args, pattern, search)) |hint| {
+            var folded = search;
+            folded.hint_from = used;
+            if (try case_hint(arena, context, args, pattern, folded)) |hint| {
                 text = try arena.print(NO_MATCHES ++ ". {s}", .{hint});
             }
         }
@@ -4981,6 +4996,65 @@ test "harness files: internal byte reads return bounded pieces and the file size
     const ordinary = try fixture.call(read, "{\"path\":\".env\"}", false);
     try testing.expect(ordinary.failed);
     try testing.expectEqualStrings(ordinary.text, hidden.text);
+}
+
+test "harness files: the folded miss hint uses the answering line search once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data =
+        \\#!/bin/sh
+        \\printf '%s\n' "$*" >> ../calls
+        \\case " $* " in
+        \\  *' --files '*) printf './hit.txt\000';;
+        \\  *' -i '*' -e word '*) printf './hit.txt\0001:WORD\n./hit.txt\0002:WORD\n';;
+        \\  *) exit 1;;
+        \\esac
+        \\
+        ,
+    });
+    try fixture.put("src/hit.txt", "WORD\nWORD\n");
+    var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .order = .rg, .path_env = fixture.context.root });
+    for ([_][]const u8{ "word", "absent" }, [_][]const u8{
+        "No matches. With ignoreCase=true: 2 lines, the first src/hit.txt:1:WORD",
+        "No matches",
+    }) |pattern, expected| {
+        const args = try json(arena, .{
+            .path = "src",
+            .pattern = pattern,
+            .glob = "*.txt",
+            .expand = "none",
+        });
+        const result = try grep(arena, &fixture.context, Args.parse(arena, args), false, .{
+            .searcher = &searcher,
+            .stop = .{ .io = io },
+        });
+        try testing.expectEqualStrings(expected, result.text);
+        var calls = std.mem.tokenizeScalar(u8, try disk(&fixture, "calls"), '\n');
+        const first = calls.next() orelse return error.MissingSearch;
+        try testing.expect(std.mem.startsWith(u8, first, "--no-config --line-number "));
+        try testing.expect(std.mem.endsWith(u8, first, try arena.print(" -e {s} .", .{pattern})));
+        const paths = calls.next() orelse return error.MissingGlobCheck;
+        try testing.expect(std.mem.find(u8, paths, "--files") != null);
+        const folded = calls.next() orelse return error.MissingHint;
+        try testing.expectEqualStrings(try std.mem.replaceOwned(
+            u8,
+            arena,
+            first,
+            "--null ",
+            "--null -i ",
+        ), folded);
+        try testing.expect(calls.next() == null);
+        try fixture.tmp.dir.deleteFile(io, "calls");
+    }
 }
 
 test "harness files: refused directory entries consume the visit budget" {
