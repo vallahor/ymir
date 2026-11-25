@@ -142,19 +142,40 @@ pub fn runner_for(
     if (runner_of(h, session)) |slot| return slot;
     const root = h.projects.items[index].root;
     const folder = if (cwd.len == 0) root else cwd;
-    const grant = if (h.config.invocation_root) |wanted| matching_root(h, root, folder, wanted) else null;
+    const grant = if (h.config.invocation_root) |wanted| matching_root(
+        h,
+        root,
+        folder,
+        wanted,
+    ) else null;
     return start_session(h, index, session, backend, cwd, grant);
 }
 
-pub fn matching_root(h: *Host, project: []const u8, cwd: []const u8, wanted: []const u8) ?[]const u8 {
+pub fn matching_root(
+    h: *Host,
+    project: []const u8,
+    cwd: []const u8,
+    wanted: []const u8,
+) ?[]const u8 {
     for ([_][]const u8{ cwd, project }) |folder| {
-        const tree = @import("../settings/trust.zig").tree_root(h.arena.allocator(), h.io, folder) catch return null;
+        const tree = @import("../settings/trust.zig").tree_root(
+            h.arena.allocator(),
+            h.io,
+            folder,
+        ) catch return null;
         if (!std.mem.eql(u8, wanted, tree)) return null;
     }
     return wanted;
 }
 
-pub fn start_session(h: *Host, index: u32, session: []const u8, backend: ?host.Backend, cwd: []const u8, grant: ?[]const u8) ?u32 {
+pub fn start_session(
+    h: *Host,
+    index: u32,
+    session: []const u8,
+    backend: ?host.Backend,
+    cwd: []const u8,
+    grant: ?[]const u8,
+) ?u32 {
     if (runner_of(h, session)) |slot| return slot;
     if (h.stopping) return null;
     const slot = for (h.runners, 0..) |*entry, position| {
@@ -311,7 +332,13 @@ fn send(h: *Host, slot: u32, line: []const u8) bool {
 }
 
 /// The notifications a runner sends to the host.
-const RunnerNote = enum { @"runner/trusted", @"runner/ready", @"runner/failed", @"runner/oracle", event };
+const RunnerNote = enum {
+    @"runner/trusted",
+    @"runner/ready",
+    @"runner/failed",
+    @"runner/oracle",
+    event,
+};
 
 comptime {
     std.debug.assert(std.mem.eql(
@@ -350,7 +377,10 @@ fn runner_line(h: *Host, slot: u32, line: []const u8) void {
     if (note == .@"runner/ready") {
         if (!entry.ready) {
             const params = host.object_members(list, "params", &params_buffer);
-            if (members_module.find(params, "trusted")) |bit| entry.workspace_trusted = bit.kind == .true;
+            if (members_module.find(
+                params,
+                "trusted",
+            )) |bit| entry.workspace_trusted = bit.kind == .true;
             keep_hosts(h, entry, params);
             runner_ready(h, slot);
         }

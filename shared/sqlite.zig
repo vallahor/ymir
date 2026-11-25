@@ -263,7 +263,10 @@ pub const Db = struct {
 
     /// A read-only view of a checkpointed database. The caller checks that no journal
     /// contains newer data. The path is a filename, never caller-supplied URI options.
-    pub fn open_checkpoint(arena: std.mem.Allocator, path: [:0]const u8) (Error || error{OutOfMemory})!Db {
+    pub fn open_checkpoint(
+        arena: std.mem.Allocator,
+        path: [:0]const u8,
+    ) (Error || error{OutOfMemory})!Db {
         var uri: std.ArrayList(u8) = .empty;
         defer uri.deinit(arena);
         try uri.appendSlice(arena, "file:");
@@ -275,7 +278,10 @@ pub const Db = struct {
         };
         try uri.appendSlice(arena, "?immutable=1");
         try uri.append(arena, 0);
-        return open_flags(uri.items[0 .. uri.items.len - 1 :0], c.OPEN_FULLMUTEX | c.OPEN_READONLY | c.OPEN_NOFOLLOW | c.OPEN_URI);
+        return open_flags(
+            uri.items[0 .. uri.items.len - 1 :0],
+            c.OPEN_FULLMUTEX | c.OPEN_READONLY | c.OPEN_NOFOLLOW | c.OPEN_URI,
+        );
     }
 
     fn open_flags(path: [:0]const u8, flags: c_int) Error!Db {

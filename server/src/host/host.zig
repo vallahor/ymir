@@ -1610,16 +1610,30 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
         const session = new_session_id(h, &session_buffer, "s_");
         if (backend == null) backend = default_driver(h.gpa, h.io, h.config.settings_file);
         const cwd = work_dir(h, params, entry.root);
-        const key = @tagName(@import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root");
+        const key = @tagName(
+            @import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root",
+        );
         var settings: [MEMBERS_MAX]Member = undefined;
         var explicit: ?[]const u8 = null;
         if (members_module.find(params, "settings")) |object| {
             if (object.kind == .object) {
                 const list = members_module.members(object.value, &settings) catch
-                    return reply_error(h, ref, id, .invalid_params, "invalid session/create settings");
+                    return reply_error(
+                        h,
+                        ref,
+                        id,
+                        .invalid_params,
+                        "invalid session/create settings",
+                    );
                 if (members_module.find(list, key)) |member| {
                     explicit = members_module.string(member, h.arena.allocator()) catch
-                        return reply_error(h, ref, id, .invalid_params, "invalid invocation trust root");
+                        return reply_error(
+                            h,
+                            ref,
+                            id,
+                            .invalid_params,
+                            "invalid invocation trust root",
+                        );
                 }
             }
         }
@@ -1627,7 +1641,13 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
         const folder = if (cwd.len > 0) cwd else entry.root;
         const grant = if (explicit orelse h.config.invocation_root) |wanted| grant: {
             if (runners.matching_root(h, entry.root, folder, wanted)) |match| break :grant match;
-            if (explicit != null) return reply_error(h, ref, id, .invalid_params, "invalid invocation trust root");
+            if (explicit != null) return reply_error(
+                h,
+                ref,
+                id,
+                .invalid_params,
+                "invalid invocation trust root",
+            );
             break :grant null;
         } else null;
         const slot = runners.start_session(

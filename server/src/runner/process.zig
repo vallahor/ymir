@@ -168,7 +168,9 @@ const Flag = enum {
 
 pub fn valid_args(args: []const []const u8) ?Args {
     const parsed = parse_args(args) orelse return null;
-    return if (Runner.valid_session_id(parsed.session.?) and parsed.backend != .invalid) parsed else null;
+    return if (Runner.valid_session_id(
+        parsed.session.?,
+    ) and parsed.backend != .invalid) parsed else null;
 }
 
 fn parse_args(args: []const []const u8) ?Args {
@@ -1263,7 +1265,10 @@ pub fn run(
         .grammars = &session_catalog.store,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
-        .invocation_root = if (decided.given and workspace_trust.trusted) workspace_trust.root else null,
+        .invocation_root = if (decided.given and workspace_trust.trusted)
+            workspace_trust.root
+        else
+            null,
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,
         .trust_hosts = workspace_trust.hosts,
     }) catch |err| {
@@ -10413,7 +10418,13 @@ test "workspace trust: a session needs saved trust for both its project tree and
         .root = try std.fs.path.join(arena, &.{ base, "launch_only" }),
         .settings_file = &.{},
     };
-    _ = try trust.trust(arena, io, try launch_only.file(arena, .native, trust.STORE_FILE), launch, 1);
+    _ = try trust.trust(
+        arena,
+        io,
+        try launch_only.file(arena, .native, trust.STORE_FILE),
+        launch,
+        1,
+    );
     const denied = (try session_trust(arena, io, &launch_only, &env, home, request)).answer;
     try testing.expect(!denied.trusted);
     try testing.expectEqualStrings(project, denied.root);
@@ -10448,7 +10459,11 @@ test "workspace trust: a worker denial names the worker's own tree" {
     const arena = memory.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "project", "worktree", "state" }) |folder| try tmp.dir.createDirPath(io, folder);
+    for ([_][]const u8{
+        "project",
+        "worktree",
+        "state",
+    }) |folder| try tmp.dir.createDirPath(io, folder);
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const project = try std.fs.path.join(arena, &.{ base, "project" });
     const worktree = try std.fs.path.join(arena, &.{ base, "worktree" });
@@ -10484,7 +10499,11 @@ test "workspace trust: a trusted worker's settings take the parent's accepted ho
     const arena = memory.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "project/.ymir", "state", "home" }) |folder| try tmp.dir.createDirPath(io, folder);
+    for ([_][]const u8{
+        "project/.ymir",
+        "state",
+        "home",
+    }) |folder| try tmp.dir.createDirPath(io, folder);
     try tmp.dir.writeFile(io, .{
         .sub_path = "project/.ymir/settings.json",
         .data = "{\"net_allow\":[\"a.example\",\"b.example\"]}",

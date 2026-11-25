@@ -93,7 +93,11 @@ fn install_signals() void {
 /// The options of `--host`; each takes one value.
 const Flag = enum { @"--listen", @"--project", @"--state" };
 
-const Options = struct { listen: ?[]const u8, state: ?[]const u8, roots: std.ArrayList([]const u8) };
+const Options = struct {
+    listen: ?[]const u8,
+    state: ?[]const u8,
+    roots: std.ArrayList([]const u8),
+};
 
 pub const ParseError = std.Io.Writer.Error || std.mem.Allocator.Error;
 

@@ -70,7 +70,10 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
         .@"--trust", .@"--trust-save" => return null,
         .@"--version" => if (rest.len != 0) return null,
         .script => if (rest.len == 0 or !readable(init.io, rest[0])) return null,
-        .update => if (rest.len != 1 or std.meta.stringToEnum(ymir_server.update.Option, rest[0]) == null) return null,
+        .update => if (rest.len != 1 or std.meta.stringToEnum(
+            ymir_server.update.Option,
+            rest[0],
+        ) == null) return null,
         .@"--run" => {
             const parsed = ymir_server.runner.process.valid_args(rest) orelse return null;
             return .{ .invocation = .{ .state = parsed.state } };

@@ -21,7 +21,12 @@ const Flag = enum { @"--root", @"--state" };
 /// The most positional arguments: `config ID JSON`.
 const POSITIONAL_MAX = 3;
 
-const Options = struct { positional: [POSITIONAL_MAX][]const u8, action: Action, root: []const u8, state: ?[]const u8 };
+const Options = struct {
+    positional: [POSITIONAL_MAX][]const u8,
+    action: Action,
+    root: []const u8,
+    state: ?[]const u8,
+};
 
 pub const ParseError = Writer.Error;
 

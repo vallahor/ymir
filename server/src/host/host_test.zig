@@ -1461,7 +1461,9 @@ test "workspace trust: a host started with --trust reads the tree's shared setti
     var client: LineIn = .{ .fd = try unix_socket.connect(socket_path) };
     defer host.fd_module.close(client.fd);
     var line: [1024]u8 = undefined;
-    _ = try result_of(try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}"));
+    _ = try result_of(
+        try send_request(&client, &line, 1, "initialize", "{\"protocol_version\":1}"),
+    );
     try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
     const read = try arena.print(
         "{{\"session\":\"\",\"project\":\"{s}\",\"keys\":[\"thinking\"]}}",
@@ -1537,7 +1539,11 @@ const GrantHost = struct {
         var client: LineIn = .{ .fd = try unix_socket.connect(grant.socket_path) };
         errdefer host.fd_module.close(client.fd);
         var line: [256]u8 = undefined;
-        const init = try std.mem.print(&line, "{{\"protocol_version\":1,\"level\":\"{s}\"}}", .{level});
+        const init = try std.mem.print(
+            &line,
+            "{{\"protocol_version\":1,\"level\":\"{s}\"}}",
+            .{level},
+        );
         var request: [512]u8 = undefined;
         _ = try result_of(try send_request(&client, &request, 1, "initialize", init));
         try client.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n");
@@ -1575,12 +1581,20 @@ test "workspace trust: only a local client at a level that permits the admin met
     var line: [1024]u8 = undefined;
     var view = try grant.connect("view");
     defer host.fd_module.close(view.fd);
-    const denied = try send_request(&view, &line, 2, "session/create", try grant.create_params(arena, true));
+    const denied = try send_request(
+        &view,
+        &line,
+        2,
+        "session/create",
+        try grant.create_params(arena, true),
+    );
     try testing.expect(std.mem.find(u8, denied, "\"need\":\"admin\"") != null);
     try testing.expectEqual(0, grant.stub.starts.load(.acquire));
     var local = try grant.connect("drive");
     defer host.fd_module.close(local.fd);
-    _ = try result_of(try send_request(&local, &line, 2, "session/create", try grant.create_params(arena, true)));
+    _ = try result_of(
+        try send_request(&local, &line, 2, "session/create", try grant.create_params(arena, true)),
+    );
     const runner = try grant.started(1);
     defer host.fd_module.close(runner.fd);
     try testing.expect(grant.stub.granted.load(.acquire));
@@ -1609,7 +1623,12 @@ test "workspace trust: a granted session ends with the connection that created i
     // An error before the unsubscribe: the subscribed connection ends with no session/close.
     var failed = try grant.connect("drive");
     const created = try send_request(&failed, &line, 2, "session/create", keyed);
-    const session = (try codec.decode(protocol.SessionIdResult, arena, try result_of(created), null)).session;
+    const session = (try codec.decode(
+        protocol.SessionIdResult,
+        arena,
+        try result_of(created),
+        null,
+    )).session;
     const second = try grant.started(2);
     defer host.fd_module.close(second.fd);
     const subscribe = try arena.print("{{\"session\":\"{s}\",\"snapshot\":\"none\"}}", .{session});
@@ -1627,7 +1646,8 @@ test "workspace trust: a granted session ends with the connection that created i
 
     // A session that no grant made does not belong to its connection.
     var plain_client = try grant.connect("drive");
-    _ = try result_of(try send_request(&plain_client, &line, 2, "session/create", try grant.create_params(arena, false)));
+    const plain_params = try grant.create_params(arena, false);
+    _ = try result_of(try send_request(&plain_client, &line, 2, "session/create", plain_params));
     const plain = try grant.started(4);
     defer host.fd_module.close(plain.fd);
     try testing.expect(!grant.stub.granted.load(.acquire));
@@ -1641,7 +1661,10 @@ test "workspace trust: a granted session ends with the connection that created i
     writer.close();
     var other = try grant.connect("drive");
     defer host.fd_module.close(other.fd);
-    const input = try arena.print("{{\"session\":\"{s}\",\"input\":{{\"text\":\"again\"}}}}", .{session});
+    const input = try arena.print(
+        "{{\"session\":\"{s}\",\"input\":{{\"text\":\"again\"}}}}",
+        .{session},
+    );
     try write_request(&other, &line, 2, "turn/start", input);
     const reopened = try grant.started(5);
     defer host.fd_module.close(reopened.fd);
@@ -1796,7 +1819,13 @@ test "host: project/sessions lists the rows of session/create and the runner's a
         const malformed = try std.mem.print(&params, "{{\"session\":\"{s}\",\"force\":{s}}}", .{
             session, value,
         });
-        const refused = try send_request(&client, &line, @intCast(290 + i), "session/close", malformed);
+        const refused = try send_request(
+            &client,
+            &line,
+            @intCast(290 + i),
+            "session/close",
+            malformed,
+        );
         try testing.expect(std.mem.find(u8, refused, "\"code\":-32602") != null);
     }
     // The runner's end writes its last seq; the end is no activity.

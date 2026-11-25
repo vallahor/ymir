@@ -2064,7 +2064,9 @@ test "workspace trust: a scoped settings/read never lists the create-only trust 
     defer fixture.deinit();
     const names = try settings_paths(fixture);
     defer for (names) |name| testing.allocator.free(name);
-    const key = @tagName(@import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root");
+    const key = @tagName(
+        @import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root",
+    );
     try put(fixture, "local.json", "{\"mode\":\"ask\",\"" ++ key ++ "\":\"/tree\"}");
     try put(fixture, "session.json", "{\"" ++ key ++ "\":\"/tree\"}");
     var runner = try open_with_files(fixture, names[0], names[1]);

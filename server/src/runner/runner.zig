@@ -4129,7 +4129,9 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         recorded.hosts orelse &.{},
     );
     // Also when the tree was trusted already: the accepted hosts can be new.
-    try runner.out.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":{\"hosts\":");
+    try runner.out.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":{\"hosts\":",
+    );
     try write_hosts(runner.out, runner.trust_hosts);
     try runner.out.writeAll("}}\n");
     const checks_files: []const []const u8 = if (was_untrusted)

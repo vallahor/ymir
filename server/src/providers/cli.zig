@@ -131,7 +131,12 @@ pub fn fake_provider(
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    const parsed = parsed_args orelse (try parse_fake(arena, io, args, err)) orelse return EXIT_USAGE;
+    const parsed = parsed_args orelse (try parse_fake(
+        arena,
+        io,
+        args,
+        err,
+    )) orelse return EXIT_USAGE;
     const port = parsed.port;
     const delay_ms = parsed.delay_ms;
     const replies = parsed.replies;

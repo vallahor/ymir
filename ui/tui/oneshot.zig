@@ -217,7 +217,11 @@ pub fn main_run(init: std.process.Init, args: []const []const u8) !u8 {
     return main_run_granted(init, args, null);
 }
 
-pub fn main_run_granted(init: std.process.Init, args: []const []const u8, granted: ?[]const u8) !u8 {
+pub fn main_run_granted(
+    init: std.process.Init,
+    args: []const []const u8,
+    granted: ?[]const u8,
+) !u8 {
     const io = init.io;
     var stdout_buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &stdout_buffer);
@@ -288,7 +292,11 @@ pub fn main_run_granted(init: std.process.Init, args: []const []const u8, grante
     // The host resolves root to its project. An absent cwd starts the runner at that root.
     const cwd: ?[]const u8 = if (options.dir != null) dir else blk: {
         const state_store = @import("state_store");
-        const preference = state_store.start_at(arena_state.allocator(), io, init.environ_map) catch |err|
+        const preference = state_store.start_at(
+            arena_state.allocator(),
+            io,
+            init.environ_map,
+        ) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.StateUnreadable => return fail(
@@ -699,7 +707,10 @@ fn close_created(client: *const Client, arena: Allocator, session: []const u8) v
     var done: std.Io.Event = .unset;
     // A connect can block (a full listen queue): the close runs as its own task, and the
     // deadline cancels it.
-    var task = io.concurrent(close_on, .{ &closer, arena, client.socket_path(), session, &done }) catch
+    var task = io.concurrent(
+        close_on,
+        .{ &closer, arena, client.socket_path(), session, &done },
+    ) catch
         return close_on(&closer, arena, client.socket_path(), session, &done);
     done.waitTimeout(io, deadline) catch |err| switch (err) {
         error.Timeout, error.Canceled => {},

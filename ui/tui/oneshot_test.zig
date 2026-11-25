@@ -140,7 +140,10 @@ fn next_call(peer: Stream, arena: std.mem.Allocator) !WireCall {
 
 fn send_result(peer: Stream, call: WireCall, json: []const u8) !void {
     var out = peer.writer(testing.io, &.{});
-    try out.interface.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n", .{ call.id, json });
+    try out.interface.print(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n",
+        .{ call.id, json },
+    );
 }
 
 fn serve_close(listener: *Listener) !void {
@@ -153,8 +156,10 @@ fn serve_close(listener: *Listener) !void {
     const arena = memory.allocator();
     const init = try next_call(peer, arena);
     try testing.expectEqualStrings("initialize", init.method);
-    try send_result(peer, init, "{\"protocol_version\":1,\"server_info\":{\"name\":\"test\",\"version\":\"1\"}," ++
-        "\"client\":{\"id\":\"c\",\"level\":\"drive\"},\"capabilities\":{\"methods\":[\"session/close\"]}}");
+    try send_result(peer, init, "{\"protocol_version\":1," ++
+        "\"server_info\":{\"name\":\"test\",\"version\":\"1\"}," ++
+        "\"client\":{\"id\":\"c\",\"level\":\"drive\"}," ++
+        "\"capabilities\":{\"methods\":[\"session/close\"]}}");
     try testing.expectEqualStrings("initialized", (try next_call(peer, arena)).method);
     const close = try next_call(peer, arena);
     try testing.expectEqualStrings("session/close", close.method);
@@ -168,7 +173,14 @@ fn serve_close(listener: *Listener) !void {
 
 fn close_client(client: *Client, out: *std.Io.Writer) !Exit {
     var discard: std.Io.Writer.Discarding = .init(&.{});
-    return oneshot.run(testing.allocator, client, .{ .prompt = "test", .format = .json }, .{ .root = "." }, out, &discard.writer);
+    return oneshot.run(
+        testing.allocator,
+        client,
+        .{ .prompt = "test", .format = .json },
+        .{ .root = "." },
+        out,
+        &discard.writer,
+    );
 }
 
 test "one-shot session close: one fresh connection on dropped subscribe, cancel, late event and output failure" {
@@ -207,7 +219,8 @@ test "one-shot session close: one fresh connection on dropped subscribe, cancel,
             const turn = try next_call(peer, arena);
             try testing.expectEqualStrings("turn/start", turn.method);
             var events = peer.writer(io, &.{});
-            const end = "{\"jsonrpc\":\"2.0\",\"method\":\"event\",\"params\":{\"session\":\"s_created\"," ++
+            const end = "{\"jsonrpc\":\"2.0\",\"method\":\"event\"," ++
+                "\"params\":{\"session\":\"s_created\"," ++
                 "\"type\":\"turn.completed\",\"data\":{\"status\":\"completed\"}}}\n";
             try events.interface.writeAll(end);
             try send_result(peer, turn, "{\"item\":\"i\",\"queued\":false,\"seq\":1}");
@@ -235,7 +248,12 @@ test "one-shot session close: one fresh connection on dropped subscribe, cancel,
             .output_error => try testing.expectError(error.WriteFailed, ended),
             .late_event => {
                 try testing.expectEqual(Exit.done, try ended);
-                const json = try std.json.parseFromSliceLeaky(struct { turns: u32 }, arena, out.buffered(), .{ .ignore_unknown_fields = true });
+                const json = try std.json.parseFromSliceLeaky(
+                    struct { turns: u32 },
+                    arena,
+                    out.buffered(),
+                    .{ .ignore_unknown_fields = true },
+                );
                 try testing.expectEqual(2, json.turns);
             },
         }
@@ -570,7 +588,10 @@ fn expect_start_folder(case: FolderCase) !void {
     if (!result.term.success()) std.log.err("print: {s}", .{result.stderr});
     try testing.expect(result.term.success());
     try cwd.access(io, state_file, .{});
-    try testing.expectError(error.FileNotFound, cwd.access(io, try arena.print("{s}.migrated", .{state_file}), .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        cwd.access(io, try arena.print("{s}.migrated", .{state_file}), .{}),
+    );
     const body_path = try std.fs.path.join(arena, &.{ fixture.root(), Fixture.BODY_FILE });
     const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
     const folder = if (case == .git_root) project else sub;
@@ -595,7 +616,10 @@ test "one-shot invocation trust: cold and warm print load instructions only with
     const cwd = std.Io.Dir.cwd();
     const project = try cwd.realPathFileAlloc(io, fixture.project(), arena);
     const marker = "project instructions 318721";
-    try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}/AGENTS.md", .{project}), .data = marker });
+    try cwd.writeFile(
+        io,
+        .{ .sub_path = try arena.print("{s}/AGENTS.md", .{project}), .data = marker },
+    );
     const body_path = try arena.print("{s}/" ++ Fixture.BODY_FILE, .{fixture.root()});
     const cold_state = try arena.print("{s}/cold", .{fixture.root()});
     const home = try arena.print("{s}/h", .{fixture.root()});
@@ -624,14 +648,26 @@ test "one-shot invocation trust: cold and warm print load instructions only with
     });
     defer provider.kill(io);
     var line: [ymir_client.discover.LINE_BYTES_MAX]u8 = undefined;
-    const url = try ymir_client.discover.wait_line(io, provider.stdout.?, "listening on ", &line, ymir_client.discover.timeout_of(io, TIMEOUT_MS));
+    const url = try ymir_client.discover.wait_line(
+        io,
+        provider.stdout.?,
+        "listening on ",
+        &line,
+        ymir_client.discover.timeout_of(io, TIMEOUT_MS),
+    );
     try env.put("YMIR_PROVIDER_FAKE_URL", url);
     try env.put(ymir_client.fixture.HARNESS_ENV, try arena.print("{d}", .{provider.id.?}));
     for ([_][]const u8{ cold_state, fixture.state_dir() }) |state| {
         try env.put("YMIR_STATE_DIR", state);
         for ([_]bool{ true, false }) |trusted| {
             const cmd = try std.process.run(arena, io, .{
-                .argv = if (trusted) &.{ fixture.server_path(), "--trust", project, "-p", "hello" } else &.{ fixture.server_path(), "-p", "hello" },
+                .argv = if (trusted) &.{
+                    fixture.server_path(),
+                    "--trust",
+                    project,
+                    "-p",
+                    "hello",
+                } else &.{ fixture.server_path(), "-p", "hello" },
                 .environ_map = &env,
                 .cwd = .{ .path = project },
                 .timeout = ymir_client.discover.timeout_of(io, TIMEOUT_MS),
@@ -641,7 +677,10 @@ test "one-shot invocation trust: cold and warm print load instructions only with
             const body = try cwd.readFileAlloc(io, body_path, arena, .limited(4 * 1024 * 1024));
             try testing.expectEqual(trusted, std.mem.find(u8, body, marker) != null);
             try cwd.deleteFile(io, body_path);
-            try testing.expectError(error.FileNotFound, cwd.access(io, try arena.print("{s}/trust.db", .{state}), .{}));
+            try testing.expectError(
+                error.FileNotFound,
+                cwd.access(io, try arena.print("{s}/trust.db", .{state}), .{}),
+            );
         }
     }
 }
@@ -677,8 +716,14 @@ test "one-shot invocation trust: on a warm host only a session created with the 
             if (std.mem.eql(u8, setting.key, "x-ymir/state")) break setting.value;
         } else return error.MissingState;
         const trust = state.object.get("workspaceTrust") orelse return error.MissingTrust;
-        try testing.expectEqual(trusted, (trust.object.get("trusted") orelse return error.MissingTrust).bool);
-        try testing.expectEqualStrings(project, (trust.object.get("root") orelse return error.MissingTrust).string);
+        try testing.expectEqual(
+            trusted,
+            (trust.object.get("trusted") orelse return error.MissingTrust).bool,
+        );
+        try testing.expectEqualStrings(
+            project,
+            (trust.object.get("root") orelse return error.MissingTrust).string,
+        );
         try testing.expectError(error.Remote, client.call(arena, .@"settings/write", .{
             .session = session,
             .scope = .session,
@@ -735,5 +780,8 @@ test "oneshot: the command line" {
     try testing.expect(std.mem.eql(u8, "-", (try oneshot.parse(&.{ "-p", "-" })).prompt));
     // The full check finds an error that a help flag hides.
     try testing.expect((try oneshot.parse(&.{ "-p", "hi", "-h", "--bogus" })).help);
-    try testing.expectError(error.UnknownFlag, oneshot.parse_all(&.{ "-p", "hi", "-h", "--bogus" }));
+    try testing.expectError(
+        error.UnknownFlag,
+        oneshot.parse_all(&.{ "-p", "hi", "-h", "--bogus" }),
+    );
 }
