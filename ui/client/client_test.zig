@@ -130,7 +130,11 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     var state: std.heap.ArenaAllocator = .init(gpa);
     defer state.deinit();
     const arena = state.allocator();
-    var fixture: Fixture = .{};
+    // The trust store of /ymir-trust needs a state folder that no other user can write to.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const private_state = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var fixture: Fixture = .{ .state_override = private_state };
     defer fixture.stop(io);
     try fixture.start(gpa, io, &.{});
     const file = try std.fs.path.join(arena, &.{ fixture.project(), "line.txt" });
@@ -170,6 +174,7 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     };
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", params));
     try testing.expectEqual(wire.ErrorKind.forbidden, client.last_error.kind.?);
+    // The same live session: /ymir-trust records the tree, and the session reads its diff.
     _ = try client.call(arena, .@"turn/start", .{
         .session = session,
         .input = .{ .text = "/ymir-trust" },

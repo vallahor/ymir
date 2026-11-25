@@ -980,6 +980,23 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
 
 /// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
 /// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment.
+/// A worker inherits workspace trust only from the live session at the head of its chain.
+/// Returns that session's accepted hosts (`runners.Runner.trust_hosts`); null: not trusted.
+fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
+    var parent = run.parent;
+    for (0..Actor.DEPTH_MAX) |_| {
+        if (std.mem.cutPrefix(u8, parent, "sup:")) |session| {
+            const slot = host.runners.runner_of(h, session) orelse return null;
+            const runner = &h.runners[slot];
+            if (runner.project != project.index or !runner.workspace_trusted) return null;
+            return runner.trust_hosts;
+        }
+        const index = project.scheduler.actor.find(parent) orelse return null;
+        parent = project.scheduler.actor.get(index).parent;
+    }
+    return null;
+}
+
 fn start_options(
     arena: std.mem.Allocator,
     h: *Host,
@@ -1008,9 +1025,15 @@ fn start_options(
     var env: std.ArrayList([]const u8) = .empty;
     for (h.config.worker_env) |entry| {
         if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or
+            std.mem.startsWith(u8, entry, "YMIR_TRUST=") or
+            std.mem.startsWith(u8, entry, "YMIR_TRUST_HOSTS=") or
             std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
         try env.append(arena, entry);
     }
+    if (session_granted(h, project, run)) |hosts| {
+        try env.append(arena, "YMIR_TRUST=1");
+        if (hosts.len > 0) try env.append(arena, try arena.print("YMIR_TRUST_HOSTS={s}", .{hosts}));
+    } else try env.append(arena, "YMIR_TRUST=0");
     try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
     const state = try paths.project_file(arena, .native, root, .state);
     try env.append(arena, try arena.print("YMIR_WORKERS_DIR={s}", .{state}));

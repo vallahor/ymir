@@ -52,15 +52,18 @@ fn value_of(args: []const []const u8, at: *usize) ?[]const u8 {
     return args[at.*];
 }
 
-pub fn fake_provider(
-    init: std.process.Init,
+pub const FakeArgs = struct { port: u16, delay_ms: u32, replies: std.ArrayList(fake.Reply) };
+
+pub const ParseFakeError = std.mem.Allocator.Error || Writer.Error;
+
+/// The fake provider's options, with each `--replay` file read once; null: the usage or the
+/// read failure went to `err`.
+pub fn parse_fake(
+    arena: std.mem.Allocator,
+    io: std.Io,
     args: []const []const u8,
-    out: *Writer,
     err: *Writer,
-) !u8 {
-    const io = init.io;
-    const gpa = init.gpa;
-    const arena = init.arena.allocator();
+) ParseFakeError!?FakeArgs {
     var port: u16 = 0;
     var delay_ms: u32 = 0;
     var script: fake.Script = .{};
@@ -69,11 +72,11 @@ pub fn fake_provider(
     while (at < args.len) : (at += 1) {
         const option = std.meta.stringToEnum(FakeOption, args[at]) orelse {
             try err.writeAll(FAKE_USAGE);
-            return EXIT_USAGE;
+            return null;
         };
         const value = value_of(args, &at) orelse {
             try err.writeAll(FAKE_USAGE);
-            return EXIT_USAGE;
+            return null;
         };
         const number = std.fmt.parseInt(u32, value, 10) catch null;
         const valid = switch (option) {
@@ -87,7 +90,7 @@ pub fn fake_provider(
         };
         if (!valid) {
             try err.writeAll(FAKE_USAGE);
-            return EXIT_USAGE;
+            return null;
         }
         switch (option) {
             .@"--port" => port = @intCast(number.?),
@@ -106,13 +109,37 @@ pub fn fake_provider(
                     .limited(REPLAY_BYTES_MAX),
                 ) catch |e| {
                     try err.print("error: cannot read {s}: {t}\n", .{ value, e });
-                    return EXIT_USAGE;
+                    return null;
                 };
                 try replies.append(arena, .{ .recorded = bytes });
             },
         }
     }
     if (replies.items.len == 0) try replies.append(arena, .{ .script = script });
+    return .{ .port = port, .delay_ms = delay_ms, .replies = replies };
+}
+
+/// Serves the fake provider. `parsed`: the options already parsed from `args`, so each replay
+/// file is read once; null: parse them here.
+pub fn fake_provider(
+    init: std.process.Init,
+    args: []const []const u8,
+    parsed_args: ?FakeArgs,
+    out: *Writer,
+    err: *Writer,
+) !u8 {
+    const io = init.io;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+    const parsed = parsed_args orelse (try parse_fake(
+        arena,
+        io,
+        args,
+        err,
+    )) orelse return EXIT_USAGE;
+    const port = parsed.port;
+    const delay_ms = parsed.delay_ms;
+    const replies = parsed.replies;
     // A test harness (`lifeline.HARNESS_ENV`) that is gone ends the fake provider too.
     lifeline.watch(io, lifeline.owners_of(io, init.environ_map, false), harness_gone) catch {
         try err.writeAll("ymir-server fake-provider: cannot start the lifeline thread\n");
@@ -155,21 +182,28 @@ fn stopped_with(collector: *const Collector, reason: types.StopReason) bool {
     return last == .stop and last.stop == reason;
 }
 
+pub fn valid_check_args(args: []const []const u8) bool {
+    return args.len == 1 or (args.len == 3 and std.mem.eql(u8, args[1], "--model"));
+}
+
+/// `text`: the descriptor file's bytes when the caller already read them with this bound; null
+/// reads the file here.
 pub fn provider_check(
     init: std.process.Init,
     args: []const []const u8,
+    text_read: ?[]const u8,
     out: *Writer,
     err: *Writer,
 ) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    if (args.len != 1 and !(args.len == 3 and std.mem.eql(u8, args[1], "--model"))) {
+    if (!valid_check_args(args)) {
         try err.writeAll(CHECK_USAGE);
         return EXIT_USAGE;
     }
     const model = if (args.len == 3) args[2] else "model-under-check";
-    const text = std.Io.Dir.cwd().readFileAlloc(
+    const text = text_read orelse std.Io.Dir.cwd().readFileAlloc(
         io,
         args[0],
         arena,

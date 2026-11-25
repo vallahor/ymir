@@ -97,20 +97,60 @@ pub fn own_closed_folder(path: [*:0]const u8) bool {
         meta.mode & 0o077 == 0;
 }
 
-const Meta = struct { mode: u32, uid: u32 };
+/// The most folders `safe_folders` walks up.
+const FOLDER_LEVELS_MAX = 256;
+
+/// The one folder policy of a consent store, on each read and each save: every folder from
+/// `folder` (absolute) up to the file-system root is a folder, not a link, and not writable by
+/// group or others; `folder` is the user's, and each folder above it is the user's or root's.
+/// The check names paths and does not pin them: a folder that the same user renames after the
+/// check is not detected. POSIX only.
+pub fn safe_folders(folder: []const u8) bool {
+    if (IS_WINDOWS) return false;
+    if (!std.fs.path.isAbsolutePosix(folder)) return false;
+    const uid = std.c.getuid();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var current = folder;
+    for (0..FOLDER_LEVELS_MAX) |level| {
+        const path_z = std.mem.printSentinel(&buffer, "{s}", .{current}, 0) catch return false;
+        const meta = meta_of(path_z) orelse return false;
+        if (meta.mode & std.c.S.IFMT != std.c.S.IFDIR) return false;
+        if (meta.mode & 0o022 != 0) return false;
+        if (meta.uid != uid and (level == 0 or meta.uid != 0)) return false;
+        current = std.fs.path.dirnamePosix(current) orelse return true;
+    }
+    return false;
+}
+
+/// Consent folders may be readable but not writable by other users.
+pub fn safe_folder(path: [:0]const u8) bool {
+    if (IS_WINDOWS) return false;
+    const meta = meta_of(path) orelse return false;
+    return meta.mode & std.c.S.IFMT == std.c.S.IFDIR and meta.uid == std.c.getuid() and
+        meta.mode & 0o022 == 0;
+}
+
+pub fn safe_consent_file(path: [:0]const u8) bool {
+    if (IS_WINDOWS) return false;
+    const meta = meta_of(path) orelse return false;
+    return meta.mode & std.c.S.IFMT == std.c.S.IFREG and meta.uid == std.c.getuid() and
+        meta.links == 1 and meta.mode & 0o022 == 0;
+}
+
+const Meta = struct { mode: u32, uid: u32, links: u64 };
 
 fn meta_of(path: [*:0]const u8) ?Meta {
     const c = std.c;
     if (IS_LINUX) {
         const linux = std.os.linux;
         var status: linux.Statx = undefined;
-        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true };
+        const mask: linux.STATX = .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true };
         if (c.statx(c.AT.FDCWD, path, linux.AT.SYMLINK_NOFOLLOW, mask, &status) != 0) return null;
-        return .{ .mode = status.mode, .uid = status.uid };
+        return .{ .mode = status.mode, .uid = status.uid, .links = status.nlink };
     }
     var status: c.Stat = undefined;
     if (c.fstatat(c.AT.FDCWD, path, &status, c.AT.SYMLINK_NOFOLLOW) != 0) return null;
-    return .{ .mode = @intCast(status.mode), .uid = status.uid };
+    return .{ .mode = @intCast(status.mode), .uid = status.uid, .links = status.nlink };
 }
 
 const testing = std.testing;

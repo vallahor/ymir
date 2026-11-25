@@ -274,6 +274,101 @@ test "GUI state never uses the loose file beside an unreadable existing database
     try testing.expectEqualStrings(seed, bytes);
 }
 
+/// The name, size and content hash of each file in `path`, one per line.
+fn listing(path: []const u8, arena: std.mem.Allocator) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = dir.iterate();
+    var names: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.less);
+    for (names.items) |name| {
+        const bytes = try dir.readFileAlloc(io, name, arena, .unlimited);
+        try out.writer.print("{s} {d} {x}\n", .{ name, bytes.len, std.hash.Wyhash.hash(0, bytes) });
+    }
+    return out.written();
+}
+
+test "GUI state: the print read changes no file, reads a busy journal's commit, refuses damage" {
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state: State = .{};
+    state.settings.start_at = .git_root;
+    {
+        var store = try Store.open(io, f.root);
+        defer store.close(io);
+        try store.save(io, gpa, &state);
+    }
+    const closed = try listing(f.root, arena);
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+    try testing.expectEqualStrings(closed, try listing(f.root, arena));
+
+    // The GUI runs: its journal holds the newer data, which only a side file can read.
+    var open = try Store.open(io, f.root);
+    state.settings.start_at = .launch;
+    try open.save(io, gpa, &state);
+    state.settings.start_at = .git_root;
+    try open.save(io, gpa, &state);
+    // The committed value, not the default.
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+    // Within one process SQLite shares one WAL index per file, so the files of a writer in
+    // another process are copies here: the database, its WAL and its WAL index.
+    const files = [_][]const u8{ "ymir.db", "ymir.db-wal", "ymir.db-shm" };
+    for ([_][]const u8{ "live", "no_index" }, [_]usize{ 3, 2 }) |folder, count| {
+        try f.tmp.dir.createDirPath(io, folder);
+        for (files[0..count]) |name| {
+            const bytes = try f.tmp.dir.readFileAlloc(io, name, arena, .unlimited);
+            const target = try std.fs.path.join(arena, &.{ folder, name });
+            try f.tmp.dir.writeFile(io, .{ .sub_path = target, .data = bytes });
+        }
+    }
+    open.close(io);
+    const live = try std.fs.path.join(arena, &.{ f.root, "live" });
+    try f.env.put("YMIR_STATE_DIR", live);
+    const busy = try listing(live, arena);
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+    try testing.expectEqualStrings(busy, try listing(live, arena));
+    // A journal with no WAL index gives no consistent value, and no file is made.
+    const no_index = try std.fs.path.join(arena, &.{ f.root, "no_index" });
+    try f.env.put("YMIR_STATE_DIR", no_index);
+    const copied = try listing(no_index, arena);
+    try testing.expectError(error.PreferenceUnavailable, storage.start_at(arena, io, &f.env));
+    try testing.expectEqualStrings(copied, try listing(no_index, arena));
+    try f.env.put("YMIR_STATE_DIR", f.root);
+
+    try f.tmp.dir.deleteFile(io, "ymir.db");
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "ymir.db", .data = "not a database" });
+    try testing.expectError(error.StateUnreadable, storage.start_at(arena, io, &f.env));
+}
+
+test "GUI state: the print read finds the preference through a linked state folder" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var memory = std.heap.ArenaAllocator.init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.tmp.dir.createDirPath(io, "real");
+    var state: State = .{};
+    state.settings.start_at = .git_root;
+    {
+        var store = try Store.open(io, try std.fs.path.join(arena, &.{ f.root, "real" }));
+        defer store.close(io);
+        try store.save(io, gpa, &state);
+    }
+    try f.tmp.dir.symLink(io, "real", "alias", .{ .is_directory = true });
+    try f.env.put("YMIR_STATE_DIR", try std.fs.path.join(arena, &.{ f.root, "alias" }));
+    try testing.expectEqual(.git_root, try storage.start_at(arena, io, &f.env));
+}
+
 test "GUI state launches with defaults and preserves a row with a bad enum on exit" {
     const previous = quiet_warnings();
     defer testing.log_level = previous;

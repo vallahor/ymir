@@ -153,6 +153,7 @@ pub const StartRequest = struct {
     loop: *Loop,
     root: []const u8,
     session: []const u8,
+    invocation_root: ?[]const u8 = null,
     /// A new session's backend; null: the session's own.
     backend: ?Backend,
     /// A new session's working folder below the root; empty: the root.
@@ -203,7 +204,8 @@ pub const Config = struct {
     state_root: []const u8 = "",
     settings_file: []const u8 = "",
     /// The same process-only trust roots that the host passes on to its runners.
-    trust_roots: []const u8 = "",
+    invocation_root: ?[]const u8 = null,
+    trust_roots: @import("../settings/trust.zig").ProcessRoots = .{},
     /// The client author's name (USER).
     user: []const u8 = "local",
     /// Event bytes queued for one client before it resyncs.
@@ -250,11 +252,15 @@ pub const Client = struct {
     /// A framing error: close when the queue is sent.
     close_after: bool = false,
     level: Level = .drive,
+    /// How the client reached the host. The host listens only on its local Unix socket.
+    transport: Transport = .local_unix,
     device: std.ArrayList(u8) = .empty,
     since: [24]u8 = undefined,
     since_len: u8 = 0,
     subs: std.ArrayList(Sub) = .empty,
 };
+
+pub const Transport = enum { local_unix };
 
 pub const Call = struct {
     client: Ref,
@@ -909,6 +915,14 @@ pub fn client_close(h: *Host, slot: u32) void {
         .outbox = live.outbox,
         .device = live.device,
     };
+    // A session that the create key granted belongs to this connection: it ends with it,
+    // however the connection ends (a close, an error, a lost reply, a killed client).
+    for (h.runners, 0..) |*runner, runner_slot| {
+        if (runner.state != .live) continue;
+        const owner = runner.lease orelse continue;
+        if (owner.slot != slot or owner.gen != live.gen) continue;
+        end_session(h, @intCast(runner_slot), "the connection that created the session closed");
+    }
 }
 
 /// The most device-name bytes a closed slot keeps allocated.
@@ -1071,6 +1085,10 @@ pub fn handle(h: *Host, ref: Ref, line: []const u8) void {
         .@"participants/list" => return participants(h, ref, session, id),
         .@"session/close" => {
             const force = members_module.find(params, "force");
+            if (force) |value| switch (value.kind) {
+                .true, .false => {},
+                else => return reply_error(h, ref, id, .invalid_params, "force: a boolean"),
+            };
             return close_session(h, ref, session, id, force != null and force.?.kind == .true);
         },
         // Admission comes before any database read. A reader never starts a runner.
@@ -1594,16 +1612,59 @@ fn create_session(h: *Host, ref: Ref, id: []const u8, params: []const Member, kn
         var session_buffer: [18]u8 = undefined;
         const session = new_session_id(h, &session_buffer, "s_");
         if (backend == null) backend = default_driver(h.gpa, h.io, h.config.settings_file);
-        const slot = runners.runner_for(
+        const cwd = work_dir(h, params, entry.root);
+        const key = @tagName(
+            @import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root",
+        );
+        var settings: [MEMBERS_MAX]Member = undefined;
+        var explicit: ?[]const u8 = null;
+        if (members_module.find(params, "settings")) |object| {
+            if (object.kind == .object) {
+                const list = members_module.members(object.value, &settings) catch
+                    return reply_error(
+                        h,
+                        ref,
+                        id,
+                        .invalid_params,
+                        "invalid session/create settings",
+                    );
+                if (members_module.find(list, key)) |member| {
+                    explicit = members_module.string(member, h.arena.allocator()) catch
+                        return reply_error(
+                            h,
+                            ref,
+                            id,
+                            .invalid_params,
+                            "invalid invocation trust root",
+                        );
+                }
+            }
+        }
+        if (explicit != null and !may_grant(h, ref)) return reply_forbidden(h, ref, id, .admin);
+        const folder = if (cwd.len > 0) cwd else entry.root;
+        const grant = if (explicit orelse h.config.invocation_root) |wanted| grant: {
+            if (runners.matching_root(h, entry.root, folder, wanted)) |match| break :grant match;
+            if (explicit != null) return reply_error(
+                h,
+                ref,
+                id,
+                .invalid_params,
+                "invalid invocation trust root",
+            );
+            break :grant null;
+        } else null;
+        const slot = runners.start_session(
             h,
             @intCast(index),
             session,
             backend,
-            work_dir(h, params, entry.root),
+            cwd,
+            grant,
         ) orelse {
             reply_error(h, ref, id, .internal, "the session runner did not start");
             return;
         };
+        if (explicit != null) h.runners[slot].lease = ref;
         session_index.created(
             h,
             @intCast(index),
@@ -1693,8 +1754,136 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
             return;
         }
     }
-    work.snapshot_invalidate(h, session, null);
+    end_session(h, slot, "the session was closed");
+    reply_raw(h, ref, id, .result, "{\"closed\":true,\"ended\":true}");
+}
+
+/// Who may grant a session its tree's trust with the create key: a client of the local Unix
+/// socket at a level that permits the admin methods. Another transport or level refuses it.
+fn may_grant(h: *Host, ref: Ref) bool {
+    const entry = h.client(ref) orelse return false;
+    return switch (entry.transport) {
+        .local_unix => switch (entry.level) {
+            .view, .mail => false,
+            // A local drive client is the session's user: it may call the admin methods.
+            .drive, .admin => true,
+        },
+    };
+}
+
+/// Starts no process: each start counts, keeps whether it carried a grant, and keeps the
+/// runner's end of its socket pair for the test to close.
+const GuardStarter = struct {
+    starts: u32 = 0,
+    granted: bool = false,
+    peer: Fd = FD_NONE,
+
+    fn start(context: *anyopaque, request: StartRequest) ?Started {
+        const self: *GuardStarter = @ptrCast(@alignCast(context));
+        const pair = runners.socket_pair() orelse return null;
+        self.starts += 1;
+        self.granted = request.invocation_root != null;
+        self.peer = pair[1];
+        return .{ .fd = pair[0], .process = false };
+    }
+};
+
+test "workspace trust: the create guard: forbidden for a client that may not grant" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", root);
+    const git = try std.process.run(arena, io, .{
+        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", root },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try std.testing.expect(git.term.success());
+    var clock: @import("../clock.zig").FakeClock = .{};
+    var loop = try Loop.init(gpa, io, clock.clock(), .{});
+    defer loop.deinit();
+    var pool = try Pool.init(gpa, io, &loop, token(.pool_signal, 0, 0, 0), .{
+        .threads = 1,
+        .jobs_max = 4,
+    });
+    var table: [1]workers.Project = undefined;
+    workers.init_table(&table);
+    var runner_table: [1]runners.Runner = .{.{}};
+    // Slot 0 may not grant; slot 1, a local drive client, may.
+    var clients: [2]Client = .{
+        .{ .live = true, .level = .view, .outbox = .init(frame.OUTPUT_BYTES_MAX) },
+        .{ .live = true, .level = .drive, .outbox = .init(frame.OUTPUT_BYTES_MAX) },
+    };
+    defer for (&clients) |*entry| entry.outbox.deinit(gpa);
+    var starter: GuardStarter = .{};
+    var h: Host = .{
+        .gpa = gpa,
+        .io = io,
+        .loop = &loop,
+        .pool = &pool,
+        .config = .{
+            .listen_dir = "",
+            .starter = .{ .context = &starter, .vtable = &.{ .start = GuardStarter.start } },
+            .build = "test",
+            .clock = clock.clock(),
+        },
+        .clients = &clients,
+        .runners = &runner_table,
+        .workers = &table,
+        .out = .init(gpa),
+        .arena = .init(gpa),
+    };
+    defer h.arena.deinit();
+    defer h.out.deinit();
+    defer host_free(&h);
+    defer workers.stop(&h);
+    defer pool.deinit();
+    defer if (starter.peer != FD_NONE) fd_module.close(starter.peer);
+    defer runners.release_all(&h);
+    try add_project(&h, "p", root);
+    const text = try arena.print(
+        "{{\"project\":\"p\",\"settings\":{{\"x-ymir/invocation-trust-root\":\"{s}\"}}}}",
+        .{root},
+    );
+    var buffer: [MEMBERS_MAX]Member = undefined;
+    const params = try members_module.members(text, &buffer);
+
+    // A live client below the grant level reaches the handler with a valid key.
+    create_session(&h, h.client_ref(0), "1", params, null);
+    const denied = clients[0].outbox.pending();
+    try std.testing.expect(std.mem.find(u8, denied, "\"need\":\"admin\"") != null);
+    try std.testing.expectEqual(0, starter.starts);
+    try std.testing.expectEqual(runners.State.free, runner_table[0].state);
+    if (table[0].open) {
+        const page = try session_index.list(table[0].db, arena, null, 10);
+        try std.testing.expectEqual(0, page.rows.len);
+    }
+
+    // The same request from a client that may grant starts a runner with the grant.
+    create_session(&h, h.client_ref(1), "2", params, null);
+    try std.testing.expect(std.mem.find(u8, clients[1].outbox.pending(), "\"session\":") != null);
+    try std.testing.expectEqual(1, starter.starts);
+    try std.testing.expect(starter.granted);
+    try std.testing.expect(table[0].open);
+    const page = try session_index.list(table[0].db, arena, null, 10);
+    try std.testing.expectEqual(1, page.rows.len);
+}
+
+/// Ends the runner of a session in order: the socket closes first, and `runners.gone` kills
+/// the process after the reap grace. Every client loses the session's subscription.
+fn end_session(h: *Host, slot: u32, why: []const u8) void {
     const runner = &h.runners[slot];
+    const session = runner.session;
+    work.snapshot_invalidate(h, session, null);
     // Still starting: nothing of it to end in order.
     if (!runner.ready and runner.has_process) runner.child.kill();
     var asks = h.asks.valueIterator();
@@ -1706,12 +1895,23 @@ fn close_session(h: *Host, ref: Ref, session: []const u8, id: []const u8, force:
         write_cancelled(h, w, session, ask_entry.id) catch continue;
         for (ask_entry.sent.items) |sent| push_line(h, sent, h.written());
     }
-    runners.gone(h, slot, "the session was closed", false);
+    // The subscribers get the runner's last status first; `gone` can free the session text.
+    const copy = h.gpa.dupe(u8, session) catch |err| switch (err) {
+        error.OutOfMemory => {
+            unsubscribe_all(h, session);
+            return runners.gone(h, slot, why, false);
+        },
+    };
+    defer h.gpa.free(copy);
+    runners.gone(h, slot, why, false);
+    unsubscribe_all(h, copy);
+}
+
+fn unsubscribe_all(h: *Host, session: []const u8) void {
     for (h.clients, 0..) |*other, other_slot| {
         if (!other.live) continue;
         _ = remove_sub(h, @intCast(other_slot), session);
     }
-    reply_raw(h, ref, id, .result, "{\"closed\":true,\"ended\":true}");
 }
 
 fn write_cancelled(

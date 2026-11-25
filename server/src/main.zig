@@ -4,6 +4,7 @@ const ymir_server = @import("ymir_server");
 
 const USAGE =
     \\usage: ymir-server [--version]
+    \\       ymir-server -p PROMPT [OPTIONS] [DIR]
     \\       ymir-server script FILE [ARG...]
     \\       ymir-server fake-provider [--port N] [--text T] [--deltas N] [--tool CMD] [--delay MS] [--replay FILE]...
     \\       ymir-server provider-check FILE [--model M]
@@ -13,7 +14,8 @@ const USAGE =
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server update --check
     \\       ymir-server net-relay --socket PATH --listen HTTP_PORT,SOCKS_PORT -- COMMAND [ARG...]
-    \\       ymir-server --trust DIR [COMMAND...]
+    \\       ymir-server --trust DIR [command...]       (trust the working tree for this process)
+    \\       ymir-server --trust-save DIR [command...]  (save trust for the working tree)
     \\
 ;
 
@@ -30,7 +32,95 @@ const Command = enum {
     update,
     @"--version",
     @"--trust",
+    @"--trust-save",
 };
+
+const Invocation = ymir_server.settings.trust.Invocation;
+
+/// A checked suffix: its trust options, and what the check read that the command reuses.
+const Suffix = struct {
+    invocation: Invocation = .{},
+    /// The fake provider's options, with its replay files read once.
+    fake: ?ymir_server.providers.cli.FakeArgs = null,
+    /// The file operand of `script` or `provider-check`, read once with the command's own
+    /// bound: the command runs on these bytes, not on a second read.
+    operand: ?[]const u8 = null,
+};
+
+/// The file at `path` read with the bound that its command uses. A folder, a file that does
+/// not read or a file at the bound is an argv error.
+fn read_operand(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    bytes_max: u32,
+) error{OutOfMemory}!?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(bytes_max + 1)) catch |e|
+        switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+}
+
+/// Validate the entire suffix without starting it or granting consent. Each command owns
+/// its option grammar, including where its state option may occur. Every error that the
+/// arguments alone show is found here, before a save.
+fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
+    if (args.len == 0) return .{};
+    const print = @import("oneshot");
+    const command = std.meta.stringToEnum(Command, args[0]) orelse {
+        if (!print.wanted(args)) return null;
+        _ = print.parse_all(args) catch return null;
+        return .{};
+    };
+    const rest = args[1..];
+    const arena = init.arena.allocator();
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    const err = &discard.writer;
+    const providers = ymir_server.providers.cli;
+    switch (command) {
+        .@"--trust", .@"--trust-save" => return null,
+        .@"--version" => if (rest.len != 0) return null,
+        .script => {
+            if (rest.len == 0) return null;
+            const source_max = ymir_server.script.SOURCE_MAX;
+            const source = (try read_operand(arena, init.io, rest[0], source_max)) orelse
+                return null;
+            return .{ .operand = source };
+        },
+        .update => if (rest.len != 1 or std.meta.stringToEnum(
+            ymir_server.update.Option,
+            rest[0],
+        ) == null) return null,
+        .@"--run" => {
+            const parsed = ymir_server.runner.process.valid_args(rest) orelse return null;
+            return .{ .invocation = .{ .state = parsed.state } };
+        },
+        .@"--host" => {
+            if (comptime builtin.os.tag == .windows) return null;
+            const parsed = (try ymir_server.host.serve.parse(arena, rest, err)) orelse return null;
+            return .{ .invocation = .{ .state = parsed.state } };
+        },
+        .plugin => {
+            const parsed = (try ymir_server.plugin.cli.parse(rest, err)) orelse return null;
+            return .{ .invocation = .{ .state = parsed.state } };
+        },
+        .@"plugin-check" => _ = (try ymir_server.plugin.check.parse(rest, err)) orelse return null,
+        .@"provider-check" => {
+            if (!providers.valid_check_args(rest)) return null;
+            const json_max = ymir_server.providers.descriptor.JSON_BYTES_MAX;
+            const text = (try read_operand(arena, init.io, rest[0], json_max)) orelse
+                return null;
+            return .{ .operand = text };
+        },
+        .@"fake-provider" => {
+            const parsed = (try providers.parse_fake(arena, init.io, rest, err)) orelse return null;
+            return .{ .fake = parsed };
+        },
+        .@"net-relay" => _ = ymir_server.sandbox.relay.parse(rest) orelse return null,
+    }
+    return .{};
+}
 
 pub fn main(os_init: std.process.Init) !u8 {
     // First: no core files, no loader injection variables for children, no debugger in release.
@@ -62,15 +152,30 @@ pub fn main(os_init: std.process.Init) !u8 {
         });
         return 1;
     }
-    // `--trust DIR` first records DIR's working tree as trusted, then runs the command, if any.
+    var granted: ?[]const u8 = null;
+    var fake: ?ymir_server.providers.cli.FakeArgs = null;
+    var operand: ?[]const u8 = null;
     var first: usize = 1;
-    if (command == .@"--trust") {
-        const code = try ymir_server.settings.trust.run(init, args[2..], err);
+    if (command == .@"--trust" or command == .@"--trust-save") {
+        const scope: ymir_server.settings.trust.Scope =
+            if (command == .@"--trust") .process else .save;
+        const checked: Suffix = if (args.len <= 3) .{} else (try suffix(init, args[3..])) orelse {
+            try err.writeAll(@embedFile("settings/trust_usage.txt"));
+            return 2;
+        };
+        fake = checked.fake;
+        operand = checked.operand;
+        var options = checked.invocation;
+        options.granted = &granted;
+        const code = try ymir_server.settings.trust.run(init, scope, args[2..], options, err);
         if (code != 0 or args.len == 3) return code;
         first = 3;
         command = if (args.len > first) std.meta.stringToEnum(Command, args[first]) else null;
     }
-    if (command == null or command == .@"--trust" or
+    if (command == null and @import("oneshot").wanted(args[first..])) {
+        return @import("oneshot").main_run_granted(init, args[first..], granted);
+    }
+    if (command == null or command == .@"--trust" or command == .@"--trust-save" or
         (command == .@"--version" and args.len != first + 1))
     {
         try out.writeAll(USAGE);
@@ -79,19 +184,19 @@ pub fn main(os_init: std.process.Init) !u8 {
     const rest = args[first + 1 ..];
     const providers = ymir_server.providers.cli;
     switch (command.?) {
-        .@"--trust" => unreachable,
-        .script => return ymir_server.script.run(init, rest, out, err),
-        .@"fake-provider" => return providers.fake_provider(init, rest, out, err),
-        .@"provider-check" => return providers.provider_check(init, rest, out, err),
+        .@"--trust", .@"--trust-save" => unreachable,
+        .script => return ymir_server.script.run(init, rest, operand, out, err),
+        .@"fake-provider" => return providers.fake_provider(init, rest, fake, out, err),
+        .@"provider-check" => return providers.provider_check(init, rest, operand, out, err),
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
-        .@"--run" => return ymir_server.runner.process.run(init, rest, out, err),
+        .@"--run" => return ymir_server.runner.process.run(init, rest, out, err, granted),
         .@"--host" => {
             // The host runs on the event loop, which has no Windows code yet.
             if (comptime builtin.os.tag == .windows) {
                 try err.writeAll("ymir-server: --host is not available on Windows yet\n");
                 return 2;
-            } else return ymir_server.host.serve.run(init, rest, out, err);
+            } else return ymir_server.host.serve.run(init, rest, out, err, granted);
         },
         .@"net-relay" => return ymir_server.sandbox.relay.run(io, rest, err),
         .update => {

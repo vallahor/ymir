@@ -354,6 +354,7 @@ pub fn build(b: *std.Build) void {
         test_step,
         check,
         exe,
+        conformance_exe,
         build_id,
         server,
         state_db,
@@ -362,6 +363,28 @@ pub fn build(b: *std.Build) void {
         native_subscription,
         pty,
     );
+}
+
+fn settings_store(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    state_db: *std.Build.Module,
+    state_paths: *std.Build.Module,
+    ymui: *std.Build.Module,
+    app: *std.Build.Module,
+) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("ui/gui/state_store.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "state_db", .module = state_db },
+            .{ .name = "state_paths", .module = state_paths },
+            .{ .name = "ymui", .module = ymui },
+            .{ .name = "ymir_app", .module = app },
+        },
+    });
 }
 
 /// The ui layer (`ui/ymui`), the wire client (`ui/client`), the app screens (`ui/app`) and the
@@ -376,6 +399,7 @@ fn add_ui(
     test_step: *std.Build.Step,
     check: *std.Build.Step,
     server_exe: *std.Build.Step.Compile,
+    conformance_exe: *std.Build.Step.Compile,
     build_id: []const u8,
     server: *std.Build.Module,
     state_db: *std.Build.Module,
@@ -456,17 +480,19 @@ fn add_ui(
     check.dependOn(&b.addTest(.{ .root_module = app }).step);
 
     const ui_modules: UiModules = .{ .ymui = ymui, .client = client, .app = app };
-    const state_store = b.createModule(.{
-        .root_source_file = b.path("ui/gui/state_store.zig"),
+    const state_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app);
+    // Print mode needs the wire client and its settings, but no terminal renderer.
+    const oneshot = b.createModule(.{
+        .root_source_file = b.path("ui/tui/oneshot.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "state_db", .module = state_db },
-            .{ .name = "state_paths", .module = state_paths },
-            .{ .name = "ymui", .module = ymui },
-            .{ .name = "ymir_app", .module = app },
+            .{ .name = "ymir_client", .module = client },
+            .{ .name = "state_store", .module = state_store },
         },
     });
+    server_exe.root_module.addImport("oneshot", oneshot);
+    conformance_exe.root_module.addImport("oneshot", oneshot);
     // Only this integration test imports both sides. The GUI has no server dependency.
     const interoperability = b.createModule(.{
         .root_source_file = b.path("server/tests/gui_state.zig"),
@@ -564,6 +590,9 @@ fn add_ui(
     const no_fixture_options = b.addOptions();
     no_fixture_options.addOption([]const u8, "restore_fixture", "");
     no_fixture_options.addOption([]const u8, "ymir_tui", "");
+    tui.addImport("state_store", state_store);
+    const test_store = settings_store(b, target, optimize, state_db, state_paths, ymui, app_test);
+    tui_test.addImport("state_store", test_store);
     tui.addOptions("test_options", no_fixture_options);
     tui_test.addOptions("test_options", fixture_options);
     b.installArtifact(exe);

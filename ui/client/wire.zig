@@ -101,6 +101,7 @@ pub const Method = enum {
     initialize,
     @"project/sessions",
     @"session/create",
+    @"session/close",
     @"session/fork",
     @"session/subscribe",
     @"session/policy_log",
@@ -323,10 +324,22 @@ pub const ProjectSessionsResult = struct {
 
 /// `project` (an id) or `root` (an absolute folder) names the project.
 pub const SessionCreateParams = struct {
+    settings: ?struct { @"x-ymir/invocation-trust-root": []const u8 } = null,
+    cwd: ?[]const u8 = null,
     project: ?[]const u8 = null,
     root: ?[]const u8 = null,
     title: ?[]const u8 = null,
     client_request_id: ?[]const u8 = null,
+};
+
+pub const SessionCloseParams = struct {
+    session: []const u8,
+    force: ?bool = null,
+};
+
+pub const SessionCloseResult = struct {
+    closed: bool,
+    ended: ?bool = null,
 };
 
 pub const SessionResult = struct {
@@ -782,6 +795,7 @@ pub fn Params(comptime method: Method) type {
         .initialize => InitializeParams,
         .@"project/sessions" => ProjectSessionsParams,
         .@"session/create" => SessionCreateParams,
+        .@"session/close" => SessionCloseParams,
         .@"session/fork" => ForkParams,
         .@"session/subscribe" => SubscribeParams,
         .@"session/policy_log" => PolicyLogParams,
@@ -824,6 +838,7 @@ pub fn Result(comptime method: Method) type {
         .initialize => InitializeResult,
         .@"project/sessions" => ProjectSessionsResult,
         .@"session/create", .@"session/fork" => SessionResult,
+        .@"session/close" => SessionCloseResult,
         .@"session/subscribe" => SubscribeResult,
         .@"session/policy_log" => PolicyLogResult,
         .@"session/unsubscribe", .@"workers/cancel" => Empty,
@@ -1068,6 +1083,30 @@ pub const RequestData = struct {
     request: Request,
     answer: ?RequestResolvedData = null,
 };
+
+test "one-shot session close binding encodes the request and decodes the reply" {
+    const testing = std.testing;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const method: Method = .@"session/close";
+    try testing.expectEqualStrings("session/close", @tagName(method));
+    const encode = std.json.Stringify.Options{ .emit_null_optional_fields = false };
+    const plain: Params(method) = .{ .session = "s" };
+    const forced: Params(method) = .{ .session = "s", .force = true };
+    const plain_text = try std.json.Stringify.valueAlloc(arena, plain, encode);
+    try testing.expectEqualStrings("{\"session\":\"s\"}", plain_text);
+    const forced_text = try std.json.Stringify.valueAlloc(arena, forced, encode);
+    try testing.expectEqualStrings("{\"session\":\"s\",\"force\":true}", forced_text);
+    const T = Result(method);
+    const closed = try std.json.parseFromSliceLeaky(T, arena, "{\"closed\":true}", .{});
+    try testing.expect(closed.closed);
+    try testing.expectEqual(null, closed.ended);
+    const ended_text = "{\"closed\":true,\"ended\":true}";
+    const ended = try std.json.parseFromSliceLeaky(T, arena, ended_text, .{});
+    try testing.expectEqual(true, ended.ended);
+    try testing.expectError(error.MissingField, std.json.parseFromSliceLeaky(T, arena, "{}", .{}));
+}
 
 test "wire: a session ref is a string or an object with an id" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);

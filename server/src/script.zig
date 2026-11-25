@@ -12,6 +12,9 @@ const host = @import("lua/host.zig");
 const script_lib = @import("lua/script_lib.zig");
 const ast = @import("lua/ast.zig");
 
+/// The largest script file.
+pub const SOURCE_MAX = ast.SOURCE_MAX;
+
 pub const EXIT_FAILED: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 
@@ -20,25 +23,31 @@ pub const USAGE =
     \\
 ;
 
-/// Runs `args[0]` (the script file) with `args[1..]` as its arguments. `out` and `err` are the
-/// process's stdout and stderr; the caller flushes them.
-pub fn run(init: std.process.Init, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+/// Runs `args[0]` (the script file) with `args[1..]` as its arguments. `source`: the file's
+/// bytes when the caller already read them with this bound; null reads the file here. `out`
+/// and `err` are the process's stdout and stderr; the caller flushes them.
+pub fn run(
+    init: std.process.Init,
+    args: []const []const u8,
+    source_read: ?[]const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
     if (args.len == 0) {
         try err.writeAll(USAGE);
         return EXIT_USAGE;
     }
     const path = args[0];
     const gpa = init.gpa;
-    const source = Io.Dir.cwd().readFileAlloc(
+    const source = source_read orelse Io.Dir.cwd().readFileAlloc(
         init.io,
         path,
-        gpa,
-        .limited(ast.SOURCE_MAX + 1),
+        init.arena.allocator(),
+        .limited(SOURCE_MAX + 1),
     ) catch |e| {
         try err.print("error: cannot read {s}: {s}\n", .{ path, @errorName(e) });
         return EXIT_USAGE;
     };
-    defer gpa.free(source);
     const chunk = try gpa.print("@{s}", .{path});
     defer gpa.free(chunk);
     var ctx: script_lib.Context = .{

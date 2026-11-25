@@ -533,7 +533,10 @@ pub fn is_removed(name: []const u8) bool {
 }
 
 /// The layers that may set `name`: the table's, or every layer for an unknown key.
+pub const CreateKey = enum { @"x-ymir/invocation-trust-root" };
+
 pub fn layers_of(name: []const u8) Layers {
+    if (std.meta.stringToEnum(CreateKey, name) != null) return .{};
     if (find(name)) |setting| return setting.layers;
     return ALL;
 }

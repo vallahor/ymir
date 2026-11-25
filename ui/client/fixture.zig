@@ -31,6 +31,10 @@ pub const Fixture = struct {
     server_len: usize = 0,
     /// Keep the serialized provider request under the private root for context tests.
     capture_body: bool = false,
+    /// The host's state folder in place of `ROOT/s`. A trust store needs a state folder with
+    /// no folder above it open to others, so not one under /tmp: a test that saves trust
+    /// gives a folder under its own temporary folder. The host still listens under the root.
+    state_override: []const u8 = "",
     fake: ?std.process.Child = null,
     host: ?discover.Host = null,
 
@@ -45,6 +49,7 @@ pub const Fixture = struct {
     }
 
     pub fn state_dir(fixture: *const Fixture) []const u8 {
+        if (fixture.state_override.len > 0) return fixture.state_override;
         return fixture.state_buffer[0..fixture.state_len];
     }
 
@@ -97,7 +102,7 @@ pub const Fixture = struct {
         try environ_map.put("PATH", "/usr/bin:/bin");
         try environ_map.put("HOME", home);
         try environ_map.put("TMPDIR", root_path);
-        try environ_map.put(discover.STATE_ENV, state);
+        try environ_map.put(discover.STATE_ENV, fixture.state_dir());
         var pid_buffer: [24]u8 = undefined;
         try environ_map.put(HARNESS_ENV, try std.mem.print(&pid_buffer, "{d}", .{self_pid()}));
         if (fixture.capture_body) try environ_map.put("YMIR_CALL_BODY", body);
@@ -127,9 +132,15 @@ pub const Fixture = struct {
             discover.timeout_of(io, TIMEOUT_MS),
         );
         try environ_map.put("YMIR_PROVIDER_FAKE_URL", url);
+        var listen_buffer: [PATH_BYTES_MAX + "unix:/run/host".len]u8 = undefined;
+        const listen = try std.mem.print(&listen_buffer, "unix:{s}/run/host", .{state});
+        const own_state: []const []const u8 = &.{ "--project", project_path, "--state", state };
+        const args: []const []const u8 = if (fixture.state_override.len > 0) &.{
+            "--project", project_path, "--state", fixture.state_override, "--listen", listen,
+        } else own_state;
         fixture.host = try discover.start_host(io, .{
             .server_path = server,
-            .args = &.{ "--project", project_path },
+            .args = args,
             .environ_map = &environ_map,
             .cwd = fixture.project(),
             .timeout_ms = TIMEOUT_MS,

@@ -141,6 +141,7 @@ const BackendArg = union(enum) {
 };
 
 const Args = struct {
+    invocation_root: ?[]const u8 = null,
     root: ?[]const u8 = null,
     session: ?[]const u8 = null,
     backend: BackendArg = .unspecified,
@@ -155,6 +156,7 @@ const Args = struct {
 
 /// The flags of the runner command line.
 const Flag = enum {
+    @"--invocation-trust-root",
     @"--worker",
     @"--session-db",
     @"--model",
@@ -164,6 +166,13 @@ const Flag = enum {
     @"--cwd",
     @"--state",
 };
+
+pub fn valid_args(args: []const []const u8) ?Args {
+    const parsed = parse_args(args) orelse return null;
+    return if (Runner.valid_session_id(
+        parsed.session.?,
+    ) and parsed.backend != .invalid) parsed else null;
+}
 
 fn parse_args(args: []const []const u8) ?Args {
     var parsed: Args = .{};
@@ -179,6 +188,7 @@ fn parse_args(args: []const []const u8) ?Args {
         const value = args[index + 1];
         index += 2;
         switch (flag) {
+            .@"--invocation-trust-root" => parsed.invocation_root = value,
             .@"--worker" => unreachable,
             .@"--session-db" => parsed.session_db = value,
             .@"--model" => parsed.model = value,
@@ -477,6 +487,7 @@ pub fn run(
     args: []const []const u8,
     out: *std.Io.Writer,
     err_out: *std.Io.Writer,
+    granted: ?[]const u8,
 ) !u8 {
     const parsed = parse_args(args) orelse {
         try err_out.writeAll(if (has_worker_flag(args)) WORKER_USAGE else USAGE);
@@ -582,14 +593,18 @@ pub fn run(
     else
         try paths.run_file(arena, os, root, .session, session_id);
     const settings_files = try files.files_of(arena, os, &layout, root, session_folder);
-    const workspace_trust = try workspace_trust_of(
-        arena,
-        io,
-        &layout,
-        init.environ_map,
-        folders.home,
-        trust_folder(worker_run != null, root, launch),
-    );
+    // Read before Git resolves the tree, as at a trust (`TrustFeed.trusted`).
+    const launch_read = try tree_mark(arena, io, launch);
+    const launch_root = try launch_tree(arena, io, launch);
+    const launch_mark = mark_at_root(launch_read, launch_root);
+    const decided = try session_trust(arena, io, &layout, init.environ_map, folders.home, .{
+        .worker = worker_run != null,
+        .root = root,
+        .launch = launch,
+        .launch_root = launch_root,
+        .grant = granted orelse parsed.invocation_root,
+    });
+    const workspace_trust = decided.answer;
     const user_checks = if (init.environ_map.get("YMIR_CHECKS_FILE")) |file|
         if (file.len > 0) try paths.absolute(arena, os, current, file) else try layout.file(arena, os, "checks.json")
     else
@@ -600,13 +615,10 @@ pub fn run(
         user_checks,
         root,
         launch,
+        launch_root,
         folders.home,
         workspace_trust,
     );
-    const launch_root = trust.tree_root(arena, io, launch) catch |err| switch (err) {
-        error.NoTreeRoot => launch,
-        error.OutOfMemory => return error.OutOfMemory,
-    };
 
     var system_clock: SystemClock = .init(io);
     // The policy: each settings layer's rules, and YMIR_SECURITY before the `mode` setting.
@@ -1054,6 +1066,8 @@ pub fn run(
         .io = io,
         .clock = system_clock.clock(),
         .launch = launch,
+        .launch_root = launch_root,
+        .start_mark = launch_mark,
         .home = folders.home,
         .answer = workspace_trust,
     };
@@ -1210,6 +1224,9 @@ pub fn run(
         .user_checks = user_checks,
         .root = root,
         .launch = launch,
+        .worker = worker_run != null,
+        .layout = &layout,
+        .environ_map = init.environ_map,
         .home = folders.home,
         .skills = &skills,
         .models = &models,
@@ -1272,6 +1289,10 @@ pub fn run(
         .grammars = &session_catalog.store,
         .state_root = layout.root,
         .approvals = gate.approval_server(),
+        .invocation_root = if (decided.given and workspace_trust.trusted)
+            workspace_trust.root
+        else
+            null,
         .untrusted_root = if (workspace_trust.trusted) null else loads.untrusted_root,
         .trust_hosts = workspace_trust.hosts,
     }) catch |err| {
@@ -2236,6 +2257,10 @@ const TrustFeed = struct {
     user_checks: []const u8,
     root: []const u8,
     launch: []const u8,
+    worker: bool,
+    /// Where the trust is read again before any file loads.
+    layout: *const paths.StateLayout,
+    environ_map: *const std.process.Environ.Map,
     home: []const u8,
     skills: *SkillSession,
     models: *Models,
@@ -2253,16 +2278,42 @@ const TrustFeed = struct {
         return .{ .context = feed, .trusted_fn = trusted };
     }
 
-    fn trusted(context: ?*anyopaque) error{OutOfMemory}![]const []const u8 {
+    fn trusted(context: ?*anyopaque) error{OutOfMemory}!agent_module.TrustSink.Trusted {
         const feed: *TrustFeed = @ptrCast(@alignCast(context.?));
+        // The store recorded one tree: the project's and the launch folder's must both be
+        // trusted before the files of either reach the agent. Both trees are resolved again:
+        // the launch folder can be another tree than at the start. The mark is read before Git
+        // resolves the tree, and it counts only when it names the root that Git resolved.
+        const mark_read = try tree_mark(feed.arena, feed.io, feed.launch);
+        const launch_root = try launch_tree(feed.arena, feed.io, feed.launch);
+        const mark = mark_at_root(mark_read, launch_root);
+        const answer = try saved_trust(
+            feed.arena,
+            feed.io,
+            feed.layout,
+            feed.environ_map,
+            feed.home,
+            .{
+                .worker = feed.worker,
+                .root = feed.root,
+                .launch = feed.launch,
+                .launch_root = launch_root,
+                .grant = null,
+            },
+        );
+        if (!answer.trusted) return .{
+            .untrusted = if (answer.root.len > 0) answer.root else launch_root,
+        };
+        // The files load only from the trees that were admitted.
         const loads = try tree_loads(
             feed.arena,
             feed.io,
             feed.user_checks,
             feed.root,
             feed.launch,
+            launch_root,
             feed.home,
-            .{ .trusted = true, .root = "" },
+            answer,
         );
         var checks = feed.harness.checks;
         checks.files = loads.checks_files;
@@ -2282,6 +2333,8 @@ const TrustFeed = struct {
         parts.skills = catalog;
         parts.untrusted_root = loads.untrusted_root;
         feed.models.set_parts(parts);
+        feed.parts.admitted_root = launch_root;
+        feed.parts.admitted_mark = mark;
         feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
@@ -2289,7 +2342,8 @@ const TrustFeed = struct {
         feed.secrets.tree_trusted.store(true, .release);
         feed.sandbox.tree_trusted.store(true, .release);
         feed.claude.trust_tree();
-        return loads.checks_files;
+        // The project tree's answer, as at the start of a session for the same trees.
+        return .{ .loaded = .{ .checks_files = loads.checks_files, .hosts = answer.hosts } };
     }
 };
 
@@ -2299,11 +2353,20 @@ const PartsFeed = struct {
     io: std.Io,
     clock: Clock,
     launch: []const u8,
+    /// The working-tree root of `launch` (`launch` when it did not resolve).
+    launch_root: []const u8,
+    /// The mark of `launch_root` at the start; null: it did not read or named another tree.
+    start_mark: ?TreeMark,
     home: []const u8,
     /// The trust when the session started.
     answer: trust.Answer,
     /// The user trusted the tree during the session.
     trusted: std.atomic.Value(bool) = .init(false),
+    /// The launch folder's tree that the trust admitted: written before `trusted`.
+    admitted_root: []const u8 = "",
+    /// The mark of `admitted_root` at the trust; null: it did not read or named another tree.
+    /// Written before `trusted`.
+    admitted_mark: ?TreeMark = null,
 
     fn source(feed: *PartsFeed) Native.PartsSource {
         return .{ .context = feed, .fresh_fn = fresh };
@@ -2316,11 +2379,47 @@ const PartsFeed = struct {
     ) error{OutOfMemory}!void {
         const feed: *PartsFeed = @ptrCast(@alignCast(context));
         var answer = feed.answer;
-        if (feed.trusted.load(.acquire)) answer = .{ .trusted = true, .root = "" };
-        parts.instructions = try instructions_of(arena, feed.io, feed.launch, feed.home, answer);
+        var launch_root = feed.launch_root;
+        var mark = feed.start_mark;
+        if (feed.trusted.load(.acquire)) {
+            answer = .{ .trusted = true, .root = "" };
+            launch_root = feed.admitted_root;
+            mark = feed.admitted_mark;
+        }
+        if (answer.trusted) {
+            // The files load only from the admitted tree: a launch folder that is another tree
+            // now gives no file of that tree, as an untrusted tree gives none. The check
+            // compares file identities with the admitted mark: no process runs per request.
+            if (try feed.tree_change(arena, launch_root, mark)) |tree_now| {
+                answer = .{ .trusted = false, .root = tree_now };
+                launch_root = feed.launch;
+            }
+        }
+        parts.instructions = try instructions_of(
+            arena,
+            feed.io,
+            feed.launch,
+            launch_root,
+            feed.home,
+            answer,
+        );
         var date_buffer: [24]u8 = undefined;
         const stamp = session.rfc3339_ms(&date_buffer, feed.clock.wall_ms());
         parts.date = try arena.dupe(u8, stamp[0..10]);
+    }
+
+    /// The tree whose files do not load when the launch folder's tree is not the admitted one
+    /// now; null: it is. A mark that does not read now gives the admitted root for this
+    /// request only: the next request reads the mark again.
+    fn tree_change(
+        feed: *PartsFeed,
+        arena: std.mem.Allocator,
+        admitted_root: []const u8,
+        admitted: ?TreeMark,
+    ) error{OutOfMemory}!?[]const u8 {
+        const before = admitted orelse return admitted_root;
+        const now = try tree_mark(arena, feed.io, feed.launch) orelse return admitted_root;
+        return if (before.equal(now)) null else now.root;
     }
 };
 
@@ -3708,30 +3807,14 @@ fn workspace_trust_of(
     home: []const u8,
     folder: []const u8,
 ) std.mem.Allocator.Error!trust.Answer {
-    const store_path = layout.file(arena, paths.Os.native, trust.STORE_FILE) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .trusted = false, .root = "", .failure = .store_unreadable },
-        };
-    const answer = try trust.check(
+    const answer = try trust.effective(
         arena,
         io,
-        store_path,
+        layout.root,
+        home,
         folder,
-        environ_map.get(trust.ENV) orelse "",
+        .from_env(environ_map),
     );
-    if (!answer.trusted and answer.root.len > 0) {
-        // An older store at this exact path has no current schema. A different unreadable
-        // store remains a refusal; a private HOME store cannot override that failure.
-        const home_state = try std.fs.path.join(arena, &.{ home, ".ymir" });
-        const legacy_here = answer.failure == .store_unreadable and
-            paths.equal(.native, layout.root, home_state);
-        if (answer.failure == null or legacy_here) {
-            if (try trust.reference_consent(arena, home, answer.root)) {
-                return .{ .trusted = true, .root = answer.root };
-            }
-        }
-    }
     if (answer.failure) |failure| std.log.warn(
         "workspace trust: {s}: the working tree is not trusted",
         .{failure.text()},
@@ -3739,10 +3822,228 @@ fn workspace_trust_of(
     return answer;
 }
 
-/// The folder whose working tree's trust the session takes. A worker takes its project's
-/// trust: its own worktree is a tree the store never saw.
-fn trust_folder(worker: bool, root: []const u8, launch: []const u8) []const u8 {
-    return if (worker) root else launch;
+/// The folders of a session that `session_trust` decides for.
+const SessionTrust = struct {
+    worker: bool,
+    /// The project root.
+    root: []const u8,
+    /// The launch folder.
+    launch: []const u8,
+    /// The working-tree root of `launch` (`launch` when it did not resolve).
+    launch_root: []const u8,
+    /// The tree that the creator of the session trusted for this session only.
+    grant: ?[]const u8,
+};
+
+/// A session's trust, and whether it came with the session (a grant, or a worker's parent)
+/// rather than from a store.
+const SessionAnswer = struct {
+    answer: trust.Answer,
+    given: bool,
+};
+
+/// The one trust decision of a session. A worker with `YMIR_TRUST` takes its parent's answer
+/// and accepted hosts;
+/// a denial names the worker's own tree, whose files must stay out of its prompt. A grant counts
+/// only when it is the tree of both the project root and the launch folder. Saved trust must
+/// hold for both trees, as the files of both reach the agent. A worker without `YMIR_TRUST`
+/// takes its project's saved trust: its own worktree is a tree the store never saw.
+fn session_trust(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    layout: *const paths.StateLayout,
+    environ_map: *const std.process.Environ.Map,
+    home: []const u8,
+    request: SessionTrust,
+) std.mem.Allocator.Error!SessionAnswer {
+    if (request.worker) {
+        if (environ_map.get("YMIR_TRUST")) |worker_trust| {
+            if (std.mem.eql(u8, worker_trust, "1")) return .{
+                .answer = .{
+                    .trusted = true,
+                    .root = request.root,
+                    .hosts = try worker_hosts(arena, environ_map),
+                },
+                .given = true,
+            };
+            return .{
+                .answer = .{ .trusted = false, .root = request.launch_root },
+                .given = true,
+            };
+        }
+    }
+    if (request.grant) |grant| {
+        if (try granted_tree(arena, io, grant, &.{ request.root, request.launch })) return .{
+            .answer = .{ .trusted = true, .root = grant, .hosts = null },
+            .given = true,
+        };
+    }
+    return .{
+        .answer = try saved_trust(arena, io, layout, environ_map, home, request),
+        .given = false,
+    };
+}
+
+/// The saved trust of a session: its project tree's, and its launch folder's tree's when that
+/// is another tree. A worker takes its project's only.
+fn saved_trust(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    layout: *const paths.StateLayout,
+    environ_map: *const std.process.Environ.Map,
+    home: []const u8,
+    request: SessionTrust,
+) std.mem.Allocator.Error!trust.Answer {
+    const project = try workspace_trust_of(arena, io, layout, environ_map, home, request.root);
+    if (request.worker or !project.trusted) return project;
+    if (paths.equal(.native, project.root, request.launch_root)) return project;
+    const own = try workspace_trust_of(arena, io, layout, environ_map, home, request.launch);
+    return if (own.trusted) project else own;
+}
+
+/// The `net_allow` hosts that a trusted worker's parent accepted: `YMIR_TRUST_HOSTS`, a JSON
+/// list, or `null` for every host. A missing or bad value accepts none.
+fn worker_hosts(
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) std.mem.Allocator.Error!?[]const []const u8 {
+    const text = environ_map.get("YMIR_TRUST_HOSTS") orelse return &.{};
+    return trust.decode_hosts(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadHosts => return &.{},
+    };
+}
+
+/// The working-tree root of the launch folder; the folder itself when it does not resolve.
+fn launch_tree(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    launch: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return trust.tree_root(arena, io, launch) catch |err| switch (err) {
+        error.NoTreeRoot => launch,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+/// What identifies the launch folder's working tree without Git: the nearest folder at or
+/// above the launch folder with a `.git` entry (else the launch folder), with the identity of
+/// that folder and of its `.git` entry. A new tree at or above the launch folder, a replaced
+/// root folder and a replaced `.git` entry each give another mark.
+const TreeMark = struct {
+    root: []const u8,
+    folder: EntryId,
+    /// null: the folder has no `.git` entry.
+    git: ?EntryId,
+
+    fn equal(mark: TreeMark, other: TreeMark) bool {
+        if (!paths.equal(.native, mark.root, other.root)) return false;
+        if (!std.meta.eql(mark.folder, other.folder)) return false;
+        return std.meta.eql(mark.git, other.git);
+    }
+};
+
+/// The device and inode of an entry, its link not followed. The inode alone is not enough:
+/// another file system mounted at the same path can give the same number.
+const EntryId = struct {
+    device: u64,
+    inode: u64,
+};
+
+/// The mark of the launch folder's tree now, with stat calls only; null: an entry did not read
+/// or the walk did not end in `trust.LEVELS_MAX` folders.
+fn tree_mark(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    launch: []const u8,
+) std.mem.Allocator.Error!?TreeMark {
+    const real = paths.real_path(arena, io, launch) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    var current: []const u8 = real;
+    for (0..trust.LEVELS_MAX) |_| {
+        const git_path = try std.fs.path.join(arena, &.{ current, ".git" });
+        const git = entry_id(io, git_path) catch return null;
+        if (git != null) return mark_of(io, current, git);
+        current = std.fs.path.dirname(current) orelse return mark_of(io, real, null);
+    }
+    return null;
+}
+
+fn mark_of(io: std.Io, root: []const u8, git: ?EntryId) ?TreeMark {
+    const folder = (entry_id(io, root) catch return null) orelse return null;
+    return .{ .root = root, .folder = folder, .git = git };
+}
+
+/// The mark when it names `root`, the tree that Git resolved after the mark was read; else
+/// null, which admits no file of the tree. A `.git` entry renamed away while Git resolves and
+/// renamed back (the inode stays) leaves the mark of another tree next to the resolved root.
+fn mark_at_root(mark: ?TreeMark, root: []const u8) ?TreeMark {
+    const read = mark orelse return null;
+    if (!paths.equal(.native, read.root, root)) return null;
+    return read;
+}
+
+/// The identity of the entry at `path`; null: there is no entry.
+fn entry_id(io: std.Io, path: []const u8) error{Unreadable}!?EntryId {
+    const c = std.c;
+    switch (builtin.os.tag) {
+        .windows => {
+            const options: std.Io.Dir.StatFileOptions = .{ .follow_symlinks = false };
+            const status = std.Io.Dir.cwd().statFile(io, path, options) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return error.Unreadable,
+            };
+            return .{ .device = 0, .inode = @intCast(status.inode) };
+        },
+        // Linux C libraries expose `statx`, not `fstatat`.
+        .linux => {
+            const linux = std.os.linux;
+            var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const name = std.mem.printSentinel(&buffer, "{s}", .{path}, 0) catch
+                return error.Unreadable;
+            var status: linux.Statx = undefined;
+            const mask: linux.STATX = .{ .TYPE = true, .INO = true };
+            const flags = linux.AT.SYMLINK_NOFOLLOW;
+            if (c.statx(c.AT.FDCWD, name, flags, mask, &status) != 0) return entry_missing();
+            const device = (@as(u64, status.dev_major) << 32) | status.dev_minor;
+            return .{ .device = device, .inode = status.ino };
+        },
+        else => {
+            var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+            const name = std.mem.printSentinel(&buffer, "{s}", .{path}, 0) catch
+                return error.Unreadable;
+            var status: c.Stat = undefined;
+            if (c.fstatat(c.AT.FDCWD, name, &status, c.AT.SYMLINK_NOFOLLOW) != 0)
+                return entry_missing();
+            const device: u64 = @bitCast(@as(i64, @intCast(status.dev)));
+            return .{ .device = device, .inode = @intCast(status.ino) };
+        },
+    }
+}
+
+/// After a failed stat: null when there is no entry, else `error.Unreadable`.
+fn entry_missing() error{Unreadable}!?EntryId {
+    if (std.c._errno().* == @backingInt(std.c.E.NOENT)) return null;
+    return error.Unreadable;
+}
+
+/// Is `grant` the working-tree root of each of `folders`?
+fn granted_tree(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    grant: []const u8,
+    folders: []const []const u8,
+) std.mem.Allocator.Error!bool {
+    for (folders) |folder| {
+        const tree = trust.tree_root(arena, io, folder) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoTreeRoot => return false,
+        };
+        if (!std.mem.eql(u8, tree, grant)) return false;
+    }
+    return true;
 }
 
 /// What the session reads from its working tree. An untrusted tree gives none of the files
@@ -3764,10 +4065,11 @@ fn tree_loads(
     user_checks: []const u8,
     root: []const u8,
     launch: []const u8,
+    launch_root: []const u8,
     home: []const u8,
     answer: trust.Answer,
 ) std.mem.Allocator.Error!TreeLoads {
-    const instructions = try instructions_of(arena, io, launch, home, answer);
+    const instructions = try instructions_of(arena, io, launch, launch_root, home, answer);
     if (!answer.trusted) {
         const user_only = try arena.dupe([]const u8, &.{user_checks});
         const tree = if (answer.root.len > 0) answer.root else launch;
@@ -3795,6 +4097,7 @@ fn instructions_of(
     arena: std.mem.Allocator,
     io: std.Io,
     launch: []const u8,
+    launch_root: []const u8,
     home: []const u8,
     answer: trust.Answer,
 ) std.mem.Allocator.Error![]const prompt.Instruction {
@@ -3814,15 +4117,19 @@ fn instructions_of(
     var list: std.ArrayList(prompt.Instruction) = .empty;
     if (home.len > 0) {
         const path = try std.fs.path.join(arena, &.{ home, ".ymir", "AGENTS.md" });
-        if (try instruction_of(arena, io, path, "")) |item| try list.append(arena, item);
+        if (try instruction_of(arena, io, path, &.{})) |item| try list.append(arena, item);
     }
-    const blocked = if (answer.trusted) "" else if (answer.root.len > 0) answer.root else launch;
+    // Untrusted: neither the reported tree nor the launch folder's own tree gives a file.
+    const blocked: [2][]const u8 = if (answer.trusted)
+        .{ "", "" }
+    else
+        .{ if (answer.root.len > 0) answer.root else launch, launch_root };
     for (0..count) |index| {
         const dir = dirs[count - index - 1];
-        if (std.mem.eql(u8, dir, skip) or path_under(dir, blocked)) continue;
+        if (std.mem.eql(u8, dir, skip) or under_any(dir, &blocked)) continue;
         for (INSTRUCTION_FILES) |name| {
             const path = try std.fs.path.join(arena, &.{ dir, name });
-            if (try instruction_of(arena, io, path, blocked)) |item| {
+            if (try instruction_of(arena, io, path, &blocked)) |item| {
                 try list.append(arena, item);
                 break;
             }
@@ -3835,13 +4142,13 @@ fn instruction_of(
     arena: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-    blocked: []const u8,
+    blocked: []const []const u8,
 ) std.mem.Allocator.Error!?prompt.Instruction {
     const real = paths.real_path(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    if (path_under(real, blocked)) return null;
+    if (under_any(real, blocked)) return null;
     const text = std.Io.Dir.cwd().readFileAlloc(
         io,
         real,
@@ -3852,6 +4159,13 @@ fn instruction_of(
         else => return null,
     };
     return .{ .path = path, .text = text };
+}
+
+fn under_any(path: []const u8, roots: []const []const u8) bool {
+    for (roots) |root| {
+        if (path_under(path, root)) return true;
+    }
+    return false;
 }
 
 fn path_under(path: []const u8, root: []const u8) bool {
@@ -9942,6 +10256,9 @@ fn expect_model_request(
     if (wire == .chat) try write_chat_request_tree(tmp.dir, io);
     const root = try std.fs.path.join(arena, &.{ home, "repo" });
     const worker = extension == .worker;
+    // An empty .git folder is no repository: Git would find the one around the temporary
+    // folder, and the trust would take that tree.
+    if (!worker) try test_git_init(arena, root);
     const launch = if (worker)
         try request_worker_checkout(arena, io, home, root)
     else if (wire == .chat)
@@ -9958,13 +10275,13 @@ fn expect_model_request(
     const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
     const before = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(!before.trusted);
-    const denied = try tree_loads(arena, io, checks, root, root, home, before);
+    const denied = try tree_loads(arena, io, checks, root, root, root, home, before);
     try testing.expectEqual(if (wire == .chat) @as(usize, 2) else 1, denied.instructions.len);
     // The explicit grant that the private bench launcher records with --trust.
     _ = try trust.trust(arena, io, store_path, root, 1);
     const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
     try testing.expect(answer.trusted);
-    const loads = try tree_loads(arena, io, checks, root, launch, home, answer);
+    const loads = try tree_loads(arena, io, checks, root, launch, launch, home, answer);
     const instruction_count: usize = if (worker) 3 else if (wire == .chat) 4 else 2;
     try testing.expectEqual(instruction_count, loads.instructions.len);
     const discovered = try skill_catalog.discover(arena, io, launch, home);
@@ -10293,8 +10610,9 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         user_checks,
         root,
         launch,
+        root,
         base,
-        try trust.check(arena, testing.io, store_path, launch, ""),
+        try trust.check(arena, testing.io, store_path, launch, .{}),
     );
     var tail: std.Io.Writer.Allocating = .init(arena);
     try prompt.write_tail(&tail.writer, .{
@@ -10321,8 +10639,9 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         user_checks,
         root,
         launch,
+        root,
         base,
-        try trust.check(arena, testing.io, store_path, launch, ""),
+        try trust.check(arena, testing.io, store_path, launch, .{}),
     );
     tail.clearRetainingCapacity();
     try prompt.write_tail(&tail.writer, .{
@@ -10355,20 +10674,501 @@ test "runner process: an untrusted tree loads no instructions, project checks or
         .{ .sub_path = "repo/.ymir/local/worktrees/w1/.git", .data = "gitdir: x\n" },
     );
     const worktree = try std.fs.path.join(arena, &.{ root, ".ymir", "local", "worktrees", "w1" });
-    try testing.expect((try trust.check(
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", base);
+    for ([_]bool{ true, false }) |worker| {
+        const decided = try session_trust(arena, testing.io, &layout, &env, base, .{
+            .worker = worker,
+            .root = root,
+            .launch = worktree,
+            .launch_root = worktree,
+            .grant = null,
+        });
+        try testing.expectEqual(worker, decided.answer.trusted);
+    }
+}
+
+/// The names, sizes and change times of the files in `folder`, one line each, in name order.
+fn folder_state(arena: std.mem.Allocator, io: std.Io, folder: []const u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| try names.append(arena, try arena.dupe(u8, entry.name));
+    const order = struct {
+        fn less(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.less;
+    std.mem.sort([]const u8, names.items, {}, order);
+    var out: std.ArrayList(u8) = .empty;
+    for (names.items) |name| {
+        const stat = try dir.statFile(io, name, .{});
+        try out.appendSlice(arena, try arena.print("{s} {d} {d}\n", .{
+            name, stat.size, stat.mtime.nanoseconds,
+        }));
+    }
+    return out.items;
+}
+
+/// A closed rollback-journal store at `path`, made private, with the objects and rows of `sql`.
+fn test_trust_store(path: [:0]const u8, sql: [:0]const u8) !void {
+    try @import("../store/private.zig").ensure_private(path);
+    var db = try sqlite.Db.open(path, .read_write);
+    defer db.close();
+    try db.exec(sql);
+}
+
+test "workspace trust: a session with a private state keeps the HOME consent's hosts" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = "{\"net_allow\": [\"a.example\"]}",
+    });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    try test_git_init(arena, root);
+    const home_store = try std.fs.path.join(arena, &.{ base, ".ymir", trust.STORE_FILE });
+    _ = try trust.trust(arena, io, home_store, root, 1);
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    const answer = try workspace_trust_of(arena, io, &layout, &env, base, root);
+    try testing.expect(answer.trusted);
+    try testing.expectEqual(@as(usize, 1), answer.hosts.?.len);
+    try testing.expectEqualStrings("a.example", answer.hosts.?[0]);
+    // A worker's list from its parent: bounded before it is decoded.
+    try env.put("YMIR_TRUST_HOSTS", "[\"a.example\"]");
+    try testing.expectEqualStrings("a.example", (try worker_hosts(arena, &env)).?[0]);
+    try env.put("YMIR_TRUST_HOSTS", "null");
+    try testing.expect((try worker_hosts(arena, &env)) == null);
+    // Under the count, over the bytes: 200 hosts of 400 bytes each.
+    var long: std.Io.Writer.Allocating = .init(arena);
+    try long.writer.writeByte('[');
+    for (0..200) |i| {
+        if (i > 0) try long.writer.writeByte(',');
+        try long.writer.writeByte('"');
+        try long.writer.splatByteAll('a', 400);
+        try long.writer.writeByte('"');
+    }
+    try long.writer.writeByte(']');
+    try testing.expect(long.written().len > trust.HOSTS_BYTES_MAX);
+    try env.put("YMIR_TRUST_HOSTS", long.written());
+    try testing.expectEqual(@as(usize, 0), (try worker_hosts(arena, &env)).?.len);
+}
+
+test "workspace trust: an over-budget saved host list is refused whole at each receiver" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "state");
+    // Under the count, over the bytes: 200 hosts of 400 bytes each.
+    var file: std.Io.Writer.Allocating = .init(arena);
+    try file.writer.writeAll("{\"net_allow\":[");
+    for (0..200) |i| {
+        if (i > 0) try file.writer.writeByte(',');
+        try file.writer.print("\"{d:0>400}\"", .{i});
+    }
+    try file.writer.writeAll("]}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/settings.json", .data = file.written() });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    try test_git_init(arena, root);
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    const store_path = try std.fs.path.joinZ(arena, &.{ layout.root, trust.STORE_FILE });
+    // The trust reads the tree's list: over the bytes, it records no host.
+    const recorded = try trust.trust(arena, io, store_path, root, 1);
+    try testing.expectEqual(@as(usize, 0), recorded.hosts.?.len);
+    // Under the bytes, over the count: one short host over the count records no host.
+    var count_file: std.Io.Writer.Allocating = .init(arena);
+    try count_file.writer.writeAll("{\"net_allow\":[");
+    for (0..settings_layers.SHARED_HOSTS_MAX + 1) |i| {
+        if (i > 0) try count_file.writer.writeByte(',');
+        try count_file.writer.print("\"h{d}\"", .{i});
+    }
+    try count_file.writer.writeAll("]}");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = count_file.written(),
+    });
+    const counted = try trust.trust(arena, io, store_path, root, 2);
+    try testing.expectEqual(@as(usize, 0), counted.hosts.?.len);
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    // The same list saved, then one host over the count: the pre-session read, the parent's
+    // note that the host keeps and the worker's read each give no host.
+    var over_bytes: std.Io.Writer.Allocating = .init(arena);
+    for (0..200) |i| try over_bytes.writer.print(
+        "INSERT INTO trusted_host (root, host) VALUES ('{s}', '{d:0>400}');",
+        .{ root, i },
+    );
+    var over_count: std.Io.Writer.Allocating = .init(arena);
+    try over_count.writer.writeAll("DELETE FROM trusted_host;");
+    const layers = @import("../settings/layers.zig");
+    for (0..layers.SHARED_HOSTS_MAX + 1) |i| try over_count.writer.print(
+        "INSERT INTO trusted_host (root, host) VALUES ('{s}', 'h{d}');",
+        .{ root, i },
+    );
+    for ([_][]const u8{ over_bytes.written(), over_count.written() }) |rows| {
+        try test_trust_store(store_path, try arena.dupeSentinel(u8, rows, 0));
+        const answer = try workspace_trust_of(arena, io, &layout, &env, base, root);
+        try testing.expect(answer.trusted);
+        try testing.expectEqual(@as(usize, 0), answer.hosts.?.len);
+        var note: std.Io.Writer.Allocating = .init(arena);
+        try trust.write_hosts(&note.writer, answer.hosts);
+        try testing.expectEqualStrings("[]", note.written());
+        const kept = try trust.decode_hosts(arena, note.written());
+        try testing.expectEqual(@as(usize, 0), kept.?.len);
+        try env.put("YMIR_TRUST_HOSTS", note.written());
+        try testing.expectEqual(@as(usize, 0), (try worker_hosts(arena, &env)).?.len);
+    }
+}
+
+/// An `std.testing.io` that counts the child processes started through it.
+const TestSpawns = struct {
+    var count: u32 = 0;
+    var vtable: std.Io.VTable = undefined;
+
+    fn io(inner: std.Io) std.Io {
+        vtable = inner.vtable.*;
+        vtable.processSpawn = spawn;
+        return .{ .userdata = inner.userdata, .vtable = &vtable };
+    }
+
+    fn spawn(
+        userdata: ?*anyopaque,
+        options: std.process.SpawnOptions,
+    ) std.process.SpawnError!std.process.Child {
+        count += 1;
+        return std.testing.io.vtable.processSpawn(userdata, options);
+    }
+};
+
+/// Makes `folder` a new Git repository, so its working-tree root is itself.
+fn test_git_init(arena: std.mem.Allocator, folder: []const u8) !void {
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", folder);
+    const result = try std.process.run(arena, std.testing.io, .{
+        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", folder },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    if (!result.term.success()) return error.GitFailed;
+}
+
+/// The earlier program's store: exactly its two tables.
+const LEGACY_TRUST_TABLES =
+    "CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID; " ++
+    "CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, " ++
+    "at INTEGER NOT NULL) WITHOUT ROWID; ";
+
+test "workspace trust: a store refused as current is never read as legacy consent" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "h/.ymir");
+    try tmp.dir.createDirPath(io, "h/repo");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const home = try std.fs.path.join(arena, &.{ base, "h" });
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    try test_git_init(arena, root);
+    const state = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const path = try std.fs.path.joinZ(arena, &.{ state, trust.STORE_FILE });
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    // A refused store logs one warning per check.
+    const level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = level;
+    // The default layout: the state is HOME/.ymir, so the HOME store is the primary store.
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    const user_row = try arena.print(
+        "INSERT INTO trusted_root (root, how, at) VALUES ('{s}', 'user', 1);",
+        .{root},
+    );
+    const cases = [_]struct { sql: []const u8, trusted: bool }{
+        // A view that gives a user row: refused as current, and never read again as legacy.
+        .{ .sql = "CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) " ++
+            "WITHOUT ROWID; CREATE VIEW trusted_root AS SELECT '{s}' AS root, 'user' AS how, " ++
+            "1 AS at;", .trusted = false },
+        // The exact legacy layout with an explicit consent row trusts, with no hosts.
+        .{ .sql = LEGACY_TRUST_TABLES ++ "{s}", .trusted = true },
+        // The legacy layout with one more object is no layout the reader knows.
+        .{ .sql = LEGACY_TRUST_TABLES ++ "CREATE TABLE extra (x); {s}", .trusted = false },
+        // Another column in the legacy table is refused too.
+        .{ .sql = "CREATE TABLE trust_meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT " ++
+            "ROWID; CREATE TABLE trusted_root (root TEXT PRIMARY KEY, how TEXT NOT NULL, at " ++
+            "INTEGER NOT NULL, x) WITHOUT ROWID; {s}", .trusted = false },
+    };
+    for (cases) |case| {
+        tmp.dir.deleteFile(io, "h/.ymir/" ++ trust.STORE_FILE) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => |rest| return rest,
+        };
+        const filled = try std.mem.replaceOwned(u8, arena, case.sql, "{s}", if (std.mem.find(
+            u8,
+            case.sql,
+            "VIEW",
+        ) != null) root else user_row);
+        try test_trust_store(path, try arena.dupeSentinel(u8, filled, 0));
+        const answer = try workspace_trust_of(arena, io, &layout, &env, home, root);
+        try testing.expectEqualStrings(root, answer.root);
+        try testing.expectEqual(case.trusted, answer.trusted);
+        if (case.trusted) try testing.expectEqual(0, answer.hosts.?.len);
+    }
+}
+
+test "workspace trust: a private state reads a closed HOME store and changes none of its files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "h/.ymir");
+    try tmp.dir.createDirPath(io, "h/repo");
+    try tmp.dir.createDirPath(io, "state");
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const home = try std.fs.path.join(arena, &.{ base, "h" });
+    const root = try std.fs.path.join(arena, &.{ home, "repo" });
+    const store_dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    const reference = try std.fs.path.joinZ(arena, &.{ store_dir, trust.STORE_FILE });
+    try test_git_init(arena, root);
+    // The earlier program's store with the user's consent for repo, closed.
+    try test_trust_store(reference, try arena.printSentinel(
+        LEGACY_TRUST_TABLES ++ "INSERT INTO trusted_root VALUES ('{s}', 'user', 1);",
+        .{root},
+        0,
+    ));
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const state = try std.fs.path.join(arena, &.{ base, "state" });
+    const layout: paths.StateLayout = .{ .root = state, .settings_file = &.{} };
+    // The store is closed: only trust.db is there, and no -shm comes.
+    const closed = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, closed, "-shm") == null);
+    try testing.expect((try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(closed, try folder_state(arena, io, store_dir));
+    // The earlier program has the store open, with a live WAL that changes another root: the
+    // immutable view could predate a revocation, so it grants nothing and changes no file.
+    var open = try sqlite.Db.open(reference, .read_write);
+    defer open.close();
+    try open.exec("PRAGMA journal_mode = WAL");
+    try open.exec("INSERT INTO trusted_root (root, how, at) VALUES ('/other', 'user', 2)");
+    const live = try folder_state(arena, io, store_dir);
+    try testing.expect(std.mem.find(u8, live, "-wal") != null);
+    try testing.expect(!(try workspace_trust_of(arena, io, &layout, &env, home, root)).trusted);
+    try testing.expectEqualStrings(live, try folder_state(arena, io, store_dir));
+}
+
+test "workspace trust: a session needs saved trust for both its project tree and its launch tree" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "h/project", "h/launch", "launch_only", "both" }) |folder|
+        try tmp.dir.createDirPath(io, folder);
+    try tmp.dir.writeFile(io, .{ .sub_path = "h/launch/AGENTS.md", .data = "LAUNCH-RULES-6241" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const home = try std.fs.path.join(arena, &.{ base, "h" });
+    const project = try std.fs.path.join(arena, &.{ home, "project" });
+    const launch = try std.fs.path.join(arena, &.{ home, "launch" });
+    try test_git_init(arena, project);
+    try test_git_init(arena, launch);
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    const request: SessionTrust = .{
+        .worker = false,
+        .root = project,
+        .launch = launch,
+        .launch_root = launch,
+        .grant = null,
+    };
+    // Only the launch tree is trusted: the session is not, and it reports the project tree.
+    const launch_only: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "launch_only" }),
+        .settings_file = &.{},
+    };
+    _ = try trust.trust(
         arena,
-        testing.io,
-        store_path,
-        trust_folder(true, root, worktree),
-        "",
-    )).trusted);
-    try testing.expect(!(try trust.check(
-        arena,
-        testing.io,
-        store_path,
-        trust_folder(false, root, worktree),
-        "",
-    )).trusted);
+        io,
+        try launch_only.file(arena, .native, trust.STORE_FILE),
+        launch,
+        1,
+    );
+    const denied = (try session_trust(arena, io, &launch_only, &env, home, request)).answer;
+    try testing.expect(!denied.trusted);
+    try testing.expectEqualStrings(project, denied.root);
+    // The launch folder's own files stay out of the prompt, though its tree is not the one
+    // reported.
+    const checks = try std.fs.path.join(arena, &.{ base, "checks.json" });
+    const hidden = try tree_loads(arena, io, checks, project, launch, launch, home, denied);
+    for (hidden.instructions) |item|
+        try testing.expect(std.mem.find(u8, item.text, "LAUNCH-RULES-6241") == null);
+    // Both trees trusted: the session is, and the launch folder's files load.
+    const both: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "both" }),
+        .settings_file = &.{},
+    };
+    const both_store = try both.file(arena, .native, trust.STORE_FILE);
+    _ = try trust.trust(arena, io, both_store, launch, 1);
+    _ = try trust.trust(arena, io, both_store, project, 2);
+    const answer = (try session_trust(arena, io, &both, &env, home, request)).answer;
+    try testing.expect(answer.trusted);
+    try testing.expectEqualStrings(project, answer.root);
+    const shown = try tree_loads(arena, io, checks, project, launch, launch, home, answer);
+    try testing.expectEqual(@as(usize, 1), shown.instructions.len);
+    try testing.expect(std.mem.find(u8, shown.instructions[0].text, "LAUNCH-RULES-6241") != null);
+}
+
+test "workspace trust: a worker denial names the worker's own tree" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "project",
+        "worktree",
+        "state",
+    }) |folder| try tmp.dir.createDirPath(io, folder);
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    const worktree = try std.fs.path.join(arena, &.{ base, "worktree" });
+    try test_git_init(arena, worktree);
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", base);
+    const request: SessionTrust = .{
+        .worker = true,
+        .root = project,
+        .launch = worktree,
+        .launch_root = worktree,
+        .grant = null,
+    };
+    try env.put("YMIR_TRUST", "0");
+    const denied = (try session_trust(arena, io, &layout, &env, base, request)).answer;
+    try testing.expect(!denied.trusted);
+    try testing.expectEqualStrings(worktree, denied.root);
+    try env.put("YMIR_TRUST", "1");
+    try testing.expect((try session_trust(arena, io, &layout, &env, base, request)).answer.trusted);
+}
+
+test "workspace trust: a trusted worker takes the parent's accepted hosts and the tree's files" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "project/.ymir",
+        "state",
+        "home",
+    }) |folder| try tmp.dir.createDirPath(io, folder);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "project/.ymir/settings.json",
+        .data = "{\"net_allow\":[\"a.example\",\"b.example\"]}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/AGENTS.md", .data = "WORKER-RULE" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const shared = try std.fs.path.join(arena, &.{ project, ".ymir", "settings.json" });
+    try test_git_init(arena, project);
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("YMIR_TRUST", "1");
+    try env.put("YMIR_TRUST_HOSTS", "[\"a.example\"]");
+    const request: SessionTrust = .{
+        .worker = true,
+        .root = project,
+        .launch = project,
+        .launch_root = project,
+        .grant = null,
+    };
+    const answer = (try session_trust(arena, io, &layout, &env, home, request)).answer;
+    try testing.expect(answer.trusted);
+    const loaded = try files.load(arena, io, .cwd(), .{ .shared = shared }, answer.tree());
+    try testing.expectEqualStrings(
+        "[\"a.example\"]",
+        loaded.stack.get(.project_shared).get("net_allow") orelse "",
+    );
+    const loads = try tree_loads(arena, io, "", project, project, project, home, answer);
+    var found = false;
+    for (loads.instructions) |item| {
+        if (std.mem.find(u8, item.text, "WORKER-RULE") != null) found = true;
+    }
+    try testing.expect(found);
+
+    // A parent trusted for every host (a process root or a grant) passes every host on.
+    try env.put("YMIR_TRUST_HOSTS", "null");
+    const every = (try session_trust(arena, io, &layout, &env, home, request)).answer;
+    try testing.expect(every.hosts == null);
+    // A list that is missing or does not read accepts no host.
+    for ([_][]const u8{ "[1]", "" }) |text| {
+        if (text.len == 0) {
+            _ = env.swapRemove("YMIR_TRUST_HOSTS");
+        } else try env.put("YMIR_TRUST_HOSTS", text);
+        const none = (try session_trust(arena, io, &layout, &env, home, request)).answer;
+        try testing.expectEqual(0, (none.hosts orelse return error.EveryHost).len);
+    }
 }
 
 test "runner process: the trust feed loads the tree's instructions, project checks and notes and trusts the secrets, the sandbox switch and the Claude child" {
@@ -10381,23 +11181,44 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "repo/.ymir");
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "TRUSTED-RULES-517" });
+    try tmp.dir.createDirPath(io, "launch");
+    // The launch folder is a tree apart from the project's; both start untrusted.
+    try tmp.dir.writeFile(io, .{ .sub_path = "launch/AGENTS.md", .data = "TRUSTED-RULES-517" });
     const checks_json = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"make\",\"test\"]}]}";
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/checks.json", .data = checks_json });
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // The two trees accept different hosts.
+    try tmp.dir.createDirPath(io, "launch/.ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = "{\"net_allow\":[\"p.example\"]}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "launch/.ymir/settings.json",
+        .data = "{\"net_allow\":[\"l.example\"]}",
+    });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ base, "launch" });
+    try test_git_init(arena, root);
+    try test_git_init(arena, launch);
     const user_checks = try std.fs.path.join(arena, &.{ base, "checks.json" });
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    const store_path = try layout.file(arena, .native, trust.STORE_FILE);
 
     // The state of an untrusted tree at the start: the user's checks only, no instructions, no
     // notes, and the tree's local settings file read in part.
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
+    try env.put("HOME", base);
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
     var models: Models = .init(gpa, io, clock.clock(), &env, false, .{
         .descriptor = undefined,
         .model = "",
         .session = "s_1",
-        .parts = .{ .cwd = root, .date = "2026-11-22", .untrusted_root = root },
+        .parts = .{ .cwd = launch, .date = "2026-11-22", .untrusted_root = root },
         .keepwarm = false,
     });
     defer models.deinit();
@@ -10467,7 +11288,9 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     var parts_feed: PartsFeed = .{
         .io = io,
         .clock = clock.clock(),
-        .launch = root,
+        .launch = launch,
+        .launch_root = launch,
+        .start_mark = null,
         .home = "",
         .answer = .{ .trusted = false, .root = root },
     };
@@ -10482,8 +11305,11 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .io = io,
         .user_checks = user_checks,
         .root = root,
-        .launch = root,
-        .home = "",
+        .launch = launch,
+        .worker = false,
+        .layout = &layout,
+        .environ_map = &env,
+        .home = base,
         .skills = &skills,
         .models = &models,
         .parts = &parts_feed,
@@ -10494,7 +11320,25 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .sandbox = &sandbox,
         .claude = &claude,
     };
-    const checks_files = try feed.sink().trusted();
+    // The first /ymir-trust records the project's tree. The launch folder's tree stays
+    // untrusted, so nothing loads and its instructions stay out of the prompt.
+    _ = try trust.trust(arena, io, store_path, root, 1);
+    const partial = try feed.sink().trusted();
+    try testing.expectEqual(.untrusted, std.meta.activeTag(partial));
+    try testing.expectEqualStrings(launch, partial.untrusted);
+    var held: std.Io.Writer.Allocating = .init(arena);
+    try prompt.write_tail(&held.writer, models.base.parts);
+    try testing.expect(std.mem.find(u8, held.written(), "TRUSTED-RULES-517") == null);
+    try testing.expect(std.mem.find(u8, held.written(), "<workspace_trust>") != null);
+    try testing.expect(!secrets.tree_trusted.load(.acquire));
+    try testing.expect(!codemode.notes);
+    // The next one records the launch folder's tree: now both trees load.
+    _ = try trust.trust(arena, io, store_path, launch, 2);
+    const loaded = (try feed.sink().trusted()).loaded;
+    const checks_files = loaded.checks_files;
+    // The session's hosts are the project tree's, not those of the tree recorded last.
+    try testing.expectEqual(@as(usize, 1), loaded.hosts.?.len);
+    try testing.expectEqualStrings("p.example", loaded.hosts.?[0]);
 
     // The project's checks file joins the user's, and both readers take its runner.
     const project_checks = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
@@ -10515,7 +11359,7 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try testing.expectEqualStrings("TRUSTED-RULES-517", last.text);
     // The tree's notes give codemode lines and project hints.
     try testing.expect(codemode.notes);
-    try testing.expectEqualStrings(root, note_sources.project_hints.root);
+    try testing.expectEqualStrings(launch, note_sources.project_hints.root);
     // A worker's focus note takes the tree's focus paths.
     try testing.expect(note_sources.focus.?.notes);
     // The readers of the local settings file read it whole from now.
@@ -10524,6 +11368,331 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     // The next Claude child reads all of Claude's setting sources.
     try testing.expect(claude.tree_trusted);
 }
+test "runner process: the trust feed resolves the launch tree again and loads only admitted trees" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "REPLACED-RULES-731" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    try test_git_init(arena, root);
+    // At the start the launch folder is a folder of the project's tree.
+    const start_root = try launch_tree(arena, io, launch);
+    try testing.expectEqualStrings(root, start_root);
+    const user_checks = try std.fs.path.join(arena, &.{ base, "checks.json" });
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    const store_path = try layout.file(arena, .native, trust.STORE_FILE);
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("HOME", base);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var models: Models = .init(gpa, io, clock.clock(), &env, false, .{
+        .descriptor = undefined,
+        .model = "",
+        .session = "s_1",
+        .parts = .{ .cwd = launch, .date = "2026-11-22", .untrusted_root = root },
+        .keepwarm = false,
+    });
+    defer models.deinit();
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    harness.checks = .{ .io = io, .files = &.{user_checks} };
+    var codemode: AgentTool = .{
+        .gpa = gpa,
+        .io = io,
+        .catalog = undefined,
+        .checks = harness.checks,
+        .notes = false,
+    };
+    defer codemode.deinit();
+    var note_sources: NoteSources = .{
+        .project_hints = .{ .io = io, .root = "" },
+        .lesson_hints = .init(gpa, io, clock.clock(), null, root),
+        .focus = null,
+    };
+    defer note_sources.deinit();
+    var secrets: SecretSources = .{
+        .gpa = gpa,
+        .io = io,
+        .names = &.{},
+        .values = &.{},
+        .env_file = try std.fs.path.join(arena, &.{ base, "env" }),
+        .files = .{},
+        .home = base,
+        .tree_trusted = .init(false),
+        .known = .{ .io = io },
+    };
+    defer secrets.known.deinit(gpa);
+    var sandbox: SandboxSetting = .{
+        .gpa = gpa,
+        .io = io,
+        .files = .{},
+        .stamps = .initFill(.{}),
+        .on_now = true,
+        .tree_trusted = .init(false),
+        .read_trusted = false,
+    };
+    const claude_options: claude_module.Config = .{ .env = &.{}, .path_env = "" };
+    var claude: claude_module.ClaudeAgent = .init(gpa, io, clock.clock(), claude_options);
+    defer claude.deinit();
+    claude.tree_trusted = false;
+    var skills: SkillSession = .init(gpa, io, &.{});
+    defer skills.deinit();
+    var parts_feed: PartsFeed = .{
+        .io = io,
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = start_root,
+        .start_mark = null,
+        .home = "",
+        .answer = .{ .trusted = false, .root = root },
+    };
+    const parts_source = parts_feed.source();
+    var feed: TrustFeed = .{
+        .arena = arena,
+        .io = io,
+        .user_checks = user_checks,
+        .root = root,
+        .launch = launch,
+        .worker = false,
+        .layout = &layout,
+        .environ_map = &env,
+        .home = base,
+        .skills = &skills,
+        .models = &models,
+        .parts = &parts_feed,
+        .harness = &harness,
+        .codemode = &codemode,
+        .note_sources = &note_sources,
+        .secrets = &secrets,
+        .sandbox = &sandbox,
+        .claude = &claude,
+    };
+
+    // Before the trust, the launch folder becomes a Git working tree of its own. Only the
+    // project's tree is recorded: the launch tree stays untrusted, so no trust note goes out.
+    try test_git_init(arena, launch);
+    _ = try trust.trust(arena, io, store_path, root, 1);
+    const denied = try feed.sink().trusted();
+    try testing.expectEqual(.untrusted, std.meta.activeTag(denied));
+    try testing.expectEqualStrings(launch, denied.untrusted);
+    var held: std.Io.Writer.Allocating = .init(arena);
+    try prompt.write_tail(&held.writer, models.base.parts);
+    try testing.expect(std.mem.find(u8, held.written(), "REPLACED-RULES-731") == null);
+    try testing.expect(std.mem.find(u8, held.written(), "<workspace_trust>") != null);
+    var request = models.base.parts;
+    try parts_source.fresh_fn(parts_source.context, arena, &request);
+    for (request.instructions) |instruction|
+        try testing.expect(std.mem.find(u8, instruction.text, "REPLACED-RULES-731") == null);
+    try testing.expect(!secrets.tree_trusted.load(.acquire));
+
+    // The folder is the project's again: the trust admits the project's tree, and its file loads.
+    try tmp.dir.deleteTree(io, "repo/sub/.git");
+    try testing.expectEqual(.loaded, std.meta.activeTag(try feed.sink().trusted()));
+    var admitted = models.base.parts;
+    try parts_source.fresh_fn(parts_source.context, arena, &admitted);
+    var found = false;
+    for (admitted.instructions) |instruction| {
+        if (std.mem.find(u8, instruction.text, "REPLACED-RULES-731") != null) found = true;
+    }
+    try testing.expect(found);
+    // After the trust it becomes another tree again: the next request reads none of its files.
+    try test_git_init(arena, launch);
+    var later = models.base.parts;
+    try parts_source.fresh_fn(parts_source.context, arena, &later);
+    for (later.instructions) |instruction|
+        try testing.expect(std.mem.find(u8, instruction.text, "REPLACED-RULES-731") == null);
+}
+
+test "runner process: the requests of a trusted session start no process and keep the parts" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "TRUSTED-RULES-512" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    try test_git_init(arena, root);
+    // The start marks and resolves the launch tree once, as `run` does.
+    const start_mark = try tree_mark(arena, io, launch);
+    try testing.expect(start_mark != null);
+    const start_root = try launch_tree(arena, io, launch);
+    try testing.expectEqualStrings(root, start_root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var parts_feed: PartsFeed = .{
+        .io = TestSpawns.io(io),
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = start_root,
+        .start_mark = start_mark,
+        .home = "",
+        .answer = .{ .trusted = true, .root = root },
+    };
+    const source = parts_feed.source();
+    const start_parts: prompt.Parts = .{ .cwd = launch, .date = "2026-11-22" };
+    TestSpawns.count = 0;
+    var first: []const u8 = "";
+    for (0..4) |index| {
+        var request = start_parts;
+        try source.fresh_fn(source.context, arena, &request);
+        var written: std.Io.Writer.Allocating = .init(arena);
+        try prompt.write_tail(&written.writer, request);
+        if (index == 0) {
+            first = written.written();
+        } else {
+            try testing.expectEqualStrings(first, written.written());
+        }
+    }
+    try testing.expectEqual(0, TestSpawns.count);
+    try testing.expect(std.mem.find(u8, first, "TRUSTED-RULES-512") != null);
+}
+
+test "runner process: a mark of another tree than the resolved root admits no file of either" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "OUTER-RULES-318" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "NESTED-RULES-627" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    try test_git_init(arena, root);
+    try test_git_init(arena, launch);
+    // The mark reads the nested tree. Then its `.git` is renamed away, Git resolves the outer
+    // tree, and the `.git` is renamed back with the same inode: each later mark is the same.
+    const read = (try tree_mark(arena, io, launch)) orelse return error.TestMarkUnread;
+    try testing.expectEqualStrings(launch, read.root);
+    const mark = mark_at_root(read, root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    // At the start of a trusted session, and at a trust during an untrusted one.
+    var start_feed: PartsFeed = .{
+        .io = io,
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = root,
+        .start_mark = mark,
+        .home = "",
+        .answer = .{ .trusted = true, .root = root },
+    };
+    var grant_feed: PartsFeed = .{
+        .io = io,
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = launch,
+        .start_mark = null,
+        .home = "",
+        .answer = .{ .trusted = false, .root = root },
+    };
+    grant_feed.admitted_root = root;
+    grant_feed.admitted_mark = mark;
+    grant_feed.trusted.store(true, .release);
+    for ([_]*PartsFeed{ &start_feed, &grant_feed }) |parts_feed| {
+        const source = parts_feed.source();
+        for (0..3) |_| {
+            var request: prompt.Parts = .{ .cwd = launch, .date = "2026-11-22" };
+            try source.fresh_fn(source.context, arena, &request);
+            var written: std.Io.Writer.Allocating = .init(arena);
+            try prompt.write_tail(&written.writer, request);
+            const tail = written.written();
+            try testing.expect(std.mem.find(u8, tail, "NESTED-RULES-627") == null);
+            try testing.expect(std.mem.find(u8, tail, "OUTER-RULES-318") == null);
+        }
+    }
+}
+
+test "runner process: a launch folder away for one request loads its tree again at the next" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "ROOT-RULES-845" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/sub/AGENTS.md", .data = "SUB-RULES-273" });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ root, "sub" });
+    try test_git_init(arena, root);
+    // The start marks and resolves the launch tree once, as `run` does.
+    const start_read = try tree_mark(arena, io, launch);
+    try testing.expect(start_read != null);
+    const start_root = try launch_tree(arena, io, launch);
+    try testing.expectEqualStrings(root, start_root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
+    var parts_feed: PartsFeed = .{
+        .io = TestSpawns.io(io),
+        .clock = clock.clock(),
+        .launch = launch,
+        .launch_root = start_root,
+        .start_mark = mark_at_root(start_read, start_root),
+        .home = "",
+        .answer = .{ .trusted = true, .root = root },
+    };
+    const source = parts_feed.source();
+    TestSpawns.count = 0;
+    // A tool step removes the launch folder (`git switch`, `git stash -u`), then makes it again.
+    for (0..3) |index| {
+        if (index == 1) try tmp.dir.deleteTree(io, "repo/sub");
+        if (index == 2) {
+            try tmp.dir.createDirPath(io, "repo/sub");
+            const file: std.Io.Dir.WriteFileOptions = .{
+                .sub_path = "repo/sub/AGENTS.md",
+                .data = "SUB-RULES-273",
+            };
+            try tmp.dir.writeFile(io, file);
+        }
+        var request: prompt.Parts = .{ .cwd = launch, .date = "2026-11-22" };
+        try source.fresh_fn(source.context, arena, &request);
+        var written: std.Io.Writer.Allocating = .init(arena);
+        try prompt.write_tail(&written.writer, request);
+        const tail = written.written();
+        const loads = index != 1;
+        try testing.expectEqual(loads, std.mem.find(u8, tail, "ROOT-RULES-845") != null);
+        try testing.expectEqual(loads, std.mem.find(u8, tail, "SUB-RULES-273") != null);
+    }
+    try testing.expectEqual(0, TestSpawns.count);
+}
+
 const HandoffProcess = struct {
     pub const init_models = Models.init;
     pub const deinit_models = Models.deinit;

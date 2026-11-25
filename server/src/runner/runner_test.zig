@@ -231,7 +231,7 @@ test "runner: ready line, one fake turn, seq goes on after a reopen" {
         const ready = try fixture.take();
         defer testing.allocator.free(ready);
         try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"param" ++
-            "s\":{\"session\":\"s_1\",\"last_seq\":0}}\n", ready);
+            "s\":{\"session\":\"s_1\",\"last_seq\":0,\"trusted\":true,\"hosts\":null}}\n", ready);
 
         try runner.handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"turn/start\",\"params" ++
             "\":{\"session\":\"s_1\",\"input\":{\"text\":\"hi\"}}}");
@@ -2108,6 +2108,25 @@ const READ_MODE = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"
     "{\"session\":\"s_1\",\"keys\":[\"mode\"]}}";
 
 /// Sends `line` and returns the output it gave; the caller frees it.
+/// Makes the fixture folder a Git working tree of its own. An empty `.git` folder is no
+/// repository: Git would find the repository that holds the test's temporary folder.
+fn git_init(fixture: *Fixture) !void {
+    return git_init_folder(fixture.root);
+}
+fn git_init_folder(folder: []const u8) !void {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    try env.put("HOME", folder);
+    const result = try std.process.run(testing.allocator, testing.io, .{
+        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", folder },
+        .environ_map = &env,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    if (!result.term.success()) return error.GitFailed;
+}
 fn send(fixture: *Fixture, runner: *Runner, line: []const u8) ![]u8 {
     fixture.out.clearRetainingCapacity();
     try runner.handle_line(line);
@@ -2215,6 +2234,38 @@ test "runner: Settings keys write and reset through the existing scopes" {
     try testing.expectEqual(null, layer_value(&runner, .global, "driver"));
     try testing.expectEqual(0, try layers.context_at(gpa, &runner.settings.stack));
     try testing.expectEqual(30_000, try layers.context_keep(gpa, &runner.settings.stack));
+}
+
+test "workspace trust: a scoped settings/read never lists the create-only trust key" {
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    const names = try settings_paths(fixture);
+    defer for (names) |name| testing.allocator.free(name);
+    const key = @tagName(
+        @import("../settings/table.zig").CreateKey.@"x-ymir/invocation-trust-root",
+    );
+    try put(fixture, "local.json", "{\"mode\":\"ask\",\"" ++ key ++ "\":\"/tree\"}");
+    try put(fixture, "session.json", "{\"" ++ key ++ "\":\"/tree\"}");
+    var runner = try open_with_files(fixture, names[0], names[1]);
+    defer runner.close();
+    for ([_][]const u8{ "project", "session" }) |scope| {
+        const line = try std.mem.concat(testing.allocator, u8, &.{
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"params\":" ++
+                "{\"session\":\"s_1\",\"scope\":\"",
+            scope,
+            "\"}}",
+        });
+        defer testing.allocator.free(line);
+        const out = try send(fixture, &runner, line);
+        defer testing.allocator.free(out);
+        try testing.expectEqual(@as(usize, 1), count(out, "\"id\":3,\"result\""));
+        try testing.expectEqual(@as(usize, 0), count(out, key));
+    }
+    const all = try send(fixture, &runner, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/" ++
+        "read\",\"params\":{\"session\":\"s_1\"}}");
+    defer testing.allocator.free(all);
+    try testing.expect(count(all, "\"value\":\"ask\"") >= 1);
+    try testing.expectEqual(@as(usize, 0), count(all, key));
 }
 
 test "runner: a hand edit with a new mtime or size is seen by the next settings/read without a reload" {
@@ -3959,26 +4010,66 @@ test "runner: an untrusted tree lists no skills of the tree and its shared setti
     }
 }
 
-/// Counts the trust sink's calls and gives one checks.json file.
+/// Counts the trust sink's calls and gives one checks.json file and `hosts`; with `untrusted`,
+/// it names that tree as not trusted yet instead.
 const TrustProbe = struct {
     calls: u32 = 0,
+    untrusted: ?[]const u8 = null,
+    hosts: ?[]const []const u8 = &.{},
 
     fn sink(probe: *TrustProbe) agent_seam.TrustSink {
         return .{ .context = probe, .trusted_fn = trusted };
     }
 
-    fn trusted(context: ?*anyopaque) error{OutOfMemory}![]const []const u8 {
+    fn trusted(context: ?*anyopaque) error{OutOfMemory}!agent_seam.TrustSink.Trusted {
         const probe: *TrustProbe = @ptrCast(@alignCast(context.?));
         probe.calls += 1;
-        return &.{"/nowhere/checks.json"};
+        if (probe.untrusted) |tree| return .{ .untrusted = tree };
+        return .{ .loaded = .{ .checks_files = &.{"/nowhere/checks.json"}, .hosts = probe.hosts } };
     }
 };
+
+test "runner: /ymir-trust with another tree still untrusted loads nothing and names that tree" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try git_init(fixture);
+    const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
+    defer testing.allocator.free(state);
+    fixture.fake.totals.model = "fake/m";
+    var probe: TrustProbe = .{ .untrusted = "/launch-tree" };
+    var options = fixture.options(fixture.root, null);
+    options.untrusted_root = fixture.root;
+    options.state_root = state;
+    options.trust = probe.sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const trust_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"se" ++
+        "ssion\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}";
+    const checks_before = runner.checks_files.len;
+    try runner.handle_line(trust_line);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(@as(usize, 1), count(reply, "\"id\":4,\"result\":{\"item\":\"\""));
+    // The host hears no trust, so the session stays untrusted there too.
+    try testing.expectEqual(@as(usize, 0), count(reply, "runner/trusted"));
+    try testing.expectEqual(@as(u32, 1), probe.calls);
+    try testing.expectEqual(checks_before, runner.checks_files.len);
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
+    const after = try send(fixture, &runner, read);
+    defer testing.allocator.free(after);
+    try testing.expectEqual(@as(usize, 1), count(
+        after,
+        "\"workspaceTrust\":{\"root\":\"/launch-tree\",\"trusted\":false",
+    ));
+}
 
 test "runner: /ymir-trust records the tree, starts no turn and loads the tree's files; get_state shows the trust; a trusted tree changes nothing" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try git_init(fixture);
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir/skills/repo-skill");
     try put(
         fixture,
@@ -3994,7 +4085,8 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
     defer testing.allocator.free(state);
     fixture.fake.totals.model = "fake/m";
-    var probe: TrustProbe = .{};
+    // The session's effective answer after the trust: the tree's own record.
+    var probe: TrustProbe = .{ .hosts = &.{"h.example"} };
     var options = fixture.options(fixture.root, null);
     options.settings_files = .{ .shared = shared };
     options.untrusted_root = fixture.root;
@@ -4052,7 +4144,7 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
         testing.io,
         store_path,
         fixture.root,
-        "",
+        .{},
     )).trusted);
 
     const after = try send(fixture, &runner, read);
@@ -4077,11 +4169,69 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     try testing.expectEqual(rev + 1, runner.settings_rev);
 }
 
+test "runner: a live trust of two trees sends the project's hosts, as runner/ready does" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try git_init(fixture);
+    // The project accepts only p.example; the launch folder's own tree only l.example.
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
+    try fixture.tmp.dir.createDirPath(testing.io, "launch/.ymir");
+    try put(fixture, ".ymir/settings.json", "{\"net_allow\":[\"p.example\"]}");
+    try put(fixture, "launch/.ymir/settings.json", "{\"net_allow\":[\"l.example\"]}");
+    const launch = try std.fs.path.join(testing.allocator, &.{ fixture.root, "launch" });
+    defer testing.allocator.free(launch);
+    try git_init_folder(launch);
+    const shared = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "settings.json" },
+    );
+    defer testing.allocator.free(shared);
+    const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
+    defer testing.allocator.free(state);
+    fixture.fake.totals.model = "fake/m";
+    // Both trees start denied. After the first record the launch tree is still untrusted.
+    var probe: TrustProbe = .{ .untrusted = launch };
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .shared = shared };
+    options.untrusted_root = fixture.root;
+    options.state_root = state;
+    options.trust = probe.sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const trust_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"se" ++
+        "ssion\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}";
+    const first = try send(fixture, &runner, trust_line);
+    defer testing.allocator.free(first);
+    try testing.expectEqual(@as(usize, 0), count(first, "runner/trusted"));
+    // The second records the launch tree. The session's trust is the project's, with its
+    // accepted hosts (what the trust feed gives), not those of the tree just recorded.
+    probe.untrusted = null;
+    probe.hosts = &.{"p.example"};
+    const second = try send(fixture, &runner, trust_line);
+    defer testing.allocator.free(second);
+    try testing.expectEqual(@as(usize, 1), count(
+        second,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":" ++
+            "{\"hosts\":[\"p.example\"]}}\n",
+    ));
+    try testing.expectEqual(@as(usize, 0), count(second, "l.example"));
+    // A fresh runner/ready of the same session gives the same list.
+    fixture.out.clearRetainingCapacity();
+    try runner.write_ready();
+    const ready = try fixture.take();
+    defer testing.allocator.free(ready);
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(ready, "\"trusted\":true,\"hosts\":[\"p.example\"]}"),
+    );
+}
+
 test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trust accepts the new ones and loads no tree files again" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const fixture = try Fixture.init();
     defer fixture.deinit();
-    try fixture.tmp.dir.createDirPath(testing.io, ".git");
+    try git_init(fixture);
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
     try put(fixture, ".ymir/settings.json", "{\"net_allow\":[\"a.example\",\"b.example\"]}");
     const shared = try std.fs.path.join(

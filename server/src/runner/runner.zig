@@ -113,6 +113,8 @@ project_id: []u8,
 settings_files: files.Files,
 /// Copies of `Options.checks_files`, in `settings_arena`.
 checks_files: []const []const u8 = &.{},
+/// The invocation grant, reported in session/read while this runner lives.
+invocation_root: ?[]const u8 = null,
 /// `Options.untrusted_root`, in `settings_arena`.
 untrusted_root: ?[]const u8 = null,
 settings_arena: std.heap.ArenaAllocator,
@@ -489,6 +491,7 @@ pub const Options = struct {
     /// The working-tree root when the tree is not trusted (settings/trust.zig): the shared
     /// settings file only narrows and commands/list lists no skills of the tree. Null: trusted.
     untrusted_root: ?[]const u8 = null,
+    invocation_root: ?[]const u8 = null,
     /// The `net_allow` hosts of the shared settings file that the user accepted with the
     /// trust; null: every host. Not read while the tree is untrusted.
     trust_hosts: ?[]const []const u8 = null,
@@ -768,6 +771,8 @@ pub fn open(
             try runner.settings_arena.allocator().dupe(u8, from);
         runner.checks_files = checks_files;
     }
+    if (options.invocation_root) |tree|
+        runner.invocation_root = try runner.settings_arena.allocator().dupe(u8, tree);
     if (options.untrusted_root) |tree|
         runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
     if (options.trust_hosts) |hosts| runner.trust_hosts = try dupe_all(
@@ -1381,7 +1386,11 @@ pub fn write_ready(runner: *Runner) std.Io.Writer.Error!void {
         "{\"jsonrpc\":\"2.0\",\"method\":\"runner/ready\",\"params\":{\"session\":",
     );
     try codec.write_string(runner.out, runner.session_id);
-    try runner.out.print(",\"last_seq\":{d}}}}}\n", .{runner.writer.last_seq});
+    try runner.out.print(",\"last_seq\":{d},\"trusted\":{},\"hosts\":", .{
+        runner.writer.last_seq, runner.untrusted_root == null,
+    });
+    try trust_module.write_hosts(runner.out, runner.trust_hosts);
+    try runner.out.writeAll("}}\n");
 }
 
 // Events
@@ -3640,7 +3649,7 @@ fn model_settings(
     try codec.write_string(w, runner.session_id);
     try w.writeAll(",\"thinkingLevel\":\"adaptive\",\"thinkingSource\":\"default\",\"workspaceTr" ++
         "ust\":{\"root\":");
-    try codec.write_string(w, runner.untrusted_root orelse "");
+    try codec.write_string(w, runner.untrusted_root orelse runner.invocation_root orelse "");
     try w.print(",\"trusted\":{}", .{runner.untrusted_root == null});
     const pending = try runner.pending_hosts(arena);
     if (pending.len > 0) {
@@ -4224,15 +4233,32 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
             .{other},
         )),
     };
-    runner.untrusted_root = null;
-    runner.trust_hosts = try dupe_all(
-        runner.settings_arena.allocator(),
-        recorded.hosts orelse &.{},
-    );
-    const checks_files: []const []const u8 = if (was_untrusted)
+    const trusted: agent_module.TrustSink.Trusted = if (was_untrusted)
         try runner.trust.trusted()
     else
-        &.{};
+        .{ .loaded = .{ .hosts = recorded.hosts } };
+    const loaded = switch (trusted) {
+        .loaded => |ready| ready,
+        // The launch folder's tree is not the recorded one and has no trust yet: the session
+        // stays untrusted and names that tree, which the next /ymir-trust records.
+        .untrusted => |tree| {
+            runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
+            return runner.reply(message.id, handled);
+        },
+    };
+    runner.untrusted_root = null;
+    // The session's effective hosts, not those of the tree that this call recorded.
+    runner.trust_hosts = if (loaded.hosts) |hosts|
+        try dupe_all(runner.settings_arena.allocator(), hosts)
+    else
+        null;
+    const checks_files = loaded.checks_files;
+    // Also when the tree was trusted already: the accepted hosts can be new.
+    try runner.out.writeAll(
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":{\"hosts\":",
+    );
+    try trust_module.write_hosts(runner.out, runner.trust_hosts);
+    try runner.out.writeAll("}}\n");
     if (checks_files.len > 0) {
         const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);
         for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(
@@ -6081,6 +6107,8 @@ fn settings_read(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         }.less);
         for (members.items) |member| {
             if (!wanted(params.keys, member.key)) continue;
+            // The create-only key is never a setting: a layer file that holds it is refused.
+            if (std.meta.stringToEnum(table.CreateKey, member.key) != null) continue;
             try out.append(
                 arena,
                 .{ .key = member.key, .value = .{ .json = member.value }, .scope = scope },

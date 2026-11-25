@@ -15,6 +15,25 @@ const Allocator = std.mem.Allocator;
 const OpenError = storage.OpenError || storage.Error || paths.Error || Io.RandomSecureError ||
     Dir.CreateDirError || Dir.RealPathError;
 
+pub const StateRootError = paths.Error || Dir.RealPathFileAllocError;
+
+pub fn state_root(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+) StateRootError![]const u8 {
+    const override = paths.state_override(null, env);
+    const folders: paths.Folders = if (override == null)
+        try paths.native_folders(arena, env)
+    else
+        .{ .home = "" };
+    const cwd = if (override != null and !paths.is_absolute(.native, override.?))
+        try Dir.cwd().realPathFileAlloc(io, ".", arena)
+    else
+        "";
+    return (try paths.state_layout(arena, .native, folders, override, cwd)).root;
+}
+
 pub const Persistence = struct {
     arena: std.heap.ArenaAllocator,
     root: ?[]const u8 = null,
@@ -67,18 +86,7 @@ pub const Persistence = struct {
             try Dir.cwd().createDir(io, path, storage.PRIVATE_DIR);
             p.temporary = path;
             break :blk path;
-        } else blk: {
-            const override = paths.state_override(null, env);
-            const folders: paths.Folders = if (override == null)
-                try paths.native_folders(arena, env)
-            else
-                .{ .home = "" };
-            const cwd = if (override != null and !paths.is_absolute(.native, override.?))
-                try Dir.cwd().realPathFileAlloc(io, ".", arena)
-            else
-                "";
-            break :blk (try paths.state_layout(arena, .native, folders, override, cwd)).root;
-        };
+        } else try state_root(arena, io, env);
         p.root = path;
         p.store = try storage.Store.open(io, path);
         p.state = try p.store.?.load(io, arena);

@@ -93,17 +93,19 @@ fn install_signals() void {
 /// The options of `--host`; each takes one value.
 const Flag = enum { @"--listen", @"--project", @"--state" };
 
-/// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
-pub fn run(
-    init: std.process.Init,
+const Options = struct {
+    listen: ?[]const u8,
+    state: ?[]const u8,
+    roots: std.ArrayList([]const u8),
+};
+
+pub const ParseError = std.Io.Writer.Error || std.mem.Allocator.Error;
+
+pub fn parse(
+    arena: std.mem.Allocator,
     args: []const []const u8,
-    out: *std.Io.Writer,
     err_out: *std.Io.Writer,
-) !u8 {
-    const gpa = init.gpa;
-    const io = init.io;
-    const arena = init.arena.allocator();
-    const os = paths.Os.native;
+) ParseError!?Options {
     var listen: ?[]const u8 = null;
     var state: ?[]const u8 = null;
     var roots: std.ArrayList([]const u8) = .empty;
@@ -111,31 +113,51 @@ pub fn run(
     while (index < args.len) : (index += 2) {
         if (index + 1 >= args.len) {
             try err_out.writeAll(USAGE);
-            return 2;
+            return null;
         }
         const flag = std.meta.stringToEnum(Flag, args[index]) orelse {
             try err_out.writeAll(USAGE);
-            return 2;
+            return null;
         };
         const value = args[index + 1];
         switch (flag) {
             .@"--listen" => {
                 if (!std.mem.startsWith(u8, value, "unix:") or value.len == "unix:".len) {
                     try err_out.writeAll("ymir-server --host: --listen takes unix:DIR\n");
-                    return 2;
+                    return null;
                 }
                 listen = value["unix:".len..];
             },
             .@"--project" => {
                 if (roots.items.len >= host.PROJECTS_MAX) {
                     try err_out.writeAll("ymir-server --host: too many projects\n");
-                    return 2;
+                    return null;
                 }
                 try roots.append(arena, value);
             },
             .@"--state" => state = value,
         }
     }
+
+    return .{ .listen = listen, .state = state, .roots = roots };
+}
+
+/// Runs the host until a stop signal. `args` follow `--host`. Returns the exit code.
+pub fn run(
+    init: std.process.Init,
+    args: []const []const u8,
+    out: *std.Io.Writer,
+    err_out: *std.Io.Writer,
+    granted: ?[]const u8,
+) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const os = paths.Os.native;
+    const options = (try parse(arena, args, err_out)) orelse return 2;
+    const listen = options.listen;
+    const state = options.state;
+    const roots = options.roots;
 
     try write_bench_env(err_out, init.environ_map);
     try err_out.flush();
@@ -254,7 +276,8 @@ pub fn run(
         .home = home_real,
         .state_root = state_real,
         .settings_file = layout.settings_file,
-        .trust_roots = init.environ_map.get(trust.ENV) orelse "",
+        .trust_roots = .from_env(init.environ_map),
+        .invocation_root = granted,
         .user = init.environ_map.get("USER") orelse "local",
         .out_limit = out_limit,
         .idle_exit_ns = idle_ns,
@@ -288,4 +311,9 @@ test "host serve: a bench variable at the start gives one warning line; none giv
     const line = BENCH_HEAD ++ " YMIR_TOOLS=codemode, CTX_AT=24?000, YMIR_RUN_STATS=/w/" ++
         kept ++ BENCH_TAIL;
     try testing.expectEqualStrings(line, out.written());
+}
+
+test "host flags: parse names its error set" {
+    const Return = @typeInfo(@TypeOf(parse)).@"fn".return_type.?;
+    try std.testing.expect(Return == ParseError!?Options);
 }

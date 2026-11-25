@@ -189,6 +189,8 @@ pub const Client = struct {
     last_error: RemoteError = .{},
     /// Before the handshake assume legacy support. Experimental methods require opt-in.
     served: std.EnumSet(wire.Method) = served_of(&.{}),
+    /// One deadline for every wait from now on; null: each wait gets `config.timeout_ms`.
+    deadline: ?Io.Timeout = null,
 
     pub fn init(gpa: Allocator, io: Io, config: Config) error{OutOfMemory}!Client {
         const read_buffer = try gpa.alloc(u8, READ_BYTES_MAX);
@@ -400,6 +402,15 @@ pub const Client = struct {
         return error.Backlog;
     }
 
+    /// Only events and requests queued before the last synchronous reply. No socket read.
+    pub fn queued_message(client: *Client, arena: Allocator) Error!?Message {
+        for (0..PENDING_LINES_MAX) |_| {
+            const line = client.pop_pending() orelse return null;
+            if (try client.take_message(arena, line)) |message| return message;
+        }
+        return null;
+    }
+
     /// The next event or server request when one is ready, else null: it never waits. It
     /// reads the socket at most once, the bytes that came up to the free space of the read
     /// buffer; a partial line stays in the buffer for the next call. A frame loop calls it
@@ -449,6 +460,7 @@ pub const Client = struct {
     }
 
     fn deadline_from_now(client: *const Client) Io.Timeout {
+        if (client.deadline) |deadline| return deadline;
         const timeout: Io.Timeout = .{ .duration = .{
             .raw = .fromMilliseconds(client.config.timeout_ms),
             .clock = .awake,

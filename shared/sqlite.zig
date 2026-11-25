@@ -182,7 +182,13 @@ pub fn sleep_ms(ms: u31) void {
     _ = c.sqlite3_sleep(ms);
 }
 
-pub const OpenMode = enum { read_only, read_write, read_write_create };
+pub const OpenMode = enum {
+    read_only,
+    read_write,
+    read_write_create,
+    /// As `read_write_create`, and a link at the file's own name is refused.
+    read_write_create_no_follow,
+};
 
 /// The longest statement text `prepare` accepts; SQLite takes the length as a C int.
 pub const SQL_BYTES_MAX: u32 = std.math.maxInt(i32);
@@ -239,6 +245,7 @@ pub const Db = struct {
             .read_only => c.OPEN_READONLY,
             .read_write => c.OPEN_READWRITE,
             .read_write_create => c.OPEN_READWRITE | c.OPEN_CREATE,
+            .read_write_create_no_follow => c.OPEN_READWRITE | c.OPEN_CREATE | c.OPEN_NOFOLLOW,
         };
         return open_flags(path, flags);
     }
@@ -252,6 +259,48 @@ pub const Db = struct {
     /// Opens an existing file read-only without following symbolic links.
     pub fn open_read_only_no_follow(path: [:0]const u8) Error!Db {
         return open_flags(path, c.OPEN_FULLMUTEX | c.OPEN_READONLY | c.OPEN_NOFOLLOW);
+    }
+
+    /// A read-only view of a checkpointed database. The caller checks that no journal
+    /// contains newer data. The path is a filename, never caller-supplied URI options.
+    pub fn open_checkpoint(
+        arena: std.mem.Allocator,
+        path: [:0]const u8,
+    ) (Error || error{OutOfMemory})!Db {
+        return open_uri(arena, path, "?immutable=1");
+    }
+
+    /// A read-only view of the committed data of a database in WAL mode while its writer
+    /// runs: the WAL index is read from a read-only `-shm` and rebuilt in memory, so no file
+    /// is made or changed. A missing `-shm` or a hot rollback journal is an error.
+    pub fn open_committed(
+        arena: std.mem.Allocator,
+        path: [:0]const u8,
+    ) (Error || error{OutOfMemory})!Db {
+        return open_uri(arena, path, "?mode=ro&readonly_shm=1");
+    }
+
+    /// `path` as a URI filename with `query`: the path is a filename, never URI options.
+    fn open_uri(
+        arena: std.mem.Allocator,
+        path: [:0]const u8,
+        query: []const u8,
+    ) (Error || error{OutOfMemory})!Db {
+        var uri: std.ArrayList(u8) = .empty;
+        defer uri.deinit(arena);
+        try uri.appendSlice(arena, "file:");
+        for (path) |byte| switch (byte) {
+            '%' => try uri.appendSlice(arena, "%25"),
+            '?' => try uri.appendSlice(arena, "%3F"),
+            '#' => try uri.appendSlice(arena, "%23"),
+            else => try uri.append(arena, byte),
+        };
+        try uri.appendSlice(arena, query);
+        try uri.append(arena, 0);
+        return open_flags(
+            uri.items[0 .. uri.items.len - 1 :0],
+            c.OPEN_FULLMUTEX | c.OPEN_READONLY | c.OPEN_NOFOLLOW | c.OPEN_URI,
+        );
     }
 
     fn open_flags(path: [:0]const u8, flags: c_int) Error!Db {

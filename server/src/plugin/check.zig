@@ -28,22 +28,21 @@ const USAGE = "usage: ymir-server plugin-check DIR [--config JSON] [--call OPERA
 
 const Flag = enum { @"--config", @"--call", @"--input", @"--repeat" };
 
-/// Exit 0 when the plugin passes, 1 when it is refused, 2 on a usage error.
-pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
+pub fn parse(args: []const []const u8, err: *Writer) Writer.Error!?Options {
     if (args.len == 0) {
         try err.writeAll(USAGE);
-        return 2;
+        return null;
     }
     var options: Options = .{};
     var at: usize = 1;
     while (at < args.len) : (at += 2) {
         const flag = std.meta.stringToEnum(Flag, args[at]) orelse {
             try err.print("plugin-check: unknown argument {s}\n" ++ USAGE, .{args[at]});
-            return 2;
+            return null;
         };
         if (at + 1 == args.len) {
             try err.print("plugin-check: {s} needs a value\n" ++ USAGE, .{args[at]});
-            return 2;
+            return null;
         }
         const text = args[at + 1];
         switch (flag) {
@@ -54,12 +53,18 @@ pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: 
                 const repeat = std.fmt.parseInt(u32, text, 10) catch REPEAT_MAX + 1;
                 if (repeat > REPEAT_MAX) {
                     try err.print("plugin-check: --repeat is 0 to {d}\n" ++ USAGE, .{REPEAT_MAX});
-                    return 2;
+                    return null;
                 }
                 options.repeat = repeat;
             },
         }
     }
+    return options;
+}
+
+/// Exit 0 when the plugin passes, 1 when it is refused, 2 on a usage error.
+pub fn run(init: std.process.Init, args: []const []const u8, out: *Writer, err: *Writer) !u8 {
+    const options = (try parse(args, err)) orelse return 2;
     const root = args[0];
     var dir = std.Io.Dir.cwd().openDir(init.io, root, .{}) catch |open_error| {
         try err.print("plugin-check: {s}: the folder does not open ({t})\n", .{ root, open_error });

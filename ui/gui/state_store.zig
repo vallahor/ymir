@@ -70,26 +70,12 @@ pub const Store = struct {
 
     pub fn load(store: *Store, io: Io, arena: Allocator) Error!schema.State {
         if (store.db) |db| {
-            // Check length before SQLite materializes the blob in the result row.
-            var row = db.prepare(SELECT_STATE) catch return error.StateReadFailed;
-            defer row.finalize();
-            row.bind_int(1, FILE_BYTES_MAX) catch return error.StateReadFailed;
-            if (row.step() catch return error.StateReadFailed) {
-                if (row.column_int(0) > FILE_BYTES_MAX) return error.StateTooLarge;
-                const state = try parse(arena, row.column_blob(1));
+            if (try database_state(db, arena)) |state| {
                 store.retire_seed(io);
                 return state;
             }
         }
-        const read = store.dir.readFileAlloc(io, LOOSE, arena, .limited(FILE_BYTES_MAX + 1));
-        const bytes = read catch |err| switch (err) {
-            error.FileNotFound => return .{},
-            error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return error.StateTooLarge,
-            else => return error.StateReadFailed,
-        };
-        if (bytes.len > FILE_BYTES_MAX) return error.StateTooLarge;
-        const state = try parse(arena, bytes);
+        const state = (try seed_state(store.dir, io, arena)) orelse return .{};
         if (store.db != null) {
             // Store the validated schema, not ignored fields from the incoming file.
             // Do not retire the seed until the new authoritative copy commits.
@@ -123,6 +109,108 @@ pub const Store = struct {
         file.replace(io) catch return error.StateWriteFailed;
     }
 };
+
+pub const StartAtError = error{
+    /// The GUI state exists and is damaged or cannot be read.
+    StateUnreadable,
+    /// The GUI writes its state now and no consistent committed value could be read.
+    PreferenceUnavailable,
+    OutOfMemory,
+};
+
+/// One-shot clients read the committed preference, but never create GUI storage, migrate a
+/// seed or create or change a SQLite side file. With no journal data the database is read
+/// through an immutable view; while a journal holds data (the GUI runs), through a read-only
+/// view of the committed WAL. A read that gets no consistent value is
+/// `error.PreferenceUnavailable`, never a silent default.
+pub fn start_at(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+) StartAtError!@import("state_settings.zig").StartAt {
+    const path = @import("persistence.zig").state_root(arena, io, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StateUnreadable,
+    };
+    const dir = Dir.cwd().openDir(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return .launch,
+        else => return error.StateUnreadable,
+    };
+    defer dir.close(io);
+    if (dir.statFile(io, "ymir.db", .{ .follow_symlinks = false })) |_| {
+        const busy = !journals_empty(dir, io);
+        // The URI views refuse a link in any component (macOS /var, /tmp), so they open
+        // through the real path of the folder already open.
+        const real = dir.realPathFileAlloc(io, ".", arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.StateUnreadable,
+        };
+        const db_path = try std.fs.path.join(arena, &.{ real, "ymir.db" });
+        const db_path_z = try arena.dupeSentinel(u8, db_path, 0);
+        const opened = if (busy)
+            state_db.Db.open_committed(arena, db_path_z)
+        else
+            state_db.Db.open_checkpoint(arena, db_path_z);
+        var db = opened catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return if (busy) error.PreferenceUnavailable else error.StateUnreadable,
+        };
+        defer db.close();
+        const state = database_state(db, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return if (busy) error.PreferenceUnavailable else error.StateUnreadable,
+        };
+        if (state) |found| return found.settings.start_at;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return error.StateUnreadable,
+    }
+    const seed = seed_state(dir, io, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StateUnreadable,
+    };
+    return if (seed) |state| state.settings.start_at else .launch;
+}
+
+/// True when no journal of ymir.db holds data, so the immutable view is the database.
+fn journals_empty(dir: Dir, io: Io) bool {
+    for ([_][]const u8{ "ymir.db-wal", "ymir.db-journal" }) |name| {
+        const stat = dir.statFile(
+            io,
+            name,
+            .{ .follow_symlinks = false },
+        ) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return false,
+        };
+        if (stat.size != 0) return false;
+    }
+    return true;
+}
+
+fn database_state(db: state_db.Db, arena: Allocator) Error!?schema.State {
+    // Check length before SQLite materializes the blob in the result row.
+    var row = db.prepare(SELECT_STATE) catch return error.StateReadFailed;
+    defer row.finalize();
+    row.bind_int(1, FILE_BYTES_MAX) catch return error.StateReadFailed;
+    if (row.step() catch return error.StateReadFailed) {
+        if (row.column_int(0) > FILE_BYTES_MAX) return error.StateTooLarge;
+        return try parse(arena, row.column_blob(1));
+    }
+    return null;
+}
+
+fn seed_state(dir: Dir, io: Io, arena: Allocator) Error!?schema.State {
+    const read = dir.readFileAlloc(io, LOOSE, arena, .limited(FILE_BYTES_MAX + 1));
+    const bytes = read catch |err| switch (err) {
+        error.FileNotFound => return null,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return error.StateTooLarge,
+        else => return error.StateReadFailed,
+    };
+    if (bytes.len > FILE_BYTES_MAX) return error.StateTooLarge;
+    return try parse(arena, bytes);
+}
 
 fn parse(arena: Allocator, bytes: []const u8) Error!schema.State {
     return schema.decode(arena, bytes) catch |err| switch (err) {
