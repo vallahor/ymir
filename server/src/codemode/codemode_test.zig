@@ -1959,7 +1959,8 @@ fn prerun_stream(
     args: []const u8,
     layered: bool,
     pause: usize,
-) agent_tools.Result {
+    stored: []const u8,
+) !agent_tools.Result {
     var context: u8 = 0;
     var tool: AgentTool = .{
         .gpa = testing.allocator,
@@ -1977,11 +1978,19 @@ fn prerun_stream(
     } else {
         stream_in_pieces(tools, "p1", args);
     }
-    return tools.run(
+    const result = tools.run(
         r.arena.allocator(),
         .{ .id = "p1", .name = "codemode", .args_json = args },
         &r.stop,
     );
+    const readback = tools.run(r.arena.allocator(), .{
+        .id = "readback",
+        .name = "codemode",
+        .args_json = "{\"code\":\"return tostring(load('k'))\"}",
+    }, &r.stop);
+    try testing.expect(!readback.is_error);
+    try testing.expectEqualStrings(stored, readback.text);
+    return result;
 }
 
 const PRERUN_HEAD = "local a = tools.read{path='first'}\\nstore('k', 1)\\n" ++ WRITE_LINE ++
@@ -1992,7 +2001,7 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     defer refused.deinit();
     const args = "{\"code\":\"" ++ PRERUN_HEAD ++ "DENY'}\"}";
     const pause = std.mem.find(u8, args, "local b ").? + 8;
-    const late = prerun_stream(&refused, args, true, pause);
+    const late = try prerun_stream(&refused, args, true, pause, "nil");
     try testing.expect(late.is_error);
     // Only the early read ran: the store, the write, the later read and the bash were held.
     try testing.expectEqual(@as(usize, 1), refused.fake.calls.items.len);
@@ -2008,7 +2017,7 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     defer none.deinit();
     const none_args = "{\"code\":\"store('k', 1)\\n" ++ WRITE_LINE ++
         "tools.bash{command='DENY'}\"}";
-    const early = prerun_stream(&none, none_args, true, 0);
+    const early = try prerun_stream(&none, none_args, true, 0, "nil");
     try testing.expect(early.is_error);
     try testing.expectEqual(@as(usize, 0), none.fake.calls.items.len);
     try testing.expectEqualStrings(
@@ -2021,10 +2030,10 @@ test "codemode stream on: a policy layer runs reads early and checks the whole s
     const allowed = "{\"code\":\"" ++ PRERUN_HEAD ++ "ok'}\"}";
     var checked: Run = .init();
     defer checked.deinit();
-    const checked_result = prerun_stream(&checked, allowed, true, 0);
+    const checked_result = try prerun_stream(&checked, allowed, true, 0, "1");
     var plain: Run = .init();
     defer plain.deinit();
-    const plain_result = prerun_stream(&plain, allowed, false, 0);
+    const plain_result = try prerun_stream(&plain, allowed, false, 0, "1");
     try testing.expectEqual(@as(usize, 4), plain.fake.calls.items.len);
     try testing.expectEqual(plain.fake.calls.items.len, checked.fake.calls.items.len);
     for (plain.fake.calls.items, checked.fake.calls.items) |want_call, got_call| {
