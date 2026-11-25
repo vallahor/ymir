@@ -1756,9 +1756,11 @@ const Matcher = struct {
     program: pike.Program = undefined,
     machine: pike.Machine = undefined,
     unicode: bool = true,
+    disabled: bool = false,
 
     /// The 0-based byte column of the first match in `line`, or null.
     fn find(matcher: *Matcher, arena: std.mem.Allocator, line: []const u8) ?usize {
+        if (matcher.disabled) return null;
         if (matcher.literal) |needle| {
             if (!matcher.ignore_case) return std.mem.find(u8, line, needle);
             return std.ascii.findIgnoreCase(line, needle);
@@ -2440,6 +2442,69 @@ fn compile_failure_text(
     );
 }
 
+fn search_details(arena: std.mem.Allocator, used: Searcher.Backend, wanted: Searcher.Backend) error{OutOfMemory}![]const u8 {
+    const names = std.enums.EnumArray(Searcher.Backend, []const u8).init(.{
+        .fff = "fff",
+        .rg = "rg",
+        .builtin = Searcher.ENV_WALK,
+    });
+    if (used == wanted) return json(arena, .{ .search = names.get(used) });
+    return json(arena, .{ .search = names.get(used), .wanted = names.get(wanted) });
+}
+
+const LineHits = std.AutoHashMapUnmanaged(u32, []const u8);
+const PathHits = std.StringHashMapUnmanaged(LineHits);
+const GrepRoute = union(enum) { walk, fff: Searcher.Found, rg: PathHits, failure: []const u8 };
+
+fn grep_route(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    search: Search,
+    full: []const u8,
+    request: Searcher.GrepRequest,
+) Searcher.Error!GrepRoute {
+    const searcher = search.searcher orelse return .walk;
+    if (context.library_root != null) return .walk;
+    const order = searcher.order.load(.acquire);
+    if (request.one and order == .fff) return .walk;
+    const output = for (order.backends()) |backend| switch (backend) {
+        .builtin => return .walk,
+        .rg => if (try searcher.rg_lines(arena, full, request, search.stop)) |value| break value,
+        .fff => if (!request.one and request.glob.len == 0 and request.context == 0) {
+            const query: Searcher.Query = .{ .grep = .{
+                .pattern = request.pattern,
+                .literal = request.literal,
+                .ignore_case = request.ignore_case,
+            } };
+            if (try searcher.by_fff(arena, full, query, WALK_FILES_MAX, search.stop)) |found| {
+                if (!found.truncated and
+                    try fff_covers(arena, context.io, searcher, context.root, full, search.stop))
+                    return .{ .fff = found };
+            }
+        },
+    } else return .walk;
+    const bytes = switch (output) {
+        .failure => |message| return .{ .failure = message },
+        .bytes => |data| data,
+    };
+    var paths: PathHits = .empty;
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const path, const row = std.mem.cutScalar(u8, line, 0) orelse continue;
+        const name = if (std.mem.startsWith(u8, path, "./")) path[2..] else path;
+        if (request.one) {
+            if (!std.mem.eql(u8, path, full)) continue;
+        } else if (!safe_search_path(name)) continue;
+        const number, const value = std.mem.cutScalar(u8, row, ':') orelse continue;
+        const n = std.fmt.parseUnsigned(u32, number, 10) catch continue;
+        if (n == 0) continue;
+        const file = try paths.getOrPut(arena, name);
+        if (!file.found_existing) file.value_ptr.* = .empty;
+        try file.value_ptr.put(arena, n - 1, value);
+    }
+    return .{ .rg = paths };
+}
+
 pub fn grep(
     arena: std.mem.Allocator,
     context: *const Context,
@@ -2496,9 +2561,47 @@ pub fn grep(
         .kind => |kind| kind,
         .failed => |failed| return failed,
     };
+    if (kind != .directory) {
+        if (open_read(arena, context, full)) |file| {
+            defer file.close(context.io);
+            var probe: [64 << 10]u8 = undefined;
+            const bytes = file.readPositionalAll(context.io, &probe, 0) catch 0;
+            if (std.mem.findScalar(u8, probe[0..bytes], 0) != null)
+                return .{ .text = "Binary file (NUL bytes): not searched" };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {}, // The selected backend reports the read error.
+        }
+    }
     // The pattern is checked after the path, as the search reads it there.
     const literal = args.boolean("literal");
-    const refusal = grep_syntax.check(pattern, literal, matcher.ignore_case);
+    const route = grep_route(arena, context, search, full, .{
+        .one = kind != .directory,
+        .pattern = pattern,
+        .glob = glob orelse "",
+        .literal = literal,
+        .ignore_case = matcher.ignore_case,
+        .context = @intCast(context_given),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled, error.Timeout => |stop| return stopped(arena, "grep", stop),
+    };
+    const used: Searcher.Backend = switch (route) {
+        .rg, .failure => .rg,
+        .fff => .fff,
+        .walk => .builtin,
+    };
+    const first = if (search.searcher) |searcher| searcher.order.load(.acquire) else .builtin;
+    const capable = first != .fff or (kind == .directory and (glob == null or glob.?.len == 0) and
+        context_lines == 0 and !matcher.ignore_case and Searcher.fff_word(pattern, literal));
+    const wanted = if (capable) first.backends()[0] else used;
+    const backend_details = try search_details(arena, used, wanted);
+    if (route == .failure) return .{
+        .text = route.failure,
+        .failed = true,
+        .details_json = backend_details,
+    };
+    const refusal = if (route == .rg) null else grep_syntax.check(pattern, literal, matcher.ignore_case);
     if (refusal) |refused| if (!refused.kind.after_parse()) {
         return fail(arena, "{s}", .{try refusal_text(arena, pattern, refused)});
     };
@@ -2514,9 +2617,12 @@ pub fn grep(
         var diagnostic: pike.Diagnostic = .{};
         if (pike.create_diagnosed(arena, source, flags, &diagnostic)) |program| {
             matcher.program = program;
+            matcher.machine = try pike.Machine.init(arena, &matcher.program, REGEX_BYTES_MAX);
         } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.BadRegex, error.ProgramTooBig => return fail(
+            error.BadRegex, error.ProgramTooBig => if (route == .rg) {
+                matcher.disabled = true;
+            } else return fail(
                 arena,
                 "{s}",
                 .{try compile_failure_text(arena, pattern, diagnostic.reason, refusal)},
@@ -2526,9 +2632,17 @@ pub fn grep(
             return fail(arena, "{s}", .{try refusal_text(arena, pattern, refused)});
         }
         matcher.unicode = flags.unicode;
-        matcher.machine = try pike.Machine.init(arena, &matcher.program, REGEX_BYTES_MAX);
     }
-    if (kind == .directory) {
+    if (route == .rg or route == .fff) {
+        var selected: std.ArrayList([]const u8) = .empty;
+        if (route == .rg) {
+            var keys = route.rg.keyIterator();
+            while (keys.next()) |key| try selected.append(arena, key.*);
+        } else try selected.appendSlice(arena, route.fff.paths);
+        std.mem.sort([]const u8, selected.items, {}, path_less);
+        files = selected.items;
+        if (kind == .directory) prefix = try walk_prefix(arena, context, full);
+    } else if (kind == .directory) {
         const query: Searcher.Query = .{ .grep = .{
             .pattern = pattern,
             .literal = args.boolean("literal"),
@@ -2579,9 +2693,9 @@ pub fn grep(
     };
     for (files) |file| {
         search.stop.check() catch |err| return stopped(arena, "grep", err);
-        if (glob) |g| {
+        if (route != .rg and kind == .directory) if (glob) |g| {
             if (!glob_keeps(g, file)) continue;
-        }
+        };
         const file_full = if (kind == .directory)
             try std.fs.path.join(arena, &.{ full, file })
         else
@@ -2603,16 +2717,22 @@ pub fn grep(
             },
         };
         if (bytes.len > GREP_FILE_BYTES_MAX) continue;
-        if (std.mem.findScalar(u8, bytes[0..@min(bytes.len, BINARY_PROBE)], 0) != null) continue;
+        if (has_nul(bytes)) {
+            if (kind != .directory) return .{ .text = "Binary file (NUL bytes): not searched" };
+            if (route != .rg) continue;
+        }
         var lines: std.ArrayList([]const u8) = .empty;
         var matches: std.ArrayList(Match) = .empty;
+        const hits = if (route == .rg) route.rg.get(file) else null;
         var rest: []const u8 = bytes;
         while (rest.len > 0 and lines.items.len < LINES_MAX) {
             const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-            const line = rest[0..end];
+            const matched = if (hits) |rows| rows.get(@intCast(lines.items.len)) else null;
+            const line = matched orelse rest[0..end];
             rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
             // The machine keeps the lists it grows: they take the call's arena, not the file's.
-            if (matcher.find(arena, line)) |column| {
+            const located = if (hits == null or matched != null) matcher.find(arena, line) else null;
+            if (located orelse if (matched != null) @as(?usize, 0) else null) |column| {
                 try matches.append(scratch, .{ .index = @intCast(
                     lines.items.len,
                 ), .column = @intCast(@min(column, std.math.maxInt(u32))) });
@@ -2625,7 +2745,7 @@ pub fn grep(
         const shown_path = if (kind == .directory)
             try std.mem.concat(arena, u8, &.{ prefix, file })
         else
-            file;
+            try display_read(arena, context, full);
         if (form == .definition) {
             if (try read_defs.refs_skip(scratch, context, finder, file_full) != null)
                 try run.unparsed.append(arena, shown_path);
@@ -2660,7 +2780,7 @@ pub fn grep(
         const details = if (structured_asked)
             try json(arena, .{ .items = [_]GrepItem{}, .truncated = truncated })
         else
-            "";
+            backend_details;
         return .{ .text = text, .details_json = details };
     }
     var out: Io.Writer.Allocating = .init(arena);
@@ -2701,7 +2821,7 @@ pub fn grep(
         "{s}note: the search stopped at {d} files\n",
         .{ text, WALK_FILES_MAX },
     );
-    var details: []const u8 = "";
+    var details = backend_details;
     if (structured) {
         const shown_all = switch (form) {
             .model => run.rows.items.len >= run.total,
@@ -4082,6 +4202,51 @@ test "harness edit: the edit tool takes near at the top and in each edits item" 
         "when it overlaps no earlier item."));
 }
 
+test "harness files: rg supplies the matched lines and its errors" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data =
+        \\#!/bin/sh
+        \\printf '%s\n' "$@" > arguments
+        \\for arg do case "$arg" in
+        \\    '[') printf 'regex parse error:\n    (?:[)\n       ^\nerror: unclosed character class\n' >&2; exit 2;;
+        \\    '000') exit 1;;
+        \\esac; done
+        \\printf './a.txt\0002:backend row\n'
+        \\
+        ,
+    });
+    try fixture.put("a.txt", "not matched\nsource row\n");
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = fixture.context.root, .environment_order = "rg" });
+    searcher.set_order(.builtin);
+    const search: Search = .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) };
+    const hit = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"a.b","literal":true,"ignoreCase":true,"glob":"*.txt","expand":"none"}
+    ), false, search);
+    try testing.expectEqualStrings("a.txt:2:backend row\n", hit.text);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", hit.details_json);
+    try testing.expectEqualStrings("--no-config\n--line-number\n--with-filename\n--no-heading\n" ++
+        "--color\nnever\n--null\n-i\n-F\n-g\n*.txt\n-g\n!.git\n-e\na.b\n.\n", try disk(&fixture, "arguments"));
+    const missed = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"000"}
+    ), false, search);
+    try testing.expectEqualStrings("No matches", missed.text);
+    const invalid = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"["}
+    ), false, search);
+    try testing.expect(invalid.failed);
+    try testing.expectEqualStrings("search failed (exit 2): regex parse error:\n" ++
+        "    (?:[)\n       ^\nerror: unclosed character class", invalid.text);
+}
+
 test "harness files: grep and find give the walk's answer from fff and from rg" {
     var fixture: Fixture = undefined;
     try fixture.init();
@@ -4091,6 +4256,8 @@ test "harness files: grep and find give the walk's answer from fff and from rg" 
     try fixture.put("src/deep/d.zig", "pub fn main() void {}\n");
     try fixture.put("src/.dot", "main\n");
     try fixture.put(".hidden/c.zig", "fn main() void {}\n");
+    // Both routes skip this folder when it is explicitly ignored.
+    try fixture.put(".ignore", "node_modules/\n");
     try fixture.put("node_modules/m.zig", "fn main() void {}\n");
     try fixture.put("README.md", "no main here\n");
     const calls = [_]ParityCall{
