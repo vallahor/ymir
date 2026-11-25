@@ -16,7 +16,8 @@ const MemoryTree = struct {
     files: []const File,
     reads: u32 = 0,
     attempts: u32 = 0,
-    ignore_probes: u32 = 0,
+    dot_probes: u32 = 0,
+    rg_probes: u32 = 0,
     // An edit that lands right after the next read of its file: the read keeps the old text.
     edit: ?*File = null,
     edit_data: []const u8 = "",
@@ -82,9 +83,8 @@ const MemoryTree = struct {
         memory.attempts += 1;
         const name = std.fs.path.basename(path);
         const Ignore = @import("../search/ignore.zig");
-        for (std.enums.values(Ignore.Kind)) |kind_value| {
-            if (std.mem.eql(u8, name, Ignore.FILE_NAMES.get(kind_value))) memory.ignore_probes += 1;
-        }
+        if (std.mem.eql(u8, name, Ignore.FILE_NAMES.get(.dot))) memory.dot_probes += 1;
+        if (std.mem.eql(u8, name, Ignore.FILE_NAMES.get(.rg))) memory.rg_probes += 1;
         for (memory.files) |f| {
             if (!std.mem.eql(u8, f.path, path)) continue;
             // A probe for a missing file (an ignore file) reads no source.
@@ -1045,7 +1045,8 @@ test "scout watch: do not capture omitted worker output" {
     var stop: std.atomic.Value(bool) = .init(false);
     const notices = try fixture.scout.refresh(arena, .none, &stop);
     try testing.expectEqual(1, notices.len);
-    const direct = try fixture.scout.call(arena, "{\"path\":\"src\",\"mode\":\"tree\",\"watch\":true}", false);
+    const watched = "{\"path\":\"src\",\"mode\":\"tree\",\"watch\":true}";
+    const direct = try fixture.scout.call(arena, watched, false);
     try testing.expect(!direct.failed);
     try testing.expect(std.mem.find(u8, direct.text, "000-delivered.md") != null);
     try testing.expectEqualStrings(try arena.print(
@@ -1520,7 +1521,9 @@ test "scout inventory: external page omits hidden bytes and checks the root" {
         "no file contents or LSP]\n[end of selected rows; narrow path/focus or " ++
         "read{path=...,outline=true} for precise detail]\n", packet.object.get("text").?.string);
     try testing.expectEqual(0, fixture.memory.reads);
-    try testing.expectEqual(fixture.memory.ignore_probes, fixture.memory.attempts);
+    try testing.expectEqual(1, fixture.memory.dot_probes);
+    try testing.expectEqual(1, fixture.memory.rg_probes);
+    try testing.expectEqual(2, fixture.memory.attempts);
 }
 
 const Denied = struct { path: []const u8 };
@@ -1550,7 +1553,9 @@ test "scout tool: read scope stop hides denied paths and does not offer a rerun"
         result.text,
     );
     try testing.expectEqual(0, fixture.memory.reads);
-    try testing.expectEqual(fixture.memory.ignore_probes, fixture.memory.attempts);
+    try testing.expectEqual(2, fixture.memory.dot_probes);
+    try testing.expectEqual(2, fixture.memory.rg_probes);
+    try testing.expectEqual(4, fixture.memory.attempts);
 }
 
 test "scout tool: a denied ignore file is not read and stops the scan as partial" {
