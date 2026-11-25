@@ -9441,7 +9441,7 @@ test "runner process: read-only mode refuses direct and computed bash at dispatc
     );
     try testing.expectEqualStrings(direct.output, child.output);
     try testing.expectEqualStrings("", direct.details);
-    try testing.expectEqualStrings("", child.details);
+    try testing.expectEqualStrings("{}", child.details);
     for ([_]PolicyScriptRun{ direct, nested }) |result| {
         try testing.expectEqual(@as(usize, 1), result.audit.len);
         try testing.expect(std.mem.endsWith(u8, result.audit[0], "|bash|deny|mode"));
@@ -9498,7 +9498,7 @@ test "inline_code_dispatch: each refusal category is an error with the gate's te
         const child = nested.nested_ends[0];
         try testing.expect(child.is_error);
         try testing.expectEqualStrings(direct.output, child.output);
-        try testing.expectEqualStrings("", child.details);
+        try testing.expectEqualStrings("{}", child.details);
     }
     // Ordinary output passes through: the tool end holds it.
     const ordinary = try run_policy_call(arena, base, "{}", .{
