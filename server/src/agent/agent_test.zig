@@ -2162,6 +2162,41 @@ test "agent core: after the retries the turn fails with the provider's error" {
     try testing.expectEqual(@as(usize, 5), h.server.bodies.items.len);
 }
 
+test "agent core: a model that refuses prompt_cache_key gets the next request without it" {
+    const descriptors = @import("../providers/descriptor.zig");
+    const answer: fake.Reply = .{ .recorded = "data: {\"type\":\"response.output_text.delta\"," ++
+        "\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"Hello\"}\n\n" ++
+        PROOF_RESPONSE_END };
+    const refused: fake.Reply = .{ .status = .{
+        .code = 400,
+        .body = "{\"error\":{\"message\":\"Unknown parameter: 'prompt_cache_key'.\"}}",
+    } };
+    const replies = [_]fake.Reply{ refused, answer, answer };
+    var h: Harness = undefined;
+    try h.start(&replies, false);
+    defer h.close();
+    h.descriptor = descriptors.test_chatgpt_direct;
+    h.descriptor.base_url = h.server.url(&h.url_buffer);
+    h.descriptor.auth = .bearer;
+    h.descriptor.flags.keepwarm = false;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "First." });
+    try pull(&h.native, &out, null);
+    try agent.prompt(.{ .text = "Next." });
+    try pull(&h.native, &out, null);
+    try h.finish();
+    // The refusal and its resend, then one request for the next prompt.
+    const bodies = h.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    try testing.expect(std.mem.find(u8, bodies[0], "\"prompt_cache_key\":\"s_test\"") != null);
+    for (bodies[1..]) |body| {
+        try testing.expect(std.mem.find(u8, body, "prompt_cache_key") == null);
+    }
+    for (h.server.routes.items) |route| try testing.expectEqualStrings("s_test", route.session);
+}
+
 /// How a keepwarm test's tool spends its round.
 const PingRound = enum {
     /// Moves the clock to the ping's time and waits until the round counted a ping.
