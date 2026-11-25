@@ -207,6 +207,9 @@ fn same(a: life.Ident, b: life.Ident) bool {
 
 fn end(io: Io, r: Record, witness: ?life.Ident) bool {
     var buf: [MEMBERS_MAX]life.Ident = undefined;
+    var verified: [MEMBERS_MAX]life.Ident = undefined;
+    verified[0] = witness orelse r.leader;
+    var verified_n: usize = 1;
     const start = Io.Timestamp.now(io, .awake);
     var kills: u8 = 0;
     for (0..105) |i| {
@@ -217,16 +220,21 @@ fn end(io: Io, r: Record, witness: ?life.Ident) bool {
             std.posix.errno(-1) != .SRCH) return false;
         const n = members(io, r, false, &buf) orelse return false;
         if (n == 0) return true;
-        const anchor = leader orelse witness orelse return false;
-        for (buf[0..n]) |id| {
-            if (same(id, anchor)) break;
+        // A verified member that spans this census pins the group number for the new set.
+        const anchor = found: for (buf[0..n]) |id| {
+            if (same(id, r.leader)) break :found id;
+            for (verified[0..verified_n]) |old| {
+                if (same(id, old)) break :found id;
+            }
         } else return false;
+        if (!life.alive(io, anchor) or !(belongs(r, anchor.pid) orelse false)) return false;
+        @memcpy(verified[0..n], buf[0..n]);
+        verified_n = n;
         const escalate = start.untilNow(io, .awake).toMilliseconds() >= 2000;
         if (kills == 3) return false;
         if (i == 0 or escalate) {
             if (escalate) kills += 1;
             for (buf[0..n]) |id| {
-                if (!life.alive(io, anchor) or !(belongs(r, anchor.pid) orelse false)) return false;
                 if (!life.alive(io, id) or !(belongs(r, id.pid) orelse false)) continue;
                 _ = std.c.kill(id.pid, if (escalate) .KILL else .TERM);
             }

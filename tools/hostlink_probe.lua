@@ -505,6 +505,13 @@ end
 -- A real worker returns from the first foreground bash with a live service. Only then
 -- can the second call publish its PID. Keep the worker in its provider turn at the stop.
 local function group_end(home, project, stop_host, crash)
+  local sibling = crash and [==[
+      (trap '' TERM; echo ready > sibling.ready
+       for ((i=0; i<600; i++)); do test -f group.release && exit; sleep .1; done
+      ) </dev/null >/dev/null 2>&1 & echo $! > sibling.pid
+      for ((i=0; i<100; i++)); do test -e sibling.ready && break; sleep .05; done
+      test -e sibling.ready
+  ]==] or ""
   local script = [==[
     tools.bash{command=[[
       (trap 'echo term > group.term; exit 0' TERM
@@ -513,6 +520,7 @@ local function group_end(home, project, stop_host, crash)
          if test -e group.release; then echo done > group.released; exit; fi; sleep .1
        done
       ) </dev/null >/dev/null 2>&1 & echo $! > group.pid
+    ]==] .. sibling .. [==[
     ]]}
     tools.bash{command=[[
       for ((i=0; i<100; i++)); do test -e group.listening && break; sleep .05; done
@@ -538,16 +546,18 @@ local function group_end(home, project, stop_host, crash)
       if not pid then time.sleep(0.05) end
     until pid or time.now() >= deadline
     assert(pid and tonumber(pid) > 1, "no live service after foreground return")
-    local function running()
-      local ps = proc.run(append(clean(home), "/bin/ps", "-o", "stat=", "-p", pid),
+    local function running(target)
+      local ps = proc.run(append(clean(home), "/bin/ps", "-o", "stat=", "-p", target or pid),
         { cwd = project, timeout = 2 })
       if ps.ok then return not (ps.stdout or ""):match("^%s*Z") end
       assert(ps.exit == 1, "could not inspect service: " .. tostring(ps.stderr))
       return false
     end
     assert(running() and not fs.exists(receipt), "service ended before the stop")
-    local saved, ping, reply, other
+    local saved, ping, reply, other, younger
     if crash then
+      younger = assert(fs.read(path.join(project, "sibling.pid"))):match("^(%d+)\n$")
+      assert(younger and younger ~= pid and running(younger), "second service did not start")
       ping, reply = path.join(project, "other.ping"), path.join(project, "other.reply")
       guard(home, ping, reply)
       other = owned_spawn(append(clean(home), "/bin/sh", "-c",
@@ -607,6 +617,9 @@ local function group_end(home, project, stop_host, crash)
     assert(not running(), "service survived " .. (stop_host and "host stop" or "worker cancel"))
     assert(fs.read(receipt) == "term\n", "service did not receive TERM")
     if saved then
+      while running(younger) and time.now() < deadline do time.sleep(0.05) end
+      assert(not running(younger), "TERM-resistant sibling survived restart")
+      while fs.exists(saved) and time.now() < deadline do time.sleep(0.05) end
       assert(not fs.exists(saved), "record left after confirmed exit")
       assert(fs.write(ping, "ping\n"))
       assert(other:wait(5000) == 0 and fs.read(reply) == "pong\n", "unrelated service was lost")
