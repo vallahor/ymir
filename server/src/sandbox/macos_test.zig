@@ -172,6 +172,30 @@ test "sandbox macos: a socket directory can appear after child start" {
     try testing.expect(output.end.success());
 }
 
+test "sandbox macos: a missing temp target does not grant its parent" {
+    var f: Fixture = undefined;
+    if (!try f.init()) return error.SkipZigTest;
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const io = testing.io;
+    try f.tmp.dir.createDirPath(io, "temp/T");
+    try f.tmp.dir.symLink(io, "../out/missing", "temp/link", .{});
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{},
+        .temp = try std.fs.path.join(arena, &.{ f.base, "temp/link" }),
+    });
+    const sibling = try std.fs.path.join(arena, &.{ f.base, "out/sibling" });
+    try testing.expect(!profile.writable(sibling));
+    var allowed = try f.bash(&profile, "touch ../temp/T/inside");
+    defer allowed.deinit(testing.allocator);
+    try testing.expect(allowed.end.success());
+    try testing.expect(f.exists("temp/T/inside"));
+    var denied = try f.bash(&profile, "touch ../out/sibling");
+    defer denied.deinit(testing.allocator);
+    try testing.expect(refused(&denied));
+    try testing.expect(!f.exists("out/sibling"));
+}
+
 test "sandbox macos: writes stay in the root" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;

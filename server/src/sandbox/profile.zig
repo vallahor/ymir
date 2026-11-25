@@ -47,6 +47,7 @@ env_allow: ?[]const []const u8 = null,
 const SocketSource = struct { io: std.Io, names: []const []const u8 };
 
 pub const ResolveError = error{ OutOfMemory, PathUnresolved };
+pub const PathError = ResolveError || error{NotAbsolute};
 
 /// Freeze the socket targets for one launch. The key and backend use the same snapshot.
 pub fn for_launch(profile: Profile, arena: std.mem.Allocator) ResolveError!Profile {
@@ -55,7 +56,7 @@ pub fn for_launch(profile: Profile, arena: std.mem.Allocator) ResolveError!Profi
     snapshot.source = null;
     const sockets = try arena.alloc([]const u8, source.names.len);
     for (source.names, sockets) |name, *target| {
-        target.* = real_path_lenient(arena, source.io, name) catch |err| switch (err) {
+        target.* = resolve_following_path(arena, source.io, name) catch |err| switch (err) {
             error.NotAbsolute => return error.PathUnresolved,
             else => |rest| return rest,
         };
@@ -267,7 +268,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     var named: std.ArrayList([]const u8) = .empty;
     var rules: std.ArrayList(Rule) = .empty;
     for (inputs.write) |root| {
-        const real = real_path_lenient(arena, io, root) catch |err| switch (err) {
+        const real = resolve_grant_path(arena, io, root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.PathUnresolved => return error.PathUnresolved,
             error.NotAbsolute => continue,
@@ -277,7 +278,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         try git_rules(arena, io, real, &rules);
     }
     if (inputs.temp.len > 0) {
-        if (real_path_lenient(arena, io, inputs.temp)) |temp| {
+        if (resolve_grant_path(arena, io, inputs.temp)) |temp| {
             try append_unique(arena, &write, temp);
             // macOS: the per-user folder above T/ holds C/ (clang and swift caches).
             if (builtin.os.tag == .macos) {
@@ -291,11 +292,11 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     }
     if (builtin.os.tag != .windows) {
         if (exists(io, "/tmp"))
-            try append_unique(arena, &write, try real_path_lenient_abs(arena, io, "/tmp"));
+            try append_unique(arena, &write, try grant_absolute(arena, io, "/tmp"));
     }
     var home: []const u8 = "";
     if (inputs.home.len > 0) {
-        home = real_path_lenient(arena, io, inputs.home) catch |err| switch (err) {
+        home = resolve_grant_path(arena, io, inputs.home) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.PathUnresolved => return error.PathUnresolved,
             error.NotAbsolute => "",
@@ -304,15 +305,16 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             for (CACHE_TREES) |tree| {
                 const path = try std.fs.path.join(arena, &.{ home, tree });
                 if (exists(io, path))
-                    try append_unique(arena, &write, try real_path_lenient_abs(arena, io, path));
+                    try append_unique(arena, &write, try grant_absolute(arena, io, path));
             }
         }
     }
     for (inputs.rules) |rule| {
-        try rules.append(
-            arena,
-            .{ .path = try real_path_lenient_abs(arena, io, rule.path), .write = rule.write },
-        );
+        const path = if (rule.write)
+            try grant_absolute(arena, io, rule.path)
+        else
+            try resolve_following_path_abs(arena, io, rule.path);
+        try rules.append(arena, .{ .path = path, .write = rule.write });
     }
 
     if (inputs.read_only_files.len > LIST_MAX) return error.TooManyEntries;
@@ -333,7 +335,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
 
     var hide: std.ArrayList(Hide) = .empty;
     for (inputs.hide) |item| {
-        const real = try real_path_lenient_abs(arena, io, item.path);
+        const real = try resolve_following_path_abs(arena, io, item.path);
         if (is_own(inputs.own, real)) continue;
         try hide.append(arena, .{ .path = real, .tree = item.tree });
     }
@@ -343,7 +345,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         const tree = glob_tree(item.pattern, folder) orelse continue;
         try deny.append(
             arena,
-            .{ .path = try real_path_lenient_abs(
+            .{ .path = try resolve_following_path_abs(
                 arena,
                 io,
                 tree,
@@ -351,7 +353,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
         );
     }
     var own: std.ArrayList([]const u8) = .empty;
-    for (inputs.own) |tree| try own.append(arena, try real_path_lenient_abs(arena, io, tree));
+    for (inputs.own) |tree| try own.append(arena, try grant_absolute(arena, io, tree));
     if (inputs.sockets_deny.len > LIST_MAX) return error.TooManyEntries;
     const names = try arena.alloc([]const u8, inputs.sockets_deny.len);
     for (inputs.sockets_deny, names) |name, *copy| copy.* = try arena.dupe(u8, name);
@@ -484,7 +486,7 @@ fn guarded_folders(
             if (depth >= DEPTH_MAX or at.len <= 1) break;
             if (is_link(io, at)) {
                 const parent = std.fs.path.dirname(at) orelse break;
-                const real_parent = try real_path_lenient_abs(arena, io, parent);
+                const real_parent = try resolve_following_path_abs(arena, io, parent);
                 const link = try std.fs.path.join(
                     arena,
                     &.{ real_parent, std.fs.path.basename(at) },
@@ -618,14 +620,37 @@ fn is_link(io: std.Io, path: []const u8) bool {
     return stat.kind == .sym_link;
 }
 
-/// The real path of `path`, also when its last parts do not exist yet: the longest existing
-/// prefix is resolved and the rest is joined to it, so a rule on a missing tree still holds
-/// when the tree appears.
-pub fn real_path_lenient(
+/// Grants use only a verified existing prefix. Do not follow a link to a future target.
+pub fn resolve_grant_path(
     arena: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
-) error{ OutOfMemory, NotAbsolute, PathUnresolved }![]const u8 {
+) PathError![]const u8 {
+    if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
+    var head = path;
+    for (0..DEPTH_MAX) |_| {
+        if (paths.real_path(arena, io, head)) |real| {
+            const rest = std.mem.trimStart(u8, path[head.len..], "/\\");
+            if (rest.len == 0) return real;
+            return std.fs.path.join(arena, &.{ real, rest });
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FileNotFound, error.NotDir => {},
+            else => return error.PathUnresolved,
+        }
+        head = std.fs.path.dirname(head) orelse return error.PathUnresolved;
+    }
+    return error.PathUnresolved;
+}
+
+/// The real path of `path`, also when its last parts do not exist yet: the longest existing
+/// prefix is resolved and the rest is joined to it, so a rule on a missing tree still holds
+/// when the tree appears.
+pub fn resolve_following_path(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) PathError![]const u8 {
     if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
     var head = path;
     var rest: []const u8 = "";
@@ -656,12 +681,19 @@ pub fn real_path_lenient(
     return error.PathUnresolved;
 }
 
-fn real_path_lenient_abs(
+fn grant_absolute(arena: std.mem.Allocator, io: std.Io, path: []const u8) BuildError![]const u8 {
+    return resolve_grant_path(arena, io, path) catch |err| switch (err) {
+        error.NotAbsolute => return error.PathUnresolved,
+        error.OutOfMemory, error.PathUnresolved => |rest| return rest,
+    };
+}
+
+fn resolve_following_path_abs(
     arena: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
 ) BuildError![]const u8 {
-    return real_path_lenient(arena, io, path) catch |err| switch (err) {
+    return resolve_following_path(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A relative path stays as given: it matches nothing, and the code check holds.
         error.PathUnresolved => return error.PathUnresolved,
@@ -681,10 +713,10 @@ test "sandbox resolver refuses a link cycle and a path beyond its depth limit" {
     const base = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const link = try std.fs.path.join(arena, &.{ base, "link" });
     try tmp.dir.symLink(testing.io, "link", "link", .{});
-    try testing.expectError(error.PathUnresolved, real_path_lenient(arena, testing.io, link));
+    try testing.expectError(error.PathUnresolved, resolve_following_path(arena, testing.io, link));
     var path: []const u8 = base;
     for (0..DEPTH_MAX) |_| path = try std.fs.path.join(arena, &.{ path, "missing" });
-    try testing.expectError(error.PathUnresolved, real_path_lenient(arena, testing.io, path));
+    try testing.expectError(error.PathUnresolved, resolve_following_path(arena, testing.io, path));
 }
 
 test "sandbox profile: a deny glob becomes a tree only when the tree is the rule" {
