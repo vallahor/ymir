@@ -458,8 +458,10 @@ fn native_data(
                 .activity, .brief => {},
             };
             // The fields as worker_look reads them: a string action and id, a number minutes.
-            if (action != .string) return not_json;
-            if (input.object.get("id")) |id| if (id != .string) return not_json;
+            if (action != .string and action != .null) return not_json;
+            if (input.object.get("id")) |id| {
+                if (id != .string and id != .null) return not_json;
+            }
             if (input.object.get("minutes")) |minutes| switch (minutes) {
                 .integer, .float => {},
                 else => return not_json,
@@ -2334,14 +2336,17 @@ fn worker_look(
         else => return bad_json,
     };
     if (input != .object) return bad_json;
-    const id = input.object.get("id") orelse std.json.Value{ .string = "" };
-    if (id != .string) return bad_json;
+    const id = switch (input.object.get("id") orelse .null) {
+        .string => |value| value,
+        .null => "",
+        else => return bad_json,
+    };
     const minutes: f64 = if (input.object.get("minutes")) |field| switch (field) {
         .integer => |number| @floatFromInt(number),
         .float => |number| number,
         else => return bad_json,
     } else 0;
-    const args: LookArgs = .{ .id = id.string, .minutes = minutes };
+    const args: LookArgs = .{ .id = id, .minutes = minutes };
     if (helper == .brief_of and args.id.len == 0) return .{
         .text = "brief_of: which worker (id)?",
         .failed = true,
@@ -4205,6 +4210,22 @@ test "runner coordination: tools.worker_look and proc_stack give the reference t
     });
     var stop: std.atomic.Value(bool) = .init(false);
     const options: codemode.Options = .{ .stop = &stop };
+    const null_fields = [_]struct { json: []const u8, expected: []const u8 }{
+        .{
+            .json = "{\"action\":\"brief\",\"id\":null}",
+            .expected = "brief_of: which worker (id)?",
+        },
+        .{
+            .json = "{\"action\":null}",
+            .expected = "worker_look: action \"\" is activity or brief",
+        },
+    };
+    for (null_fields) |case| {
+        const call = try tools_catalog.start("worker_look", case.json, false, &stop);
+        const result = try tools_catalog.wait(call, arena);
+        try testing.expect(result.failed);
+        try testing.expectEqualStrings(case.expected, result.text);
+    }
     const not_started = "stacks: pid 1 is not a running process this agent started";
     const cases = [_]struct { source: []const u8, text: []const u8 }{
         .{
