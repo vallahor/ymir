@@ -714,6 +714,7 @@ pub fn run(
         .home = folders.home,
         .temp = tmp,
         .env = shell_env,
+        .runner_env = init.environ_map,
         .policy = &gate.policy,
         .stack = &loaded.stack,
         .spill_dir = try spill_module.session_folder(
@@ -3139,6 +3140,8 @@ const SessionTools = struct {
         home: []const u8,
         temp: []const u8,
         env: []const []const u8,
+        /// From the runner, even if its bounded child environment omitted the key.
+        runner_env: ?*const std.process.Environ.Map = null,
         policy: *const policy_layers.Policy,
         stack: *const settings_layers.Stack,
         spill_dir: []const u8,
@@ -3212,9 +3215,16 @@ const SessionTools = struct {
             try paths.tool_path(arena, base, inputs.policy.roots.home, global_file);
         session_tools.protected_roots = roots_paths ++ [2][]const u8{ roots_folder, fallback };
         const protected = &session_tools.protected_roots;
+        const socket = if (inputs.runner_env) |env| env.get("SSH_AUTH_SOCK") orelse "" else "";
+        const sockets: []const []const u8 = if (socket.len == 0) &.{} else &.{
+            if (std.fs.path.isAbsolute(socket)) socket else try std.fs.path.join(arena, &.{
+                try std.process.currentPathAlloc(io, arena), socket,
+            }),
+        };
         const profile = try Profile.build(arena, io, .{
             .write = &.{inputs.root},
             .read_only_files = protected,
+            .sockets_deny = sockets,
             .home = inputs.home,
             .temp = inputs.temp,
             .deny = try deny_of(arena, inputs.policy),
@@ -8465,6 +8475,7 @@ const PolicyCall = struct {
     args_json: []const u8 = "",
     mode: ?policy_layers.Mode = null,
     sandbox_guard: ?guard_module.Guard = null,
+    runner_env: ?*const std.process.Environ.Map = null,
     sandbox_net: ?[]const u8 = null,
     roots_file: []const u8 = "",
     /// Dispatch a complete call with the stop flag already set, without a model thread.
@@ -8533,7 +8544,8 @@ fn run_policy_call(
         .root = root,
         .home = home,
         .temp = base,
-        .env = &.{"PATH=/usr/bin:/bin"},
+        .env = if (call.runner_env) |env| try env_of(arena, env) else &.{"PATH=/usr/bin:/bin"},
+        .runner_env = call.runner_env,
         .policy = &gate.policy,
         .stack = &stack,
         .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
@@ -8861,6 +8873,61 @@ test "runner process: bash inherits Seatbelt only for default policy settings" {
         try testing.expect(denied.is_error);
         try testing.expect(std.mem.find(u8, denied.output, case.message) != null);
         try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/started.txt", .{}));
+    }
+}
+
+test "sandbox denies the runner's SSH agent socket" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const guard = guard_module.detect(testing.allocator, io, .seatbelt);
+    try testing.expect(guard.available);
+    const unix = @import("../loop/unix_socket.zig");
+    const close = @import("../loop/fd.zig").close;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // Use short names at bind and connect: the full workspace path may not fit sun_path.
+    const listener = try unix.listen(try arena.print(".zig-cache/tmp/{s}/agent key", .{
+        tmp.sub_path,
+    }));
+    defer close(listener);
+    try tmp.dir.symLink(io, "agent key", "alias", .{});
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("SSH_AUTH_SOCK", try std.fs.path.join(arena, &.{ base, "alias" }));
+    try env.put("TMPDIR", base);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("HOME", try std.fs.path.join(arena, &.{ base, "home" }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/connect.py", .data =
+        \\import errno, os, socket
+        \\folder, name = os.path.split(os.environ["SSH_AUTH_SOCK"])
+        \\os.chdir(folder)
+        \\with socket.socket(socket.AF_UNIX) as client:
+        \\    status = client.connect_ex(name)
+        \\    print(errno.errorcode[status] if status else "connected")
+    });
+    for ([_]bool{ true, false }) |on| {
+        const result = try run_policy_call(arena, base, "{}", .{
+            .direct = true,
+            .name = "bash",
+            .value = "{\"command\":\"/usr/bin/python3 connect.py\"}",
+            .sandbox_guard = if (on) guard else null,
+            .sandbox_net = "\"on\"",
+            .runner_env = &env,
+        });
+        const peer = try unix.accept(listener);
+        defer if (peer) |fd| close(fd);
+        try testing.expectEqual(!on, peer != null);
+        try testing.expect(!result.is_error);
+        var lines = std.mem.splitScalar(u8, result.output, '\n');
+        try testing.expectEqualStrings(if (on) "EPERM" else "connected", lines.first());
     }
 }
 
