@@ -595,8 +595,7 @@ fn entry_less(_: void, a: tree_module.Entry, b: tree_module.Entry) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
 
-/// Folders a scan never enters or lists: dependencies and build output, the reference scan's
-/// dependency and generated folder kinds (a0301b53d:src/harness/scout_scan.odin:130-136).
+/// Folders a scan never enters or lists: dependencies and generated files.
 const UNENTERED_FOLDERS = [_][]const u8{
     "vendor", "vendored", "node_modules", "third_party", "third-party", "external",
     "dist",   "build",    "target",       "__pycache__", "coverage",    "generated",
@@ -612,8 +611,7 @@ fn unentered(name: []const u8) bool {
 /// The ignore rules of a scan: the `.rgignore`, `.ignore` and `.gitignore` of each folder from
 /// the project root down, and the `.git/info/exclude` of the project root. The files are read
 /// through the tree, after the read scope admits them, and draw on the source bound; a file
-/// that does not fit makes the scan partial (a0301b53d:src/harness/scout_query.odin:171-178,
-/// scout_scan_io.odin:61-82). The git kinds apply only when the project root holds `.git`.
+/// that does not fit makes the scan partial. Git rules apply only inside a repository.
 const Rules = struct {
     ignore: Ignore = .{},
     const Scope = struct { levels: Ignore.Levels = Ignore.LEVELS_NONE, git: bool = false };
@@ -1189,7 +1187,7 @@ fn run_query(
                 while (it.next()) |raw| {
                     number += 1;
                     // One CR before the LF ends the line; another CR is line text.
-                    const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
+                    const line = std.mem.cutSuffix(u8, raw, "\r") orelse raw;
                     if (std.mem.find(u8, line, pattern) == null) continue;
                     file_hits += 1;
                     if (hidden) continue;

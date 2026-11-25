@@ -47,7 +47,19 @@ pub const TOOL: Tool = .{
     .description = DESCRIPTION,
     .schema_json = SCHEMA,
     .effect = .read,
-    .fields = &.{ "path", "paths", "queries", "view", "investigation_id", "run", "expand", "recall", "pattern", "symbol", "watch" },
+    .fields = &.{
+        "path",
+        "paths",
+        "queries",
+        "view",
+        "investigation_id",
+        "run",
+        "expand",
+        "recall",
+        "pattern",
+        "symbol",
+        "watch",
+    },
 };
 
 /// The bytes a recall adds before the stored text at most: a stored text leaves this room.
@@ -241,8 +253,7 @@ pub const Scout = struct {
             return .{ .failure = reason };
         if (try followup.blocked_selectors(arena, tree, parsed.queries)) |reason|
             return .{ .failure = reason };
-        // A stop is admission only: no folder, ignore file or source is read
-        // (a0301b53d:src/harness/scout_query.odin:744-745).
+        // A stop checks admission but reads no folder, ignore file or source.
         if (query.get(request, "watch")) |watch| {
             if (watch == .bool and !watch.bool) return .stopped;
         }
@@ -703,8 +714,8 @@ const INVENTORY_MISSING = "scout depth, offset, limit, mode, watch=true and an e
     "without symbol or pattern need the inventory listing, which is not available; use " ++
     "queries: tools.scout{path=\"src\",queries={{id=\"o\",op=\"orient\"}}}";
 
-/// A plain scout (no queries, expand, run, investigation_id or mode) as the reference reads it
-/// (a0301b53d:src/harness/scout_scopes.odin:128-145): `symbol` gives one symbols query,
+/// A plain scout has no queries, expand, run, investigation_id or mode. `symbol` gives one
+/// symbols query,
 /// `pattern` one occurrences query, else one orient query with the id "orientation"; with no
 /// path or paths the path is ".". The other controls stay. null: not a plain scout.
 fn plain_request(

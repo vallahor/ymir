@@ -45,7 +45,7 @@ covers: [COVERS_MAX]Cover = @splat(.{}),
 /// The entry the next new folder takes when none is free.
 cover_next: u8 = 0,
 
-// The input word for the builtin walk in the reference environment.
+// The reference uses this word for the builtin setting and the reported backend.
 pub const ENV_WALK = "odin";
 
 pub const Backend = enum(u8) { fff, rg, builtin };
@@ -637,7 +637,16 @@ pub fn rg_lines(
     const program = searcher.rg orelse return null;
     var buffer: [RG_ARGS_MAX][]const u8 = undefined;
     var argv: std.ArrayList([]const u8) = .initBuffer(&buffer);
-    argv.appendSliceAssumeCapacity(&.{ program, "--no-config", "--line-number", "--with-filename", "--no-heading", "--color", "never", "--null" });
+    argv.appendSliceAssumeCapacity(&.{
+        program,
+        "--no-config",
+        "--line-number",
+        "--with-filename",
+        "--no-heading",
+        "--color",
+        "never",
+        "--null",
+    });
     if (request.ignore_case) argv.appendAssumeCapacity("-i");
     if (request.literal) argv.appendAssumeCapacity("-F");
     if (request.context > 0) argv.appendSliceAssumeCapacity(&.{
@@ -660,7 +669,20 @@ pub fn rg_paths(
 ) Error!?Output {
     if (searcher.order.load(.acquire) == .builtin) return null;
     const program = searcher.rg orelse return null;
-    const argv = [_][]const u8{ program, "--no-config", "--files", "--null", "--color", "never", "-g", pattern, "-g", "!.git", "-g", "!.ymir/local" } ++ ENV_FLOOR ++ .{"."};
+    const argv = [_][]const u8{
+        program,
+        "--no-config",
+        "--files",
+        "--null",
+        "--color",
+        "never",
+        "-g",
+        pattern,
+        "-g",
+        "!.git",
+        "-g",
+        "!.ymir/local",
+    } ++ ENV_FLOOR ++ .{"."};
     return searcher.rg_output(arena, cwd, &argv, stop);
 }
 

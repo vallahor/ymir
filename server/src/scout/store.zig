@@ -534,7 +534,7 @@ fn test_retain(
     id: []const u8,
     targets: []const Target,
     at: i64,
-) !void {
+) Allocator.Error!void {
     const record: Record = .{ .session = "s", .result_id = id, .targets = targets };
     _ = (try store.put(arena, record, at)).?;
 }

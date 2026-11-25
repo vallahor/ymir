@@ -281,7 +281,10 @@ test "harness changed files: new, nested, same-size, deleted, staged and moved f
     const arena = arena_state.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const git = struct {
-        fn run(a: std.mem.Allocator, dir: []const u8, args: []const []const u8) !void {
+        const RunError = std.process.RunError || error{TestUnexpectedResult};
+        const PutError = Io.Dir.CreateDirPathError || Io.Dir.WriteFileError;
+
+        fn run(a: std.mem.Allocator, dir: []const u8, args: []const []const u8) RunError!void {
             var argv: std.ArrayList([]const u8) = .empty;
             try argv.appendSlice(a, &.{ "git", "-C", dir, "-c", "user.name=t" });
             try argv.appendSlice(a, &.{ "-c", "user.email=t@t" });
@@ -289,7 +292,7 @@ test "harness changed files: new, nested, same-size, deleted, staged and moved f
             const result = try std.process.run(a, testing.io, .{ .argv = argv.items });
             try testing.expect(result.term.success());
         }
-        fn put(dir: Io.Dir, path: []const u8, data: []const u8) !void {
+        fn put(dir: Io.Dir, path: []const u8, data: []const u8) PutError!void {
             if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(testing.io, parent);
             try dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
         }
