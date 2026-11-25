@@ -563,6 +563,26 @@ test "scout query: ignore files leave paths out and draw on the source bound" {
     try testing.expect(small.result.packet.queries.items[0].partial);
 }
 
+test "scout query: a linked worktree takes excludes from its common folder" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const files = [_]File{
+        .{ .path = "wk/.git", .data = "gitdir: ../.meta/worktrees/wk\n" },
+        .{ .path = ".meta/worktrees/wk/commondir", .data = "../..\n" },
+        .{ .path = ".meta/info/exclude", .data = "omit.py\n" },
+        .{ .path = "wk/omit.py", .data = "hit\n" },
+        .{ .path = "wk/keep.py", .data = "hit\n" },
+    };
+    const request =
+        \\{"path":"wk","queries":[{"id":"h","op":"occurrences","pattern":"hit"}]}
+    ;
+    const out = try run(state.allocator(), &files, request, .{});
+    const hits = out.result.packet.queries.items[0];
+    try testing.expect(!hits.partial);
+    try testing.expectEqual(1, hits.groups.items.len);
+    try testing.expectEqualStrings("wk/keep.py", hits.groups.items[0].path);
+}
+
 test "scout query: bounds stop a scan, mark it partial and name the bound" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();

@@ -616,13 +616,42 @@ fn unentered(name: []const u8) bool {
 /// scout_scan_io.odin:61-82). The git kinds apply only when the project root holds `.git`.
 const Rules = struct {
     ignore: Ignore = .{},
-    git: bool = false,
+    const Scope = struct { levels: Ignore.Levels = Ignore.LEVELS_NONE, git: bool = false };
+
+    fn control_path(scan: *Scan, folder: []const u8, name: []const u8) Allocator.Error![]const u8 {
+        const path = try std.fs.path.resolve(scan.arena, &.{ scan.tree.checkout, folder, name });
+        const slash = try tree_module.slash_path(scan.arena, path);
+        if (scan.tree.checkout.len == 0) return slash;
+        const base = try tree_module.slash_path(scan.arena, scan.tree.checkout);
+        return tree_module.relative(base, slash) orelse slash;
+    }
+
+    fn exclude_file(
+        rules: *Rules,
+        scan: *Scan,
+        folder: []const u8,
+        marker: []const u8,
+        kind: tree_module.Kind,
+    ) Allocator.Error!?[]const u8 {
+        if (kind == .directory) return try join(scan.arena, marker, "info/exclude");
+        const data = try rules.read_input(scan, marker) orelse return null;
+        const line = data[0 .. std.mem.findScalar(u8, data, '\n') orelse data.len];
+        const prefix = "gitdir:";
+        if (!std.mem.startsWith(u8, line, prefix)) return null;
+        const name = std.mem.trim(u8, line[prefix.len..], " \t\r");
+        if (name.len == 0) return null;
+        const control = try control_path(scan, folder, name);
+        const path = try join(scan.arena, control, "commondir");
+        const common = if (try rules.read_input(scan, path)) |bytes|
+            try control_path(scan, control, std.mem.trim(u8, bytes, " \t\r\n"))
+        else
+            control;
+        return try join(scan.arena, common, "info/exclude");
+    }
 
     /// The levels of `root` (a folder) before its own files.
-    fn above(rules: *Rules, scan: *Scan, root: []const u8) Allocator.Error!Ignore.Levels {
-        var levels = Ignore.LEVELS_NONE;
-        rules.git = scan.tree.kind(".git") != null;
-        if (rules.git) levels.set(.git, try rules.level(scan, ".git/info/exclude", "", .none));
+    fn above(rules: *Rules, scan: *Scan, root: []const u8) Allocator.Error!Scope {
+        var levels: Scope = .{};
         if (std.mem.eql(u8, root, ".")) return levels;
         levels = try rules.enter(scan, ".", levels);
         var from: usize = 0;
@@ -638,16 +667,47 @@ const Rules = struct {
         rules: *Rules,
         scan: *Scan,
         folder: []const u8,
-        levels: Ignore.Levels,
-    ) Allocator.Error!Ignore.Levels {
+        levels: Scope,
+    ) Allocator.Error!Scope {
         const base = if (std.mem.eql(u8, folder, ".")) "" else folder;
         var here = levels;
+        const marker = try join(scan.arena, folder, ".git");
+        if (try scan.admit(marker)) {
+            if (scan.tree.kind(marker)) |kind| {
+                here.git = true;
+                here.levels.set(.git, .none);
+                if (try rules.exclude_file(scan, folder, marker, kind)) |file| {
+                    here.levels.set(.git, try rules.level(scan, file, base, .none));
+                }
+            }
+        }
         for (std.enums.values(Ignore.Kind)) |kind| {
-            if (kind == .git and !rules.git) continue;
+            if (kind == .git and !here.git) continue;
             const path = try join(scan.arena, folder, Ignore.FILE_NAMES.get(kind));
-            here.set(kind, try rules.level(scan, path, base, levels.get(kind)));
+            here.levels.set(kind, try rules.level(scan, path, base, here.levels.get(kind)));
         }
         return here;
+    }
+
+    fn read_input(rules: *Rules, scan: *Scan, path: []const u8) Allocator.Error!?[]const u8 {
+        if (!try scan.admit(path)) return null;
+        if (!rules.ignore.reserve()) {
+            scan.partial = true;
+            return null;
+        }
+        // The file and one more byte fit, as the reference reads it.
+        const room = @min(scan.bounds.file_bytes_max, scan.source_left -| 1);
+        const read = try scan.tree.read(scan.arena, path, room);
+        if (read.missing) {
+            rules.ignore.release();
+            return null;
+        }
+        if (read.too_big or scan.source_left == 0) {
+            scan.partial = true;
+            return null;
+        }
+        scan.source_left -= @intCast(read.data.len);
+        return read.data;
     }
 
     fn level(
@@ -657,24 +717,7 @@ const Rules = struct {
         base: []const u8,
         parent: Ignore.Level,
     ) Allocator.Error!Ignore.Level {
-        if (!try scan.admit(path)) return parent;
-        if (!rules.ignore.reserve()) {
-            scan.partial = true;
-            return parent;
-        }
-        // The file and one more byte fit, as the reference reads it.
-        const room = @min(scan.bounds.file_bytes_max, scan.source_left -| 1);
-        const read = try scan.tree.read(scan.arena, path, room);
-        if (read.missing) {
-            rules.ignore.release();
-            return parent;
-        }
-        if (read.too_big) {
-            scan.partial = true;
-            return parent;
-        }
-        scan.source_left -= @intCast(read.data.len);
-        const data = read.data;
+        const data = try rules.read_input(scan, path) orelse return parent;
         const entered = rules.ignore.enter_text(scan.arena, data, base, parent, null) catch |err|
             switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -692,7 +735,7 @@ const Rules = struct {
     }
 };
 
-const Pending = struct { path: []const u8, kind: tree_module.Kind, levels: Ignore.Levels };
+const Pending = struct { path: []const u8, kind: tree_module.Kind, levels: Rules.Scope };
 
 /// `root` and the files and folders under it, depth first with names sorted in each folder,
 /// as the reference scan orders them. Hidden names (a leading `.`), ignored paths and the
@@ -726,7 +769,7 @@ fn walk(scan: *Scan, root: []const u8) Allocator.Error![]const Node {
             if (folder and unentered(entry.name)) continue;
             const path = try join(scan.arena, pending.path, entry.name);
             if (!try scan.admit(path)) continue;
-            if (rules.ignored(here, path, folder)) continue;
+            if (rules.ignored(here.levels, path, folder)) continue;
             try stack.append(scan.arena, .{ .path = path, .kind = entry.kind, .levels = here });
         }
         std.mem.reverse(Pending, stack.items[start..]);
