@@ -237,15 +237,16 @@ test "sandbox seatbelt: profile text, rule order, hidden paths, guard and networ
     );
 
     profile = .{
-        .sockets_deny = &.{"/w/agent.sock"},
+        .sockets_deny = &.{"/w/agent key"},
         .own = &.{"/h/.claude"},
         .net = .{ .mode = .on },
     };
     const sockets = try profile_text(&profile);
     defer testing.allocator.free(sockets);
-    try testing.expect(
-        std.mem.find(u8, sockets, "(deny network-outbound (literal \"/w/agent.sock\"))") != null,
-    );
+    const at = std.mem.find(u8, sockets, "(deny network-outbound").?;
+    const end = std.mem.findScalarPos(u8, sockets, at, '\n').? + 1;
+    const expected = "(deny network-outbound (literal \"/w/agent key\"))\n";
+    try testing.expectEqualStrings(expected, sockets[at..end]);
     try testing.expect(std.mem.find(
         u8,
         sockets,

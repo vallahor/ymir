@@ -217,6 +217,56 @@ test "harness procs: a plain slot refills with a profiled warm shell" {
     try testing.expect(std.mem.find(u8, confined.output, "Operation not permitted") != null);
 }
 
+test "harness procs: retire a warm shell when the agent link changes" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = testing.io;
+    const sandbox = guard.detect(testing.allocator, io, .seatbelt);
+    try testing.expect(sandbox.available);
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.tmp.cleanup();
+    defer f.arena_state.deinit();
+    const arena = f.arena_state.allocator();
+    try f.tmp.dir.setPermissions(io, .fromMode(0o700));
+    try f.tmp.dir.symLink(io, "old", "root/alias", .{});
+    const alias = try std.fs.path.join(arena, &.{ f.root, "alias" });
+    const profile = try Profile.build(arena, io, .{
+        .write = &.{f.root},
+        .sockets_deny = &.{alias},
+        .net = .{ .mode = .on },
+    });
+    try f.start(sandbox, &.{profile}, null);
+    defer f.procs.deinit();
+    try f.wait_warm(1);
+    try testing.expect((try f.run(.{ .command = "true" })).end.success());
+    try f.wait_warm(1);
+    const old_pid = blk: {
+        f.procs.mutex.lockUncancelable(io);
+        defer f.procs.mutex.unlock(io);
+        for (&f.procs.slots) |*slot| {
+            if (slot.phase == .warm) break :blk slot.pid.load(.acquire);
+        }
+        return error.TestUnexpectedResult;
+    };
+    try testing.expect(old_pid > 0);
+    const unix = @import("../loop/unix_socket.zig");
+    const path = try arena.print(".zig-cache/tmp/{s}/root/new", .{f.tmp.sub_path});
+    const fd = try unix.listen(path);
+    defer @import("../loop/fd.zig").close(fd);
+    try f.tmp.dir.symLink(io, "new", "root/next", .{});
+    try f.tmp.dir.rename("root/next", f.tmp.dir, "root/alias", io);
+    const command = try arena.print("echo $$; test $$ != {d} || exit 1; ", .{old_pid});
+    const run = try f.run(.{ .command = try std.mem.concat(arena, u8, &.{
+        command,
+        "/usr/bin/perl -MSocket -e 'socket(S, AF_UNIX, SOCK_STREAM, 0) or die $!; " ++
+            "connect(S, sockaddr_un(\"alias\")) and exit 1; exit($!{EPERM} ? 0 : 2)'",
+    }) });
+    const pid = try std.fmt.parseInt(i32, std.mem.trimEnd(u8, run.output, "\n"), 10);
+    try testing.expect(pid != old_pid);
+    try testing.expect(run.end.success());
+    try testing.expect(try unix.accept(fd) == null);
+}
+
 test "harness procs: a new environment reaches the next shell; the warm shell of the old one goes" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
