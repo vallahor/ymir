@@ -88,6 +88,7 @@ pub const ParseError = error{
     UnknownFlag,
     TwoDirs,
     NoPrompt,
+    EmptyPrompt,
 };
 
 const Flag = enum {
@@ -125,9 +126,18 @@ pub fn parse(args: []const []const u8) ParseError!Options {
         switch (flag) {
             .@"--" => break,
             .@"-h", .@"--help" => return .{ .help = true },
-            else => at += 1,
+            .@"-p", .@"--print", .@"--output-format", .@"--mode", .@"--model", .@"--max-cost" => {
+                at += 1;
+            },
         }
     }
+    return parse_all(args);
+}
+
+/// The options of a command line without the program name, with each error found: a help flag
+/// does not hide one. A literal prompt with no text is an error; a prompt on stdin (`-`) is
+/// read later.
+pub fn parse_all(args: []const []const u8) ParseError!Options {
     var options: Options = .{};
     var have_prompt = false;
     var flags = true;
@@ -157,6 +167,7 @@ pub fn parse(args: []const []const u8) ParseError!Options {
         switch (flag) {
             .@"-p", .@"--print" => {
                 if (have_prompt) return error.TwoPrompts;
+                if (std.mem.trim(u8, value, " \t\r\n").len == 0) return error.EmptyPrompt;
                 options.prompt = value;
                 have_prompt = true;
             },
@@ -196,6 +207,7 @@ pub fn describe(err: ParseError) []const u8 {
         error.UnknownFlag => "unknown flag",
         error.TwoDirs => "more than one dir",
         error.NoPrompt => "no prompt (-p PROMPT)",
+        error.EmptyPrompt => "the prompt is empty",
     };
 }
 

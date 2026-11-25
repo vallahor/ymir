@@ -1124,6 +1124,66 @@ test "workspace trust flags: invalid server arguments print full usage on stderr
     }
 }
 
+test "workspace trust flags: a suffix argv error exits 2 before the save and changes no store file" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    const exe = @import("test_options").runner_exe;
+    if (exe.len == 0) return error.SkipZigTest;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const io = testing.io;
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const state = try fixture.path(arena, "state");
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    try env.put("HOME", fixture.base);
+    try env.put(paths.STATE_ENV, state);
+    try env.put("TMPDIR", fixture.base);
+    const usage = @embedFile("trust_usage.txt");
+    const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const store_path = try fixture.path(arena, "state/" ++ STORE_FILE);
+    const repo = try fixture.path(arena, "repo");
+    const other = try fixture.path(arena, "other");
+    _ = try trust(arena, io, store_path, other, 1);
+    // Files that exist but do not read.
+    for ([_][]const u8{ "locked.lua", "locked.json" }) |name| {
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        const path = try arena.dupeSentinel(u8, try fixture.path(arena, name), 0);
+        try testing.expectEqual(@as(c_int, 0), std.c.chmod(path, 0));
+    }
+    const before = try folder_snapshot(arena, state);
+    const cases = [_][]const []const u8{
+        &.{ "-p", "" },
+        &.{ "-p", " \t\n" },
+        &.{ "--print", "  ", "repo" },
+        &.{ "-p", "hi", "-h", "--bogus" },
+        &.{ "--help", "--mode", "yolo" },
+        &.{ "script", "missing.lua" },
+        &.{ "script", "locked.lua" },
+        &.{ "provider-check", "missing.json" },
+        &.{ "provider-check", "locked.json", "--model", "a/b" },
+        &.{ "fake-provider", "--replay", "missing.jsonl" },
+    };
+    for ([_][]const u8{ "--trust", "--trust-save" }) |flag| {
+        for (cases) |case| {
+            const argv = try std.mem.concat(arena, []const u8, &.{ &.{ binary, flag, "repo" }, case });
+            const result = try std.process.run(arena, io, .{
+                .argv = argv,
+                .environ_map = &env,
+                .cwd = .{ .path = fixture.base },
+                .timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
+            });
+            try testing.expectEqual(std.process.Child.Term{ .exited = 2 }, result.term);
+            try testing.expectEqualStrings(usage, result.stderr);
+            try testing.expectEqualStrings("", result.stdout);
+            try testing.expectEqualStrings(before, try folder_snapshot(arena, state));
+        }
+    }
+    try testing.expect(!(try check(arena, io, store_path, repo, .{})).trusted);
+    try testing.expect((try check(arena, io, store_path, other, .{})).trusted);
+}
+
 test "workspace trust flags: the dispatched parser selects the store, not script data" {
     if (IS_WINDOWS) return error.SkipZigTest;
     const exe = @import("test_options").runner_exe;

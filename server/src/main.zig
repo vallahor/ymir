@@ -37,14 +37,28 @@ const Command = enum {
 
 const Invocation = ymir_server.settings.trust.Invocation;
 
+/// A checked suffix: its trust options, and what the check read that the command reuses.
+const Suffix = struct {
+    invocation: Invocation = .{},
+    /// The fake provider's options, with its replay files read once.
+    fake: ?ymir_server.providers.cli.FakeArgs = null,
+};
+
+/// Does the file at `path` open for reading? A command operand that does not is an argv error.
+fn readable(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{ .read = true }) catch return false;
+    return true;
+}
+
 /// Validate the entire suffix without starting it or granting consent. Each command owns
-/// its option grammar, including where its state option may occur.
-fn suffix(init: std.process.Init, args: []const []const u8) !?Invocation {
+/// its option grammar, including where its state option may occur. Every error that the
+/// arguments alone show is found here, before a save.
+fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
     if (args.len == 0) return .{};
     const print = @import("oneshot");
     const command = std.meta.stringToEnum(Command, args[0]) orelse {
         if (!print.wanted(args)) return null;
-        _ = print.parse(args) catch return null;
+        _ = print.parse_all(args) catch return null;
         return .{};
     };
     const rest = args[1..];
@@ -55,18 +69,29 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Invocation {
     switch (command) {
         .@"--trust", .@"--trust-save" => return null,
         .@"--version" => if (rest.len != 0) return null,
-        .script => if (rest.len == 0) return null,
+        .script => if (rest.len == 0 or !readable(init.io, rest[0])) return null,
         .update => if (rest.len != 1 or std.meta.stringToEnum(ymir_server.update.Option, rest[0]) == null) return null,
-        .@"--run" => return .{ .state = (ymir_server.runner.process.valid_args(rest) orelse return null).state },
+        .@"--run" => {
+            const parsed = ymir_server.runner.process.valid_args(rest) orelse return null;
+            return .{ .invocation = .{ .state = parsed.state } };
+        },
         .@"--host" => {
             if (comptime builtin.os.tag == .windows) return null;
             const parsed = (try ymir_server.host.serve.parse(arena, rest, err)) orelse return null;
-            return .{ .state = parsed.state };
+            return .{ .invocation = .{ .state = parsed.state } };
         },
-        .plugin => return .{ .state = ((try ymir_server.plugin.cli.parse(rest, err)) orelse return null).state },
+        .plugin => {
+            const parsed = (try ymir_server.plugin.cli.parse(rest, err)) orelse return null;
+            return .{ .invocation = .{ .state = parsed.state } };
+        },
         .@"plugin-check" => _ = (try ymir_server.plugin.check.parse(rest, err)) orelse return null,
-        .@"provider-check" => if (!providers.valid_check_args(rest)) return null,
-        .@"fake-provider" => _ = (try providers.parse_fake(arena, init.io, rest, err)) orelse return null,
+        .@"provider-check" => {
+            if (!providers.valid_check_args(rest) or !readable(init.io, rest[0])) return null;
+        },
+        .@"fake-provider" => {
+            const parsed = (try providers.parse_fake(arena, init.io, rest, err)) orelse return null;
+            return .{ .fake = parsed };
+        },
         .@"net-relay" => _ = ymir_server.sandbox.relay.parse(rest) orelse return null,
     }
     return .{};
@@ -103,14 +128,17 @@ pub fn main(os_init: std.process.Init) !u8 {
         return 1;
     }
     var granted: ?[]const u8 = null;
+    var fake: ?ymir_server.providers.cli.FakeArgs = null;
     var first: usize = 1;
     if (command == .@"--trust" or command == .@"--trust-save") {
         const scope: ymir_server.settings.trust.Scope =
             if (command == .@"--trust") .process else .save;
-        var options: Invocation = if (args.len <= 3) .{} else (try suffix(init, args[3..])) orelse {
+        const checked: Suffix = if (args.len <= 3) .{} else (try suffix(init, args[3..])) orelse {
             try err.writeAll(@embedFile("settings/trust_usage.txt"));
             return 2;
         };
+        fake = checked.fake;
+        var options = checked.invocation;
         options.granted = &granted;
         const code = try ymir_server.settings.trust.run(init, scope, args[2..], options, err);
         if (code != 0 or args.len == 3) return code;
@@ -131,7 +159,7 @@ pub fn main(os_init: std.process.Init) !u8 {
     switch (command.?) {
         .@"--trust", .@"--trust-save" => unreachable,
         .script => return ymir_server.script.run(init, rest, out, err),
-        .@"fake-provider" => return providers.fake_provider(init, rest, out, err),
+        .@"fake-provider" => return providers.fake_provider(init, rest, fake, out, err),
         .@"provider-check" => return providers.provider_check(init, rest, out, err),
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),

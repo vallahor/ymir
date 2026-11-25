@@ -694,4 +694,9 @@ test "oneshot: the command line" {
     try testing.expectError(error.UnknownFlag, oneshot.parse(&.{ "-p", "a", "--fast" }));
     try testing.expectError(error.TwoDirs, oneshot.parse(&.{ "-p", "a", "x", "y" }));
     try testing.expectError(error.NoPrompt, oneshot.parse(&.{"x"}));
+    try testing.expectError(error.EmptyPrompt, oneshot.parse(&.{ "-p", " \t" }));
+    try testing.expect(std.mem.eql(u8, "-", (try oneshot.parse(&.{ "-p", "-" })).prompt));
+    // The full check finds an error that a help flag hides.
+    try testing.expect((try oneshot.parse(&.{ "-p", "hi", "-h", "--bogus" })).help);
+    try testing.expectError(error.UnknownFlag, oneshot.parse_all(&.{ "-p", "hi", "-h", "--bogus" }));
 }

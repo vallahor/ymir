@@ -52,9 +52,18 @@ fn value_of(args: []const []const u8, at: *usize) ?[]const u8 {
     return args[at.*];
 }
 
-const FakeArgs = struct { port: u16, delay_ms: u32, replies: std.ArrayList(fake.Reply) };
+pub const FakeArgs = struct { port: u16, delay_ms: u32, replies: std.ArrayList(fake.Reply) };
 
-pub fn parse_fake(arena: std.mem.Allocator, io: std.Io, args: []const []const u8, err: *Writer) !?FakeArgs {
+pub const ParseFakeError = std.mem.Allocator.Error || Writer.Error;
+
+/// The fake provider's options, with each `--replay` file read once; null: the usage or the
+/// read failure went to `err`.
+pub fn parse_fake(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    args: []const []const u8,
+    err: *Writer,
+) ParseFakeError!?FakeArgs {
     var port: u16 = 0;
     var delay_ms: u32 = 0;
     var script: fake.Script = .{};
@@ -110,16 +119,19 @@ pub fn parse_fake(arena: std.mem.Allocator, io: std.Io, args: []const []const u8
     return .{ .port = port, .delay_ms = delay_ms, .replies = replies };
 }
 
+/// Serves the fake provider. `parsed`: the options already parsed from `args`, so each replay
+/// file is read once; null: parse them here.
 pub fn fake_provider(
     init: std.process.Init,
     args: []const []const u8,
+    parsed_args: ?FakeArgs,
     out: *Writer,
     err: *Writer,
 ) !u8 {
     const io = init.io;
     const gpa = init.gpa;
     const arena = init.arena.allocator();
-    const parsed = (try parse_fake(arena, io, args, err)) orelse return EXIT_USAGE;
+    const parsed = parsed_args orelse (try parse_fake(arena, io, args, err)) orelse return EXIT_USAGE;
     const port = parsed.port;
     const delay_ms = parsed.delay_ms;
     const replies = parsed.replies;
