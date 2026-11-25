@@ -169,6 +169,7 @@ tooling_source: ?tooling_module.Source = null,
 tooling_checked_ns: u64 = 0,
 /// The session's live scout records; the tools and the fold use these on the same thread.
 fold_scout_store: ?*const ScoutStore = null,
+watch_scout: ?*@import("../scout/tool.zig").Scout = null,
 /// The session's syntax finder, with the grammars available in this checkout.
 fold_trees: ?*TreeFinder = null,
 fold_policy: ?*PolicyGate = null,
@@ -2139,6 +2140,16 @@ fn account(
     return cost;
 }
 
+fn refresh_scout(native: *Native, arena: Allocator) TurnError!void {
+    const scout = native.watch_scout orelse return;
+    for (try scout.refresh(arena, native.gate, &native.stop)) |notice| {
+        try native.save(false);
+        try native.history.append_text(.user, notice);
+        try native.save(true);
+        try native.push_text(.notice, notice);
+    }
+}
+
 fn telemetry_meta(native: *const Native) telemetry.Meta {
     return .{
         .ts_ms = native.clock.wall_ms(),
@@ -2161,6 +2172,7 @@ fn request_answer(
     native.keepwarm.forget();
     _ = native.request_arena.reset(.free_all);
     const arena = native.request_arena.allocator();
+    try native.refresh_scout(arena);
     try native.tooling_recheck(arena);
     const pin = try native.prefix(arena);
     call.pre_end_ns = native.clock.monotonic_ns();
@@ -2668,6 +2680,7 @@ fn fold_run(
     native.fold_bare = @intCast(1 + (cut.bare -| keep));
     native.fold_cache_row = cut.cache_row;
     native.tools.folded();
+    if (native.watch_scout) |receiver| if (receiver.watches) |w| w.folded();
     native.rewind.folded();
     try native.save_fold(keep, cut.keep_row);
     native.folds += 1;

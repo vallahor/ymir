@@ -800,6 +800,107 @@ test "scout watch: selector refusal reaches each caller" {
     try testing.expectEqual(0, fixture.memory.reads);
 }
 
+test "scout watch: each receiver captures and refreshes once" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = [_]File{.{ .path = "file.md", .data = "# Alpha\n" }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    var empty: EmptyCatalog = .{};
+    var layer = try tool.ScoutCatalog.init(testing.allocator, empty.catalog(), &fixture.scout);
+    defer layer.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const worker = @import("../workers/start_scout.zig");
+    const receiver: worker.Context = .{ .scout = &fixture.scout, .gate = .none };
+    const args = "{\"path\":\"file.md\",\"json\":true,\"watch\":true}";
+    const implicit = try fixture.scout.call(arena, "{\"depth\":1}", false);
+    try testing.expect(!implicit.failed);
+    try testing.expectEqual(0, watches.count);
+    for (0..3) |index| {
+        files[0].data = "# Alpha\n";
+        switch (index) {
+            0 => try testing.expect(!(try fixture.scout.call(arena, args, false)).failed),
+            1 => {
+                const child = try codemode.run(testing.allocator, arena, layer.catalog(), "return tools.scout{path='file.md',watch=true,json=true}", .{ .stop = &stop });
+                try testing.expect(!child.nested[0].failed);
+            },
+            2 => {
+                const recipes = try std.json.parseFromSliceLeaky(Value, arena, "[" ++ args ++ "]", .{});
+                const seed = try worker.prepare(arena, receiver, recipes, null);
+                try testing.expect(!seed.failed);
+                _ = try worker.receive(arena, receiver, seed.text);
+            },
+            else => unreachable,
+        }
+        try testing.expectEqual(1, watches.count);
+        try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+        files[0].data = "# Bravo\n";
+        stop.store(true, .release);
+        try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+        stop.store(false, .release);
+        const gate = @import("../runner/agent.zig");
+        const denied: gate.Gate = .{ .check_fn = struct {
+            fn check(_: ?*anyopaque, _: gate.ToolCall) gate.GateResult {
+                return .{ .deny = "not admitted" };
+            }
+        }.check };
+        const before = fixture.memory.reads;
+        try testing.expectEqual(0, (try fixture.scout.refresh(arena, denied, &stop)).len);
+        try testing.expectEqual(before, fixture.memory.reads);
+        const changed = try fixture.scout.refresh(arena, .none, &stop);
+        try testing.expectEqual(1, changed.len);
+        try testing.expect(std.mem.find(u8, changed[0], "Bravo") != null);
+        try testing.expectEqualStrings("{\"path\":[\"/checkout/file.md\"],\"pattern\":\"\"," ++
+            "\"symbol\":\"\",\"mode\":\"definitions\",\"depth\":1,\"offset\":0,\"limit\":20000}", watches.items[0].key);
+        try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+        watches.folded();
+        const resent = try fixture.scout.refresh(arena, .none, &stop);
+        try testing.expectEqualStrings(changed[0], resent[0]);
+        try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+        const reads = fixture.memory.reads;
+        const stopped = try fixture.scout.call(arena, "{\"path\":\"./file.md\",\"watch\":false}", false);
+        try testing.expectEqualStrings("Explore watch stopped.", stopped.text);
+        try testing.expectEqual(reads, fixture.memory.reads);
+        try testing.expectEqual(0, watches.count);
+    }
+}
+
+test "scout watch: bound the recipes and ignore navigation changes" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var fixture: Fixture = undefined;
+    fixture.init(&FILES);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    for (1..5) |depth| {
+        const args = try arena.print("{{\"watch\":true,\"depth\":{d}}}", .{depth});
+        try testing.expect(!(try fixture.scout.call(arena, args, false)).failed);
+    }
+    try testing.expectEqual(3, watches.count);
+    watches.clear();
+    const spaces = try arena.alloc(u8, tool.Watches.QUERY_MAX);
+    @memset(spaces, ' ');
+    const long = try arena.print("{{\"watch\":true{s}}}", .{spaces});
+    try testing.expect(!(try fixture.scout.call(arena, long, false)).failed);
+    try testing.expectEqual(0, watches.count);
+    const request = try std.json.parseFromSliceLeaky(Value, arena, "{\"watch\":true}", .{});
+    try testing.expectEqual(null, try tool.Watches.key(arena, spaces, request));
+    try watches.capture("key", "{}", "line\n[LSP active]\n  volatile\n[relation foo]");
+    try testing.expectEqual(null, try watches.changed(arena, 0, "line\n[LSP absent]\n  none"));
+    const large = try arena.alloc(u8, tool.Watches.BYTES_MAX + 3);
+    @memset(large, 'x');
+    try watches.capture("key", "{}", large);
+    try testing.expectEqual(tool.Watches.BYTES_MAX, watches.items[0].body.len);
+}
+
 test "scout inventory: refuse invalid controls without a source read" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();

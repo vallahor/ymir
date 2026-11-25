@@ -66,6 +66,7 @@ pub const Scout = struct {
     /// The session the store checks a recall against.
     session: []const u8,
     bounds: query.Bounds = .{},
+    watches: ?*Watches = null,
     /// The language server's references; null: syntax answers.
     semantic: ?query.Semantic = null,
     inventory_settings: ?*const @import("../settings/languages.zig").Table = null,
@@ -90,6 +91,16 @@ pub const Scout = struct {
         args_json: []const u8,
         structured: bool,
     ) Allocator.Error!Result {
+        return scout.execute(arena, args_json, structured, true);
+    }
+
+    fn execute(
+        scout: *Scout,
+        arena: Allocator,
+        args_json: []const u8,
+        structured: bool,
+        capture: bool,
+    ) Allocator.Error!Result {
         var request = std.json.parseFromSliceLeaky(
             JsonValue,
             arena,
@@ -99,9 +110,16 @@ pub const Scout = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return failure("scout arguments must be a JSON object"),
         };
-        if (args_json.len <= WATCH_ARGS_MAX and watch_stop(request)) {
+        const explicit = query.get(request, "watch");
+        const id = if (capture and args_json.len <= Watches.QUERY_MAX and
+            explicit != null and explicit.? == .bool)
+            try Watches.key(arena, scout.access_tree().checkout, request)
+        else
+            null;
+        if (id) |key| if (!explicit.?.bool) {
+            if (scout.watches) |watches| watches.stop(key);
             return .{ .text = "Explore watch stopped." };
-        }
+        };
         if (request == .object and request.object.get("recall") != null) return scout.recall(
             arena,
             request,
@@ -190,6 +208,8 @@ pub const Scout = struct {
                     shown = out.written();
                 }
             };
+            if (id) |key| if (scout.watches) |watches|
+                try watches.capture(key, args_json, packet.text);
             return scout_result(try dispatch.with_problems(arena, .{
                 .text = shown,
                 .details_json = if (structured) encoded else "",
@@ -210,31 +230,34 @@ pub const Scout = struct {
         return scout.finish(arena, &dispatch, &ready, structured);
     }
 
-    /// The longest arguments of a plain scout whose watch=false stops a watch.
-    const WATCH_ARGS_MAX = 4096;
-
-    /// watch=false on a plain scout (no composed query, no follow-up, valid roots) stops its
-    /// watch before any read.
-    fn watch_stop(request: JsonValue) bool {
-        if (request != .object) return false;
-        const watch = query.get(request, "watch") orelse return false;
-        if (watch != .bool or watch.bool) return false;
-        const composed = [_][]const u8{ "queries", "expand", "run", "investigation_id" };
-        for (composed) |key| {
-            if (query.get(request, key) != null) return false;
+    /// Recheck the gate before each replay; replay itself never registers a watch.
+    pub fn refresh(
+        scout: *Scout,
+        arena: Allocator,
+        gate: @import("../runner/agent.zig").Gate,
+        stop: *std.atomic.Value(bool),
+    ) Allocator.Error![]const []const u8 {
+        const w = scout.watches orelse return &.{};
+        w.mutex.lockUncancelable(w.io);
+        defer w.mutex.unlock(w.io);
+        var notices: std.ArrayList([]const u8) = .empty;
+        for (w.items[0..w.count], 0..) |entry, index| {
+            if (stop.load(.acquire)) break;
+            switch (gate.check(.{ .id = "scout-watch", .name = "scout", .args = entry.args, .stop = stop })) {
+                .allow => {},
+                .deny, .ask => continue,
+            }
+            const result = try scout.execute(arena, entry.args, true, false);
+            if (result.failed or stop.load(.acquire)) continue;
+            const page = std.json.parseFromSliceLeaky(JsonValue, arena, result.details_json, .{}) catch |err|
+                switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+            const body = query.string_of(query.get(page, "text")) orelse continue;
+            if (try w.changed(arena, index, body)) |notice| try notices.append(arena, notice);
         }
-        const many = query.get(request, "paths") orelse {
-            const one = query.get(request, "path") orelse return true;
-            return one == .string;
-        };
-        if (query.get(request, "path") != null) return false;
-        if (many != .array or many.array.items.len == 0) return false;
-        if (many.array.items.len > query.ROOTS_MAX) return false;
-        for (many.array.items) |item| {
-            if (item != .string) return false;
-            if (std.mem.trim(u8, item.string, " \t\r\n").len == 0) return false;
-        }
-        return true;
+        return notices.items;
     }
 
     fn retained_roots(
@@ -749,6 +772,7 @@ const CallTree = struct {
 };
 
 /// A plain scout made into a composed one, or why it cannot run.
+pub const Watches = @import("watch.zig");
 const inventory_controls = @import("inventory_controls.zig");
 const inventory_packet = @import("inventory_packet.zig");
 const Plain = union(enum) {

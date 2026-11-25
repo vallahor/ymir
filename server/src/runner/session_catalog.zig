@@ -114,6 +114,7 @@ pub const SessionCatalog = struct {
     root_dir: Io.Dir,
     disk: DiskTree,
     recalls: RecallStore,
+    watches: scout_tool.Watches,
     harness_view: HarnessView,
     scout: scout_tool.Scout,
     scout_catalog: scout_tool.ScoutCatalog,
@@ -178,6 +179,7 @@ pub const SessionCatalog = struct {
         session.disk = .{ .io = io, .root = session.root_dir };
         session.recalls = .init(gpa, tag[0..RecallStore.TAG_BYTES].*);
         session.recalls.root = inputs.root;
+        session.watches = .{ .gpa = gpa, .io = io };
         errdefer session.recalls.deinit();
         try session.servers.start(.{
             .gpa = gpa,
@@ -211,6 +213,7 @@ pub const SessionCatalog = struct {
             .tree = session.disk.tree(),
             .finder = session.trees.finder(),
             .store = &session.recalls,
+            .watches = &session.watches,
             .session = inputs.session,
             .semantic = session.lsp.semantic(),
             .inventory_settings = &EMPTY_TABLE,
@@ -310,6 +313,7 @@ pub const SessionCatalog = struct {
         session.harness_view.deinit(session.gpa);
         session.client.deinit();
         session.servers.deinit();
+        session.watches.clear();
         session.recalls.deinit();
         session.root_dir.close(session.io);
         session.trees.deinit();
