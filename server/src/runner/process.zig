@@ -8874,6 +8874,69 @@ test "runner process: bash inherits Seatbelt only for default policy settings" {
     }
 }
 
+test "sandbox tools retain an inaccessible deny when the switch is off" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/private");
+    try tmp.dir.createDirPath(io, "home");
+    const dir = try tmp.dir.openDir(io, "root/private", .{});
+    defer dir.close(io);
+    const mode = (try dir.stat(io)).permissions;
+    try dir.setPermissions(io, .fromMode(0));
+    defer dir.setPermissions(io, mode) catch |err| {
+        std.debug.panic("could not restore fixture permissions: {t}", .{err});
+    };
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const path = try std.fs.path.join(arena, &.{ root, "private/file" });
+    if (paths.real_path(arena, io, path)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.AccessDenied => {},
+        // A privileged process can search the fixture directory despite its mode.
+        error.FileNotFound => return error.SkipZigTest,
+        else => |rest| return rest,
+    }
+    var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"off\"" },
+        .{ .key = "sandbox_net", .value = "\"off\"" },
+        .{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"file.write private/file\"}]}" },
+    } });
+    const roots: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
+    defer policy.deinit();
+    var clock: SystemClock = .init(io);
+    var tools: SessionTools = undefined;
+    try tools.start(gpa, io, clock.clock(), arena, .{
+        .tree_trusted = true,
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = base,
+        .spill_run = 1,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .bash = "",
+    });
+    defer tools.deinit(gpa, io);
+    try testing.expect(tools.start_profile() == null);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try @import("../sandbox/seatbelt.zig").write_profile(&out.writer, &tools.profiles[0].?);
+    const expected = try arena.print("(deny file-write* (subpath \"{s}\"))\n", .{path});
+    try testing.expect(std.mem.find(u8, out.written(), expected) != null);
+}
+
 test "sandbox denies the runner's SSH agent socket" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const testing = std.testing;
