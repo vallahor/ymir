@@ -4507,6 +4507,15 @@ test "read defs: a symbol read stops at the 50 KB cap after the line that crosse
     try testing.expect(std.mem.endsWith(u8, result.text, "\n   901\t    x = 'padding padding " ++
         "padding padding padding'\n[cut at the 50 KB read cap: lines 3-901 shown, 1102 of 2001 " ++
         "left out; read on with offset=902]\n"));
+    data.clearRetainingCapacity();
+    try data.appendSlice(testing.allocator, "package big\n\nhuge :: proc() {\n");
+    for (0..2000) |_|
+        try data.appendSlice(testing.allocator, "\tx := \"padding padding padding padding padding\"\n");
+    try data.appendSlice(testing.allocator, "}\n");
+    try fixture.put("big.odin", data.items);
+    const odin = try fixture.call(files.read, "{\"path\":\"big.odin\",\"symbol\":\"huge\"}", false);
+    try testing.expect(std.mem.endsWith(u8, odin.text, "\n[cut at the 50 KB read cap: lines " ++
+        "3-933 shown, 1071 of 2002 left out; read on with offset=934]\n"));
 }
 
 test "read defs: a folder symbol found in a file without a grammar ends with the grammar hint" {

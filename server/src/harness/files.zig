@@ -53,6 +53,8 @@ pub const RAW_PAGE_BYTES_MAX: usize = (1 << 20) - 64;
 const RAW_PAGE_BUFFER_BYTES: usize = 64 << 10;
 /// Bytes at the start of a file that decide whether it is binary.
 pub const BINARY_PROBE: usize = 8192;
+/// Bytes at the start of a file that decide whether the read tool takes it as binary.
+pub const READ_BINARY_PROBE: usize = 8000;
 /// The most files one grep or find walks.
 pub const WALK_FILES_MAX: u32 = 50_000;
 const LIBRARY_LS_ENTRIES_MAX: u32 = 4000;
@@ -749,7 +751,16 @@ pub fn has_nul(bytes: []const u8) bool {
 
 /// A NUL in the first bytes, or mostly invalid text.
 pub fn is_binary(arena: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!bool {
-    const probe = bytes[0..@min(bytes.len, BINARY_PROBE)];
+    return binary_prefix(arena, bytes, READ_BINARY_PROBE);
+}
+
+/// A NUL in the first `probe_bytes`, or mostly invalid text there.
+fn binary_prefix(
+    arena: std.mem.Allocator,
+    bytes: []const u8,
+    probe_bytes: usize,
+) error{OutOfMemory}!bool {
+    const probe = bytes[0..@min(bytes.len, probe_bytes)];
     if (std.mem.findScalar(u8, probe, 0) != null) return true;
     return (try model_text.clean(arena, probe)).binary;
 }
@@ -804,8 +815,8 @@ fn change_patch(
     old: []const u8,
     new: []const u8,
 ) error{OutOfMemory}!ChangePatch {
-    if (try is_binary(arena, old)) return .{};
-    if (try is_binary(arena, new)) return .{};
+    if (try binary_prefix(arena, old, BINARY_PROBE)) return .{};
+    if (try binary_prefix(arena, new, BINARY_PROBE)) return .{};
     const made = (try line_diff.patch(arena, old, new)) orelse return .{};
     return .{ .patch = made.text, .patch_coarse = if (made.coarse) true else null };
 }
@@ -7026,4 +7037,25 @@ test "harness files: a grep on a path that moved names the same name elsewhere i
             "{s}/src/git/vcs/.",
         .{root},
     ));
+}
+
+test "read: the binary check reads the first 8000 bytes of a file" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var late: [8005]u8 = @splat('x');
+    late[8000] = 0;
+    @memcpy(late[8001..], "tail");
+    try fixture.put("r/n8000", &late);
+    var early: [8004]u8 = @splat('x');
+    early[7999] = 0;
+    @memcpy(early[8000..], "tail");
+    try fixture.put("r/n7999", &early);
+    const page = try fixture.call(read, "{\"path\":\"r/n8000\",\"offset\":1,\"limit\":1}", false);
+    try testing.expect(!page.failed);
+    try testing.expect(std.mem.find(u8, page.text, "\n[1 long lines cut at 2000 bytes; " ++
+        "codemode read_all(path) gives the exact bytes]") != null);
+    const binary = try fixture.call(read, "{\"path\":\"r/n7999\",\"offset\":1,\"limit\":1}", false);
+    try testing.expect(binary.failed);
+    try testing.expectEqualStrings("r/n7999 is a binary file (8004 bytes)", binary.text);
 }
