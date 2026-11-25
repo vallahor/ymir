@@ -186,9 +186,12 @@ pub fn valid_check_args(args: []const []const u8) bool {
     return args.len == 1 or (args.len == 3 and std.mem.eql(u8, args[1], "--model"));
 }
 
+/// `text`: the descriptor file's bytes when the caller already read them with this bound; null
+/// reads the file here.
 pub fn provider_check(
     init: std.process.Init,
     args: []const []const u8,
+    text_read: ?[]const u8,
     out: *Writer,
     err: *Writer,
 ) !u8 {
@@ -200,7 +203,7 @@ pub fn provider_check(
         return EXIT_USAGE;
     }
     const model = if (args.len == 3) args[2] else "model-under-check";
-    const text = std.Io.Dir.cwd().readFileAlloc(
+    const text = text_read orelse std.Io.Dir.cwd().readFileAlloc(
         io,
         args[0],
         arena,

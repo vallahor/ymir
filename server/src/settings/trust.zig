@@ -1279,6 +1279,13 @@ test "workspace trust flags: a suffix argv error exits 2 before the save and cha
         const path = try arena.dupeSentinel(u8, try fixture.path(arena, name), 0);
         try testing.expectEqual(@as(c_int, 0), std.c.chmod(path, 0));
     }
+    // Files that read but pass the command's bound.
+    const big_lua = try arena.alloc(u8, @import("../script.zig").SOURCE_MAX + 1);
+    @memset(big_lua, ' ');
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "big.lua", .data = big_lua });
+    const big_json = try arena.alloc(u8, @import("../providers/descriptor.zig").JSON_BYTES_MAX + 1);
+    @memset(big_json, ' ');
+    try fixture.tmp.dir.writeFile(io, .{ .sub_path = "big.json", .data = big_json });
     const before = try folder_snapshot(arena, state);
     const cases = [_][]const []const u8{
         &.{ "-p", "" },
@@ -1288,8 +1295,12 @@ test "workspace trust flags: a suffix argv error exits 2 before the save and cha
         &.{ "--help", "--mode", "yolo" },
         &.{ "script", "missing.lua" },
         &.{ "script", "locked.lua" },
+        &.{ "script", "other" },
+        &.{ "script", "big.lua" },
         &.{ "provider-check", "missing.json" },
         &.{ "provider-check", "locked.json", "--model", "a/b" },
+        &.{ "provider-check", "other" },
+        &.{ "provider-check", "big.json" },
         &.{ "fake-provider", "--replay", "missing.jsonl" },
     };
     for ([_][]const u8{ "--trust", "--trust-save" }) |flag| {

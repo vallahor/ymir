@@ -42,12 +42,24 @@ const Suffix = struct {
     invocation: Invocation = .{},
     /// The fake provider's options, with its replay files read once.
     fake: ?ymir_server.providers.cli.FakeArgs = null,
+    /// The file operand of `script` or `provider-check`, read once with the command's own
+    /// bound: the command runs on these bytes, not on a second read.
+    operand: ?[]const u8 = null,
 };
 
-/// Does the file at `path` open for reading? A command operand that does not is an argv error.
-fn readable(io: std.Io, path: []const u8) bool {
-    std.Io.Dir.cwd().access(io, path, .{ .read = true }) catch return false;
-    return true;
+/// The file at `path` read with the bound that its command uses. A folder, a file that does
+/// not read or a file at the bound is an argv error.
+fn read_operand(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    bytes_max: u32,
+) error{OutOfMemory}!?[]const u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(bytes_max + 1)) catch |e|
+        switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
 }
 
 /// Validate the entire suffix without starting it or granting consent. Each command owns
@@ -69,7 +81,13 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
     switch (command) {
         .@"--trust", .@"--trust-save" => return null,
         .@"--version" => if (rest.len != 0) return null,
-        .script => if (rest.len == 0 or !readable(init.io, rest[0])) return null,
+        .script => {
+            if (rest.len == 0) return null;
+            const source_max = ymir_server.script.SOURCE_MAX;
+            const source = (try read_operand(arena, init.io, rest[0], source_max)) orelse
+                return null;
+            return .{ .operand = source };
+        },
         .update => if (rest.len != 1 or std.meta.stringToEnum(
             ymir_server.update.Option,
             rest[0],
@@ -89,7 +107,11 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
         },
         .@"plugin-check" => _ = (try ymir_server.plugin.check.parse(rest, err)) orelse return null,
         .@"provider-check" => {
-            if (!providers.valid_check_args(rest) or !readable(init.io, rest[0])) return null;
+            if (!providers.valid_check_args(rest)) return null;
+            const json_max = ymir_server.providers.descriptor.JSON_BYTES_MAX;
+            const text = (try read_operand(arena, init.io, rest[0], json_max)) orelse
+                return null;
+            return .{ .operand = text };
         },
         .@"fake-provider" => {
             const parsed = (try providers.parse_fake(arena, init.io, rest, err)) orelse return null;
@@ -132,6 +154,7 @@ pub fn main(os_init: std.process.Init) !u8 {
     }
     var granted: ?[]const u8 = null;
     var fake: ?ymir_server.providers.cli.FakeArgs = null;
+    var operand: ?[]const u8 = null;
     var first: usize = 1;
     if (command == .@"--trust" or command == .@"--trust-save") {
         const scope: ymir_server.settings.trust.Scope =
@@ -141,6 +164,7 @@ pub fn main(os_init: std.process.Init) !u8 {
             return 2;
         };
         fake = checked.fake;
+        operand = checked.operand;
         var options = checked.invocation;
         options.granted = &granted;
         const code = try ymir_server.settings.trust.run(init, scope, args[2..], options, err);
@@ -161,9 +185,9 @@ pub fn main(os_init: std.process.Init) !u8 {
     const providers = ymir_server.providers.cli;
     switch (command.?) {
         .@"--trust", .@"--trust-save" => unreachable,
-        .script => return ymir_server.script.run(init, rest, out, err),
+        .script => return ymir_server.script.run(init, rest, operand, out, err),
         .@"fake-provider" => return providers.fake_provider(init, rest, fake, out, err),
-        .@"provider-check" => return providers.provider_check(init, rest, out, err),
+        .@"provider-check" => return providers.provider_check(init, rest, operand, out, err),
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
         .@"--run" => return ymir_server.runner.process.run(init, rest, out, err, granted),
