@@ -174,7 +174,7 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
         var dir = try std.Io.Dir.cwd().openDir(io, fixture.project(), .{});
         defer dir.close(io);
         try dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const a = 1;\n" });
-        try dir.writeFile(io, .{ .sub_path = "b.py", .data = "a = 1\n" });
+        try dir.writeFile(io, .{ .sub_path = "b.toml", .data = "a = 1\n" });
     }
 
     var client: Client = try .init(gpa, io, .{ .name = "app-test", .timeout_ms = TIMEOUT_MS });
@@ -208,9 +208,8 @@ test "app: a real host: the prompt takes keys after a click, after a send and af
     _ = try t.settle(ctx, &app);
     try link.perform(&app, &client, arena, project);
     _ = try t.settle(ctx, &app);
-    // Every known grammar is built in, so the project shows no grammar notice; the prompt keeps
-    // the keys.
-    try testing.expect(!app.grammars.notice());
+    // The project's missing grammars show a notice; the prompt keeps the keys.
+    try testing.expect(app.grammars.notice());
     try testing.expect(app.current() != null);
     try testing.expectEqualStrings("", app.composer.text());
     try t.write_text("next");

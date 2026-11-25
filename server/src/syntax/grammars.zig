@@ -1,7 +1,7 @@
 //! The grammar tables: the grammars built into the binary (build.zig compiles their pinned
-//! `parser.c` and `scanner.c`) and the grammars ymir can download and compile on demand (none
-//! now), each with its outline query and the file extensions it reads. MANIFEST lists the
-//! sha256 of every source.
+//! `parser.c` and `scanner.c`) and the grammars ymir can download and compile on demand, each
+//! with its outline query and the file extensions it reads. MANIFEST lists the sha256 of every
+//! source.
 const std = @import("std");
 const assert = std.debug.assert;
 const ts = @import("ts.zig");
@@ -29,9 +29,9 @@ pub const Builtin = enum {
     bash,
 };
 
-/// The grammars ymir downloads and compiles when a file needs one: none is pinned now, so a
-/// file gets a built-in grammar, a user grammar or the line finder.
-pub const Download = enum {};
+/// The grammars ymir downloads and compiles after the user's consent (the Install notice) or
+/// with `auto_download` on.
+pub const Download = enum { toml, perl, html, kotlin, swift, css };
 
 extern fn tree_sitter_odin() *const ts.Language;
 extern fn tree_sitter_lua() *const ts.Language;
@@ -360,6 +360,7 @@ pub const DownloadEntry = struct {
     rev: []const u8,
     /// The grammar's name: the library exports `tree_sitter_<grammar>`.
     grammar: []const u8,
+    /// The outline query; "": none is pinned, so the line finder gives the definitions.
     outline: []const u8,
     extensions: []const []const u8,
     /// The sources (`src/*.c` are compiled), their headers and the licence.
@@ -376,7 +377,261 @@ pub const DownloadEntry = struct {
 /// user grammar's `local/` folder.
 pub const HIGHLIGHTS_PATH = "queries/highlights.scm";
 
-pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{});
+const PARSER_H = "180b893c8734778fd32f372dfbc27bd6ad1cd2221f26150b31256ff6716320d2";
+const ALLOC_H = "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea";
+const ARRAY_H = "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94";
+const MIT = "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1";
+
+pub const DOWNLOADS = std.EnumArray(Download, DownloadEntry).init(.{
+    .toml = .{
+        .repo = "tree-sitter/tree-sitter-toml",
+        .rev = "342d9be207c2dba869b9967124c679b5e6fd0ebe",
+        .grammar = "toml",
+        .outline = "",
+        .extensions = &.{"toml"},
+        .files = &.{
+            .{
+                .path = "src/parser.c",
+                .sha256 = "ad4d8d34ff35537ce029565132b97e04d3f77b4219b443fea5072965314193cc",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "59dcf6a51db3b53e4c33ac268221ce4e228c6855ca89d1e3f81786112120766f",
+            },
+            .{
+                .path = "src/tree_sitter/parser.h",
+                .sha256 = "ab104936984904469572a4e868149f7a22fb2929347f837ae6a1f9b790f1b173",
+            },
+            .{
+                .path = "LICENSE",
+                .sha256 = "b727eee929bee836e8102cecf749a795b199f291b58c885bcd81cae727ac5a46",
+            },
+        },
+        .queries = &.{
+            .{
+                .path = HIGHLIGHTS_PATH,
+                .sha256 = "788d7f2a11ececbc4daa52d7ff3571d910f03dffe857bf3d258d4bc4dc65ab2f",
+            },
+        },
+        .bytes = 142_812,
+    },
+    .perl = .{
+        .repo = "tree-sitter-perl/tree-sitter-perl",
+        .rev = "f48744e7ff7ae60b633fed4edf48151309901f3a",
+        .grammar = "perl",
+        .outline = "",
+        .extensions = &.{ "pl", "pm", "t" },
+        .files = &.{
+            .{
+                .path = "src/parser.c",
+                .sha256 = "7b1a7fed2836aa87813d215915d5807edb38c8033b8ee05bf9a5d11ad968c621",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "4c4c0bf82965a196079f8f4bce54589c92abaceff6801227bde4fe82e5e03694",
+            },
+            .{
+                .path = "src/bsearch.h",
+                .sha256 = "6f953a91955c72b1b6b063c34fa877c8b36f5b43c320083ad7361256e67b9484",
+            },
+            .{
+                .path = "src/tsp_intuit_keywords.h",
+                .sha256 = "e65b7139547077b59ad62cb109efcf73d420311706c9dc7b6f9831cb246f2c61",
+            },
+            .{
+                .path = "src/tsp_intuit_more.h",
+                .sha256 = "45ada959185bb4b15f4fe702d52f0aeb5cd992b64cb129248aa843644e6026a2",
+            },
+            .{
+                .path = "src/tsp_intuit_readline.h",
+                .sha256 = "9504b2ef7cce98bd3b22e2226ca05c1b63fd17b56ed3375bf72c4e429af42180",
+            },
+            .{
+                .path = "src/tsp_keywords.h",
+                .sha256 = "8d10471c477755b43d95dd200c1ba65c7ce626d092ac88317a0279900ef918c5",
+            },
+            .{
+                .path = "src/tsp_unicode.h",
+                .sha256 = "1c81d6e72511578b6ebcafc3e9002427207f5167a7d916b92e34b5f1c36fa01c",
+            },
+            .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
+            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
+            .{
+                .path = "src/tree_sitter/array.h",
+                .sha256 = "31e60a1bff6f715afacce03b5b70efe42b58371b4f9595dd4af52a577ff9608c",
+            },
+            .{
+                .path = "LICENSE",
+                .sha256 = "68a9a526ae357ed5a2f8ca5dabb14131b283554b69639bb04816088d4b1f2fa0",
+            },
+        },
+        .queries = &.{
+            .{
+                .path = HIGHLIGHTS_PATH,
+                .sha256 = "dfb82d2cff0cf6eb3e229da9cea3c2f85d09f083971e2822e6321bc15fbe4bf2",
+            },
+        },
+        .bytes = 29_313_654,
+    },
+    .html = .{
+        .repo = "tree-sitter/tree-sitter-html",
+        .rev = "bfa075d83c6b97cd48440b3829ab8d24a2319809",
+        .grammar = "html",
+        .outline = @embedFile("queries/html/outline.scm"),
+        .extensions = &.{ "html", "htm", "shtml" },
+        .files = &.{
+            .{
+                .path = "src/parser.c",
+                .sha256 = "75aea73263a2828ca4ac6b4dc572e9c062d66d7821c79f0d6e54447816f125f3",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "fef80b4f34828718a8c72a7e42de3670e85402456e4cbe146915c83a6bac2b89",
+            },
+            .{
+                .path = "src/tag.h",
+                .sha256 = "aaf1a10c8a2f685ef51a4aa6c01a2cbe166bff67eeccf6b9501a625b71f9ab70",
+            },
+            .{
+                .path = "src/tree_sitter/parser.h",
+                .sha256 = "8e819abdeba5866bf1aaf6e7b97522241c903d94a18395c6a75ed02984270ee8",
+            },
+            .{
+                .path = "src/tree_sitter/alloc.h",
+                .sha256 = "253b44a7b4313a7afd0c505c2fc6e7ce4b8e78955ebf4be3ea000532ec060673",
+            },
+            .{
+                .path = "src/tree_sitter/array.h",
+                .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+            },
+            .{ .path = "LICENSE", .sha256 = MIT },
+        },
+        .queries = &.{
+            .{
+                .path = HIGHLIGHTS_PATH,
+                .sha256 = "1ebb3811a8cdc054385b847a3aac6fbf7079faefd5b3dfab5bbad256cd5afdcf",
+            },
+        },
+        .bytes = 103_764,
+    },
+    .kotlin = .{
+        .repo = "fwcd/tree-sitter-kotlin",
+        .rev = "1852ea17b7f60fb3f9d84e0b1555d56b46b39fb1",
+        .grammar = "kotlin",
+        .outline = @embedFile("queries/kotlin/outline.scm"),
+        .extensions = &.{ "kt", "kts" },
+        .files = &.{
+            .{
+                .path = "src/parser.c",
+                .sha256 = "70f193db454cfb1315d17d2d85879619e4b62295325bc4cbd4fe0f9fb96098e1",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "8a300c7da25290d5de076605fb46cc6b53b188d99aa9e8f34e928dbb7191935f",
+            },
+            .{
+                .path = "src/tree_sitter/parser.h",
+                .sha256 = "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
+            },
+            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
+            .{ .path = "src/tree_sitter/array.h", .sha256 = ARRAY_H },
+            .{
+                .path = "LICENSE",
+                .sha256 = "948495f61768f7de26bcc61113d8cd95f50bbc15adb678c28c941c6c8fcd5903",
+            },
+        },
+        .queries = &.{
+            .{
+                .path = HIGHLIGHTS_PATH,
+                .sha256 = "34523c8d1508a3932095f1e591aa866c1abc0a046bcc569f9d92642327d9c152",
+            },
+            .{
+                .path = "queries/tags.scm",
+                .sha256 = "8e7a33f68e154cfff250089e2a6984c42e0c421f55d5d024a647058fe676e7f8",
+            },
+        },
+        .bytes = 33_779_505,
+    },
+    .swift = .{
+        .repo = "alex-pinkus/tree-sitter-swift",
+        .rev = "33e56e4e2a6455f3fd4e04cfe5c7a314d498612d",
+        .grammar = "swift",
+        .outline = @embedFile("queries/swift/outline.scm"),
+        .extensions = &.{ "swift", "swiftinterface" },
+        .files = &.{
+            .{
+                .path = "src/parser.c",
+                .sha256 = "9cd5e4b6914909cbd88bec5820ae9d681a762ac5e842c6102ae1c209a4a30622",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "9a09cf1de5ade5b1e3a21eed69b8fa4ddecbfbe52c373c64e28b0dffe1bf803e",
+            },
+            .{
+                .path = "src/tree_sitter/parser.h",
+                .sha256 = "a3eb18ef034b3f4255b965a26caa276f9cfe13a79573b402f1a12dc5018052aa",
+            },
+            .{
+                .path = "src/tree_sitter/alloc.h",
+                .sha256 = "253b44a7b4313a7afd0c505c2fc6e7ce4b8e78955ebf4be3ea000532ec060673",
+            },
+            .{
+                .path = "src/tree_sitter/array.h",
+                .sha256 = "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+            },
+            .{
+                .path = "LICENSE",
+                .sha256 = "3533cec129bb4bba015c0d61d86dd7c3b7e82110e4d2ff7837a01eff5bad5ccc",
+            },
+        },
+        .queries = &.{
+            .{
+                .path = HIGHLIGHTS_PATH,
+                .sha256 = "9aa851c43d1285b91fb46e7f17837d3a33064554e046ecdc56a94cc33f01f863",
+            },
+            .{
+                .path = "queries/tags.scm",
+                .sha256 = "6d3884e3f785d621128356a23ac81dfc438d9a853b8ee24b8070dc2caaf631ca",
+            },
+            .{
+                .path = "queries/locals.scm",
+                .sha256 = "0b1b3fc9f66cdd44bbc266777a2d2a249236a795abcb5a965a520e1a4cd11f38",
+            },
+        },
+        .bytes = 16_391_435,
+    },
+    .css = .{
+        .repo = "tree-sitter/tree-sitter-css",
+        .rev = "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f",
+        .grammar = "css",
+        .outline = @embedFile("queries/css/outline.scm"),
+        .extensions = &.{"css"},
+        .files = &.{
+            .{
+                .path = "src/parser.c",
+                .sha256 = "2e5150071220012ee635ac9e2119f4f3a93e0b51a7a3b69ab0cd87c18cf5e51e",
+            },
+            .{
+                .path = "src/scanner.c",
+                .sha256 = "18dae8c8c4f515f28a3dc7ffb5bda259b06013a752921dc411a2fad8ecf78988",
+            },
+            .{ .path = "src/tree_sitter/parser.h", .sha256 = PARSER_H },
+            .{ .path = "src/tree_sitter/alloc.h", .sha256 = ALLOC_H },
+            .{ .path = "src/tree_sitter/array.h", .sha256 = ARRAY_H },
+            .{
+                .path = "LICENSE",
+                .sha256 = "c5cfb43042b6b72045f4ba997834d0a7786d2793d91680868b5815b39f14fc78",
+            },
+        },
+        .queries = &.{
+            .{
+                .path = HIGHLIGHTS_PATH,
+                .sha256 = "23f7948a3817a0d06d7120158c3bee4ec5b58daa77e524985a4738b364db17b2",
+            },
+        },
+        .bytes = 529_028,
+    },
+});
 
 /// A grammar ready to parse: its id (a store folder name), its language, its outline query and
 /// its highlight query ("": none, so no span).
