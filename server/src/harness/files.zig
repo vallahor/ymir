@@ -1283,7 +1283,8 @@ fn list_matching(
         const output = searcher.rg_paths(arena, start, pattern, stop) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled, error.Timeout => |cause| return .{
-                .failure = try stopped(arena, "find", cause),
+                .backend = .rg,
+                .failure = try listing_stopped(arena, .rg, cause),
             },
         };
         if (output) |answer| switch (answer) {
@@ -1303,7 +1304,7 @@ fn list_matching(
                     }
                     try result.files.append(arena, name);
                 }
-                try filter_candidates(arena, context, start, &result);
+                try filter_candidates(arena, context, start, &result, stop);
                 std.mem.sort([]const u8, result.files.items, {}, path_less);
                 return result;
             },
@@ -1317,7 +1318,7 @@ fn list_matching(
                 .failure = try stopped(arena, "find", cause),
             },
         };
-    try filter_candidates(arena, context, start, &result);
+    try filter_candidates(arena, context, start, &result, stop);
     return result;
 }
 
@@ -1336,14 +1337,29 @@ fn search_admits(
     return (try scope.check(scope.context, arena, real)).len == 0;
 }
 
+fn listing_stopped(
+    arena: std.mem.Allocator,
+    backend: Searcher.Backend,
+    cause: Stop.Error,
+) error{OutOfMemory}!Result {
+    if (backend == .rg and cause == error.Canceled)
+        return .{ .failed = true, .text = "search cancelled" };
+    return stopped(arena, "find", cause);
+}
+
 fn filter_candidates(
     arena: std.mem.Allocator,
     context: *const Context,
     start: []const u8,
     result: *Walk,
+    stop: Stop,
 ) error{OutOfMemory}!void {
     var kept: usize = 0;
     for (result.files.items) |name| {
+        stop.check() catch |err| {
+            result.failure = try listing_stopped(arena, result.backend, err);
+            return;
+        };
         const full = try std.fs.path.join(arena, &.{ start, name });
         if (!try search_admits(arena, context, full)) {
             result.dropped += 1;
@@ -3154,7 +3170,11 @@ pub fn find(
         .failed = true,
         .details_json = backend_details,
     };
-    if (walked.unlisted) |unlisted| return unlisted_failure(arena, unlisted);
+    if (walked.unlisted) |unlisted| {
+        var failure = try unlisted_failure(arena, unlisted);
+        failure.details_json = backend_details;
+        return failure;
+    }
     const prefix = try walk_prefix(arena, context, full);
     // Sorted before the limit: the cut keeps the first paths in this order.
     std.mem.sort([]const u8, walked.files.items, {}, path_less);
@@ -4646,6 +4666,47 @@ test "harness files: internal byte reads return bounded pieces and the file size
     const ordinary = try fixture.call(read, "{\"path\":\".env\"}", false);
     try testing.expect(ordinary.failed);
     try testing.expectEqualStrings(ordinary.text, hidden.text);
+}
+
+test "harness files: find failures report the backend that answered" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .rg,
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (searcher.rg == null) return error.SkipZigTest;
+    const args = Args.parse(arena, "{\"pattern\":\"*\"}");
+    var canceled: std.atomic.Value(bool) = .init(true);
+    const stopped_find = try find(arena, &fixture.context, args, false, .{
+        .searcher = &searcher,
+        .stop = .after_ms(io, &canceled, 5000),
+    });
+    try testing.expect(stopped_find.failed);
+    try testing.expectEqualStrings("search cancelled", stopped_find.text);
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", stopped_find.details_json);
+    try fixture.put("locked/file", "x");
+    try fixture.tmp.dir.setFilePermissions(io, "locked", .fromMode(0), .{});
+    defer fixture.tmp.dir.setFilePermissions(io, "locked", .fromMode(0o700), .{}) catch unreachable;
+    searcher.set_order(.builtin);
+    const folder = try find(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"*\",\"path\":\"locked\"}"),
+        false,
+        .{ .searcher = &searcher, .stop = .{ .io = io } },
+    );
+    try testing.expect(folder.failed);
+    try testing.expectEqualStrings(try arena.print("cannot list {s}/locked: {s}", .{
+        fixture.context.root, missing_path.word(error.AccessDenied),
+    }), folder.text);
+    try testing.expectEqualStrings("{\"search\":\"odin\"}", folder.details_json);
 }
 
 test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
