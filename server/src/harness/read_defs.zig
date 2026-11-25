@@ -4334,3 +4334,38 @@ test "read defs: a byte cut names the total and the next offset, a long line its
     try testing.expect(std.mem.find(u8, cut.text, "… [line cut: 2000 of 3000 bytes shown]\n" ++
         "[1 long lines cut at 2000 bytes; codemode read_all(path) gives the exact bytes]\n") != null);
 }
+
+test "read defs: fractional and text offsets read as the defaults, a cancel flag is ignored" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("a", "first\r\nsecond\n");
+    // A direct read never checks the cancel flag; a batch checks it before the start.
+    var stop: std.atomic.Value(bool) = .init(true);
+    fixture.context.stop = &stop;
+    const whole = "path: a\nlines: 1-2 of 2\ntext[2\t]{line\ttext:raw}:\n  1\tfirst\n  2\tsecond\n";
+    const Case = struct { args: []const u8, failed: bool, text: []const u8 };
+    const cases = [_]Case{
+        .{ .args = "{\"path\":\"a\"}", .failed = false, .text = whole },
+        .{
+            .args = "{\"path\":\"a\",\"offset\":1.9,\"limit\":1.1}",
+            .failed = false,
+            .text = "path: a\nlines: 1-1 of 2\ntext[1\t]{line\ttext:raw}:\n  1\tfirst\n",
+        },
+        .{ .args = "{\"path\":\"a\",\"offset\":\"bad\",\"limit\":\"bad\"}", .failed = false, .text = whole },
+        .{
+            .args = "{\"path\":\".\"}",
+            .failed = true,
+            .text = ". is a folder, not a file: list it with ls{path=...} or " ++
+                "find{pattern=\"dir/**/*.ext\"}",
+        },
+    };
+    for (cases) |case| {
+        const result = try fixture.call(files.read, case.args, false);
+        try testing.expectEqual(case.failed, result.failed);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    const absent = try fixture.call(files.read, "{\"path\":\"absent\"}", false);
+    try testing.expect(absent.failed);
+    try testing.expect(std.mem.startsWith(u8, absent.text, "cannot read absent: Not_Exist"));
+}
