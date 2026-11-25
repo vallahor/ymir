@@ -74,7 +74,8 @@
 - Gate tests: `zig build test -Dgui --summary all`; check GUI test counts and zero leaks.
 - Also run `zig build conformance`, `zig build doc_check`, and the parity step below.
 - Hash both `a0301b53d` binaries; match the [pins](.ymir/local/runs/parity-run-recipe.md).
-- Run `zig build codemode_parity -Dparity_reference=BIN` with the recipe's adjacent `fake_provider`.
+- Run `zig build codemode_parity -Dparity_reference=BIN` with the recipe's adjacent `fake_provider`. It runs each
+  search case on three arms (fff, rg, the walk) and needs `YMIR_FFF_LIB` and rg in `/opt/homebrew/bin`.
 - Give each archive gate lane private `.zig-cache`, `zig-out` and `TMPDIR` paths; compare paths.
 - In the build slot, check for at least 13 GiB free and a local cache below 976562 KiB.
 - A bench, a probe and the gate run the configuration that the release ships: the fff library present
