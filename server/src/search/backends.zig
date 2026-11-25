@@ -93,7 +93,17 @@ const RG_READ_MS: u64 = 50;
 /// The most reads of rg's output: the deadline or the output limit normally ends it first.
 const RG_READS_MAX: u32 = 1_000_000;
 /// The most arguments of one rg call.
-const RG_ARGS_MAX = 24;
+const RG_ARGS_MAX = 32;
+
+// Exclude the complement of the four sample suffixes. Unlike positive globs, these
+// cannot add hidden files that the original pattern did not select.
+const ENV_FLOOR = [_][]const u8{
+    "-g", "!.env", "-g", "!.env.", "-g",
+    "!.env.{*[^et],e,*[^lt]e,le,*[^p]le,ple,*[^m]ple,mple,*[^a]mple,ample," ++
+        "*[^sx]ample,*[^.]sample,xample,*[^e]xample,*[^.]example,te,*[^a]te,ate," ++
+        "*[^l]ate,late,*[^p]late,plate,*[^m]plate,mplate,*[^e]mplate,emplate," ++
+        "*[^t]emplate,*[^.]template,t,*[^s]t,st,*[^i]st,ist,*[^d]ist,*[^.]dist}",
+};
 /// The most folders between the root and a scoped rg search; a deeper scope goes to the walk.
 const RG_SCOPE_DEPTH_MAX = 256;
 /// The most search folders whose fff coverage verdict is kept.
@@ -598,6 +608,7 @@ pub fn rg_lines(
     });
     if (!request.one and request.glob.len > 0)
         argv.appendSliceAssumeCapacity(&.{ "-g", request.glob, "-g", "!.git" });
+    if (!request.one) argv.appendSliceAssumeCapacity(&ENV_FLOOR);
     argv.appendSliceAssumeCapacity(&.{ "-e", request.pattern, if (request.one) full else "." });
     const cwd = if (request.one) std.fs.path.dirname(full) orelse full else full;
     return searcher.rg_output(arena, cwd, argv.items, stop);
@@ -612,11 +623,8 @@ pub fn rg_paths(
 ) Error!?Output {
     if (searcher.order.load(.acquire) == .builtin) return null;
     const program = searcher.rg orelse return null;
-    return searcher.rg_output(arena, cwd, &.{
-        program, "--no-config", "--files", "--null", "--color", "never",
-        "-g",    pattern,       "-g",      "!.git",  "-g",      "!.ymir/local",
-        ".",
-    }, stop);
+    const argv = [_][]const u8{ program, "--no-config", "--files", "--null", "--color", "never", "-g", pattern, "-g", "!.git", "-g", "!.ymir/local" } ++ ENV_FLOOR ++ .{"."};
+    return searcher.rg_output(arena, cwd, &argv, stop);
 }
 
 fn by_rg(
@@ -690,6 +698,7 @@ fn by_rg(
         },
         .list => argv.appendAssumeCapacity("--files"),
     }
+    argv.appendSliceAssumeCapacity(&ENV_FLOOR);
     argv.appendSliceAssumeCapacity(&.{ "--", path });
     var child = std.process.spawn(io, .{
         .argv = argv.items,
