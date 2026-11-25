@@ -4220,3 +4220,65 @@ test "read defs: a folder symbol search over the file limit, a guess or a cancel
         std.mem.find(u8, cancelled_read.details_json, "\"incomplete\":true") != null,
     );
 }
+
+test "read defs: a kinds body read over the read cap lists the rest with their ranges" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    // The reference's fixture: 40 procedures of about 2 KB each.
+    var big: std.ArrayList(u8) = .empty;
+    try big.appendSlice(arena, "package big\n");
+    for (0..40) |index| {
+        try big.print(arena, "\nbig_{d:0>2} :: proc() {{\n", .{index});
+        for (0..40) |_| try big.appendSlice(
+            arena,
+            "\tx := \"padding padding padding padding padding\"\n",
+        );
+        try big.appendSlice(arena, "}\n");
+    }
+    try fixture.put("big.odin", big.items);
+    const body_args = "{\"path\":\"big.odin\",\"kinds\":[\"function\"],\"body\":true}";
+    const body = try fixture.call(files.read, body_args, false);
+    try testing.expect(!body.failed);
+    try testing.expect(body.text.len <= files.READ_TEXT_MAX + 4096);
+    try testing.expect(std.mem.find(u8, body.text, "big_00 · big.odin:3-44 · 42 lines\n") != null);
+    const note = std.mem.find(u8, body.text, " more definitions over the 50 KB read cap: " ++
+        "read them with symbols=[...] or offset/limit]\nbig_") orelse 0;
+    try testing.expect(note > 0);
+    try testing.expect(std.mem.endsWith(u8, body.text, "big_39 (function) big.odin:1680-1721\n"));
+    const named_args = "{\"path\":\"big.odin\",\"symbols\":[\"big_00\",\"big_39\"],\"json\":true}";
+    const named = try fixture.call(files.read, named_args, false);
+    try testing.expect(std.mem.find(u8, named.text, "\"name\":\"big_39\"") != null);
+    try testing.expect(std.mem.find(u8, named.text, "\"more\"") == null);
+    const listed_args = "{\"path\":\"big.odin\",\"kinds\":[\"function\"],\"body\":true," ++
+        "\"json\":true}";
+    const listed = try fixture.call(files.read, listed_args, false);
+    // JSON escapes add to the text.
+    try testing.expect(std.mem.find(
+        u8,
+        listed.text,
+        ",\"more\":[{\"path\":\"big.odin\",\"name\":\"big_",
+    ) != null);
+    try testing.expect(listed.text.len <= files.READ_TEXT_MAX * 5 / 4);
+    // A file over the outline size with a grammar: the outline.
+    const outline = try fixture.call(files.read, "{\"path\":\"big.odin\"}", false);
+    try testing.expect(std.mem.startsWith(u8, outline.text, "[big.odin is "));
+    try testing.expect(std.mem.find(u8, outline.text, " KB, 1721 lines: its outline; full=true " ++
+        "reads it all, symbols=[...] the definitions, offset/limit a range]\nsummary: 40 " ++
+        "definitions in big.odin (odin)\nshown: all\nsymbols[40]{lines,kind,name}:\n" ++
+        "  3-44,function,big_00\n") != null);
+    // full=true, an offset or a file with no grammar: the lines.
+    try fixture.put("big.txt", big.items);
+    const line_args = [_][]const u8{
+        "{\"path\":\"big.odin\",\"full\":true}",
+        "{\"path\":\"big.odin\",\"offset\":1}",
+        "{\"path\":\"big.txt\"}",
+    };
+    for (line_args) |args| {
+        const lines = try fixture.call(files.read, args, false);
+        try testing.expect(
+            std.mem.find(u8, lines.text, "{line\ttext:raw}:\n  1\tpackage big\n") != null,
+        );
+    }
+}
