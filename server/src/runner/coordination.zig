@@ -277,6 +277,7 @@ pub fn helpers(coordination: *Coordination) helpers_module.Coordination {
     return .{
         .context = coordination,
         .native_wait = coordination.coord_ready,
+        .worker_wait = coordination.coordinator.worker_caller(),
         .call = helper_call,
         .test_record = record_test,
         .claims = claims_of_caller,

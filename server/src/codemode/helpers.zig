@@ -574,6 +574,9 @@ pub const Coordination = struct {
     context: *anyopaque,
     /// The native wait tools belong to the same caller as this helper set.
     native_wait: bool = false,
+    /// The caller is a worker run: its tools.wait is the catalog wait tool, which ends the
+    /// turn. The global wait{} stays the helper.
+    worker_wait: bool = false,
     /// `stop` is the codemode run's stop: a call that waits (wait{}) ends when it is set.
     call: *const fn (
         context: *anyopaque,

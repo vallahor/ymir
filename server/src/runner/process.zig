@@ -4187,6 +4187,8 @@ test "runner process: the coordination caller has the role of the run's agent; a
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
         try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
+        // A worker run's tools.wait in codemode is the catalog wait tool.
+        try testing.expect(coordination.helpers().worker_wait);
     }
     // A session runner calls as `sup:<session>`, with the role of main.
     var coordination: Coordination = undefined;
@@ -4206,6 +4208,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
     defer coordination.deinit();
     try testing.expectEqual(Coordinator.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
+    try testing.expect(!coordination.helpers().worker_wait);
 }
 
 test "runner process: a worker turn writes one usage line per model call before its end line" {

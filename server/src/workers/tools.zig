@@ -2843,15 +2843,18 @@ fn wait_text(field: ?std.json.Value) error{NotJson}![]const u8 {
     };
 }
 
+/// Whether the caller is a worker run: a session's caller is `sup:<session>`.
+pub fn worker_caller(coordinator: *const Coordinator) bool {
+    return !std.mem.startsWith(u8, coordinator.caller.id, SESSION_PREFIX);
+}
+
 /// The `for` values of wait, each a kind of run_module.WaitKind.
 const WaitFor = enum { message, reply, worker, children, timer };
 
 /// wait{for, arg?, seconds?}: a worker's turn ends after this batch and its run sleeps
 /// without a process until what it names comes. The texts are the reference's (wait_tool).
 fn wait(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
-    if (std.mem.startsWith(u8, coordinator.caller.id, SESSION_PREFIX)) {
-        return .{ .text = WAIT_NOT_WORKER, .failed = true };
-    }
+    if (!coordinator.worker_caller()) return .{ .text = WAIT_NOT_WORKER, .failed = true };
     const args = wait_args(arena, args_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotJson => return .{ .text = "wait: the arguments are not JSON", .failed = true },
