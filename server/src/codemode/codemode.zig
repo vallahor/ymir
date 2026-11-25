@@ -4156,7 +4156,7 @@ fn give_result(
         try value.str_copy(&ev.o, ev.arena, text);
     const exit_field = form.structured and kept == .bash and
         value.raw_get_str(&ev.o, v.u.t, "exit").kind != .nil;
-    if (form.structured and !exit_field and form.note.len > 0) try value.raw_set_str(
+    if (form.structured and kept != .bash and form.note.len > 0) try value.raw_set_str(
         &ev.o,
         ev.arena,
         v.u.t,
@@ -4196,7 +4196,7 @@ fn give_result(
 /// Build the script result from the public fields of the completion, not its wire details.
 fn bash_run(
     ev: *Eval,
-    details: TableId,
+    details: []const u8,
     text: []const u8,
     ok: bool,
     status_only: bool,
@@ -4204,6 +4204,36 @@ fn bash_run(
     const store = &ev.o;
     const arena = ev.arena;
     const out = try value.new_table(store, arena, 0, .object);
+    const rendered = try value.str_copy(store, arena, text);
+    try value.raw_set_str(store, arena, out, "text", rendered);
+    const metadata = try bash_metadata(ev, details);
+    if (metadata.kind != .table or value.raw_get_str(store, metadata.u.t, "exit").kind == .nil) {
+        if (ok) {
+            try value.raw_set_str(store, arena, out, "metadata", metadata);
+        } else {
+            try value.raw_set_str(store, arena, out, "ok", value.bool_value(false));
+            try value.raw_set_str(store, arena, out, "error", rendered);
+        }
+        return helpers.text_result(ev, out);
+    }
+    return completed_bash(ev, out, metadata.u.t, ok, status_only);
+}
+
+const COMPLETION_BYTES_MAX = 16 * 1024;
+
+fn bash_metadata(ev: *Eval, encoded: []const u8) LuaFailure!Value {
+    if (encoded.len == 0 or encoded.len > COMPLETION_BYTES_MAX) return NIL;
+    const store = &ev.o;
+    const arena = ev.arena;
+    const raw = try value.str_copy(store, arena, encoded);
+    const decoded = switch (try json.decode_text(ev, raw, @intCast(encoded.len))) {
+        .ok => |v| v,
+        .err => return NIL,
+    };
+    if (decoded.kind != .table or store.tables.items(.meta)[@backingInt(decoded.u.t)] != .object) {
+        return NIL;
+    }
+    const details = decoded.u.t;
     const metadata = try value.new_table(store, arena, 0, .object);
     inline for (.{ "exit", "ms", "lines", "bytes" }) |key| {
         const v = value.raw_get_str(store, details, key);
@@ -4221,6 +4251,18 @@ fn bash_run(
             try value.raw_set_str(store, arena, metadata, key, v);
         }
     }
+    return value.table_value(metadata);
+}
+
+fn completed_bash(
+    ev: *Eval,
+    out: TableId,
+    metadata: TableId,
+    ok: bool,
+    status_only: bool,
+) LuaFailure!Value {
+    const store = &ev.o;
+    const arena = ev.arena;
     const job = value.raw_get_str(store, metadata, "job");
     const killed = value.raw_get_str(store, metadata, "killed");
     const Kill = enum { timeout, cancelled };
@@ -4241,7 +4283,6 @@ fn bash_run(
         tail = try value.str_copy(store, arena, "");
     }
     try value.raw_set_str(store, arena, out, "tail", tail);
-    try value.raw_set_str(store, arena, out, "text", try value.str_copy(store, arena, text));
     try value.raw_set_str(store, arena, out, "ok", value.bool_value(ok));
     try value.raw_set_str(store, arena, out, "timed_out", value.bool_value(timed_out));
     try value.raw_set_str(store, arena, out, "metadata", value.table_value(metadata));
@@ -4259,6 +4300,9 @@ fn structured_value(
     text: []const u8,
     form: CallForm,
 ) LuaFailure!Value {
+    if (kept == .bash) {
+        return bash_run(ev, result.details_json, text, !result.failed, form.status_only);
+    }
     var t: TableId = undefined;
     const decoded = if (result.details_json.len > 0) try json.decode(
         ev,
@@ -4266,9 +4310,6 @@ fn structured_value(
     ) else NIL;
     if (decoded.kind == .table) {
         t = decoded.u.t;
-        if (kept == .bash and value.raw_get_str(&ev.o, t, "exit").kind != .nil) {
-            return bash_run(ev, t, text, !result.failed, form.status_only);
-        }
     } else {
         t = try value.new_table(&ev.o, ev.arena, 0, .object);
     }

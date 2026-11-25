@@ -21,6 +21,7 @@ const Fake = struct {
     /// Set at each call: a test waits for a call of a streamed run.
     started: std.Io.Event = .unset,
     tools: []const Tool = &TOOLS,
+    completion: ?[]const u8 = null,
 
     const TOOLS = [_]Tool{
         .{
@@ -90,6 +91,8 @@ const Fake = struct {
         ) != null;
         const details = if (!structured)
             ""
+        else if (fake.completion) |completion|
+            completion
         else if (failed)
             "{\"exit\":1}"
         else if (raw_read)
@@ -700,6 +703,35 @@ test "codemode: structured bash serializes the run and its metadata" {
     errdefer std.debug.print("{s}\n", .{r.result.text});
     try testing.expect(!r.result.failed);
     try expect_has(r.result.text, "bash envelope");
+}
+
+test "codemode: bash validates its completion before it gives the script a run" {
+    var bytes: [16 * 1024 + 1]u8 = @splat(' ');
+    const detail = "{\"exit\":-1,\"warm\":true}";
+    @memcpy(bytes[0..detail.len], detail);
+    for (
+        [_][]const u8{ bytes[0 .. bytes.len - 1], &bytes, "{}", "bad", "{\"exit\":true}" },
+        0..,
+    ) |completion, i| {
+        var r: Run = .init();
+        defer r.deinit();
+        r.fake.completion = completion;
+        const program = if (i == 0)
+            "assert(d.exit == -1 and d.metadata.exit == -1 and not d.ok); " ++
+                "assert(d.metadata.warm == nil and d.error == nil)"
+        else
+            "assert(d.ok == false and d.error == d.text and d.text == b.text); " ++
+                "local n=0; for k in pairs(d) do n=n+1 end; assert(n==3)";
+        const code = try r.arena.allocator().print(
+            "local b=tools.bash({{command='bad',fail=true,expect='any'}},{{structured=true}});" ++
+                "local d=json.decode(json.encode(b)); {s}; return 'accepted'",
+            .{program},
+        );
+        try r.go(code, r.opts());
+        errdefer std.debug.print("case {d}: {s}\n", .{ i, r.result.text });
+        try testing.expect(!r.result.failed);
+        try testing.expectEqualStrings("accepted", r.result.text);
+    }
 }
 
 test "codemode: failed calls include the note for an ignored field" {
