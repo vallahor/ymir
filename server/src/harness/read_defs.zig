@@ -792,6 +792,8 @@ fn folder_outline(
     bare: bool,
 ) Allocator.Error!Result {
     const walked = try files.walk_matching(arena, context, full, "**/*");
+    if (walked.failure) |failure| return failure;
+    if (walked.unlisted) |unlisted| return files.unlisted_failure(arena, unlisted);
     const prefix = try files.walk_prefix(arena, context, full);
     var shown_files: std.ArrayList([]const Entry) = .empty;
     var all: std.ArrayList(Entry) = .empty;

@@ -1140,6 +1140,7 @@ fn edit_batch(
 
 pub const Walk = struct {
     dropped: u32 = 0,
+    failure: ?Result = null,
     /// Paths relative to the walk's start, in name order (depth first).
     files: std.ArrayList([]const u8) = .empty,
     truncated: bool = false,
@@ -1219,10 +1220,10 @@ pub fn walk_matching(
     if (library == null) if (context.searcher) |searcher| {
         const output = searcher.rg_paths(arena, start, pattern, stop) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.Timeout => return .{ .truncated = true },
+            error.Canceled, error.Timeout => |cause| return .{ .failure = try stopped(arena, "find", cause) },
         };
         if (output) |answer| switch (answer) {
-            .failure => return .{ .unlisted = .{ .path = start, .cause = error.AccessDenied } },
+            .failure => |note| return .{ .failure = .{ .failed = true, .text = note } },
             .bytes => |bytes| {
                 var result: Walk = .{ .backend = .rg };
                 var paths = std.mem.splitScalar(u8, bytes, 0);
@@ -1245,7 +1246,7 @@ pub fn walk_matching(
     var result = walk_until(arena, context.io, top, start, stop, library, override) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled, error.Timeout => unreachable,
+            error.Canceled, error.Timeout => |cause| return .{ .failure = try stopped(arena, "find", cause) },
         };
     try filter_candidates(arena, context, start, &result);
     return result;
@@ -4365,6 +4366,42 @@ test "harness files: searches omit a refused descendant and keep the admitted si
         try testing.expect(std.mem.find(u8, outline.text, "omitted") == null);
         try testing.expect(std.mem.find(u8, outline.text, "visible") != null);
     }
+}
+
+test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const io = testing.io;
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data = "#!/bin/sh\ncase $2 in --files) echo 'rg: listing error' >&2; exit 2;; esac\n" ++
+            "exec 1>&- 2>&-; exec sleep 3\n",
+    });
+    var searcher: Searcher = .init(testing.allocator, io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = fixture.context.root, .order = .rg });
+    fixture.context.searcher = &searcher;
+    const start = Io.Clock.Timestamp.now(io, .awake);
+    const rows = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"hit"}
+    ), false, .{ .searcher = &searcher, .stop = .after_ms(io, null, 200) });
+    try testing.expect(rows.failed);
+    try testing.expectEqualStrings("grep stopped at its 120 s limit: narrow the path or the pattern", rows.text);
+    try testing.expect(start.untilNow(io).raw.toMilliseconds() < 2000);
+    const args = "{\"path\":\".\",\"outline\":true}";
+    const outline = try fixture.call(read, args, false);
+    try testing.expect(outline.failed);
+    try testing.expectEqualStrings("search failed (exit 2): listing error", outline.text);
+    var stop: std.atomic.Value(bool) = .init(true);
+    fixture.context.stop = &stop;
+    searcher.set_order(.builtin);
+    const canceled = try fixture.call(read, args, false);
+    try testing.expect(canceled.failed);
+    try testing.expectEqualStrings(catalog.INTERRUPTED, canceled.text);
 }
 
 test "harness files: rg records survive the enrichment limit with their context" {

@@ -524,6 +524,42 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
 
 const Output = union(enum) { bytes: []const u8, failure: []const u8 };
 
+// Pipe EOF does not imply process exit. Leave the child owned by the caller until
+// exit, so its deferred kill reaps a process that exceeds the deadline.
+fn wait_rg(child: *std.process.Child, stop: Stop) Stop.Error!?std.process.Child.Term {
+    const id = child.id.?;
+    for (0..RG_READS_MAX) |_| {
+        try stop.check();
+        if (builtin.os.tag == .windows) {
+            const windows = std.os.windows;
+            const immediate: i64 = 0;
+            switch (windows.ntdll.NtWaitForSingleObject(id, .FALSE, &immediate)) {
+                .WAIT_0 => return child.wait(stop.io) catch null,
+                .TIMEOUT => {},
+                else => return null,
+            }
+        } else {
+            var status: c_int = 0;
+            const pid = std.c.waitpid(id, &status, std.c.W.NOHANG);
+            if (pid == id) {
+                if (child.stdout) |file| file.close(stop.io);
+                if (child.stderr) |file| file.close(stop.io);
+                child.stdout = null;
+                child.stderr = null;
+                child.id = null;
+                const raw: u32 = @bitCast(status);
+                return if (std.c.W.IFEXITED(raw))
+                    .{ .exited = std.c.W.EXITSTATUS(raw) }
+                else
+                    .{ .unknown = raw };
+            }
+            if (pid < 0 and std.c.errno(pid) != .INTR) return null;
+        }
+        try stop.io.sleep(.fromMilliseconds(@intCast(stop.left_ms(RG_READ_MS))), .awake);
+    }
+    return error.Timeout;
+}
+
 /// Null means that rg did not start. A search error is an answer, not a fallback.
 fn rg_output(
     searcher: *Searcher,
@@ -562,7 +598,8 @@ fn rg_output(
             return .{ .failure = "search failed: rg output exceeded the byte limit" };
     } else return error.Timeout;
     multi.checkAnyError() catch return .{ .failure = "search failed: could not read rg output" };
-    const term = child.wait(io) catch return .{ .failure = "search failed: rg did not finish" };
+    const term = try wait_rg(&child, stop) orelse
+        return .{ .failure = "search failed: rg did not finish" };
     if (term != .exited) return .{ .failure = "search failed: rg did not finish" };
     if (term.exited <= 1) return .{ .bytes = try multi.toOwnedSlice(0) };
     const errors = std.mem.trim(u8, multi.reader(1).buffered(), " \r\n\t");
@@ -740,7 +777,7 @@ fn by_rg(
     const output = try multi.toOwnedSlice(0);
     if (!cut) {
         multi.checkAnyError() catch return null;
-        const term = child.wait(io) catch return null;
+        const term = try wait_rg(&child, stop) orelse return null;
         switch (term) {
             // 1: no file matched.
             .exited => |code| if (code > 1) return null,
