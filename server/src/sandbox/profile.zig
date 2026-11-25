@@ -346,6 +346,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             .{ .path = try grant_path(arena, io, rule.path) orelse continue }
         else
             try marked_path(arena, io, rule.path, &unresolved);
+        if (rules.items.len == LIST_MAX) return error.TooManyEntries;
         try rules.append(arena, .{
             .path = entry.path,
             .retry_name = entry.retry_name,
@@ -373,6 +374,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
             if ((rule.retry_name == null) != (entry.retry_name == null)) continue;
             if (std.mem.eql(u8, rule.path, entry.path)) continue :files;
         }
+        if (rules.items.len == LIST_MAX) return error.TooManyEntries;
         if (entry.retry_name) |name| try file_retries.append(arena, name);
         try append_unique(arena, &protected, entry.path);
         try rules.append(arena, .{
@@ -386,6 +388,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     var own_names: std.ArrayList([]const u8) = .empty;
     for (inputs.own) |tree| {
         const real = try grant_path(arena, io, tree) orelse continue;
+        if (own.items.len == LIST_MAX) return error.TooManyEntries;
         try own.append(arena, real);
         try own_names.append(arena, tree);
     }
@@ -404,6 +407,7 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     for (inputs.deny) |item| {
         const folder = is_folder(io, item.pattern);
         const tree = glob_tree(item.pattern, folder) orelse continue;
+        if (deny.items.len == LIST_MAX) return error.TooManyEntries;
         const entry = try marked_path(arena, io, tree, &unresolved);
         try deny.append(arena, .{
             .path = entry.path,
@@ -418,12 +422,6 @@ pub fn build(arena: std.mem.Allocator, io: std.Io, inputs: Inputs) BuildError!Pr
     var socket_errors: std.ArrayList([]const u8) = .empty;
     for (names, sockets) |name, *socket| {
         socket.* = try denial_path(arena, io, name, &socket_errors);
-    }
-
-    if (write.items.len > LIST_MAX or rules.items.len > LIST_MAX or hide.items.len > LIST_MAX or
-        deny.items.len > LIST_MAX or own.items.len > LIST_MAX)
-    {
-        return error.TooManyEntries;
     }
 
     var profile: Profile = .{
@@ -483,6 +481,7 @@ fn git_rules(
     const git = try std.fs.path.join(arena, &.{ root, ".git" });
     if (!is_folder(io, git)) return;
     for ([_][]const u8{ "hooks", "config", "config.worktree" }) |name| {
+        if (rules.items.len == LIST_MAX) return error.TooManyEntries;
         try rules.append(
             arena,
             .{ .path = try std.fs.path.join(arena, &.{ git, name }), .write = false },
@@ -496,6 +495,7 @@ fn git_rules(
     while (count < WORKTREES_MAX) : (count += 1) {
         const entry = (iterator.next(io) catch return) orelse return;
         if (entry.kind != .directory) continue;
+        if (rules.items.len == LIST_MAX) return error.TooManyEntries;
         try rules.append(arena, .{
             .path = try std.fs.path.join(arena, &.{ worktrees, entry.name, "config.worktree" }),
             .write = false,
@@ -515,9 +515,19 @@ fn append_unique(
     list: *std.ArrayList([]const u8),
     item: []const u8,
 ) BuildError!void {
+    return append_unique_limit(arena, list, item, LIST_MAX);
+}
+
+fn append_unique_limit(
+    arena: std.mem.Allocator,
+    list: *std.ArrayList([]const u8),
+    item: []const u8,
+    limit: usize,
+) BuildError!void {
     for (list.items) |existing| {
         if (std.mem.eql(u8, existing, item)) return;
     }
+    if (list.items.len == limit) return error.TooManyEntries;
     try list.append(arena, item);
 }
 
@@ -548,6 +558,7 @@ fn guarded_folders(
             if (current.len <= 1) break;
             if (home.len > 0 and (std.mem.eql(u8, current, home) or in_tree(home, current))) break;
             if (contains(out.items, current)) break;
+            if (out.items.len == LIST_MAX * 4) return error.TooManyEntries;
             try out.append(arena, current);
             folder = std.fs.path.dirname(current);
         }
@@ -568,7 +579,7 @@ fn guarded_folders(
                     arena,
                     &.{ real_parent, std.fs.path.basename(at) },
                 );
-                if (!contains(out.items, link)) try out.append(arena, link);
+                try append_unique_limit(arena, &out, link, LIST_MAX * 4);
             }
             current = std.fs.path.dirname(at);
         }
@@ -613,7 +624,7 @@ fn protect_file_entries(
             };
             const link = is_link(io, entry);
             if (profile.writable(real_parent)) {
-                try append_unique(arena, &guarded, real_parent);
+                try append_unique_limit(arena, &guarded, real_parent, LIST_MAX * 4);
                 // bwrap cannot mount a symlink: seal the folder that holds it. A missing
                 // entry seals nothing (its folder stays writable): the roots loader and the
                 // roots_file setting skip an entry that did not exist at the start.
@@ -631,7 +642,9 @@ fn protect_file_entries(
                     arena,
                     &.{ real_parent, std.fs.path.basename(entry) },
                 );
-                if (profile.writable(name)) try append_unique(arena, &guarded, name);
+                if (profile.writable(name)) {
+                    try append_unique_limit(arena, &guarded, name, LIST_MAX * 4);
+                }
                 try queue_link_target(arena, io, &pending, name, path[entry.len..]);
             }
             if (parent.len <= 1) break;
@@ -671,6 +684,7 @@ fn append_mount(
         existing.write = existing.write and rule.write;
         return;
     }
+    if (mounts.items.len == LIST_MAX) return error.TooManyEntries;
     try mounts.append(arena, rule);
 }
 
@@ -909,6 +923,32 @@ fn refresh_denials(
 }
 
 const testing = std.testing;
+
+test "sandbox profile stops retaining own inputs at the accepted bound" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    var names: [LIST_MAX + 2][]const u8 = @splat(root);
+    const buffer = try testing.allocator.alloc(u8, 2 * 1024 * 1024);
+    defer testing.allocator.free(buffer);
+    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
+    var inputs: Inputs = .{ .write = &.{}, .own = names[0..LIST_MAX] };
+    try testing.expectEqual(LIST_MAX, (try build(fixed.allocator(), testing.io, inputs)).own.len);
+    fixed.reset();
+    inputs.own = names[0 .. LIST_MAX + 1];
+    try testing.expectError(error.TooManyEntries, build(fixed.allocator(), testing.io, inputs));
+    const used = fixed.end_index;
+    fixed.reset();
+    inputs.own = &names;
+    try testing.expectError(error.TooManyEntries, build(fixed.allocator(), testing.io, inputs));
+    // After the first overflow nothing after it is inspected or copied.
+    try testing.expectEqual(used, fixed.end_index);
+    fixed.reset();
+    names[LIST_MAX] = "relative";
+    inputs.own = names[0 .. LIST_MAX + 1];
+    try testing.expectEqual(LIST_MAX, (try build(fixed.allocator(), testing.io, inputs)).own.len);
+}
 
 test "sandbox profile counts duplicate protected files once" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
