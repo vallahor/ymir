@@ -8,6 +8,7 @@ pub const config = @import("config.zig");
 pub const tools = @import("tools.zig");
 pub const http = @import("http.zig");
 pub const Servers = @import("servers.zig");
+pub const cli = @import("cli.zig");
 
 test {
     _ = names;
@@ -18,4 +19,5 @@ test {
     _ = tools;
     _ = http;
     _ = Servers;
+    _ = cli;
 }

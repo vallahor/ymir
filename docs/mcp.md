@@ -22,6 +22,9 @@ these rows. The stored config names environment variables, never secrets: the se
 environment when the session starts. A missing or empty value, or a value with a control byte, stops the start, and
 the error text does not hold the value.
 
+`ymir-server mcp install|configure ID JSON`, `mcp trust|enable|disable ID` and `mcp inspect|reload` write and
+read these rows for the working tree of `--project ROOT` (default: the current folder); `mcp --help` prints the forms.
+
 ```json
 {"transport": "stdio", "command": "/usr/local/bin/files-mcp", "args": ["--root", "."], "env": {"API_KEY": "FILES_TOKEN"}}
 {"transport": "http", "url": "https://mcp.example/x", "headers": {"Authorization": "EXAMPLE_TOKEN"}}

@@ -10,6 +10,7 @@ const USAGE =
     \\       ymir-server provider-check FILE [--model M]
     \\       ymir-server plugin-check DIR [--config JSON] [--call OPERATION [--input JSON] [--repeat N]]
     \\       ymir-server plugin install|trust|enable|disable|config|inspect [ARG...] [--root DIR] [--state DIR]
+    \\       ymir-server mcp ... (mcp --help)
     \\       ymir-server --run --root DIR --session ID [--backend ymir|claude-code|fake] [--cwd DIR] [--state DIR]
     \\       ymir-server --host [--listen unix:DIR] [--project DIR]... [--state DIR]
     \\       ymir-server update --check
@@ -26,6 +27,7 @@ const Command = enum {
     @"provider-check",
     @"plugin-check",
     plugin,
+    mcp,
     @"--run",
     @"--host",
     @"net-relay",
@@ -106,6 +108,7 @@ fn suffix(init: std.process.Init, args: []const []const u8) !?Suffix {
             return .{ .invocation = .{ .state = parsed.state } };
         },
         .@"plugin-check" => _ = (try ymir_server.plugin.check.parse(rest, err)) orelse return null,
+        .mcp => _ = ymir_server.mcp.cli.parse(rest) orelse return null,
         .@"provider-check" => {
             if (!providers.valid_check_args(rest)) return null;
             const json_max = ymir_server.providers.descriptor.JSON_BYTES_MAX;
@@ -190,6 +193,7 @@ pub fn main(os_init: std.process.Init) !u8 {
         .@"provider-check" => return providers.provider_check(init, rest, operand, out, err),
         .@"plugin-check" => return ymir_server.plugin.check.run(init, rest, out, err),
         .plugin => return ymir_server.plugin.cli.run(init, rest, out, err),
+        .mcp => return ymir_server.mcp.cli.run(init, rest, out, err),
         .@"--run" => return ymir_server.runner.process.run(init, rest, out, err, granted),
         .@"--host" => {
             // The host runs on the event loop, which has no Windows code yet.
