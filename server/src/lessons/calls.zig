@@ -237,23 +237,6 @@ pub fn lessons_answer(
         arena,
         args_json,
     ) orelse return .{ .text = "lessons: the arguments are no JSON object", .failed = true };
-    var filter: store.Filter = .{
-        .about = std.mem.trim(u8, text_of(args, "about") orelse "", SPACE),
-        .file = text_of(args, "file") orelse "",
-        .symbol = text_of(args, "symbol") orelse "",
-        .topic = text_of(args, "topic") orelse "",
-        .limit = limit_of(args, 0, store.LIMIT_MAX),
-    };
-    if (filter.about.len > store.ABOUT_MAX)
-        return refused(arena, "lessons: about is at most {d} bytes", .{store.ABOUT_MAX});
-    const since = std.mem.trim(u8, text_of(args, "since") orelse "", SPACE);
-    if (since.len > 0) {
-        filter.since = store.parse_since(since, place.now_ms) orelse return refused(
-            arena,
-            "lessons: since {f}: a day (2026-11-01) or an age (7d)",
-            .{std.json.fmt(since, .{})},
-        );
-    }
     var s = open_store(arena, place) catch |err| return broken(arena, "lessons", err);
     if (args.get("id") != null) {
         const id = int_of(args, "id");
@@ -275,6 +258,23 @@ pub fn lessons_answer(
         ) else try capped(arena, try lesson.block(arena, l, true), l.id);
         return lessons_json(arena, &.{l}, text);
     }
+    var filter: store.Filter = .{
+        .about = std.mem.trim(u8, text_of(args, "about") orelse "", SPACE),
+        .file = text_of(args, "file") orelse "",
+        .symbol = text_of(args, "symbol") orelse "",
+        .topic = text_of(args, "topic") orelse "",
+        .limit = limit_of(args, 0, store.LIMIT_MAX),
+    };
+    const since = std.mem.trim(u8, text_of(args, "since") orelse "", SPACE);
+    if (since.len > 0) {
+        filter.since = store.parse_since(since, place.now_ms) orelse return refused(
+            arena,
+            "lessons: since {f}: a day (2026-11-01) or an age (7d)",
+            .{std.json.fmt(since, .{})},
+        );
+    }
+    if (filter.about.len > store.ABOUT_MAX)
+        return refused(arena, "lessons: about is at most {d} bytes", .{store.ABOUT_MAX});
     const found = store.find(
         arena,
         &s,

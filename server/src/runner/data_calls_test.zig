@@ -105,3 +105,11 @@ test "lessons: native search source item is not a name" {
         .text = "search: unknown source \"\" (lessons, plans, reports)",
     }});
 }
+
+test "lessons: native find checks the date before the subject length" {
+    try expect_calls(&.{.{
+        .source = "return select(2, pcall(tools.lesson_store, " ++
+            "{action='find',about=string.rep('a',513),since='x'}))",
+        .text = "lessons: since \"x\": a day (2026-11-01) or an age (7d)",
+    }});
+}
