@@ -2999,32 +2999,48 @@ test "agent core: tools mode codemode: the provider gets codemode alone and a di
 }
 
 test "tool_renamed: a direct call by an old name runs nothing and names the new tool" {
-    const replies = [_]fake.Reply{
-        .{ .script = .{ .tool_name = "ymir_msg", .tool_args = "{}" } },
-        .{ .script = .{ .text = "ok" } },
+    const names = .{
+        .{ "ymir_msg", "msg" },         .{ "ymir_worker", "worker" },
+        .{ "ymir_plan", "plan" },       .{ "ymir_wait", "wait" },
+        .{ "ymir_consult", "consult" }, .{ "ymir_claim", "claim" },
+        .{ "ymir_decide", "decide" },   .{ "ymir_decisions", "decisions" },
+        .{ "ymir_link", "read_link" },
     };
-    var h: Harness = undefined;
-    try h.start(&replies, false);
-    defer h.close();
-    var t: TestTools = .{ .with_codemode = true };
-    defer t.runs.deinit(testing.allocator);
-    h.native.tools = t.tools();
-    // In codemode mode too: the old name's text, not the direct call refusal.
-    h.native.set_tools_mode(.codemode);
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    try h.native.agent().prompt(.{ .text = "send it" });
-    try pull(&h.native, &out, null);
-    try testing.expectEqualStrings("", t.runs.items);
-    try h.finish();
-    const bodies = h.server.bodies.items;
-    try testing.expectEqual(2, bodies.len);
-    try testing.expect(std.mem.find(
-        u8,
-        bodies[1],
-        "\"content\":\"no tool ymir_msg: it is msg now; call tools.msg{...} in codemode\\n",
-    ) != null);
-    try testing.expect(std.mem.find(u8, bodies[1], "Direct tool calls are off") == null);
+    inline for (names) |pair| {
+        const replies = [_]fake.Reply{
+            .{ .script = .{ .tool_name = pair[0], .tool_args = "{}" } },
+            .{ .script = .{ .text = "ok" } },
+        };
+        var h: Harness = undefined;
+        try h.start(&replies, false);
+        defer h.close();
+        var t: TestTools = .{ .with_codemode = true };
+        defer t.runs.deinit(testing.allocator);
+        h.native.tools = t.tools();
+        // In codemode mode too: the old name's text, not the direct call refusal.
+        h.native.set_tools_mode(.codemode);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "send it" });
+        try pull(&h.native, &out, null);
+        try testing.expectEqualStrings("", t.runs.items);
+        const history = h.native.history.items();
+        try testing.expect(history.len >= 3);
+        const result = history[2].blocks[0].tool_result;
+        try testing.expect(result.is_error);
+        var found = false;
+        for (history[1].blocks) |block| {
+            if (block != .tool_call) continue;
+            if (!std.mem.eql(u8, block.tool_call.id, result.call_id)) continue;
+            try testing.expectEqualStrings(pair[0], block.tool_call.name);
+            found = true;
+        }
+        try testing.expect(found);
+        const refusal = "no tool " ++ pair[0] ++ ": it is " ++ pair[1] ++
+            " now; call tools." ++ pair[1] ++ "{...} in codemode";
+        try testing.expectEqualStrings(refusal ++ "\n" ++ NO_CHANGE_GUIDE, result.parts[0].text);
+        try h.finish();
+    }
 }
 
 test "agent core: tools mode all: every tool goes to the provider" {
