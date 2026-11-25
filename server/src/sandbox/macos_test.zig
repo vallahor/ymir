@@ -190,22 +190,11 @@ test "sandbox macos: failure to allocate the ps path fails setup" {
     ));
 }
 
-test "sandbox macos: the ps copy comes at the first sandboxed start, once" {
+test "sandbox macos: the first sandboxed start uses the completed ps copy" {
     var fixture: Fixture = undefined;
     if (!try fixture.init()) return error.SkipZigTest;
     defer fixture.deinit();
     const p = try fixture.profile(.{ .mode = .off });
-    // A copy that no start asked for makes nothing and leaves nothing to end.
-    var unused = try guard.PsCopy.init(
-        &fixture.seatbelt,
-        fixture.arena_state.allocator(),
-        testing.allocator,
-        testing.io,
-        fixture.home,
-    );
-    fixture.seatbelt.ps = &unused;
-    try testing.expect(!fixture.exists("home/Library/Caches/ymir/sandbox-bin/ps"));
-
     var copy = try guard.PsCopy.init(
         &fixture.seatbelt,
         fixture.arena_state.allocator(),
@@ -213,19 +202,21 @@ test "sandbox macos: the ps copy comes at the first sandboxed start, once" {
         testing.io,
         fixture.home,
     );
+    try copy.start();
+    defer copy.deinit();
     fixture.seatbelt.ps = &copy;
     var first = try fixture.bash(&p, "command -v ps; ps -o pid= -p $$");
     defer first.deinit(testing.allocator);
     try testing.expect(first.end.success());
     try testing.expect(std.mem.find(u8, first.stdout, "sandbox-bin/ps\n") != null);
-    try testing.expect(copy.done);
+    try testing.expect(copy.ready.isSet());
     const made = copy.folder();
     // The next start uses the same copy.
     var second = try fixture.bash(&p, "command -v ps");
     defer second.deinit(testing.allocator);
     try testing.expect(second.end.success());
     try testing.expectEqualStrings(made, copy.folder());
-    try testing.expect(!unused.done);
+    try testing.expectEqualStrings(first.stdout[0..second.stdout.len], second.stdout);
 }
 
 test "sandbox macos: python, nested bash and a link do not leave the root" {

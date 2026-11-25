@@ -156,6 +156,15 @@ pub const Guard = struct {
     }
 
     /// The folder of the signed `ps` copy; empty: none.
+    pub fn ps_ready(guard: *const Guard) bool {
+        return if (guard.ps) |copy| copy.ready.isSet() else true;
+    }
+
+    /// Wait before registering a child with its loop, never from a process loop.
+    pub fn await_ps(guard: *const Guard) void {
+        if (guard.ps) |copy| _ = copy.folder();
+    }
+
     fn ps_folder(guard: *const Guard) []const u8 {
         if (guard.ps) |copy| return copy.folder();
         return guard.ps_dir;
@@ -291,7 +300,7 @@ pub fn add_ps(
     home: []const u8,
 ) error{OutOfMemory}!void {
     var copy = try PsCopy.init(guard, arena, gpa, io, home);
-    guard.ps_dir = copy.folder();
+    guard.ps_dir = if (copy.ready.isSet()) copy.dir else copy.install();
 }
 
 /// The runner owns this state and the path strings. Its stack slot never moves. All tools
@@ -302,8 +311,8 @@ pub const PsCopy = struct {
     dir: []const u8 = "",
     ps: []const u8 = "",
     temp: []const u8 = "",
-    mutex: std.Io.Mutex = .init,
-    done: bool = false,
+    ready: std.Io.Event = .unset,
+    task: ?std.Thread = null,
 
     pub fn init(
         guard: *const Guard,
@@ -312,7 +321,7 @@ pub const PsCopy = struct {
         io: std.Io,
         home: []const u8,
     ) error{OutOfMemory}!PsCopy {
-        var copy: PsCopy = .{ .gpa = gpa, .io = io, .done = true };
+        var copy: PsCopy = .{ .gpa = gpa, .io = io, .ready = .is_set };
         if (builtin.os.tag != .macos or !guard.available or guard.kind != .seatbelt or
             home.len == 0) return copy;
         var parts: [seatbelt.PS_FOLDER.len + 1][]const u8 = undefined;
@@ -322,17 +331,30 @@ pub const PsCopy = struct {
         copy.ps = try std.fs.path.join(arena, &.{ copy.dir, "ps" });
         if (file_exists(io, copy.ps)) return copy;
         copy.temp = try arena.print("{s}.{d}", .{ copy.ps, std.c.getpid() });
-        copy.done = false;
+        copy.ready = .unset;
         return copy;
     }
 
+    pub fn start(copy: *PsCopy) error{ OutOfMemory, SystemResources }!void {
+        if (copy.ready.isSet()) return;
+        copy.task = std.Thread.spawn(.{}, make, .{copy}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.SystemResources,
+        };
+    }
+
+    fn make(copy: *PsCopy) void {
+        copy.dir = copy.install();
+        copy.ready.set(copy.io);
+    }
+
+    pub fn deinit(copy: *PsCopy) void {
+        if (copy.task) |task| task.join();
+        copy.* = undefined;
+    }
+
     pub fn folder(copy: *PsCopy) []const u8 {
-        copy.mutex.lockUncancelable(copy.io);
-        defer copy.mutex.unlock(copy.io);
-        if (!copy.done) {
-            copy.dir = copy.install();
-            copy.done = true;
-        }
+        copy.ready.waitUncancelable(copy.io);
         return copy.dir;
     }
 
