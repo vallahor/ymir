@@ -43,7 +43,10 @@ pub const TOOL: Tool = .{
     .description = DESCRIPTION,
     .schema_json = SCHEMA,
     .effect = .read,
-    .fields = &.{ "path", "paths", "queries", "view", "json", "watch", "recall", "run", "investigation_id", "expand" },
+    .fields = &.{
+        "path", "paths", "queries", "view", "json", "watch", "recall", "run",
+        "investigation_id", "expand", "symbol", "pattern",
+    },
 };
 
 /// The bytes a recall adds before the stored text at most: a stored text leaves this room.

@@ -103,6 +103,10 @@ fn recipe(arena: Allocator, item: Value) Allocator.Error!Recipe {
     if (item.object.get("text") != null) return .{
         .refused = "start requires receiver-local scout recipes or a nonempty scout_skip reason",
     };
+    // Keep plain watch recipes intact. The receiver runs them after its tool gate.
+    if (item.object.get("queries") == null and item.object.get("watch") != null) {
+        return .{ .ok = item };
+    }
     var normalized = item;
     if (item.object.get("queries") == null) {
         // A scoped recipe without queries asks for an orientation of its roots.
