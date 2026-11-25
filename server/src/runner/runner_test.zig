@@ -2111,12 +2111,15 @@ const READ_MODE = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"settings/read\",\"
 /// Makes the fixture folder a Git working tree of its own. An empty `.git` folder is no
 /// repository: Git would find the repository that holds the test's temporary folder.
 fn git_init(fixture: *Fixture) !void {
+    return git_init_folder(fixture.root);
+}
+fn git_init_folder(folder: []const u8) !void {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try env.put("GIT_CONFIG_NOSYSTEM", "1");
-    try env.put("HOME", fixture.root);
+    try env.put("HOME", folder);
     const result = try std.process.run(testing.allocator, testing.io, .{
-        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", fixture.root },
+        .argv = &.{ "/usr/bin/git", "init", "--quiet", "--template=", folder },
         .environ_map = &env,
         .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
     });
@@ -4007,11 +4010,12 @@ test "runner: an untrusted tree lists no skills of the tree and its shared setti
     }
 }
 
-/// Counts the trust sink's calls and gives one checks.json file; with `untrusted`, it names
-/// that tree as not trusted yet instead.
+/// Counts the trust sink's calls and gives one checks.json file and `hosts`; with `untrusted`,
+/// it names that tree as not trusted yet instead.
 const TrustProbe = struct {
     calls: u32 = 0,
     untrusted: ?[]const u8 = null,
+    hosts: ?[]const []const u8 = &.{},
 
     fn sink(probe: *TrustProbe) agent_seam.TrustSink {
         return .{ .context = probe, .trusted_fn = trusted };
@@ -4021,7 +4025,7 @@ const TrustProbe = struct {
         const probe: *TrustProbe = @ptrCast(@alignCast(context.?));
         probe.calls += 1;
         if (probe.untrusted) |tree| return .{ .untrusted = tree };
-        return .{ .loaded = &.{"/nowhere/checks.json"} };
+        return .{ .loaded = .{ .checks_files = &.{"/nowhere/checks.json"}, .hosts = probe.hosts } };
     }
 };
 
@@ -4081,7 +4085,8 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
     defer testing.allocator.free(state);
     fixture.fake.totals.model = "fake/m";
-    var probe: TrustProbe = .{};
+    // The session's effective answer after the trust: the tree's own record.
+    var probe: TrustProbe = .{ .hosts = &.{"h.example"} };
     var options = fixture.options(fixture.root, null);
     options.settings_files = .{ .shared = shared };
     options.untrusted_root = fixture.root;
@@ -4162,6 +4167,64 @@ test "runner: /ymir-trust records the tree, starts no turn and loads the tree's 
     ));
     try testing.expectEqual(@as(u32, 1), probe.calls);
     try testing.expectEqual(rev + 1, runner.settings_rev);
+}
+
+test "runner: a live trust of two trees sends the project's hosts, as runner/ready does" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try git_init(fixture);
+    // The project accepts only p.example; the launch folder's own tree only l.example.
+    try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
+    try fixture.tmp.dir.createDirPath(testing.io, "launch/.ymir");
+    try put(fixture, ".ymir/settings.json", "{\"net_allow\":[\"p.example\"]}");
+    try put(fixture, "launch/.ymir/settings.json", "{\"net_allow\":[\"l.example\"]}");
+    const launch = try std.fs.path.join(testing.allocator, &.{ fixture.root, "launch" });
+    defer testing.allocator.free(launch);
+    try git_init_folder(launch);
+    const shared = try std.fs.path.join(
+        testing.allocator,
+        &.{ fixture.root, ".ymir", "settings.json" },
+    );
+    defer testing.allocator.free(shared);
+    const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
+    defer testing.allocator.free(state);
+    fixture.fake.totals.model = "fake/m";
+    // Both trees start denied. After the first record the launch tree is still untrusted.
+    var probe: TrustProbe = .{ .untrusted = launch };
+    var options = fixture.options(fixture.root, null);
+    options.settings_files = .{ .shared = shared };
+    options.untrusted_root = fixture.root;
+    options.state_root = state;
+    options.trust = probe.sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const trust_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"se" ++
+        "ssion\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}";
+    const first = try send(fixture, &runner, trust_line);
+    defer testing.allocator.free(first);
+    try testing.expectEqual(@as(usize, 0), count(first, "runner/trusted"));
+    // The second records the launch tree. The session's trust is the project's, with its
+    // accepted hosts (what the trust feed gives), not those of the tree just recorded.
+    probe.untrusted = null;
+    probe.hosts = &.{"p.example"};
+    const second = try send(fixture, &runner, trust_line);
+    defer testing.allocator.free(second);
+    try testing.expectEqual(@as(usize, 1), count(
+        second,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":" ++
+            "{\"hosts\":[\"p.example\"]}}\n",
+    ));
+    try testing.expectEqual(@as(usize, 0), count(second, "l.example"));
+    // A fresh runner/ready of the same session gives the same list.
+    fixture.out.clearRetainingCapacity();
+    try runner.write_ready();
+    const ready = try fixture.take();
+    defer testing.allocator.free(ready);
+    try testing.expectEqual(
+        @as(usize, 1),
+        count(ready, "\"trusted\":true,\"hosts\":[\"p.example\"]}"),
+    );
 }
 
 test "runner: a trusted tree's shared hosts apply only when accepted; /ymir-trust accepts the new ones and loads no tree files again" {

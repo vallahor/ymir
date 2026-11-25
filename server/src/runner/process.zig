@@ -2330,7 +2330,8 @@ const TrustFeed = struct {
         feed.secrets.tree_trusted.store(true, .release);
         feed.sandbox.tree_trusted.store(true, .release);
         feed.claude.trust_tree();
-        return .{ .loaded = loads.checks_files };
+        // The project tree's answer, as at the start of a session for the same trees.
+        return .{ .loaded = .{ .checks_files = loads.checks_files, .hosts = answer.hosts } };
     }
 };
 
@@ -10815,6 +10816,16 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try tmp.dir.writeFile(io, .{ .sub_path = "launch/AGENTS.md", .data = "TRUSTED-RULES-517" });
     const checks_json = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"make\",\"test\"]}]}";
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/checks.json", .data = checks_json });
+    // The two trees accept different hosts.
+    try tmp.dir.createDirPath(io, "launch/.ymir");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = "{\"net_allow\":[\"p.example\"]}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "launch/.ymir/settings.json",
+        .data = "{\"net_allow\":[\"l.example\"]}",
+    });
     const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const root = try std.fs.path.join(arena, &.{ base, "repo" });
     const launch = try std.fs.path.join(arena, &.{ base, "launch" });
@@ -10952,7 +10963,11 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try testing.expect(!codemode.notes);
     // The next one records the launch folder's tree: now both trees load.
     _ = try trust.trust(arena, io, store_path, launch, 2);
-    const checks_files = (try feed.sink().trusted()).loaded;
+    const loaded = (try feed.sink().trusted()).loaded;
+    const checks_files = loaded.checks_files;
+    // The session's hosts are the project tree's, not those of the tree recorded last.
+    try testing.expectEqual(@as(usize, 1), loaded.hosts.?.len);
+    try testing.expectEqualStrings("p.example", loaded.hosts.?[0]);
 
     // The project's checks file joins the user's, and both readers take its runner.
     const project_checks = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });

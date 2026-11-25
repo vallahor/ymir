@@ -4242,9 +4242,9 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     const trusted: agent_module.TrustSink.Trusted = if (was_untrusted)
         try runner.trust.trusted()
     else
-        .{ .loaded = &.{} };
-    const checks_files = switch (trusted) {
-        .loaded => |loaded| loaded,
+        .{ .loaded = .{ .hosts = recorded.hosts } };
+    const loaded = switch (trusted) {
+        .loaded => |ready| ready,
         // The launch folder's tree is not the recorded one and has no trust yet: the session
         // stays untrusted and names that tree, which the next /ymir-trust records.
         .untrusted => |tree| {
@@ -4253,10 +4253,12 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
         },
     };
     runner.untrusted_root = null;
-    runner.trust_hosts = try dupe_all(
-        runner.settings_arena.allocator(),
-        recorded.hosts orelse &.{},
-    );
+    // The session's effective hosts, not those of the tree that this call recorded.
+    runner.trust_hosts = if (loaded.hosts) |hosts|
+        try dupe_all(runner.settings_arena.allocator(), hosts)
+    else
+        null;
+    const checks_files = loaded.checks_files;
     // Also when the tree was trusted already: the accepted hosts can be new.
     try runner.out.writeAll(
         "{\"jsonrpc\":\"2.0\",\"method\":\"runner/trusted\",\"params\":{\"hosts\":",

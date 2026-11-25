@@ -248,17 +248,24 @@ pub const TrustSink = struct {
 
     /// What the session's trees have after a trust was recorded.
     pub const Trusted = union(enum) {
-        /// Every tree of the session is trusted and its files loaded: the checks.json files
-        /// read from now on.
-        loaded: []const []const u8,
+        /// Every tree of the session is trusted and its files loaded.
+        loaded: Loaded,
         /// The root of a tree of the session that the store does not trust yet: nothing loaded.
         untrusted: []const u8,
+    };
+
+    pub const Loaded = struct {
+        /// The checks.json files read from now on.
+        checks_files: []const []const u8 = &.{},
+        /// The accepted `net_allow` hosts of the session's effective trust, the project
+        /// tree's; null: every host.
+        hosts: ?[]const []const u8 = &.{},
     };
 
     /// Checks the trust of each tree of the session again, then loads their files only when
     /// all are trusted. `none` loads nothing and gives no checks files.
     pub fn trusted(sink: TrustSink) error{OutOfMemory}!Trusted {
-        const trusted_fn = sink.trusted_fn orelse return .{ .loaded = &.{} };
+        const trusted_fn = sink.trusted_fn orelse return .{ .loaded = .{} };
         return trusted_fn(sink.context);
     }
 };
