@@ -141,6 +141,10 @@ pub const Options = struct {
     state_root: []const u8 = "",
 };
 
+/// A running run's row is written at most this often (ms) while its state stays running:
+/// its usage waits, a change of state does not.
+pub const SAVE_EVERY_MS: i64 = 2_000;
+
 /// The most bytes the usage arena keeps between two usage events.
 const USAGE_ARENA_KEPT_BYTES_MAX = 1 << 20;
 /// The bytes of an answer that a run keeps in memory while its write fails: a longer answer
@@ -371,7 +375,7 @@ pub fn init(gpa: std.mem.Allocator, db: Db, clock: clock_module.Clock, options: 
 /// A row or answer that still waits for its write gets one last try; one that fails again
 /// is lost, with a log line. project.db must still be open.
 pub fn deinit(scheduler: *Scheduler) void {
-    scheduler.save_unsaved();
+    scheduler.save_unsaved(.all);
     for (scheduler.actor.entries.items) |entry| {
         if (!entry.unsaved and entry.answer_unsaved == null) continue;
         const what = if (entry.answer_unsaved != null)
@@ -447,7 +451,7 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
         }
     }
     if (msg == .tick) {
-        scheduler.save_unsaved();
+        scheduler.save_unsaved(.due);
         scheduler.adopt_due();
     }
     // The full last answer goes on the row before the end notice reads it.
@@ -463,28 +467,51 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     try scheduler.actor.receive(msg, now_ms, &effects);
     // A tick counted the active time itself.
     if (msg != .tick) scheduler.actor.count_active(now_ms);
-    try scheduler.run_effects(&effects);
+    // A report is written at once; it does not wait for the save interval.
+    const save_now: ?u32 = if (msg == .report) msg.report.run else null;
+    try scheduler.run_effects(&effects, save_now);
 }
 
 /// Runs the effects in order. A row write that fails does not stop the rest: `persist`
 /// marked the run unsaved, and a later tick writes it again. Any other failure stops here.
-fn run_effects(scheduler: *Scheduler, effects: *const Effects) Error!void {
+/// The row of `save_now` is written at once, also inside its save interval.
+fn run_effects(scheduler: *Scheduler, effects: *const Effects, save_now: ?u32) Error!void {
     for (effects.slice()) |effect| {
-        scheduler.run_effect(effect) catch |err| {
+        scheduler.run_effect(effect, save_now) catch |err| {
             if (effect == .persist) continue;
             return err;
         };
     }
 }
 
-/// Writes again each run whose last row write or answer write failed. A write that fails
-/// again keeps the mark and the answer (and logs nothing more): the next tick tries again.
-fn save_unsaved(scheduler: *Scheduler) void {
+/// The rows that `save_unsaved` writes: those whose save interval passed, or all of them.
+const SaveScope = enum { due, all };
+
+/// Writes again each run whose last row write or answer write failed, and each running run
+/// whose change waits for its save interval (`scope`). A write that fails again keeps the
+/// mark and the answer (and logs nothing more): the next tick tries again.
+fn save_unsaved(scheduler: *Scheduler, scope: SaveScope) void {
+    const now_ms = scheduler.clock.wall_ms();
     for (0..scheduler.actor.entries.items.len) |i| {
         const entry = &scheduler.actor.entries.items[i];
-        if (!entry.unsaved and entry.answer_unsaved == null) continue;
+        const waits = entry.dirty and switch (scope) {
+            .due => !save_waits(entry, now_ms),
+            .all => true,
+        };
+        if (!entry.unsaved and entry.answer_unsaved == null and !waits) continue;
         scheduler.persist(@intCast(i)) catch continue;
     }
+}
+
+/// Whether a row write of `entry` waits: the run was running at its last write and is
+/// still running, and `SAVE_EVERY_MS` has not passed since. A change of state, a failed
+/// write and a kept answer do not wait.
+fn save_waits(entry: *const actor_module.Entry, now_ms: i64) bool {
+    if (entry.unsaved or entry.answer_unsaved != null) return false;
+    if (entry.run.state != .running) return false;
+    const saved = entry.saved orelse return false;
+    if (saved != .running) return false;
+    return now_ms - entry.saved_ms < SAVE_EVERY_MS;
 }
 
 /// Takes a message whose loss leaves a run stuck: a turn end, a runner exit or the `told`
@@ -515,7 +542,7 @@ pub fn send_end(scheduler: *Scheduler, msg: Msg) void {
         nudged,
     );
     for (effects.slice()) |effect| {
-        scheduler.run_effect(effect) catch |err| {
+        scheduler.run_effect(effect, null) catch |err| {
             // A failed row write was logged once and marked unsaved by `persist`.
             if (effect == .persist) continue;
             std.log.warn("workers: an effect of the end of run {d} failed: {t}", .{ index, err });
@@ -636,7 +663,7 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
 fn admit(scheduler: *Scheduler, run: Run) Error!void {
     var effects: Effects = .{};
     try scheduler.actor.receive(.{ .admit = run }, scheduler.clock.wall_ms(), &effects);
-    for (effects.slice()) |effect| try scheduler.run_effect(effect);
+    for (effects.slice()) |effect| try scheduler.run_effect(effect, null);
 }
 
 /// Sends the run's update when what it shows changed since the last one.
@@ -648,10 +675,16 @@ fn publish_change(scheduler: *Scheduler, sink: UpdateSink, index: u32) void {
     sink.publish(&entry.run, scheduler.actor.session_of(index));
 }
 
-fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
+fn run_effect(scheduler: *Scheduler, effect: Effect, save_now: ?u32) Error!void {
     switch (effect) {
         .persist => |index| {
             defer if (scheduler.options.updated) |sink| scheduler.publish_change(sink, index);
+            const entry = &scheduler.actor.entries.items[index];
+            if (save_now != index and save_waits(entry, scheduler.clock.wall_ms())) {
+                // A tick writes it when the interval passes; a change of state writes it now.
+                entry.dirty = true;
+                return;
+            }
             try scheduler.persist(index);
         },
         .prepare => |index| scheduler.options.preparer.begin(index, scheduler.actor.get(index)),
@@ -838,6 +871,9 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
         return err;
     };
     entry.unsaved = false;
+    entry.dirty = false;
+    entry.saved_ms = scheduler.clock.wall_ms();
+    entry.saved = entry.run.state;
     if (entry.answer_unsaved) |answer| scheduler.actor.gpa.free(answer);
     entry.answer_unsaved = null;
 }
@@ -1269,7 +1305,7 @@ pub fn adopt(scheduler: *Scheduler) Error!u32 {
     // Queued runs take free slots; timers that passed end.
     var effects: Effects = .{};
     try scheduler.actor.receive(.tick, now, &effects);
-    try scheduler.run_effects(&effects);
+    try scheduler.run_effects(&effects, null);
     return adopted;
 }
 
@@ -1317,7 +1353,7 @@ pub fn recover(scheduler: *Scheduler) Error!u32 {
     }
     var effects: Effects = .{};
     try scheduler.actor.receive(.tick, scheduler.clock.wall_ms(), &effects);
-    try scheduler.run_effects(&effects);
+    try scheduler.run_effects(&effects, null);
     assert(live_taken == live.len);
     assert(held_taken == held.len);
     return @intCast(live.len + held.len);
@@ -1983,6 +2019,93 @@ test "workers scheduler: a row write that fails keeps the change; a later tick w
     try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
 }
 
+/// The input tokens of the usage on the row of run `id`.
+fn row_input(db: Db, id: []const u8) !i64 {
+    var statement = try db.prepare("SELECT data FROM run WHERE id = ?1");
+    defer statement.finalize();
+    try statement.bind_text(1, id);
+    if (!try statement.step()) return error.NoRow;
+    var run = try Run.decode(testing.allocator, statement.column_text(0));
+    defer run.deinit(testing.allocator);
+    return run.usage().input;
+}
+
+/// Counts the run-row writes from here on; `row_writes` reads the count.
+fn count_row_writes(db: Db) !void {
+    try db.exec("CREATE TEMP TABLE row_writes (n INTEGER NOT NULL)");
+    try db.exec("INSERT INTO row_writes VALUES (0)");
+    try db.exec("CREATE TEMP TRIGGER row_insert AFTER INSERT ON run " ++
+        "BEGIN UPDATE row_writes SET n = n + 1; END");
+    try db.exec("CREATE TEMP TRIGGER row_update AFTER UPDATE ON run " ++
+        "BEGIN UPDATE row_writes SET n = n + 1; END");
+}
+
+fn row_writes(db: Db) !i64 {
+    var statement = try db.prepare("SELECT n FROM row_writes");
+    defer statement.finalize();
+    if (!try statement.step()) return error.NoRow;
+    return statement.column_int(0);
+}
+
+test "workers scheduler: usage inside the save interval writes the run row once, after it" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var s = rig.scheduler(NoticeHook.none);
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    try count_row_writes(rig.t.db);
+    const calls_count = 10;
+    for (0..calls_count) |_| {
+        rig.fake_clock.wall += 100;
+        try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 3, .output = 1, .calls = 1 } } });
+    }
+    try testing.expectEqual(@as(i64, 0), try row_writes(rig.t.db));
+    // A tick inside the interval writes nothing; the first tick after it writes the row once.
+    try s.send(.tick);
+    try testing.expectEqual(@as(i64, 0), try row_writes(rig.t.db));
+    rig.fake_clock.wall += SAVE_EVERY_MS;
+    try s.send(.tick);
+    try testing.expectEqual(@as(i64, 1), try row_writes(rig.t.db));
+    try testing.expectEqual(@as(i64, 3 * calls_count), try row_input(rig.t.db, "yw_c"));
+    // Nothing waits: a later tick writes nothing.
+    rig.fake_clock.wall += SAVE_EVERY_MS;
+    try s.send(.tick);
+    try testing.expectEqual(@as(i64, 1), try row_writes(rig.t.db));
+}
+
+/// A notice hook that reads the row of the run whose end notice is about to go.
+const RowAtNotice = struct {
+    db: Db,
+    state: ?run_module.State = null,
+    input: i64 = 0,
+
+    fn decide(context: *anyopaque, run: *const Run) NoticeHook.Decision {
+        const seen: *RowAtNotice = @ptrCast(@alignCast(context));
+        seen.state = row_state(seen.db, run.id) catch null;
+        seen.input = row_input(seen.db, run.id) catch -1;
+        return .send;
+    }
+};
+
+test "workers scheduler: a change of state is on the row before its end notice goes" {
+    var rig = try Rig.init();
+    defer rig.deinit();
+    var seen: RowAtNotice = .{ .db = rig.t.db };
+    var s = rig.scheduler(.{ .context = &seen, .decide_fn = RowAtNotice.decide });
+    defer s.deinit();
+    const c = try s.start(try new_run("yw_c", "sup:s1", false));
+    // The usage waits for its interval; the end inside it does not.
+    rig.fake_clock.wall += 100;
+    try s.send(.{ .usage = .{ .run = c, .call = .{ .input = 3, .output = 1, .calls = 1 } } });
+    try testing.expectEqual(run_module.State.running, try row_state(rig.t.db, "yw_c"));
+    try testing.expectEqual(@as(i64, 0), try row_input(rig.t.db, "yw_c"));
+    rig.fake_clock.wall += 100;
+    try s.send(.{ .turn_ended = .{ .run = c, .end = .{ .done = "c" } } });
+    try testing.expectEqual(@as(?run_module.State, .done), seen.state);
+    try testing.expectEqual(@as(i64, 3), seen.input);
+    try testing.expectEqual(@as(u32, 1), try db_module.mail_unread(rig.t.db, "sup:s1"));
+}
+
 /// The answer on the row of run `id`.
 fn row_answer(db: Db, id: []const u8) ![]u8 {
     return (try db_module.run_answer(db, testing.allocator, id)) orelse error.NoRow;
@@ -2383,4 +2506,9 @@ test "workers scheduler: cancel and reload after a restart" {
     try testing.expectEqual(run_module.State.running, s.actor.get(c).state);
     try testing.expectEqual(run_module.EndCause.host_restart, s.actor.get(c).cause);
     try testing.expectEqual(@as(?u32, null), s.actor.find("yw_a"));
+}
+
+test {
+    // The housekeeping tests: no other test file imports it.
+    _ = @import("housekeeping.zig");
 }
