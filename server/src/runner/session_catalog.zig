@@ -1416,7 +1416,7 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
     const call = try catalog.start(scout_tool.NAME, args, false, &stop);
     const result = try catalog.wait(call, arena);
     try testing.expect(result.failed);
-    try testing.expectEqualStrings("scout source blocked: reads ~/.ssh", result.text);
+    try testing.expectEqualStrings("scout blocked: reads ~/.ssh", result.text);
 
     const permitted = try catalog.start("read", "{\"path\":\"public:public.zig\"}", false, &stop);
     const read = try catalog.wait(permitted, arena);

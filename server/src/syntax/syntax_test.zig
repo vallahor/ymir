@@ -85,7 +85,7 @@ test "syntax builtin java: a method inside its class" {
     try expect_def(
         .java,
         "class Point {\n  void run() {\n  }\n}\n",
-        .{ .name = "run", .kind = .method, .first = 2, .last = 3 },
+        .{ .name = "run", .kind = .method, .first = 2, .last = 3, .depth = 1, .parent = "Point" },
     );
 }
 
@@ -93,7 +93,7 @@ test "syntax builtin csharp: a method inside its class" {
     try expect_def(
         .csharp,
         "class Point {\n  void Run() {\n  }\n}\n",
-        .{ .name = "Run", .kind = .method, .first = 2, .last = 3 },
+        .{ .name = "Run", .kind = .method, .first = 2, .last = 3, .depth = 1, .parent = "Point" },
     );
 }
 
@@ -101,7 +101,7 @@ test "syntax builtin ruby: a method inside its class" {
     try expect_def(
         .ruby,
         "class Point\n  def run\n  end\nend\n",
-        .{ .name = "run", .kind = .method, .first = 2, .last = 3 },
+        .{ .name = "run", .kind = .method, .first = 2, .last = 3, .depth = 1, .parent = "Point" },
     );
 }
 
@@ -118,7 +118,7 @@ test "syntax builtin zig: a struct constant and its method" {
         .zig,
         "const Point = struct " ++
             "{\n    x: u32,\n    pub fn sum(p: Point) u32 {\n        return p.x;\n    }\n};\n",
-        .{ .name = "sum", .kind = .method, .first = 3, .last = 5 },
+        .{ .name = "sum", .kind = .method, .first = 3, .last = 5, .depth = 1, .parent = "Point" },
     );
 }
 
@@ -143,7 +143,14 @@ test "syntax builtin yaml: a key" {
     try expect_def(
         .yaml,
         "server:\n  port: 8080\n",
-        .{ .name = "port", .kind = .section, .first = 2, .last = 2 },
+        .{
+            .name = "port",
+            .kind = .section,
+            .first = 2,
+            .last = 2,
+            .depth = 1,
+            .parent = "server",
+        },
     );
 }
 
