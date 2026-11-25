@@ -691,6 +691,11 @@ pub const SandboxSwitch = struct {
     context: *anyopaque,
     on_fn: *const fn (context: *anyopaque) bool,
 
+    pub fn at_launch(setting: ?SandboxSwitch, base: ?*const Profile) ?*const Profile {
+        if (setting) |live| if (!live.on()) return null;
+        return base;
+    }
+
     pub fn on(switch_: SandboxSwitch) bool {
         return switch_.on_fn(switch_.context);
     }

@@ -82,6 +82,7 @@ pub const Inputs = struct {
     /// The sandbox profile of the language servers and the grammar compiles; null: the
     /// sandbox is off.
     profile: ?*const Profile,
+    setting: ?@import("../harness/procs.zig").SandboxSwitch = null,
     /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
     /// pass it. Null: an empty list.
     net_mode: Profile.NetMode = .allowlist,
@@ -153,6 +154,7 @@ pub const SessionCatalog = struct {
             .clock = inputs.clock,
             .guard = inputs.guard,
             .profile = inputs.profile,
+            .setting = inputs.setting,
             .env = inputs.env,
             .path_env = inputs.path_env,
             .net_mode = inputs.net_mode,
@@ -185,6 +187,7 @@ pub const SessionCatalog = struct {
             .clock = inputs.clock,
             .guard = inputs.guard,
             .profile = inputs.profile,
+            .setting = inputs.setting,
             .env = inputs.env,
         });
         errdefer session.servers.deinit();
@@ -232,6 +235,7 @@ pub const SessionCatalog = struct {
             .path_env = inputs.path_env,
             .guard = inputs.guard,
             .profile = inputs.profile,
+            .setting = inputs.setting,
             .gate = inputs.gate,
             .checks = &session.codemode.checks,
             .lsp_tool = &session.lsp,

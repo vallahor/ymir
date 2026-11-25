@@ -898,6 +898,7 @@ pub fn run(
         .path_env = init.environ_map.get("PATH") orelse "",
         .guard = session_tools.guard,
         .profile = if (session_tools.profiles[0]) |*profile| profile else null,
+        .setting = session_tools.sandbox.procs_switch(),
         .net_mode = session_tools.net_mode,
         .allowlist = &session_tools.allowlist,
         .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
@@ -8874,7 +8875,7 @@ test "runner process: bash inherits Seatbelt only for default policy settings" {
     }
 }
 
-test "sandbox tools retain an inaccessible deny when the switch is off" {
+test "sandbox tools retain an inaccessible deny when the switch is off for catalog launches" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -8917,6 +8918,7 @@ test "sandbox tools retain an inaccessible deny when the switch is off" {
     var clock: SystemClock = .init(io);
     var tools: SessionTools = undefined;
     try tools.start(gpa, io, clock.clock(), arena, .{
+        .settings_files = .{ .session = try arena.print("{s}/session.json", .{base}) },
         .tree_trusted = true,
         .root = root,
         .home = home,
@@ -8935,6 +8937,69 @@ test "sandbox tools retain an inaccessible deny when the switch is off" {
     try @import("../sandbox/seatbelt.zig").write_profile(&out.writer, &tools.profiles[0].?);
     const expected = try arena.print("(deny file-write* (subpath \"{s}\"))\n", .{path});
     try testing.expect(std.mem.find(u8, out.written(), expected) != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/input", .data = "fixture" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "checks.json",
+        .data =
+        \\{"checks":[{"id":"fixture","include":["input"],"run":["/usr/bin/touch","checked"]}]}
+        ,
+    });
+    var set = try mcp.tools.Set.build(arena, agent_tools.of(&tools.harness), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &tools.harness,
+        .mcp_set = &set,
+        .gate = .{},
+        .root = root,
+        .grammar_root = try arena.print("{s}/grammars", .{home}),
+        .env = &.{try arena.print("HOME={s}", .{home})},
+        .path_env = "/usr/bin:/bin",
+        .guard = tools.guard,
+        .profile = &tools.profiles[0].?,
+        .setting = tools.sandbox.procs_switch(),
+        .session = "fixture",
+        .checks = .{ .files = &.{try arena.print("{s}/checks.json", .{base})} },
+    });
+    defer catalog.deinit();
+    const command = &.{"/usr/bin/true"};
+    const compiler = catalog.install.compiler();
+    const stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"path\":\"input\"}";
+    const started = catalog.servers.launch(command, root);
+    try testing.expect(started == .server);
+    const end = catalog.servers.wait_end(started.server.id, .{ .duration = .{
+        .raw = .fromSeconds(10),
+        .clock = .awake,
+    } }) orelse return error.TestUnexpectedResult;
+    catalog.servers.free(started.server.id);
+    try testing.expect(end.success());
+    try compiler.vtable.run(compiler.context, arena, command, root, null);
+    const checked = try catalog.check.call(arena, args, false, &stop);
+    try testing.expect(!checked.failed);
+    try tmp.dir.access(io, "root/checked", .{});
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"sandbox\":\"on\"}" });
+    const refused = catalog.servers.launch(command, root);
+    try testing.expect(refused == .failure and refused.failure == .start);
+    try testing.expectEqual(.access_denied, refused.failure.start.reason);
+    try testing.expectEqual(0, refused.failure.start.code);
+    var diagnostic: @import("../syntax/installer.zig").ToolDiagnostics = .{};
+    try testing.expectError(error.NotRun, compiler.vtable.run(
+        compiler.context,
+        arena,
+        command,
+        root,
+        &diagnostic,
+    ));
+    try testing.expectEqualStrings("the compiler did not run: PathUnresolved", diagnostic.line);
+    const blocked = try catalog.check.call(arena, args, false, &stop);
+    try testing.expect(blocked.failed);
+    const failure = "the sandbox cannot start the checker";
+    try testing.expect(std.mem.find(u8, blocked.text, failure) != null);
 }
 
 test "sandbox denies the runner's SSH agent socket" {

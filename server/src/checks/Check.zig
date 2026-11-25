@@ -1,6 +1,7 @@
 //! Selects project checkers, runs them in the session sandbox and reports their diagnostics.
 const Check = @This();
 const std = @import("std");
+const SandboxSwitch = @import("../harness/procs.zig").SandboxSwitch;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Clock = @import("../clock.zig").Clock;
@@ -46,6 +47,7 @@ env: []const []const u8,
 path_env: []const u8,
 guard: guard_module.Guard,
 profile: ?*const @import("../sandbox/profile.zig"),
+setting: ?SandboxSwitch = null,
 gate: seam.Gate,
 checks: *const @import("../codemode/checks_config.zig").Config,
 lsp_tool: *lsp.LspTool,
@@ -507,7 +509,7 @@ fn exec_input(check: *const Check, arena: Allocator, argv: []const []const u8, d
     if (timeout_ns == 0) return .{ .failure = TIMED_OUT, .outcome = .timeout };
     var missing: guard_module.Capabilities = .empty;
     const options = guard_module.prepare(arena, &check.guard, .{
-        .profile = check.profile,
+        .profile = SandboxSwitch.at_launch(check.setting, check.profile),
         .options = .{ .argv = argv, .cwd = dir, .env = check.env, .stdin = stdin, .capture_max = OUTPUT_BYTES_MAX },
     }, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

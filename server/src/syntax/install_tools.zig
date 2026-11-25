@@ -6,6 +6,7 @@
 const InstallTools = @This();
 
 const std = @import("std");
+const SandboxSwitch = @import("../harness/procs.zig").SandboxSwitch;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -27,6 +28,7 @@ guard: guard_module.Guard,
 /// The session's sandbox profile; null: the user turned the sandbox off, and the compile
 /// runs as it is.
 profile: ?*const Profile,
+setting: ?SandboxSwitch = null,
 /// The environment of the processes.
 env: []const []const u8,
 /// The PATH the compilers are looked for in.
@@ -162,7 +164,8 @@ fn run(
             .{ writable, err },
         ), error.NotRun),
     };
-    const profile = if (tools.profile) |base| try compile_profile(arena, base, real) else null;
+    const selected = SandboxSwitch.at_launch(tools.setting, tools.profile);
+    const profile = if (selected) |base| try compile_profile(arena, base, real) else null;
     var missing: guard_module.Capabilities = .empty;
     var output = guard_module.run(tools.gpa, tools.io, tools.clock, &tools.guard, .{
         .profile = profile,

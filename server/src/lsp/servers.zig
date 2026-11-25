@@ -33,6 +33,7 @@ io: Io,
 clock: Clock,
 guard: Guard,
 profile: ?*const Profile,
+setting: ?Procs.SandboxSwitch,
 env: []const []const u8,
 accepted: Capabilities,
 self_exe: []const u8,
@@ -90,6 +91,7 @@ pub const Options = struct {
     guard: Guard,
     /// The sandbox profile; null: the sandbox is off. Must outlive the thread.
     profile: ?*const Profile,
+    setting: ?Procs.SandboxSwitch = null,
     /// The environment every server gets (the sandbox keeps the keys its profile allows).
     env: []const []const u8,
     /// The missing sandbox capabilities the user accepted.
@@ -122,6 +124,7 @@ pub fn start(servers: *Servers, options: Options) error{ SystemResources, OutOfM
         .clock = options.clock,
         .guard = options.guard,
         .profile = options.profile,
+        .setting = options.setting,
         .env = options.env,
         .accepted = options.accepted,
         .self_exe = options.self_exe,
@@ -358,7 +361,7 @@ fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
     defer fd_module.close(pair[1]);
     var missing: Capabilities = .empty;
     const prepared = guard_module.prepare(arena, &servers.guard, .{
-        .profile = servers.profile,
+        .profile = Procs.SandboxSwitch.at_launch(servers.setting, servers.profile),
         .options = .{
             .argv = slot.argv,
             .env = servers.env,
