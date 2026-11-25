@@ -163,17 +163,21 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     _ = try client.handshake(arena);
     const created = try client.call(arena, .@"session/create", .{ .root = fixture.project() });
     const session = created.session.id;
-    const params: wire.VcsDiffParams = .{
+    var params: wire.VcsDiffParams = .{
         .session = session,
         .path = "line.txt",
         .against = "HEAD",
     };
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", params));
     try testing.expectEqual(wire.ErrorKind.forbidden, client.last_error.kind.?);
-    _ = try client.call(arena, .@"turn/start", .{
-        .session = session,
-        .input = .{ .text = "/ymir-trust" },
+    // The fixture lives under /tmp, a folder open to others, so no trust store there is
+    // safe. A local drive client grants the tree's trust with the create key instead.
+    const project = try std.Io.Dir.cwd().realPathFileAlloc(io, fixture.project(), arena);
+    const granted = try client.call(arena, .@"session/create", .{
+        .root = project,
+        .settings = .{ .@"x-ymir/invocation-trust-root" = project },
     });
+    params.session = granted.session.id;
     const clean = try client.call(arena, .@"vcs/diff", params);
     try testing.expectEqualStrings("", clean.diff);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = "after\n" });
@@ -182,12 +186,12 @@ test "vcs/diff: real session returns the tracked working file after it changes" 
     try testing.expectEqualStrings("line.txt", found[0].path);
     try testing.expect(std.mem.find(u8, found[0].patch, "-before\n+after\n") != null);
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", .{
-        .session = session,
+        .session = params.session,
         .path = "../outside",
     }));
     try testing.expectEqual(wire.ErrorKind.invalid_params, client.last_error.kind.?);
     try testing.expectError(error.Remote, client.call(arena, .@"vcs/diff", .{
-        .session = session,
+        .session = params.session,
         .against = "--no-index",
     }));
     try testing.expectEqual(wire.ErrorKind.invalid_params, client.last_error.kind.?);
