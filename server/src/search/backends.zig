@@ -527,39 +527,76 @@ fn fff_open(searcher: *Searcher, arena: Allocator, stop: Stop) Error!?*Open {
 pub const Output = union(enum) { bytes: []const u8, failure: []const u8 };
 
 // Pipe EOF does not imply process exit. Leave the child owned by the caller until
-// exit, so its deferred kill reaps a process that exceeds the deadline.
+// exit, so its deferred kill reaps a process that exceeds the deadline. The wait blocks on
+// the exit itself, a slice at a time, so it ends when rg ends and the stop is checked
+// between slices.
 fn wait_rg(child: *std.process.Child, stop: Stop) Stop.Error!?std.process.Child.Term {
     const id = child.id.?;
     for (0..RG_READS_MAX) |_| {
         try stop.check();
-        if (builtin.os.tag == .windows) {
-            const windows = std.os.windows;
-            const immediate: i64 = 0;
-            switch (windows.ntdll.NtWaitForSingleObject(id, .FALSE, &immediate)) {
-                .WAIT_0 => return child.wait(stop.io) catch null,
-                .TIMEOUT => {},
-                else => return null,
-            }
-        } else {
-            var status: c_int = 0;
-            const pid = std.c.waitpid(id, &status, std.c.W.NOHANG);
-            if (pid == id) {
-                if (child.stdout) |file| file.close(stop.io);
-                if (child.stderr) |file| file.close(stop.io);
-                child.stdout = null;
-                child.stderr = null;
-                child.id = null;
-                const raw: u32 = @bitCast(status);
-                return if (std.c.W.IFEXITED(raw))
-                    .{ .exited = std.c.W.EXITSTATUS(raw) }
-                else
-                    .{ .unknown = raw };
-            }
-            if (pid < 0 and std.c.errno(pid) != .INTR) return null;
+        switch (exit_within(id, stop.left_ms(RG_READ_MS))) {
+            .exited => return child.wait(stop.io) catch null,
+            .running => {},
+            .failed => return null,
         }
-        try stop.io.sleep(.fromMilliseconds(@intCast(stop.left_ms(RG_READ_MS))), .awake);
     }
     return error.Timeout;
+}
+
+const ExitWait = enum { exited, running, failed };
+
+/// Blocks until the child `id` exits or `ms` pass; the child is not reaped.
+fn exit_within(id: std.process.Child.Id, ms: u64) ExitWait {
+    switch (builtin.os.tag) {
+        .windows => {
+            const windows = std.os.windows;
+            // Relative, in 100 ns units.
+            const timeout: i64 = -@as(i64, @intCast(ms)) * 10_000;
+            return switch (windows.ntdll.NtWaitForSingleObject(id, .FALSE, &timeout)) {
+                .WAIT_0 => .exited,
+                .TIMEOUT => .running,
+                else => .failed,
+            };
+        },
+        .linux => {
+            const linux = std.os.linux;
+            const opened = linux.pidfd_open(id, 0);
+            if (linux.errno(opened) != .SUCCESS) return .failed;
+            const fd: linux.fd_t = @intCast(opened);
+            defer _ = linux.close(fd);
+            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            const ready = std.posix.poll(&fds, @intCast(ms)) catch return .failed;
+            return if (ready > 0) .exited else .running;
+        },
+        else => {
+            const queue = std.c.kqueue();
+            if (queue < 0) return .failed;
+            defer _ = std.c.close(queue);
+            const change: std.c.Kevent = .{
+                .ident = @intCast(id),
+                .filter = std.c.EVFILT.PROC,
+                .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+                .fflags = std.c.NOTE.EXIT,
+                .data = 0,
+                .udata = 0,
+            };
+            var event: std.c.Kevent = undefined;
+            const timeout: std.c.timespec = .{
+                .sec = @intCast(ms / 1000),
+                .nsec = @intCast((ms % 1000) * std.time.ns_per_ms),
+            };
+            const ready = std.c.kevent(queue, @ptrCast(&change), 1, @ptrCast(&event), 1, &timeout);
+            if (ready < 0) return switch (std.c.errno(ready)) {
+                .INTR => .running,
+                // A child that exited and is not reaped yet.
+                .SRCH => .exited,
+                else => .failed,
+            };
+            if (ready == 0) return .running;
+            if (event.flags & std.c.EV.ERROR == 0) return .exited;
+            return if (event.data == @backingInt(std.c.E.SRCH)) .exited else .failed;
+        },
+    }
 }
 
 /// Null means that rg did not start. A search error is an answer, not a fallback.
@@ -1078,6 +1115,40 @@ test "search backends: a missing rg and a missing fff fall back to the walk" {
     defer broken.deinit();
     try testing.expectEqual(null, try broken.files(arena, root, .list, 10, .{ .io = testing.io }));
     try testing.expect(broken.fff_state == .absent);
+}
+
+test "search backends: rg's exit after its output ends is waited for without a sleep" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const Probe = struct {
+        threadlocal var sleeps: u32 = 0;
+
+        fn sleep(p: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+            sleeps += 1;
+            return testing.io.vtable.sleep(p, timeout);
+        }
+    };
+    var vtable = testing.io.vtable.*;
+    vtable.sleep = Probe.sleep;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(testing.io, &root_buffer)];
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var searcher: Searcher = .init(testing.allocator, io, root);
+    defer searcher.deinit();
+    // The output ends some time before the exit, as when rg closes its pipes first.
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec 1>&- 2>&-; sleep 0.3; exit 1" };
+    Probe.sleeps = 0;
+    const output = try searcher.rg_output(
+        arena_state.allocator(),
+        root,
+        &argv,
+        Stop.after_ms(io, null, 5_000),
+    );
+    try testing.expectEqualStrings("", output.?.bytes);
+    try testing.expectEqual(0, Probe.sleeps);
 }
 
 fn set_after(flag: *std.atomic.Value(bool), ms: i64) void {
