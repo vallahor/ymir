@@ -84,7 +84,10 @@ pub const Channel = struct {
     }
 };
 
+pub const Hint = enum { read_only, idempotent, write };
+
 pub const Tool = struct {
+    hint: Hint = .write,
     name: []const u8,
     description: []const u8,
     /// The input schema as one JSON object text.
@@ -342,6 +345,7 @@ pub const Client = struct {
 fn same_tools(a: []const Tool, b: []const Tool) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
+        if (x.hint != y.hint) return false;
         if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.description, y.description) or
             !std.mem.eql(u8, x.schema_json, y.schema_json)) return false;
     }
@@ -353,6 +357,14 @@ const SchemaType = enum { object, array, string, number, integer, boolean, null 
 
 /// The content block types of a tool result (protocol version 2025-06-18).
 const BlockType = enum { text, image, audio, resource, resource_link };
+
+fn hint_of(item: Value) Hint {
+    const annotations = item.object.get("annotations") orelse return .write;
+    if (annotations != .object) return .write;
+    if (annotations.object.get("readOnlyHint")) |v| if (v == .bool and v.bool) return .read_only;
+    if (annotations.object.get("idempotentHint")) |v| if (v == .bool and v.bool) return .idempotent;
+    return .write;
+}
 
 /// One listed tool: a unique non-empty name, an input schema of type object, an output schema
 /// (when present) that is an object.
@@ -377,6 +389,7 @@ fn tool_of(arena: std.mem.Allocator, item: Value, known: []const Tool) Error!Too
     } else "";
     return .{
         .name = name.string,
+        .hint = hint_of(item),
         .description = description,
         .schema_json = std.json.Stringify.valueAlloc(
             arena,
@@ -562,16 +575,20 @@ test "mcp client: tools/list pages with cursors and checks each tool" {
     var fixture: Fixture = undefined;
     fixture.init(&.{
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"a\",\"description\":\"" ++
-            "A\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"c1\"}}",
+            "A\",\"annotations\":{\"readOnlyHint\":true}," ++
+            "\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"c1\"}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}",
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"b\",\"inputSchema\":{" ++
-            "\"type\":\"object\"},\"outputSchema\":{\"type\":\"object\"}}]}}",
+            "\"type\":\"object\"},\"annotations\":{\"idempotentHint\":true}," ++
+            "\"outputSchema\":{\"type\":\"object\"}}]}}",
     }, .{});
     defer fixture.deinit();
     const tools = try fixture.client.list_tools(fixture.arena_state.allocator(), &fixture.stop);
     try testing.expectEqual(@as(usize, 2), tools.len);
     try testing.expectEqualStrings("a", tools[0].name);
     try testing.expectEqualStrings("A", tools[0].description);
+    try testing.expectEqual(Hint.read_only, tools[0].hint);
+    try testing.expectEqual(Hint.idempotent, tools[1].hint);
     try testing.expectEqualStrings("{\"type\":\"object\"}", tools[1].schema_json);
     try testing.expectEqualStrings(
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"c1\"}}",

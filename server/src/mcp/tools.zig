@@ -79,7 +79,16 @@ pub const Set = struct {
             const description = try arena.print(header, fields);
             try schemas.append(
                 arena,
-                .{ .name = name, .description = description, .schema = tool.schema_json },
+                .{
+                    .name = name,
+                    .description = description,
+                    .schema = tool.schema_json,
+                    .guide_role = switch (tool.hint) {
+                        .read_only => .mcp_read,
+                        .idempotent => .mcp_idempotent,
+                        .write => .mcp_write,
+                    },
+                },
             );
             try entries.append(
                 arena,

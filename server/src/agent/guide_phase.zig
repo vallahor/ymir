@@ -437,8 +437,6 @@ pub fn op_of(
             const command = text_field(arena, args_json, "command");
             // gate{}'s background start verifies nothing; the gate call in the record does.
             if (std.mem.find(u8, command, helpers.GATE_MARK) != null) return .{ .shell = true };
-            // A look at a job runs nothing.
-            if (command.len == 0 and std.mem.find(u8, args_json, "\"job\"") != null) return .{};
             // A pipeline's exit is its last stage's: a pass there says nothing of the stage
             // that verifies.
             if (!failed and pipe_hides(command)) return .{ .shell = true };
@@ -1015,11 +1013,11 @@ test "guide phase: ops of edits, shell commands and checks" {
     const tests = try op_of(arena, "/p", "tests", "{\"packages\":[\"/p/src\"]}", true);
     try testing.expect(tests.kind == .verify and tests.declared and tests.failed);
     try testing.expectEqualStrings("tests{packages={\"/p/src\"}}", tests.call);
-    // gate{}'s background start and a look at a job verify nothing.
+    // The gate start verifies nothing. A direct job lookup is still a shell verification.
     try testing.expectEqual(OpKind.other, (try op_of(arena, "/p", "bash", "{\"command\":\"echo '" ++
         helpers.GATE_MARK ++ " 1 command - build'\"}", false)).kind);
     try testing.expectEqual(
-        OpKind.other,
+        OpKind.verify,
         (try op_of(arena, "/p", "bash", "{\"job\":\"g1\"}", false)).kind,
     );
     // A gate job that still runs verifies nothing yet; an ended one is the gate.

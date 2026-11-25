@@ -2940,11 +2940,13 @@ fn run_batch(native: *Native) TurnError!bool {
     for (last.blocks) |block| if (block == .text) try answer.append(arena, block.text);
     const texts = try arena.alloc([]const u8, count_calls);
     for (slots[0..count_calls], texts) |slot, *text| text.* = slot.result.text;
+    const guide_schemas = native.tools.schemas();
     const context: Guide.Context = .{
+        .schemas = guide_schemas,
         .io = native.io,
         .cwd = native.config.parts.cwd,
         .answer = answer.items,
-        .revert = offers_revert(native.tools.schemas()),
+        .revert = offers_revert(guide_schemas),
         .results = texts,
     };
     // A result with the explore block holds the next script: the guide adds no hint.

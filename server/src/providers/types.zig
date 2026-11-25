@@ -87,7 +87,11 @@ pub const ThinkingMode = enum { adaptive, off };
 /// Set only by the effort escalation; null sends no effort (the provider's default).
 pub const Effort = enum { low, medium, high, xhigh };
 
+/// Local guide classification from the registered tool. Never sent to the provider.
+pub const GuideRole = enum { ordinary, plugin, mcp_read, mcp_write, mcp_idempotent };
+
 pub const ToolSchema = struct {
+    guide_role: GuideRole = .ordinary,
     name: []const u8,
     description: []const u8,
     /// JSON Schema object text, written as it is.

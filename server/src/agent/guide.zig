@@ -17,6 +17,7 @@ const Writer = std.Io.Writer;
 const Value = std.json.Value;
 const phase_module = @import("guide_phase.zig");
 const composite_module = @import("guide_composite.zig");
+const types = @import("../providers/types.zig");
 const tree_print = @import("tree_print.zig");
 const effort_escalate = @import("effort_escalate.zig");
 const outcome_pieces = @import("../harness/outcome_pieces.zig");
@@ -47,6 +48,7 @@ phase: phase_module.State,
 /// Null until the first batch (`begin`) or without a working folder.
 print: ?tree_print.Print = null,
 git_env: ?*const std.process.Environ.Map = null,
+idem_key: []u8 = &.{},
 /// The last batch's structured outcome: the effort escalation reads it.
 outcome: effort_escalate.Outcome = .none,
 /// The outcome pieces on (`YMIR_OUTCOME`): without `guide` no text, without `composite` the
@@ -164,6 +166,7 @@ pub const Root = struct {
 
 /// What the hints read of the agent.
 pub const Context = struct {
+    schemas: []const types.ToolSchema = &.{},
     io: std.Io,
     /// The working folder: relative paths in the calls are under it. Empty: the process folder.
     cwd: []const u8 = "",
@@ -188,6 +191,7 @@ pub fn init(gpa: Allocator) Guide {
 pub fn deinit(guide: *Guide) void {
     const gpa = guide.gpa;
     for ([_][]u8{
+        guide.idem_key,
         guide.scout_id,
         guide.scope,
         guide.edit_old,
@@ -241,7 +245,7 @@ pub fn turn(
 ) error{OutOfMemory}![]const u8 {
     const state = &guide.phase;
     try state.read_done(arena, context.answer);
-    var ops = try ops_of(arena, context, calls);
+    var ops = try guide.ops_of(arena, context, calls);
     guide.outcome = effort_escalate.outcome_of(ops.items);
     // Off: the batch still gives its outcome to the effort escalation.
     if (!guide.pieces.contains(.guide)) return "";
@@ -344,7 +348,12 @@ fn shell_change(guide: *Guide, ops: *std.ArrayList(
     }
     const last = last_shell orelse return;
     if (mutated or !try guide.tree(context.io, context.cwd).differs(guide.gpa, before)) return;
-    const at = if (before.git) last + 1 else first_shell.?;
+    const at = if (ops.items[last].gate and !ops.items[last].failed)
+        last
+    else if (before.git)
+        last + 1
+    else
+        first_shell.?;
     try ops.insert(arena, at, .{ .kind = .mutation });
 }
 
@@ -862,10 +871,47 @@ fn write_edits(
     try w.writeAll(", after=\"<a regex of the line it follows>\", last=true}}})");
 }
 
+/// Built-in operations have fixed roles. Other tools get theirs from the session catalog.
+fn operation(
+    guide: *Guide,
+    arena: Allocator,
+    context: Context,
+    call: Call,
+) Allocator.Error!phase_module.Op {
+    const role = for (context.schemas) |schema| {
+        if (eql(schema.name, call.name) or eql(schema.route_name, call.name))
+            break schema.guide_role;
+    } else types.GuideRole.ordinary;
+    switch (role) {
+        .ordinary => return phase_module.op_of(
+            arena,
+            context.cwd,
+            call.name,
+            call.args,
+            call.failed,
+        ),
+        .mcp_read => return .{},
+        .plugin, .mcp_write, .mcp_idempotent => {
+            const key = try arena.print("{s} {s}", .{ call.name, call.args });
+            if (role == .plugin or call.failed) return .{
+                .kind = .verify,
+                .failed = call.failed,
+                .shell = role == .plugin,
+                .key = key,
+                .text = call.args,
+            };
+            if (role == .mcp_idempotent and eql(guide.idem_key, key)) return .{};
+            try guide.set(&guide.idem_key, if (role == .mcp_idempotent) key else "");
+            return .{ .kind = .mutation };
+        },
+    }
+}
+
 /// The phase ops of a batch, in run order. A script is one op that changes nothing it names
 /// itself, then one op per nested call; a script that failed with no nested call before it is a
 /// failed verification.
 fn ops_of(
+    guide: *Guide,
     arena: Allocator,
     context: Context,
     calls: []const Call,
@@ -892,13 +938,7 @@ fn ops_of(
                     try ops.append(arena, .{});
                     continue;
                 }
-                var op = try phase_module.op_of(
-                    arena,
-                    context.cwd,
-                    nested.name,
-                    nested.args,
-                    nested.failed,
-                );
+                var op = try guide.operation(arena, context, nested);
                 if (op.kind == .verify) op.text = code;
                 // tests{} and headless{} keep their report for the composites; the output of
                 // the runner's bash call holds the run's failure places.
@@ -936,7 +976,7 @@ fn ops_of(
             }
             continue;
         }
-        var op = try phase_module.op_of(arena, context.cwd, call.name, call.args, call.failed);
+        var op = try guide.operation(arena, context, call);
         if (op.failed) {
             op.loc = loc;
             op.locs = found.locs;
@@ -2162,6 +2202,76 @@ test "guide: a file a shell command changed is a change; the same tree again is 
     try test_git(io, cwd, &.{ "commit", "-q", "-m", "b" });
     _ = try guide.turn(arena.allocator(), context, &make, false);
     try testing.expectEqual(phase_module.Phase.checked, guide.phase.phase);
+}
+
+test "guide: a job lookup and plugin verify; remote annotations classify nested calls" {
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const schema = types.ToolSchema;
+    const catalog = [_]schema{
+        .{ .name = "build_it", .description = "", .schema = "{}", .guide_role = .plugin },
+        .{ .name = "fetch", .description = "", .schema = "{}", .guide_role = .mcp_read },
+        .{ .name = "set", .description = "", .schema = "{}", .guide_role = .mcp_idempotent },
+        .{ .name = "save", .description = "", .schema = "{}", .guide_role = .mcp_write },
+    };
+    const context: Context = .{ .io = testing.io, .schemas = &catalog };
+    const calls = [_]Call{
+        .{ .name = "bash", .args = "{\"job\":1}" },
+        .{ .name = "build_it" },
+        .{
+            .name = "codemode",
+            .nested = &.{
+                .{ .name = "fetch" },
+                .{ .name = "set" },
+                .{ .name = "set" },
+                .{ .name = "save" },
+                // Neither failure nor refusal changes state.
+                .{ .name = "save", .failed = true },
+                .{ .name = "save", .refused = true },
+            },
+        },
+    };
+    var guide: Guide = .init(testing.allocator);
+    defer guide.deinit();
+    const ops = try guide.ops_of(scratch.allocator(), context, &calls);
+    const kinds = [_]phase_module.OpKind{
+        .verify, .verify, .other, .other, .mutation, .other, .mutation, .verify, .other,
+    };
+    try testing.expectEqual(kinds.len, ops.items.len);
+    for (kinds, ops.items, 0..) |kind, op, i| {
+        try testing.expectEqual(kind, op.kind);
+        try testing.expectEqual(i < 3, op.shell);
+        try testing.expectEqual(i == 7, op.failed);
+    }
+}
+
+test "guide: a successful final gate verifies the file it produced" {
+    for ([_]bool{ true, false }) |use_git| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const cwd = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+        if (use_git) {
+            try test_git(testing.io, cwd, &.{ "init", "-q" });
+        } else {
+            try tmp.dir.writeFile(testing.io, .{ .sub_path = ".git", .data = "invalid" });
+        }
+        var guide: Guide = .init(testing.allocator);
+        defer guide.deinit();
+        try guide.begin(testing.io, cwd);
+        try testing.expectEqual(use_git, guide.print.?.git);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "artifact", .data = "output" });
+        const line = try guide.turn(arena, .{ .io = testing.io, .cwd = cwd }, &.{.{
+            .name = "codemode",
+            .nested = &.{ .{ .name = "bash" }, .{ .name = "gate" } },
+        }}, false);
+        try testing.expectEqualStrings(PREFIX ++ "Done: a declared check that covers the " ++
+            "changed files passed after the last edit of files a command changed. Next: the " ++
+            "steps the request still asks for, then answer; a wider run repeats a passed " ++
+            "check and costs a round trip.", line);
+    }
 }
 
 test "guide: a disabled first batch makes no tree print" {

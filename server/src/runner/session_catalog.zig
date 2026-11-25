@@ -664,6 +664,7 @@ const AgentTools = struct {
             out.appendAssumeCapacity(.{
                 .name = if (alias) try arena.dupe(u8, tool.id) else route,
                 .route_name = if (alias) route else "",
+                .guide_role = .plugin,
                 .description = try arena.dupe(u8, tool.description),
                 .schema = try arena.dupe(u8, tool.input_schema),
             });
