@@ -190,6 +190,8 @@ test "census: a fixture tree of Zig, Lua, Python and an unknown extension, with 
         if (std.fs.path.dirname(path)) |parent| try tmp.dir.createDirPath(testing.io, parent);
         try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "x\n" });
     }
+    // A repository: the .gitignore applies only inside one.
+    try tmp.dir.createDirPath(testing.io, ".git");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = ".gitignore", .data = "out/\n" });
     const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const search: harness_files.Search = .{ .stop = .{ .io = testing.io } };

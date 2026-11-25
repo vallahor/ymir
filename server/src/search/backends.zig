@@ -773,6 +773,11 @@ fn by_rg(
     const io = searcher.io;
     // Under the root rg starts there; the folders above the root never apply.
     const scope = scope_of(searcher.root, start);
+    const cwd = if (scope != null) searcher.root else start;
+    // Inside a repository (a `.git` at `cwd` or above it) `--no-require-git` gives the walk's
+    // rules, as rg does not look above its path. Outside one rg's own rule is the walk's: a
+    // `.gitignore` applies only under a `.git` it finds.
+    const repository = try ignore_module.in_repository(arena, io, cwd);
     // rg reads no ignore file above its path: for a folder under the root, the root's
     // exclude and `.gitignore` go in as `--ignore-file` (matched from the root, the later
     // file wins, as in git). A `.gitignore` between the root and the folder sends the
@@ -795,12 +800,11 @@ fn by_rg(
             }
         }
         const top_file = try std.fs.path.join(arena, &.{ searcher.root, ignore_module.FILE_NAME });
-        if (exists(io, top_file)) {
+        if (repository and exists(io, top_file)) {
             ignore_files[ignore_count] = top_file;
             ignore_count += 1;
         }
     };
-    const cwd = if (scope != null) searcher.root else start;
     const path = if (scope) |inside| (if (inside.len > 0) inside else ".") else ".";
     var argv_buffer: [RG_ARGS_MAX][]const u8 = undefined;
     var argv: std.ArrayList([]const u8) = .initBuffer(&argv_buffer);
@@ -812,12 +816,10 @@ fn by_rg(
         "--null",
         "--color=never",
     });
-    // The walk's ignore files: `.rgignore`, `.ignore`, `.gitignore` and `.git/info/exclude`,
-    // also outside a git repository; no global file.
-    argv.appendSliceAssumeCapacity(&.{
-        "--no-ignore-global",
-        "--no-require-git",
-    });
+    // The walk's ignore files: `.rgignore`, `.ignore`, `.gitignore` and `.git/info/exclude`;
+    // no global file.
+    argv.appendAssumeCapacity("--no-ignore-global");
+    if (repository) argv.appendAssumeCapacity("--no-require-git");
     for (ignore_files[0..ignore_count]) |file| argv.appendSliceAssumeCapacity(
         &.{ "--ignore-file", file },
     );
