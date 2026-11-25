@@ -4007,20 +4007,59 @@ test "runner: an untrusted tree lists no skills of the tree and its shared setti
     }
 }
 
-/// Counts the trust sink's calls and gives one checks.json file.
+/// Counts the trust sink's calls and gives one checks.json file; with `untrusted`, it names
+/// that tree as not trusted yet instead.
 const TrustProbe = struct {
     calls: u32 = 0,
+    untrusted: ?[]const u8 = null,
 
     fn sink(probe: *TrustProbe) agent_seam.TrustSink {
         return .{ .context = probe, .trusted_fn = trusted };
     }
 
-    fn trusted(context: ?*anyopaque) error{OutOfMemory}![]const []const u8 {
+    fn trusted(context: ?*anyopaque) error{OutOfMemory}!agent_seam.TrustSink.Trusted {
         const probe: *TrustProbe = @ptrCast(@alignCast(context.?));
         probe.calls += 1;
-        return &.{"/nowhere/checks.json"};
+        if (probe.untrusted) |tree| return .{ .untrusted = tree };
+        return .{ .loaded = &.{"/nowhere/checks.json"} };
     }
 };
+
+test "runner: /ymir-trust with another tree still untrusted loads nothing and names that tree" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const fixture = try Fixture.init();
+    defer fixture.deinit();
+    try git_init(fixture);
+    const state = try std.fs.path.join(testing.allocator, &.{ fixture.root, "state" });
+    defer testing.allocator.free(state);
+    fixture.fake.totals.model = "fake/m";
+    var probe: TrustProbe = .{ .untrusted = "/launch-tree" };
+    var options = fixture.options(fixture.root, null);
+    options.untrusted_root = fixture.root;
+    options.state_root = state;
+    options.trust = probe.sink();
+    var runner = try Runner.open(testing.allocator, testing.io, &fixture.out.writer, options);
+    defer runner.close();
+    const trust_line = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"se" ++
+        "ssion\":\"s_1\",\"input\":{\"text\":\"/ymir-trust\"}}}";
+    const checks_before = runner.checks_files.len;
+    try runner.handle_line(trust_line);
+    const reply = try fixture.take();
+    defer testing.allocator.free(reply);
+    try testing.expectEqual(@as(usize, 1), count(reply, "\"id\":4,\"result\":{\"item\":\"\""));
+    // The host hears no trust, so the session stays untrusted there too.
+    try testing.expectEqual(@as(usize, 0), count(reply, "runner/trusted"));
+    try testing.expectEqual(@as(u32, 1), probe.calls);
+    try testing.expectEqual(checks_before, runner.checks_files.len);
+    const read = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/read\",\"params\":" ++
+        "{\"session\":\"s_1\"}}";
+    const after = try send(fixture, &runner, read);
+    defer testing.allocator.free(after);
+    try testing.expectEqual(@as(usize, 1), count(
+        after,
+        "\"workspaceTrust\":{\"root\":\"/launch-tree\",\"trusted\":false",
+    ));
+}
 
 test "runner: /ymir-trust records the tree, starts no turn and loads the tree's files; get_state shows the trust; a trusted tree changes nothing" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;

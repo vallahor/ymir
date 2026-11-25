@@ -242,14 +242,23 @@ pub const PolicySink = struct {
 /// the tree's files that steer the agent. `none` loads nothing more.
 pub const TrustSink = struct {
     context: ?*anyopaque = null,
-    trusted_fn: ?*const fn (context: ?*anyopaque) error{OutOfMemory}![]const []const u8 = null,
+    trusted_fn: ?*const fn (context: ?*anyopaque) error{OutOfMemory}!Trusted = null,
 
     pub const none: TrustSink = .{};
 
-    /// Loads the trusted tree's files. Returns the checks.json files read from now on;
-    /// empty with `none`.
-    pub fn trusted(sink: TrustSink) error{OutOfMemory}![]const []const u8 {
-        const trusted_fn = sink.trusted_fn orelse return &.{};
+    /// What the session's trees have after a trust was recorded.
+    pub const Trusted = union(enum) {
+        /// Every tree of the session is trusted and its files loaded: the checks.json files
+        /// read from now on.
+        loaded: []const []const u8,
+        /// The root of a tree of the session that the store does not trust yet: nothing loaded.
+        untrusted: []const u8,
+    };
+
+    /// Checks the trust of each tree of the session again, then loads their files only when
+    /// all are trusted. `none` loads nothing and gives no checks files.
+    pub fn trusted(sink: TrustSink) error{OutOfMemory}!Trusted {
+        const trusted_fn = sink.trusted_fn orelse return .{ .loaded = &.{} };
         return trusted_fn(sink.context);
     }
 };

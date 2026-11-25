@@ -4239,6 +4239,19 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
             .{other},
         )),
     };
+    const trusted: agent_module.TrustSink.Trusted = if (was_untrusted)
+        try runner.trust.trusted()
+    else
+        .{ .loaded = &.{} };
+    const checks_files = switch (trusted) {
+        .loaded => |loaded| loaded,
+        // The launch folder's tree is not the recorded one and has no trust yet: the session
+        // stays untrusted and names that tree, which the next /ymir-trust records.
+        .untrusted => |tree| {
+            runner.untrusted_root = try runner.settings_arena.allocator().dupe(u8, tree);
+            return runner.reply(message.id, handled);
+        },
+    };
     runner.untrusted_root = null;
     runner.trust_hosts = try dupe_all(
         runner.settings_arena.allocator(),
@@ -4250,10 +4263,6 @@ fn trust_command(runner: *Runner, arena: std.mem.Allocator, message: envelope.Me
     );
     try write_hosts(runner.out, runner.trust_hosts);
     try runner.out.writeAll("}}\n");
-    const checks_files: []const []const u8 = if (was_untrusted)
-        try runner.trust.trusted()
-    else
-        &.{};
     if (checks_files.len > 0) {
         const kept = try runner.settings_arena.allocator().alloc([]const u8, checks_files.len);
         for (kept, checks_files) |*to, from| to.* = try runner.settings_arena.allocator().dupe(

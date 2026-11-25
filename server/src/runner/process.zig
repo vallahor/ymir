@@ -1219,6 +1219,10 @@ pub fn run(
         .user_checks = user_checks,
         .root = root,
         .launch = launch,
+        .launch_root = launch_root,
+        .worker = worker_run != null,
+        .layout = &layout,
+        .environ_map = init.environ_map,
         .home = folders.home,
         .skills = &skills,
         .models = &models,
@@ -2249,6 +2253,12 @@ const TrustFeed = struct {
     user_checks: []const u8,
     root: []const u8,
     launch: []const u8,
+    /// The working-tree root of `launch` (`launch` when it did not resolve).
+    launch_root: []const u8,
+    worker: bool,
+    /// Where the trust is read again before any file loads.
+    layout: *const paths.StateLayout,
+    environ_map: *const std.process.Environ.Map,
     home: []const u8,
     skills: *SkillSession,
     models: *Models,
@@ -2266,8 +2276,27 @@ const TrustFeed = struct {
         return .{ .context = feed, .trusted_fn = trusted };
     }
 
-    fn trusted(context: ?*anyopaque) error{OutOfMemory}![]const []const u8 {
+    fn trusted(context: ?*anyopaque) error{OutOfMemory}!agent_module.TrustSink.Trusted {
         const feed: *TrustFeed = @ptrCast(@alignCast(context.?));
+        // The store recorded one tree: the project's and the launch folder's must both be
+        // trusted before the files of either reach the agent.
+        const answer = try saved_trust(
+            feed.arena,
+            feed.io,
+            feed.layout,
+            feed.environ_map,
+            feed.home,
+            .{
+                .worker = feed.worker,
+                .root = feed.root,
+                .launch = feed.launch,
+                .launch_root = feed.launch_root,
+                .grant = null,
+            },
+        );
+        if (!answer.trusted) return .{
+            .untrusted = if (answer.root.len > 0) answer.root else feed.launch_root,
+        };
         const loads = try tree_loads(
             feed.arena,
             feed.io,
@@ -2303,7 +2332,7 @@ const TrustFeed = struct {
         feed.secrets.tree_trusted.store(true, .release);
         feed.sandbox.tree_trusted.store(true, .release);
         feed.claude.trust_tree();
-        return loads.checks_files;
+        return .{ .loaded = loads.checks_files };
     }
 };
 
@@ -3860,12 +3889,27 @@ fn session_trust(
             .given = true,
         };
     }
+    return .{
+        .answer = try saved_trust(arena, io, layout, environ_map, home, request),
+        .given = false,
+    };
+}
+
+/// The saved trust of a session: its project tree's, and its launch folder's tree's when that
+/// is another tree. A worker takes its project's only.
+fn saved_trust(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    layout: *const paths.StateLayout,
+    environ_map: *const std.process.Environ.Map,
+    home: []const u8,
+    request: SessionTrust,
+) std.mem.Allocator.Error!trust.Answer {
     const project = try workspace_trust_of(arena, io, layout, environ_map, home, request.root);
-    if (request.worker or !project.trusted) return .{ .answer = project, .given = false };
-    if (paths.equal(.native, project.root, request.launch_root))
-        return .{ .answer = project, .given = false };
+    if (request.worker or !project.trusted) return project;
+    if (paths.equal(.native, project.root, request.launch_root)) return project;
     const own = try workspace_trust_of(arena, io, layout, environ_map, home, request.launch);
-    return .{ .answer = if (own.trusted) project else own, .given = false };
+    return if (own.trusted) project else own;
 }
 
 /// The `net_allow` hosts that a trusted worker's parent accepted: `YMIR_TRUST_HOSTS`, a JSON
@@ -10712,23 +10756,34 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "repo/.ymir");
-    try tmp.dir.writeFile(io, .{ .sub_path = "repo/AGENTS.md", .data = "TRUSTED-RULES-517" });
+    try tmp.dir.createDirPath(io, "launch");
+    // The launch folder is a tree apart from the project's; both start untrusted.
+    try tmp.dir.writeFile(io, .{ .sub_path = "launch/AGENTS.md", .data = "TRUSTED-RULES-517" });
     const checks_json = "{\"runners\":[{\"id\":\"tests\",\"run\":[\"make\",\"test\"]}]}";
     try tmp.dir.writeFile(io, .{ .sub_path = "repo/.ymir/checks.json", .data = checks_json });
-    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
     const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    const launch = try std.fs.path.join(arena, &.{ base, "launch" });
+    try test_git_init(arena, root);
+    try test_git_init(arena, launch);
     const user_checks = try std.fs.path.join(arena, &.{ base, "checks.json" });
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    const store_path = try layout.file(arena, .native, trust.STORE_FILE);
 
     // The state of an untrusted tree at the start: the user's checks only, no instructions, no
     // notes, and the tree's local settings file read in part.
     var env: std.process.Environ.Map = .init(gpa);
     defer env.deinit();
+    try env.put("HOME", base);
     var clock: @import("../clock.zig").FakeClock = .{ .wall = 1 };
     var models: Models = .init(gpa, io, clock.clock(), &env, false, .{
         .descriptor = undefined,
         .model = "",
         .session = "s_1",
-        .parts = .{ .cwd = root, .date = "2026-11-22", .untrusted_root = root },
+        .parts = .{ .cwd = launch, .date = "2026-11-22", .untrusted_root = root },
         .keepwarm = false,
     });
     defer models.deinit();
@@ -10798,8 +10853,8 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     var parts_feed: PartsFeed = .{
         .io = io,
         .clock = clock.clock(),
-        .launch = root,
-        .launch_root = root,
+        .launch = launch,
+        .launch_root = launch,
         .home = "",
         .answer = .{ .trusted = false, .root = root },
     };
@@ -10814,8 +10869,12 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .io = io,
         .user_checks = user_checks,
         .root = root,
-        .launch = root,
-        .home = "",
+        .launch = launch,
+        .launch_root = launch,
+        .worker = false,
+        .layout = &layout,
+        .environ_map = &env,
+        .home = base,
         .skills = &skills,
         .models = &models,
         .parts = &parts_feed,
@@ -10826,7 +10885,21 @@ test "runner process: the trust feed loads the tree's instructions, project chec
         .sandbox = &sandbox,
         .claude = &claude,
     };
-    const checks_files = try feed.sink().trusted();
+    // The first /ymir-trust records the project's tree. The launch folder's tree stays
+    // untrusted, so nothing loads and its instructions stay out of the prompt.
+    _ = try trust.trust(arena, io, store_path, root, 1);
+    const partial = try feed.sink().trusted();
+    try testing.expectEqual(.untrusted, std.meta.activeTag(partial));
+    try testing.expectEqualStrings(launch, partial.untrusted);
+    var held: std.Io.Writer.Allocating = .init(arena);
+    try prompt.write_tail(&held.writer, models.base.parts);
+    try testing.expect(std.mem.find(u8, held.written(), "TRUSTED-RULES-517") == null);
+    try testing.expect(std.mem.find(u8, held.written(), "<workspace_trust>") != null);
+    try testing.expect(!secrets.tree_trusted.load(.acquire));
+    try testing.expect(!codemode.notes);
+    // The next one records the launch folder's tree: now both trees load.
+    _ = try trust.trust(arena, io, store_path, launch, 2);
+    const checks_files = (try feed.sink().trusted()).loaded;
 
     // The project's checks file joins the user's, and both readers take its runner.
     const project_checks = try std.fs.path.join(arena, &.{ root, ".ymir", "checks.json" });
@@ -10847,7 +10920,7 @@ test "runner process: the trust feed loads the tree's instructions, project chec
     try testing.expectEqualStrings("TRUSTED-RULES-517", last.text);
     // The tree's notes give codemode lines and project hints.
     try testing.expect(codemode.notes);
-    try testing.expectEqualStrings(root, note_sources.project_hints.root);
+    try testing.expectEqualStrings(launch, note_sources.project_hints.root);
     // A worker's focus note takes the tree's focus paths.
     try testing.expect(note_sources.focus.?.notes);
     // The readers of the local settings file read it whole from now.
