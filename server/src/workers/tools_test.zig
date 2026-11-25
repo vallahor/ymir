@@ -1080,6 +1080,31 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
 }
 
+test "workers tools: wait reads seconds from a numeric string" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    rig.coordinator.caller.id = "yw_test";
+    const arena = rig.arena.allocator();
+    for ([_][]const u8{ "\"0\"", "null" }) |zero| {
+        const args = try arena.print("{{\"for\":\"timer\",\"seconds\":{s}}}", .{zero});
+        const result = try rig.coordinator.call(arena, .wait, args);
+        try testing.expectEqualStrings("wait timer: how many seconds?", result.text);
+        try testing.expect(result.failed);
+    }
+    for ([_][]const u8{ "01", "Infinityy", "nan", "1_2", "0x1p4" }) |invalid| {
+        const args = try arena.print("{{\"for\":\"timer\",\"seconds\":\"{s}\"}}", .{invalid});
+        const result = try rig.coordinator.call(arena, .wait, args);
+        try testing.expectEqualStrings("wait: the arguments are not JSON", result.text);
+        try testing.expect(result.failed);
+    }
+    const timer = "{\"for\":\"timer\",\"seconds\":\"1.25\"}";
+    const waited = try rig.coordinator.call(arena, .wait, timer);
+    const success = "Waiting: your turn ends here; you go on when it comes.";
+    try testing.expectEqualStrings(success, waited.text);
+    try testing.expectEqual(1.25, (rig.direct.turn_wait orelse return error.TestNoWait).seconds);
+}
+
 test "workers tools: wait gives the reference refusals and hands each kind to the runner" {
     var rig: Rig = undefined;
     try rig.init();

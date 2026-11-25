@@ -2830,9 +2830,29 @@ fn wait_args(arena: Allocator, args_json: []const u8) error{ OutOfMemory, NotJso
             .float => |float| float,
             .number_string => |number| std.fmt.parseFloat(f64, number) catch
                 return error.NotJson,
-            .bool, .string, .array, .object => return error.NotJson,
+            .string => |number| try wait_number(number),
+            .bool, .array, .object => return error.NotJson,
         },
     };
+}
+
+/// Read one numeric token. The float parser also takes digit separators, hex fractions,
+/// and case-insensitive special values, none of which are numeric tokens here.
+fn wait_number(number: []const u8) error{NotJson}!f64 {
+    const digits = if (number.len > 0 and (number[0] == '+' or number[0] == '-'))
+        number[1..]
+    else
+        number;
+    if (digits.len == 0 or std.mem.findScalar(u8, digits, '_') != null) return error.NotJson;
+    if (digits[0] == '0' and digits.len > 1) {
+        if (std.ascii.isDigit(digits[1])) return error.NotJson;
+        if (std.ascii.toLower(digits[1]) == 'x' and
+            std.mem.findAny(u8, digits[2..], ".pP") != null) return error.NotJson;
+    } else if (std.ascii.isAlphabetic(digits[0])) {
+        const Special = enum { NaN, Infinity };
+        _ = std.meta.stringToEnum(Special, digits) orelse return error.NotJson;
+    }
+    return std.fmt.parseFloat(f64, number) catch error.NotJson;
 }
 
 fn wait_text(field: ?std.json.Value) error{NotJson}![]const u8 {
