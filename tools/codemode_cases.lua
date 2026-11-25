@@ -179,5 +179,14 @@ for _, h in ipairs(calls) do
     end
   end
 end
+-- The scout probe cases (id scout/PROBE, with their own tree) are not in the registry: the block at the end of OUT
+-- stays as it is.
+local kept = {}
+if fs.exists(OUT) then
+  for line in (fs.read(OUT) .. "\n"):gmatch("(.-)\n") do
+    if line:find('"id":"scout/', 1, true) then kept[#kept + 1] = line end
+  end
+end
+for _, line in ipairs(kept) do out[#out + 1] = line end
 assert(fs.write(OUT, table.concat(heads, "\n") .. "\n" .. table.concat(out, "\n") .. "\n"))
 print(("codemode_cases: %d cases from %d helpers to %s"):format(#out, #helps, OUT))

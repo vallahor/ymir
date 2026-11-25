@@ -467,7 +467,7 @@ local CASES_FILE = "tools/codemode_cases.jsonl"
 if fs.exists(CASES_FILE) then
   for _, line in ipairs(lines_of(CASES_FILE)) do
     local v = json.decode(line)
-    if v.id then add("registry", v.id, v.code) end
+    if v.id then add("registry", v.id, v.code, { tree = v.tree }) end
   end
 end
 for i, f in ipairs(filters) do
