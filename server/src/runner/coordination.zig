@@ -6334,6 +6334,82 @@ test "runner coordination: worker start and plan steps name only selected skills
     try testing.expectEqualStrings("sample", run.skills);
 }
 
+test "runner coordination: read_link and decisions calls are trace rows, also when they fail" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var project_buffer: [256]u8 = undefined;
+    const project_db = try std.mem.printSentinel(
+        &project_buffer,
+        ".zig-cache/tmp/{s}/project.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var planner_buffer: [256]u8 = undefined;
+    const planner_db = try std.mem.printSentinel(
+        &planner_buffer,
+        ".zig-cache/tmp/{s}/planner.db",
+        .{&tmp.sub_path},
+        0,
+    );
+    var system_clock: clock_module.SystemClock = .init(io);
+    var refusal: store.Refusal = .{};
+    var db = try store.open(.project, project_db, .read_write, &refusal);
+    defer db.close();
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, system_clock.clock(), .{
+        .project_db = project_db,
+        .planner_db = planner_db,
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = "/p" },
+        .reply_timeout_ms = 100,
+    });
+    defer coordination.deinit();
+    var empty: u8 = 0;
+    const tools_catalog = try coordination.catalog(.{
+        .context = &empty,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    const trace_module = @import("../codemode/trace.zig");
+    const NoFiles = struct {
+        fn read(_: *anyopaque, _: Allocator, _: []const u8) Allocator.Error!trace_module.Snapshot {
+            return .absent;
+        }
+        fn display(_: *anyopaque, path: []const u8) []const u8 {
+            return path;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stop: std.atomic.Value(bool) = .init(false);
+    const result = try codemode.run(gpa, arena.allocator(), tools_catalog,
+        \\local ok, e = pcall(tools.read_link, {link="x"})
+        \\text(tostring(ok) .. " " .. tostring(e))
+    , .{ .stop = &stop, .files = .{
+        .context = &empty,
+        .read = NoFiles.read,
+        .display = NoFiles.display,
+    } });
+    try testing.expectEqualStrings(
+        "false read_link: \"x\" is not a session link\n\n" ++
+            "trace[1]{line,call,outcome,effect:raw}:\n  1,read_link,failed,-\n" ++
+            "net: no file changed\nverified: none in this run",
+        result.text,
+    );
+    const decided = try codemode.run(gpa, arena.allocator(), tools_catalog,
+        \\text(tostring(pcall(tools.decisions, {query=5})))
+    , .{ .stop = &stop, .files = .{
+        .context = &empty,
+        .read = NoFiles.read,
+        .display = NoFiles.display,
+    } });
+    try testing.expectEqualStrings(
+        "false\n\ntrace[1]{line,call,outcome,effect:raw}:\n  1,decisions,failed,-\n" ++
+            "net: no file changed\nverified: none in this run",
+        decided.text,
+    );
+}
+
 test "runner coordination: done{} gives git facts and red-green evidence to the model" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;

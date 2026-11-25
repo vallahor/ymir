@@ -370,7 +370,8 @@ pub const TOOLS = [_]Tool{
         .description = "Search prior user answers before asking again; may be stale. " ++
             "Page with id/offset.",
         .schema_json = DECISIONS_SCHEMA,
-        .effect = .read,
+        // Not a read of the workspace: the script trace lists its calls.
+        .effect = .process,
         .fields = &.{ "query", "limit", "id", "offset" },
         .strict = true,
     },
@@ -445,7 +446,8 @@ pub const TOOLS = [_]Tool{
         .name = "read_link",
         .description = link.DESCRIPTION,
         .schema_json = link.SCHEMA,
-        .effect = .read,
+        // Not a read of the workspace: the script trace lists its calls.
+        .effect = .process,
         .fields = &.{"link"},
         .strict = true,
     },
