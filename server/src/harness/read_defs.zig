@@ -554,7 +554,8 @@ fn read_answer(
     if (data.len > files.FILE_BYTES_MAX) return files.file_error(arena, shown, error.FileTooBig);
     if (try files.is_binary(arena, data))
         return files.fail(arena, "{s} is a binary file ({d} bytes)", .{ shown, data.len });
-    const metadata = source_left != null or structured;
+    // An outline shows the type of a member variable from its label.
+    const metadata = source_left != null or structured or args.boolean("outline");
     const source = try source_of(arena, finder, full, shown, data, 0, metadata);
     if (source.language == null) support.* = try outline_support(arena, full);
     if (names.len > 0 or body) {
@@ -718,13 +719,39 @@ fn keep_kinds(
 
 /// One row per definition in line order, each at the same indent: the parent of a nested one
 /// is not shown.
-fn write_rows(w: *Writer, entries: []const Entry) Writer.Error!void {
+fn write_rows(w: *Writer, entries: []const Entry, typed: bool) Writer.Error!void {
     for (entries) |entry| {
         try w.writeAll("  ");
         try w.print("{d}-{d},{t},", .{ entry.first, entry.last, entry.kind });
         try model_text.cell(w, entry.name);
+        if (typed) {
+            try w.writeByte(',');
+            try model_text.raw(w, member_type(entry));
+        }
         try w.writeByte('\n');
     }
+}
+
+/// The type of a member variable: its label (or signature) after the name ("x int"); else "".
+fn member_type(entry: Entry) []const u8 {
+    if (entry.kind != .variable or entry.parent.len == 0) return "";
+    const text = if (entry.label.len > 0) entry.label else entry.signature;
+    if (!std.mem.startsWith(u8, text, entry.name)) return "";
+    const rest = text[entry.name.len..];
+    if (!std.mem.startsWith(u8, rest, " ")) return "";
+    return std.mem.trim(u8, rest, " \t\r\n");
+}
+
+/// The outline header names a type column when one row has a type.
+fn any_typed(entries: []const Entry) bool {
+    for (entries) |entry| {
+        if (member_type(entry).len > 0) return true;
+    }
+    return false;
+}
+
+fn outline_fields(typed: bool) []const u8 {
+    return if (typed) "{lines,kind,name,type:raw}" else "{lines,kind,name}";
 }
 
 fn outline_file(
@@ -756,7 +783,7 @@ pub fn long_outline(
     data: []const u8,
 ) Allocator.Error!?Result {
     if (finder.language(full) == null) return null;
-    const source = try source_of(arena, finder, full, shown, data, 0, false);
+    const source = try source_of(arena, finder, full, shown, data, 0, true);
     if (source.entries.len == 0) return null;
     var out: Io.Writer.Allocating = .init(arena);
     out.writer.print(
@@ -775,11 +802,12 @@ fn write_outline(w: *Writer, source: Source, lines: usize) Writer.Error!void {
     else
         "definitions", source.shown });
     if (lines > 0) try w.print("{d} lines, ", .{lines});
+    const typed = any_typed(source.entries);
     try w.print(
-        "{s})\nshown: all\nsymbols[{d}]{{lines,kind,name}}:\n",
-        .{ source.language orelse NO_GRAMMAR_LABEL, count },
+        "{s})\nshown: all\nsymbols[{d}]{s}:\n",
+        .{ source.language orelse NO_GRAMMAR_LABEL, count, outline_fields(typed) },
     );
-    try write_rows(w, source.entries);
+    try write_rows(w, source.entries, typed);
 }
 
 fn folder_outline(
@@ -823,10 +851,8 @@ fn folder_outline(
             files.GREP_FILE_BYTES_MAX,
         ) catch continue;
         if (data.len > files.GREP_FILE_BYTES_MAX or files.has_nul(data)) continue;
-        const found = if (structured)
-            try finder.defs_with_metadata(scratch, file_full, data)
-        else
-            try finder.defs(scratch, file_full, data);
+        // The labels give the type column of member variables.
+        const found = try finder.defs_with_metadata(scratch, file_full, data);
         const defs = found orelse continue;
         read_count += 1;
         if (defs.len == 0) continue;
@@ -893,12 +919,14 @@ fn write_folder_outline(
             .{ read_count, code_total },
         );
     } else try w.writeAll("shown: all\n");
+    var typed = false;
+    for (groups) |entries| typed = typed or any_typed(entries);
     for (groups, 0..) |entries, index| {
         try model_text.key(w, entries[0].path);
         try w.print("[{d}]", .{entries.len});
-        if (index == 0) try w.writeAll("{lines,kind,name}");
+        if (index == 0) try w.writeAll(outline_fields(typed));
         try w.writeAll(":\n");
-        try write_rows(w, entries);
+        try write_rows(w, entries, typed);
     }
 }
 
@@ -4381,4 +4409,26 @@ test "read defs: a C struct field is a variable in the outline, a nested struct 
     try testing.expectEqualStrings("summary: 6 definitions in n.c (10 lines, c)\nshown: all\n" ++
         "symbols[6]{lines,kind,name}:\n  1-6,struct,outer\n  2-4,variable,in\n" ++
         "  2-4,struct,inner\n  3-3,variable,a\n  5-5,variable,b\n  8-10,function,main\n", outline.text);
+}
+test "read defs: a member variable's outline row carries its type in a type column" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // The folder of the reference fixture holds only its two files.
+    try fixture.tmp.dir.deleteTree(testing.io, "src");
+    try fixture.put("a.odin", "package p\n\n// Doc of helper.\nhelper :: proc(n: int) -> int {\n" ++
+        "\treturn n * 2\n}\n\nThing :: struct {\n\tx: int,\n}\n");
+    try fixture.put("sub/b.odin", "package p\n\nhelper_two :: proc() {\n\tinner :: proc() {}\n}\n\n" ++
+        "Thing :: struct {}\n");
+    const one = try fixture.call(files.read, "{\"path\":\"a.odin\",\"outline\":true}", false);
+    try testing.expectEqualStrings("summary: 3 definitions in a.odin (10 lines, odin)\nshown: all\n" ++
+        "symbols[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n  8-10,struct,Thing,\n" ++
+        "  9-9,variable,x,int\n", one.text);
+    const folder = try fixture.call(files.read, "{\"path\":\".\",\"outline\":true}", false);
+    try testing.expect(!folder.failed);
+    // The whole text of the reference binary for the same folder.
+    try testing.expectEqualStrings("summary: 6 definitions in 2 files under .\nshown: all\n" ++
+        "\"a.odin\"[3]{lines,kind,name,type:raw}:\n  4-6,function,helper,\n  8-10,struct,Thing,\n" ++
+        "  9-9,variable,x,int\n\"sub/b.odin\"[3]:\n  3-5,function,helper_two,\n" ++
+        "  4-4,function,inner,\n  7-7,struct,Thing,\n", folder.text);
 }
