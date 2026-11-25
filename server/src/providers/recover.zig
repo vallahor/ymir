@@ -135,21 +135,71 @@ pub const Features = std.EnumSet(Feature);
 /// schema, in any case.
 const STRICT_TEXTS = [_][]const u8{ "strict", "grammar", "union types" };
 
+/// The words of a 400 that refuses the cache key, case-sensitive.
+const CACHE_KEY_TEXT = "prompt_cache_key";
+
+/// The longest word of a refusal, in bytes: a `Scan` keeps one byte less of the bytes before a
+/// chunk, so a word cut between two chunks is found.
+const REFUSAL_TEXT_BYTES_MAX = CACHE_KEY_TEXT.len;
+
+comptime {
+    for (STRICT_TEXTS) |needle| assert(needle.len <= REFUSAL_TEXT_BYTES_MAX);
+}
+
+/// The error body bytes that a `Scan` reads for the refused features. The text of a longer body
+/// is not known: it names no feature.
+pub const ERROR_SCAN_BYTES_MAX: u32 = 16 * 1024 * 1024;
+
 /// The feature that a failure refuses, of those that the model did not refuse yet; null: none.
 /// Only a 400 refuses: the cache key when its text names `prompt_cache_key`, else strict tools
 /// when it names strict mode, the grammar or union types.
 pub fn refused_feature(status: u16, text: []const u8, refused: Features) ?Feature {
+    return first_refusal(status, named_features(text), refused);
+}
+
+/// The features that `text` names: the cache key, strict tools (`refused_feature`).
+pub fn named_features(text: []const u8) Features {
+    var named: Features = .empty;
+    if (std.mem.find(u8, text, CACHE_KEY_TEXT) != null) named.insert(.prompt_cache_key);
+    for (STRICT_TEXTS) |needle| {
+        if (std.ascii.findIgnoreCase(text, needle) != null) named.insert(.strict_tools);
+    }
+    return named;
+}
+
+/// The feature that a failure whose body names `named` refuses, of those that the model did
+/// not refuse yet: only a 400 refuses, the cache key first, then strict tools; null: none.
+pub fn first_refusal(status: u16, named: Features, refused: Features) ?Feature {
     if (status != 400) return null;
-    if (!refused.contains(.prompt_cache_key)) {
-        if (std.mem.find(u8, text, "prompt_cache_key") != null) return .prompt_cache_key;
-    }
-    if (!refused.contains(.strict_tools)) {
-        for (STRICT_TEXTS) |needle| {
-            if (std.ascii.findIgnoreCase(text, needle) != null) return .strict_tools;
-        }
-    }
+    const open = named.differenceWith(refused);
+    if (open.contains(.prompt_cache_key)) return .prompt_cache_key;
+    if (open.contains(.strict_tools)) return .strict_tools;
     return null;
 }
+
+/// The features that a body names, as its chunks come (`named_features` on the whole body).
+pub const Scan = struct {
+    named: Features = .empty,
+    /// The last bytes before the next chunk: a word can start there.
+    tail: [REFUSAL_TEXT_BYTES_MAX - 1]u8 = undefined,
+    tail_len: u8 = 0,
+
+    pub fn push(scan: *Scan, chunk: []const u8) void {
+        scan.named.setUnion(named_features(chunk));
+        // A word cut by the chunk start begins in the tail and ends in the chunk's first bytes.
+        var joint: [2 * (REFUSAL_TEXT_BYTES_MAX - 1)]u8 = undefined;
+        const head = chunk[0..@min(chunk.len, REFUSAL_TEXT_BYTES_MAX - 1)];
+        @memcpy(joint[0..scan.tail_len], scan.tail[0..scan.tail_len]);
+        @memcpy(joint[scan.tail_len..][0..head.len], head);
+        const joined = joint[0 .. scan.tail_len + head.len];
+        scan.named.setUnion(named_features(joined));
+        // The new tail: the last bytes of all the chunks so far.
+        const last = if (chunk.len >= scan.tail.len) chunk else joined;
+        const kept = last[last.len - @min(last.len, scan.tail.len) ..];
+        @memcpy(scan.tail[0..kept.len], kept);
+        scan.tail_len = @intCast(kept.len);
+    }
+};
 
 fn has_any(lower: []const u8, keys: []const []const u8) bool {
     for (keys) |key| {
@@ -368,6 +418,28 @@ test "recover: a 400 that names prompt_cache_key refuses the cache key, before s
     try testing.expectEqual(Feature.prompt_cache_key, refused_feature(400, both, none).?);
     const key_refused: Features = .initOne(.prompt_cache_key);
     try testing.expectEqual(Feature.strict_tools, refused_feature(400, both, key_refused).?);
+}
+
+test "recover: a scan finds a refusal word cut between chunks, as on the whole body" {
+    const body = "{\"error\":{\"message\":\"Unsupported parameter.\"," ++
+        "\"param\":\"prompt_cache_key\",\"other\":\"tools[0].STRICT\"}}";
+    try testing.expectEqual(Features.full, named_features(body));
+    // Every cut in two, and one byte a chunk.
+    for (0..body.len + 1) |cut| {
+        var scan: Scan = .{};
+        scan.push(body[0..cut]);
+        scan.push(body[cut..]);
+        try testing.expectEqual(Features.full, scan.named);
+    }
+    var bytes: Scan = .{};
+    for (0..body.len) |at| bytes.push(body[at..][0..1]);
+    try testing.expectEqual(Features.full, bytes.named);
+    // A word cut by bytes that do not join it names nothing.
+    var apart: Scan = .{};
+    apart.push("prompt_cache");
+    apart.push("-key stri");
+    apart.push(" ct");
+    try testing.expectEqual(Features.empty, apart.named);
 }
 
 test "recover: the unified window rejected is a usage limit with its reset in seconds" {

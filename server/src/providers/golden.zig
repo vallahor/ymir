@@ -12,6 +12,7 @@ const testing = std.testing;
 const types = @import("types.zig");
 const descriptor = @import("descriptor.zig");
 const adapter = @import("adapter.zig");
+const recover = @import("recover.zig");
 const anthropic = @import("anthropic.zig");
 const chat = @import("chat.zig");
 const transport = @import("transport.zig");
@@ -1658,6 +1659,87 @@ test "providers transport: a cache key refusal goes again without it; the sessio
     for (host.server.routes.items) |route| {
         try testing.expectEqualStrings("session-1", route.session);
     }
+}
+
+/// A 400 whose message does not name the refused feature; its `param` does.
+fn param_refused(comptime param: []const u8) fake.Reply {
+    return .{ .status = .{
+        .code = 400,
+        .body = "{\"error\":{\"message\":\"Unsupported parameter.\"," ++
+            "\"type\":\"invalid_request_error\",\"param\":\"" ++ param ++ "\",\"code\":null}}",
+    } };
+}
+
+/// Two calls of `model` after `refusal`: the first goes again once without `feature`, the
+/// second goes without it in one request; both answer. Checks the 3 bodies the server got.
+fn expect_refused_once(
+    entry: *const Descriptor,
+    model: []const u8,
+    refusal: fake.Reply,
+    answer: fake.Reply,
+    feature: recover.Feature,
+) !void {
+    const replies = [_]fake.Reply{ refusal, answer, answer };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const first = try host.call(entry, model);
+    try testing.expectEqual(@as(u32, 2), first.attempts);
+    try testing.expect(!first.failed);
+    const next = try host.call(entry, model);
+    try testing.expectEqual(@as(u32, 1), next.attempts);
+    try testing.expect(!next.failed);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 3), bodies.len);
+    var request = request_of(entry, FIXTURES[1]);
+    request.model = model;
+    const with = try adapter.body_alloc(testing.allocator, &request, entry);
+    defer testing.allocator.free(with);
+    const without =
+        try adapter.body_alloc_refused(testing.allocator, &request, entry, .initOne(feature));
+    defer testing.allocator.free(without);
+    try testing.expect(!std.mem.eql(u8, with, without));
+    try testing.expectEqualStrings(with, bodies[0]);
+    try testing.expectEqualStrings(without, bodies[1]);
+    try testing.expectEqualStrings(without, bodies[2]);
+}
+
+test "providers transport: a 400 whose param names prompt_cache_key goes again without it" {
+    try expect_refused_once(
+        &descriptor.test_chatgpt_direct,
+        "gpt-5.1-codex",
+        param_refused("prompt_cache_key"),
+        .{ .recorded = STREAMS[7].bytes },
+        .prompt_cache_key,
+    );
+}
+
+test "providers transport: a 400 whose param names tools[0].strict goes again without them" {
+    try expect_refused_once(
+        descriptor.find("anthropic").?,
+        "claude-opus-4-7",
+        param_refused("tools[0].strict"),
+        .{ .recorded = STREAMS[2].bytes },
+        .strict_tools,
+    );
+}
+
+test "providers transport: a refusal after the error text limit still goes again without it" {
+    const head = "{\"error\":{\"message\":\"Unsupported parameter.\",\"padding\":\"";
+    const end = "\",\"param\":\"prompt_cache_key\",\"code\":null}}";
+    const body = try testing.allocator.alloc(u8, head.len + 2 * adapter.ERROR_BODY_BYTES_MAX);
+    defer testing.allocator.free(body);
+    @memcpy(body[0..head.len], head);
+    @memset(body[head.len .. body.len - end.len], 'x');
+    @memcpy(body[body.len - end.len ..], end);
+    try expect_refused_once(
+        &descriptor.test_chatgpt_direct,
+        "gpt-5.1-codex",
+        .{ .status = .{ .code = 400, .body = body } },
+        .{ .recorded = STREAMS[7].bytes },
+        .prompt_cache_key,
+    );
 }
 
 const REFUSED: fake.Reply = .{

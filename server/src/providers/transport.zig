@@ -567,6 +567,9 @@ pub const Outcome = struct {
     /// delta of text, thinking, a signature or tool arguments.
     first_frame_ns: u64 = 0,
     first_data_ns: u64 = 0,
+    /// The features that the last HTTP failure's whole body names (`recover.Scan`): a
+    /// refusal of one of them goes again without it.
+    refusals: recover.Features = .empty,
 };
 
 /// The end of a failed call: its class and what its series of retries spent.
@@ -759,7 +762,7 @@ pub fn call(
                 // A refused feature: this model's requests go without it from now on, and this
                 // one goes again at once without it, once a model and feature.
                 refusal: {
-                    const feature = refusal_of(options, sink, failure, refused) orelse
+                    const feature = refusal_of(options, sink, failure, &outcome, refused) orelse
                         break :refusal;
                     if (!lookups.refuse(io, descriptor.id, sent.model, feature)) break :refusal;
                     outcome.total_ns = elapsed(io, attempt_start);
@@ -833,17 +836,18 @@ pub fn call(
     return outcome;
 }
 
-/// The feature that `failure` refuses (`recover.refused_feature`), when the call can send its
-/// request again without it: not a hooked request (its body is the hook's), and the recipient
-/// has not started work from the answer.
+/// The feature that `failure` refuses (`recover.first_refusal` on the features its whole body
+/// names), when the call can send its request again without it: not a hooked request (its body
+/// is the hook's), and the recipient has not started work from the answer.
 fn refusal_of(
     options: Options,
     sink: Sink,
     failure: types.Failure,
+    outcome: *const Outcome,
     refused: recover.Features,
 ) ?recover.Feature {
     if (options.provider != null) return null;
-    const feature = recover.refused_feature(failure.status, failure.message, refused) orelse
+    const feature = recover.first_refusal(failure.status, outcome.refusals, refused) orelse
         return null;
     if (sink.can_retry) |can_retry| {
         if (!can_retry(sink.context)) return null;
@@ -1071,13 +1075,35 @@ fn attempt(
     // POST only; only HEAD gets std's const Reader.ending, which a read would write.
     const reader = response.reader(&transfer_buffer);
     if (status != 200) {
-        const text = reader.allocRemaining(
-            arena,
-            .limited(adapter.ERROR_BODY_BYTES_MAX),
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ReadFailed, error.StreamTooLong => "",
-        };
+        // The refused features are found on the whole body, as it comes; its text is kept to
+        // ERROR_BODY_BYTES_MAX. A longer body has no text; a read failure has neither.
+        var kept: std.ArrayList(u8) = .empty;
+        var fits = true;
+        var scan: recover.Scan = .{};
+        var scanned: u64 = 0;
+        // Each pass reads at least one byte or ends; ERROR_SCAN_BYTES_MAX bounds it.
+        while (true) {
+            const chunk = reader.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ReadFailed => {
+                    fits = false;
+                    scan = .{};
+                    break;
+                },
+            };
+            scanned += chunk.len;
+            if (scanned > recover.ERROR_SCAN_BYTES_MAX) {
+                fits = false;
+                scan = .{};
+                break;
+            }
+            scan.push(chunk);
+            if (kept.items.len + chunk.len > adapter.ERROR_BODY_BYTES_MAX) fits = false;
+            if (fits) try kept.appendSlice(arena, chunk);
+            reader.toss(chunk.len);
+        }
+        const text: []const u8 = if (fits) kept.items else "";
+        outcome.refusals = scan.named;
         if (abort.is_set()) return cancel_early(sink, outcome);
         if (watch.fired() != .none) return watch.failure(arena, &http, text.len);
         var failure = try adapter.failure_of(arena, status, text, limits, now_ms);
