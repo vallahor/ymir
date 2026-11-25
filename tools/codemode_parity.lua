@@ -224,6 +224,19 @@ local function lines_code(n, fmt_line)
   return table.concat(out, "\n")
 end
 local RESULTS = {
+  { "io_open_read", 'local f = assert(io.open("f", "rb")); text(f:read("*a")); f:close()',
+    { tree = { f = "read fixture" }, want = { "read fixture" } } },
+  { "io_write_close", 'local f = assert(io.open("f", "w")); f:write("changed"); ' ..
+    'assert(f:close()); local r = assert(io.open("f")); text(r:read("*a")); r:close()',
+    { tree = { f = "before" }, want = { "changed" } } },
+  { "io_lines", 'for line in io.lines("f") do text("line:"..line) end',
+    { tree = { f = "one\ntwo" }, want = { "line:one\nline:two" } } },
+  { "os_execute", 'local ok, how, code = os.execute("exit 0"); ' ..
+    'text(tostring(ok)..":"..how..":"..code)', { want = { "true:exit:0" } } },
+  { "os_remove", 'text("removed:"..tostring(os.remove("f")))',
+    { tree = { f = "remove me" }, want = { "removed:true" } } },
+  { "os_getenv_credential", 'local ok, why = pcall(os.getenv, "TEST_".."TOKEN"); ' ..
+    'text(tostring(ok)..":"..tostring(why))', { want = { "refused" } } },
   { "io_read_three_pieces", 'local f = assert(io.open("pages.bin", "rb"))\n' ..
     'for i = 1, 3 do local s = assert(f:read(1048512)); local b = s:sub(1,1)\n' ..
     'assert(s == b:rep(#s)); text("piece "..i..":"..#s..":"..b:byte()) end\n' ..
@@ -902,6 +915,9 @@ local function run_arm(bin, case, dir)
       { home, (home:gsub(private, base)) })
     -- The state assertions of the case on this arm: each one that fails is a line.
     local failed = {}
+    if case.name == "os_remove" and fs.exists(path.join(repo, "f")) then
+      failed[#failed + 1] = "removed file still exists"
+    end
     if page_case then
       -- Both Lua receivers report lossless runs after checking every byte, including NUL.
       for i, size, value in text:gmatch("piece (%d+):(%d+):(%d+)") do
