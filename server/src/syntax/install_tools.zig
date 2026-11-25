@@ -455,24 +455,53 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
         io,
         .{ .write = &.{work}, .temp = base, .net = .{ .mode = .allowlist } },
     );
-    var tools: InstallTools = .{
+    const Harness = @import("../harness/harness.zig");
+    const Set = @import("../mcp/root.zig").tools.Set;
+    const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
+    const env = &.{try arena.print("PATH={s}", .{path_env})};
+    var harness: Harness = undefined;
+    try harness.init(.{
         .gpa = testing.allocator,
         .io = io,
         .clock = system.clock(),
         .guard = seatbelt,
-        .env = &.{try arena.print("PATH={s}", .{path_env})},
+        .profiles = &.{session},
+        .root = work,
+        .home = base,
+        .env = env,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .bash = "",
+    });
+    defer harness.deinit();
+    var set = try Set.build(arena, @import("../harness/agent_tools.zig").of(&harness), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = system.clock(),
+        .guard = seatbelt,
+        .harness = &harness,
+        .mcp_set = &set,
+        .gate = .{},
+        .root = work,
+        .grammar_root = try std.fs.path.join(arena, &.{ base, "grammars" }),
+        .session = "fixture",
+        .env = env,
         .path_env = path_env,
-    };
-    try testing.expect(try tools.found(arena, "zig"));
+        .admission = .{ .base = &session },
+    });
+    defer catalog.deinit();
+    const cc = catalog.store.compiler;
+    try testing.expect(try cc.vtable.found(cc.context, arena, "zig"));
     const library = try std.fs.path.join(arena, &.{ writable, "grammar.dylib" });
-    try tools.run(arena, &.{
+    try cc.vtable.run(cc.context, arena, &.{
         "zig",
         "cc",
         "-shared",
         "-o",
         library,
         parser,
-    }, writable, null, &session);
+    }, writable, null);
     Io.Dir.cwd().access(io, library, .{}) catch return error.TestExpectedLibrary;
     // The caches went to the build folder, which is gone.
     try testing.expectError(
@@ -481,12 +510,12 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     );
     // An output outside the writable folder (the workspace) is refused.
     const outside = try std.fs.path.join(arena, &.{ work, "grammar.dylib" });
-    try testing.expectError(error.Failed, tools.run(
+    try testing.expectError(error.Failed, cc.vtable.run(
+        cc.context,
         arena,
         &.{ "zig", "cc", "-shared", "-o", outside, parser },
         writable,
         null,
-        &session,
     ));
     try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, outside, .{}));
 }
