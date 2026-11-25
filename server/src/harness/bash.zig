@@ -812,6 +812,7 @@ pub fn run(
     procs: ?*Procs,
     spill: *Spill,
     args: Args,
+    call_id: []const u8,
     want: DetailsWant,
     stop: *const std.atomic.Value(bool),
     presentation: Presentation,
@@ -899,6 +900,7 @@ pub fn run(
         .job = background,
         .streams = if (background) .merged else .split,
         .track_sandbox = lines != null and !background,
+        .call_id = call_id,
     }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Busy => files.fail(arena, "bash is busy: too many shells and jobs run", .{}),

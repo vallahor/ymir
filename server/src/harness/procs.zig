@@ -175,12 +175,17 @@ comptime {
 /// each up to a NUL: the `Streams` word and the command. `merged` sends stderr to the socket
 /// too, in write order. The command runs with no stdin and without fd 3; at the shell's exit a
 /// trap writes `$PWD` to fd 3: the folder the command ended in. The shell's exit code is the
-/// command's.
+/// command's. A `split` command (the model's) runs after 6 newlines and one per line of its
+/// own: bash then names an error's line as a new pool shell of the reference does, which
+/// feeds 5 lines before the command and evaluates it on the line after the command's last.
 const WARM_SCRIPT = "cd -- \"$1\" || exit 125; set --; " ++
     "IFS= read -r -d '' __ymir_streams || exit 125; IFS= read -r -d '' __ymir_command || exit " ++
     "125; " ++
     "exec </dev/null; [ \"$__ymir_streams\" = split ] || exec 2>&1; " ++
-    "trap 'printf %s \"$PWD\" 2>/dev/null >&3' EXIT; eval \"$__ymir_command\" 3>&-";
+    "trap 'printf %s \"$PWD\" 2>/dev/null >&3' EXIT; __ymir_pad=; " ++
+    "if [ \"$__ymir_streams\" = split ]; then __ymir_pad=\"${__ymir_command//[!$'\\n']/}\"; " ++
+    "__ymir_pad=$'\\n\\n\\n\\n\\n\\n'$__ymir_pad; fi; " ++
+    "eval \"$__ymir_pad$__ymir_command\" 3>&-";
 
 // The socket holds the command until the process thread records the group identity.
 const FRESH_SCRIPT = "IFS= read -r -d '' streams && IFS= read -r -d '' cmd || exit 125; " ++
@@ -219,6 +224,34 @@ pub const Request = struct {
     /// A model's bash command: it records the sandbox state, and its result gets the change
     /// since the last such command (`Finished.change`).
     track_sandbox: bool = false,
+    /// The id of the tool call: the first part of its spill file name. "": `call`.
+    call_id: []const u8 = "",
+};
+
+/// The most bytes of a call id in a spill file name.
+pub const SPILL_NAME_MAX = 64;
+
+/// A spill file's name part from a call id: its bytes in `[A-Za-z0-9_-]` kept, others `_`, at
+/// most SPILL_NAME_MAX; "call" for an empty id. A repeated id still gets a new file: the
+/// name ends with the time and a counter (`open_spill`).
+const SpillName = struct {
+    bytes: [SPILL_NAME_MAX]u8 = undefined,
+    len: u8 = 0,
+
+    fn of(id: []const u8) SpillName {
+        var name: SpillName = .{};
+        const kept = if (id.len == 0) "call" else id[0..@min(id.len, SPILL_NAME_MAX)];
+        for (kept, 0..) |byte, index| {
+            const keep = std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-';
+            name.bytes[index] = if (keep) byte else '_';
+        }
+        name.len = @intCast(kept.len);
+        return name;
+    }
+
+    fn text(name: *const SpillName) []const u8 {
+        return name.bytes[0..name.len];
+    }
 };
 
 /// The sandbox state changed since the last model command: the new state and the commands and
@@ -381,6 +414,8 @@ const Output = struct {
     spill_incomplete: bool = false,
     clean: ?CleanCapture = null,
     direct: bool = false,
+    /// The call id part of the spill file name.
+    spill_name: SpillName = .of(""),
     /// The spill file gets the output with its secrets masked, also one split between reads.
     mask: secret_mask.FileMask = .{},
     machine: outcome.Machine = .none,
@@ -418,10 +453,17 @@ const Output = struct {
 
     fn open_spill(output: *Output, procs: *Procs) void {
         procs.spill_number += 1;
+        const now = Io.Timestamp.now(procs.io, .real).nanoseconds;
+        const stamp: u64 = @intCast(@max(0, now));
         output.spill_path.print(
             procs.gpa,
-            "{s}{c}bash-{d}-{d}.log",
-            .{ procs.spill_dir, std.fs.path.sep, procs.spill_run, procs.spill_number },
+            "{s}{c}{s}-{x}.txt",
+            .{
+                procs.spill_dir,
+                std.fs.path.sep,
+                output.spill_name.text(),
+                stamp +% procs.spill_number,
+            },
         ) catch {
             output.spill_incomplete = true;
             return;
@@ -714,6 +756,8 @@ const Slot = struct {
     /// The end of a start that failed before a child existed.
     failed: ?End = null,
     done: Io.Event = .unset,
+
+    spill_name: SpillName = .of(""),
 
     fn fail_start(slot: *Slot, reason: process.Child.StartFailure.Reason) void {
         slot.failed = .{ .failed_start = .{ .reason = reason, .code = 0 } };
@@ -1103,6 +1147,7 @@ pub fn submit(procs: *Procs, request: Request) (RequestError || error{OutOfMemor
     slot.direct = request.direct and !request.job;
     slot.profile = request.profile;
     slot.timeout_ns = request.timeout_ns;
+    slot.spill_name = .of(request.call_id);
     slot.job = request.job;
     slot.keep_group = request.keep_group and !request.job;
     if (request.job) assert(request.streams == .merged);
@@ -2121,6 +2166,8 @@ fn send_command(procs: *Procs, index: usize) void {
     }
     slot.output.direct = slot.direct;
     slot.err_output.direct = slot.direct;
+    slot.output.spill_name = slot.spill_name;
+    slot.err_output.spill_name = slot.spill_name;
     if (slot.inherited_sandbox) {
         const first = !inherited_sandbox_seen.swap(true, .monotonic);
         // A background job uses the outer profile but does not put the notice in its log.

@@ -4172,6 +4172,10 @@ fn start_catalog(
             .bash_purpose = runner.bash_purpose,
             .script = true,
             .helper = runner.helper_call,
+            .call_id = if (runner.options.prerun) |check| try arena.print(
+                "{s}/{d}",
+                .{ check.parent_id, runner.observed + 1 },
+            ) else "",
             .status = status: {
                 if (harness_catalog.kind_of(name) != .bash) break :status null;
                 const observer = runner.options.observer orelse break :status null;

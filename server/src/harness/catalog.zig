@@ -87,6 +87,9 @@ pub const StartOptions = struct {
     /// A codemode helper's own call (git, tail, procs, tests, ...): a bash call's details also
     /// keep `output`, the command's output with no trailer, which the helper reads.
     helper: bool = false,
+    /// The id of the tool call (a script's call: `<script call id>/<n>`): the first part of a
+    /// bash spill file name. "": `call`.
+    call_id: []const u8 = "",
 };
 
 pub const Catalog = struct {

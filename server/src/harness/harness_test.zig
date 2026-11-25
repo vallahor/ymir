@@ -645,7 +645,7 @@ test "harness bash: a short stderr spill keeps the same clean cut" {
         const command = "awk 'BEGIN {for(i=0;i<15997;i++) printf \"ab\\r\\n\"}' >&2";
         // Replace the source of the final stderr copy with a real one-byte file.
         const source = if (short) command ++
-            "; for i in {1..200}; do set -- ../spill/bash-*.log; " ++
+            "; for i in {1..200}; do set -- ../spill/call-*.txt; " ++
             "test -s \"$1\" && break; sleep .01; done; " ++
             "mv \"$1\" \"$1.old\" && printf x >\"$1\"" else command;
         const args = try std.json.Stringify.valueAlloc(arena, .{ .command = source }, .{});

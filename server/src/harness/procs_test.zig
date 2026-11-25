@@ -551,6 +551,54 @@ test "harness procs: split streams keep stderr apart in order; merged keeps the 
     try testing.expectEqual(@as(u64, 0), merged.err.total);
 }
 
+test "harness procs: a split command's error names its line as a new reference pool shell" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    // One line: line 6. An error on line 3 of three lines: line 10. $LINENO counts the same.
+    const one = try fixture.run(.{ .command = "echo x > /ymir-none/f", .streams = .split });
+    try testing.expect(std.mem.endsWith(
+        u8,
+        one.err.output,
+        ": line 6: /ymir-none/f: No such file or directory\n",
+    ));
+    const three = try fixture.run(
+        .{ .command = "echo 1\necho 2\necho x > /ymir-none/f", .streams = .split },
+    );
+    try testing.expectEqualStrings("1\n2\n", three.output);
+    try testing.expect(std.mem.endsWith(
+        u8,
+        three.err.output,
+        ": line 10: /ymir-none/f: No such file or directory\n",
+    ));
+    const line = try fixture.run(.{ .command = "echo $LINENO", .streams = .split });
+    try testing.expectEqualStrings("6\n", line.output);
+}
+
+test "harness procs: a spill file is named for the call id, the time and a counter" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+
+    const cases = [_][2][]const u8{ .{ "c1/1", "c1_1-" }, .{ "", "call-" } };
+    for (cases) |case| {
+        const cut = try fixture.run(
+            .{ .command = "seq 1 30000", .streams = .split, .call_id = case[0] },
+        );
+        const name = std.fs.path.basename(cut.spill);
+        try testing.expect(std.mem.startsWith(u8, name, case[1]));
+        try testing.expect(std.mem.endsWith(u8, name, ".txt"));
+        const stamp = name[case[1].len .. name.len - ".txt".len];
+        try testing.expectEqual(16, stamp.len);
+        _ = try std.fmt.parseInt(u64, stamp, 16);
+    }
+}
+
 test "harness procs: split streams past HEAD_MAX are cut; the spill file holds stdout, [stderr], stderr" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;

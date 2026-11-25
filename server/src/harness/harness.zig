@@ -287,6 +287,7 @@ fn run_prepared(
             harness.shells(),
             &harness.spill,
             args,
+            options.call_id,
             .{ .structured = structured, .output = options.helper, .status = options.status },
             stop,
             presentation,
