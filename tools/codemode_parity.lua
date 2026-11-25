@@ -229,7 +229,10 @@ local function bash_data(command, limit)
     :format(command, limit) .. 'assert(type(r.ms)=="number" and r.ms == r.metadata.ms); ' ..
     'r.ms=0; r.metadata.ms=0; ' ..
     'if r.timed_out then assert(r.text:find("timed out after 1 s",1,true)); ' ..
-    'assert(r.text:find("stack of sleep",1,true)); r.text="sampled timeout" end; ' ..
+    'local s=r.text:gsub("(exit 137 · )[%d.]+ s", "%1<duration>"); ' ..
+    's=s:gsub("(stack of sleep %(pid )%d+", "%1<pid>"); ' ..
+    's=s:gsub("Thread_%d+", "Thread_<id>"); ' ..
+    'r.text=s:gsub("\\n  [^\\n]+  %(in [^\\n]+%)", "\\n  <frame>") end; ' ..
     'text(json.encode(r))'
 end
 local RESULTS = {
@@ -238,8 +241,9 @@ local RESULTS = {
     'assert(b.job==b.metadata.job and b.exit==-1 and b.state=="running"); ' ..
     'local j=tools.bash({job=b.job,wait=10,status_only=true},opt); ' ..
     'local d=json.decode(json.encode(j)); assert(d.job==b.job and d.state==d.metadata.state); ' ..
-    'assert(d.exit==0 and d.tail==nil and d.metadata.tail==nil); text("job and status")',
-    { want = { "job and status" } } },
+    'assert(d.exit==0 and d.tail==nil and d.metadata.tail==nil); ' ..
+    'text(json.encode(b)); text(json.encode(j))',
+    { want = { '"state":"running"', '"exit":0' } } },
   { "bash_data_ok", bash_data("printf yes", 10), { want = { '"ok":true', '"exit":0' } } },
   { "bash_data_bad", bash_data("exit 7", 10), { want = { '"ok":false', '"exit":7' } } },
   { "bash_data_timeout", bash_data("sleep 3", 1), { want = { '"timed_out":true' } } },
@@ -947,8 +951,16 @@ local function run_arm(bin, case, dir)
       if #codes > 1 then parts[#parts + 1] = "\n" end
     end
     local private = "^" .. real_base:gsub("%p", "%%%0")
-    local text = normal(table.concat(parts), { repo, (repo:gsub(private, base)) },
-      { home, (home:gsub(private, base)) })
+    local text = table.concat(parts)
+    if case.name == "bash_data_job" then
+      local spill = text:match('"spill":"([^"]+)"')
+      if spill then text = replace_plain(text, spill, "SPILL") end
+      text = text:gsub('"ms":%d+', '"ms":0'):gsub(" · %d+ ms · ", " · N ms · ")
+      text = text:gsub("%(pid %d+%)", "(pid PID)")
+    else
+      text = normal(text, { repo, (repo:gsub(private, base)) },
+        { home, (home:gsub(private, base)) })
+    end
     -- The state assertions of the case on this arm: each one that fails is a line.
     local failed = {}
     if case.name == "os_remove" and fs.exists(path.join(repo, "f")) then
