@@ -1662,14 +1662,6 @@ fn plan(
         } });
     }
     if (args.step != 0) {
-        if (try plan_update_problem(arena, args)) |problem| {
-            return .{ .text = problem, .failed = true };
-        }
-    }
-    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
-    coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
-    const id = coordination.coordinator.caller.plan;
-    if (args.step != 0) {
         if (std.meta.stringToEnum(planner.StepState, args.state) == .done)
             return .{
                 .text = try arena.print(
@@ -1679,6 +1671,14 @@ fn plan(
                 ),
                 .failed = true,
             };
+        if (try plan_update_problem(arena, args)) |problem| {
+            return .{ .text = problem, .failed = true };
+        }
+    }
+    if (try coordination.missing_plan(arena, args.plan)) |refusal| return refusal;
+    coordination.use_plan(args.plan) catch |err| return failed(arena, "plan", err);
+    const id = coordination.coordinator.caller.plan;
+    if (args.step != 0) {
         if (id == 0) return NO_OPEN_PLAN;
         var skills: ?[]const []const u8 = null;
         if (try coordination.step_skills(arena, args.skills)) |given| switch (given) {
@@ -4177,6 +4177,12 @@ test "runner coordination: an empty task takes precedence over start skills" {
         \\return select(2, pcall(tools.worker, {action='start', task='', scout_skip='known',
         \\  skills=17}))
     , "worker start: the task is empty");
+}
+
+test "runner coordination: done takes precedence over a missing plan" {
+    try expect_coordination_refusal(.main,
+        \\return select(2, pcall(plan, {plan=99, step=1, state='done'}))
+    , "plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state=\"done\".");
 }
 
 test "runner coordination: tools.worker_look and proc_stack give the reference text" {
