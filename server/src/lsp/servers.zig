@@ -32,7 +32,6 @@ gpa: std.mem.Allocator,
 io: Io,
 clock: Clock,
 guard: Guard,
-profile: ?*const Profile,
 env: []const []const u8,
 accepted: Capabilities,
 self_exe: []const u8,
@@ -88,8 +87,6 @@ pub const Options = struct {
     io: Io,
     clock: Clock,
     guard: Guard,
-    /// The sandbox profile; null: the sandbox is off. Must outlive the thread.
-    profile: ?*const Profile,
     /// The environment every server gets (the sandbox keeps the keys its profile allows).
     env: []const []const u8,
     /// The missing sandbox capabilities the user accepted.
@@ -104,6 +101,7 @@ const Slot = struct {
     /// Set by the caller of `launch`, valid while it waits.
     argv: []const []const u8 = &.{},
     cwd: []const u8 = "",
+    profile: ?Profile = null,
     // Shared under the mutex.
     end: ?End = null,
     failure: ?Failure = null,
@@ -121,7 +119,6 @@ pub fn start(servers: *Servers, options: Options) error{ SystemResources, OutOfM
         .io = options.io,
         .clock = options.clock,
         .guard = options.guard,
-        .profile = options.profile,
         .env = options.env,
         .accepted = options.accepted,
         .self_exe = options.self_exe,
@@ -171,10 +168,15 @@ fn unlock(servers: *Servers) void {
 
 /// Starts a server and waits for the start. `argv` and `cwd` need to live only during the
 /// call.
-pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Launched {
+pub fn launch(
+    servers: *Servers,
+    argv: []const []const u8,
+    cwd: []const u8,
+    profile: ?Profile,
+) Launched {
     if (IS_WINDOWS) return .{ .failure = .unsupported };
     assert(argv.len > 0);
-    if (servers.profile != null) servers.guard.await_ps();
+    if (profile != null) servers.guard.await_ps();
     const stopped: Launched = .{ .failure = .{ .start = .{
         .reason = .system_resources,
         .code = 0,
@@ -185,7 +187,7 @@ pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Laun
         if (servers.quit) return stopped;
         for (&servers.slots, 0..) |*slot, index| {
             if (slot.phase != .free) continue;
-            slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd };
+            slot.* = .{ .phase = .start_pending, .argv = argv, .cwd = cwd, .profile = profile };
             servers.wake_locked();
             break :blk index;
         }
@@ -197,6 +199,7 @@ pub fn launch(servers: *Servers, argv: []const []const u8, cwd: []const u8) Laun
     defer servers.unlock();
     slot.argv = &.{};
     slot.cwd = "";
+    slot.profile = null;
     if (servers.quit) return stopped;
     if (slot.failure) |failure| {
         slot.phase = .releasing;
@@ -359,7 +362,7 @@ fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
     defer fd_module.close(pair[1]);
     var missing: Capabilities = .empty;
     const prepared = guard_module.prepare(arena, &servers.guard, .{
-        .profile = servers.profile,
+        .profile = if (slot.profile) |*base| base else null,
         .options = .{
             .argv = slot.argv,
             .env = servers.env,
@@ -372,6 +375,7 @@ fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
         fd_module.close(pair[0]);
         return switch (err) {
             error.CapabilityMissing => .{ .sandbox = missing },
+            error.PathUnresolved => .{ .start = .{ .reason = .access_denied, .code = 0 } },
             error.OutOfMemory => .{ .start = .{ .reason = .system_resources, .code = 0 } },
         };
     };
@@ -398,6 +402,10 @@ fn release(servers: *Servers, index: usize) void {
     }
     if (!IS_WINDOWS and slot.socket >= 0) fd_module.close(slot.socket);
     slot.socket = -1;
+}
+
+test "lsp start requests carry the profile by value" {
+    try std.testing.expect(@FieldType(Slot, "profile") == ?Profile);
 }
 
 test {

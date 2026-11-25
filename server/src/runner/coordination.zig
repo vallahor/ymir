@@ -3908,13 +3908,13 @@ fn path_display(
     if (path_under(root, full)) |relative| return relative;
     // A symlinked spelling of cwd or of the path (/tmp and /private/tmp on macOS) is inside
     // when their real paths are.
-    const real_root = profile.real_path_lenient(arena, io, root) catch |err| switch (err) {
+    const real_root = profile.resolve_following_path(arena, io, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAbsolute => return full,
+        error.NotAbsolute, error.PathUnresolved => return full,
     };
-    const real_full = profile.real_path_lenient(arena, io, full) catch |err| switch (err) {
+    const real_full = profile.resolve_following_path(arena, io, full) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NotAbsolute => return full,
+        error.NotAbsolute, error.PathUnresolved => return full,
     };
     return path_under(real_root, real_full) orelse full;
 }
@@ -5299,7 +5299,6 @@ fn test_report_catalog(
         .env = env,
         .path_env = "/usr/bin:/bin",
         .guard = guard,
-        .profile = null,
         .session = "s_c",
         .coordination = coordination,
         .stream_mode = .off,

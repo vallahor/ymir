@@ -1,6 +1,8 @@
 //! Selects project checkers, runs them in the session sandbox and reports their diagnostics.
 const Check = @This();
 const std = @import("std");
+const Admission = @import("../sandbox/admission.zig");
+const Profile = @import("../sandbox/profile.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Clock = @import("../clock.zig").Clock;
@@ -45,7 +47,6 @@ root: []const u8,
 env: []const []const u8,
 path_env: []const u8,
 guard: guard_module.Guard,
-profile: ?*const @import("../sandbox/profile.zig"),
 gate: seam.Gate,
 checks: *const @import("../codemode/checks_config.zig").Config,
 lsp_tool: *lsp.LspTool,
@@ -67,6 +68,7 @@ pub fn call(
     args_json: []const u8,
     structured: bool,
     stop: Stop,
+    admission: *Admission,
 ) Failure!catalog.Result {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
         .ignore_unknown_fields = true,
@@ -89,7 +91,7 @@ pub fn call(
     if (args.path.len > 0) try paths.append(arena, args.path);
     const explicit = paths.items.len > 0;
     const began = Io.Timestamp.now(check.io, .awake);
-    if (!explicit and !try check.changed(arena, cwd, &paths, began, stop)) return result(
+    if (!explicit and !try check.changed(arena, cwd, &paths, began, stop, admission)) return result(
         arena,
         "check: cannot inspect changed files",
         .failed,
@@ -119,7 +121,7 @@ pub fn call(
             if (!checker.format_on or checker.format.len == 0) continue;
             const seen = try formatted.getOrPut(arena, file);
             if (seen.found_existing) continue;
-            switch (try check.format_file(arena, cwd, file, checker, began, stop)) {
+            switch (try check.format_file(arena, cwd, file, checker, began, stop, admission)) {
                 .changed => |count| {
                     if (count > 0) try writer.print(arena, "formatted {s} ({d} lines)\n", .{
                         report.rel(file, cwd), count,
@@ -132,7 +134,18 @@ pub fn call(
             }
         }
     }
-    return check.run_units(arena, cwd, checkers, units.items, if (explicit) skipped.items else &.{}, began, structured, stop, writer);
+    return check.run_units(
+        arena,
+        cwd,
+        checkers,
+        units.items,
+        if (explicit) skipped.items else &.{},
+        began,
+        structured,
+        stop,
+        writer,
+        admission,
+    );
 }
 
 fn select(
@@ -200,6 +213,7 @@ fn run_units(
     structured: bool,
     stop: Stop,
     prefix: std.ArrayList(u8),
+    admission: *Admission,
 ) Failure!catalog.Result {
     var writer = prefix;
     var state: report.State = .{};
@@ -214,6 +228,7 @@ fn run_units(
             .began = began,
             .stop = stop,
             .single = units.len == 1,
+            .admission = admission,
         }, &writer, &state, &outcome);
         launched = end;
     }
@@ -236,6 +251,7 @@ const Batch = struct {
     began: Io.Timestamp,
     stop: Stop,
     single: bool,
+    admission: *Admission,
 };
 
 const Job = struct {
@@ -284,7 +300,10 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
             job.refusal = "not started: an earlier check timed out";
             continue;
         }
-        const args = .{ check, job.memory.allocator(), job.argv, unit.root, batch.began, batch.stop };
+        const args = .{
+            check,       job.memory.allocator(), job.argv,                 unit.root,
+            batch.began, batch.stop,             batch.admission.select(),
+        };
         job.future = check.io.concurrent(timed_exec, args) catch check.io.async(timed_exec, args);
     }
     errdefer for (jobs) |*job| {
@@ -334,9 +353,17 @@ fn run_batch(check: *const Check, arena: Allocator, batch: Batch, writer: *std.A
 
 const TimedExecution = struct { execution: Execution, seconds: f64 };
 
-fn timed_exec(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8, began: Io.Timestamp, stop: Stop) Failure!TimedExecution {
+fn timed_exec(
+    check: *const Check,
+    arena: Allocator,
+    argv: []const []const u8,
+    dir: []const u8,
+    began: @FieldType(Batch, "began"),
+    stop: Stop,
+    profile: ?*const Profile,
+) Failure!TimedExecution {
     const start = Io.Timestamp.now(check.io, .awake);
-    const execution = try check.exec(arena, argv, dir, remaining(check.io, began), stop);
+    const execution = try check.exec(arena, argv, dir, remaining(check.io, began), stop, profile);
     const seconds = @as(f64, @floatFromInt(start.untilNow(check.io, .awake).nanoseconds)) /
         std.time.ns_per_s;
     return .{ .execution = execution, .seconds = seconds };
@@ -402,10 +429,32 @@ fn root_of(check: *const Check, cwd: []const u8, folder: []const u8, markers: []
     return if (inside) cwd else folder;
 }
 
-fn changed(check: *const Check, arena: Allocator, cwd: []const u8, paths: *std.ArrayList([]const u8), began: Io.Timestamp, stop: Stop) Failure!bool {
-    const status = try check.exec(arena, &.{ "git", "status", "--porcelain", "-z", "--untracked-files=all" }, cwd, remaining(check.io, began), stop);
+fn changed(
+    check: *const Check,
+    arena: Allocator,
+    cwd: []const u8,
+    paths: *std.ArrayList([]const u8),
+    began: @FieldType(Batch, "began"),
+    stop: Stop,
+    admission: *Admission,
+) Failure!bool {
+    const status = try check.exec(
+        arena,
+        &.{ "git", "status", "--porcelain", "-z", "--untracked-files=all" },
+        cwd,
+        remaining(check.io, began),
+        stop,
+        admission.select(),
+    );
     if (status.failure != null or status.code != 0) return false;
-    const top = try check.exec(arena, &.{ "git", "rev-parse", "--show-toplevel" }, cwd, remaining(check.io, began), stop);
+    const top = try check.exec(
+        arena,
+        &.{ "git", "rev-parse", "--show-toplevel" },
+        cwd,
+        remaining(check.io, began),
+        stop,
+        admission.select(),
+    );
     if (top.failure != null or top.code != 0) return false;
     const base = std.mem.trimEnd(u8, top.text, "\r\n");
     var entries = std.mem.splitScalar(u8, status.text, 0);
@@ -430,7 +479,16 @@ const Formatted = union(enum) {
     failed: struct { text: []const u8, outcome: Outcome = .failed },
 };
 
-fn format_file(check: *const Check, arena: Allocator, cwd: []const u8, file: []const u8, checker: *const config.Checker, began: Io.Timestamp, stop: Stop) Failure!Formatted {
+fn format_file(
+    check: *const Check,
+    arena: Allocator,
+    cwd: []const u8,
+    file: []const u8,
+    checker: *const config.Checker,
+    began: @FieldType(Batch, "began"),
+    stop: Stop,
+    admission: *Admission,
+) Failure!Formatted {
     if (std.fs.path.isAbsolute(report.rel(file, cwd))) {
         return .{ .failed = .{ .text = "the file is outside the workspace" } };
     }
@@ -445,7 +503,15 @@ fn format_file(check: *const Check, arena: Allocator, cwd: []const u8, file: []c
     const stdin = if (checker.format_stdin) current else "";
     if (stdin.len > Child.STDIN_MAX) return .{ .failed = .{ .text = "formatter input is too large" } };
     if (std.mem.findScalar(u8, stdin, 0) != null) return .{ .failed = .{ .text = "formatter input contains a NUL byte" } };
-    const output = try check.exec_input(arena, argv, dir, remaining(check.io, began), stop, stdin);
+    const output = try check.exec_input(
+        arena,
+        argv,
+        dir,
+        remaining(check.io, began),
+        stop,
+        stdin,
+        admission.select(),
+    );
     if (output.failure) |why| return .{ .failed = .{ .text = why, .outcome = output.outcome } };
     if (output.code != 0) {
         const trimmed = std.mem.trim(u8, output.text, &std.ascii.whitespace);
@@ -456,7 +522,14 @@ fn format_file(check: *const Check, arena: Allocator, cwd: []const u8, file: []c
     const ref = try arena.print("HEAD:./{s}", .{std.fs.path.basename(file)});
     const history = &.{ "git", "show", ref };
     if (try check.refusal(arena, history, dir)) |why| return .{ .failed = .{ .text = why } };
-    const base = try check.exec(arena, history, dir, remaining(check.io, began), stop);
+    const base = try check.exec(
+        arena,
+        history,
+        dir,
+        remaining(check.io, began),
+        stop,
+        admission.select(),
+    );
     if (base.failure) |why| return .{ .failed = .{ .text = why, .outcome = base.outcome } };
     const merged = try formatting.keep_blame(arena, current, if (base.code == 0) base.text else null, output.text) orelse
         return .{ .failed = .{ .text = "formatter diff limit passed" } };
@@ -498,20 +571,39 @@ const Execution = struct {
     outcome: Outcome = .failed,
 };
 
-fn exec(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8, timeout_ns: u64, stop: Stop) Failure!Execution {
-    return check.exec_input(arena, argv, dir, timeout_ns, stop, "");
+fn exec(
+    check: *const Check,
+    arena: Allocator,
+    argv: []const []const u8,
+    dir: []const u8,
+    timeout_ns: u64,
+    stop: Stop,
+    profile: ?*const Profile,
+) Failure!Execution {
+    return check.exec_input(arena, argv, dir, timeout_ns, stop, "", profile);
 }
 
-fn exec_input(check: *const Check, arena: Allocator, argv: []const []const u8, dir: []const u8, timeout_ns: u64, stop: Stop, stdin: []const u8) Failure!Execution {
+fn exec_input(
+    check: *const Check,
+    arena: Allocator,
+    argv: []const []const u8,
+    dir: []const u8,
+    timeout_ns: u64,
+    stop: Stop,
+    stdin: []const u8,
+    profile: ?*const Profile,
+) Failure!Execution {
     if (stop.load(.acquire)) return .{ .failure = INTERRUPTED, .outcome = .cancelled };
     if (timeout_ns == 0) return .{ .failure = TIMED_OUT, .outcome = .timeout };
     var missing: guard_module.Capabilities = .empty;
     const options = guard_module.prepare(arena, &check.guard, .{
-        .profile = check.profile,
+        .profile = profile,
         .options = .{ .argv = argv, .cwd = dir, .env = check.env, .stdin = stdin, .capture_max = OUTPUT_BYTES_MAX },
     }, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.CapabilityMissing => return .{ .failure = "the sandbox cannot start the checker" },
+        error.CapabilityMissing, error.PathUnresolved => {
+            return .{ .failure = "the sandbox cannot start the checker" };
+        },
     };
     const output = Child.run_controlled(arena, check.io, check.clock, options, timeout_ns, stop) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

@@ -81,9 +81,6 @@ pub const Inputs = struct {
     /// The PATH the language servers are looked for in.
     path_env: []const u8,
     guard: guard_module.Guard,
-    /// The sandbox profile of the language servers and the grammar compiles; null: the
-    /// sandbox is off.
-    profile: ?*const Profile,
     /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
     /// pass it. Null: an empty list.
     net_mode: Profile.NetMode = .allowlist,
@@ -157,7 +154,6 @@ pub const SessionCatalog = struct {
             .io = io,
             .clock = inputs.clock,
             .guard = inputs.guard,
-            .profile = inputs.profile,
             .env = inputs.env,
             .path_env = inputs.path_env,
             .net_mode = inputs.net_mode,
@@ -172,7 +168,7 @@ pub const SessionCatalog = struct {
             .io = io,
             .root = inputs.grammar_root,
             .network = session.install.network(),
-            .compiler = session.install.compiler(),
+            .compiler = .{ .context = session, .vtable = &COMPILER },
             .auto_download = inputs.auto_download,
         });
         errdefer session.store.deinit();
@@ -190,7 +186,6 @@ pub const SessionCatalog = struct {
             .io = io,
             .clock = inputs.clock,
             .guard = inputs.guard,
-            .profile = inputs.profile,
             .env = inputs.env,
         });
         errdefer session.servers.deinit();
@@ -199,6 +194,7 @@ pub const SessionCatalog = struct {
             .io = io,
             .clock = inputs.clock,
             .servers = &session.servers,
+            .admission = &session.harness.admission,
             .workspace = inputs.root,
             .path_env = inputs.path_env,
             .fallback = session.trees.finder(),
@@ -245,12 +241,16 @@ pub const SessionCatalog = struct {
             .env = inputs.env,
             .path_env = inputs.path_env,
             .guard = inputs.guard,
-            .profile = inputs.profile,
             .gate = inputs.gate,
             .checks = &session.codemode.checks,
             .lsp_tool = &session.lsp,
         };
-        session.check_catalog = try .init(gpa, session.lsp_catalog.catalog(), &session.check);
+        session.check_catalog = try .init(
+            gpa,
+            session.lsp_catalog.catalog(),
+            &session.check,
+            &session.harness.admission,
+        );
         errdefer session.check_catalog.deinit();
         session.mcp_catalog = try .init(gpa, session.check_catalog.catalog(), inputs.mcp_set);
         errdefer session.mcp_catalog.deinit();
@@ -312,6 +312,25 @@ pub const SessionCatalog = struct {
             .context = gate,
             .check = scout_read_refusal,
         } else null;
+    }
+
+    const COMPILER: Store.Compiler.VTable = .{ .found = compiler_found, .run = compile };
+
+    fn compiler_found(ctx: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool {
+        const session: *SessionCatalog = @ptrCast(@alignCast(ctx));
+        return session.install.found(arena, program);
+    }
+
+    fn compile(
+        ctx: *anyopaque,
+        arena: Allocator,
+        argv: []const []const u8,
+        writable: []const u8,
+        diagnostics: ?*Store.ToolDiagnostics,
+    ) Store.ToolCallError!void {
+        const session: *SessionCatalog = @ptrCast(@alignCast(ctx));
+        const profile = session.harness.admission.select();
+        return session.install.run(arena, argv, writable, diagnostics, profile);
     }
 
     /// No call may be open: the agent is gone.
@@ -1356,7 +1375,6 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
         .env = &.{},
         .path_env = "",
         .guard = guard,
-        .profile = null,
         .session = "s_scout",
         .policy = &gate,
     });
@@ -1530,7 +1548,6 @@ test "session catalog: a library root passes the locks of its real path, owner-o
         .env = &.{},
         .path_env = "",
         .guard = guard,
-        .profile = null,
         .session = "s_roots",
         .policy = &gate,
     });
@@ -2236,7 +2253,6 @@ test "session catalog: a grammar download host meets the session's net policy ru
         .io = testing.io,
         .clock = clock.clock(),
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .env = &.{},
         .path_env = "",
         .allowlist = &list,

@@ -240,7 +240,7 @@ pub fn own_trees(
 pub fn sandbox_profile(base: Profile, own: []const []const u8) Profile {
     var profile = base;
     profile.net = .{ .mode = .on };
-    profile.own = own;
+    profile.set_own(own, own);
     assert(profile.net.effective() == .on);
     return profile;
 }

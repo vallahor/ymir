@@ -24,9 +24,6 @@ gpa: Allocator,
 io: Io,
 clock: Clock,
 guard: guard_module.Guard,
-/// The session's sandbox profile; null: the user turned the sandbox off, and the compile
-/// runs as it is.
-profile: ?*const Profile,
 /// The environment of the processes.
 env: []const []const u8,
 /// The PATH the compilers are looked for in.
@@ -66,14 +63,8 @@ pub const NetRules = struct {
     decide: *const fn (context: *anyopaque, host: []const u8, port: u16) net.RuleDecision,
 };
 
-const COMPILER_VTABLE: installer.Compiler.VTable = .{ .found = found, .run = run };
-
 pub fn network(tools: *InstallTools) installer.Network {
     return .{ .context = tools, .fetch = fetch };
-}
-
-pub fn compiler(tools: *InstallTools) installer.Compiler {
-    return .{ .context = tools, .vtable = &COMPILER_VTABLE };
 }
 
 /// The refusal line of a download from `url`; null: the session's network allows its host.
@@ -130,19 +121,18 @@ fn fetch(
     return check_output(arena, &output, "curl", FETCH_TOTAL_S, diagnostics);
 }
 
-fn found(context: *anyopaque, arena: Allocator, program: []const u8) Allocator.Error!bool {
-    const tools: *InstallTools = @ptrCast(@alignCast(context));
+pub fn found(tools: *InstallTools, arena: Allocator, program: []const u8) Allocator.Error!bool {
     return try lsp_config.find_program(arena, tools.io, tools.path_env, program) != null;
 }
 
-fn run(
-    context: *anyopaque,
+pub fn run(
+    tools: *InstallTools,
     arena: Allocator,
     argv: []const []const u8,
     writable: []const u8,
     diagnostics: ?*installer.ToolDiagnostics,
+    selected: ?*const Profile,
 ) installer.ToolCallError!void {
-    const tools: *InstallTools = @ptrCast(@alignCast(context));
     const cwd = Io.Dir.cwd();
     const build = try std.fs.path.join(arena, &.{ writable, BUILD_FOLDER });
     cwd.createDirPath(tools.io, build) catch |err| return failed(
@@ -162,7 +152,7 @@ fn run(
             .{ writable, err },
         ), error.NotRun),
     };
-    const profile = if (tools.profile) |base| try compile_profile(arena, base, real) else null;
+    const profile = if (selected) |base| try compile_profile(arena, base, real) else null;
     var missing: guard_module.Capabilities = .empty;
     var output = guard_module.run(tools.gpa, tools.io, tools.clock, &tools.guard, .{
         .profile = profile,
@@ -231,7 +221,7 @@ pub fn compile_profile(
     profile.* = base.*;
     profile.write_roots = try arena.dupe([]const u8, &.{writable});
     profile.write_rules = &.{};
-    profile.own = &.{};
+    profile.set_own(&.{}, &.{});
     profile.net = .{ .mode = .off };
     if (base.env_allow) |keys| profile.env_allow = try std.mem.concat(
         arena,
@@ -329,7 +319,6 @@ test "syntax install tools: a download is one curl with the fetch limits, to an 
         .io = testing.io,
         .clock = undefined,
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .env = &.{},
         .path_env = "",
     };
@@ -373,7 +362,6 @@ test "syntax install tools: a net policy rule decides a download host before the
         .io = testing.io,
         .clock = undefined,
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .env = &.{},
         .path_env = "",
         .allowlist = &list,
@@ -467,19 +455,45 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
         io,
         .{ .write = &.{work}, .temp = base, .net = .{ .mode = .allowlist } },
     );
-    var tools: InstallTools = .{
+    const Harness = @import("../harness/harness.zig");
+    const Set = @import("../mcp/root.zig").tools.Set;
+    const SessionCatalog = @import("../runner/session_catalog.zig").SessionCatalog;
+    const env = &.{try arena.print("PATH={s}", .{path_env})};
+    var harness: Harness = undefined;
+    try harness.init(.{
         .gpa = testing.allocator,
         .io = io,
         .clock = system.clock(),
         .guard = seatbelt,
-        .profile = &session,
-        .env = &.{try arena.print("PATH={s}", .{path_env})},
+        .profiles = &.{session},
+        .root = work,
+        .home = base,
+        .env = env,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .bash = "",
+    });
+    defer harness.deinit();
+    var set = try Set.build(arena, @import("../harness/agent_tools.zig").of(&harness), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = testing.allocator,
+        .io = io,
+        .clock = system.clock(),
+        .guard = seatbelt,
+        .harness = &harness,
+        .mcp_set = &set,
+        .gate = .{},
+        .root = work,
+        .grammar_root = try std.fs.path.join(arena, &.{ base, "grammars" }),
+        .session = "fixture",
+        .env = env,
         .path_env = path_env,
-    };
-    const host_cc = tools.compiler();
-    try testing.expect(try host_cc.vtable.found(host_cc.context, arena, "zig"));
+    });
+    defer catalog.deinit();
+    const cc = catalog.store.compiler;
+    try testing.expect(try cc.vtable.found(cc.context, arena, "zig"));
     const library = try std.fs.path.join(arena, &.{ writable, "grammar.dylib" });
-    try host_cc.vtable.run(host_cc.context, arena, &.{
+    try cc.vtable.run(cc.context, arena, &.{
         "zig",
         "cc",
         "-shared",
@@ -495,8 +509,8 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
     );
     // An output outside the writable folder (the workspace) is refused.
     const outside = try std.fs.path.join(arena, &.{ work, "grammar.dylib" });
-    try testing.expectError(error.Failed, host_cc.vtable.run(
-        host_cc.context,
+    try testing.expectError(error.Failed, cc.vtable.run(
+        cc.context,
         arena,
         &.{ "zig", "cc", "-shared", "-o", outside, parser },
         writable,

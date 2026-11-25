@@ -205,6 +205,7 @@ pub const Options = struct {
     io: Io,
     clock: Clock,
     servers: *Servers,
+    admission: *@import("../sandbox/admission.zig"),
     /// The absolute workspace folder: files outside it are refused.
     workspace: []const u8,
     /// The PATH the servers are looked for in.
@@ -1229,6 +1230,15 @@ pub const Client = struct {
         timed_out: bool = false,
     };
 
+    pub fn launch_server(
+        client: *Client,
+        argv: []const []const u8,
+        root: []const u8,
+    ) Servers.Launched {
+        const profile = client.options.admission.select();
+        return client.options.servers.launch(argv, root, if (profile) |base| base.* else null);
+    }
+
     /// The session of (server, root), started and initialized when there is none. Null: it
     /// did not start; `notes` says why. A server that ended since the last call adds a line.
     fn session_of(
@@ -1259,7 +1269,7 @@ pub const Client = struct {
         if (IS_WINDOWS) return null;
         var argv = try arena.dupe([]const u8, config.command);
         argv[0] = program;
-        const launched = servers.launch(argv, root);
+        const launched = client.launch_server(argv, root);
         const started = switch (launched) {
             .failure => |failure| {
                 switch (failure) {
@@ -3612,6 +3622,7 @@ test "lsp client: returned references teach the root listing" {
         .io = io,
         .clock = system.clock(),
         .servers = &servers,
+        .admission = &harness.admission,
         .workspace = project,
         .path_env = "",
         .library_roots = &harness.library_roots,

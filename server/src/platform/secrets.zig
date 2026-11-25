@@ -329,15 +329,15 @@ pub const Set = struct {
         set.* = undefined;
     }
 
-    /// The set as the checks see it: the items (stable once walked) and a copy of the
-    /// grants in `arena`. `home` and `keep` stay empty: the check fills them.
+    /// The set as the checks see it: the items (stable once walked), the kept trees and a
+    /// copy of the grants in `arena`. `home` stays empty: the check fills it.
     pub fn policy(set: *Set, arena: Allocator) Allocator.Error!Policy {
         set.mutex.lockUncancelable(set.io);
         defer set.mutex.unlock(set.io);
         const allow = try arena.alloc([]const u8, set.allow.items.len);
         for (allow, set.allow.items) |*copy, path| copy.* = try arena.dupe(u8, path);
         const items = if (set.found) |found| found.items.items else &.{};
-        return .{ .items = items, .allow = allow };
+        return .{ .keep = set.keep, .items = items, .allow = allow };
     }
 
     /// The grants in force from now on; they replace the earlier ones.

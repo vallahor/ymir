@@ -718,6 +718,7 @@ pub fn run(
         .home = folders.home,
         .temp = tmp,
         .env = shell_env,
+        .runner_env = init.environ_map,
         .policy = &gate.policy,
         .stack = &loaded.stack,
         .spill_dir = try spill_module.session_folder(
@@ -741,7 +742,7 @@ pub fn run(
     );
     defer session_tools.deinit(gpa, io);
     gate.secret_set = &session_tools.secret_set;
-    gate.sandbox_switch = session_tools.sandbox.procs_switch();
+    gate.sandbox_switch = session_tools.harness.admission.setting.?.procs_switch();
     gate.sandbox_active = sandbox_guard.available and sandbox_guard.kind != .passthrough and
         !sandbox_guard.nested;
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
@@ -902,7 +903,6 @@ pub fn run(
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .guard = session_tools.guard,
-        .profile = if (session_tools.profiles[0]) |*profile| profile else null,
         .net_mode = session_tools.net_mode,
         .allowlist = &session_tools.allowlist,
         .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
@@ -1153,10 +1153,6 @@ pub fn run(
         folders.home,
         init.environ_map.get("CLAUDE_CONFIG_DIR") orelse "",
     );
-    var claude_profile: ?Profile = if (session_tools.start_profile()) |profile|
-        claude_settings.sandbox_profile(profile, claude_own)
-    else
-        null;
     const effects = safe_root.check_account_effect(init.environ_map);
     const claude_refusal = if (effects) |_| null else |err| safe_root.describe(err);
     var claude_agent: claude_module.ClaudeAgent = .init(gpa, io, system_clock.clock(), .{
@@ -1168,10 +1164,12 @@ pub fn run(
             arena,
             &.{ session_folder, claude_module.SETTINGS_FILE },
         ),
-        .sandbox = .{
-            .guard = &session_tools.guard,
-            .profile = if (claude_profile) |*profile| profile else null,
-        },
+        .sandbox = .init(
+            &session_tools.guard,
+            &session_tools.profiles[0],
+            claude_own,
+            session_tools.harness.admission.setting.?.procs_switch(),
+        ),
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
         .default_model = init.environ_map.get("YMIR_MODEL") orelse "",
@@ -1219,7 +1217,7 @@ pub fn run(
         .codemode = &session_catalog.codemode,
         .note_sources = &note_sources,
         .secrets = &secrets,
-        .sandbox = &session_tools.sandbox,
+        .sandbox = &session_tools.harness.admission.setting.?,
         .claude = &claude_agent,
     };
     var reload_feed: ReloadFeed = .{
@@ -3273,8 +3271,6 @@ const SessionTools = struct {
     /// The roots files and folder that `profiles[0]` protects from shell start, as named.
     /// `read_only_targets` of the profile holds their final paths.
     protected_roots: ProtectedRoots,
-    /// The user's `sandbox` switch; the shells ask it at each command.
-    sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
     /// The home's secrets that the shells hide and the hard locks refuse, with the grants.
@@ -3286,6 +3282,8 @@ const SessionTools = struct {
         home: []const u8,
         temp: []const u8,
         env: []const []const u8,
+        /// From the runner, even if its bounded child environment omitted the key.
+        runner_env: ?*const std.process.Environ.Map = null,
         policy: *const policy_layers.Policy,
         stack: *const settings_layers.Stack,
         spill_dir: []const u8,
@@ -3359,9 +3357,16 @@ const SessionTools = struct {
             try paths.tool_path(arena, base, inputs.policy.roots.home, global_file);
         session_tools.protected_roots = roots_paths ++ [2][]const u8{ roots_folder, fallback };
         const protected = &session_tools.protected_roots;
+        const socket = if (inputs.runner_env) |env| env.get("SSH_AUTH_SOCK") orelse "" else "";
+        const sockets: []const []const u8 = if (socket.len == 0) &.{} else &.{
+            if (std.fs.path.isAbsolute(socket)) socket else try std.fs.path.join(arena, &.{
+                try std.process.currentPathAlloc(io, arena), socket,
+            }),
+        };
         const profile = try Profile.build(arena, io, .{
             .write = &.{inputs.root},
             .read_only_files = protected,
+            .sockets_deny = sockets,
             .home = inputs.home,
             .temp = inputs.temp,
             .deny = try deny_of(arena, inputs.policy),
@@ -3377,7 +3382,7 @@ const SessionTools = struct {
             "sandbox",
         )).value orelse "\"on\"";
         session_tools.profiles = .{profile};
-        session_tools.sandbox = .{
+        const setting: SandboxSetting = .{
             .gpa = gpa,
             .io = io,
             .files = inputs.settings_files,
@@ -3389,19 +3394,23 @@ const SessionTools = struct {
         session_tools.guard = inputs.guard;
         const roots_file = inputs.policy.library_roots_file;
         const command_file = profile.read_only_targets[if (roots_file.len == 0) 0 else 4];
-        // The project is never a secret to its own session, as named and as it resolves.
+        // The project is never a secret to its own session, as named and as it resolves; nor
+        // are the shells' writable trees (the temp folders and the tool caches).
         const real_root = paths.real_path(arena, io, inputs.root) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => inputs.root,
         };
-        const keep = try arena.dupe([]const u8, &.{ inputs.root, real_root });
+        const keep = try std.mem.concat(arena, []const u8, &.{
+            profile.write_roots,
+            &.{ inputs.root, real_root },
+        });
         session_tools.secret_set = .init(gpa, io, inputs.home, keep);
         errdefer session_tools.secret_set.deinit();
         try session_tools.secret_set.set_allow(
             try settings_layers.secret_grants_of(arena, inputs.stack, inputs.home),
         );
         if (inputs.walk_home) session_tools.secret_set.start();
-        try session_tools.harness.init(.{
+        try session_tools.harness.init_with_setting(.{
             .gpa = gpa,
             .io = io,
             .clock = clock,
@@ -3417,11 +3426,10 @@ const SessionTools = struct {
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,
             .secret_set = &session_tools.secret_set,
-            .sandbox = session_tools.sandbox.procs_switch(),
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
                 roots_file.len == 0 and !has_roots_file(io, protected),
-        });
+        }, setting);
         const roots = &session_tools.harness.library_roots;
         roots.options.command_file = command_file;
         roots.options.roots_folder = protected[ROOTS_FOLDER_INDEX];
@@ -3502,7 +3510,8 @@ const SessionTools = struct {
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
     /// null when the switch is off.
     fn start_profile(session_tools: *SessionTools) ?Profile {
-        return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
+        const base = session_tools.harness.admission.select() orelse return null;
+        return base.*;
     }
 
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
@@ -3550,66 +3559,7 @@ const SessionTools = struct {
     }
 };
 
-/// The user's `sandbox` setting for the shells. Each command reads the settings files again
-/// when one changed (time or size), so a `/ymir-sandbox` write or a hand edit holds from the
-/// next command. A file that does not read or parse keeps the switch in force, as the
-/// runner keeps its settings in force. Must not move after `procs_switch`.
-const SandboxSetting = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    files: files.Files,
-    stamps: files.Stamps,
-    on_now: bool,
-    /// The working tree is trusted, so its local settings file applies whole; `/ymir-trust`
-    /// sets it from the runner's thread.
-    tree_trusted: std.atomic.Value(bool),
-    /// The trust that `on_now` was read with: a new trust reads the files again.
-    read_trusted: bool,
-    /// The shells of the tools and the runner ask from their own threads.
-    mutex: std.Io.Mutex = .init,
-
-    fn procs_switch(setting: *SandboxSetting) Procs.SandboxSwitch {
-        return .{ .context = setting, .on_fn = on_entry };
-    }
-
-    fn on_entry(context: *anyopaque) bool {
-        const setting: *SandboxSetting = @ptrCast(@alignCast(context));
-        return setting.on();
-    }
-
-    fn on(setting: *SandboxSetting) bool {
-        setting.mutex.lockUncancelable(setting.io);
-        defer setting.mutex.unlock(setting.io);
-        const trusted = setting.tree_trusted.load(.acquire);
-        const now = files.stamps_of(
-            setting.io,
-            std.Io.Dir.cwd(),
-            setting.files,
-        ) catch return setting.on_now;
-        if (trusted == setting.read_trusted and
-            files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
-        var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
-        defer scratch.deinit();
-        const loaded = files.load(
-            scratch.allocator(),
-            setting.io,
-            std.Io.Dir.cwd(),
-            setting.files,
-            reader_tree(trusted),
-        ) catch return setting.on_now;
-        // The stamps of a bad file too: it is read again only after its next change.
-        setting.stamps = loaded.stamps;
-        setting.read_trusted = trusted;
-        if (loaded.bad.len > 0) return setting.on_now;
-        const value = settings_layers.merge(
-            scratch.allocator(),
-            &loaded.stack,
-            "sandbox",
-        ) catch return setting.on_now;
-        setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
-        return setting.on_now;
-    }
-};
+const SandboxSetting = @import("../sandbox/admission.zig").Setting;
 
 /// The trust that the settings readers of the shells' sandbox switch and of the secrets pass.
 /// They read no `net_allow`, so a trusted tree accepts no hosts here; the shared file narrows
@@ -4700,7 +4650,6 @@ test "runner process: settings write and clear switch the live roots file" {
         .env = &.{},
         .path_env = "",
         .guard = guard,
-        .profile = null,
         .session = "s_1",
         .policy = &gate,
     });
@@ -5898,6 +5847,7 @@ test "runner process: one codemode call runs scout, read outline and lsp through
     const home = try std.fs.path.join(arena, &.{ base, "home" });
 
     var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{.{ .key = "sandbox", .value = "\"off\"" }} });
     const roots: PolicyGate.Roots = .{
         .home = home,
         .project = root,
@@ -5935,7 +5885,6 @@ test "runner process: one codemode call runs scout, read outline and lsp through
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .session = "s_1",
     });
     defer session_catalog.deinit();
@@ -6112,7 +6061,6 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .session = "yw_1",
     });
     defer session_catalog.deinit();
@@ -7197,7 +7145,7 @@ const CoordinationRig = struct {
         var checks = checks_config.Config{};
         if (bodies != null) {
             // This fixture executes only stock commands in its private tree.
-            session_tools.sandbox.on_now = false;
+            session_tools.harness.admission.setting.?.on_now = false;
             const path = try std.fs.path.join(arena, &.{ rig.root, ".ymir", "checks.json" });
             const check_files = try arena.dupe([]const u8, &.{path});
             checks = (try checks_config.load(arena, io, check_files)).config;
@@ -7220,7 +7168,6 @@ const CoordinationRig = struct {
             .env = &.{"PATH=/usr/bin:/bin"},
             .path_env = "/usr/bin:/bin",
             .guard = .{ .kind = .passthrough, .available = false },
-            .profile = null,
             .session = rig.session_id,
             .coordination = &rig.coordination,
             .checks = checks,
@@ -8608,6 +8555,7 @@ const PolicyCall = struct {
     args_json: []const u8 = "",
     mode: ?policy_layers.Mode = null,
     sandbox_guard: ?guard_module.Guard = null,
+    runner_env: ?*const std.process.Environ.Map = null,
     sandbox_net: ?[]const u8 = null,
     roots_file: []const u8 = "",
     /// Dispatch a complete call with the stop flag already set, without a model thread.
@@ -8676,7 +8624,8 @@ fn run_policy_call(
         .root = root,
         .home = home,
         .temp = base,
-        .env = &.{"PATH=/usr/bin:/bin"},
+        .env = if (call.runner_env) |env| try env_of(arena, env) else &.{"PATH=/usr/bin:/bin"},
+        .runner_env = call.runner_env,
         .policy = &gate.policy,
         .stack = &stack,
         .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
@@ -8699,7 +8648,6 @@ fn run_policy_call(
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .profile = null,
         .session = "s_1",
         .policy = &gate,
     });
@@ -9004,6 +8952,187 @@ test "runner process: bash inherits Seatbelt only for default policy settings" {
         try testing.expect(denied.is_error);
         try testing.expect(std.mem.find(u8, denied.output, case.message) != null);
         try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/started.txt", .{}));
+    }
+}
+
+test "sandbox tools retain an inaccessible deny when the switch is off for catalog launches" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var state: std.heap.ArenaAllocator = .init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/private");
+    try tmp.dir.createDirPath(io, "home");
+    const dir = try tmp.dir.openDir(io, "root/private", .{});
+    defer dir.close(io);
+    const mode = (try dir.stat(io)).permissions;
+    try dir.setPermissions(io, .fromMode(0));
+    defer dir.setPermissions(io, mode) catch |err| {
+        std.debug.panic("could not restore fixture permissions: {t}", .{err});
+    };
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const root = try std.fs.path.join(arena, &.{ base, "root" });
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const path = try std.fs.path.join(arena, &.{ root, "private/file" });
+    if (paths.real_path(arena, io, path)) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.AccessDenied => {},
+        // A privileged process can search the fixture directory despite its mode.
+        error.FileNotFound => return error.SkipZigTest,
+        else => |rest| return rest,
+    }
+    var stack = settings_layers.empty_stack();
+    stack.set(.session, .{ .members = &.{
+        .{ .key = "sandbox", .value = "\"off\"" },
+        .{ .key = "sandbox_net", .value = "\"off\"" },
+        .{ .key = "policy", .value = "{\"rules\":[{\"deny\":\"file.write private/file\"}]}" },
+    } });
+    const roots: PolicyGate.Roots = .{ .home = home, .project = root, .workspace = root };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
+    defer policy.deinit();
+    var clock: SystemClock = .init(io);
+    var tools: SessionTools = undefined;
+    try tools.start(gpa, io, clock.clock(), arena, .{
+        .settings_files = .{ .session = try arena.print("{s}/session.json", .{base}) },
+        .tree_trusted = true,
+        .root = root,
+        .home = home,
+        .temp = base,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = base,
+        .spill_run = 1,
+        .guard = .{ .kind = .passthrough, .available = false },
+        .bash = "",
+    });
+    defer tools.deinit(gpa, io);
+    try testing.expect(tools.start_profile() == null);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try @import("../sandbox/seatbelt.zig").write_profile(&out.writer, &tools.profiles[0].?);
+    const expected = try arena.print("(deny file-write* (subpath \"{s}\"))\n", .{path});
+    try testing.expect(std.mem.find(u8, out.written(), expected) != null);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/input", .data = "fixture" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "checks.json",
+        .data =
+        \\{"checks":[{"id":"fixture","include":["input"],"run":["/usr/bin/touch","checked"]}]}
+        ,
+    });
+    var set = try mcp.tools.Set.build(arena, agent_tools.of(&tools.harness), &.{});
+    var catalog: SessionCatalog = undefined;
+    try catalog.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .harness = &tools.harness,
+        .mcp_set = &set,
+        .gate = .{},
+        .root = root,
+        .grammar_root = try arena.print("{s}/grammars", .{home}),
+        .env = &.{try arena.print("HOME={s}", .{home})},
+        .path_env = "/usr/bin:/bin",
+        .guard = tools.guard,
+        .session = "fixture",
+        .checks = .{ .files = &.{try arena.print("{s}/checks.json", .{base})} },
+    });
+    defer catalog.deinit();
+    const command = &.{"/usr/bin/true"};
+    const compiler = catalog.store.compiler;
+    const stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"path\":\"input\"}";
+    const started = catalog.client.launch_server(command, root);
+    try testing.expect(started == .server);
+    const end = catalog.servers.wait_end(started.server.id, .{ .duration = .{
+        .raw = .fromSeconds(10),
+        .clock = .awake,
+    } }) orelse return error.TestUnexpectedResult;
+    catalog.servers.free(started.server.id);
+    try testing.expect(end.success());
+    try compiler.vtable.run(compiler.context, arena, command, root, null);
+    const checks = catalog.check_catalog.catalog();
+    const checked = try checks.wait(try checks.start("check", args, false, &stop), arena);
+    try testing.expect(!checked.failed);
+    try tmp.dir.access(io, "root/checked", .{});
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "session.json", .data = "{\"sandbox\":\"on\"}" });
+    const refused = catalog.client.launch_server(command, root);
+    try testing.expect(refused == .failure and refused.failure == .start);
+    try testing.expectEqual(.access_denied, refused.failure.start.reason);
+    try testing.expectEqual(0, refused.failure.start.code);
+    var diagnostic: @import("../syntax/installer.zig").ToolDiagnostics = .{};
+    try testing.expectError(error.NotRun, compiler.vtable.run(
+        compiler.context,
+        arena,
+        command,
+        root,
+        &diagnostic,
+    ));
+    try testing.expectEqualStrings("the compiler did not run: PathUnresolved", diagnostic.line);
+    const blocked = try checks.wait(try checks.start("check", args, false, &stop), arena);
+    try testing.expect(blocked.failed);
+    const failure = "the sandbox cannot start the checker";
+    try testing.expect(std.mem.find(u8, blocked.text, failure) != null);
+}
+
+test "sandbox denies the runner's SSH agent socket" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    const guard = guard_module.detect(testing.allocator, io, .seatbelt);
+    try testing.expect(guard.available);
+    const unix = @import("../loop/unix_socket.zig");
+    const close = @import("../loop/fd.zig").close;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.setPermissions(io, .fromMode(0o700));
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.createDirPath(io, "home");
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    // Use short names at bind and connect: the full workspace path may not fit sun_path.
+    const listener = try unix.listen(try arena.print(".zig-cache/tmp/{s}/agent key", .{
+        tmp.sub_path,
+    }));
+    defer close(listener);
+    try tmp.dir.symLink(io, "agent key", "alias", .{});
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("SSH_AUTH_SOCK", try std.fs.path.join(arena, &.{ base, "alias" }));
+    try env.put("TMPDIR", base);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("HOME", try std.fs.path.join(arena, &.{ base, "home" }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/connect.py", .data =
+        \\import errno, os, socket
+        \\folder, name = os.path.split(os.environ["SSH_AUTH_SOCK"])
+        \\os.chdir(folder)
+        \\with socket.socket(socket.AF_UNIX) as client:
+        \\    status = client.connect_ex(name)
+        \\    print(errno.errorcode[status] if status else "connected")
+    });
+    for ([_]bool{ true, false }) |on| {
+        const result = try run_policy_call(arena, base, "{}", .{
+            .direct = true,
+            .name = "bash",
+            .value = "{\"command\":\"/usr/bin/python3 connect.py\"}",
+            .sandbox_guard = if (on) guard else null,
+            .sandbox_net = "\"on\"",
+            .runner_env = &env,
+        });
+        const peer = try unix.accept(listener);
+        defer if (peer) |fd| close(fd);
+        try testing.expectEqual(!on, peer != null);
+        try testing.expect(!result.is_error);
+        var lines = std.mem.splitScalar(u8, result.output, '\n');
+        try testing.expectEqualStrings(if (on) "EPERM" else "connected", lines.first());
     }
 }
 
@@ -9900,7 +10029,6 @@ fn expect_model_request(
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = guard,
-        .profile = null,
         .session = "s_request",
         .plugins = if (host) |*active| active else null,
     });

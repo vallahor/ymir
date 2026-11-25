@@ -405,6 +405,62 @@ pub const SessionKeep = struct {
     }
 };
 
+const Profile = @import("../sandbox/profile.zig");
+const Guard = @import("../sandbox/guard.zig").Guard;
+const SandboxSwitch = @import("../harness/procs.zig").SandboxSwitch;
+
+pub const ChildSandbox = struct {
+    guard: *const Guard,
+    base: *const ?Profile,
+    own: []const []const u8,
+    setting: SandboxSwitch,
+
+    pub fn init(
+        guard: *const Guard,
+        base: *const ?Profile,
+        own: []const []const u8,
+        setting: SandboxSwitch,
+    ) ChildSandbox {
+        return .{ .guard = guard, .base = base, .own = own, .setting = setting };
+    }
+
+    fn at_start(child: ChildSandbox, storage: *Profile) ?stdio.Sandbox {
+        if (!child.setting.on()) return null;
+        const base = child.base.* orelse return null;
+        storage.* = claude_settings.sandbox_profile(base, child.own);
+        return .{ .guard = child.guard, .profile = storage };
+    }
+};
+
+test "claude child reads the sandbox switch at launch" {
+    const Setting = struct {
+        on: bool = false,
+
+        fn read(context: *anyopaque) bool {
+            const setting: *@This() = @ptrCast(@alignCast(context));
+            return setting.on;
+        }
+    };
+    var setting: Setting = .{};
+    const guard: Guard = .{ .kind = .seatbelt, .available = true };
+    var base: ?Profile = .{ .sockets_deny = &.{"/old"} };
+    const child = ChildSandbox.init(&guard, &base, &.{"/own"}, .{
+        .context = &setting,
+        .on_fn = Setting.read,
+    });
+    var storage: Profile = undefined;
+    try std.testing.expect(child.at_start(&storage) == null);
+    base = .{ .sockets_deny = &.{"/new"} };
+    setting.on = true;
+    const sandbox = child.at_start(&storage) orelse return error.TestUnexpectedResult;
+    const profile = sandbox.profile orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("/new", profile.sockets_deny[0]);
+    try std.testing.expectEqualStrings("/own", profile.own[0]);
+    try std.testing.expectEqual(Profile.NetMode.on, profile.net.mode);
+    setting.on = false;
+    try std.testing.expect(child.at_start(&storage) == null);
+}
+
 pub const Config = struct {
     /// Set when the caller may not start a process that can read the account login.
     start_refusal: ?[]const u8 = null,
@@ -417,7 +473,7 @@ pub const Config = struct {
     /// The settings file's path; empty: no `--settings`.
     settings_path: []const u8 = "",
     /// The sandbox of the child; null: no sandbox.
-    sandbox: ?stdio.Sandbox = null,
+    sandbox: ?ChildSandbox = null,
     /// How long a cancel waits for Claude to end its turn.
     interrupt_wait_ms: u32 = INTERRUPT_WAIT_MS,
     /// The values ymir knows to be secret: masked in each tool result with the key shapes,
@@ -437,6 +493,7 @@ const BlockType = enum { text, tool_use, tool_result };
 const ClaudeTool = enum { Bash, Read, Edit, MultiEdit, Write, Glob, Grep, LS, Task, Agent };
 
 pub const ClaudeAgent = struct {
+    launch_profile: Profile = .{},
     gpa: std.mem.Allocator,
     io: std.Io,
     clock: Clock,
@@ -1329,7 +1386,7 @@ pub const ClaudeAgent = struct {
             claude.io,
             claude.clock,
             &.{spawn},
-            claude.config.sandbox,
+            if (claude.config.sandbox) |child| child.at_start(&claude.launch_profile) else null,
         ) catch return START_FAILED_TEXT;
         const fd = claude.host.socket(0) orelse {
             claude.host.deinit();
