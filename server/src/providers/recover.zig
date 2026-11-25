@@ -128,7 +128,7 @@ fn retryable(status: u16, lower: []const u8) bool {
 
 /// An optional request feature that a model can refuse with a 400: its requests then go without
 /// it (`refused_feature`).
-pub const Feature = enum { strict_tools };
+pub const Feature = enum { prompt_cache_key, strict_tools };
 pub const Features = std.EnumSet(Feature);
 
 /// The words of a 400 that refuses strict tools: strict mode, its grammar or the union types of a
@@ -136,9 +136,13 @@ pub const Features = std.EnumSet(Feature);
 const STRICT_TEXTS = [_][]const u8{ "strict", "grammar", "union types" };
 
 /// The feature that a failure refuses, of those that the model did not refuse yet; null: none.
-/// Only a 400 refuses: strict tools when its text names strict mode, the grammar or union types.
+/// Only a 400 refuses: the cache key when its text names `prompt_cache_key`, else strict tools
+/// when it names strict mode, the grammar or union types.
 pub fn refused_feature(status: u16, text: []const u8, refused: Features) ?Feature {
     if (status != 400) return null;
+    if (!refused.contains(.prompt_cache_key)) {
+        if (std.mem.find(u8, text, "prompt_cache_key") != null) return .prompt_cache_key;
+    }
     if (!refused.contains(.strict_tools)) {
         for (STRICT_TEXTS) |needle| {
             if (std.ascii.findIgnoreCase(text, needle) != null) return .strict_tools;
@@ -346,6 +350,24 @@ test "recover: a 400 that names strict mode, its grammar or union types refuses 
     try testing.expect(refused_feature(400, "HTTP 400: prompt is too long", none) == null);
     try testing.expect(refused_feature(529, "HTTP 529: Overloaded: strict", none) == null);
     try testing.expect(refused_feature(400, unions, .initOne(.strict_tools)) == null);
+}
+
+test "recover: a 400 that names prompt_cache_key refuses the cache key, before strict tools" {
+    const none: Features = .empty;
+    const unknown = "HTTP 400: Unknown parameter: 'prompt_cache_key'.";
+    try testing.expectEqual(Feature.prompt_cache_key, refused_feature(400, unknown, none).?);
+    // Another 400 text, another status, another case, or a model that refused it already.
+    const other = "HTTP 400: Unsupported parameter: 'temperature'";
+    try testing.expect(refused_feature(400, other, none) == null);
+    try testing.expect(refused_feature(500, "HTTP 500: prompt_cache_key", none) == null);
+    const upper = "HTTP 400: Unknown parameter: 'PROMPT_CACHE_KEY'.";
+    try testing.expect(refused_feature(400, upper, none) == null);
+    try testing.expect(refused_feature(400, unknown, .initOne(.prompt_cache_key)) == null);
+    // A text that names both: the cache key first, then strict tools.
+    const both = "HTTP 400: prompt_cache_key is not supported with strict tools";
+    try testing.expectEqual(Feature.prompt_cache_key, refused_feature(400, both, none).?);
+    const key_refused: Features = .initOne(.prompt_cache_key);
+    try testing.expectEqual(Feature.strict_tools, refused_feature(400, both, key_refused).?);
 }
 
 test "recover: the unified window rejected is a usage limit with its reset in seconds" {

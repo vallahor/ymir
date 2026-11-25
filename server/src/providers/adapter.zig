@@ -52,7 +52,12 @@ pub fn build_body(
             if (descriptor.quirks.claude_code) .claude_code else .api,
             if (refused.contains(.strict_tools)) .refused else .offered,
         ),
-        .responses => try responses.build_body(w, scratch, request, descriptor),
+        .responses => {
+            // The body goes without the key; the session header stays (`headers`).
+            var target = descriptor.*;
+            if (refused.contains(.prompt_cache_key)) target.quirks.no_cache_key = true;
+            try responses.build_body(w, scratch, request, &target);
+        },
         .chat => try chat.build_body(w, scratch, request, descriptor),
         .custom => return error.CustomWire,
     }

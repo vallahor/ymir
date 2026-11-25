@@ -1611,6 +1611,55 @@ test "providers transport: another 400 is no refusal; a model's second refusal s
     try testing.expect(!contains(bodies[2], "\"strict\""));
 }
 
+/// OpenAI's 400 for a model that does not take `prompt_cache_key`.
+const CACHE_KEY_REFUSED: fake.Reply = .{ .status = .{
+    .code = 400,
+    .body = "{\"error\":{\"message\":\"Unknown parameter: 'prompt_cache_key'.\"," ++
+        "\"type\":\"invalid_request_error\",\"param\":\"prompt_cache_key\"," ++
+        "\"code\":\"unknown_parameter\"}}",
+} };
+
+test "providers transport: a cache key refusal goes again without it; the session header stays" {
+    const answer: fake.Reply = .{ .recorded = STREAMS[7].bytes };
+    const replies = [_]fake.Reply{ CACHE_KEY_REFUSED, answer, answer, answer };
+    var host: OneHost = undefined;
+    try host.start(&replies);
+    defer host.close();
+    const entry = &descriptor.test_chatgpt_direct;
+    const first = try host.call(entry, "gpt-5.1-codex");
+    try testing.expectEqual(@as(u32, 2), first.attempts);
+    try testing.expect(!first.failed);
+    // The next request of the model goes without the key at once: one request.
+    const next = try host.call(entry, "gpt-5.1-codex");
+    try testing.expectEqual(@as(u32, 1), next.attempts);
+    try testing.expect(!next.failed);
+    // Another model still sends it.
+    const other = try host.call(entry, "gpt-5.5");
+    try testing.expectEqual(@as(u32, 1), other.attempts);
+    try host.finish();
+    const bodies = host.server.bodies.items;
+    try testing.expectEqual(@as(usize, 4), bodies.len);
+    try testing.expect(contains(bodies[0], "\"prompt_cache_key\":\"session-1\""));
+    var request = request_of(entry, FIXTURES[1]);
+    request.model = "gpt-5.1-codex";
+    const without = try adapter.body_alloc_refused(
+        testing.allocator,
+        &request,
+        entry,
+        .initOne(.prompt_cache_key),
+    );
+    defer testing.allocator.free(without);
+    try testing.expect(!contains(without, "prompt_cache_key"));
+    try testing.expectEqualStrings(without, bodies[1]);
+    try testing.expectEqualStrings(without, bodies[2]);
+    try testing.expect(contains(bodies[3], "\"prompt_cache_key\":\"session-1\""));
+    // The session routing stays on every request.
+    try testing.expectEqual(@as(usize, 4), host.server.routes.items.len);
+    for (host.server.routes.items) |route| {
+        try testing.expectEqualStrings("session-1", route.session);
+    }
+}
+
 const REFUSED: fake.Reply = .{
     .status = .{ .code = 401, .body = "{\"error\":{\"message\":\"token expired\"}}" },
 };
