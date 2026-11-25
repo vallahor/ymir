@@ -543,15 +543,35 @@ pub fn load(
     full: []const u8,
     max: usize,
 ) LoadError![]u8 {
-    if (context.library_root == null)
+    return load_stamped(arena, context, full, max, null);
+}
+
+const Stamp = @import("defs_cache.zig").Stamp;
+
+fn load_stamped(
+    arena: std.mem.Allocator,
+    context: *const Context,
+    full: []const u8,
+    max: usize,
+    stamp: ?*?Stamp,
+) LoadError![]u8 {
+    if (stamp == null and context.library_root == null)
         return Io.Dir.cwd().readFileAlloc(context.io, full, arena, .limited(max + 1));
     const file = try open_read(arena, context, full);
     defer file.close(context.io);
+    const before = if (stamp != null) file.stat(context.io) catch null else null;
     var reader = file.reader(context.io, &.{});
-    return reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
-        error.ReadFailed => error.InputOutput,
-        else => |other| other,
+    const bytes = reader.interface.allocRemaining(arena, .limited(max + 1)) catch |err| switch (err) {
+        error.ReadFailed => return error.InputOutput,
+        else => |other| return other,
     };
+    if (before) |first| {
+        const after = file.stat(context.io) catch return bytes;
+        if (first.kind == .file and first.size == bytes.len and first.inode == after.inode and
+            first.size == after.size and first.mtime.nanoseconds == after.mtime.nanoseconds and
+            first.ctime.nanoseconds == after.ctime.nanoseconds) stamp.?.* = Stamp.from_stat(first);
+    }
+    return bytes;
 }
 
 fn admitted(arena: std.mem.Allocator, context: *const Context, path: []const u8) LoadError!void {
@@ -776,10 +796,11 @@ pub fn read(
         const at: u64 = @intCast(@max(0, args.int("byte") orelse 0));
         return read_piece(arena, context, full, shown_path, at, args.boolean("bytes"));
     }
-    const bytes = load(arena, context, full, if (raw)
-        RAW_BYTES_MAX
-    else
-        FILE_BYTES_MAX) catch |err| switch (err) {
+    var stamp: ?Stamp = null;
+    const ranged = args.int("offset") != null or args.int("limit") != null;
+    const with_nav = ranged and !structured and !raw;
+    const max = if (raw) RAW_BYTES_MAX else FILE_BYTES_MAX;
+    const bytes = load_stamped(arena, context, full, max, if (with_nav) &stamp else null) catch |err| switch (err) {
         error.StreamTooLong, error.FileTooBig => return if (raw)
             raw_too_big(arena, context, full, shown_path)
         else
@@ -868,9 +889,8 @@ pub fn read(
             .{ .path = shown_path, .first = first, .last = last, .total = total, .lines = lines },
         );
     }
-    const ranged = args.int("offset") != null or args.int("limit") != null;
-    const nav = if (ranged and !structured)
-        try range_nav(arena, context, full, bytes, offset)
+    const nav = if (with_nav)
+        try range_nav(arena, context, full, bytes, offset, stamp)
     else
         null;
     return .{ .text = out.written(), .details_json = details, .nav = nav orelse "" };
@@ -884,10 +904,12 @@ fn range_nav(
     full: []const u8,
     data: []const u8,
     line: u32,
+    stamp: ?Stamp,
 ) std.mem.Allocator.Error!?[]const u8 {
     const finder = context.finder orelse return null;
     if (finder.language(full) == null) return null;
-    const defs = (try read_defs.file_defs(arena, finder, full, data)) orelse return null;
+    const defs = try read_defs.file_defs_stamped(arena, finder, full, data, stamp) orelse
+        return null;
     return read_defs.nav_line(arena, defs, line);
 }
 
@@ -2015,6 +2037,7 @@ const Match = struct { index: u32, column: u32 };
 
 /// One searched file with matches.
 const GrepFile = struct {
+    stamp: ?Stamp,
     full: []const u8,
     shown: []const u8,
     data: []const u8,
@@ -2094,10 +2117,13 @@ const GrepRun = struct {
     ) error{OutOfMemory}!?read_defs.FileDefs {
         const use_tree = file.grammar and run.trees < TREE_FILES_MAX;
         if (file.grammar and use_tree) run.trees += 1;
-        return read_defs.file_defs(scratch, if (use_tree)
-            run.finder
-        else
-            run.guesses, file.full, file.data);
+        return read_defs.file_defs_stamped(
+            scratch,
+            if (use_tree) run.finder else run.guesses,
+            file.full,
+            file.data,
+            file.stamp,
+        );
     }
 
     /// The model rows of `file`'s matches, each with its role and enclosing definition.
@@ -2185,11 +2211,12 @@ const GrepRun = struct {
                         if (!defs_read) {
                             defs_read = true;
                             run.trees += 1;
-                            defs = try read_defs.file_defs(
+                            defs = try read_defs.file_defs_stamped(
                                 scratch,
                                 run.finder,
                                 file.full,
                                 file.data,
+                                file.stamp,
                             );
                         }
                         if (defs) |found|
@@ -2226,7 +2253,13 @@ const GrepRun = struct {
                     if (!defs_read) {
                         defs_read = true;
                         if (file.data.len <= read_defs.REFS_FILE_BYTES_MAX) {
-                            defs = try read_defs.file_defs(scratch, run.finder, file.full, file.data);
+                            defs = try read_defs.file_defs_stamped(
+                                scratch,
+                                run.finder,
+                                file.full,
+                                file.data,
+                                file.stamp,
+                            );
                         }
                     }
                     if (defs) |found| {
@@ -2931,7 +2964,8 @@ pub fn grep(
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         if (!try search_admits(scratch, context, file_full)) continue;
-        const loaded = load(scratch, context, file_full, GREP_FILE_BYTES_MAX);
+        var stamp: ?Stamp = null;
+        const loaded = load_stamped(scratch, context, file_full, GREP_FILE_BYTES_MAX, &stamp);
         const records = if (route == .rg) route.rg.get(file).?.items else null;
         const data = loaded catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -2991,6 +3025,7 @@ pub fn grep(
                 try run.unparsed.append(arena, shown_path);
         }
         const searched: GrepFile = .{
+            .stamp = stamp,
             .full = file_full,
             .shown = shown_path,
             .data = bytes,

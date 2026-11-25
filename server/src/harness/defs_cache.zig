@@ -251,32 +251,15 @@ test "definitions cache: a warm ranged read and grep keep the uncached output; e
     });
     try t.expect(std.mem.find(u8, expected.text, "[in one ") != null);
     ctx.finder = trees.finder();
-    const admitted = try tmp.dir.openFile(t.io, "a.zig", .{});
-    defer admitted.close(t.io);
-    const identity = Stamp.from_stat(try admitted.stat(t.io));
-    var reader = admitted.reader(t.io, &.{});
-    const data = try reader.interface.allocRemaining(arena, .limited(4096));
-    const path_full = try tmp.dir.realPathFileAlloc(t.io, "a.zig", arena);
-    const read_defs = @import("read_defs.zig");
-    _ = try read_defs.file_defs_stamped(arena, trees.finder(), path_full, data, identity);
+    _ = try files.read(arena, &ctx, range, false);
     var second: Trees = .{ .io = t.io };
     defer second.deinit();
-    const cached = try read_defs.file_defs_stamped(
-        arena,
-        second.finder(),
-        path_full,
-        data,
-        identity,
-    ) orelse return error.MissingDefinitions;
-    const hint = try read_defs.nav_line(arena, cached, 2) orelse return error.MissingNav;
-    try t.expectEqualStrings(plain.nav, hint);
-    try t.expectEqual(0, second.idle_count);
     ctx.finder = second.finder();
     const hit = try files.read(arena, &ctx, range, false);
     try t.expectEqualStrings(plain.text, hit.text);
     try t.expectEqualStrings(plain.nav, hit.nav);
-    // No stamp: file_defs uses the ordinary parser without reopening the path.
-    try t.expectEqual(1, second.idle_count);
+    // A production read seeded the definitions: a second finder needs no parser.
+    try t.expectEqual(0, second.idle_count);
     const expanded = try files.grep(arena, &ctx, grep, false, .{
         .stop = .{ .io = t.io },
     });
@@ -291,23 +274,13 @@ test "definitions cache: a warm ranged read and grep keep the uncached output; e
         try file.setTimestamps(t.io, .{ .modify_timestamp = .{ .new = stamp } });
         file.close(t.io);
         if (i == 1) try tmp.dir.rename(path, tmp.dir, "a.zig", t.io);
-        const admitted_again = try tmp.dir.openFile(t.io, "a.zig", .{});
-        defer admitted_again.close(t.io);
-        const next_stamp = Stamp.from_stat(try admitted_again.stat(t.io));
-        var next_reader = admitted_again.reader(t.io, &.{});
-        const bytes = try next_reader.interface.allocRemaining(arena, .limited(4096));
-        const reloaded = try read_defs.file_defs_stamped(
-            arena,
-            second.finder(),
-            path_full,
-            bytes,
-            next_stamp,
-        ) orelse return error.MissingDefinitions;
-        const nav = try read_defs.nav_line(arena, reloaded, 2) orelse return error.MissingNav;
-        try t.expectEqualStrings(try arena.print("[in {s} 1-3]", .{name}), nav);
         const changed = try files.read(arena, &ctx, range, false);
         try t.expectEqualStrings(try arena.print("[in {s} 1-3]", .{name}), changed.nav);
-        try t.expectEqual(1, second.idle_count);
+        const changed_grep = try files.grep(arena, &ctx, grep, false, .{
+            .stop = .{ .io = t.io },
+        });
+        const owner = try arena.print("[in {s} ", .{name});
+        try t.expect(std.mem.find(u8, changed_grep.text, owner) != null);
     }
 }
 test "definitions cache: a hit restores every definition field" {
