@@ -17,7 +17,11 @@ const Event = types.Event;
 /// The most bytes of the state a stream call returns.
 pub const STATE_BYTES_MAX: u32 = 64 * 1024;
 /// The most frames given to one stream call.
-pub const FRAMES_PER_CALL_MAX: u32 = 256;
+pub const FRAMES_PER_CALL_MAX: u32 = 32;
+/// The most frame bytes of one stream call; a larger frame goes alone.
+pub const BATCH_BYTES_MAX: u32 = 64 * 1024;
+/// The most transport bytes of one stream.
+pub const STREAM_BYTES_MAX: u32 = 16 * 1024 * 1024;
 /// The most events of one stream call.
 pub const EVENTS_PER_CALL_MAX: u32 = 4096;
 /// The most headers of a request.
@@ -54,7 +58,7 @@ pub const Diagnostics = struct {
 pub fn describe(err: StreamError, diagnostics: Diagnostics) []const u8 {
     return switch (err) {
         error.FrameTooLarge => "a frame is over 8 MiB",
-        error.StreamTooLarge => "the stream is over 256 MiB",
+        error.StreamTooLarge => "custom provider transport exceeds total byte limit",
         error.TerminalMissing => "the stream ended without a terminal event",
         error.CallbackFailed, error.EventInvalid => diagnostics.message,
         error.NoJson => "the stream callback returned no JSON",
@@ -229,6 +233,8 @@ pub const Stream = struct {
     /// The state the last call returned, as JSON text.
     state: std.ArrayList(u8) = .empty,
     stopped: bool = false,
+    /// The transport bytes so far, at most `STREAM_BYTES_MAX`.
+    bytes: u32 = 0,
 
     pub fn init(
         gpa: Allocator,
@@ -267,6 +273,8 @@ pub const Stream = struct {
         events: *std.ArrayList(Event),
         diagnostics: ?*Diagnostics,
     ) (StreamError || Allocator.Error)!void {
+        if (bytes.len > STREAM_BYTES_MAX - stream.bytes) return error.StreamTooLarge;
+        stream.bytes += @intCast(bytes.len);
         try stream.framer.push(stream.gpa, bytes);
         return stream.drain(arena, false, events, diagnostics);
     }
@@ -294,28 +302,27 @@ pub const Stream = struct {
         assert(stream.state.items.len > 0);
         assert(stream.state.items.len <= STATE_BYTES_MAX);
         var input: std.Io.Writer.Allocating = .init(arena);
-        const w = &input.writer;
         var frames: u32 = 0;
-        w.print(
-            "{{\"version\":1,\"state\":{s},\"frames\":[",
-            .{stream.state.items},
-        ) catch return error.OutOfMemory;
+        // The frame bytes of the call, before quoting.
+        var batch_bytes: usize = 0;
+        try open_input(&input.writer, stream.state.items);
         // Each frame uses buffered input, or consumes the one pending frame at end of input.
         while (try stream.framer.next(stream.gpa)) |frame| {
-            if (frames == FRAMES_PER_CALL_MAX) {
+            if (frames == FRAMES_PER_CALL_MAX or
+                (frames > 0 and batch_bytes + frame.len > BATCH_BYTES_MAX))
+            {
                 // Give the frames so far, then go on with the rest.
-                w.print("],\"final\":false}}", .{}) catch return error.OutOfMemory;
+                input.writer.print("],\"final\":false}}", .{}) catch return error.OutOfMemory;
                 try stream.call(arena, input.written(), events, diagnostics);
                 input = .init(arena);
                 frames = 0;
-                input.writer.print(
-                    "{{\"version\":1,\"state\":{s},\"frames\":[",
-                    .{stream.state.items},
-                ) catch return error.OutOfMemory;
+                batch_bytes = 0;
+                try open_input(&input.writer, stream.state.items);
             }
             if (frames > 0) input.writer.writeByte(',') catch return error.OutOfMemory;
             codec.write_string(&input.writer, frame) catch return error.OutOfMemory;
             frames += 1;
+            batch_bytes += frame.len;
         }
         assert(frames <= FRAMES_PER_CALL_MAX);
         if (frames == 0 and !final) return;
@@ -324,6 +331,13 @@ pub const Stream = struct {
         else
             "false"}) catch return error.OutOfMemory;
         return stream.call(arena, input.written(), events, diagnostics);
+    }
+
+    fn open_input(w: *std.Io.Writer, state: []const u8) Allocator.Error!void {
+        w.print(
+            "{{\"version\":1,\"state\":{s},\"frames\":[",
+            .{state},
+        ) catch return error.OutOfMemory;
     }
 
     /// One stream call: the new state and the events.

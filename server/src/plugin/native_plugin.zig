@@ -22,6 +22,11 @@ library: ?Library,
 api: *const Api,
 context: ?*anyopaque,
 config: []u8,
+ownership: Ownership = .owned,
+
+/// Who ends the instance: an owned plugin destroys it and closes its library; a borrowed copy
+/// of an instance another plugin owns frees only its configuration.
+pub const Ownership = enum { owned, borrowed };
 
 pub const Api = c.ymir_plugin_api;
 pub const String = c.ymir_plugin_string;
@@ -235,10 +240,33 @@ pub fn start(
 }
 
 pub fn deinit(plugin: *NativePlugin) void {
-    plugin.api.destroy.?(plugin.context);
+    switch (plugin.ownership) {
+        .owned => {
+            plugin.api.destroy.?(plugin.context);
+            if (plugin.library) |*library| library.close();
+        },
+        .borrowed => {},
+    }
     plugin.gpa.free(plugin.config);
-    if (plugin.library) |*library| library.close();
     plugin.* = undefined;
+}
+
+/// A copy of the owned instance `plugin` that calls it with `config`. The copy must end
+/// before `plugin` ends.
+pub fn borrow(
+    plugin: *const NativePlugin,
+    gpa: Allocator,
+    config: []const u8,
+) Allocator.Error!NativePlugin {
+    assert(plugin.ownership == .owned);
+    return .{
+        .gpa = gpa,
+        .library = null,
+        .api = plugin.api,
+        .context = plugin.context,
+        .config = try gpa.dupe(u8, config),
+        .ownership = .borrowed,
+    };
 }
 
 /// True when the library's entry returns NULL for `major`: a plugin must refuse an ABI it

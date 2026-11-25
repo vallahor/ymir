@@ -25,6 +25,7 @@ const Registry = @import("registry.zig");
 const descriptor_module = @import("descriptor.zig");
 const Plugin = @import("invoke.zig");
 const LuaPlugin = @import("lua_plugin.zig");
+const NativePlugin = @import("native_plugin.zig");
 const service_module = @import("service.zig");
 const Outcome = Plugin.Outcome;
 const provider_hook = @import("provider_hook.zig");
@@ -45,6 +46,9 @@ active: []Package = &.{},
 revoked: std.StaticBitSet(PLUGINS_MAX) = .empty,
 /// Calls, controls and reloads take turns: a plugin's evaluator runs one call at a time.
 mutex: Io.Mutex = .init,
+/// The native instances of the reloads so far, in load order; they end with the host.
+pins: [NATIVE_PINS_MAX]Pin = undefined,
+pin_count: u32 = 0,
 
 pub const PLUGINS_FOLDER = "plugins";
 const NATIVE_FOLDER = "native";
@@ -55,6 +59,22 @@ const Location = enum { flat, native };
 pub const FILE_BYTES_MAX: u32 = 256 << 20;
 /// A fingerprint: the SHA-256 of the package content, in lower-case hex.
 pub const Fingerprint = [64]u8;
+/// The most native instances a host makes: a library may have run code when it loaded, so
+/// it is never unloaded, and a reload of the same content uses its instance again.
+const NATIVE_PINS_MAX: u32 = 16;
+
+/// The native instance of one package id and fingerprint, or the memory that its library
+/// loaded and then failed.
+const Pin = struct {
+    id: [manifest_module.ID_BYTES_MAX]u8,
+    id_len: u8,
+    fingerprint: Fingerprint,
+    state: union(enum) { ready: NativePlugin, failed },
+
+    fn id_text(pin: *const Pin) []const u8 {
+        return pin.id[0..pin.id_len];
+    }
+};
 
 pub const Options = struct {
     /// `<state>/plugins`: the installed packages.
@@ -80,6 +100,8 @@ pub const Found = struct {
     active: bool = false,
     config: []const u8 = "{}",
     location: Location = .flat,
+    /// The fingerprint of the content; null when it was not read.
+    fingerprint: ?Fingerprint = null,
     /// Why the package cannot load ("" for none).
     @"error": []const u8 = "",
 
@@ -126,6 +148,8 @@ pub const ChangeError = error{
 pub const ReloadError = error{
     PluginFolderOpen,
     RegisterRefused,
+    NativeFailedBefore,
+    NativePinsMax,
 } || Package.LoadError || Registry.PublishError;
 pub const Error = InstallError || ChangeError || ReloadError;
 
@@ -173,6 +197,12 @@ pub fn describe(arena: Allocator, err: Error, diagnostics: Diagnostics) Allocato
         error.ConsentCommit => "the plugin consent cannot be committed",
         error.PluginFolderOpen => arena.print("plugin {s}: the folder does not open", .{d.subject}),
         error.RegisterRefused => arena.print("plugin {s}: {s}", .{ d.subject, d.cause }),
+        error.NativeFailedBefore => arena.print("plugin {s}: native plugin previously failed " ++
+            "validation or create; fix content and retrust", .{d.subject}),
+        error.NativePinsMax => arena.print(
+            "plugin {s}: native generation limit reached; restart required",
+            .{d.subject},
+        ),
         error.PluginsMax,
         error.DescriptorsMax,
         error.PluginTwice,
@@ -218,6 +248,10 @@ pub fn init(gpa: Allocator, io: Io, options: Options) Allocator.Error!Host {
 
 pub fn deinit(host: *Host) void {
     unload(host.gpa, host.active);
+    for (host.pins[0..host.pin_count]) |*pin| switch (pin.state) {
+        .ready => |*native| native.deinit(),
+        .failed => {},
+    };
     host.registry.deinit();
     host.gpa.free(host.root);
     host.gpa.free(host.store_path);
@@ -434,6 +468,13 @@ fn policy_change(
 /// Every installed package with its consent, in id order. Runs no plugin code and makes no
 /// consent store.
 pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
+    return host.scan(arena, .inspect);
+}
+
+/// What a scan is for: inspect reads every package; a reload reads only enabled ones.
+const Purpose = enum { inspect, reload };
+
+fn scan(host: *Host, arena: Allocator, purpose: Purpose) Allocator.Error![]Found {
     const io = host.io;
     var plugins = Io.Dir.cwd().openDir(
         io,
@@ -465,6 +506,21 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
     } else |_| {}
     defer if (db) |*open| open.close();
     for (ids.items, found) |id, *slot| {
+        var policy: ?consent.Policy = null;
+        switch (purpose) {
+            .inspect => {},
+            .reload => {
+                // A reload skips a disabled package before it reads or hashes its content.
+                slot.* = .{ .id = id };
+                if (store_error.len > 0) continue;
+                const open = db orelse continue;
+                policy = consent.read(arena, open, host.root, id) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
+                if (!policy.?.enabled) continue;
+            },
+        }
         slot.* = try host.find_at(arena, plugins, native, id);
         slot.active = host.active_index(id) != null;
         if (slot.@"error".len > 0) continue;
@@ -473,7 +529,7 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
             continue;
         }
         const open = db orelse continue;
-        const policy = consent.read(arena, open, host.root, id) catch {
+        const read = policy orelse consent.read(arena, open, host.root, id) catch {
             slot.@"error" = "the plugin consent store cannot be read";
             continue;
         };
@@ -481,9 +537,10 @@ pub fn discover(host: *Host, arena: Allocator) Allocator.Error![]Found {
             slot.@"error" = "the package content cannot be read";
             continue;
         };
-        slot.trusted = std.mem.eql(u8, policy.trusted, &print);
-        slot.enabled = policy.enabled;
-        slot.config = policy.config;
+        slot.fingerprint = print;
+        slot.trusted = std.mem.eql(u8, read.trusted, &print);
+        slot.enabled = read.enabled;
+        slot.config = read.config;
     }
     return found;
 }
@@ -623,7 +680,7 @@ pub fn reload(
 ) (ReloadError || Allocator.Error)!void {
     host.mutex.lockUncancelable(host.io);
     defer host.mutex.unlock(host.io);
-    const found = try host.discover(scratch);
+    const found = try host.scan(scratch, .reload);
     var count: usize = 0;
     for (found) |item| {
         if (item.selected()) count += 1;
@@ -646,16 +703,27 @@ pub fn reload(
         );
         defer dir.close(host.io);
         const package_diagnostics = if (diagnostics) |out| &out.package else null;
-        next[loaded].load(
-            host.gpa,
-            scratch,
-            host.io,
-            dir,
-            path,
-            item.config,
-            host.harness,
-            package_diagnostics,
-        ) catch |err| {
+        const result: (ReloadError || Allocator.Error)!void = switch (item.runtime.?) {
+            .lua => next[loaded].load(
+                host.gpa,
+                scratch,
+                host.io,
+                dir,
+                path,
+                item.config,
+                host.harness,
+                package_diagnostics,
+            ),
+            .native => host.load_native(
+                &next[loaded],
+                scratch,
+                dir,
+                path,
+                item,
+                package_diagnostics,
+            ),
+        };
+        result catch |err| {
             if (diagnostics) |out| out.subject = item.id;
             return err;
         };
@@ -680,6 +748,88 @@ pub fn reload(
     unload(host.gpa, host.active);
     host.active = next;
     host.revoked = .empty;
+}
+
+/// Loads the native package `item` in `dir` into `package`. The instance of one id and
+/// fingerprint is made once and serves every later reload; a library that loaded and then
+/// failed does not load again. On a refusal `diagnostics` gets the detail.
+fn load_native(
+    host: *Host,
+    package: *Package,
+    scratch: Allocator,
+    dir: Io.Dir,
+    root: []const u8,
+    item: Found,
+    diagnostics: ?*Package.Diagnostics,
+) (ReloadError || Allocator.Error)!void {
+    if (builtin.os.tag == .windows) return error.WindowsUnsupported;
+    // A selected package was hashed for its trust.
+    const fingerprint = item.fingerprint.?;
+    package.arena = .init(host.gpa);
+    errdefer package.arena.deinit();
+    const arena = package.arena.allocator();
+    const manifest = switch (try Package.read_manifest(arena, scratch, host.io, dir, root)) {
+        .manifest => |read| read.manifest,
+        .refused => |why| {
+            if (diagnostics) |out| out.* = .{ .manifest = why };
+            return error.ManifestRefused;
+        },
+    };
+    const index = host.pin_index(item.id, fingerprint) orelse
+        try host.make_pin(scratch, root, manifest.entry, item, fingerprint, diagnostics);
+    const native = switch (host.pins[index].state) {
+        .ready => |*ready| ready,
+        .failed => return error.NativeFailedBefore,
+    };
+    package.runtime = .{ .native = try native.borrow(host.gpa, item.config) };
+    package.manifest = manifest;
+}
+
+fn pin_index(host: *const Host, id: []const u8, fingerprint: Fingerprint) ?u32 {
+    for (host.pins[0..host.pin_count], 0..) |*pin, index| {
+        if (!std.mem.eql(u8, pin.id_text(), id)) continue;
+        if (std.mem.eql(u8, &pin.fingerprint, &fingerprint)) return @intCast(index);
+    }
+    return null;
+}
+
+/// Loads the library of `item` and keeps its instance, or its failure once it loaded.
+fn make_pin(
+    host: *Host,
+    scratch: Allocator,
+    root: []const u8,
+    entry: []const u8,
+    item: Found,
+    fingerprint: Fingerprint,
+    diagnostics: ?*Package.Diagnostics,
+) (ReloadError || Allocator.Error)!u32 {
+    if (host.pin_count == NATIVE_PINS_MAX) return error.NativePinsMax;
+    assert(host.pin_count < NATIVE_PINS_MAX);
+    assert(item.id.len <= manifest_module.ID_BYTES_MAX);
+    const slot = &host.pins[host.pin_count];
+    slot.id_len = @intCast(item.id.len);
+    @memcpy(slot.id[0..item.id.len], item.id);
+    slot.fingerprint = fingerprint;
+    const path = try std.fs.path.join(scratch, &.{ root, entry });
+    var refused: NativePlugin.Diagnostics = .{};
+    var native: NativePlugin = undefined;
+    native.load(host.gpa, scratch, path, item.config, &refused) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.LibraryOpen => {
+            // The library did not load, so none of its code ran: a later reload tries again.
+            if (diagnostics) |out| out.* = .{ .native = refused };
+            return error.LibraryOpen;
+        },
+        else => |failure| {
+            slot.state = .failed;
+            host.pin_count += 1;
+            if (diagnostics) |out| out.* = .{ .native = refused };
+            return failure;
+        },
+    };
+    slot.state = .{ .ready = native };
+    host.pin_count += 1;
+    return host.pin_count - 1;
 }
 
 /// The installed plugins and the published set as JSON:
@@ -1345,16 +1495,26 @@ const NATIVE_MANIFEST = "{\"id\":\"hello-c\",\"version\":\"1\",\"contract\":1,\"
     "\"runtime\":\"native\",\"entry\":\"plugin.so\",\"roles\":\"server\"}";
 
 fn write_native_fixture(fixture: *Fixture, folder: []const u8) !void {
+    try write_native_package(fixture, folder, NATIVE_MANIFEST, @import("test_options").hello_c);
+}
+
+/// A native package in `folder`: `manifest` and a copy of the library at `library`.
+fn write_native_package(
+    fixture: *Fixture,
+    folder: []const u8,
+    manifest: []const u8,
+    library: []const u8,
+) !void {
     const io = testing.io;
     const dir = fixture.tmp.dir;
     const arena = fixture.arena();
     try dir.createDirPath(io, folder);
     try dir.writeFile(io, .{
         .sub_path = try arena.print("{s}/plugin.json", .{folder}),
-        .data = NATIVE_MANIFEST,
+        .data = manifest,
     });
     try Io.Dir.cwd().copyFile(
-        @import("test_options").hello_c,
+        library,
         dir,
         try arena.print("{s}/plugin.so", .{folder}),
         io,
@@ -1710,6 +1870,105 @@ test "plugin host: a disabled plugin's tool runs no more" {
     try host.set(fixture.arena(), "demo", .disable, null);
     const outcome = try host.call_tool(fixture.arena(), "plugin__demo__greet", "{}", .{});
     try testing.expectEqualStrings("plugin tool is not active", outcome.text);
+}
+
+test "plugin host: a reload reads no content of a disabled package" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    try fixture.activate(&host);
+    try host.set(fixture.arena(), "demo", .disable, null);
+    const inspected = try host.scan(fixture.arena(), .inspect);
+    try testing.expectEqual(1, inspected.len);
+    try testing.expectEqual(manifest_module.Runtime.lua, inspected[0].runtime.?);
+    // The runtime comes only from the manifest: none means the reload did not read it.
+    const reloaded = try host.scan(fixture.arena(), .reload);
+    try testing.expectEqual(1, reloaded.len);
+    try testing.expectEqual(@as(?manifest_module.Runtime, null), reloaded[0].runtime);
+    try testing.expectEqualStrings("", reloaded[0].@"error");
+    try host.reload(fixture.arena(), null);
+    try testing.expectEqual(0, host.tool_entries().len);
+}
+
+test "plugin host: a reload of an unchanged native package loads its library once" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    try write_native_fixture(&fixture, "state/plugins/hello-c");
+    try host.set(arena, "hello-c", .trust, null);
+    try host.set(arena, "hello-c", .enable, null);
+    for (0..3) |_| try host.reload(arena, null);
+    // Each library load makes one instance: the later reloads use the first one.
+    try testing.expectEqual(1, host.pin_count);
+    const outcome = try host.call_tool(arena, "plugin__hello-c__greet", "{\"name\":\"Ada\"}", .{});
+    try testing.expectEqualStrings("{\"text\":\"hello, Ada\"}", outcome.text);
+}
+
+test "plugin host: a native library that failed after its load does not load again" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    // A library with no plugin entry: it loads, then fails the handshake.
+    const library = @import("test_options").fake_fff;
+    try write_native_package(&fixture, "state/plugins/hello-c", NATIVE_MANIFEST, library);
+    try host.set(arena, "hello-c", .trust, null);
+    try host.set(arena, "hello-c", .enable, null);
+    var refused: Diagnostics = .{};
+    const missing = "exports no ymir_plugin_entry";
+    try expect_refused(arena, host.reload(arena, &refused), &refused, missing);
+    refused = .{};
+    try expect_refused(
+        arena,
+        host.reload(arena, &refused),
+        &refused,
+        "plugin hello-c: native plugin previously failed validation or create; " ++
+            "fix content and retrust",
+    );
+    try testing.expectEqual(1, host.pin_count);
+}
+
+test "plugin host: native instances limit: a seventeenth content needs a restart" {
+    try skip_on_windows();
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var host = try fixture.host("/p");
+    defer host.deinit();
+    const arena = fixture.arena();
+    const library = @import("test_options").hello_c;
+    for (0..NATIVE_PINS_MAX + 1) |version| {
+        // The version is in the manifest, so each pass has another fingerprint.
+        const manifest = try arena.print("{{\"id\":\"hello-c\",\"version\":\"{d}\"," ++
+            "\"contract\":1,\"experimental\":true,\"runtime\":\"native\"," ++
+            "\"entry\":\"plugin.so\",\"roles\":\"server\"}}", .{version});
+        try write_native_package(&fixture, "state/plugins/hello-c", manifest, library);
+        try host.set(arena, "hello-c", .trust, null);
+        try host.set(arena, "hello-c", .enable, null);
+        if (version < NATIVE_PINS_MAX) {
+            try host.reload(arena, null);
+            continue;
+        }
+        var refused: Diagnostics = .{};
+        try expect_refused(
+            arena,
+            host.reload(arena, &refused),
+            &refused,
+            "plugin hello-c: native generation limit reached; restart required",
+        );
+    }
+    try testing.expectEqual(NATIVE_PINS_MAX, host.pin_count);
+    try testing.expectEqual(1, host.tool_entries().len);
 }
 
 const NativeTest = struct {
