@@ -826,23 +826,41 @@ test "workers tools: plan, close and review keep the acceptance gate" {
     defer rig.deinit();
     const created = try rig.go("return tools.plan{title=\"Ship\", steps={{title=\"build\", " ++
         "accept={\"tests pass\"}}, {title=\"docs\", needs={1}}}}");
-    try testing.expect(std.mem.find(u8, created.text, "P1 \"Ship\" (open, 0/2 done)") != null);
+    try testing.expect(std.mem.find(u8, created.text, "P1 \"Ship\" (open, 0/2 done)\n" ++
+        "  [>] 1 build · 0/1 criteria passed\n  [ ] 2 docs · needs 1") != null);
     const unchecked = try rig.go("return close({step=1}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, unchecked.text, "unchecked") != null);
+    try testing.expect(std.mem.find(u8, unchecked.text, "plan: criterion 1 is unchecked.") != null);
     const early = try rig.go("return tools.plan({step=2, state=\"active\"}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, early.text, "needs_first") != null);
-    const review = try rig.go("return review{verdict=\"approve\", text=\"good\", step=1}");
-    try testing.expect(std.mem.find(u8, review.text, "approve") != null);
+    try testing.expect(
+        std.mem.find(u8, early.text, "plan: step 2 needs step [1] to end first") != null,
+    );
+    const no_step = try rig.go("return tools.plan({step=9, brief=\"x\"}, {expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, no_step.text, "plan: P1 has steps 1-2") != null);
+    // The session's own review is no reviewer's verdict: it says so.
+    const review = try rig.go("return review{verdict=\"approve\", text=\"good\", step=1}.text");
+    try testing.expectEqualStrings("P1.1 review saved as main (own review): no reviewer run " ++
+        "(of=) recorded it.", review.text);
     const bad_verdict = try rig.go(
         "return review({verdict=\"maybe\", text=\"x\", step=1}, {expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(u8, bad_verdict.text, "approve or changes") != null);
-    const closed = try rig.go("return close{step=1, checks={{n=1, pass=true}}}");
-    try testing.expect(std.mem.find(u8, closed.text, "closed") != null);
+    const closed = try rig.go("return close{step=1, checks={{n=1, pass=true}}}.text");
+    try testing.expectEqualStrings(
+        "P1 step 1 \"build\": done; next: step 2 \"docs\" is active",
+        closed.text,
+    );
     const shown = try rig.go("return tools.plan{}");
-    try testing.expect(std.mem.find(u8, shown.text, "2 docs [active]") != null);
+    try testing.expect(std.mem.find(u8, shown.text, "P1 \"Ship\" (open, 1/2 done)\n" ++
+        "  [x] 1 build · 1/1 criteria passed\n  [>] 2 docs · needs 1") != null);
     const last = try rig.go("return tools.plan{step=2, state=\"done\"}");
-    try testing.expect(std.mem.find(u8, last.text, "the plan ended") != null);
+    try testing.expect(std.mem.find(u8, last.text, "P1 step 2 \"docs\": done; every step " ++
+        "ended: P1 \"Ship\" done (2/2 steps) and removed from the planner") != null);
+    // The plan left the planner: the caller has no open plan now.
+    const after = try rig.go("return review({verdict=\"changes\", text=\"x\", step=1}, " ++
+        "{expect=\"fail\"})");
+    try testing.expect(std.mem.find(u8, after.text, "plan: entry needs plan=N: you have no " ++
+        "open plan. me() shows your plan and step; plan{action=\"list\"} lists this " ++
+        "project's plans.") != null);
 }
 
 test "workers tools: msg to an ended child resumes it; to a running one it is mail" {

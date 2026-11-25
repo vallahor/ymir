@@ -800,9 +800,9 @@ const ForwardArgs = union(enum) {
         notes: ?std.json.Value,
         skills: ?std.json.Value,
     },
-    plan_show: struct {},
+    plan_show: struct { plan: i64 },
     close: struct { step: u32, checks: []const CheckOut },
-    review: struct { verdict: Verdict, text: []const u8, step: u32 },
+    review: struct { verdict: Verdict, text: []const u8, step: u32, plan: i64 },
 
     fn name(args: ForwardArgs) Coordinator.Name {
         return switch (args) {
@@ -833,7 +833,7 @@ const ForwardDetails = union(enum) {
     started: struct { run: []const u8, text: []const u8 },
     plan: struct { plan: i64, starts: []const Coordinator.PlanStart, text: []const u8 },
     text: struct { text: []const u8 },
-    closed: struct { plan: i64, ended: bool, text: []const u8 },
+    closed: Closed,
     reviewed: struct { verdict: Verdict, text: []const u8 },
 };
 
@@ -1526,7 +1526,7 @@ fn plan(
     const result = if (id == 0)
         catalog_module.Result{ .text = "This project has no open plan." }
     else
-        try coordination.forward(arena, .{ .plan_show = .{} });
+        try coordination.forward(arena, .{ .plan_show = .{ .plan = args.plan } });
     if (result.failed) return result;
     return with_text(arena, result, .{ .text = .{ .text = result.text } });
 }
@@ -1633,29 +1633,63 @@ fn step_done(
 ) Allocator.Error!catalog_module.Result {
     const result = try coordination.close(arena, args_json);
     if (result.failed) return result;
-    const args = parse_args(StepDoneArgs, arena, args_json) catch |err|
-        return bad_args(arena, .step_done, err);
-    const id = coordination.coordinator.caller.plan;
-    const found = planner.load(coordination.planner_db, arena, id) catch |err|
-        return failed(arena, "plan", err);
-    const ended = if (found) |current| current.state != .open else true;
-    var next_step: ?u32 = null;
-    var next_owner: ?[]const u8 = null;
-    if (found) |current| for (current.steps) |step| {
-        if (step.state == .active) {
-            next_step = step.n;
-            if (step.who.len > 0) next_owner = step.who;
-            break;
-        }
-    };
-    return .{ .text = try arena.print("P{d} step {d}: done{s}", .{
-        id, args.step, if (ended) "; the plan ended" else "",
-    }), .details_json = try std.json.Stringify.valueAlloc(arena, .{
-        .ended = ended,
-        .plan = id,
-        .next_step = next_step,
-        .next_owner = next_owner,
+    // close's own details: this call wrote them.
+    const closed = std.json.parseFromSliceLeaky(Closed, arena, result.details_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+    return .{ .text = result.text, .details_json = try std.json.Stringify.valueAlloc(arena, .{
+        .ended = closed.ended,
+        .plan = closed.plan,
+        .next_step = if (closed.next_step == 0) null else closed.next_step,
+        .next_owner = if (closed.next_owner.len == 0) null else closed.next_owner,
     }, .{ .emit_null_optional_fields = false }) };
+}
+
+/// close{}'s details: where the plan goes after the step change. ended: it left the
+/// planner; else its next step (the first active one, or the first todo whose needs ended;
+/// 0: none) and who has it.
+const Closed = struct {
+    plan: i64,
+    ended: bool,
+    next_step: u32,
+    next_owner: []const u8,
+    text: []const u8,
+};
+
+/// Where plan `id` goes after a step change; `text`: the planner's line.
+fn closed_of(
+    coordination: *Coordination,
+    arena: Allocator,
+    id: i64,
+    text: []const u8,
+) planner.Error!Closed {
+    var closed: Closed = .{
+        .plan = id,
+        .ended = true,
+        .next_step = 0,
+        .next_owner = "",
+        .text = text,
+    };
+    const found = (try planner.load(coordination.planner_db, arena, id)) orelse return closed;
+    closed.ended = false;
+    for (found.steps) |step| if (step.state == .active) {
+        closed.next_step = step.n;
+        closed.next_owner = step.who;
+        return closed;
+    };
+    for (found.steps) |step| if (step.state == .todo) {
+        const waiting = for (step.needs) |b| {
+            const need = found.steps[b - 1].state;
+            if (need != .done and need != .skipped) break true;
+        } else false;
+        if (waiting) continue;
+        closed.next_step = step.n;
+        closed.next_owner = step.who;
+        return closed;
+    };
+    return closed;
 }
 
 const CheckIn = struct { n: u32 = 0, pass: bool = false, note: []const u8 = "", cmd: []const u8 =
@@ -1751,11 +1785,9 @@ fn close(
         .checks = checks.items,
     } });
     if (result.failed) return result;
-    return with_text(arena, result, .{ .closed = .{
-        .plan = id,
-        .ended = std.mem.endsWith(u8, result.text, "the plan ended"),
-        .text = result.text,
-    } });
+    const closed = coordination.closed_of(arena, id, result.text) catch |err|
+        return failed(arena, "close", err);
+    return with_text(arena, result, .{ .closed = closed });
 }
 
 /// The refusal that names the step's criteria: what checks= has to give.
@@ -1802,23 +1834,26 @@ fn review(
     if (std.mem.trim(u8, args.text, " \t\r\n").len == 0) {
         return .{ .text = "plan: entry text is empty", .failed = true };
     }
-    if (coordination.coordinator.caller.plan == 0) return .{
-        .text = "plan: entry needs plan=N: you have no open plan. me() shows your plan and " ++
-            "step; plan{action=\"list\"} lists this project's plans.",
-        .failed = true,
-    };
     var result = try coordination.forward(arena, .{ .review = .{
         .verdict = verdict,
         .text = args.text,
         .step = args.step,
+        .plan = args.plan,
     } });
     if (result.failed) return result;
     switch (verdict) {
-        .approve => result.text = try arena.print("{s}\nApprove records the verdict; it does " ++
-            "not close the step: its owner closes it with close{{step={d}}}.", .{
-            result.text,
-            args.step,
-        }),
+        .approve => {
+            var step_buffer: [16]u8 = undefined;
+            const step = if (args.step > 0)
+                std.mem.print(&step_buffer, "{d}", .{args.step}) catch unreachable
+            else
+                "N";
+            result.text = try arena.print("{s}\nApprove records the verdict; it does " ++
+                "not close the step: its owner closes it with close{{step={s}}}.", .{
+                result.text,
+                step,
+            });
+        },
         .changes => {},
     }
     return with_text(arena, result, .{ .reviewed = .{

@@ -10,6 +10,7 @@ const Coordinator = @This();
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const catalog_module = @import("../codemode/catalog.zig");
 const clock_module = @import("../clock.zig");
 const run_module = @import("run.zig");
@@ -1354,7 +1355,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .refused => |why| return coordinator.refuse(arena, "plan refused: {t}", .{why}),
         };
         coordinator.caller.plan = id;
-        return coordinator.start_steps(arena, id, args.summary, inputs);
+        return coordinator.start_steps(arena, id, inputs);
     }
     const id = if (args.plan > 0) args.plan else coordinator.caller.plan;
     switch (args.action orelse .show) {
@@ -1407,10 +1408,10 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
         ) orelse
             return coordinator.refuse(
                 arena,
-                "unknown state {s}: todo, active, done, skipped, blocked",
-                .{args.state},
+                "plan.state must be one of: todo, active, done, skipped, blocked",
+                .{},
             );
-        return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{
+        return coordinator.change_step(arena, id, args.step, .{
             .state = state,
             .brief = args.brief,
             .who = args.who,
@@ -1421,19 +1422,7 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             .skills = args.skills,
             .checker = coordinator.caller.id,
             .owner = true,
-        }, now)) {
-            .ok => |changed| .{ .text = try arena.print("P{d} step {d}: {t}{s}", .{
-                id,
-                args.step,
-                changed.state,
-                if (changed.plan_ended) "; the plan ended" else "",
-            }) },
-            .refused => |why| coordinator.refuse(
-                arena,
-                "step {d} refused: {t}",
-                .{ args.step, why },
-            ),
-        };
+        }, now);
     }
     const loaded = (try planner.load(
         coordinator.planner_db,
@@ -1445,50 +1434,222 @@ fn plan(coordinator: *Coordinator, arena: Allocator, args: PlanArgs) CallError!R
             "plan: no readable current planner database (not created or migrated)",
             .{},
         );
-        return coordinator.refuse(arena, "P{d} ended or does not exist", .{id});
+        return coordinator.refuse(arena, "No plan P{d}.", .{id});
     };
     var out: std.Io.Writer.Allocating = .init(arena);
-    try out.writer.print("P{d} \"{s}\" ({t})\n", .{ id, loaded.title, loaded.state });
-    for (loaded.steps) |step| {
-        var passed: u32 = 0;
-        for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
-        try out.writer.print(
-            "  {d} {s} [{t}] {s} {d}/{d} criteria passed\n",
-            .{ step.n, step.title, step.state, step.who, passed, step.criteria.len },
-        );
-    }
+    try planner.write_outline(&out.writer, loaded);
+    try planner.write_decisions(coordinator.planner_db, &out.writer, id);
+    if (args.plan == 0) try coordinator.write_other_plans(&out.writer, id);
     return .{ .text = out.written() };
 }
 
-const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
-fn write_plan_outline(out: *std.Io.Writer, plan_row: planner.Plan, summary: []const u8) std.Io.Writer.Error!void {
-    var done: u32 = 0;
-    for (plan_row.steps) |step| done += @intFromBool(planner.ended(step.state));
-    try out.print("P{d} {f} ({t}, {d}/{d} done)", .{
-        plan_row.id, std.json.fmt(plan_row.title, .{}), plan_row.state, done, plan_row.steps.len,
-    });
-    const clean = std.mem.trim(u8, summary, " \t\r\n");
-    if (clean.len > 0) try out.print("\n  {s}", .{clean});
-    for (plan_row.steps) |step| {
-        const mark: u8 = switch (step.state) {
-            .todo => ' ',
-            .active => '>',
-            .done => 'x',
-            .skipped => '-',
-            .blocked => '!',
-        };
-        try out.print("\n  [{c}] {d} {s}", .{ mark, step.n, step.title });
-        if (step.who.len > 0) try out.print(" · {s}", .{step.who});
-        for (step.needs, 0..) |need, index| {
-            try out.print("{s}{d}", .{ if (index == 0) " · needs " else ", ", need });
+/// The caller's other open plans in this project, after plan show of `shown`, the newest
+/// one: writes then need plan=N. Nothing when there is no other.
+fn write_other_plans(
+    coordinator: *Coordinator,
+    out: *std.Io.Writer,
+    shown: i64,
+) CallError!void {
+    if (coordinator.caller.session.len == 0) return;
+    var rows = try coordinator.planner_db.prepare("SELECT id FROM plan WHERE cwd = ?1 AND " ++
+        "session = ?2 AND state = 0 ORDER BY id DESC LIMIT 20");
+    defer rows.finalize();
+    try rows.bind_text(1, coordinator.caller.cwd);
+    try rows.bind_text(2, coordinator.caller.session);
+    var count: u32 = 0;
+    while (try rows.step()) {
+        const id = rows.column_int(0);
+        if (id == shown) continue;
+        if (count == 0) {
+            try out.print("\nShown: P{d}, the newest of your open plans; writes need plan=N " ++
+                "while more than one is open. Your other open plans: P{d}", .{ shown, id });
+        } else {
+            try out.print(", P{d}", .{id});
         }
-        if (step.criteria.len > 0) {
-            var passed: u32 = 0;
-            for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
-            try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
-        }
+        count += 1;
+    }
+    if (count > 0) try out.writeAll(" (plan=N).");
+}
+
+/// One step change of plan `id` through the planner: the planner's line on success, the
+/// reason by its text on a refusal. A plan that ends is no longer the caller's.
+fn change_step(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: i64,
+    n: u32,
+    update: planner.StepUpdate,
+    now: i64,
+) CallError!Result {
+    const before = try planner.load(coordinator.planner_db, arena, id);
+    switch (try planner.set_step(coordinator.planner_db, arena, id, n, update, now)) {
+        .ok => |changed| {
+            if (changed.plan_ended and coordinator.caller.plan == id) coordinator.caller.plan = 0;
+            // A step that changed was read before: its plan and step exist.
+            return .{ .text = try step_change_text(arena, before.?, n, changed, update.brief) };
+        },
+        .refused => |why| return coordinator.refuse(arena, "plan: {s}", .{
+            try step_refusal_text(arena, before, id, n, update, why),
+        }),
     }
 }
+
+/// The planner's line for a changed step: its new state, the step made active or the
+/// steps that can start now, and the end of the plan. `before`: the plan before the change.
+fn step_change_text(
+    arena: Allocator,
+    before: planner.Plan,
+    n: u32,
+    changed: planner.Changed,
+    brief: []const u8,
+) Allocator.Error![]const u8 {
+    assert(n >= 1 and n <= before.steps.len);
+    const loaded = before;
+    loaded.steps[n - 1].state = changed.state;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const writer = &out.writer;
+    writer.print("P{d} step {d} {f}: {t}", .{
+        loaded.id, n, std.json.fmt(loaded.steps[n - 1].title, .{}), changed.state,
+    }) catch return error.OutOfMemory;
+    if ((try planner.clip_brief(arena, brief)).len > 0) {
+        writer.writeAll(" (brief kept)") catch return error.OutOfMemory;
+    }
+    if (planner.ended(changed.state)) {
+        var have_active = false;
+        var free: [planner.PLAN_STEPS_MAX]u32 = undefined;
+        var free_len: u32 = 0;
+        for (loaded.steps) |other| {
+            have_active = have_active or other.state == .active;
+            if (other.state != .todo or loaded.waits_for(other.n) != 0) continue;
+            free[free_len] = other.n;
+            free_len += 1;
+        }
+        if (changed.next_active != 0) {
+            writer.print("; next: step {d} {f} is active", .{
+                changed.next_active,
+                std.json.fmt(loaded.steps[changed.next_active - 1].title, .{}),
+            }) catch return error.OutOfMemory;
+        } else if (have_active and free_len > 0) {
+            writer.writeAll("; can start now: steps ") catch return error.OutOfMemory;
+            write_numbers(writer, free[0..free_len]) catch return error.OutOfMemory;
+        }
+    }
+    if (changed.plan_ended) {
+        var done: u32 = 0;
+        for (loaded.steps) |step| done += @intFromBool(step.state == .done);
+        writer.print("; every step ended: P{d} {f} done ({d}/{d} steps) and removed from " ++
+            "the planner", .{
+            loaded.id, std.json.fmt(loaded.title, .{}), done, loaded.steps.len,
+        }) catch return error.OutOfMemory;
+    }
+    return out.written();
+}
+
+/// Why the planner refused a step change, in its own words. `before`: the plan read
+/// before the call; null when there is no such plan.
+fn step_refusal_text(
+    arena: Allocator,
+    before: ?planner.Plan,
+    id: i64,
+    n: u32,
+    update: planner.StepUpdate,
+    why: planner.Refusal,
+) Allocator.Error![]const u8 {
+    const loaded = before orelse return arena.print("no plan P{d}", .{id});
+    switch (why) {
+        .no_plan => return arena.print("no plan P{d}", .{id}),
+        .not_open => return arena.print("P{d} is {t}", .{ id, loaded.state }),
+        .no_step => return arena.print("P{d} has steps 1-{d}", .{ id, loaded.steps.len }),
+        .too_many_criteria => return "accept has at most 8 criteria.",
+        .checker_not_allowed => return "only another agent or the plan's owner may check " ++
+            "this step.",
+        .no_title, .too_many_steps, .no_decision => return "planner write failed",
+        .needs_first, .bad_link, .unchecked, .failed, .bad_criterion, .bad_text => {},
+    }
+    assert(n >= 1 and n <= loaded.steps.len);
+    const step = loaded.steps[n - 1];
+    switch (why) {
+        .needs_first => {
+            var waiting: [planner.PLAN_STEPS_MAX]u32 = undefined;
+            var count: u32 = 0;
+            const set = loaded.waits_for(n);
+            for (step.needs) |b| if (set & (@as(u32, 1) << @intCast(b)) != 0) {
+                waiting[count] = b;
+                count += 1;
+            };
+            var out: std.Io.Writer.Allocating = .init(arena);
+            out.writer.print("step {d} needs step ", .{n}) catch return error.OutOfMemory;
+            write_numbers(&out.writer, waiting[0..count]) catch return error.OutOfMemory;
+            out.writer.writeAll(" to end first") catch return error.OutOfMemory;
+            return out.written();
+        },
+        .bad_link => for ([_]?[]const i64{ update.needs, update.uses }, [_][]const u8{
+            "needs", "uses",
+        }) |list, kind| for (@as([]const i64, list orelse &.{})) |b| {
+            if (b < 1 or b > loaded.steps.len or b == n) {
+                return arena.print("invalid {s} step {d}", .{ kind, b });
+            }
+        },
+        .bad_text => {
+            for (update.checks) |check| {
+                if (check.note.len > planner.NOTE_BYTES_MAX) return "check note exceeds 500 bytes.";
+            }
+            const notes: []const u8 = update.notes orelse "";
+            if (notes.len > 4096) return "notes exceed 4096 bytes.";
+            const skills: []const []const u8 = update.skills orelse &.{};
+            if (skills.len > planner.STEP_SKILLS_MAX) {
+                return arena.print("skills: at most {d} names.", .{planner.STEP_SKILLS_MAX});
+            }
+        },
+        .unchecked, .failed, .bad_criterion => {
+            var criteria = step.criteria;
+            if (update.accept) |texts| {
+                criteria = try arena.alloc(planner.Criterion, texts.len);
+                for (criteria, texts, 0..) |*criterion, text, index| {
+                    const one_line = text.len > 0 and text.len <= planner.CRITERION_BYTES_MAX and
+                        std.mem.findAny(u8, text, "\r\n") == null;
+                    if (!one_line) return arena.print("criterion {d} must be a nonempty single " ++
+                        "line of at most 240 bytes.", .{index + 1});
+                    criterion.* = .{ .text = text, .pass = null, .note = "" };
+                    if (index < step.criteria.len and
+                        std.mem.eql(u8, step.criteria[index].text, text))
+                    {
+                        criterion.* = step.criteria[index];
+                    }
+                }
+            }
+            for (update.checks) |check| {
+                if (check.k < 1 or check.k > criteria.len) return arena.print(
+                    "criterion {d} does not exist: the step has {d} (omit checks when it " ++
+                        "has none).",
+                    .{ check.k, criteria.len },
+                );
+                criteria[check.k - 1].pass = check.pass;
+                criteria[check.k - 1].note = check.note;
+            }
+            for (criteria, 1..) |criterion, k| {
+                const pass = criterion.pass orelse
+                    return arena.print("criterion {d} is unchecked.", .{k});
+                if (pass) continue;
+                if (criterion.note.len == 0) return arena.print("criterion {d} failed.", .{k});
+                return arena.print("criterion {d} failed: {s}.", .{ k, criterion.note });
+            }
+        },
+        else => unreachable,
+    }
+    return "planner write failed";
+}
+
+/// Step numbers as the planner lists them: "[1, 2]".
+fn write_numbers(writer: *std.Io.Writer, numbers: []const u32) std.Io.Writer.Error!void {
+    try writer.writeByte('[');
+    for (numbers, 0..) |number, index| {
+        try writer.print("{s}{d}", .{ if (index == 0) "" else ", ", number });
+    }
+    try writer.writeByte(']');
+}
+
+const CheckArg = struct { n: u32, pass: bool, note: []const u8 = "" };
 
 fn plan_list(coordinator: *Coordinator, arena: Allocator) CallError!Result {
     const plans_max = 10;
@@ -1609,12 +1770,11 @@ fn start_steps(
     coordinator: *Coordinator,
     arena: Allocator,
     id: i64,
-    summary: []const u8,
     steps: []const StepArg,
 ) CallError!Result {
     var text: std.Io.Writer.Allocating = .init(arena);
     const created = (try planner.load(coordinator.planner_db, arena, id)) orelse return coordinator.refuse(arena, "plan: no plan P{d}.", .{id});
-    try write_plan_outline(&text.writer, created, summary);
+    try planner.write_outline(&text.writer, created);
     var items: [planner.PLAN_STEPS_MAX]PlanStart = undefined;
     var len: u32 = 0;
     for (steps, 1..) |input, index| {
@@ -1665,48 +1825,121 @@ fn close(coordinator: *Coordinator, arena: Allocator, args: CloseArgs) CallError
     if (id == 0) return coordinator.refuse(arena, "close needs a plan", .{});
     const checks = try arena.alloc(planner.Check, args.checks.len);
     for (args.checks, checks) |in, *out| out.* = .{ .k = in.n, .pass = in.pass, .note = in.note };
-    return switch (try planner.set_step(coordinator.planner_db, arena, id, args.step, .{
+    return coordinator.change_step(arena, id, args.step, .{
         .state = .done,
         .checks = checks,
         .checker = coordinator.caller.id,
         .owner = true,
-    }, coordinator.clock.wall_ms())) {
-        .ok => |changed| .{ .text = try arena.print(
-            "P{d} step {d} closed{s}",
-            .{ id, args.step, if (changed.plan_ended) "; the plan ended" else "" },
-        ) },
-        .refused => |why| coordinator.refuse(arena, "close refused: {t}", .{why}),
-    };
+    }, coordinator.clock.wall_ms());
 }
 
-const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0 };
+/// `plan`: the plan the caller named; 0: its own plan.
+const ReviewArgs = struct { verdict: []const u8, text: []const u8, step: u32 = 0, plan: i64 = 0 };
 
+/// A review entry on a step. A review by any run but a reviewer is stored as its own review.
 fn review(coordinator: *Coordinator, arena: Allocator, args: ReviewArgs) CallError!Result {
     const verdict = std.meta.stringToEnum(planner.Verdict, args.verdict) orelse
         return coordinator.refuse(arena, "verdict is approve or changes", .{});
     if (verdict == .none) return coordinator.refuse(arena, "verdict is approve or changes", .{});
     const id = coordinator.caller.plan;
-    if (id == 0 or args.step == 0) return coordinator.refuse(
-        arena,
-        "review needs a plan step",
-        .{},
+    const who = if (coordinator.caller.role == .main) "main" else coordinator.caller.id;
+    const own_review = coordinator.caller.role != .reviewer;
+    const author = if (own_review) try arena.print("{s} (own review)", .{who}) else who;
+    const added: planner.Result(i64) = if (id == 0)
+        .{ .refused = .no_plan }
+    else
+        try planner.add_entry(
+            coordinator.planner_db,
+            id,
+            args.step,
+            .review,
+            verdict,
+            args.text,
+            author,
+            coordinator.clock.wall_ms(),
+        );
+    switch (added) {
+        .ok => {},
+        .refused => |why| switch (why) {
+            .no_plan, .no_step => {
+                if (args.plan != 0) {
+                    return coordinator.refuse(arena, "plan: entry step does not exist", .{});
+                }
+                const no_step = try coordinator.entry_no_step_text(arena, id, args.step);
+                return coordinator.refuse(arena, "{s}", .{no_step});
+            },
+            .bad_text => return coordinator.refuse(arena, "plan: entry text is empty", .{}),
+            else => return coordinator.refuse(arena, "plan: planner entry write failed", .{}),
+        },
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.print("P{d}.{d} review saved", .{ id, args.step });
+    if (own_review) {
+        try out.writer.print(" as {s}: no reviewer run (of=) recorded it.", .{author});
+    }
+    if (try coordinator.entry_claims_done(arena, id, args.step, who, args.text)) {
+        try out.writer.print("\nAn entry records text; it does not close the step. Close it " ++
+            "with step_done{{step={d}}}.", .{args.step});
+    }
+    return .{ .text = out.written() };
+}
+
+/// The refusal of an entry for a step that does not exist when the caller named no plan:
+/// what it can write to and how to find it.
+fn entry_no_step_text(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: i64,
+    n: u32,
+) CallError![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    if (id == 0) {
+        try out.writer.writeAll("plan: entry needs plan=N: you have no open plan.");
+    } else {
+        try out.writer.print("plan: P{d} has no step {d}: give plan=N and step=N.", .{ id, n });
+    }
+    // The open plans among the project's 10 newest, at most 5.
+    var rows = try coordinator.planner_db.prepare(
+        "SELECT id, state FROM plan WHERE ?1 = '' OR cwd = ?1 " ++
+            "ORDER BY updated DESC, id DESC LIMIT 10",
     );
-    return switch (try planner.add_entry(
-        coordinator.planner_db,
-        id,
-        args.step,
-        .review,
-        verdict,
-        args.text,
-        coordinator.caller.id,
-        coordinator.clock.wall_ms(),
-    )) {
-        .ok => .{ .text = try arena.print(
-            "review of step {d}: {t}",
-            .{ args.step, verdict },
-        ) },
-        .refused => |why| coordinator.refuse(arena, "review refused: {t}", .{why}),
-    };
+    defer rows.finalize();
+    try rows.bind_text(1, coordinator.caller.cwd);
+    var shown: u32 = 0;
+    while (try rows.step()) {
+        if (shown == 5) break;
+        if (rows.column_int(1) != @backingInt(planner.PlanState.open)) continue;
+        try out.writer.print("{s} P{d}", .{
+            if (shown == 0) " Open plans here:" else ",", rows.column_int(0),
+        });
+        shown += 1;
+    }
+    if (shown > 0) try out.writer.writeByte('.');
+    try out.writer.writeAll(" me() shows your plan and step; plan{action=\"list\"} lists this " ++
+        "project's plans.");
+    return out.written();
+}
+
+/// An entry from the step's owner (or the plan's session) that says the open step is
+/// done: the model meant to close it.
+fn entry_claims_done(
+    coordinator: *Coordinator,
+    arena: Allocator,
+    id: i64,
+    n: u32,
+    who: []const u8,
+    text: []const u8,
+) CallError!bool {
+    const loaded = (try planner.load(coordinator.planner_db, arena, id)) orelse return false;
+    if (n < 1 or n > loaded.steps.len) return false;
+    const step = loaded.steps[n - 1];
+    if (step.state == .done or step.state == .skipped) return false;
+    if (!std.mem.eql(u8, step.who, who) and
+        !std.mem.eql(u8, loaded.session, coordinator.caller.session)) return false;
+    for ([_][]const u8{ "done", "complete", "finished" }) |word| {
+        if (std.ascii.findIgnoreCase(text, word) != null) return true;
+    }
+    return false;
 }
 
 pub const MsgArgs = struct {

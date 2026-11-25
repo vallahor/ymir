@@ -7795,7 +7795,13 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
         \\local _, own = pcall(close, {step=2, checks='claimed'})
         \\local _, failing = pcall(close, {step=1, checks={{cmd='zig build', exit=1}}})
         \\local c = close{step=1, checks={{cmd='zig build', exit=0}}}
-        \\return table.concat({p.plan, p.text, shown.text, noname, done_state, r.verdict .. ' ' .. r.text, own, failing, tostring(c.ended) .. ' ' .. c.text}, '|')
+        \\local keys = {}
+        \\for k in pairs(c) do keys[#keys + 1] = k end
+        \\table.sort(keys)
+        \\local closed = tostring(c.ended) .. ' ' .. c.next_step .. ' "' .. c.next_owner .. '" '
+        \\return table.concat({p.plan, p.text, shown.text, noname, done_state,
+        \\  r.verdict .. ' ' .. r.text, own, failing, closed .. c.text,
+        \\  table.concat(keys, ',')}, '|')
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
@@ -7806,11 +7812,10 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     try testing.expectEqualStrings(
         \\1|P1 "ship" (open, 0/2 done)
         \\  [>] 1 build · 0/1 criteria passed
-        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open)
-        \\  1 build [active]  0/1 criteria passed
-        \\  2 test [todo]  0/2 criteria passed
-        \\|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
-        \\Approve records the verdict; it does not close the step: its owner closes it with close{step=1}.|close: step 2 is your own work; its owner closes it. End your work with done{status="pass", summary="...", checks={{cmd="...", exit=0}}}.|close: step 1 has 1 open criteria; give one check per criterion, checks={{n=1, pass=true, note="..."}} (n: the number), or checks="claimed": 1 "it builds";|false P1 step 1 closed
+        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open, 0/2 done)
+        \\  [>] 1 build · 0/1 criteria passed
+        \\  [ ] 2 test · 0/2 criteria passed|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve P1.1 review saved as yw_1 (own review): no reviewer run (of=) recorded it.
+        \\Approve records the verdict; it does not close the step: its owner closes it with close{step=1}.|close: step 2 is your own work; its owner closes it. End your work with done{status="pass", summary="...", checks={{cmd="...", exit=0}}}.|close: step 1 has 1 open criteria; give one check per criterion, checks={{n=1, pass=true, note="..."}} (n: the number), or checks="claimed": 1 "it builds";|false 2 "" P1 step 1 "build": done; next: step 2 "test" is active|ended,next_owner,next_step,plan,text
     ++ comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4,plan,failed" ++
         ",-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n  8,close,ok,-"), output
         .text);
