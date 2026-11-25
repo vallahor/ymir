@@ -920,7 +920,7 @@ pub fn run(
     );
     defer session_catalog.deinit();
     session_catalog.codemode.notes = loads.notes;
-    session_catalog.codemode.cap_source = session_tools.cap_source();
+    session_catalog.codemode.cap_source = session_tools.cap_source(gate.secret_offer);
     session_catalog.codemode.env = init.environ_map;
     // The items' code takes its colours from the built-in grammars and the store's.
     var highlighter: highlight_module.Highlighter = .init(gpa, io, &session_catalog.store);
@@ -3359,8 +3359,8 @@ const SessionTools = struct {
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
     /// null when the switch is off.
     /// The profile of codemode's io and os checks: the one bash gets now.
-    fn cap_source(session_tools: *SessionTools) codemode_run.CapSource {
-        return .{ .context = session_tools, .profile = cap_profile };
+    fn cap_source(session_tools: *SessionTools, offer: ?home_secrets.Offer) codemode_run.CapSource {
+        return .{ .context = session_tools, .profile = cap_profile, .offer = offer };
     }
 
     fn cap_profile(

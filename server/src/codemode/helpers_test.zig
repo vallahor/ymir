@@ -3694,6 +3694,7 @@ test "codemode helpers: the field check of a strict tool call and of a helper" {
 /// A fixed capability profile for the io and os checks.
 const CapFixture = struct {
     profile: capability.Profile,
+    probes: u32 = 0,
 
     fn source(fixture: *CapFixture) codemode.CapSource {
         return .{ .context = fixture, .profile = profile_of };
@@ -3705,6 +3706,7 @@ const CapFixture = struct {
     ) std.mem.Allocator.Error!capability.Profile {
         _ = arena;
         const fixture: *CapFixture = @ptrCast(@alignCast(context));
+        fixture.probes += 1;
         return fixture.profile;
     }
 };
@@ -3788,6 +3790,75 @@ test "codemode io: a secret path and a write outside the write roots are refused
     const kept = try tmp.dir.readFileAlloc(testing.io, "home/.ssh/id_rsa", arena, .limited(16));
     try testing.expectEqualStrings("key", kept);
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "outside.txt", .{}));
+}
+
+test "codemode io: a grant card refreshes the profile once and a decline does not read" {
+    const cards = @import("../runner/ask_card.zig");
+    const path = "/fixture/.private/item";
+    const Client = struct {
+        arena: Allocator,
+        card: *cards.Card,
+        fixture: *CapFixture,
+        allow: bool,
+        posted: ?cards.Card.Posted = null,
+        fn respond(context: ?*anyopaque) void {
+            const client: *@This() = @ptrCast(@alignCast(context.?));
+            client.posted = client.card.take_posted_card(client.arena) catch return;
+            if (client.allow) client.fixture.profile.policy.allow = &.{path};
+            client.card.resolve(if (client.allow) "session" else "deny") catch return;
+        }
+    };
+    for ([_]bool{ false, true }) |allow| {
+        var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer memory.deinit();
+        const arena = memory.allocator();
+        var fake: Fake = .{ .arena = arena };
+        var fixture: CapFixture = .{ .profile = .{ .cwd = "/fixture", .policy = .{
+            .home = "/fixture",
+            .items = &.{.{ .path = path, .tree = false }},
+        } } };
+        var card: cards.Card = .init(testing.allocator, testing.io);
+        defer card.deinit();
+        var grant: cards.GrantCard = .{
+            .card = &card,
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .wait_ms_max = 100,
+        };
+        defer grant.deinit();
+        var client: Client = .{
+            .arena = arena,
+            .card = &card,
+            .fixture = &fixture,
+            .allow = allow,
+        };
+        card.wake = .{ .context = &client, .function = Client.respond };
+        var source = fixture.source();
+        source.offer = grant.seam();
+        var stop: std.atomic.Value(bool) = .init(false);
+        const code = "local f, note = io.open('" ++ path ++ "', 'w'); " ++
+            "return f and 'allowed' or note";
+        const received = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+            .cap_source = source,
+            .stop = &stop,
+        });
+        const posted = client.posted orelse return error.TestExpectedCard;
+        try testing.expectEqualStrings(path, posted.grant);
+        try testing.expect(std.mem.find(u8, posted.text, "write: " ++ path) != null);
+        try testing.expect(!received.failed);
+        if (allow) {
+            try testing.expectEqualStrings("allowed", received.text);
+            // One retry at open and one new check at implicit close.
+            try testing.expectEqual(3, fixture.probes);
+            try testing.expectEqual(1, fake.results.items.len);
+        } else {
+            const want = path ++ ": ymir: " ++ path ++ " is hidden by the sandbox " ++
+                "(only its owner can read it); the user denied access to it.";
+            try testing.expectEqualStrings(want, received.text);
+            try testing.expectEqual(1, fixture.probes);
+            try testing.expectEqual(0, fake.results.items.len);
+        }
+    }
 }
 
 test "codemode files: chunk and module loaders check each file before reading" {

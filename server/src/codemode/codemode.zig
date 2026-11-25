@@ -144,6 +144,7 @@ pub const Gate = struct {
 
 /// The capability profile now (the one bash gets), asked at each io or os effect.
 pub const CapSource = struct {
+    offer: ?@import("../platform/secrets.zig").Offer = null,
     context: *anyopaque,
     profile: *const fn (context: *anyopaque, arena: Allocator) Allocator.Error!capability.Profile,
 };
@@ -1583,8 +1584,19 @@ fn effects_cap(
     arg: []const u8,
 ) support_io.Effects.Error![]const u8 {
     const ev: *Eval = @ptrCast(@alignCast(context));
-    const profile = try cap_profile(runner_of(ev), arena);
-    return (try capability.check(arena, profile, op, arg)).line;
+    const runner = runner_of(ev);
+    const profile = try cap_profile(runner, arena);
+    const first = try capability.check(arena, profile, op, arg);
+    if (first.secret.len == 0) return first.line;
+    const source = runner.options.cap_source orelse return first.line;
+    const card = source.offer orelse return first.line;
+    const reply = try card.offer(arena, first.secret, @tagName(op), arg);
+    if (!reply.granted) return arena.print(
+        "ymir: {s} is hidden by the sandbox (only its owner can read it); {s}.\n",
+        .{ first.secret, reply.note },
+    );
+    // The card saved the grant before answering. Recheck once with the live policy.
+    return (try capability.check(arena, try cap_profile(runner, arena), op, arg)).line;
 }
 
 /// command run by the bash tool, as data: its text and exit code. A refused or failed call
