@@ -220,7 +220,7 @@ fn pick(guide: *Guide, kind: Kind) bool {
 /// Before the first batch: the tree it starts from. Later batches start from the print
 /// `turn` takes after each one.
 pub fn begin(guide: *Guide, io: std.Io, cwd: []const u8) error{OutOfMemory}!void {
-    if (guide.print != null or cwd.len == 0) return;
+    if (!guide.pieces.contains(.guide) or guide.print != null or cwd.len == 0) return;
     guide.print = try tree_print.of(guide.gpa, io, cwd, .{});
 }
 
@@ -2157,6 +2157,15 @@ test "guide: a file a shell command changed is a change; the same tree again is 
     try test_git(io, cwd, &.{ "commit", "-q", "-m", "b" });
     _ = try guide.turn(arena.allocator(), context, &make, false);
     try testing.expectEqual(phase_module.Phase.checked, guide.phase.phase);
+}
+
+test "guide: a disabled first batch makes no tree print" {
+    // A print allocates before starting Git. No allocation or command is permitted here.
+    var guide: Guide = .init(testing.failing_allocator);
+    defer guide.deinit();
+    guide.pieces = .empty;
+    try guide.begin(testing.io, "unused");
+    try testing.expectEqual(null, guide.print);
 }
 
 test "guide: an external save after the first script baseline appears in this result" {

@@ -1421,7 +1421,10 @@ test "agent core: a cancel in a mixed answer keeps one result per call in answer
     const results = messages[2].blocks;
     try testing.expectEqual(MIXED_CALLS.len, results.len);
     const texts = [_][]const u8{
-        History.NOT_STARTED, tools_module.INTERRUPTED, History.NOT_STARTED, History.NOT_STARTED,
+        History.NOT_STARTED,
+        tools_module.INTERRUPTED,
+        History.NOT_STARTED,
+        History.NOT_STARTED ++ "\n" ++ NO_CHANGE_GUIDE,
     };
     for (results, MIXED_CALLS, texts) |block, pair, text| {
         try testing.expectEqualStrings(pair[0], block.tool_result.call_id);
@@ -1904,8 +1907,51 @@ test "agent core: a cancel ends the turn; the running call ends interrupted, the
     try testing.expect(!agent.abort());
     const results = h.native.history.items()[2].blocks;
     try testing.expectEqualStrings(tools_module.INTERRUPTED, results[0].tool_result.parts[0].text);
-    try testing.expectEqualStrings(History.NOT_STARTED, results[1].tool_result.parts[0].text);
+    try testing.expectEqualStrings(
+        History.NOT_STARTED ++ "\n" ++ NO_CHANGE_GUIDE,
+        results[1].tool_result.parts[0].text,
+    );
     try testing.expect(results[1].tool_result.is_error);
+    try h.finish();
+}
+
+test "agent core: interrupt after a shell write compares and refreshes the guide tree" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const init = try std.process.run(arena, io, .{
+        .argv = &.{ "git", "-C", root, "init", "-q" },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try testing.expect(init.term.success());
+    var h: Harness = undefined;
+    try h.start(&.{.{ .recorded = one_call("c1", "bash", "{}") }}, false);
+    defer h.close();
+    h.native.config.parts.cwd = root;
+    var t: TestTools = .{ .block = true };
+    h.native.tools = t.tools();
+    const agent = h.native.agent();
+    try agent.prompt(.{ .text = "go" });
+    for (0..5000) |_| {
+        if (t.started.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try testing.expect(t.started.load(.acquire));
+    const shell = try std.process.run(arena, io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo saved > output" },
+        .cwd = .{ .dir = tmp.dir },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    });
+    try testing.expect(shell.term.success());
+    try testing.expect(agent.abort());
+    const result = h.native.history.items()[2].blocks[0].tool_result.parts[0].text;
+    try testing.expect(std.mem.find(u8, result, "files a command changed") != null);
+    const after = try @import("tree_print.zig").of(arena, io, root, .{});
+    try testing.expectEqual(after, h.native.guide.print.?);
     try h.finish();
 }
 

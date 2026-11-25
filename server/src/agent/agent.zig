@@ -2949,18 +2949,13 @@ fn run_batch(native: *Native) TurnError!bool {
     const explored = for (texts) |text| {
         if (std.mem.find(u8, text, explore.HEAD) != null) break true;
     } else false;
-    // A stop that ended an approval wait ran nothing: the refusals get the guide, as a deny.
-    const not_refused = for (slots[0..count_calls]) |slot| {
-        if (!slot.refused) break true;
-    } else false;
-    const batch_stopped = native.stopped() and not_refused;
-    const guide_line = if (batch_stopped) "" else try native.guide.turn(
+    const guide_line = try native.guide.turn(
         arena,
         context,
         guide_calls[0..count_calls],
         explored,
     );
-    if (!batch_stopped) native.effort.after(native.guide.outcome);
+    native.effort.after(native.guide.outcome);
     var note_calls: [CALLS_MAX]notes_module.Call = undefined;
     for (slots[0..count_calls], note_calls[0..count_calls], texts) |slot, *call, text| call.* = .{
         .name = slot.call.name,
