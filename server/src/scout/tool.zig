@@ -30,9 +30,9 @@ pub const NAME = "scout";
 const RecallField = enum { recall, json };
 
 pub const DESCRIPTION =
-    \\Reads the project once and runs 1-8 queries over at most 4 roots: tools.scout{path="src",queries={{id="h",op="occurrences",pattern="retry"},{id="b",op="body",from="h"}},view="full"}.
-    \\Ops: orient files symbols body occurrences references definition; pattern is literal; from= takes an earlier query's rows. Rows cite path:line. Each result has a recall id: tools.scout{recall="s3-ab"} prints it again without a rerun.
-;
+    "Named id/op queries. Nothing known yet: path=\".\" first. run saves an " ++
+    "investigation_id; expand={result_id,targets,op}; recall=\"s3-ab\" reprints a result. " ++
+    "IDs are session-local; structured=true gives data. signature('scout'): ops, recipes.";
 
 pub const SCHEMA =
     "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"paths\":{\"type\":" ++

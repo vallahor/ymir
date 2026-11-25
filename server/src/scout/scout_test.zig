@@ -582,10 +582,17 @@ test "scout catalog: advertise the query controls in the pinned schema" {
         "pattern\":{\"type\":\"string\"},\"symbol\":{\"type\":\"str" ++
         "ing\"},\"watch\":{\"type\":\"boolean\"}}}";
     try testing.expectEqualStrings(expected, advertised.schema_json);
-    try testing.expectEqual(11, advertised.fields.len);
-    for (advertised.fields) |field| {
-        try testing.expect(std.mem.find(u8, advertised.schema_json, field) != null);
-    }
+    try testing.expectEqualStrings("scout", advertised.name);
+    const description = "Named id/op queries. Nothing known yet: path=\".\" first. run saves an " ++
+        "investigation_id; expand={result_id,targets,op}; recall=\"s3-ab\" reprints a result. " ++
+        "IDs are session-local; structured=true gives data. signature('scout'): ops, recipes.";
+    try testing.expectEqualStrings(description, advertised.description);
+    const fields = [_][]const u8{
+        "path",   "paths",  "queries", "view",   "investigation_id", "run",
+        "expand", "recall", "pattern", "symbol", "watch",
+    };
+    try testing.expectEqual(fields.len, advertised.fields.len);
+    for (fields, advertised.fields) |want, got| try testing.expectEqualStrings(want, got);
 }
 
 test "scout query: explicit file roots apply ignores and missing roots are partial" {
