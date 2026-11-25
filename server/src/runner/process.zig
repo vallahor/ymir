@@ -805,6 +805,8 @@ pub fn run(
     defer if (coordinated) coordination.deinit();
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
+    // The db notes of `.ymir/notes.json` come only from a trusted tree, as the hints do.
+    if (coordinated and loads.notes) coordination.db_notes.root = launch;
     // The coordination actions read the caller's model and the run rows; the gate drops them
     // before the coordination closes.
     if (coordinated) gate.runs = coordination.policy_runs();
@@ -1211,6 +1213,7 @@ pub fn run(
         .secrets = &secrets,
         .sandbox = &session_tools.sandbox,
         .claude = &claude_agent,
+        .coordination = if (coordinated) &coordination else null,
     };
     var account_usage: AccountUsage = .{
         .gpa = gpa,
@@ -2225,6 +2228,8 @@ const TrustFeed = struct {
     sandbox: *SandboxSetting,
     /// The Claude Code agent: its idle child ends, the next one reads all setting sources.
     claude: *claude_module.ClaudeAgent,
+    /// The coordination tools, whose db{} reads the tree's db notes from now; null: none.
+    coordination: ?*Coordination = null,
 
     fn sink(feed: *TrustFeed) agent_module.TrustSink {
         return .{ .context = feed, .trusted_fn = trusted };
@@ -2262,6 +2267,7 @@ const TrustFeed = struct {
         feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
+        if (feed.coordination) |coordination| coordination.db_notes.root = feed.launch;
         if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
         feed.secrets.tree_trusted.store(true, .release);
         feed.sandbox.tree_trusted.store(true, .release);

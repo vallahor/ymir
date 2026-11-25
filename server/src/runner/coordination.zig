@@ -69,6 +69,8 @@ risk: risk_review.Settings = .{},
 /// reviewer's model (`risk_review.reviewer_model`). Null: none, the host's default.
 agent: ?agent_module.Agent = null,
 red_green_runtime: ?red_green_run.Runtime = null,
+/// The project's db notes of db{}: the root is set only in a trusted tree.
+db_notes: db_read.Notes = .{},
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -131,6 +133,7 @@ pub fn open(
         .reply_timeout_ms = options.reply_timeout_ms,
         .root = options.root,
         .session_db = options.session_db,
+        .db_notes = .{ .project_path = options.project_db, .planner_path = options.planner_db },
         .coordinator = .{
             .db = db,
             .planner_db = planner_db,
@@ -232,6 +235,7 @@ fn helper_call(
             arena,
             args_json,
             stop,
+            coordination.db_notes,
         ),
         .transcript => db_read.transcript(
             coordination.coordinator.query_place(),

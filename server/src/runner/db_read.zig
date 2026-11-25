@@ -6,6 +6,7 @@ const sqlite = @import("../store/sqlite.zig");
 const schema = @import("../store/schema.zig");
 const Result = @import("../codemode/catalog.zig").Result;
 const hint_module = @import("../codemode/hint.zig");
+const project_notes = @import("../harness/project_notes.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Stop = *const std.atomic.Value(bool);
@@ -44,7 +45,8 @@ const Budget = struct {
 };
 
 const DbArgs = struct {
-    name: []const u8 = "project",
+    /// "": project.db.
+    name: []const u8 = "",
     sql: []const u8 = "",
     args: []const std.json.Value = &.{},
     limit: i64 = 200,
@@ -67,14 +69,42 @@ const ARGS_TYPES = "db: args are strings, numbers or booleans";
 /// The rows of one query when its limit gives none.
 const QUERY_ROWS_DEFAULT = 200;
 
+/// Where db{} finds the project's db notes and the files they name.
+pub const Notes = struct {
+    /// The folder of `.ymir/notes.json`; "": the tree is not trusted, no notes.
+    root: []const u8 = "",
+    project_path: []const u8 = "",
+    planner_path: []const u8 = "",
+
+    /// The notes for db{} name `name` (its target `target`).
+    fn of(
+        notes: Notes,
+        io: std.Io,
+        arena: Allocator,
+        name: []const u8,
+        target: Target,
+    ) Allocator.Error![]const project_notes.DbNote {
+        const all = try project_notes.load_db(arena, io, notes.root);
+        if (all.len == 0) return &.{};
+        const path = switch (target) {
+            .project => notes.project_path,
+            .planner => notes.planner_path,
+            .session, .external => |file| file,
+        };
+        return project_notes.db_notes(arena, all, name, path);
+    }
+};
+
 pub fn db(
     place: Query.Place,
     io: std.Io,
     arena: Allocator,
     args_json: []const u8,
     stop: Stop,
+    notes: Notes,
 ) Allocator.Error!Result {
-    return read_db(place, io, arena, args_json, stop) catch |err| refusal(arena, "db", err);
+    return read_db(place, io, arena, args_json, stop, notes) catch |err|
+        refusal(arena, "db", err);
 }
 
 pub const TranscriptOptions = struct {
@@ -425,6 +455,7 @@ fn read_db(
     arena: Allocator,
     json: []const u8,
     stop: Stop,
+    notes: Notes,
 ) Error!Result {
     const args = try parse_args(DbArgs, arena, json);
     if (!args.schema and std.mem.trim(u8, args.sql, " \t\r\n").len == 0) return .{
@@ -433,7 +464,9 @@ fn read_db(
         .failed = true,
     };
     const target = try target_of(place, arena, args.name);
-    if (args.schema and target == .project) return project_schema(arena, stop);
+    if (args.schema and target == .project) {
+        return project_schema(arena, stop, try notes.of(io, arena, args.name, target));
+    }
     var connection = switch (target) {
         .project, .planner => try sqlite.Db.open_workspace(),
         .session, .external => |path| try open_file(io, arena, path),
@@ -459,11 +492,22 @@ fn read_db(
             break :external .external;
         },
     };
-    if (args.schema) return read_schema(connection, arena, .{ .scoped = policy });
+    if (args.schema) return read_schema(
+        connection,
+        arena,
+        .{ .scoped = policy },
+        try notes.of(io, arena, args.name, target),
+    );
+    const failing: Failing = .{
+        .target = target,
+        .sql = args.sql,
+        .notes = notes,
+        .name = args.name,
+    };
     try connection.set_authorizer(authorize, @constCast(&policy));
     const sql = try arena.dupeSentinel(u8, args.sql, 0);
     var statement = connection.prepare_read(sql) catch |err|
-        return query_failure(connection, io, arena, target, args.sql, err);
+        return query_failure(connection, io, arena, failing, err);
     defer statement.finalize();
     if (statement.column_count() == 0) return error.BadArguments;
     if (args.args.len > statement.parameter_count()) return error.BadArguments;
@@ -473,23 +517,26 @@ fn read_db(
     };
     try Query.bind(statement, args.args);
     return Query.render(arena, statement, row_limit(args.limit, 200), "") catch |err|
-        query_failure(connection, io, arena, target, args.sql, err);
+        query_failure(connection, io, arena, failing, err);
 }
+
+/// The query of a db{} call, for the text of its failure.
+const Failing = struct { target: Target, sql: []const u8, notes: Notes, name: []const u8 };
 
 /// A failed db{} query: the SQLite message, then the names it needs (miss_hint).
 fn query_failure(
     connection: sqlite.Db,
     io: std.Io,
     arena: Allocator,
-    target: Target,
-    sql: []const u8,
+    failing: Failing,
     err: Error,
 ) Error!Result {
     const failure = try sql_failure(connection, arena, err);
     const hint = hint: {
-        var names = try names_connection(io, arena, target);
+        var names = try names_connection(io, arena, failing.target);
         defer names.close();
-        break :hint try miss_hint(names, arena, sql, failure.text);
+        const notes = try failing.notes.of(io, arena, failing.name, failing.target);
+        break :hint try miss_hint(names, arena, failing.sql, failure.text, notes);
     };
     if (hint.len > 0) return .{
         .text = try arena.print("{s}; {s}", .{ failure.text, hint }),
@@ -524,12 +571,14 @@ const MISS_MARKS = [_][]const u8{ "no such table: ", "no such column: " };
 
 /// The names a failed query needs, after its message: for an unknown table the tables, for
 /// an unknown column the columns of the tables the query names (of every table when there
-/// are at most ALL_TABLES_MAX), then the nearest real name. "" when none apply.
+/// are at most ALL_TABLES_MAX), then the nearest real name. Then the project's db notes: the
+/// aliases the query uses, the notes of its tables, the joins and the note. "" when none apply.
 fn miss_hint(
     names: sqlite.Db,
     arena: Allocator,
     sql: []const u8,
     message: []const u8,
+    notes: []const project_notes.DbNote,
 ) Error![]const u8 {
     const tables = try names_of(names, arena, null);
     if (tables.len == 0) return "";
@@ -570,7 +619,30 @@ fn miss_hint(
         near = try closest(arena, missing, all.items);
     }
     if (near.len > 0) try text.writer.print("; closest: {s}", .{near});
-    return text.written();
+    const missing_lower = try std.ascii.allocLowerString(arena, missing);
+    for (notes) |note| {
+        for (note.aliases) |alias| {
+            const used = std.mem.eql(u8, missing_lower, alias.key) or
+                has_word(sql_lower, alias.key);
+            if (used) try text.writer.print(
+                "\nalias (project notes): {s} -> {s}",
+                .{ alias.key, alias.text },
+            );
+        }
+        for (note.tables) |table| {
+            for (named.items) |name| {
+                if (!std.mem.eql(u8, name, table.key)) continue;
+                try text.writer.print("\nnote on {s}: {s}", .{ table.key, table.text });
+                break;
+            }
+        }
+        if (note.joins.len > 0) {
+            try text.writer.writeAll("\njoins: ");
+            try write_joined(&text.writer, note.joins, "; ");
+        }
+        if (note.note.len > 0) try text.writer.print("\nnote: {s}", .{note.note});
+    }
+    return std.mem.trimStart(u8, text.written(), "\n");
 }
 
 /// The tables and views of the database, or the columns of `table`; at most HINT_NAMES_MAX.
@@ -662,7 +734,11 @@ const SchemaRow = struct { table: []const u8, columns: []const u8, note: []const
 
 const SchemaView = union(enum) { scoped: Policy, project_layout };
 
-fn project_schema(arena: Allocator, stop: Stop) Error!Result {
+fn project_schema(
+    arena: Allocator,
+    stop: Stop,
+    notes: []const project_notes.DbNote,
+) Error!Result {
     // Report the declared layout without attaching any data or reading project-specific DDL.
     // SQL calls still use the scoped snapshot and its authorizer.
     var connection = try sqlite.Db.open_workspace();
@@ -671,10 +747,17 @@ fn project_schema(arena: Allocator, stop: Stop) Error!Result {
     try budget.install(connection);
     for (schema.of(.project).objects) |object| try connection.exec(object.sql);
     try connection.exec(schema.in_place.approval.sql);
-    return read_schema(connection, arena, .project_layout);
+    return read_schema(connection, arena, .project_layout, notes);
 }
 
-fn read_schema(connection: sqlite.Db, arena: Allocator, view: SchemaView) Error!Result {
+/// Every table with its columns, one line each; then the project's db notes for the file: the
+/// note of each table on its line, the joins, the aliases and the note.
+fn read_schema(
+    connection: sqlite.Db,
+    arena: Allocator,
+    view: SchemaView,
+    notes: []const project_notes.DbNote,
+) Error!Result {
     var tables = try connection.prepare(
         "SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' " ++
             "ORDER BY name LIMIT 501",
@@ -692,18 +775,37 @@ fn read_schema(connection: sqlite.Db, arena: Allocator, view: SchemaView) Error!
         if (std.ascii.startsWithIgnoreCase(table, "sqlite_")) continue;
         if (view == .scoped and !readable_table(view.scoped, table)) continue;
         const names = try column_names(arena, columns, table, view);
-        try rows.append(arena, .{ .table = try arena.dupe(u8, table), .columns = names });
-        if (rows.items.len > 1) try text.writer.writeByte('\n');
-        try text.writer.print("{s}: {s}", .{ table, names });
+        var note: []const u8 = "";
+        for (notes) |entry| {
+            for (entry.tables) |pair| {
+                if (std.mem.eql(u8, pair.key, table)) note = pair.text;
+            }
+        }
+        try rows.append(arena, .{
+            .table = try arena.dupe(u8, table),
+            .columns = names,
+            .note = note,
+        });
+        try text.writer.print("{s}: {s}{s}{s}\n", .{
+            table, names, if (note.len > 0) " -- " else "", note,
+        });
         if (text.written().len > VALUE_BYTES_MAX) return error.SchemaTooLarge;
     }
-    if (rows.items.len == 0) try text.writer.writeAll("(no tables)");
-    return .{ .text = text.written(), .details_json = try std.json.Stringify.valueAlloc(arena, .{
+    if (rows.items.len == 0) try text.writer.writeAll("(no tables)\n");
+    for (notes) |entry| {
+        for (entry.joins) |join| try text.writer.print("join: {s}\n", .{join});
+        for (entry.aliases) |alias| {
+            try text.writer.print("alias: {s} -> {s}\n", .{ alias.key, alias.text });
+        }
+        if (entry.note.len > 0) try text.writer.print("note: {s}\n", .{entry.note});
+    }
+    const shown = std.mem.trimEnd(u8, text.written(), "\n");
+    return .{ .text = shown, .details_json = try std.json.Stringify.valueAlloc(arena, .{
         .columns = &[_][]const u8{ "table", "columns", "note" },
         .rows = rows.items,
         .count = rows.items.len,
         .more = false,
-        .text = text.written(),
+        .text = shown,
     }, .{}) };
 }
 
@@ -958,19 +1060,19 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     const rows = try db(place, testing.io, arena,
         \\{"sql":"SELECT answer,text FROM main.run JOIN event ON id=run WHERE id<>?",
         \\ "args":["yw_5"]}
-    , &stop);
+    , &stop, .{});
     try testing.expect(!rows.failed);
     try testing.expect(std.mem.find(u8, rows.text, "own answer\town event") != null);
     try testing.expect(std.mem.find(u8, rows.details_json, "foreign") == null);
     try testing.expect(std.mem.find(u8, rows.details_json, "\"count\":1") != null);
     const summary = try db(place, testing.io, arena,
         \\{"sql":"SELECT count(*) AS total FROM run"}
-    , &stop);
+    , &stop, .{});
     try testing.expectEqualStrings("total\n1\n(1 row)", summary.text);
     try testing.expect(std.mem.find(u8, summary.details_json, "\"total\":1") != null);
     const keys = try db(place, testing.io, arena,
         \\{"sql":"SELECT key FROM kv ORDER BY key"}
-    , &stop);
+    , &stop, .{});
     try testing.expectEqualStrings("key\nbus\nread:yw_1\n(2 rows)", keys.text);
     const foreign = try transcript(place, testing.io, arena, "{\"id\":\"yw_2\"}", &stop, .{});
     try testing.expect(foreign.failed);
@@ -1013,10 +1115,10 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
         "\"PRAGMA writable_schema=ON\"",
         "\"SELECT load_extension('other')\"",
     }) |args| {
-        const rejected = try db(place, testing.io, arena, args, &stop);
+        const rejected = try db(place, testing.io, arena, args, &stop, .{});
         try testing.expect(rejected.failed);
     }
-    const described = try db(place, testing.io, arena, "{\"schema\":true}", &stop);
+    const described = try db(place, testing.io, arena, "{\"schema\":true}", &stop, .{});
     try testing.expect(!described.failed);
     try testing.expectEqualStrings(
         "approval: id, at, origin, holder, nonce, body, taken, answer, answered_by, " ++
@@ -1063,6 +1165,154 @@ test "db read: sender tree scope for SQL, joins and transcripts" {
     try testing.expect(std.mem.find(u8, described.text, "vault") == null);
 }
 
+test "db read: the db notes of a trusted tree join the schema and the miss hint" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    // The tables of the reference test, renamed: an external file with project table names
+    // is refused as a copy of project state.
+    var external = try fixture_db(tmp.dir, arena, "example.db");
+    defer external.close();
+    try external.exec(
+        \\CREATE TABLE job (id TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT, supervisor TEXT);
+        \\CREATE TABLE pair (key TEXT, value TEXT);
+    );
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    // A bad entry and a bad field are skipped; the good entry stays.
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = project_notes.FILE, .data =
+        \\{"db": [{"name": "*.db", "note": "ids are yw_...", "tables": {"job": "one row per job"},
+        \\ "joins": ["job j JOIN pair p ON p.key = j.id"],
+        \\ "aliases": {"created_at": "created", "model": "json_extract(note,'$.model')"}},
+        \\ {"name": "x", "bad": 1}, 7]}
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const place: Query.Place = .{
+        .project = external,
+        .planner = external,
+        .session = "",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const trusted: Notes = .{ .root = root };
+    const schema_args = "{\"name\":\"example.db\",\"schema\":true}";
+    const schema_text = try db(place, testing.io, arena, schema_args, &stop, trusted);
+    try testing.expectEqualStrings(
+        \\job: id, state, note, supervisor -- one row per job
+        \\pair: key, value
+        \\join: job j JOIN pair p ON p.key = j.id
+        \\alias: created_at -> created
+        \\alias: model -> json_extract(note,'$.model')
+        \\note: ids are yw_...
+    , schema_text.text);
+    try testing.expect(std.mem.find(u8, schema_text.details_json,
+        \\{"table":"job","columns":"id, state, note, supervisor","note":"one row per job"}
+    ) != null);
+    const column_miss = try db(place, testing.io, arena,
+        \\{"name":"example.db","sql":"SELECT id, created_at FROM job"}
+    , &stop, trusted);
+    try testing.expect(column_miss.failed);
+    try testing.expect(std.mem.endsWith(u8, column_miss.text,
+        \\no such column: created_at; columns of job: id, state, note, supervisor
+        \\alias (project notes): created_at -> created
+        \\note on job: one row per job
+        \\joins: job j JOIN pair p ON p.key = j.id
+        \\note: ids are yw_...
+    ));
+    const alias_miss = try db(place, testing.io, arena,
+        \\{"name":"example.db","sql":"SELECT j.model FROM job j"}
+    , &stop, trusted);
+    try testing.expect(std.mem.find(
+        u8,
+        alias_miss.text,
+        "\nalias (project notes): model -> json_extract(note,'$.model')\n",
+    ) != null);
+    // An untrusted tree (no notes root) gives no notes.
+    const untrusted = try db(place, testing.io, arena, schema_args, &stop, .{});
+    try testing.expectEqualStrings(
+        "job: id, state, note, supervisor\npair: key, value",
+        untrusted.text,
+    );
+    const plain_miss = try db(place, testing.io, arena,
+        \\{"name":"example.db","sql":"SELECT id, created_at FROM job"}
+    , &stop, .{});
+    try testing.expect(std.mem.endsWith(
+        u8,
+        plain_miss.text,
+        "no such column: created_at; columns of job: id, state, note, supervisor",
+    ));
+}
+
+test "db read: the project db notes give the reference miss hints" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scratch: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var project = try fixture_db(tmp.dir, arena, "project.db");
+    defer project.close();
+    try project.exec(
+        \\CREATE TABLE run (id TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT,
+        \\ supervisor TEXT NOT NULL DEFAULT 's_1');
+        \\INSERT INTO run (id, state, note) VALUES ('yw_a', 'running', NULL),
+        \\ ('yw_b', 'ended', 'ok'), ('yw_c', 'ended', 'x');
+        \\CREATE TABLE vault (id TEXT, raw TEXT); INSERT INTO vault VALUES ('v', 'secret');
+        \\CREATE TABLE kv (key TEXT, oauth_token TEXT); INSERT INTO kv VALUES ('k', 't');
+    );
+    try tmp.dir.createDirPath(testing.io, ".ymir");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = project_notes.FILE, .data =
+        \\{"db": [{"name": "project", "note": "ids are yw_...",
+        \\ "tables": {"run": "one row per run"},
+        \\ "joins": ["run r JOIN kv k ON k.key = r.id"], "aliases": {"created_at": "created",
+        \\ "model": "json_extract(note,'$.model')"}}, {"name": "x", "bad": 1}, 7]}
+    });
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const place: Query.Place = .{
+        .project = project,
+        .planner = project,
+        .session = "",
+        .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = root },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    const trusted: Notes = .{ .root = root };
+    // The project target reads a snapshot in the server's project layout, so the table and
+    // column lists are the server's; the notes lines after them are the reference bytes.
+    const Case = struct { sql: []const u8, head: []const u8, tail: []const u8 };
+    const run_notes = "note on run: one row per run\n" ++
+        "joins: run r JOIN kv k ON k.key = r.id\nnote: ids are yw_...";
+    const cases = [_]Case{
+        .{
+            .sql = "SELECT stat FROM run",
+            .head = "no such column: stat; columns of run: id, ",
+            .tail = "; closest: state\n" ++ run_notes,
+        },
+        .{
+            .sql = "SELECT * FROM runs",
+            .head = "no such table: runs; tables: ",
+            .tail = "; closest: run\njoins: run r JOIN kv k ON k.key = r.id\nnote: ids are yw_...",
+        },
+        .{
+            .sql = "SELECT id, created_at FROM run",
+            .head = "no such column: created_at; columns of run: id, ",
+            .tail = "\nalias (project notes): created_at -> created\n" ++ run_notes,
+        },
+        .{
+            .sql = "SELECT r.model FROM run r",
+            .head = "no such column: r.model; columns of run: id, ",
+            .tail = "\nalias (project notes): model -> json_extract(note,'$.model')\n" ++ run_notes,
+        },
+    };
+    for (cases) |case| {
+        const args = try std.json.Stringify.valueAlloc(arena, .{ .sql = case.sql }, .{});
+        const result = try db(place, testing.io, arena, args, &stop, trusted);
+        errdefer std.debug.print("{s}: {s}\n", .{ case.sql, result.text });
+        try testing.expect(result.failed);
+        const head = std.mem.find(u8, result.text, case.head) orelse return error.TestNoHead;
+        try testing.expect(std.mem.endsWith(u8, result.text[head..], case.tail));
+    }
+}
+
 test "db read: external files cannot alias state or disclose credentials" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1090,7 +1340,7 @@ test "db read: external files cannot alias state or disclose credentials" {
     const stop: std.atomic.Value(bool) = .init(false);
     const rows = try db(place, testing.io, arena,
         \\{"name":"example.db","sql":"SELECT value FROM sample; /* a trailing comment */"}
-    , &stop);
+    , &stop, .{});
     try testing.expectEqualStrings("value\nok\n(1 row)", rows.text);
     for ([_][]const u8{
         \\{"name":"example.db","sql":"SELECT api_key FROM sample"}
@@ -1102,7 +1352,7 @@ test "db read: external files cannot alias state or disclose credentials" {
         \\{"name":".ymir/private.db","schema":true}
         ,
     }) |args| {
-        const rejected = try db(place, testing.io, arena, args, &stop);
+        const rejected = try db(place, testing.io, arena, args, &stop, .{});
         try testing.expect(rejected.failed);
     }
 }
