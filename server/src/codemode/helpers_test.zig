@@ -1166,6 +1166,23 @@ test "codemode helpers: a file helper takes the exact bytes of one raw read, wit
     });
 }
 
+test "codemode files: absent module shows candidates and clean read row paths" {
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "local m = require('nope')\ntext(tostring(m))";
+    const received = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+        .stop = &stop,
+    });
+    try testing.expect(received.failed);
+    const candidates = "no file './nope.lua'\n\tno file './nope/init.lua'";
+    const rows = "1,failed,read,nope.lua\n  2,failed,read,nope/init.lua";
+    try testing.expect(std.mem.find(u8, received.text, candidates) != null);
+    try testing.expect(std.mem.find(u8, received.text, rows) != null);
+}
+
 test "codemode files: loadfile, dofile and require read each file through the read tool" {
     try expect_cases(&.{
         .{

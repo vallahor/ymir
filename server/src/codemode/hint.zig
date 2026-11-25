@@ -1447,12 +1447,11 @@ test "codemode hint: a failed command names its log or the non-zero exit" {
 }
 
 test "codemode hint: io, os and require" {
-    try expect_hint(
-        "x = io.open('a')",
-        "[string \"codemode\"]:1: attempt to index a nil value (global 'io')",
-        &.{},
-        "io, os and require do not exist: use tools.read, tools.write or tools.bash.",
-    );
+    const want = "io, os and require do not exist: use tools.read, tools.write or tools.bash.";
+    inline for (.{ "io", "os", "require" }) |name| {
+        try expect_hint("", "attempt to index a nil value (global '" ++ name ++ "')", &.{}, want);
+    }
+    try expect_hint("x = io.open('a')", "a: No such file or directory", &.{}, "");
 }
 
 test "codemode hint: lines or items of a text result" {

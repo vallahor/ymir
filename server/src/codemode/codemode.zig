@@ -4339,6 +4339,8 @@ fn call_what(arena: Allocator, place: Place, args_json: []const u8) Allocator.Er
             if (place.io) |io| {
                 text = try coordination_module.path_display(arena, io, place.root, text);
             }
+            // A relative row path needs no leading current-folder component.
+            while (text.len > 2 and std.mem.startsWith(u8, text, "./")) text = text[2..];
         }
         if (parts.items.len > 0) try parts.append(arena, ' ');
         try parts.appendSlice(arena, text);
@@ -4878,5 +4880,5 @@ test "codemode call_what: a call's path shows relative to the run's folder, as a
     }
     // No I/O: the path as the script gave it.
     const args = "{\"path\":\"./foo.lua\",\"action\":\"x\"}";
-    try testing.expectEqualStrings("./foo.lua x", try call_what(arena, .{ .root = root }, args));
+    try testing.expectEqualStrings("foo.lua x", try call_what(arena, .{ .root = root }, args));
 }
