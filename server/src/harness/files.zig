@@ -1905,6 +1905,8 @@ const GrepFile = struct {
     data: []const u8,
     lines: []const []const u8,
     matches: []const Match,
+    records: ?[]const Record = null,
+    source_lines: []const []const u8 = &.{},
     /// A grammar reads the file.
     grammar: bool,
 };
@@ -1989,7 +1991,7 @@ const GrepRun = struct {
         for (file.matches, 0..) |match, index| {
             if (run.rows.items.len >= run.limit) return;
             if (index == 0) defs = try run.defs_of(scratch, file);
-            const line = match.index + 1;
+            const line = if (file.records) |records| records[match.index].line else match.index + 1;
             const text = std.mem.trimEnd(u8, file.lines[match.index], "\r");
             const entries: []const read_defs.Entry = if (defs) |found| found.entries else &.{};
             const owner = read_defs.innermost(entries, line, false);
@@ -2037,12 +2039,13 @@ const GrepRun = struct {
         var picks: std.ArrayList(read_defs.Entry) = .empty;
         var next: usize = 0;
         for (file.matches) |match| {
-            const start = @max(next, match.index -| run.context_lines);
-            const end = @min(file.lines.len, @as(usize, match.index) + run.context_lines + 1);
+            // rg already selected the context. Its rows need no second window.
+            const start = if (file.records != null) next else @max(next, match.index -| run.context_lines);
+            const end = if (file.records != null) file.lines.len else @min(file.lines.len, @as(usize, match.index) + run.context_lines + 1);
             for (start..end) |index| {
                 run.line_total += 1;
                 if (run.plain.items.len >= run.limit) continue;
-                const line: u32 = @intCast(index + 1);
+                const line: u32 = if (file.records) |records| records[index].line else @intCast(index + 1);
                 const context = !matched[index];
                 var suffix: []const u8 = "";
                 var definition: ?read_defs.Enclosing = null;
@@ -2144,7 +2147,7 @@ const GrepRun = struct {
             next = end;
         }
         if (run.bodies) |*bodies| {
-            try bodies.add(run.arena, scratch, file.shown, file.lines, picks.items, run.structured);
+            try bodies.add(run.arena, scratch, file.shown, file.source_lines, picks.items, run.structured);
         }
     }
 
@@ -2500,7 +2503,8 @@ fn search_details(arena: std.mem.Allocator, used: Searcher.Backend, wanted: Sear
     return json(arena, .{ .search = names.get(used), .wanted = names.get(wanted) });
 }
 
-const LineHits = std.AutoHashMapUnmanaged(u32, []const u8);
+const Record = struct { line: u32, value: []const u8, matched: bool };
+const LineHits = std.ArrayList(Record);
 const PathHits = std.StringHashMapUnmanaged(LineHits);
 const GrepRoute = union(enum) { walk, fff: Searcher.Found, rg: PathHits, failure: []const u8 };
 
@@ -2543,12 +2547,16 @@ fn grep_route(
         if (request.one) {
             if (!std.mem.eql(u8, path, full)) continue;
         } else if (!safe_search_path(name)) continue;
-        const number, const value = std.mem.cutScalar(u8, row, ':') orelse continue;
-        const n = std.fmt.parseUnsigned(u32, number, 10) catch continue;
+        const split = std.mem.findAny(u8, row, ":-") orelse continue;
+        const n = std.fmt.parseUnsigned(u32, row[0..split], 10) catch continue;
         if (n == 0) continue;
         const file = try paths.getOrPut(arena, name);
         if (!file.found_existing) file.value_ptr.* = .empty;
-        try file.value_ptr.put(arena, n - 1, value);
+        try file.value_ptr.append(arena, .{
+            .line = n,
+            .value = row[split + 1 ..],
+            .matched = row[split] == ':',
+        });
     }
     return .{ .rg = paths };
 }
@@ -2758,40 +2766,42 @@ pub fn grep(
             continue;
         }
         const loaded = load(scratch, context, file_full, GREP_FILE_BYTES_MAX);
-        const bytes = loaded catch |err| switch (err) {
+        const records = if (route == .rg) route.rg.get(file).?.items else null;
+        const data = loaded catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => continue,
-            // A file it cannot read fails the search: its matches would be missing.
-            else => |cause| {
+            error.StreamTooLong => if (records != null) "" else continue,
+            else => |cause| if (records != null) "" else {
                 if (context.library_root != null or is_link(context.io, file_full)) continue;
-                return fail(arena, "cannot read {s}: {s}", .{
-                    file_full,
-                    missing_path.word(cause),
-                });
+                return fail(arena, "cannot read {s}: {s}", .{ file_full, missing_path.word(cause) });
             },
         };
-        if (bytes.len > GREP_FILE_BYTES_MAX) continue;
-        if (has_nul(bytes)) {
+        const bytes = if (data.len <= GREP_FILE_BYTES_MAX) data else if (records != null) "" else continue;
+        if (records == null and has_nul(bytes)) {
             if (kind != .directory) return .{ .text = "Binary file (NUL bytes): not searched" };
-            if (route != .rg) continue;
+            continue;
         }
+        var source: std.ArrayList([]const u8) = .empty;
         var lines: std.ArrayList([]const u8) = .empty;
         var matches: std.ArrayList(Match) = .empty;
-        const hits = if (route == .rg) route.rg.get(file) else null;
-        var rest: []const u8 = bytes;
-        while (rest.len > 0 and lines.items.len < LINES_MAX) {
-            const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-            const matched = if (hits) |rows| rows.get(@intCast(lines.items.len)) else null;
-            const line = matched orelse rest[0..end];
-            rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
-            // The machine keeps the lists it grows: they take the call's arena, not the file's.
-            const located = if (hits == null or matched != null) matcher.find(arena, line) else null;
-            if (located orelse if (matched != null) @as(?usize, 0) else null) |column| {
-                try matches.append(scratch, .{ .index = @intCast(
-                    lines.items.len,
-                ), .column = @intCast(@min(column, std.math.maxInt(u32))) });
+        if (records) |rows| {
+            for (rows, 0..) |row, index| {
+                try lines.append(scratch, row.value);
+                if (!row.matched) continue;
+                try matches.append(scratch, .{ .index = @intCast(index), .column = @intCast(matcher.find(arena, row.value) orelse 0) });
             }
-            try lines.append(scratch, line);
+        }
+        if (records == null or form == .body) {
+            var rest = bytes;
+            while (rest.len > 0 and source.items.len < LINES_MAX) {
+                const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
+                const line = rest[0..end];
+                rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
+                if (records == null) if (matcher.find(arena, line)) |column| {
+                    try matches.append(scratch, .{ .index = @intCast(source.items.len), .column = @intCast(column) });
+                };
+                try source.append(scratch, line);
+            }
+            if (records == null) lines = source;
         }
         if (matches.items.len == 0) continue;
         run.total += matches.items.len;
@@ -2810,6 +2820,8 @@ pub fn grep(
             .data = bytes,
             .lines = lines.items,
             .matches = matches.items,
+            .records = records,
+            .source_lines = source.items,
             .grammar = finder.language(file_full) != null,
         };
         switch (form) {
@@ -4353,6 +4365,31 @@ test "harness files: searches omit a refused descendant and keep the admitted si
         try testing.expect(std.mem.find(u8, outline.text, "omitted") == null);
         try testing.expect(std.mem.find(u8, outline.text, "visible") != null);
     }
+}
+
+test "harness files: rg records survive the enrichment limit with their context" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    const contents = try arena.alloc(u8, GREP_FILE_BYTES_MAX + 1);
+    @memset(contents, 'x');
+    try fixture.put("big.txt", contents);
+    try fixture.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "rg",
+        .flags = .{ .permissions = .fromMode(0o700) },
+        .data = "#!/bin/sh\nprintf './big.txt\\0004000000-before\\n" ++
+            "./big.txt\\0004000001:hit\\n./big.txt\\0004000002-after\\n'\n",
+    });
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{ .path_env = fixture.context.root, .order = .rg });
+    const result = try grep(arena, &fixture.context, Args.parse(arena,
+        \\{"pattern":"hit","context":1001,"expand":"none"}
+    ), false, .{ .searcher = &searcher, .stop = .after_ms(testing.io, null, 5000) });
+    try testing.expectEqualStrings("big.txt-4000000-before\nbig.txt:4000001:hit\n" ++
+        "big.txt-4000002-after\n", result.text);
 }
 
 test "harness files: rg supplies the matched lines and its errors" {
