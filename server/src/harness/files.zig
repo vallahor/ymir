@@ -4773,6 +4773,40 @@ test "harness files: rg records survive the enrichment limit with their context"
         "big.txt-4000002-after\n", result.text);
 }
 
+test "harness files: real rg keeps sample names and excludes protected names" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var searcher: Searcher = .init(testing.allocator, testing.io, fixture.context.root);
+    defer searcher.deinit();
+    try searcher.configure(.{
+        .order = .rg,
+        .path_env = try testing.environ.getAlloc(arena, "PATH"),
+    });
+    if (searcher.rg == null) return error.SkipZigTest;
+    const keep = [_][]const u8{
+        ".env.sample",
+        ".env.dist",
+        ".env.example",
+        ".env.template",
+        ".env.local.sample",
+        ".environment",
+    };
+    const omit = [_][]const u8{ ".env", ".env.", ".env.secret", ".env.samplex", ".env.xtemplate" };
+    for (keep ++ omit) |name| try fixture.put(name, "a\n");
+    const stop: Stop = .{ .io = testing.io };
+    const output = (try searcher.rg_paths(arena, fixture.context.root, "*", stop)).?;
+    try testing.expect(output == .bytes);
+    for (keep ++ omit, 0..) |name, index| {
+        var paths = std.mem.splitScalar(u8, output.bytes, 0);
+        const listed = while (paths.next()) |path| {
+            if (std.mem.eql(u8, name, std.fs.path.basename(path))) break true;
+        } else false;
+        try testing.expectEqual(index < keep.len, listed);
+    }
+}
+
 test "harness files: rg supplies the matched lines and its errors" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
@@ -4806,10 +4840,14 @@ test "harness files: rg supplies the matched lines and its errors" {
     try testing.expectEqualStrings("a.txt:2:backend row\n", hit.text);
     try testing.expectEqualStrings("{\"search\":\"rg\"}", hit.details_json);
     const arguments = try disk(&fixture, "arguments");
-    try testing.expect(std.mem.startsWith(u8, arguments, "--no-config\n--line-number\n" ++
+    try testing.expectEqualStrings("--no-config\n--line-number\n" ++
         "--with-filename\n--no-heading\n--color\nnever\n--null\n-i\n-F\n-g\n*.txt\n" ++
-        "-g\n!.git\n-g\n!.env\n-g\n!.env.\n-g\n!.env.{"));
-    try testing.expect(std.mem.endsWith(u8, arguments, "}\n-e\na.b\n.\n"));
+        "-g\n!.git\n-g\n!.env\n-g\n!.env.\n-g\n" ++
+        "!.env.{*[^et],e,*[^lt]e,le,*[^p]le,ple,*[^m]ple,mple,*[^a]mple,ample," ++
+        "*[^sx]ample,*[^.]sample,xample,*[^e]xample,*[^.]example,te,*[^a]te,ate," ++
+        "*[^l]ate,late,*[^p]late,plate,*[^m]plate,mplate,*[^e]mplate,emplate," ++
+        "*[^t]emplate,*[^.]template,t,*[^s]t,st,*[^i]st,ist,*[^d]ist,*[^.]dist}" ++
+        "\n-e\na.b\n.\n", arguments);
     const missed = try grep(arena, &fixture.context, Args.parse(arena,
         \\{"pattern":"000"}
     ), false, search);

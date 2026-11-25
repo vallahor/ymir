@@ -2384,9 +2384,8 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     const root = fixture.root;
-    // This search tests the rg exclusion; a builtin positive glob can enter .ymir/local.
+    // With rg installed the default find skips scratch. A builtin positive glob can enter it.
     try fixture.harness.search.configure(.{
-        .order = .rg,
         .path_env = try testing.environ.getAlloc(arena, "PATH"),
     });
     if (fixture.harness.search.rg == null) return error.SkipZigTest;
@@ -2394,6 +2393,21 @@ test "harness: the scratch folder and ymir's state stay out of find and grep" {
     try put_file(root, ".ymir/local/tmp/w1/copy/a.odin", "package a // scratch_needle\n");
     try put_file(root, "src/a.odin", "package a\n");
     try put_file(root, ".ymir/local/project.json", "{}");
+    try testing.expectEqual(.fff, fixture.harness.search.order.load(.acquire));
+    const default = fixture.harness.run(
+        arena,
+        .find,
+        "{\"pattern\":\"*\"}",
+        false,
+        &fixture.no_stop,
+        .direct,
+    );
+    try testing.expectEqualStrings(
+        "summary: 1 file in 1 folder\n\"src/\"[1]: a.odin\n",
+        default.text,
+    );
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", default.details_json);
+    fixture.harness.search.set_order(.rg);
     const Case = struct { tool: catalog.Kind, args: []const u8 };
     var failed: u32 = 0;
     for ([_]Case{
