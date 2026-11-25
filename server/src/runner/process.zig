@@ -749,6 +749,8 @@ pub fn run(
         .stamps = loaded.stamps,
         .tree_trusted = workspace_trust.trusted,
         .walk_home = true,
+        // A worker's too: the project's `.ymir/local/tmp/<run id>`.
+        .scratch = try paths.run_file(arena, os, root, .scratch, session_id),
     }) catch return fail.send(
         out,
         session_id,
@@ -3425,6 +3427,9 @@ const SessionTools = struct {
         tree_trusted: bool,
         /// Walk the home for its secrets in the background (a session's tools).
         walk_home: bool = false,
+        /// The session's scratch folder (`.ymir/local/tmp/<id>`); empty: none. `start` makes
+        /// it, and the shells may write in it.
+        scratch: []const u8 = "",
     };
 
     /// The profile and the list live in `arena` and `gpa`; `arena` must outlive the tools.
@@ -3486,8 +3491,14 @@ const SessionTools = struct {
                 try std.process.currentPathAlloc(io, arena), socket,
             }),
         };
+        // The shells write in the scratch folder: it is there before the first one.
+        if (inputs.scratch.len > 0) std.Io.Dir.cwd().createDirPath(io, inputs.scratch) catch |err| {
+            std.log.warn("sandbox: the scratch folder was not made: {t}", .{err});
+        };
+        const trees = try Profile.session_trees(arena, io, inputs.root, inputs.scratch);
         const profile = try Profile.build(arena, io, .{
-            .write = &.{inputs.root},
+            .write = trees.write,
+            .rules = trees.rules,
             .read_only_files = protected,
             .sockets_deny = sockets,
             .home = inputs.home,
@@ -6231,6 +6242,223 @@ test "runner process: a session's bash call runs in the sandbox and its network 
     try testing.expect(std.mem.find(u8, output, "locked/x: Operation not permitted") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/locked/x", .{}));
 }
+/// One sandboxed write of a session's bash profile: the command (from the session root), the
+/// file it writes (from the fixture base) and whether the profile lets the write through.
+const SandboxRow = struct {
+    command: []const u8,
+    file: []const u8,
+    written: bool,
+};
+
+/// Starts the session tools on `root` with `scratch` and runs each row in the Seatbelt profile
+/// of its shells. `named` is the list of writable trees that the refusal line names.
+fn expect_sandbox_rows(
+    base: []const u8,
+    root: []const u8,
+    scratch: []const u8,
+    named: []const []const u8,
+    rows: []const SandboxRow,
+) !void {
+    const testing = std.testing;
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var sandbox_guard = guard_module.detect(gpa, io, .seatbelt);
+    const home = try std.fs.path.join(arena, &.{ base, "home" });
+    const temp = try std.fs.path.join(arena, &.{ base, "t", "T" });
+    var stack = settings_layers.empty_stack();
+    const roots: PolicyGate.Roots = .{
+        .home = home,
+        .project = root,
+        .workspace = root,
+        .tmp = temp,
+    };
+    var policy = try PolicyGate.load_settings(gpa, &stack, roots, null, .main, null);
+    defer policy.deinit();
+    var system_clock: SystemClock = .init(io);
+    var session_tools: SessionTools = undefined;
+    try session_tools.start(gpa, io, system_clock.clock(), arena, .{
+        .tree_trusted = true,
+        .root = root,
+        .home = home,
+        .temp = temp,
+        .scratch = scratch,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .policy = &policy,
+        .stack = &stack,
+        .spill_dir = try std.fs.path.join(arena, &.{ base, "spill" }),
+        .spill_run = 1,
+        .guard = sandbox_guard,
+        .bash = "/bin/bash",
+    });
+    defer session_tools.deinit(gpa, io);
+    const profile = session_tools.profiles[0].?;
+    var wrong: u32 = 0;
+    for (rows) |row| {
+        var missing: guard_module.Capabilities = .empty;
+        var output = try guard_module.run(gpa, io, system_clock.clock(), &sandbox_guard, .{
+            .profile = &profile,
+            .options = .{
+                .argv = &.{ "/bin/bash", "-c", row.command },
+                .env = &.{"PATH=/usr/bin:/bin"},
+                .cwd = root,
+            },
+        }, 20 * std.time.ns_per_s, &missing);
+        defer output.deinit(gpa);
+        const path = try std.fs.path.join(arena, &.{ base, row.file });
+        const written = if (std.Io.Dir.cwd().statFile(io, path, .{})) |_| true else |_| false;
+        if (written == row.written) continue;
+        wrong += 1;
+        std.debug.print("row `{s}`: written {}, want {}\n{s}\n", .{
+            row.command,
+            written,
+            row.written,
+            output.stderr,
+        });
+    }
+    try testing.expectEqual(0, wrong);
+    // No command made the scratch folder: the start did.
+    const folder = try std.Io.Dir.cwd().statFile(io, scratch, .{});
+    try testing.expectEqual(.directory, folder.kind);
+    try testing.expectEqual(named.len, profile.write_named.len);
+    for (named, profile.write_named) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "runner process: the bash profile of a project keeps ymir's state read-only" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    if (!guard_module.detect(testing.allocator, io, .seatbelt).available) {
+        return error.SkipZigTest;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "main/.git/hooks", "main/.ymir/local/sessions", "home", "t/T" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+    }
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const main = try std.fs.path.join(arena, &.{ base, "main" });
+    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/s_1" });
+    try expect_sandbox_rows(base, main, scratch, &.{
+        main,
+        try std.fs.path.join(arena, &.{ main, ".git" }),
+        try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees" }),
+        scratch,
+    }, &.{
+        .{
+            .command = "cd .git && echo g > probe-git.txt",
+            .file = "main/.git/probe-git.txt",
+            .written = true,
+        },
+        .{
+            .command = "echo s > .ymir/local/probe-state.txt",
+            .file = "main/.ymir/local/probe-state.txt",
+            .written = false,
+        },
+        .{
+            .command = "mkdir -p .ymir/local/tmp/none && echo t > .ymir/local/tmp/none/probe.txt",
+            .file = "main/.ymir/local/tmp/none/probe.txt",
+            .written = false,
+        },
+        .{
+            .command = "echo t > .ymir/local/tmp/s_1/probe.txt",
+            .file = "main/.ymir/local/tmp/s_1/probe.txt",
+            .written = true,
+        },
+        .{
+            .command = "mkdir -p .ymir/local/worktrees && echo w > .ymir/local/worktrees/probe.txt",
+            .file = "main/.ymir/local/worktrees/probe.txt",
+            .written = true,
+        },
+        .{
+            .command = "echo h > .git/hooks/probe-hook.txt",
+            .file = "main/.git/hooks/probe-hook.txt",
+            .written = false,
+        },
+        .{ .command = "echo o > ../outside.txt", .file = "outside.txt", .written = false },
+    });
+}
+
+test "runner process: the bash profile of a worker writes its worktree, git and its scratch" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const testing = std.testing;
+    const io = testing.io;
+    if (!guard_module.detect(testing.allocator, io, .seatbelt).available) {
+        return error.SkipZigTest;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{
+        "main/.git/hooks",
+        "main/.git/worktrees/w1",
+        "main/.ymir/local/worktrees/w1",
+        "home",
+        "t/T",
+    }) |dir| try tmp.dir.createDirPath(io, dir);
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const main = try std.fs.path.join(arena, &.{ base, "main" });
+    const worktree = try std.fs.path.join(arena, &.{ main, ".ymir/local/worktrees/w1" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main/.ymir/local/worktrees/w1/.git",
+        .data = try arena.print("gitdir: {s}/.git/worktrees/w1\n", .{main}),
+    });
+    const scratch = try std.fs.path.join(arena, &.{ main, ".ymir/local/tmp/w1" });
+    try expect_sandbox_rows(base, worktree, scratch, &.{
+        worktree,
+        try std.fs.path.join(arena, &.{ main, ".git" }),
+        scratch,
+    }, &.{
+        .{
+            .command = "echo a > probe-own.txt",
+            .file = "main/.ymir/local/worktrees/w1/probe-own.txt",
+            .written = true,
+        },
+        .{
+            .command = "echo g > ../../../../.git/probe-common.txt",
+            .file = "main/.git/probe-common.txt",
+            .written = true,
+        },
+        .{
+            .command = "echo h > ../../../../.git/hooks/probe-hook.txt",
+            .file = "main/.git/hooks/probe-hook.txt",
+            .written = false,
+        },
+        .{
+            .command = "echo s > ../../probe-main-state.txt",
+            .file = "main/.ymir/local/probe-main-state.txt",
+            .written = false,
+        },
+        .{
+            .command = "mkdir -p ../w2 && echo o > ../w2/probe.txt",
+            .file = "main/.ymir/local/worktrees/w2/probe.txt",
+            .written = false,
+        },
+        .{
+            .command = "mkdir -p .ymir/local && echo s > .ymir/local/probe-own-state.txt",
+            .file = "main/.ymir/local/worktrees/w1/.ymir/local/probe-own-state.txt",
+            .written = false,
+        },
+        .{
+            .command = "echo t > ../../tmp/w1/probe.txt",
+            .file = "main/.ymir/local/tmp/w1/probe.txt",
+            .written = true,
+        },
+        .{
+            .command = "echo m > ../../../../probe-main.txt",
+            .file = "main/probe-main.txt",
+            .written = false,
+        },
+    });
+}
+
 test "runner process: one codemode call runs scout, read outline and lsp through the session catalog" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
