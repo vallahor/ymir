@@ -52,6 +52,20 @@ pub const Refusal = struct { line: []const u8 = "", secret: []const u8 = "" };
 
 /// The check of `op` on `arg`: a path (read, write), a command (process) or a name (env).
 pub fn check(arena: Allocator, profile: Profile, op: Op, arg: []const u8) Allocator.Error!Refusal {
+    return check_path_or_name(arena, profile, op, arg) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PathUnresolved, error.NotAbsolute => .{
+            .line = "ymir: the sandbox cannot resolve this path; no file access is allowed.\n",
+        },
+    };
+}
+
+fn check_path_or_name(
+    arena: Allocator,
+    profile: Profile,
+    op: Op,
+    arg: []const u8,
+) SandboxProfile.PathError!Refusal {
     switch (op) {
         .read => return hidden(arena, profile, arg, try real_of(arena, profile, arg)),
         .write => return write(arena, profile, arg),
@@ -71,13 +85,16 @@ pub fn absolute(arena: Allocator, profile: Profile, path: []const u8) Allocator.
 }
 
 /// `absolute` with its symlinks resolved when the profile has I/O.
-fn real_of(arena: Allocator, profile: Profile, path: []const u8) Allocator.Error![]const u8 {
+fn real_of(
+    arena: Allocator,
+    profile: Profile,
+    path: []const u8,
+) SandboxProfile.PathError![]const u8 {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.PathUnresolved;
     const full = try absolute(arena, profile, path);
     const io = profile.io orelse return full;
-    return SandboxProfile.real_path_lenient(arena, io, full) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotAbsolute => full,
-    };
+    if (full.len >= std.fs.max_path_bytes) return error.PathUnresolved;
+    return SandboxProfile.resolve_following_path(arena, io, full);
 }
 
 /// `path` as a tool shows it: relative to cwd inside it.
@@ -93,7 +110,7 @@ fn hidden(
     profile: Profile,
     path: []const u8,
     abs: []const u8,
-) Allocator.Error!Refusal {
+) SandboxProfile.PathError!Refusal {
     if (profile.sandbox) |sandbox| for (sandbox.hide) |item| {
         if (!SandboxProfile.in_tree(abs, try real_of(arena, profile, item.path))) continue;
         const shown = try display(arena, profile, path);
@@ -112,7 +129,7 @@ fn hidden(
 }
 
 /// A write (create, change, remove or rename) of `path`.
-fn write(arena: Allocator, profile: Profile, path: []const u8) Allocator.Error!Refusal {
+fn write(arena: Allocator, profile: Profile, path: []const u8) SandboxProfile.PathError!Refusal {
     const abs = try real_of(arena, profile, path);
     const refusal = try hidden(arena, profile, path, abs);
     if (refusal.line.len > 0) return refusal;

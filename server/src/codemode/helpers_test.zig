@@ -3852,6 +3852,40 @@ test "codemode io: a secret path and a write outside the write roots are refused
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "outside.txt", .{}));
 }
 
+test "codemode io: a dangling link and an unresolved effect path start no write" {
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "work", .default_dir);
+    try tmp.dir.symLink(io, "../outside", "work/link", .{});
+    try tmp.dir.symLink(io, "loop", "work/loop", .{});
+    const work = try tmp.dir.realPathFileAlloc(io, "work", arena);
+    const sandbox: SandboxProfile = .{ .write_roots = &.{work} };
+    var fixture: CapFixture = .{ .profile = .{
+        .cwd = work,
+        .io = io,
+        .sandbox = &sandbox,
+        .on = true,
+    } };
+    var fake: Fake = .{ .arena = arena };
+    var stop: std.atomic.Value(bool) = .init(false);
+    const code = "local f, a = io.open('link', 'w'); local g, b = io.open('loop', 'w'); " ++
+        "return tostring(f)..'|'..a..'|'..tostring(g)..'|'..b";
+    const result = try codemode.run(testing.allocator, arena, fake.catalog(), code, .{
+        .stop = &stop,
+        .cap_source = fixture.source(),
+    });
+    try testing.expect(!result.failed);
+    try testing.expect(std.mem.startsWith(u8, result.text, "nil|link: ymir: the OS sandbox"));
+    const unresolved = "|nil|loop: ymir: the sandbox cannot resolve this path";
+    try testing.expect(std.mem.find(u8, result.text, unresolved) != null);
+    try testing.expectEqualStrings("", fake.calls.items);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "outside", .{}));
+}
+
 test "codemode io: a grant card refreshes the profile once and a decline does not read" {
     const cards = @import("../runner/ask_card.zig");
     const path = "/fixture/.private/item";

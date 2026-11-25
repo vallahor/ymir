@@ -415,10 +415,14 @@ pub const ChildSandbox = struct {
         return .{ .guard = guard, .base = base, .own = own, .setting = setting };
     }
 
-    fn at_start(child: ChildSandbox, storage: *Profile) ?stdio.Sandbox {
+    fn at_start(
+        child: ChildSandbox,
+        arena: std.mem.Allocator,
+        storage: *Profile,
+    ) std.mem.Allocator.Error!?stdio.Sandbox {
         if (!child.setting.on()) return null;
         const base = child.base.* orelse return null;
-        storage.* = claude_settings.sandbox_profile(base, child.own);
+        storage.* = try claude_settings.sandbox_profile(arena, base, child.own);
         return .{ .guard = child.guard, .profile = storage };
     }
 };
@@ -440,16 +444,17 @@ test "claude child reads the sandbox switch at launch" {
         .on_fn = Setting.read,
     });
     var storage: Profile = undefined;
-    try std.testing.expect(child.at_start(&storage) == null);
+    try std.testing.expect((try child.at_start(std.testing.allocator, &storage)) == null);
     base = .{ .sockets_deny = &.{"/new"} };
     setting.on = true;
-    const sandbox = child.at_start(&storage) orelse return error.TestUnexpectedResult;
+    const sandbox = (try child.at_start(std.testing.allocator, &storage)) orelse
+        return error.TestUnexpectedResult;
     const profile = sandbox.profile orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("/new", profile.sockets_deny[0]);
     try std.testing.expectEqualStrings("/own", profile.own[0]);
     try std.testing.expectEqual(Profile.NetMode.on, profile.net.mode);
     setting.on = false;
-    try std.testing.expect(child.at_start(&storage) == null);
+    try std.testing.expect((try child.at_start(std.testing.allocator, &storage)) == null);
 }
 
 pub const Config = struct {
@@ -484,7 +489,6 @@ const BlockType = enum { text, tool_use, tool_result };
 const ClaudeTool = enum { Bash, Read, Edit, MultiEdit, Write, Glob, Grep, LS, Task, Agent };
 
 pub const ClaudeAgent = struct {
-    launch_profile: Profile = .{},
     gpa: std.mem.Allocator,
     io: std.Io,
     clock: Clock,
@@ -1372,12 +1376,13 @@ pub const ClaudeAgent = struct {
             .env = claude.config.env,
             .cwd = claude.config.cwd,
         };
+        var storage: Profile = undefined;
         claude.host.start(
             claude.gpa,
             claude.io,
             claude.clock,
             &.{spawn},
-            if (claude.config.sandbox) |child| child.at_start(&claude.launch_profile) else null,
+            if (claude.config.sandbox) |child| try child.at_start(arena, &storage) else null,
         ) catch return START_FAILED_TEXT;
         const fd = claude.host.socket(0) orelse {
             claude.host.deinit();
