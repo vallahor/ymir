@@ -396,11 +396,13 @@ const RULES = [_]Rule{
         .failed = true,
     },
     .{
-        .name = "bash",
-        .has = "py-spy dump",
-        .text = "Thread_0: main\n  frame 1",
-        .details = "{\"exit\":0}",
+        .name = "proc_stack",
+        .has = "\"pid\":202",
+        .text = "stacks: pid 202 is not a running process this agent started",
+        .details = "",
+        .failed = true,
     },
+    .{ .name = "proc_stack", .has = "", .text = "Thread_0: main\n  frame 1", .details = "" },
     .{
         .name = "bash",
         .has = "\"status_only\":true",
@@ -506,6 +508,8 @@ const Fake = struct {
         try fake.calls.print(fake.arena, "{s} {s}\n", .{ name, args_json });
         const id: CallId = @fromBackingInt(@intCast(fake.results.items.len));
         const result = if (fake.git_root) |root| blk: {
+            // git{blame=} reads the file: the fake gives its exact bytes as read raw=true does.
+            if (std.mem.eql(u8, name, "read")) break :blk try fake.read(root, args_json);
             if (!structured or !std.mem.eql(u8, name, "bash")) return error.UnknownTool;
             const args = std.json.parseFromSliceLeaky(
                 struct { command: []const u8 },
@@ -520,6 +524,30 @@ const Fake = struct {
         } else try answer(fake.arena, name, args_json);
         try fake.results.append(fake.arena, result);
         return id;
+    }
+
+    fn read(fake: *Fake, root: []const u8, args_json: []const u8) error{OutOfMemory}!Result {
+        const args = std.json.parseFromSliceLeaky(
+            struct { path: []const u8, raw: bool },
+            fake.arena,
+            args_json,
+            .{},
+        ) catch return .{ .text = "bad read arguments", .failed = true };
+        const full = try std.fs.path.join(fake.arena, &.{ root, args.path });
+        const content = std.Io.Dir.cwd().readFileAlloc(
+            testing.io,
+            full,
+            fake.arena,
+            .limited(1 << 20),
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .text = "no such file", .failed = true },
+        };
+        return .{ .text = "", .details_json = try std.json.Stringify.valueAlloc(
+            fake.arena,
+            .{ .path = args.path, .content = content },
+            .{},
+        ) };
     }
 
     fn wait(context: *anyopaque, id: CallId, arena: Allocator) error{OutOfMemory}!Result {
@@ -2654,6 +2682,12 @@ test "codemode helpers: gate, tests, headless and transcript take the reference 
             .text = "(no output)",
             .seen = "transcript {\"last\":5}",
         },
+        // A fraction and a table filter reach the db read, which refuses them.
+        .{
+            .source = "pcall(transcript, {limit=10.5, role={}, tool=false})",
+            .text = "(no output)",
+            .seen = "transcript {\"limit\":10.5,\"role\":{}}",
+        },
     };
     for (transcript_cases) |c| {
         var desk: Desk = .{ .arena = arena };
@@ -2667,6 +2701,58 @@ test "codemode helpers: gate, tests, headless and transcript take the reference 
         );
         try testing.expectEqualStrings(c.text, result.text);
         try testing.expectEqualStrings(c.seen, desk.seen);
+    }
+}
+
+test "codemode helpers: the caller selects the tools.wait binding" {
+    const Coordination = @import("../runner/coordination.zig");
+    var clock: @import("../clock.zig").FakeClock = .{};
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var inner: Fake = .{ .arena = arena, .tools = &.{} };
+    var stop: std.atomic.Value(bool) = .init(false);
+    for ([_]bool{ false, true }) |worker| {
+        var coordination: Coordination = undefined;
+        try coordination.open(gpa, testing.io, clock.clock(), .{
+            .project_db = ":memory:",
+            .planner_db = ":memory:",
+            .caller = .{
+                .id = if (worker) "yw_test" else "sup:s1",
+                .role = if (worker) .worker else .main,
+                .session = "s1",
+                .cwd = "/p",
+            },
+        });
+        defer coordination.deinit();
+        const catalog = try coordination.catalog(inner.catalog());
+        const options: codemode.Options = .{
+            .stop = &stop,
+            .coordination = coordination.helpers(),
+        };
+        const missing = "worker: no worker absent";
+        const script = "return select(2, pcall(tools.wait, " ++
+            "{['for']=false, ids={'absent'}, seconds=0}))";
+        const result = try codemode.run(gpa, arena, catalog, script, options);
+        const expected = if (worker) "wait: the arguments are not JSON" else missing;
+        try testing.expectEqualStrings(expected, result.text);
+        for ([_][]const u8{ "wait", "tools.read_mail" }) |name| {
+            const source = try arena.print("return select(2, pcall({s}, " ++
+                "{{ids={{'absent'}}, seconds=0}}))", .{name});
+            const helper = try codemode.run(gpa, arena, catalog, source, options);
+            try testing.expectEqualStrings(missing, helper.text);
+        }
+        try testing.expect(coordination.turn_wait() == null);
+        if (worker) {
+            const valid = "return tools.wait{['for']='message', arg='sender'}";
+            const turn = try codemode.run(gpa, arena, catalog, valid, options);
+            const waiting = "Waiting: your turn ends here; you go on when it comes.";
+            try testing.expectEqualStrings(waiting, turn.text);
+            const pending = coordination.turn_wait() orelse return error.TestNoWait;
+            try testing.expectEqual(.message, pending.kind);
+            try testing.expectEqualStrings("sender", pending.arg);
+        }
     }
 }
 
@@ -2735,11 +2821,22 @@ test "codemode helpers: an empty list of a helper is [], a plain empty table is 
             .source = "return json.encode(pick({items={}}, {'a'}).items)..' '..json.encode({})",
             .text = "[] {}",
         },
-        // in tool arguments an empty table is an empty list; the script's table does not change
+        // In tool arguments an empty table is an empty object, as json.encode writes it;
+        // json.array{} is an empty list. The script's table does not change.
         .{
             .source = "local a = {} tools.read{path='z', symbols=a} return json.encode(a)",
             .text = "{}",
+            .calls = "read {\"path\":\"z\",\"symbols\":{}}\n",
+        },
+        .{
+            .source = "tools.read{path='z', symbols=json.array{}} return json.encode({})",
+            .text = "{}",
             .calls = "read {\"path\":\"z\",\"symbols\":[]}\n",
+        },
+        // read_lines with lines={} asks for no line: it reads nothing.
+        .{
+            .source = "return json.encode(read_lines{path='gone.lua', lines={}})",
+            .text = "{\"items\":[],\"missing\":[],\"path\":\"gone.lua\",\"text\":\"\"}",
         },
     });
 }
@@ -2756,27 +2853,23 @@ test "codemode helpers: is_field takes each named field and expect, nothing else
     try testing.expect(!helpers.is_field(.me, "id"));
 }
 
-const PS_CALL = "bash {\"command\":\"ps -eo pid=,ppid=,etime=,rss=,args=\"}\n";
+/// The catalog of a session with coordination: stacks{} reads the stack through proc_stack.
+const STACK_TOOLS = TOOLS ++ [_]Tool{
+    .{ .name = "proc_stack", .description = "", .schema_json = "{}", .effect = .read },
+};
 
-test "codemode helpers: stacks takes a pid and refuses a process this server did not start" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    // In the fake snapshot the ancestry of sleep is 202 -> 101 -> 1. If the server
-    // collides with that chain, use PID 1, or an absent PID when the server is init.
-    const pid: u32 = switch (std.c.getpid()) {
-        1 => 2,
-        101, 202 => 1,
-        else => 202,
-    };
-    var message: [80]u8 = undefined;
-    const refused = try std.mem.print(&message, "stacks: pid {d} is not a running process " ++
-        "this agent started", .{pid});
-    inline for (.{ "{d}", "{{{d}}}", "{{pdi={d}}}" }) |argument| {
-        var code: [64]u8 = undefined;
-        const source = try std.mem.print(&code, "return select(2, pcall(stacks, " ++
-            argument ++ "))", .{pid});
-        try expect_cases(&.{.{ .source = source, .text = refused, .calls = PS_CALL }});
-    }
-    try expect_cases(&.{
+test "codemode helpers: stacks takes a pid and gives the proc_stack tool's text" {
+    const refused = "stacks: pid 202 is not a running process this agent started";
+    const call = "proc_stack {\"pid\":202}\n";
+    const cases = [_]Case{
+        .{ .source = "return select(2, pcall(stacks, 202))", .text = refused, .calls = call },
+        .{ .source = "return select(2, pcall(stacks, {202}))", .text = refused, .calls = call },
+        .{ .source = "return select(2, pcall(stacks, {pdi=202}))", .text = refused, .calls = call },
+        .{
+            .source = "return stacks{pid=303}",
+            .text = "Thread_0: main\n  frame 1",
+            .calls = "proc_stack {\"pid\":303}\n",
+        },
         .{
             .source = "return select(2, pcall(stacks, {}))",
             .text = "stacks: pid is required; fields: pid",
@@ -2792,60 +2885,26 @@ test "codemode helpers: stacks takes a pid and refuses a process this server did
             .text = "stacks{...}: give a table with fields pid",
             .calls = "",
         },
-        .{
-            .source = "return select(2, pcall(stacks, 0))",
-            .text = "stacks: pid 0 is not a running process this agent started",
-            .calls = "",
-        },
-    });
-}
-
-test "codemode helpers: stacks adds no shell rows to the model trace" {
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer owner.deinit();
-    const arena = owner.allocator();
-    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    var workspace: @import("trace.zig").Workspace = .{ .io = testing.io, .root = root };
-    var stop: std.atomic.Value(bool) = .init(false);
-    var fake: Fake = .{ .arena = arena };
-    const source = try arena.print(
-        "text(select(2, pcall(stacks, 4194304)))\ntext(stacks({d}))",
-        .{std.c.getpid()},
-    );
-    const result = try codemode.run(
-        testing.allocator,
-        arena,
-        fake.catalog(),
-        source,
-        .{ .stop = &stop, .files = workspace.files() },
-    );
-    try testing.expectEqualStrings(
-        "stacks: pid 4194304 is not a running process this agent started\n" ++
-            "Thread_0: main\n  frame 1",
-        result.text,
-    );
-    try testing.expectEqual(3, fake.results.items.len);
-}
-
-test "codemode helpers: stacks of this server's own process reads the stack through bash" {
-    // stacks refuses on Windows before it reads a pid.
-    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
-    const pid = std.c.getpid();
-    const source = try testing.allocator.print("return stacks({d})", .{pid});
-    defer testing.allocator.free(source);
-    const calls = try testing.allocator.print(
-        "{s}bash {{\"command\":\"{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || " ++
-            "gdb -p {d} -batch -ex 'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} " ++
-            "2>/dev/null; }} | head -n 400\"}}\n",
-        .{ PS_CALL, pid, pid, pid, pid },
-    );
-    defer testing.allocator.free(calls);
-    try expect_cases(
-        &.{.{ .source = source, .text = "Thread_0: main\n  frame 1", .calls = calls }},
-    );
+    };
+    for (cases) |case| {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fake: Fake = .{ .arena = arena, .tools = &STACK_TOOLS };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        testing.expectEqualStrings(case.text, result.text) catch |err| {
+            std.debug.print("{s}\n", .{case.source});
+            return err;
+        };
+        try testing.expectEqualStrings(case.calls.?, fake.calls.items);
+    }
 }
 
 /// No inherited Git directory, config, hooks, author, or user home.
@@ -3010,6 +3069,190 @@ test "codemode helpers: git case 43 reads one private repository through public 
             .{ .stop = &stop },
         );
         errdefer std.debug.print("Git case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+}
+
+test "codemode helpers: git blame gives runs of one commit for lines and symbols" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer owner.deinit();
+    const arena = owner.allocator();
+    const root = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const go = "package a\n\n// parse_args reads the flags.\n" ++
+        "func parse_args(argv []string) int {\n\tcount := 0\n\tfor _, arg := range argv {\n" ++
+        "\t\tif arg != \"\" {\n\t\t\tcount += 1\n\t\t}\n\t}\n\treturn count\n}\n\n" ++
+        "func main() {\n\t_ = parse_args([]string{\"-v\", \"x\"})\n}\n";
+    try tmp.dir.createDirPath(testing.io, "src");
+    try tmp.dir.createDirPath(testing.io, "docs");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.go", .data = go });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "src/b.go",
+        .data = "package a\n\nfunc helper() int {\n\treturn parse_args(nil)\n}\n",
+    });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "docs/notes.md",
+        .data = "# Notes\n\nparse_args takes the flags.\nTODO: more flags\n",
+    });
+    var long: std.ArrayList(u8) = .empty;
+    for (0..405) |i| try long.print(arena, "line {d}\n", .{i + 1});
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "long.txt", .data = long.items });
+    const init = try private_shell(
+        arena,
+        root,
+        "git init -q -b main && git add . && GIT_AUTHOR_DATE=2000-01-01T00:00:00Z " ++
+            "GIT_COMMITTER_DATE=2000-01-01T00:00:00Z git -c user.name=ymir -c " ++
+            "user.email=ymir@example.org commit -qm init && git rev-parse HEAD",
+    );
+    try testing.expect(!init.failed);
+    const hash = init.text[0..7];
+    const run = try arena.print("{s} 2000-01-01 ymir: init", .{hash});
+    var stop: std.atomic.Value(bool) = .init(false);
+    var fake: Fake = .{ .arena = arena, .git_root = root };
+    const missing = "%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)";
+    const committed = [_]Case{
+        .{
+            .source = "return git{blame={path='src/a.go'}}",
+            .text = try arena.print("blame src/a.go:1-16: 1 commit\nL1-16 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='parse_args'}}",
+            .text = try arena.print(
+                "blame src/a.go:4-12 [function parse_args]: 1 commit\nL4-12 {s}",
+                .{run},
+            ),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='main'}}",
+            .text = try arena.print(
+                "blame src/a.go:14-16 [function main]: 1 commit\nL14-16 {s}",
+                .{run},
+            ),
+        },
+        // A word that no declaration names: its first line, with no kind.
+        .{
+            .source = "return git{blame={path='src/b.go', symbol='parse_args'}}",
+            .text = try arena.print("blame src/b.go:4-4 [parse_args]: 1 commit\nL4-4 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='count'}}",
+            .text = try arena.print("blame src/a.go:5-5 [count]: 1 commit\nL5-5 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='docs/notes.md', symbol='flags'}}",
+            .text = try arena.print(
+                "blame docs/notes.md:3-3 [flags]: 1 commit\nL3-3 {s}",
+                .{run},
+            ),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', from=2, to=3}}",
+            .text = try arena.print("blame src/a.go:2-3: 1 commit\nL2-3 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', from=4}}",
+            .text = try arena.print("blame src/a.go:4-4: 1 commit\nL4-4 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', to=2}}",
+            .text = try arena.print("blame src/a.go:1-2: 1 commit\nL1-2 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='src/a.go', from=2.7, to=3.2}}",
+            .text = try arena.print("blame src/a.go:2-3: 1 commit\nL2-3 {s}", .{run}),
+        },
+        .{
+            .source = "return git{blame={path='long.txt'}}",
+            .text = try arena.print(
+                "blame long.txt:1-400: 1 commit [cut: 400 of 405 lines; blame from=401 " ++
+                    "shows more]\nL1-400 {s}",
+                .{run},
+            ),
+        },
+        .{
+            .source = "local b = git_data{blame={path='src/a.go', symbol='parse_args'}}.blame\n" ++
+                "local i = b.items[1]\n" ++
+                "return table.concat({b.path, b.line, b.last, b.total, b.symbol, b.kind, " ++
+                "#b.items, i.path, i.line, i.last, #i.commit, i.author, i.date, i.subject}, '|')",
+            .text = "src/a.go|4|12|9|parse_args|function|1|src/a.go|4|12|7|ymir|2000-01-01|init",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go', symbol='nope'}}))",
+            .text = "blame: \"nope\" is not in src/a.go (git" ++ missing ++ "lame=" ++ missing ++
+                "ath=..., from=, to=} takes lines)",
+        },
+        .{
+            .source = "return select(2, pcall(git, " ++
+                "{blame={path='src/a.go', symbol='parse_args', from=1}}))",
+            .text = "blame: give symbol or from/to, not both",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go'}, log=1}))",
+            .text = "git: blame takes no other field (got log)",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {blame={path='src/a.go'}, log=1}))",
+            .text = "git: blame takes no other field (got log)",
+        },
+        .{
+            .source = "return select(2, pcall(git_data, {show='HEAD:src/a.go', log=1}))",
+            .text = "git: show takes only from=, symbols= and dir= (got log)",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='nope.go'}}))",
+            .text = "blame: cannot read nope.go",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go', from=999}}))",
+            .text = "blame: line 999 is outside src/a.go (16 lines)",
+        },
+        .{
+            .source = "return select(2, pcall(git, {blame={path='src/a.go', from=3, to=2}}))",
+            .text = "blame: to 2 is before from 3",
+        },
+        .{ .source = "return select(2, pcall(git, {blame={}}))", .text = "blame: give path" },
+    };
+    for (committed) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Blame case: {s}\n", .{case.source});
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    const changed = try std.mem.replaceOwned(u8, arena, go, "count := 0", "count := 1");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/a.go", .data = changed });
+    const uncommitted = [_]Case{
+        .{
+            .source = "return git{blame={path='src/a.go', symbol='parse_args'}}",
+            .text = try arena.print(
+                "blame src/a.go:4-12 [function parse_args]: 2 commits\nL4-4 {s}\n" ++
+                    "L5-5 uncommitted\nL6-12 {s}",
+                .{ run, run },
+            ),
+        },
+        .{
+            .source = "local r = git_data{blame={path='src/a.go', from=5, to=5}}\n" ++
+                "local i = r.blame.items[1]\n" ++
+                "return r.text .. '\\n' .. table.concat({i.commit, i.author, i.date, " ++
+                "i.subject}, '|')",
+            .text = "blame src/a.go:5-5: 1 commit\nL5-5 uncommitted\nuncommitted|||",
+        },
+    };
+    for (uncommitted) |case| {
+        const result = try codemode.run(
+            testing.allocator,
+            arena,
+            fake.catalog(),
+            case.source,
+            .{ .stop = &stop },
+        );
+        errdefer std.debug.print("Blame case: {s}\n", .{case.source});
         try testing.expectEqualStrings(case.text, result.text);
     }
 }
@@ -3352,13 +3595,14 @@ test "codemode helpers: git and git_data run git through bash" {
                 "'\\\\n__ymir_git_end__'\"}\n",
         },
         .{
-            .source = "return git{blame={path='a', from=2, to=4}}",
-            .text = "built",
-            .calls = "bash {\"command\":\"git blame -L 2,4 -- 'a' | head -n 400\"}\n",
+            .source = "return git{blame={path='a.txt', from=2, to=3}}",
+            .text = "blame a.txt:2-3: 0 commits",
+            .calls = "read {\"path\":\"a.txt\",\"raw\":true}\n" ++
+                "bash {\"command\":\"git blame --porcelain -L 2,3 -- 'a.txt' 2>&1\"}\n",
         },
         .{
             .source = "return select(2, pcall(git, {blame={}}))",
-            .text = "git: blame={path, from?, to?} needs a path",
+            .text = "blame: give path",
             .calls = "",
         },
         .{

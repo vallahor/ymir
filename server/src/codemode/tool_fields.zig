@@ -123,23 +123,11 @@ const Fields = struct {
     }
 };
 
-// Older callers with a message body can still use the send and reply helper form.
-const MSG_LEGACY_SCHEMA =
-    \\{"type":"object","properties":{"to":{},"text":{},"call":{},"reply":{},"urgent":{}},
-    \\"required":["text"]}
-;
-
 /// Checks and fixes the fields of `t` (null: no table, as {}) for the strict tool `name`.
 /// Raises the problems as one error, after the fixes went into `t`.
 pub fn check(ev: *Eval, name: []const u8, schema_json: []const u8, t: ?TableId) LuaFailure!Fixed {
     const intent_tool = std.meta.stringToEnum(Intent, name);
-    const legacy_msg = if (t) |table| intent_tool == .msg and
-        value.raw_get_str(&ev.o, table, "action").kind == .nil and
-        value.raw_get_str(&ev.o, table, "acton").kind == .nil and
-        (value.raw_get_str(&ev.o, table, "text").kind != .nil or
-            value.raw_get_str(&ev.o, table, "txet").kind != .nil) else false;
-    const schema_text = if (legacy_msg) MSG_LEGACY_SCHEMA else schema_json;
-    const schema = try helpers.schema_fields(ev.arena, schema_text) orelse return .{};
+    const schema = try helpers.schema_fields(ev.arena, schema_json) orelse return .{};
     var fields: Fields = .{};
     if (t) |table| {
         try positional(ev, table, schema);

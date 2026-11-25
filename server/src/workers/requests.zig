@@ -1,11 +1,6 @@
-//! Requests to the scheduler from another process (a runner, a client): a request is a call
-//! mail row to `HOST`, the answer is a reply row. The bell only wakes the reader; the rows
-//! survive a restart of either side. Delivery is not an answer: the caller waits for the
-//! reply row, never for the delivered flag.
-//!
-//! A process with no wire (the app, the command line) writes a `request` table row instead:
-//! op `cleanup_resolve`, sender `user`, the run id, body `keep`, `discard` or `retry`, and a
-//! reply key. Its answer is a `reply` row under that key: "ok", else why not.
+//! Scheduler calls and their answers survive in the project request and reply tables.
+//! The bell only wakes the reader. A control call uses its request sequence as its reply key.
+//! A cleanup_resolve call supplies its own key and takes a plain text answer.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,7 +16,7 @@ const red_green = @import("red_green.zig");
 const Run = run_module.Run;
 const Db = db_module.Db;
 
-/// The recipient of every request row.
+/// The reserved host endpoint, not a model mail address.
 pub const HOST = "host";
 /// The bell name of the host's worker scheduler, which serves the request rows. The app reads
 /// its bell row: a running run whose scheduler has no live bell row shows as stopped.
@@ -44,7 +39,7 @@ pub fn valid_model(model: []const u8) bool {
 }
 
 /// The ops of the `request` table that the scheduler serves.
-pub const RowOp = enum { cleanup_resolve };
+pub const RowOp = enum { control, cleanup_resolve };
 
 /// A person's decisions on a `cleanup_resolve` row.
 const RESOLVE_HOWS = std.StaticStringMap(run_module.CleanupHow).initComptime(.{
@@ -100,7 +95,7 @@ pub fn parse_reply(
     return std.json.parseFromSliceLeaky(Reply, arena, text, .{ .ignore_unknown_fields = true });
 }
 
-/// Writes a request row and returns its call id; ring `HOST` after this returns.
+/// Writes a request row and returns its sequence. Ring the scheduler after this returns.
 pub fn send(
     db: Db,
     gpa: std.mem.Allocator,
@@ -110,11 +105,15 @@ pub fn send(
 ) db_module.Error!i64 {
     const text = try std.json.Stringify.valueAlloc(gpa, request, .{});
     defer gpa.free(text);
-    return db_module.mail_send(
-        db,
-        .{ .sender = sender, .recipient = HOST, .text = text, .call = true },
-        now_ms,
-    );
+    try db_module.request_row_post(db, .{
+        .seq = 0,
+        .op = @tagName(RowOp.control),
+        .sender = sender,
+        .run = request.id,
+        .body = text,
+        .reply = "",
+    }, now_ms);
+    return db.last_insert_rowid();
 }
 
 /// Takes the open requests and answers each with a reply row. Returns how many it served.
@@ -123,17 +122,31 @@ pub fn serve(scheduler: *Scheduler) Scheduler.Error!u32 {
 }
 
 pub fn serve_with(scheduler: *Scheduler, housekeeper: ?Housekeeper) Scheduler.Error!u32 {
-    const gpa = scheduler.gpa;
-    const mails = try db_module.mail_take(scheduler.db, gpa, HOST, SERVE_MAX);
-    defer db_module.Mail.free_all(gpa, mails);
-    for (mails) |mail| {
-        var storage: std.heap.ArenaAllocator = .init(gpa);
-        defer storage.deinit();
-        const arena = storage.allocator();
-        const reply = try dispatch(scheduler, arena, mail, housekeeper) orelse continue;
-        try answer(scheduler, arena, mail.sender, mail.id, reply);
+    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = try db_module.request_rows_take(scheduler.db, arena, SERVE_MAX);
+    for (rows) |row| {
+        const op = std.meta.stringToEnum(RowOp, row.op);
+        if (op == .control) {
+            const call: db_module.Mail = .{ .sender = row.sender, .id = row.seq, .text = row.body };
+            if (try dispatch(scheduler, arena, call, housekeeper)) |reply| {
+                try answer(scheduler, arena, row.sender, row.seq, reply);
+            }
+            continue;
+        }
+        const why = if (op == .cleanup_resolve)
+            try handle_cleanup(scheduler, arena, row)
+        else
+            try arena.print("unknown request {s}", .{row.op});
+        if (row.reply.len == 0) continue;
+        try db_module.reply_row_put(scheduler.db, row.reply, if (why.len == 0)
+            "ok"
+        else
+            why, scheduler.clock.wall_ms());
+        if (scheduler.options.ring) |r| r.ring_fn(r.context, row.sender);
     }
-    return @as(u32, @intCast(mails.len)) + try serve_rows(scheduler);
+    return @intCast(rows.len);
 }
 
 fn dispatch(
@@ -166,66 +179,40 @@ pub fn answer(
             .id = reply.id,
             .@"error" = reply.@"error",
         }, .{});
-    _ = try db_module.mail_send(scheduler.db, .{
-        .sender = HOST,
-        .recipient = sender,
-        .text = text,
-        .reply_to = call,
-    }, scheduler.clock.wall_ms());
+    try db_module.reply_row_put(
+        scheduler.db,
+        try db_module.control_key(arena, call),
+        text,
+        scheduler.clock.wall_ms(),
+    );
     if (scheduler.options.ring) |r| r.ring_fn(r.context, sender);
 }
 
-/// Takes the `request` table rows and answers each that has a reply key.
-fn serve_rows(scheduler: *Scheduler) Scheduler.Error!u32 {
-    var arena_state: std.heap.ArenaAllocator = .init(scheduler.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const rows = try db_module.request_rows_take(scheduler.db, arena, SERVE_MAX);
-    for (rows) |row| {
-        const why = try handle_row(scheduler, arena, row);
-        if (row.reply.len == 0) continue;
-        try db_module.reply_row_put(scheduler.db, row.reply, if (why.len == 0)
-            "ok"
-        else
-            why, scheduler.clock.wall_ms());
-        if (scheduler.options.ring) |r| r.ring_fn(r.context, row.sender);
-    }
-    return @intCast(rows.len);
-}
-
 /// One `request` row: "" when done, else why not.
-fn handle_row(
+fn handle_cleanup(
     scheduler: *Scheduler,
     arena: std.mem.Allocator,
     row: db_module.RequestRow,
 ) Scheduler.Error![]const u8 {
-    const op = std.meta.stringToEnum(RowOp, row.op) orelse return arena.print(
-        "unknown request {s}",
-        .{row.op},
+    const how = RESOLVE_HOWS.get(row.body) orelse return arena.print(
+        "unknown \"{s}\": keep, discard or retry",
+        .{row.body},
     );
-    switch (op) {
-        .cleanup_resolve => {
-            const how = RESOLVE_HOWS.get(row.body) orelse return arena.print(
-                "unknown \"{s}\": keep, discard or retry",
-                .{row.body},
-            );
-            const index = scheduler.actor.find(row.run) orelse return arena.print(
-                "no worker \"{s}\"",
-                .{row.run},
-            );
-            cleanup.may_decide(
-                scheduler.actor.get(index),
-                row.sender,
-                how,
-            ) catch |err| return cleanup.refusal_text(err);
-            scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } }) catch |err|
-                switch (err) {
-                    error.CleanupBusy => return Scheduler.CLEANUP_BUSY,
-                    else => |rest| return rest,
-                };
-            return "";
-        },
-    }
+    const index = scheduler.actor.find(row.run) orelse return arena.print(
+        "no worker \"{s}\"",
+        .{row.run},
+    );
+    cleanup.may_decide(
+        scheduler.actor.get(index),
+        row.sender,
+        how,
+    ) catch |err| return cleanup.refusal_text(err);
+    scheduler.send(.{ .cleanup_decide = .{ .run = index, .how = how } }) catch |err|
+        switch (err) {
+            error.CleanupBusy => return Scheduler.CLEANUP_BUSY,
+            else => |rest| return rest,
+        };
+    return "";
 }
 
 fn handle(

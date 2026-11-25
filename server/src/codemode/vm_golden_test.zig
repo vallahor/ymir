@@ -68,6 +68,7 @@ const TOOL_NAMES = [_][]const u8{
     "check",
     "lsp",
     "decisions",
+    "proc_stack",
 };
 
 fn effect_of(name: []const u8) catalog_module.Effect {
@@ -457,6 +458,18 @@ fn answer(
     files: ?std.json.Value,
 ) Allocator.Error!Result {
     const eql = std.mem.eql;
+    if (eql(u8, name, "proc_stack")) {
+        // No pid of the golden is a process of this test.
+        const colon = std.mem.findScalar(u8, args, ':') orelse 0;
+        const pid = std.mem.trimEnd(u8, args[colon + 1 ..], "}");
+        return .{
+            .text = try arena.print(
+                "stacks: pid {s} is not a running process this agent started",
+                .{pid},
+            ),
+            .failed = true,
+        };
+    }
     if (eql(u8, name, "bash") and has(args, "\"fail\"")) return .{
         .text = "bash failed",
         .failed = true,

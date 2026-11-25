@@ -4,7 +4,6 @@
 //! fields when they run, so both refuse the same ones. Each native helper is a built-in of the
 //! evaluator, bound in `setup` as the tools and the file helpers are.
 const std = @import("std");
-const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const value = @import("../lua/value.zig");
@@ -508,11 +507,9 @@ pub const SPECS = std.EnumArray(Helper, Spec).init(.{
         .returns = "the worker's brief as data and text",
     },
     .worker = .{
-        .fields = &(WORKER_FILTER_FIELDS ++ [_][]const u8{
-            "cancel", "model", "effort", "brief", "steer", "action", "dry", "discard", "expect",
-        }),
-        .usage = "worker{id, cancel?|model?|brief?|steer?}",
-        .returns = "{id, state, text}",
+        .fields = &WORKER_FIELDS,
+        .usage = "worker{id, cancel?|model?|brief?, effort?}",
+        .returns = "{text}",
     },
     .done = .{
         .fields = &.{
@@ -577,6 +574,9 @@ pub const Coordination = struct {
     context: *anyopaque,
     /// The native wait tools belong to the same caller as this helper set.
     native_wait: bool = false,
+    /// The caller is a worker run: its tools.wait is the catalog wait tool, which ends the
+    /// turn. The global wait{} stays the helper.
+    worker_wait: bool = false,
     /// `stop` is the codemode run's stop: a call that waits (wait{}) ends when it is set.
     call: *const fn (
         context: *anyopaque,
@@ -725,6 +725,7 @@ const HelperBash = *const fn (
 /// file's exact bytes and re.find. One per run, in the run arena; each helper holds it as its
 /// built-in state.
 const Context = struct {
+    /// The catalog tools by name, the unlisted ones too: the helpers call them here.
     tools: TableId,
     catalog: []const catalog_module.Tool,
     read_file: ReadFile,
@@ -825,6 +826,7 @@ const NATIVES = std.EnumArray(Helper, ?value.Builtin).init(.{
 pub fn setup(
     ev: *Eval,
     tools: TableId,
+    helper_tools: TableId,
     catalog_tools: []const catalog_module.Tool,
     read_file: ReadFile,
     read_page: ReadPage,
@@ -844,7 +846,7 @@ pub fn setup(
     const context = try ev.arena.create(Context);
     const re = value.raw_get_str(&ev.o, ev.globals, "re");
     context.* = .{
-        .tools = tools,
+        .tools = helper_tools,
         .catalog = catalog_tools,
         .read_file = read_file,
         .read_page = read_page,
@@ -871,9 +873,7 @@ pub fn setup(
         ev.o.natives.items(.state)[ev.o.native_index(index)] = context;
         try value.raw_set_str(&ev.o, ev.arena, ev.globals, @tagName(helper), f);
     }
-    for (std.enums.values(Helper)) |helper| {
-        if (helper == .parallel) continue;
-        const name = @tagName(helper);
+    for (TOOL_ALIASES) |name| {
         if (value.raw_get_str(&ev.o, tools, name).kind != .nil) continue;
         const global = value.raw_get_str(&ev.o, ev.globals, name);
         if (global.kind == .function) try value.raw_set_str(&ev.o, ev.arena, tools, name, global);
@@ -881,9 +881,24 @@ pub fn setup(
     try catalog_globals(ev, catalog_tools, with_catalog);
 }
 
+/// The helpers that `tools.NAME` also names when no tool has the name.
+const TOOL_ALIASES = [_][]const u8{
+    "lessons",         "lesson",       "steps",        "gate",      "pick",        "read_lines",
+    "plan_create",     "worker_start", "wait_workers", "step_done", "decision",    "wait_mail",
+    "claim",           "check",        "around",       "outline",   "region",      "refs",
+    "where",           "read_all",     "read_json",    "jsonl",     "replace_all", "edit_files",
+    "search",          "me",           "parent",       "children",  "siblings",    "workers",
+    "worker_activity", "brief_of",     "report",       "db",        "query",       "transcript",
+    "tests",           "headless",     "git",          "git_data",  "stacks",      "tail",
+    "wait_for",        "procs",        "store",        "load",
+};
+
+/// TOOL_CATALOG's strict: the coordination tools whose schema lists every field.
+const StrictTool = enum { worker, msg, plan, claim, read_link, decisions };
+
 /// ALL_TOOLS: the names of the tools a script may call, in catalog order. TOOL_CATALOG (when
-/// `with_catalog`: the script names it): one table per catalog tool, {name, description, schema,
-/// nested, reason, strict, fields}, its schema decoded once for the run.
+/// `with_catalog`: the script names it): one table per listed catalog tool, {name, description,
+/// schema, nested, reason, strict, fields}, its schema decoded once for the run.
 fn catalog_globals(
     ev: *Eval,
     catalog_tools: []const catalog_module.Tool,
@@ -892,6 +907,7 @@ fn catalog_globals(
     const all = try new_list(ev);
     var n: i64 = 0;
     for (catalog_tools) |t| {
+        if (!t.listed) continue;
         if (t.nested_refusal != null) continue;
         n += 1;
         try set_at(ev, all, n, try value.str_copy(&ev.o, ev.arena, t.name));
@@ -899,7 +915,10 @@ fn catalog_globals(
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "ALL_TOOLS", value.table_value(all));
     if (!with_catalog) return;
     const list = try new_list(ev);
-    for (catalog_tools, 1..) |t, i| {
+    var count: i64 = 0;
+    for (catalog_tools) |t| {
+        if (!t.listed) continue;
+        count += 1;
         const row = try new_table(ev);
         try put_text(ev, row, "name", t.name);
         try put_text(ev, row, "description", t.description);
@@ -911,9 +930,12 @@ fn catalog_globals(
         try put(ev, row, "schema", schema);
         try put(ev, row, "nested", bool_value(t.nested_refusal == null));
         try put_text(ev, row, "reason", t.nested_refusal orelse "");
-        try put(ev, row, "strict", bool_value(t.strict));
-        try put(ev, row, "fields", bool_value(t.fields.len > 0));
-        try set_at(ev, list, @intCast(i), value.table_value(row));
+        const strict = std.meta.stringToEnum(StrictTool, t.name) != null;
+        try put(ev, row, "strict", bool_value(strict));
+        // A native file tool checks its fields before the call; scout checks its own.
+        const native = @import("../harness/catalog.zig").kind_of(t.name) != null;
+        try put(ev, row, "fields", bool_value(native));
+        try set_at(ev, list, count, value.table_value(row));
     }
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "TOOL_CATALOG", value.table_value(list));
 }
@@ -1333,16 +1355,13 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         key = next.k;
         if (next.k.kind == .string) {
             const key_text = value.as_str(&ev.o, next.k);
-            const numeric_expect = helper == .worker and next.v.kind == .int and
-                std.mem.eql(u8, key_text, "expect");
-            if (!numeric_expect and tool_fields.is_option(key_text)) continue;
+            if (tool_fields.is_option(key_text)) continue;
         }
         try value.raw_set(&ev.o, ev.arena, copy, next.k, next.v);
     }
     if (helper == .db) try db_aliases(ev, copy);
     const input = value.table_value(copy);
-    if (helper == .worker and get(ev, copy, "action").kind == .nil and
-        get(ev, copy, "steer").kind == .nil) return value.table_value((try check_named_form(
+    if (helper == .worker) return value.table_value((try check_named_form(
         ev,
         helper,
         input,
@@ -1360,15 +1379,16 @@ pub fn coordination_fields(ev: *Eval, helper: Helper, given: Value) LuaFailure!V
         }
     }
     const named = try check_named(ev, helper, input, ev.builtin_lua);
-    if (helper == .transcript) try transcript_limit(ev, named);
+    if (helper == .transcript) try transcript_args(ev, named);
     return value.table_value(named);
 }
 
 /// transcript's row count is `last or limit`: a number or a numeric string, else the arithmetic
-/// error that `limit + 1` gives. A false last or limit is no value.
-fn transcript_limit(ev: *Eval, t: TableId) LuaFailure!void {
-    if (!value.truthy(get(ev, t, "last"))) try put(ev, t, "last", NIL);
-    if (!value.truthy(get(ev, t, "limit"))) try put(ev, t, "limit", NIL);
+/// error that `limit + 1` gives. A false field is no value.
+fn transcript_args(ev: *Eval, t: TableId) LuaFailure!void {
+    for ([_][]const u8{ "last", "limit", "from", "role", "tool", "grep" }) |key| {
+        if (!value.truthy(get(ev, t, key))) try put(ev, t, key, NIL);
+    }
     const key = if (get(ev, t, "last").kind == .nil) "limit" else "last";
     const given = get(ev, t, key);
     if (given.kind == .nil) return;
@@ -1460,7 +1480,7 @@ const Call = struct {
         return c.call_tool_with(tool_name, args, if (structured) .structured else .plain);
     }
 
-    const ToolMode = enum { plain, structured, test_runner, git_query, stack_query };
+    const ToolMode = enum { plain, structured, test_runner, git_query };
 
     fn call_tool_with(c: Call, tool_name: []const u8, args: Value, mode: ToolMode) LuaFailure!Value {
         const ev = c.ev;
@@ -1483,7 +1503,6 @@ const Call = struct {
             .structured => try c.context.helper_bash(ev, f, &argv, .tool),
             .test_runner => try c.context.helper_bash(ev, f, &argv, .test_runner),
             .git_query => try c.context.helper_bash(ev, f, &argv, .git_query),
-            .stack_query => try c.context.helper_bash(ev, f, &argv, .stack_query),
         };
         return if (r.len > 0) r[0] else NIL;
     }
@@ -2181,6 +2200,15 @@ fn lua_read_lines(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const 
         } else {
             try merged.append(ev.arena, r);
         }
+    }
+    // lines={} asks for no line: no read, an empty result.
+    if (merged.items.len == 0) {
+        const result = try new_table(ev);
+        try put(ev, result, "path", path);
+        try put(ev, result, "items", value.table_value(try new_list(ev)));
+        try put(ev, result, "missing", value.table_value(try new_list(ev)));
+        try put_text(ev, result, "text", "");
+        return lib.ret1(ev, text_result(ev, result));
     }
     var count: i64 = 0;
     for (merged.items) |r| count += r[1] - r[0] + 1;
@@ -3185,13 +3213,13 @@ fn tool_signature(arena: Allocator, tool: catalog_module.Tool, report: *Report) 
         try report.append(arena, '}');
     }
     try report.appendSlice(arena, " (structured=true); errors raise.");
-    // Read and grep forms describe the call without the provider summary.
-    const ToolInfo = enum { read, grep, scout, plan };
-    const info = std.meta.stringToEnum(ToolInfo, tool.name);
-    if (info == .scout or (tool.strict and info != .read and info != .grep)) {
+    // Only scout and the coordination tools add their description; a native tool's form is
+    // the call alone.
+    const ToolInfo = enum { scout, worker, msg, plan, claim, read_link, decisions };
+    if (std.meta.stringToEnum(ToolInfo, tool.name)) |info| {
         try report.print(arena, "\n{s}", .{tool.description});
+        if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
     }
-    if (info == .plan) try report.appendSlice(arena, help.PLAN_ACTIONS);
 }
 
 fn text_list(ev: *Eval, texts: []const []const u8) LuaFailure!Value {
@@ -5616,9 +5644,6 @@ fn lua_procs(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value
     return lib.ret1(ev, text_result(ev, out));
 }
 
-/// The most parent steps stacks walks from a pid to this server.
-const STACKS_DEPTH_MAX = 64;
-
 /// The argument table of a helper that also takes one value: a string as {[string_key] = v}, a
 /// number as {[number_key] = v}, nil or false as {}; any other value as it is.
 fn wrapped(
@@ -5656,68 +5681,13 @@ fn lua_stacks(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Valu
         given = value.table_value(t);
     }
     const t = try c.named(given);
-    const pid_value = try c.required(t, "pid");
-    const pid: i64 = switch (pid_value.kind) {
-        .int => pid_value.u.i,
-        .float => if (std.math.isFinite(pid_value.u.f) and @floor(
-            pid_value.u.f,
-        ) == pid_value.u.f and @abs(pid_value.u.f) < 1 << 31) @intFromFloat(pid_value.u.f) else 0,
-        else => 0,
-    };
-    // A pid that is no process id is pid 0, as the stack tool reads it.
-    if (pid < 1) return c.fail("stacks: pid 0 is not a running process this agent started");
-    if (builtin.os.tag == .windows) return c.fail(
-        "stacks: not available on Windows in this server yet",
-    );
-    const own: i64 = std.c.getpid();
-    const ps_args = try new_table(ev);
-    try put_text(ev, ps_args, "command", "ps -eo pid=,ppid=,etime=,rss=,args=");
-    const ps = try c.call_tool_with("bash", value.table_value(ps_args), .stack_query);
-    const ps_output_value = either(try get_field(ev, ps, "output"), try get_field(ev, ps, "text"));
-    const ps_output = if (ps_output_value.kind == .nil) "" else try tostring(ev, ps_output_value);
-    if (!value.truthy(try get_field(ev, ps, "ok"))) return c.failf("stacks: {s}", .{ps_output});
-    var at_pid = pid;
-    var depth: usize = 0;
-    const owned = while (depth < STACKS_DEPTH_MAX) : (depth += 1) {
-        if (at_pid == own) break true;
-        if (at_pid <= 1) break false;
-        var it: LineIter = .{ .s = ps_output };
-        const parent = while (it.next()) |line| {
-            const row = proc_row(line) orelse continue;
-            if (row.pid == at_pid) break @as(i64, @intCast(row.ppid));
-        } else break false;
-        at_pid = parent;
-    } else false;
-    if (!owned) return c.failf(
-        "stacks: pid {d} is not a running process this agent started",
-        .{pid},
-    );
-    const command = try ev.arena.print(
-        "{{ sample {d} 1 2>/dev/null || eu-stack -p {d} 2>/dev/null || gdb -p {d} -batch -ex " ++
-            "'thread apply all bt' 2>/dev/null || py-spy dump --pid {d} 2>/dev/null; }} | head " ++
-            "-n 400",
-        .{ pid, pid, pid, pid },
-    );
-    const bash_args = try new_table(ev);
-    try put_text(ev, bash_args, "command", command);
-    const r = try c.call_tool_with("bash", value.table_value(bash_args), .stack_query);
-    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
-    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
-    if (std.mem.trim(u8, output, " \t\r\n").len == 0) {
-        return lib.ret1(
-            ev,
-            try value.str_copy(
-                &ev.o,
-                ev.arena,
-                try ev.arena.print(
-                    "stacks: no stack for pid {d} (no tool could read it: macOS sample; Linux " ++
-                        "eu-stack or gdb; Python py-spy)",
-                    .{pid},
-                ),
-            ),
-        );
-    }
-    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, output));
+    const stack_args = try new_table(ev);
+    try put(ev, stack_args, "pid", try c.required(t, "pid"));
+    // The proc_stack tool reads the stack; its failure is the helper's.
+    const r = try c.call_tool("proc_stack", value.table_value(stack_args), true);
+    const text = try text_of(ev, try get_field(ev, r, "text"));
+    if (!value.truthy(try get_field(ev, r, "ok"))) return c.fail(text);
+    return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, text));
 }
 
 /// The git argument table with cwd= as dir= (when dir is not given) and show="REV" without
@@ -5787,11 +5757,12 @@ fn git_alone(c: Call, t: TableId, allowed: []const []const u8, what: []const u8)
         if (next.k.kind != .string) continue;
         const name = value.as_str(&c.ev.o, next.k);
         if (contains(allowed, name)) continue;
-        return c.failf("{s}: {s} (got {s})", .{ c.name(), what, name });
+        return c.failf("git: {s} (got {s})", .{ what, name });
     }
 }
 
 const git_report = @import("git_report.zig");
+const decl_lines = @import("decl_lines.zig");
 
 const git_audit = @import("git_audit.zig");
 const git_symbols = @import("git_symbols.zig");
@@ -6100,12 +6071,6 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         &.{ "show", "from", "dir", "symbols" },
         "show takes only from=, symbols= and dir=",
     );
-    if (get(ev, t, "blame").kind != .nil) try git_alone(
-        c,
-        t,
-        &.{ "blame", "dir" },
-        "blame takes no other field",
-    );
     if (git_flag(ev, t, "audit") and get(ev, t, "rev").kind != .nil) return c.failf(
         "{s}: audit takes base= or nothing (the worktree), not rev=",
         .{c.name()},
@@ -6152,35 +6117,6 @@ fn git_command(c: Call, t: TableId, filtered: bool) LuaFailure![]const u8 {
         return arena.print(
             "{s} show {s} | awk -v f={d} 'NR>=f && NR<f+400 {{printf \"%6d\\t%s\\n\", NR, $0}}'",
             .{ g, try quote(arena, value.as_str(&ev.o, show)), from },
-        );
-    }
-    const blame = get(ev, t, "blame");
-    if (is_table(ev, blame)) {
-        const path = get(ev, blame.u.t, "path");
-        if (path.kind != .string) return c.failf(
-            "{s}: blame={{path, from?, to?}} needs a path",
-            .{c.name()},
-        );
-        const from = get(ev, blame.u.t, "from");
-        const to = get(ev, blame.u.t, "to");
-        const first = if (from.kind == .int) from.u.i else 1;
-        if (c.helper == .git_data) {
-            if (first < 1 or first > std.math.maxInt(u32)) return git_incomplete(c);
-            const limit = if (from.kind == .int and to.kind != .int) first else first + 399;
-            const last = if (to.kind == .int) @min(to.u.i, limit) else limit;
-            return arena.print("{s} blame --line-porcelain -L {d},{d} -- {s}", .{
-                g, first, last, try quote(arena, value.as_str(&ev.o, path)),
-            });
-        }
-        const lines = if (to.kind == .int)
-            try arena.print(" -L {d},{d}", .{ first, to.u.i })
-        else if (from.kind == .int)
-            try arena.print(" -L {d},", .{first})
-        else
-            "";
-        return arena.print(
-            "{s} blame{s} -- {s} | head -n 400",
-            .{ g, lines, try quote(arena, value.as_str(&ev.o, path)) },
         );
     }
     var command: std.ArrayList(u8) = .empty;
@@ -6454,6 +6390,11 @@ fn lua_git(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]const Value {
         name_count += 1;
     }
     names.items.len = name_count;
+    const blame = get(ev, t, "blame");
+    if (get(ev, t, "show").kind != .string and is_table(ev, blame)) {
+        try git_alone(c, t, &.{ "blame", "dir" }, "blame takes no other field");
+        return git_blame(c, t, blame.u.t);
+    }
     const command = try git_command(c, t, names.items.len > 0);
     const bash_args = try new_table(ev);
     try put_text(ev, bash_args, "command", command);
@@ -6524,76 +6465,289 @@ fn git_data_show(c: Call, out: TableId, spec: []const u8, raw: []const u8) LuaFa
     return std.mem.trimEnd(u8, text, "\r\n");
 }
 
-const GitBlame = struct {
+/// The 1-based lines of a git{blame=} call and the declaration they cover ("" when lines).
+const BlameRange = struct { from: i64, to: i64, want: i64, symbol: []const u8, kind: []const u8 };
+
+/// One run of lines from the same commit; commit "uncommitted": not in HEAD (author, date and
+/// subject "").
+const BlameRun = struct {
+    line: i64,
+    last: i64,
     commit: []const u8,
-    line: Value,
     author: []const u8 = "",
     date: []const u8 = "",
     subject: []const u8 = "",
 };
 
-fn git_data_blame(c: Call, out: TableId, fields: TableId, raw: []const u8) LuaFailure![]const u8 {
+/// Lines blamed in one call.
+const BLAME_MAX = 400;
+/// Commits whose porcelain header one blame keeps: at most one per blamed line.
+const BLAME_COMMITS_MAX = BLAME_MAX;
+
+/// A whole number of a blame field: an integer, a float cut to its whole part, else 0.
+fn blame_number(ev: *Eval, fields: TableId, key: []const u8) i64 {
+    const v = get(ev, fields, key);
+    return switch (v.kind) {
+        .int => v.u.i,
+        .float => if (std.math.isFinite(v.u.f) and @abs(v.u.f) < 1e15) @intFromFloat(v.u.f) else 0,
+        else => 0,
+    };
+}
+
+/// git{blame={path, from?, to?, symbol?}}: who last changed a range of a file, one
+/// `git blame --porcelain -L` run with its lines grouped into runs of one commit. A symbol gives
+/// the range: its declaration line (or the first line with the word) to the end of the
+/// declaration.
+fn git_blame(c: Call, t: TableId, fields: TableId) LuaFailure![]const Value {
     const ev = c.ev;
-    const path = try text_of(ev, get(ev, fields, "path"));
+    const arena = ev.arena;
+    const path_value = get(ev, fields, "path");
+    const path = if (path_value.kind == .string) value.as_str(&ev.o, path_value) else "";
+    if (path.len == 0 or path[0] == '-') return c.fail("blame: give path");
+    const dir_value = get(ev, t, "dir");
+    const dir = if (dir_value.kind == .string) value.as_str(&ev.o, dir_value) else "";
+    const full = if (path[0] == '/' or dir.len == 0) path else try arena.print("{s}/{s}", .{
+        dir, path,
+    });
+    const read = try c.context.read_file(ev, full);
+    if (read.binary or read.err.len > 0) return c.failf("blame: cannot read {s}", .{path});
+    var lines: std.ArrayList([]const u8) = .empty;
+    var split = std.mem.splitScalar(u8, read.content, '\n');
+    while (split.next()) |line| try lines.append(arena, std.mem.trimEnd(u8, line, "\r"));
+    if (lines.items.len > 0 and lines.items[lines.items.len - 1].len == 0) lines.items.len -= 1;
+    if (lines.items.len == 0) return c.failf("blame: {s} is empty", .{path});
+    const range = try blame_range(c, fields, path, lines.items);
+    const g = if (dir.len == 0) "git" else try arena.print("git -C {s}", .{try quote(arena, dir)});
+    const command = try arena.print("{s} blame --porcelain -L {d},{d} -- {s} 2>&1", .{
+        g, range.from, range.to, try quote(arena, path),
+    });
+    const bash_args = try new_table(ev);
+    try put_text(ev, bash_args, "command", command);
+    const r = try c.call_tool_with("bash", value.table_value(bash_args), .git_query);
+    const output_value = either(try get_field(ev, r, "output"), try get_field(ev, r, "text"));
+    const output = if (output_value.kind == .nil) "" else try tostring(ev, output_value);
+    if (!value.truthy(try get_field(ev, r, "ok"))) {
+        const exit = try get_field(ev, r, "exit");
+        if (exit.kind != .int) return c.fail(try text_of(ev, try get_field(ev, r, "text")));
+        return c.failf("blame: git blame failed (exit {d}): {s}", .{
+            exit.u.i, std.mem.trim(u8, output, " \t\r\n"),
+        });
+    }
+    if (value.truthy(try get_field(ev, r, "truncated"))) return git_incomplete(c);
+    const runs = try blame_parse(arena, output);
+    const text = try blame_text(arena, path, range, runs);
+    if (c.helper != .git_data) return lib.ret1(ev, try value.str_copy(&ev.o, arena, text));
+    const out = try new_table(ev);
     const items = try new_list(ev);
     const section = try git_section(c, out, "blame", items);
     try put_text(ev, section, "path", path);
-    var text: std.ArrayList(u8) = .empty;
-    try text.print(ev.arena, "blame {s}", .{path});
-    var lines: LineIter = .{ .s = raw };
-    var count: i64 = 0;
-    var current: ?GitBlame = null;
-    var last: i64 = 0;
-    var row: TableId = .none;
-    var previous: []const u8 = "";
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        if (current) |*blame| {
-            if (line[0] == '\t') {
-                const number = blame.line.u.i;
-                if (!std.mem.eql(u8, blame.commit, previous) or number != last + 1) {
-                    row = try new_table(ev);
-                    const abbreviated = blame.commit[0..@min(7, blame.commit.len)];
-                    const uncommitted = std.mem.allEqual(u8, blame.commit, '0');
-                    const commit = if (uncommitted) "uncommitted" else abbreviated;
-                    try put_text(ev, row, "path", path);
-                    try put_text(ev, row, "commit", commit);
-                    try put_text(ev, row, "author", blame.author);
-                    try put_text(ev, row, "date", blame.date);
-                    try put_text(ev, row, "subject", blame.subject);
-                    try put(ev, row, "line", blame.line);
-                    try text.print(ev.arena, "\nL{d} {s} {s}: {s}", .{
-                        number, commit, blame.author, blame.subject,
-                    });
-                    if (count == 0) try put(ev, section, "line", blame.line);
-                    count += 1;
-                    try set_at(ev, items, count, value.table_value(row));
-                }
-                try put(ev, row, "last", blame.line);
-                last = number;
-                previous = blame.commit;
-                current = null;
-                continue;
-            }
-            const key, const data = std.mem.cutScalar(u8, line, ' ') orelse continue;
-            const Field = enum { author, @"author-time", summary };
-            if (std.meta.stringToEnum(Field, key)) |field| switch (field) {
-                .author => blame.author = data,
-                .@"author-time" => blame.date = data,
-                .summary => blame.subject = data,
+    try put(ev, section, "line", value.int_value(range.from));
+    try put(ev, section, "last", value.int_value(range.to));
+    try put(ev, section, "total", value.int_value(range.want));
+    try put_text(ev, section, "symbol", range.symbol);
+    try put_text(ev, section, "kind", range.kind);
+    for (runs, 1..) |run, n| {
+        const row = try new_table(ev);
+        try put_text(ev, row, "path", path);
+        try put(ev, row, "line", value.int_value(run.line));
+        try put(ev, row, "last", value.int_value(run.last));
+        try put_text(ev, row, "commit", run.commit);
+        try put_text(ev, row, "author", run.author);
+        try put_text(ev, row, "date", run.date);
+        try put_text(ev, row, "subject", run.subject);
+        try set_at(ev, items, @intCast(n), value.table_value(row));
+    }
+    try put_text(ev, out, "text", text);
+    return lib.ret1(ev, text_result(ev, out));
+}
+
+/// The lines of a blame: from/to (to defaults to from, from to 1, both to the whole file), or
+/// a symbol's declaration; at most BLAME_MAX of them.
+fn blame_range(
+    c: Call,
+    fields: TableId,
+    path: []const u8,
+    lines: []const []const u8,
+) LuaFailure!BlameRange {
+    const ev = c.ev;
+    const n: i64 = @intCast(lines.len);
+    var from = blame_number(ev, fields, "from");
+    var to = blame_number(ev, fields, "to");
+    const symbol_value = get(ev, fields, "symbol");
+    const symbol = if (symbol_value.kind == .string) value.as_str(&ev.o, symbol_value) else "";
+    var kind: []const u8 = "";
+    if (symbol.len > 0) {
+        if (from != 0 or to != 0) return c.fail("blame: give symbol or from/to, not both");
+        // The text of this refusal is the reference's exact bytes: its format verbs had no
+        // arguments there, so they print as missing.
+        const declared = decl_lines.find_decl(lines, symbol) orelse return c.failf(
+            "blame: {f} is not in {s} (git%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)" ++
+                "lame=%!(MISSING ARGUMENT)%!(MISSING CLOSE BRACE)ath=..., from=, to=}} " ++
+                "takes lines)",
+            .{ std.json.fmt(symbol, .{}), path },
+        );
+        if (decl_lines.enclosing(lines, declared)) |around| {
+            if (std.mem.eql(u8, around.decl.name, symbol)) kind = @tagName(around.decl.kind);
+        }
+        from = @intCast(declared);
+        to = @intCast(@max(declared, decl_lines.decl_end(lines, declared)));
+    } else if (from == 0 and to == 0) {
+        from = 1;
+        to = n;
+    } else if (to == 0) {
+        to = from;
+    } else if (from == 0) {
+        from = 1;
+    }
+    if (from < 1 or from > n) {
+        return c.failf("blame: line {d} is outside {s} ({d} lines)", .{ from, path, n });
+    }
+    if (to < from) return c.failf("blame: to {d} is before from {d}", .{ to, from });
+    to = @min(to, n);
+    const want = to - from + 1;
+    if (want > BLAME_MAX) to = from + BLAME_MAX - 1;
+    return .{ .from = from, .to = to, .want = want, .symbol = symbol, .kind = kind };
+}
+
+/// The runs of `git blame --porcelain` output: lines in order, adjacent lines of one commit
+/// merged. A commit's header (author, time, zone, summary) comes with its first line only.
+fn blame_parse(arena: Allocator, raw: []const u8) Allocator.Error![]const BlameRun {
+    const Info = struct {
+        hash: []const u8,
+        author: []const u8,
+        date: []const u8,
+        subject: []const u8,
+    };
+    var infos: std.ArrayList(Info) = .empty;
+    var runs: std.ArrayList(BlameRun) = .empty;
+    var current: []const u8 = "";
+    var line: i64 = 0;
+    var author: []const u8 = "";
+    var subject: []const u8 = "";
+    var time: i64 = 0;
+    var zone: []const u8 = "";
+    var rows = std.mem.splitScalar(u8, raw, '\n');
+    while (rows.next()) |row| {
+        if (std.mem.startsWith(u8, row, "\t")) {
+            // The line's content ends its entry.
+            const known = for (infos.items) |info| {
+                if (std.mem.eql(u8, info.hash, current)) break info;
+            } else null;
+            const info = known orelse fresh: {
+                const info: Info = .{
+                    .hash = current,
+                    .author = author,
+                    .date = try blame_date(arena, time, zone),
+                    .subject = subject,
+                };
+                if (infos.items.len < BLAME_COMMITS_MAX) try infos.append(arena, info);
+                break :fresh info;
             };
-        } else {
-            var words = std.mem.tokenizeScalar(u8, line, ' ');
-            const hash = words.next() orelse return git_incomplete(c);
-            _ = words.next() orelse return git_incomplete(c);
-            const number = words.next() orelse return git_incomplete(c);
-            current = .{ .commit = hash, .line = try git_number(c, number) };
+            const uncommitted = std.mem.trimStart(u8, current, "0").len == 0;
+            const commit = if (uncommitted) "uncommitted" else current[0..@min(7, current.len)];
+            if (runs.items.len > 0) {
+                const previous = &runs.items[runs.items.len - 1];
+                if (std.mem.eql(u8, previous.commit, commit) and previous.last == line - 1) {
+                    previous.last = line;
+                    continue;
+                }
+            }
+            try runs.append(arena, if (uncommitted) .{
+                .line = line,
+                .last = line,
+                .commit = commit,
+            } else .{
+                .line = line,
+                .last = line,
+                .commit = commit,
+                .author = info.author,
+                .date = info.date,
+                .subject = info.subject,
+            });
+            continue;
+        }
+        var words = std.mem.tokenizeAny(u8, row, " \t\r");
+        const first = words.next() orelse continue;
+        if (first.len == 40) {
+            _ = words.next() orelse continue;
+            const number = words.next() orelse continue;
+            current = first;
+            line = std.fmt.parseInt(i64, number, 10) catch 0;
+            const seen = for (infos.items) |info| {
+                if (std.mem.eql(u8, info.hash, current)) break true;
+            } else false;
+            if (!seen) {
+                author = "";
+                subject = "";
+                time = 0;
+                zone = "";
+            }
+            continue;
+        }
+        const key, const data = std.mem.cutScalar(u8, row, ' ') orelse continue;
+        const Field = enum { author, @"author-time", @"author-tz", summary };
+        const field = std.meta.stringToEnum(Field, key) orelse continue;
+        switch (field) {
+            .author => author = data,
+            .@"author-time" => time = std.fmt.parseInt(i64, data, 10) catch 0,
+            .@"author-tz" => zone = data,
+            .summary => subject = data,
         }
     }
-    if (current != null or count == 0) return git_incomplete(c);
-    try put(ev, section, "last", value.int_value(last));
-    const first = get(ev, section, "line").u.i;
-    try put(ev, section, "total", value.int_value(last - first + 1));
+    return runs.items;
+}
+
+/// YYYY-MM-DD of a unix time in the author's zone (+hhmm), as `git log --date=short` prints it.
+fn blame_date(arena: Allocator, seconds: i64, zone: []const u8) Allocator.Error![]const u8 {
+    var offset: i64 = 0;
+    if (zone.len == 5) {
+        const hours = std.fmt.parseInt(i64, zone[1..3], 10) catch 0;
+        const minutes = std.fmt.parseInt(i64, zone[3..5], 10) catch 0;
+        offset = (hours * 60 + minutes) * 60;
+        if (zone[0] == '-') offset = -offset;
+    }
+    const local = std.math.clamp(seconds + offset, 0, std.math.maxInt(u32) * 64);
+    const epoch: std.time.epoch.EpochSeconds = .{ .secs = @intCast(local) };
+    const day = epoch.getEpochDay().calculateYearDay();
+    const month = day.calculateMonthDay();
+    return arena.print("{d:0>4}-{d:0>2}-{d:0>2}", .{
+        day.year, month.month.numeric(), month.day_index + 1,
+    });
+}
+
+/// A summary line, then one line per run.
+fn blame_text(
+    arena: Allocator,
+    path: []const u8,
+    range: BlameRange,
+    runs: []const BlameRun,
+) Allocator.Error![]const u8 {
+    var commits: usize = 0;
+    for (runs, 0..) |run, i| {
+        const seen = for (runs[0..i]) |earlier| {
+            if (std.mem.eql(u8, earlier.commit, run.commit)) break true;
+        } else false;
+        if (!seen) commits += 1;
+    }
+    var text: std.ArrayList(u8) = .empty;
+    try text.print(arena, "blame {s}:{d}-{d}", .{ path, range.from, range.to });
+    if (range.symbol.len > 0) {
+        try text.print(arena, " [{s}{s}{s}]", .{
+            range.kind, if (range.kind.len > 0) " " else "", range.symbol,
+        });
+    }
+    try text.print(arena, ": {d} commit{s}", .{ commits, if (commits == 1) "" else "s" });
+    if (range.want > BLAME_MAX) {
+        try text.print(arena, " [cut: {d} of {d} lines; blame from={d} shows more]", .{
+            BLAME_MAX, range.want, range.to + 1,
+        });
+    }
+    for (runs) |run| {
+        try text.print(arena, "\nL{d}-{d} {s}", .{ run.line, run.last, run.commit });
+        if (!std.mem.eql(u8, run.commit, "uncommitted")) {
+            try text.print(arena, " {s} {s}: {s}", .{ run.date, run.author, run.subject });
+        }
+    }
     return text.items;
 }
 
@@ -6610,11 +6764,6 @@ fn git_answer(
     if (show.kind == .string) {
         if (symbols) return git_show_symbols_answer(c, value.as_str(&ev.o, show), output, out);
         if (out) |table| return git_data_show(c, table, value.as_str(&ev.o, show), output);
-        return output;
-    }
-    const blame = get(ev, t, "blame");
-    if (is_table(ev, blame)) {
-        if (out) |table| return git_data_blame(c, table, blame.u.t, output);
         return output;
     }
     if (git_flag(ev, t, "audit")) return git_audit_answer(c, output, out);

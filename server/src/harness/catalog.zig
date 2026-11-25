@@ -75,7 +75,7 @@ pub fn new_name(name: []const u8) ?[]const u8 {
 
 pub const StartError = error{ OutOfMemory, UnknownTool, TooManyCalls };
 
-pub const BashPurpose = enum(u8) { tool, test_runner, git_query, stack_query };
+pub const BashPurpose = enum(u8) { tool, test_runner, git_query };
 
 pub const StartOptions = struct {
     status: ?@import("status.zig").Observer = null,

@@ -6,6 +6,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const lesson = @import("lesson.zig");
+const quote_write = @import("../workers/link.zig").quote_write;
 const store = @import("store.zig");
 const search = @import("../search/search.zig");
 const sources = @import("../search/sources.zig");
@@ -119,17 +120,12 @@ pub fn search_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
         return refused(arena, "search: query is required (at most {d} bytes)", .{QUERY_MAX});
     var in: search.Sources = .empty;
     if (args.get("in")) |given| switch (given) {
-        .string => |name| in.insert(
+        .string => |name| if (name.len != 0) in.insert(
             search.Source.parse(name) orelse return unknown_source(arena, name),
         ),
-        .array => |list| for (list.items) |item| switch (item) {
-            .string => |name| in.insert(
-                search.Source.parse(name) orelse return unknown_source(arena, name),
-            ),
-            else => return .{
-                .text = "search: in is a list of source names (lessons, plans, reports)",
-                .failed = true,
-            },
+        .array => |list| for (list.items) |item| {
+            const name = if (item == .string) item.string else "";
+            in.insert(search.Source.parse(name) orelse return unknown_source(arena, name));
         },
         else => {},
     };
@@ -242,23 +238,6 @@ pub fn lessons_answer(
         arena,
         args_json,
     ) orelse return .{ .text = "lessons: the arguments are no JSON object", .failed = true };
-    var filter: store.Filter = .{
-        .about = std.mem.trim(u8, text_of(args, "about") orelse "", SPACE),
-        .file = text_of(args, "file") orelse "",
-        .symbol = text_of(args, "symbol") orelse "",
-        .topic = text_of(args, "topic") orelse "",
-        .limit = limit_of(args, 0, store.LIMIT_MAX),
-    };
-    if (filter.about.len > store.ABOUT_MAX)
-        return refused(arena, "lessons: about is at most {d} bytes", .{store.ABOUT_MAX});
-    const since = std.mem.trim(u8, text_of(args, "since") orelse "", SPACE);
-    if (since.len > 0) {
-        filter.since = store.parse_since(since, place.now_ms) orelse return refused(
-            arena,
-            "lessons: since {f}: a day (2026-11-01) or an age (7d)",
-            .{std.json.fmt(since, .{})},
-        );
-    }
     var s = open_store(arena, place) catch |err| return broken(arena, "lessons", err);
     if (args.get("id") != null) {
         const id = int_of(args, "id");
@@ -280,6 +259,25 @@ pub fn lessons_answer(
         ) else try capped(arena, try lesson.block(arena, l, true), l.id);
         return lessons_json(arena, &.{l}, text);
     }
+    var filter: store.Filter = .{
+        .about = std.mem.trim(u8, text_of(args, "about") orelse "", SPACE),
+        .file = text_of(args, "file") orelse "",
+        .symbol = text_of(args, "symbol") orelse "",
+        .topic = text_of(args, "topic") orelse "",
+        .limit = limit_of(args, 0, store.LIMIT_MAX),
+    };
+    const since = std.mem.trim(u8, text_of(args, "since") orelse "", SPACE);
+    if (since.len > 0) {
+        filter.since = store.parse_since(since, place.now_ms) orelse {
+            var quoted: Io.Writer.Allocating = .init(arena);
+            quote_write(&quoted.writer, since) catch return error.OutOfMemory;
+            return refused(arena, "lessons: since {s}: a day (2026-11-01) or an age (7d)", .{
+                quoted.written(),
+            });
+        };
+    }
+    if (filter.about.len > store.ABOUT_MAX)
+        return refused(arena, "lessons: about is at most {d} bytes", .{store.ABOUT_MAX});
     const found = store.find(
         arena,
         &s,
@@ -387,6 +385,10 @@ pub fn lesson_answer(arena: Allocator, place: Place, args_json: []const u8) Allo
 // ---- tests --------------------------------------------------------------------------------
 
 const testing = std.testing;
+
+test {
+    _ = @import("../runner/data_calls_test.zig");
+}
 const store_module = @import("../store/store.zig");
 
 const FOLD_MD =

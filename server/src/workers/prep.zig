@@ -108,6 +108,9 @@ const Job = struct {
     error_buffer: [ERROR_MAX]u8 = undefined,
     notice_buffer: [NOTICE_MAX]u8 = undefined,
     notice: []const u8 = "",
+    /// The branch name of the root's HEAD; empty: git did not tell it.
+    head_buffer: [ID_MAX]u8 = undefined,
+    head: []const u8 = "",
     /// Null until the job ends; its texts live in the job's buffers.
     outcome: ?actor_module.Prepared = null,
     /// Restore uses its own snapshot, not pointers into the scheduler's run table.
@@ -410,6 +413,7 @@ fn run_job(context: *anyopaque) void {
     };
     job.branch = std.mem.print(&job.branch_buffer, BRANCH_PREFIX ++
         "{s}", .{job.id()}) catch unreachable;
+    head_name(job) catch |err| return job_stopped(job, err);
     const added = worktree_add(job) catch |err| return job_stopped(job, err);
     if (added) return job_ready(job);
     // git refused: an add of this run that a stop ended can have left its branch or tree.
@@ -453,7 +457,115 @@ fn worktree_add(job: *Job) std.process.RunError!bool {
 
 fn job_ready(job: *Job) void {
     include_copy(job);
-    job.outcome = .{ .ready = .{ .path = job.path, .branch = job.branch, .notice = job.notice } };
+    job.outcome = .{ .ready = .{
+        .path = job.path,
+        .branch = job.branch,
+        .base = job.head,
+        .notice = job.notice,
+    } };
+}
+
+/// The branch name of the root's HEAD ("HEAD" when it is detached): the base that status
+/// measures the run's branch against. A name that git does not give or that does not fit
+/// stays unknown.
+fn head_name(job: *Job) std.process.RunError!void {
+    var fixed: std.heap.FixedBufferAllocator = .init(job.memory);
+    if (try read_head_name(job, fixed.allocator())) return;
+    fixed.reset();
+    const args = [_][]const u8{ "rev-parse", "--abbrev-ref", "HEAD" };
+    switch (try git_run(job.io, fixed.allocator(), job.root, &args, OUTPUT_MAX)) {
+        .succeeded => |output| {
+            const name = std.mem.trim(u8, output, " \t\r\n");
+            if (name.len > job.head_buffer.len) return;
+            @memcpy(job.head_buffer[0..name.len], name);
+            job.head = job.head_buffer[0..name.len];
+        },
+        .failed => {},
+    }
+}
+
+const HeadError = std.mem.Allocator.Error || Io.Cancelable;
+
+/// Resolve a plain checkout or a gitfile. HEAD is private to a linked worktree;
+/// tags and packed refs belong to the directory named by its commondir file.
+fn read_head_name(job: *Job, scratch: std.mem.Allocator) HeadError!bool {
+    const dot_git = try std.fs.path.join(scratch, &.{ job.root, ".git" });
+    var dir = Io.Dir.cwd().openDir(job.io, dot_git, .{}) catch |err| linked: {
+        switch (err) {
+            error.NotDir => {},
+            error.Canceled => return error.Canceled,
+            else => return false,
+        }
+        var buffer: [PATH_MAX]u8 = undefined;
+        const raw = Io.Dir.cwd().readFile(job.io, dot_git, &buffer) catch |read_err|
+            return if (read_err == error.Canceled) error.Canceled else false;
+        if (raw.len == buffer.len) return false;
+        const path = std.mem.cutPrefix(u8, std.mem.trimEnd(u8, raw, "\r\n"), "gitdir: ") orelse
+            return false;
+        if (path.len == 0) return false;
+        const absolute = try std.fs.path.resolveAlloc(scratch, &.{ job.root, path });
+        break :linked Io.Dir.cwd().openDir(job.io, absolute, .{}) catch |open_err|
+            return if (open_err == error.Canceled) error.Canceled else false;
+    };
+    defer dir.close(job.io);
+    const prefix = "ref: refs/heads/";
+    var bytes: [prefix.len + ID_MAX + 3]u8 = undefined;
+    const raw = dir.readFile(job.io, "HEAD", &bytes) catch |err|
+        return if (err == error.Canceled) error.Canceled else false;
+    if (raw.len == bytes.len) return false;
+    const name = std.mem.cutPrefix(u8, std.mem.trimEnd(u8, raw, "\r\n"), prefix) orelse
+        return false;
+    if (name.len == 0 or name.len > ID_MAX or !inside(name)) return false;
+    var path_buffer: [PATH_MAX]u8 = undefined;
+    const common_path = dir.readFile(job.io, "commondir", &path_buffer) catch |err| switch (err) {
+        error.FileNotFound => null,
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    if (common_path) |path| {
+        if (path.len == path_buffer.len) return false;
+        var common = dir.openDir(job.io, std.mem.trimEnd(u8, path, "\r\n"), .{}) catch |err|
+            return if (err == error.Canceled) error.Canceled else false;
+        defer common.close(job.io);
+        if (!try unshadowed(job, scratch, common, name)) return false;
+    } else if (!try unshadowed(job, scratch, dir, name)) return false;
+    @memcpy(job.head_buffer[0..name.len], name);
+    job.head = job.head_buffer[0..name.len];
+    return true;
+}
+
+/// A short branch name can also name another ref. Let Git disambiguate in that case.
+fn unshadowed(
+    job: *const Job,
+    scratch: std.mem.Allocator,
+    dir: Io.Dir,
+    name: []const u8,
+) HeadError!bool {
+    // A packed ref need not have a file of its own.
+    const refs_text = dir.readFileAlloc(
+        job.io,
+        "packed-refs",
+        scratch,
+        .limited(LIST_OUTPUT_MAX),
+    ) catch |err| switch (err) {
+        error.FileNotFound => "",
+        error.Canceled => return error.Canceled,
+        else => return false,
+    };
+    for ([_][]const u8{ "", "refs/", "refs/tags/", "refs/remotes/" }) |prefix| {
+        const ref = try std.mem.concat(scratch, u8, &.{ prefix, name });
+        if (dir.access(job.io, ref, .{})) |_| return false else |err| switch (err) {
+            error.FileNotFound => {},
+            error.Canceled => return error.Canceled,
+            else => return false,
+        }
+        var lines = std.mem.tokenizeScalar(u8, refs_text, '\n');
+        while (lines.next()) |line| {
+            const entry = std.mem.cutScalar(u8, line, ' ') orelse continue;
+            if (std.mem.eql(u8, entry[1], ref)) return false;
+        }
+    }
+    return true;
 }
 
 /// git did not run to its end. A stop's cancelation is not the run's failure.
@@ -1029,8 +1141,132 @@ fn owned(id: []const u8) !Run {
     return run.clone(testing.allocator);
 }
 
-test "workers prep: git worktree add runs off the request path, then the run takes a slot" {
+const Launches = struct {
+    threadlocal var count: usize = 0;
+
+    fn spawn(
+        context: ?*anyopaque,
+        options: std.process.SpawnOptions,
+    ) std.process.SpawnError!std.process.Child {
+        count += 1;
+        return testing.io.vtable.processSpawn(context, options);
+    }
+};
+const Checkout = enum { linked, packed_tag };
+
+const LayoutReceiver = struct {
+    const Coordination = @import("../runner/coordination.zig");
+    const requests = @import("requests.zig");
+    const catalog_module = @import("../codemode/catalog.zig");
+    const Allocator = std.mem.Allocator;
+
+    coordination: Coordination,
+    harness: Harness,
+
+    // Replace the transport, not the receiver or the scheduler that launches preparation.
+    fn request(
+        context: *anyopaque,
+        _: Allocator,
+        req: requests.Request,
+    ) @import("tools.zig").RequestError!requests.Reply {
+        const coordination: *Coordination = @ptrCast(@alignCast(context));
+        const receiver: *LayoutReceiver = @fieldParentPtr("coordination", coordination);
+        const run = req.run orelse return error.NoReply;
+        _ = try receiver.harness.scheduler.start(try run.clone(testing.allocator));
+        return .{ .ok = true, .id = run.id };
+    }
+
+    const Empty = struct {
+        fn list(_: *anyopaque) []const catalog_module.Tool {
+            return &.{};
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: catalog_module.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) catalog_module.StartError!catalog_module.CallId {
+            return error.UnknownTool;
+        }
+        fn wait(
+            _: *anyopaque,
+            _: catalog_module.CallId,
+            _: Allocator,
+        ) error{OutOfMemory}!catalog_module.Result {
+            unreachable;
+        }
+    };
+};
+
+fn expect_single_add(layout: Checkout) !void {
     const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try test_repository(io, root, tmp.dir);
+    const linked = try std.fs.path.join(testing.allocator, &.{ root, "linked" });
+    defer testing.allocator.free(linked);
+    switch (layout) {
+        .linked => try git(io, root, &.{ "worktree", "add", "-b", "topic", linked }),
+        .packed_tag => {
+            try git(io, root, &.{ "branch", "-M", "topic" });
+            try git(io, root, &.{ "tag", "topic-old" });
+            try git(io, root, &.{ "pack-refs", "--all" });
+        },
+    }
+    var counted = io.vtable.*;
+    counted.processSpawn = Launches.spawn;
+    const cwd = if (layout == .linked) linked else root;
+    var receiver: LayoutReceiver = undefined;
+    const h = &receiver.harness;
+    try h.init(cwd);
+    defer h.deinit();
+    h.prep.io = .{ .userdata = io.userdata, .vtable = &counted };
+    const coordination = &receiver.coordination;
+    try coordination.open(testing.allocator, io, h.fake_clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "sup:test", .session = "test", .cwd = cwd },
+    });
+    defer coordination.deinit();
+    coordination.coordinator.control.request_fn = LayoutReceiver.request;
+    const Empty = LayoutReceiver.Empty;
+    const catalog = try coordination.catalog(.{
+        .context = &receiver,
+        .vtable = &.{ .list = Empty.list, .start = Empty.start, .wait = Empty.wait },
+    });
+    var memory: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer memory.deinit();
+    const stop: std.atomic.Value(bool) = .init(false);
+    Launches.count = 0;
+    const result = try @import("../codemode/codemode.zig").run(
+        testing.allocator,
+        memory.allocator(),
+        catalog,
+        "return tools.worker{action='start', task='t', scout_skip='known'}",
+        .{ .stop = &stop, .coordination = coordination.helpers() },
+    );
+    try testing.expect(!result.failed);
+    try testing.expectEqual(1, h.scheduler.actor.entries.items.len);
+    try testing.expectEqual(1, Launches.count);
+    try h.prep.finish(&h.scheduler, h.inline_executor.tokens[0]);
+    try testing.expectEqualStrings("topic", h.scheduler.actor.get(0).wt_base);
+}
+
+test "workers prep: linked checkout launches one Git command" {
+    try expect_single_add(.linked);
+}
+
+test "workers prep: unrelated packed tag launches one Git command" {
+    try expect_single_add(.packed_tag);
+}
+
+test "workers prep: git worktree add runs off the request path, then the run takes a slot" {
+    var counted = testing.io.vtable.*;
+    counted.processSpawn = Launches.spawn;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &counted };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
@@ -1043,6 +1279,7 @@ test "workers prep: git worktree add runs off the request path, then the run tak
         root,
         &.{ "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init" },
     );
+    try git(io, root, &.{ "branch", "-M", "topic" });
     const state_root = try std.fs.path.join(testing.allocator, &.{ root, "state" });
     defer testing.allocator.free(state_root);
 
@@ -1069,7 +1306,9 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     });
     defer scheduler.deinit();
 
+    Launches.count = 0;
     const a = try scheduler.start(try owned("yw_a"));
+    try testing.expectEqual(1, Launches.count);
     // The start returned with the run queued; git ran on the executor.
     try testing.expectEqual(run_module.State.queued, scheduler.actor.get(a).state);
     try testing.expectEqual(@as(usize, 1), inline_executor.count);
@@ -1077,6 +1316,7 @@ test "workers prep: git worktree add runs off the request path, then the run tak
     try prep.finish(&scheduler, inline_executor.tokens[0]);
     const run = scheduler.actor.get(a);
     try testing.expectEqual(run_module.State.running, run.state);
+    try testing.expectEqualStrings("topic", run.wt_base);
     try testing.expectEqualStrings("ymir/yw_a", run.wt_branch);
     try testing.expect(std.mem.endsWith(u8, run.wt_path, ".ymir/local/worktrees/yw_a"));
     _ = try Io.Dir.cwd().statFile(io, run.wt_path, .{});
@@ -1115,9 +1355,13 @@ test "workers prep: git worktree add runs off the request path, then the run tak
         io,
         .{ .sub_path = prep.private_list, .data = "private.env\nmissing.txt\n" },
     );
+    try git(io, root, &.{ "tag", "topic" });
+    Launches.count = 0;
     const d = try scheduler.start(try owned("yw_d"));
+    try testing.expectEqual(2, Launches.count);
     try prep.finish(&scheduler, inline_executor.tokens[2]);
     const copied = scheduler.actor.get(d);
+    try testing.expectEqualStrings("heads/topic", copied.wt_base);
     try testing.expectEqual(run_module.State.running, copied.state);
     var read_buffer: [64]u8 = undefined;
     var tree = try Io.Dir.cwd().openDir(io, copied.wt_path, .{});

@@ -749,7 +749,8 @@ test "write_edit_string_validation: a wrong write or edit argument names its fie
         "invalid write arguments: content must be a string\n" ++
         "invalid edit arguments: newText must be a string" ++ nothing ++
         "invalid edit arguments: edit 2: newText must be a string" ++ nothing ++
-        "invalid edit arguments: no edits" ++ nothing ++
+        // edits={} is an empty object, as json.encode writes it.
+        "invalid edit arguments: edits must be an array" ++ nothing ++
         "invalid edit arguments: edits must be an array" ++ nothing ++
         "invalid edit arguments: edit 1 must be an object" ++ nothing ++
         "invalid write arguments: path must not contain NUL bytes\n" ++

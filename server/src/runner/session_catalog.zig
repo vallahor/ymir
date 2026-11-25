@@ -24,6 +24,7 @@ const AgentTool = @import("../codemode/agent_tool.zig");
 const codemode_module = @import("../codemode/codemode.zig");
 const description = @import("../codemode/description.zig");
 const model_tools = @import("model_tools.zig");
+const outcome_pieces = @import("../harness/outcome_pieces.zig");
 const InstallTools = @import("../syntax/install_tools.zig");
 const net = @import("../sandbox/net.zig");
 const tooling = @import("../codemode/tooling.zig");
@@ -102,6 +103,8 @@ pub const Inputs = struct {
     policy: ?*PolicyGate = null,
     /// The test runners and the gate of checks.json; the strings outlive the catalog.
     checks: checks_config.Config = .{},
+    /// The outcome pieces of the session: the edit tool's text and fields follow them.
+    outcome: outcome_pieces.Pieces = outcome_pieces.DEFAULT,
 };
 
 /// The production catalog of one session. It must not move after `start`.
@@ -230,6 +233,7 @@ pub const SessionCatalog = struct {
         };
         session.harness_view = try .init(gpa, inputs.harness.tool_catalog());
         errdefer session.harness_view.deinit(gpa);
+        session.harness_view.set_outcome(inputs.outcome);
         session.scout_catalog = try .init(gpa, session.harness_view.catalog(), &session.scout);
         errdefer session.scout_catalog.deinit();
         session.lsp_catalog = try .init(gpa, session.scout_catalog.catalog(), &session.lsp);
@@ -477,6 +481,21 @@ const HarnessView = struct {
         return .{ .inner = inner, .tools = converted };
     }
 
+    /// The edit tool gets the text and the fields of the outcome pieces, as the agent's edit
+    /// tool has. The catalogs above copy the tools, so this runs before they are made.
+    fn set_outcome(view: *HarnessView, outcome: outcome_pieces.Pieces) void {
+        const edit = model_tools.edit(outcome.contains(.near), outcome.contains(.staged));
+        for (view.tools) |*tool| {
+            if (harness_catalog.kind_of(tool.name) == .edit) {
+                tool.description = edit.description;
+                tool.schema_json = edit.schema;
+                // Without near, a script's near field is not a field of the tool.
+                assert(std.mem.eql(u8, tool.fields[tool.fields.len - 1], "near"));
+                if (!outcome.contains(.near)) tool.fields = tool.fields[0 .. tool.fields.len - 1];
+            }
+        }
+    }
+
     fn deinit(view: *HarnessView, gpa: Allocator) void {
         gpa.free(view.tools);
         view.* = undefined;
@@ -688,9 +707,17 @@ const AgentTools = struct {
             base_count + @min(entries.len, room),
         );
         assert(mcp_at <= prompt.PIN_TOOLS_MAX);
+        const outcome = agent_tools.codemode.outcome;
         for (inner[0..mcp_at]) |schema| {
-            const kind = harness_catalog.kind_of(schema.name);
-            out.appendAssumeCapacity(if (kind) |value| model_tools.harness(value) else schema);
+            const kind = harness_catalog.kind_of(schema.name) orelse {
+                out.appendAssumeCapacity(schema);
+                continue;
+            };
+            out.appendAssumeCapacity(switch (kind) {
+                // The edit tool's text and fields follow the pieces the edit reads.
+                .edit => model_tools.edit(outcome.contains(.near), outcome.contains(.staged)),
+                else => model_tools.harness(kind),
+            });
         }
         if (agent_tools.bash_preferred) for (out.items) |*schema| {
             if (harness_catalog.kind_of(schema.name) == .bash) schema.description = try arena.print(
@@ -1709,6 +1736,22 @@ test "session catalog: a library root passes the locks of its real path, owner-o
     try testing.expectEqual(5, probe.cards);
     try testing.expectEqualStrings(priv, probe.path);
     try testing.expectEqualStrings("grep", probe.tool);
+    // A scout read under the root: its card names scout.
+    const scout_args = "{\"path\":\"priv:\",\"queries\":[{\"id\":\"h\",\"op\":\"occurrences\"," ++
+        "\"pattern\":\"value\"}]}";
+    const scout = try catalog.wait(try catalog.start("scout", scout_args, false, &stop), arena);
+    errdefer std.debug.print("scout: {s}\n", .{scout.text});
+    try testing.expect(std.mem.find(u8, scout.text, "secret_value") == null);
+    try testing.expectEqual(6, probe.cards);
+    try testing.expectEqualStrings(priv, probe.path);
+    try testing.expectEqualStrings("scout", probe.tool);
+    // The list of the roots: its card names ls.
+    const listed = try catalog.start("ls", "{\"path\":\":\"}", false, &stop);
+    const roots = try catalog.wait(listed, arena);
+    errdefer std.debug.print("ls: {s}\n", .{roots.text});
+    try testing.expect(probe.cards > 6);
+    try testing.expectEqualStrings(priv, probe.path);
+    try testing.expectEqualStrings("ls", probe.tool);
 }
 
 test "scout watch: replay admits each current directory member" {
@@ -2940,6 +2983,39 @@ test "session catalog: a settings change of the preference and a tooling change 
         description.DIRECT_CLAUSE));
 }
 
+test "codemode helpers: blame with an empty dir reads in the working directory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    try tmp.dir.writeFile(io, .{ .sub_path = "only-here.txt", .data = "" });
+    var clock: FakeClock = .{ .wall = 1 };
+    var harness: Harness = undefined;
+    try harness.init(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = clock.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .home = root,
+        .env = &.{},
+        .spill_dir = root,
+        .bash = "/bin/bash",
+    });
+    defer harness.deinit();
+    var view: HarnessView = try .init(gpa, harness.tool_catalog());
+    defer view.deinit(gpa);
+    const stop: std.atomic.Value(bool) = .init(false);
+    const source = "return select(2,pcall(git,{dir='',blame={path='only-here.txt'}}))";
+    const result = try codemode_module.run(gpa, arena, view.catalog(), source, .{ .stop = &stop });
+    try testing.expectEqualStrings("blame: only-here.txt is empty", result.text);
+}
+
 test "session catalog: tests do not consume the runner hint for direct bash" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
@@ -3092,6 +3168,72 @@ test "session catalog: every native tool is a fields tool; another tool is not" 
     );
     try testing.expect(view.tools[0].strict);
     try testing.expect(!view.tools[view.tools.len - 1].strict);
+}
+
+test "session catalog: the codemode edit tool has the fields of the outcome pieces" {
+    const gpa = testing.allocator;
+    var memory: std.heap.ArenaAllocator = .init(gpa);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    const Native = struct {
+        fn list(_: *anyopaque) []const harness_catalog.Tool {
+            return &harness_catalog.TOOLS;
+        }
+        fn start(
+            _: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: harness_catalog.StartOptions,
+            _: *const std.atomic.Value(bool),
+        ) harness_catalog.StartError!harness_catalog.CallId {
+            return error.UnknownTool;
+        }
+        fn wait(
+            _: *anyopaque,
+            _: harness_catalog.CallId,
+            _: Allocator,
+        ) error{OutOfMemory}!harness_catalog.Result {
+            return .{ .text = "" };
+        }
+    };
+    const head = "tools.edit(args:{edits?:({";
+    const tail = "path:string}, options?:{structured?:boolean}) -> string (default) | " ++
+        "{text:string, metadata?:{outcome?:string, count?:integer, task_id?:string|integer, " ++
+        "mail_id?:string|integer, reply_to?:string|integer, plan?:integer}} (structured=true); " ++
+        "errors raise.";
+    const near = "near?:integer (line of the wanted match when oldText repeats), ";
+    const cases = [_]struct { value: []const u8, want: []const u8 }{
+        .{
+            .value = "none",
+            .want = head ++ "newText:string, oldText:string})[], newText?:string, " ++
+                "oldText?:string, " ++ tail,
+        },
+        .{
+            .value = "near",
+            .want = head ++ "near?:integer, newText:string, oldText:string})[], " ++ near ++
+                "newText?:string, oldText?:string, " ++ tail,
+        },
+    };
+    const stop: std.atomic.Value(bool) = .init(false);
+    for (cases) |case| {
+        var context: u8 = 0;
+        var view: HarnessView = try .init(gpa, .{
+            .context = &context,
+            .vtable = &.{ .list = Native.list, .start = Native.start, .wait = Native.wait },
+        });
+        defer view.deinit(gpa);
+        view.set_outcome(outcome_pieces.pieces_of(case.value));
+        const ran = try codemode_module.run(
+            gpa,
+            arena,
+            view.catalog(),
+            "text(signature(\"edit\"))",
+            .{ .stop = &stop },
+        );
+        try testing.expect(!ran.failed);
+        // The form is the call alone: no description line follows it.
+        try testing.expectEqualStrings(case.want, ran.text);
+    }
 }
 
 /// The runner's side of a grant card in a test: it answers each posted card, "session" for

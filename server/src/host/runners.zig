@@ -10,6 +10,7 @@
 //! killed with its group after the reap grace.
 
 const std = @import("std");
+const paths = @import("../platform/paths.zig");
 const builtin = @import("builtin");
 const c = std.c;
 const host = @import("host.zig");
@@ -1307,7 +1308,8 @@ pub fn release_all(h: *Host) void {
 
 // The production starter: `<exe> --run --root R --session S [--backend B] [--cwd C]
 // [--state DIR]` in its own session, with stdin and stdout on one end of a socket pair and
-// stderr on `<log_dir>/runner-<id>.log`.
+// stderr on `<log_dir>/runner-<id>.log`. With --state the environment also gets
+// `YMIR_STATE_DIR=DIR`: the programs the runner starts (bash, scripts, checks) get its env.
 
 pub const ProcessStarter = struct {
     exe: []const u8,
@@ -1359,6 +1361,14 @@ pub const ProcessStarter = struct {
             argv_buffer[argc + 1] = root;
             argc += 2;
         }
+        const env = if (self.state.len > 0)
+            env_with_state(request.gpa, self.env, self.state) catch return null
+        else
+            self.env;
+        defer if (self.state.len > 0) {
+            request.gpa.free(env[env.len - 1]);
+            request.gpa.free(env);
+        };
         const pair = socket_pair() orelse return null;
         // Without its log the runner still starts; its stderr then goes nowhere.
         const log_fd = open_log(self.log_dir, request.session) catch |err| no_log: {
@@ -1368,7 +1378,7 @@ pub const ProcessStarter = struct {
         defer if (log_fd) |fd| fd_module.close(fd);
         request.child.start(request.gpa, request.loop, .{
             .argv = argv_buffer[0..argc],
-            .env = self.env,
+            .env = env,
             .cwd = request.root,
             .stdio = .{ .in_out = pair[1], .err = log_fd },
         }, request.token_base);
@@ -1379,6 +1389,32 @@ pub const ProcessStarter = struct {
             return null;
         }
         return .{ .fd = pair[0], .process = true };
+    }
+
+    /// `env` without its YMIR_STATE_DIR, then `YMIR_STATE_DIR=<state>` last. The caller frees
+    /// the slice and its last entry.
+    fn env_with_state(
+        gpa: std.mem.Allocator,
+        env: []const []const u8,
+        state: []const u8,
+    ) error{OutOfMemory}![]const []const u8 {
+        const entry = try gpa.print("{s}={s}", .{ paths.STATE_ENV, state });
+        errdefer gpa.free(entry);
+        const out = try gpa.alloc([]const u8, env.len + 1);
+        var count: usize = 0;
+        for (env) |item| {
+            if (std.mem.startsWith(u8, item, paths.STATE_ENV ++ "=")) continue;
+            out[count] = item;
+            count += 1;
+        }
+        out[count] = entry;
+        count += 1;
+        if (count == out.len) return out;
+        // A dropped entry leaves one slot: the shorter slice keeps the entry last.
+        return gpa.realloc(out, count) catch |err| {
+            gpa.free(out);
+            return err;
+        };
     }
 };
 

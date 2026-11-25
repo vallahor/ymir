@@ -978,8 +978,6 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
     }
 }
 
-/// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
-/// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment.
 /// A worker inherits workspace trust only from the live session at the head of its chain.
 /// Returns that session's accepted hosts (`runners.Runner.trust_hosts`); null: not trusted.
 fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
@@ -997,6 +995,9 @@ fn session_granted(h: *Host, project: *Project, run: *const Run) ?[]const u8 {
     return null;
 }
 
+/// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
+/// `YMIR_WORKER` and `YMIR_WORKERS_DIR` added to the host's worker environment, and
+/// `YMIR_STATE_DIR` when the host's `--state` named the state root.
 fn start_options(
     arena: std.mem.Allocator,
     h: *Host,
@@ -1023,17 +1024,22 @@ fn start_options(
     });
     if (run.model.len > 0) try argv.appendSlice(arena, &.{ "--model", run.model });
     var env: std.ArrayList([]const u8) = .empty;
+    const state_dir = h.config.state_dir;
     for (h.config.worker_env) |entry| {
         if (std.mem.startsWith(u8, entry, "YMIR_WORKER=") or
             std.mem.startsWith(u8, entry, "YMIR_TRUST=") or
             std.mem.startsWith(u8, entry, "YMIR_TRUST_HOSTS=") or
             std.mem.startsWith(u8, entry, "YMIR_WORKERS_DIR=")) continue;
+        if (state_dir.len > 0 and std.mem.startsWith(u8, entry, paths.STATE_ENV ++ "=")) continue;
         try env.append(arena, entry);
     }
     if (session_granted(h, project, run)) |hosts| {
         try env.append(arena, "YMIR_TRUST=1");
         if (hosts.len > 0) try env.append(arena, try arena.print("YMIR_TRUST_HOSTS={s}", .{hosts}));
     } else try env.append(arena, "YMIR_TRUST=0");
+    if (state_dir.len > 0) {
+        try env.append(arena, try arena.print("{s}={s}", .{ paths.STATE_ENV, state_dir }));
+    }
     try env.append(arena, try arena.print("YMIR_WORKER={s}", .{run.id}));
     const state = try paths.project_file(arena, .native, root, .state);
     try env.append(arena, try arena.print("YMIR_WORKERS_DIR={s}", .{state}));
@@ -1119,6 +1125,12 @@ fn finish(h: *Host, proc: *Proc) void {
         .failed => .{ .turn_ended = .{ .run = index, .end = .{ .failed = .{
             .cause = line.cause(),
             .@"error" = clip(line.text),
+        } }, .usage = line.usage } },
+        // The agent's wait ended the turn: the run sleeps without a process.
+        .wait => .{ .turn_ended = .{ .run = index, .end = .{ .wait = .{
+            .kind = line.wait.?.kind,
+            .arg = line.wait.?.arg,
+            .until_ms = line.wait.?.until_ms,
         } }, .usage = line.usage } },
     } else if (wire.find_failed(arena, output)) |text|
         .{ .turn_ended = .{
@@ -1309,6 +1321,8 @@ const DeleteReceiver = struct {
     loop: host.Loop = undefined,
     pool: host.Pool = undefined,
     runner: Coordination = undefined,
+    /// The runner's coordination catalog: tools.worker is the worker tool.
+    tools: catalog.Catalog = undefined,
     bell_ready: bool = false,
     pool_ready: bool = false,
 
@@ -1350,6 +1364,10 @@ const DeleteReceiver = struct {
             .caller = .{ .id = "sup:s_1", .session = "s_1", .cwd = cwd },
             .reply_timeout_ms = 15_000,
         });
+        fixture.tools = try fixture.runner.catalog(.{
+            .context = &fixture.runner,
+            .vtable = &.{ .list = no_tools, .start = no_call, .wait = no_wait },
+        });
     }
 
     fn close_host(fixture: *DeleteReceiver) void {
@@ -1385,16 +1403,14 @@ const DeleteReceiver = struct {
     }
 
     // Capture the Lua return or the caught error, without a codemode report heading.
-    fn tool_call(runner: *Coordination, arena: std.mem.Allocator, input: []const u8) !Answer {
+    fn tool_call(fixture: *DeleteReceiver, arena: std.mem.Allocator, input: []const u8) !Answer {
         const stop_flag: std.atomic.Value(bool) = .init(false);
         const script = try arena.print("local args = {s}; local ok, result = pcall(tools.worker, args); " ++
-            "if ok and not args.action then " ++
-            "assert(type(result) == 'table' and result.id == args.id and result.state == 'done'); " ++
-            "result = result.text end; return (ok and 'ok:' or 'error:') .. result", .{input});
-        const result = try codemode.run(gpa, arena, .{
-            .context = runner,
-            .vtable = &.{ .list = no_tools, .start = no_call, .wait = no_wait },
-        }, script, .{ .stop = &stop_flag, .coordination = runner.helpers() });
+            "return (ok and 'ok:' or 'error:') .. result", .{input});
+        const result = try codemode.run(gpa, arena, fixture.tools, script, .{
+            .stop = &stop_flag,
+            .coordination = fixture.runner.helpers(),
+        });
         if (result.failed) return error.ScriptFailed;
         if (std.mem.cutPrefix(u8, result.text, "ok:")) |value| return .{ .text = value, .failed = false };
         if (std.mem.cutPrefix(u8, result.text, "error:")) |value| return .{ .text = value, .failed = true };
@@ -1407,7 +1423,7 @@ const DeleteReceiver = struct {
         input: []const u8,
         finish_delete: bool,
     ) !Answer {
-        var call = try io.concurrent(tool_call, .{ &fixture.runner, arena, input });
+        var call = try io.concurrent(tool_call, .{ fixture, arena, input });
         errdefer if (call.cancel(io)) |_| {} else |err| {
             std.log.warn("worker delete fixture: call did not finish: {t}", .{err});
         };
@@ -1592,8 +1608,8 @@ test "worker delete receiver: database failure, reply failure and a committed de
 
     // Reject only the result payload. The plain failure must still reach the caller.
     const db = fixture.project[0].db;
-    try db.exec("CREATE TEMP TRIGGER reject_delete_answer BEFORE INSERT ON mail " ++
-        "WHEN NEW.sender='host' AND json_type(NEW.text,'$.housekeep')='object' " ++
+    try db.exec("CREATE TEMP TRIGGER reject_delete_answer BEFORE INSERT ON reply " ++
+        "WHEN NEW.key LIKE 'scheduler-%' AND json_type(NEW.body,'$.housekeep')='object' " ++
         "BEGIN SELECT RAISE(ABORT,'fixture cannot write the answer'); END");
     // The rejected answer logs one warning (Constraint); the outcome asserts the plain failure.
     testing.log_level = .err;
@@ -1659,7 +1675,10 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
     try DeleteReceiver.outcome(try fixture.receive(arena, delete_branch, true), branch_refusal, false);
     try fixture.expect_run("yw_branch", "deleted", "", "ymir/branch-only");
     try testing.expectEqualStrings(branch_head, try DeleteReceiver.git_line(arena, root, &.{ "rev-parse", "ymir/branch-only" }));
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_branch'}"), "yw_branch · worker · done · done: answered · " ++
+    try DeleteReceiver.outcome(try fixture.tool_call(
+        arena,
+        "{action='status', id='yw_branch'}",
+    ), "yw_branch · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++
@@ -1689,7 +1708,10 @@ test "worker delete receiver: git refuses the worktree or branch; status keeps t
 
     try DeleteReceiver.outcome(try fixture.receive(arena, "{action='delete', id='yw_missing'}", true), "1 deleted.\nyw_missing · done · orphan row · 0 min → deleted", false);
     try fixture.expect_run("yw_missing", "deleted", "", "");
-    try DeleteReceiver.outcome(try DeleteReceiver.tool_call(&fixture.runner, arena, "{id='yw_missing'}"), "yw_missing · worker · done · done: answered · " ++
+    try DeleteReceiver.outcome(try fixture.tool_call(
+        arena,
+        "{action='status', id='yw_missing'}",
+    ), "yw_missing · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · \n" ++
         "cleanup deleted: deleted by sup:s_1: its worktree and branch were already gone\n" ++

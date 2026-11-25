@@ -223,6 +223,9 @@ pub const Config = struct {
     worker_exe: []const u8 = "",
     /// The environment of a worker runner; the host adds the run's own entries.
     worker_env: []const []const u8 = &.{},
+    /// The state root that `--state` names ("": none). A worker runner gets it as
+    /// YMIR_STATE_DIR, as a session runner gets `--state`.
+    state_dir: []const u8 = "",
     /// Where the host writes why it stopped with a failure; null: stderr.
     error_out: ?*std.Io.Writer = null,
 };

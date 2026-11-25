@@ -191,6 +191,9 @@ const ToolClass = enum {
     start,
     /// Starts a consultant.
     consult,
+    /// `worker_look`: its `report` action files the caller's result (the plan verb done); the
+    /// other actions read.
+    look,
 };
 
 /// The `action` words of the worker tool that make an action; the others read or wait.
@@ -201,6 +204,8 @@ const MsgVerb = enum { send, call, progress, forward };
 const PlanVerb = enum { create, step, entry, decide };
 /// The argument words that change a plan verb: a step `state` and an entry `kind`.
 const PlanWord = enum { done, review };
+/// The `action` words of worker_look that act; the others read.
+const LookVerb = enum { report };
 
 /// The plan verb of each other plan tool.
 const PLAN_VERBS = std.StaticStringMap([]const u8).initComptime(.{
@@ -215,7 +220,7 @@ pub fn is_bash(tool: []const u8) bool {
 }
 
 const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
-    .{ "ask_user", .free },      .{ "skill", .free },       .{ "db_query", .free },
+    .{ "ask_user", .free },      .{ "skill", .free },           .{ "db_query", .free },
     .{
         "lesson_store",
         .free,
@@ -225,8 +230,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "lessons",
         .free,
     },
-    .{ "claim", .free },         .{ "store", .free },       .{ "load", .free },
-    .{ "pick", .free },
+    .{ "search_index", .free },  .{ "claim", .free },           .{ "store", .free },
+    .{ "load", .free },          .{ "pick", .free },
     .{
         "json",
         .free,
@@ -236,10 +241,10 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "tests",
         .free,
     },
-    .{ "gate", .free },          .{ "steps", .free },       .{ "headless", .free },
+    .{ "gate", .free },          .{ "steps", .free },           .{ "headless", .free },
     .{ "test_run", .free },      .{ "query", .free },
     // The checker asks the gate for each path, command and formatter write.
-          .{ "check", .free },
+              .{ "check", .free },
     .{
         "transcript",
         .free,
@@ -249,7 +254,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "wait_for",
         .free,
     },
-    .{ "procs", .free },         .{ "me", .free },          .{ "parent", .free },
+    .{ "procs", .free },         .{ "me", .free },              .{ "parent", .free },
     .{ "children", .free },      .{ "siblings", .free },
     .{
         "checkpoint",
@@ -265,7 +270,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "grep",
         .read,
     },
-    .{ "find", .read },          .{ "ls", .read },          .{ "scout", .read },
+    .{ "find", .read },          .{ "ls", .read },              .{ "scout", .read },
     .{ "lsp", .read },
     .{
         "read_lines",
@@ -276,7 +281,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "region",
         .read,
     },
-    .{ "refs", .read },          .{ "where", .read },       .{ "search", .read },
+    .{ "refs", .read },          .{ "where", .read },           .{ "search", .read },
     .{ "tail", .read },
     .{
         "read_all",
@@ -287,8 +292,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "replace_all",
         .write,
     },
-    .{ "bash", .bash },          .{ "git", .git },          .{ "git_data", .git },
-    .{ "git_state", .git },      .{ "msg", .msg },          .{ "plan", .plan },
+    .{ "bash", .bash },          .{ "git", .git },              .{ "git_data", .git },
+    .{ "git_state", .git },      .{ "msg", .msg },              .{ "plan", .plan },
     .{
         "close",
         .plan_verb,
@@ -298,7 +303,7 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "decide",
         .plan_verb,
     },
-    .{ "done", .plan_verb },     .{ "report", .plan_verb }, .{ "step_done", .plan_verb },
+    .{ "done", .plan_verb },     .{ "report", .plan_verb },     .{ "step_done", .plan_verb },
     .{ "decision", .plan_verb },
     .{
         "plan_create",
@@ -309,8 +314,8 @@ const TOOL_CLASSES = std.StaticStringMap(ToolClass).initComptime(.{
         "worker_start",
         .start,
     },
-    .{ "consult", .consult },    .{ "approval", .free },    .{ "reload_settings", .free },
-    .{ "read_link", .free },
+    .{ "consult", .consult },    .{ "approval", .free },        .{ "proc_stack", .free },
+    .{ "worker_look", .look },   .{ "reload_settings", .free }, .{ "read_link", .free },
 });
 
 /// The actions of a call; or why the call is refused before any rule (an unknown tool,
@@ -465,6 +470,9 @@ fn coordination_actions(
         .plan_verb => {
             const target = PLAN_VERBS.get(call.tool).?;
             try out.append(arena, .{ .kind = .plan, .target = target });
+        },
+        .look => switch (std.meta.stringToEnum(LookVerb, verb orelse return) orelse return) {
+            .report => try out.append(arena, .{ .kind = .plan, .target = "done" }),
         },
         .free, .read, .write, .bash, .git => unreachable,
     }
@@ -680,7 +688,7 @@ pub fn actions_of(
             try out.append(arena, .{ .kind = .exec, .target = git_command(&document) });
             return .{ .actions = out.items };
         },
-        .msg, .plan, .plan_verb, .worker, .start, .consult => {
+        .msg, .plan, .plan_verb, .worker, .start, .consult, .look => {
             try coordination_actions(arena, policy, call, &document, known, &out);
             if (out.items.len > CALL_ACTIONS_MAX) return .{ .refusal = .{
                 .rule = "arguments",
@@ -2690,6 +2698,9 @@ test "coordination actions: each tool and helper gives the actions of its effect
         .{ .tool = "git_state", .args = "{\"show\":\"HEAD:a\"}", .actions = "exec git show;" },
         .{ .tool = "git", .args = "{\"blame\":{\"path\":\"a\"}}", .actions = "exec git blame;" },
         .{ .tool = "git", .args = "{\"audit\":true}", .actions = "exec git status;" },
+        .{ .tool = "worker_look", .args = "{\"action\":\"report\"}", .actions = "plan done;" },
+        .{ .tool = "worker_look", .args = "{\"action\":\"activity\"}", .actions = "" },
+        .{ .tool = "proc_stack", .args = "{\"pid\":1}", .actions = "" },
     };
     for (cases) |case| {
         const got = try actions_text(arena, &policy, fixed.runs(), case.tool, case.args);

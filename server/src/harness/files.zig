@@ -1158,7 +1158,7 @@ fn edit_batch(
                     number,
                     shown_path,
                     path,
-                    single,
+                    single and context.outcome.contains(.near),
                 ), .failed = true };
             from_original = true;
         }
@@ -4297,6 +4297,36 @@ test "harness edit: a missing oldText gets the hint, the near lines and a retry 
     try testing.expect(
         std.mem.endsWith(u8, gone.text, " Nothing from this call was written to the target file."),
     );
+}
+
+test "harness edit: a single miss gives the retry only with near" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("x", "abcdY");
+    const prefix = "edit 1: oldText not found in x (it must match exactly, " ++
+        "whitespace included). Original disk context (earlier edits in this batch were not " ++
+        "applied): No line of oldText is in the file: read the file again.\n" ++
+        "nearest to oldText line 1: x:1; the file there now (copy oldText from it):\n     1\tabcdY";
+    const retry = "\nIf the file lines at x:1 are the ones oldText meant: this edit replaces " ++
+        "them with your newText; a failed edit writes nothing.\ntools.edit{path=\"x\", " ++
+        "oldText=[=[abcdY]=], newText=[=[Z]=], near=1}";
+    const suffix = " Nothing from this call was written to the target file.";
+    for ([_]bool{ true, false }) |near| {
+        fixture.context.outcome.setPresent(.near, near);
+        for ([_][]const u8{
+            \\{"path":"x","oldText":"abcdX","newText":"Z"}
+            ,
+            \\{"path":"x","edits":[{"oldText":"abcdX","newText":"Z"}]}
+            ,
+        }) |args| {
+            const miss = try fixture.call(edit, args, false);
+            try testing.expect(miss.failed);
+            const expected = if (near) prefix ++ retry ++ suffix else prefix ++ suffix;
+            try testing.expectEqualStrings(expected, miss.text);
+            try testing.expectEqualStrings("abcdY", try disk(&fixture, "x"));
+        }
+    }
 }
 
 test "harness edit: near=LINE picks the match of a repeated oldText closest to the line" {

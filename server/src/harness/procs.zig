@@ -41,6 +41,7 @@ const secret_mask = @import("../agent/secret_mask.zig");
 const status = @import("status.zig");
 pub const group_records = @import("../process/group_records.zig");
 const home_secrets = @import("../platform/secrets.zig");
+const proc_stacks = @import("../platform/proc_stacks.zig");
 
 gpa: std.mem.Allocator,
 io: Io,
@@ -1319,6 +1320,40 @@ pub fn jobs_running(procs: *Procs) bool {
             .start_pending, .command_pending, .running => return true,
             .free, .warming, .warm, .ended, .releasing => {},
         }
+    }
+    return false;
+}
+
+/// The numbers of the background jobs that run now, in start order: a turn's end stops them.
+pub fn running_job_numbers(procs: *Procs, out: *[SLOTS_MAX]u32) []const u32 {
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    var count: usize = 0;
+    for (procs.slots) |slot| {
+        if (!slot.job) continue;
+        switch (slot.phase) {
+            .start_pending, .command_pending, .running => {
+                out[count] = slot.job_number;
+                count += 1;
+            },
+            .free, .warming, .warm, .ended, .releasing => {},
+        }
+    }
+    std.mem.sort(u32, out[0..count], {}, std.sort.asc(u32));
+    return out[0..count];
+}
+
+/// Whether `pid` is in the process group of a running background job: each job's shell leads
+/// its own group, and what the job starts stays in it after its parent ends (it is then no
+/// descendant of this process). When a shell ends its whole group ends, so only a live job
+/// shell names a group.
+pub fn owns(procs: *Procs, pid: i32) bool {
+    const group = proc_stacks.group_of(pid);
+    if (group <= 1) return false;
+    procs.mutex.lockUncancelable(procs.io);
+    defer procs.mutex.unlock(procs.io);
+    for (&procs.slots) |*slot| {
+        if (slot.job and slot.pid.load(.acquire) == group) return true;
     }
     return false;
 }

@@ -42,6 +42,9 @@ clock: clock_module.Clock,
 options: Options,
 /// Runs whose end notice the hook holds.
 held: std.ArrayList(u32) = .empty,
+/// Resumes of runs that a cleanup check held when they came; each goes when the check
+/// lets the run go (`resume_release`). The texts are owned by `gpa`.
+resumes_held: std.ArrayList(HeldResume) = .empty,
 /// The reasons of the last start that a limit refused (`error.LimitRefused`).
 refused_buffer: [limit_module.REASON_BYTES_MAX]u8 = undefined,
 refused_len: u32 = 0,
@@ -380,6 +383,8 @@ pub fn deinit(scheduler: *Scheduler) void {
             .{ entry.run.id, what },
         );
     }
+    for (scheduler.resumes_held.items) |held| scheduler.gpa.free(held.text);
+    scheduler.resumes_held.deinit(scheduler.gpa);
     scheduler.usage_arena.deinit();
     scheduler.actor.deinit();
     scheduler.held.deinit(scheduler.gpa);
@@ -389,6 +394,31 @@ pub fn deinit(scheduler: *Scheduler) void {
 pub const Error = actor_module.Error || db_module.Error || error{ LimitRefused, Injected, CleanupBusy };
 
 pub const CLEANUP_BUSY = "a cleanup check is at work on it; retry in a moment";
+
+const HeldResume = struct { run: u32, text: []u8 };
+
+/// Keeps the resume of run `index` until the cleanup check that holds the run ends. A
+/// second resume of the same run in that time is refused.
+fn resume_hold(scheduler: *Scheduler, index: u32, text: []const u8) Error!void {
+    for (scheduler.resumes_held.items) |held| {
+        if (held.run == index) return error.CleanupBusy;
+    }
+    assert(scheduler.resumes_held.items.len < actor_module.RUNS_MAX);
+    const owned = try scheduler.gpa.dupe(u8, text);
+    errdefer scheduler.gpa.free(owned);
+    try scheduler.resumes_held.append(scheduler.gpa, .{ .run = index, .text = owned });
+}
+
+/// The cleanup check of run `index` ended: a resume that waited for it goes now.
+pub fn resume_release(scheduler: *Scheduler, index: u32) void {
+    const position = for (scheduler.resumes_held.items, 0..) |held, i| {
+        if (held.run == index) break i;
+    } else return;
+    const held = scheduler.resumes_held.swapRemove(position);
+    defer scheduler.gpa.free(held.text);
+    scheduler.send(.{ .@"resume" = .{ .run = index, .text = held.text } }) catch |err|
+        std.log.warn("workers: the held resume of run {d} did not go: {t}", .{ index, err });
+}
 
 /// The reasons of the last start that a limit refused.
 pub fn refused(scheduler: *const Scheduler) []const u8 {
@@ -407,7 +437,13 @@ pub fn send(scheduler: *Scheduler, msg: Msg) Error!void {
     };
     if (changes_cleanup) |index| {
         if (scheduler.options.cleaner) |cleaner| {
-            if (cleaner.reserves(index)) return error.CleanupBusy;
+            if (cleaner.reserves(index)) {
+                // A resume waits for the check; a cleanup decision cannot.
+                if (msg == .@"resume") {
+                    return scheduler.resume_hold(msg.@"resume".run, msg.@"resume".text);
+                }
+                return error.CleanupBusy;
+            }
         }
     }
     if (msg == .tick) {
@@ -588,6 +624,10 @@ pub fn start(scheduler: *Scheduler, run: Run) Error!u32 {
         return err;
     };
     assert(index < scheduler.actor.entries.items.len);
+    const added = scheduler.actor.get(index);
+    const at = scheduler.clock.wall_ms();
+    db_module.event_add(scheduler.db, at, added.id, .start, added.task) catch |err|
+        std.log.warn("workers: the start event of {s} was not written: {t}", .{ added.id, err });
     return index;
 }
 
@@ -618,6 +658,7 @@ fn run_effect(scheduler: *Scheduler, effect: Effect) Error!void {
         .spawn => |index| scheduler.options.runners.spawn(scheduler.actor.get(index)),
         .kill => |index| scheduler.options.runners.kill(scheduler.actor.get(index)),
         .end_notice => |index| {
+            scheduler.end_event(index);
             // First: every end lets its claims go, so the next in line gets them.
             try scheduler.release_claims(index);
             const decision: NoticeHook.Decision = if (scheduler.options.notice) |hook| hook.decide(
@@ -807,7 +848,11 @@ pub fn persist(scheduler: *Scheduler, index: u32) Error!void {
 fn status_refresh(scheduler: *Scheduler, index: u32) void {
     const entry = &scheduler.actor.entries.items[index];
     const run = &entry.run;
-    var facts: Status.Facts = .{ .preparing = entry.preparing, .retrying = run.retry_at != 0 };
+    // The first status is the request's own: the git work of the start comes after it.
+    var facts: Status.Facts = .{
+        .preparing = entry.preparing and run.phase != null,
+        .retrying = run.retry_at != 0,
+    };
     if (run.state == .sleeping and run.wait_kind == .reply) {
         const call = std.fmt.parseInt(i64, run.wait_arg, 10) catch 0;
         if (call > 0) facts.asks_parent = db_module.mail_went_to(
@@ -837,6 +882,22 @@ fn status_refresh(scheduler: *Scheduler, index: u32) void {
 }
 
 const STATUS_EVENT_BYTES_MAX = 256;
+
+/// Records the end of run `index`: its state's name, with its error, or its result when it
+/// ended done.
+fn end_event(scheduler: *Scheduler, index: u32) void {
+    const run = scheduler.actor.get(index);
+    const kind: db_module.EventKind = switch (run.state) {
+        .done => .done,
+        .failed => .failed,
+        .cancelled => .cancelled,
+        .died => .died,
+        .queued, .running, .sleeping => return,
+    };
+    const text = if (run.state == .done) run.result else run.@"error";
+    db_module.event_add(scheduler.db, scheduler.clock.wall_ms(), run.id, kind, text) catch |err|
+        std.log.warn("workers: the end event of {s} was not written: {t}", .{ run.id, err });
+}
 
 /// What planner.db adds to an end notice: the plan progress (empty: none) and whether a
 /// review run ended without its verdict.

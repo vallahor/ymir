@@ -22,6 +22,7 @@ pub const cleanup = @import("cleanup.zig");
 pub const wire = @import("wire.zig");
 pub const oracle = @import("oracle.zig");
 pub const resume_note = @import("resume_note.zig");
+pub const look = @import("look.zig");
 
 test {
     _ = Bus;

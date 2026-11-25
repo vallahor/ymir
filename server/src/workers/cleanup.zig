@@ -381,8 +381,11 @@ pub const Cleaner = struct {
         const job = &cleaner.jobs[@intCast(token - cleaner.token_base)];
         std.debug.assert(job.used);
         var submitted = false;
+        const index = job.index;
         defer if (!submitted) {
             job.* = .{};
+            // A resume that came while the check held the run goes now.
+            scheduler.resume_release(index);
         };
         if (job.index >= scheduler.actor.entries.items.len or job.canceled) return;
         const run = scheduler.actor.get(job.index);
@@ -850,6 +853,73 @@ test "workers cleanup: a tree that is not merged stays until the parent approves
     cleaner.kick();
     cleaner.sweep(&s, 13);
     try testing.expectEqual(@as(usize, 3), inline_executor.count);
+}
+
+test "workers cleanup: a resume during the check waits for it; a second one is refused" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const memory = try gpa.alloc(u8, 4 * OUTPUT_MAX);
+    defer gpa.free(memory);
+    const who = [_][]const u8{ "-c", "user.email=t@t", "-c", "user.name=t" };
+    _ = try git(io, memory, root, &.{ "init", "-q" });
+    try testing.expect((try git(io, memory, root, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "init" }))) == .succeeded);
+    var path_buffer: [1024]u8 = undefined;
+    const tree = try std.mem.print(&path_buffer, "{s}/wt_c", .{root});
+    try testing.expect((try git(
+        io,
+        memory,
+        root,
+        &.{ "worktree", "add", "-q", "-b", "ymir/yw_c", tree, "HEAD" },
+    )) == .succeeded);
+    // A commit of its own: the check ends at "waits for approval" and submits no removal.
+    try testing.expect((try git(io, memory, tree, &(who ++
+        [_][]const u8{ "commit", "-q", "--allow-empty", "-m", "work" }))) == .succeeded);
+
+    var t = try db_module.TestDb.init();
+    defer t.deinit();
+    var fake: clock_module.FakeClock = .{ .wall = 5 };
+    var context: u8 = 0;
+    var s: Scheduler = .init(gpa, t.db, fake.clock(), .{
+        .runners = .{ .context = &context, .vtable = &.{
+            .spawn = NoRunners.spawn,
+            .kill = NoRunners.kill,
+        } },
+        .preparer = .{ .context = &context, .begin_fn = NoRunners.begin },
+    });
+    defer s.deinit();
+    const run: Run = .{ .id = "yw_c", .parent = "sup:s1", .task = "t" };
+    const index = try s.start(try run.clone(gpa));
+    try s.actor.get(index).set(gpa, "wt_path", tree);
+    try s.actor.get(index).set(gpa, "wt_branch", "ymir/yw_c");
+    s.actor.get(index).report = .pass;
+    try s.send(.{ .turn_ended = .{ .run = index, .end = .{ .done = "ok" } } });
+
+    var inline_executor: InlineExecutor = .{};
+    var cleaner = try Cleaner.init(gpa, io, inline_executor.executor(), root, 100);
+    defer cleaner.deinit();
+    s.options.cleaner = &cleaner;
+    cleaner.sweep(&s, 10);
+    try testing.expectEqual(@as(usize, 1), inline_executor.count);
+    try testing.expect(cleaner.reserves(index));
+    // The check holds the run: the resume is kept, not refused, and the run stays ended.
+    try s.send(.{ .@"resume" = .{ .run = index, .text = "go on" } });
+    try testing.expectEqual(run_module.State.done, s.actor.get(index).state);
+    try testing.expectEqualStrings("", s.actor.get(index).resume_text);
+    try testing.expectError(
+        error.CleanupBusy,
+        s.send(.{ .@"resume" = .{ .run = index, .text = "again" } }),
+    );
+    // The check ends: the kept resume goes, with its own text.
+    try cleaner.finish(&s, inline_executor.tokens[0]);
+    try testing.expect(!cleaner.reserves(index));
+    try testing.expect(s.actor.get(index).state.live());
+    try testing.expectEqualStrings("go on", s.actor.get(index).resume_text);
+    try testing.expectEqual(@as(usize, 0), s.resumes_held.items.len);
 }
 
 test "workers cleanup: a person's cleanup_resolve request row keeps or discards; a reply row answers" {

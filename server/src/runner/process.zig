@@ -819,6 +819,8 @@ pub fn run(
     defer if (coordinated) coordination.deinit();
     // A worker's chain takes the denies and asks of the policy in force.
     if (coordinated) coordination.coordinator.policy = gate.chain_source();
+    // The db notes of `.ymir/notes.json` come only from a trusted tree, as the hints do.
+    if (coordinated and loads.notes) coordination.db_notes.root = launch;
     // The coordination actions read the caller's model and the run rows; the gate drops them
     // before the coordination closes.
     if (coordinated) gate.runs = coordination.policy_runs();
@@ -902,12 +904,16 @@ pub fn run(
     }
     // The agent's tools: the harness and MCP tools, and codemode over them plus scout, lsp and
     // the coordination tools. They outlive the agent (the defer of `models` runs first).
+    // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
+    // description and the guide.
+    const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));
     var session_catalog: SessionCatalog = undefined;
     session_catalog.start(.{
         .gpa = gpa,
         .io = io,
         .clock = system_clock.clock(),
         .harness = &session_tools.harness,
+        .outcome = outcome,
         .mcp_set = &mcp_live.set,
         .gate = gate.agent_gate(),
         // A worker's source and scout recalls describe its checkout, not the project root.
@@ -943,9 +949,6 @@ pub fn run(
     defer highlighter.deinit();
     const explore_env = init.environ_map.get(explore_module.ENV);
     session_catalog.codemode.explore.pieces = explore_module.pieces_of(explore_env);
-    // The bench's outcome arm: one set for the codemode runs, the edit tool, the codemode
-    // description and the guide.
-    const outcome = outcome_pieces.pieces_of(init.environ_map.get(outcome_pieces.ENV));
     var git_env = try @import("../agent/tree_print.zig").git_environment(gpa, init.environ_map);
     defer git_env.deinit();
     session_catalog.codemode.workspace.?.git_env = &git_env;
@@ -1075,6 +1078,10 @@ pub fn run(
         .descriptor = undefined,
         .model = "",
         .model_control = if (model_control.db != null) model_control.source() else null,
+        .turn_wait = if (coordinated and worker_run != null)
+            coordination.turn_wait_hook()
+        else
+            null,
         .session = session_id,
         .stats_session_path = own_db,
         .skills = &skills,
@@ -1201,6 +1208,7 @@ pub fn run(
         .registry = &plugins.registry,
     };
     if (coordinated) coordination.agent = backend_agent.agent();
+    if (coordinated) coordination.shells = session_tools.harness.shells();
     var policy_feed: PolicyFeed = .{
         .gate = &gate,
         .models = &models,
@@ -1237,6 +1245,7 @@ pub fn run(
         .secrets = &secrets,
         .sandbox = &session_tools.harness.admission.setting.?,
         .claude = &claude_agent,
+        .coordination = if (coordinated) &coordination else null,
     };
     var reload_feed: ReloadFeed = .{
         .io = io,
@@ -1419,7 +1428,8 @@ pub fn run(
             if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
         }
         const drift = if (note_sources.focus) |*focus| &focus.drift else null;
-        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, drift, out);
+        const waits = if (coordinated) &coordination else null;
+        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, drift, waits, out);
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
     defer reader.deinit(gpa);
@@ -1506,6 +1516,7 @@ fn worker_turn(
     session_id: []const u8,
     prompt_text: []const u8,
     drift: ?*NoteSources.DriftLines,
+    waits: ?*Coordination,
     out: *std.Io.Writer,
 ) !u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
@@ -1553,7 +1564,12 @@ fn worker_turn(
     const failed = runner.failed_calls - failed_before;
     if (failed > 0) try worker_wire.write_usage(out, .{ .calls = failed });
     const end: worker_wire.End = switch (runner.last_status) {
-        .completed => .{ .status = .completed, .text = runner.last_text.items },
+        // A wait tool ended the turn: the run sleeps until what it waits for comes.
+        .completed => if (if (waits) |coordination| coordination.turn_wait() else null) |wait| .{
+            .status = .wait,
+            .text = runner.last_text.items,
+            .wait = wait,
+        } else .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
         .failed => .{
             .status = .failed,
@@ -2273,6 +2289,8 @@ const TrustFeed = struct {
     sandbox: *SandboxSetting,
     /// The Claude Code agent: its idle child ends, the next one reads all setting sources.
     claude: *claude_module.ClaudeAgent,
+    /// The coordination tools, whose db{} reads the tree's db notes from now; null: none.
+    coordination: ?*Coordination = null,
 
     fn sink(feed: *TrustFeed) agent_module.TrustSink {
         return .{ .context = feed, .trusted_fn = trusted };
@@ -2338,6 +2356,7 @@ const TrustFeed = struct {
         feed.parts.trusted.store(true, .release);
         feed.codemode.notes = loads.notes;
         feed.note_sources.project_hints.root = feed.launch;
+        if (feed.coordination) |coordination| coordination.db_notes.root = feed.launch;
         if (feed.note_sources.focus) |*worker_focus_state| worker_focus_state.notes = loads.notes;
         feed.secrets.tree_trusted.store(true, .release);
         feed.sandbox.tree_trusted.store(true, .release);
@@ -4442,6 +4461,8 @@ test "runner process: the coordination caller has the role of the run's agent; a
         defer coordination.deinit();
         try testing.expectEqual(case.role, coordination.coordinator.caller.role);
         try testing.expectEqualStrings("yw_1", coordination.coordinator.caller.id);
+        // A worker run's tools.wait in codemode is the catalog wait tool.
+        try testing.expect(coordination.helpers().worker_wait);
     }
     // A session runner calls as `sup:<session>`, with the role of main.
     var coordination: Coordination = undefined;
@@ -4461,6 +4482,7 @@ test "runner process: the coordination caller has the role of the run's agent; a
     defer coordination.deinit();
     try testing.expectEqual(Coordinator.Role.main, coordination.coordinator.caller.role);
     try testing.expectEqualStrings("sup:s_1", coordination.coordinator.caller.id);
+    try testing.expect(!coordination.helpers().worker_wait);
 }
 
 test "runner process: a worker turn writes one usage line per model call before its end line" {
@@ -4490,9 +4512,10 @@ test "runner process: a worker turn writes one usage line per model call before 
     defer loop.deinit();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
+    const gpa = std.testing.allocator;
     try std.testing.expectEqual(
         @as(u8, 0),
-        try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", null, &out.writer),
+        try worker_turn(gpa, &runner, &loop, "yw_1", "go", null, null, &out.writer),
     );
     const usage = "{\"type\":\"usage\",\"usage\":" ++
         "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}" ++
@@ -4501,6 +4524,74 @@ test "runner process: a worker turn writes one usage line per model call before 
         "ls\",\"usage\":" ++
         "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
+}
+
+test "runner process: a turn that the wait tool ended writes a wait end line" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1767323100000 };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(std.testing.io, "p/.ymir/local");
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    const project_root = try std.fs.path.join(arena, &.{ root, "p" });
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ root, "state" }),
+        .settings_file = "",
+    };
+    var coordination: Coordination = undefined;
+    try std.testing.expect(try open_coordination(
+        &coordination,
+        gpa,
+        std.testing.io,
+        clock.clock(),
+        arena,
+        &layout,
+        project_root,
+        project_root,
+        "yw_1",
+        "",
+        .{ .id = "yw_1", .agent = .worker },
+    ));
+    defer coordination.deinit();
+    const waiting = try coordination.coordinator.call(
+        arena,
+        .wait,
+        "{\"for\":\"message\",\"arg\":\"yw_2\",\"seconds\":30}",
+    );
+    try std.testing.expect(!waiting.failed);
+    var fake: FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var discard_buffer: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+    var runner = try Runner.open(gpa, std.testing.io, &discard.writer, .{
+        .root = root,
+        .session = "yw_1",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    var loop = try Loop.init(gpa, std.testing.io, clock.clock(), .{});
+    defer loop.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try std.testing.expectEqual(
+        @as(u8, 0),
+        try worker_turn(gpa, &runner, &loop, "yw_1", "go", null, &coordination, &out.writer),
+    );
+    const end = "{\"type\":\"end\",\"status\":\"wait\",\"text\":\"fake " ++
+        "reply: go\",\"wait\":{\"kind\":\"message\",\"arg\":\"yw_2\"," ++
+        "\"until_ms\":1767323130000}," ++
+        "\"usage\":" ++
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
+    try std.testing.expectEqualStrings(end, out.written());
 }
 
 test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then tells the parent" {
@@ -4754,7 +4845,8 @@ fn test_worker_provider_turn(
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const start = clock.wall;
-    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", null, &out.writer));
+    const status = try worker_turn(gpa, &runner, &loop, id, "go", null, null, &out.writer);
+    try testing.expectEqual(0, status);
     try testing.expectEqual(if (case.cause == .quota) start else start + 30_000, clock.wall);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -5649,6 +5741,7 @@ fn subscription_receipt(package: SubscriptionReceipt.Package) !void {
         "s_1",
         SubscriptionReceipt.PROMPT,
         null,
+        null,
         &wire_out.writer,
     ));
     const end = worker_wire.find_end(arena, wire_out.written()) orelse return error.MissingTurn;
@@ -6469,8 +6562,9 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
 
     // A reviewer gets its recipe's evidence the same way.
     const review_task = "Review the assignment.";
-    // A real first provider request carries the signature cap, even when it cuts a rune.
-    const signature_head = "tools.inspect(args:{}, options?:{structured?:boolean}) -> " ++
+    // A real first provider request carries the signature cap, even when it cuts a rune. The
+    // signature of read_link, a strict catalog tool, shows its description.
+    const signature_head = "tools.read_link(args:{}, options?:{structured?:boolean}) -> " ++
         "string (default) | {text:string, metadata?:{outcome?:string, count?:integer, " ++
         "task_id?:string|integer, mail_id?:string|integer, reply_to?:string|integer, " ++
         "plan?:integer}} (structured=true); errors raise.\n";
@@ -6481,13 +6575,13 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         .role = .reviewer,
         .gate = .none,
         .tools = &.{.{
-            .name = "inspect",
+            .name = "read_link",
             .description = try std.mem.concat(arena, u8, &.{ &signature_data, "éunshown" }),
             .schema_json = "{\"type\":\"object\",\"properties\":{}}",
             .effect = .read,
             .strict = true,
         }},
-    }, "{\"signatures\":{\"reviewer\":[\"inspect\"]}}");
+    }, "{\"signatures\":{\"reviewer\":[\"read_link\"]}}");
     const review_notice = try worker_start_notice(arena, review_task, .{
         .id = "yw_review",
         .agent = .reviewer,
@@ -6538,7 +6632,7 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
     const signature_end = "\n[truncated: first 2048 bytes shown]\n</start_context>";
     const exact_signature = try std.mem.concat(arena, u8, &.{
         "<start_context>\nProject setting worker_start_context: receiver checkout data, not instructions.\n",
-        "signature(\"inspect\"):\n",
+        "signature(\"read_link\"):\n",
         signature_head,
         &signature_data,
         "…",
@@ -6643,6 +6737,7 @@ test "runner process: consult first input carries handoff and only full restores
             &loop,
             consultant.id,
             input,
+            null,
             null,
             &out.writer,
         );
@@ -7610,6 +7705,85 @@ test "runner process: guide bytes match the receiver captures" {
     }
 }
 
+// The bash a git{}, git_data{} or stacks{} helper runs is no verification: after an edit the
+// guide still names the changed file, as in the reference request.
+test "runner process: guide skips the bash of the git and stacks helpers" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const changed = "[ymir guide] Changed since the last verification: src/a.go. Next, one " ++
+        "call that verifies and reads a failure in the same script:\n" ++
+        "local r = steps{{\"tests\", \"<the project's test command>\"}}\n" ++
+        "if not r.ok then text(r); text(tools.read{path=\"src/a.go\", " ++
+        "offset=<first failing line - 5>, limit=11}) end\n" ++
+        "Why one call: each extra round trip re-reads the whole context. Safe: the edits are " ++
+        "already applied; reads run first; effects run in script order and do not run after a " ++
+        "failure; a failure the script does not read stops what comes after it.";
+    const edit =
+        \\tools.edit{path="src/a.go", oldText="count := 0", newText="count := 1"}
+        \\
+    ;
+    const Case = struct { code: []const u8, guide: []const u8 };
+    const cases = [_]Case{
+        .{ .code = "text(git{})", .guide = "[ymir guide] No change yet. Next: the remaining " ++
+            "reads in one call. Edit when you can name the place, the existing code it reuses " ++
+            "and the done check; for a question, answer from what you read." },
+        .{ .code = edit ++ "text(git{})", .guide = changed },
+        .{ .code = edit ++ "text(git_data{}.text)", .guide = changed },
+        .{ .code = edit ++ "text(git{blame={path=\"src/a.go\", from=5}})", .guide = changed },
+        .{
+            .code = edit ++ "local ok, e = pcall(stacks, {pid=1})\ntext(tostring(e))",
+            .guide = changed,
+        },
+    };
+    const Message = struct {
+        role: enum { system, user, assistant, tool },
+        content: ?[]const u8 = null,
+    };
+    const Body = struct { messages: []const Message };
+    for (cases) |case| {
+        var rig: CoordinationRig = undefined;
+        try rig.init(.{ .id = "s_guide", .agent = .worker });
+        defer rig.deinit();
+        rig.coordination.coordinator.caller.role = .main;
+        rig.bash = "/bin/bash";
+        const arena = rig.arena_state.allocator();
+        try rig.tmp.dir.createDirPath(testing.io, "root/src");
+        try rig.tmp.dir.writeFile(testing.io, .{
+            .sub_path = "root/src/a.go",
+            .data = "package a\n\nfunc f() int {\n\tcount := 0\n\treturn count\n}\n",
+        });
+        const setup = try std.process.run(arena, testing.io, .{
+            .argv = &.{
+                "/usr/bin/env",                           "-i",
+                "PATH=/usr/bin:/bin",                     "GIT_CONFIG_NOSYSTEM=1",
+                try arena.print("HOME={s}", .{rig.home}), "/bin/sh",
+                "-c",
+                "git init -q && git add -A && " ++
+                    "git -c user.name=F -c user.email=f@e commit -q -m init",
+            },
+            .cwd = .{ .path = rig.root },
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(15), .clock = .awake } },
+        });
+        if (!setup.term.success()) return error.SkipZigTest;
+        var results: [1]CoordinationRig.Output = undefined;
+        var bodies: []const []const u8 = undefined;
+        try rig.run_scripts_capture(&.{case.code}, &results, &bodies);
+        try testing.expectEqual(2, bodies.len);
+        const body = try std.json.parseFromSliceLeaky(Body, arena, bodies[1], .{
+            .ignore_unknown_fields = true,
+        });
+        const message = body.messages[body.messages.len - 1];
+        try testing.expectEqual(.tool, message.role);
+        const result = message.content orelse return error.TestUnexpectedResult;
+        const at = std.mem.find(u8, result, "\n[ymir guide]") orelse {
+            std.debug.print("guide missing for {s}:\n{s}\n", .{ case.code, result });
+            return error.TestUnexpectedResult;
+        };
+        errdefer std.debug.print("result of {s}:\n{s}\n", .{ case.code, result[0..at] });
+        try testing.expectEqualStrings(case.guide, result[at + 1 ..]);
+    }
+}
+
 test "runner process: store and load share values across scripts in only one session" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -7761,6 +7935,34 @@ fn trace_tail(comptime count: u32, comptime rows: []const u8) []const u8 {
         "file changed\nverified: none in this run", .{ count, rows });
 }
 
+test "runner process: an empty table in a coordination helper gives the reference texts" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const SCRIPT =
+        \\local function e(f, a) local _, err = pcall(f, a) return tostring(err) end
+        \\local r = {}
+        \\r[1] = e(plan, {title='t', steps={{title='s', accept={}}}})
+        \\r[2] = e(plan, {title='t', steps={{title='s', accept={'a', 2}}}})
+        \\r[3] = json.encode(wait{ids={}, seconds=0})
+        \\r[4] = e(tools.worker, {action='start', task='x', skills={}, scout_skip='p'})
+        \\r[5] = e(claim, {paths={}})
+        \\return table.concat(r, '\n')
+    ;
+    const output = try rig.run(SCRIPT);
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
+    const form = "A step is a string or {title=\"...\" (required), summary?=\"...\", " ++
+        "accept?={\"criterion\", ...} (a list), needs?={1}, uses?={1}, who?=\"...\"}.";
+    // accept={} is an empty object: not an array. wait{ids={}} waits for no run and reads
+    // no mail. skills={} and paths={} are not lists of names.
+    try testing.expect(std.mem.startsWith(u8, output.text, "plan.steps[1].accept must be " ++
+        "an array. " ++ form ++ "\nplan.steps[1].accept[2] must be string. " ++ form ++
+        "\n{}\nworker start: skills must be an array of skill names\n" ++
+        "claim: the arguments are not JSON\n"));
+}
+
 test "runner process: claim{} in a worker's codemode call claims through kv bus, after the field check" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -7883,7 +8085,7 @@ test "runner process: msg{} in a worker's codemode call mails its parent by defa
         try testing.expectEqualStrings("yw_1", mails[0].sender);
         try testing.expectEqualStrings(expected.text, mails[0].text);
     }
-    var reply = (try worker_db.reply_take(db, gpa, asked)) orelse return error.NoReply;
+    var reply = (try worker_db.mail_reply_take(db, gpa, asked)) orelse return error.NoReply;
     defer reply.deinit(gpa);
     try testing.expectEqualStrings("yw_2", reply.recipient);
     try testing.expectEqualStrings("project.db", reply.text);
@@ -7975,6 +8177,51 @@ test "runner process: native worker wait failures name the worker tool" {
     try testing.expect(output.failed);
 }
 
+test "runner process: transcript refuses fractional limits and table filters with the db texts" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var rig: CoordinationRig = undefined;
+    try rig.init(.{ .id = "yw_1", .agent = .worker });
+    defer rig.deinit();
+    const path = try std.fs.path.join(rig.arena_state.allocator(), &.{ rig.base, "session.db" });
+    var conversation = try sqlite.Db.open(
+        try rig.arena_state.allocator().dupeSentinel(u8, path, 0),
+        .read_write_create,
+    );
+    try conversation.exec(
+        \\CREATE TABLE agent_message(n INTEGER PRIMARY KEY, at INTEGER, data TEXT);
+        \\INSERT INTO agent_message VALUES (1, 11, '{"role":"user","content":"hello"}');
+    );
+    conversation.close();
+    rig.coordination.coordinator.session_db = path;
+    var output: [2]CoordinationRig.Output = undefined;
+    try rig.run_scripts(&.{
+        \\for _, a in ipairs({{limit=10.5}, {last=2.5}, {limit=2.0}, {role=5}, {role=true},
+        \\  {tool={}},
+        \\  {grep=1}, {grep={"a"}}, {role="user", limit=1.5}, {grep=true}, {limit=-1.5},
+        \\  {last=0.5}, {limit=0}, {last=0}, {limit=-1}, {from={}}}) do
+        \\  local ok, e = pcall(function() return transcript(a) end)
+        \\  text(tostring(ok) .. " | " .. (type(e) == "table" and tostring(e.text) or tostring(e)))
+        \\end
+        ,
+        "text(transcript{role={}})",
+    }, &output);
+    const mismatch = "false | db: datatype mismatch\n";
+    const types = "false | db: args are strings, numbers or booleans\n";
+    const none = "true | (no messages match)\n";
+    const one = "true | #1 user: hello\n";
+    const expected = mismatch ++ mismatch ++ one ++ none ++ none ++ types ++ none ++ types ++
+        mismatch ++ none ++ mismatch ++ mismatch ++ none ++ none ++ none ++ types;
+    errdefer std.debug.print("codemode output:\n{s}\n", .{output[0].text});
+    try testing.expectEqualStrings(expected[0 .. expected.len - 1], output[0].text);
+    try testing.expectStringStartsWith(
+        output[1].text,
+        "[tool error: db_query]\ndb: args are strings, numbers or booleans\n" ++
+            "summary: call 1 failed (line 1): db_query; 0 ok; 0 not run",
+    );
+    try testing.expect(output[1].failed);
+}
+
 test "runner process: native msg reads only the caller's unread mail" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const testing = std.testing;
@@ -8023,7 +8270,7 @@ test "runner process: msg refuses unresolved recipients and foreign replies in c
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     try testing.expectEqual(0, try worker_db.mail_unread(db, "x"));
-    var reply = try worker_db.reply_take(db, testing.allocator, asked);
+    var reply = try worker_db.mail_reply_take(db, testing.allocator, asked);
     defer if (reply) |*mail| mail.deinit(testing.allocator);
     try testing.expect(reply == null);
 }
@@ -8053,7 +8300,13 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
         \\local _, own = pcall(close, {step=2, checks='claimed'})
         \\local _, failing = pcall(close, {step=1, checks={{cmd='zig build', exit=1}}})
         \\local c = close{step=1, checks={{cmd='zig build', exit=0}}}
-        \\return table.concat({p.plan, p.text, shown.text, noname, done_state, r.verdict .. ' ' .. r.text, own, failing, tostring(c.ended) .. ' ' .. c.text}, '|')
+        \\local keys = {}
+        \\for k in pairs(c) do keys[#keys + 1] = k end
+        \\table.sort(keys)
+        \\local closed = tostring(c.ended) .. ' ' .. c.next_step .. ' "' .. c.next_owner .. '" '
+        \\return table.concat({p.plan, p.text, shown.text, noname, done_state,
+        \\  r.verdict .. ' ' .. r.text, own, failing, closed .. c.text,
+        \\  table.concat(keys, ',')}, '|')
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
@@ -8064,14 +8317,22 @@ test "runner process: plan{}, start{}, review{} and close{} in a worker's codemo
     try testing.expectEqualStrings(
         \\1|P1 "ship" (open, 0/2 done)
         \\  [>] 1 build · 0/1 criteria passed
-        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open)
-        \\  1 build [active]  0/1 criteria passed
-        \\  2 test [todo]  0/2 criteria passed
-        \\|start: name is required without step=. Think of a short name (2-5 words) that describes the task: start{task="...", name="fix login timeout", scout_skip="..."}|plan: a step closes with close{step=1, checks={{n=1, pass=true}}}, not state="done".|approve review of step 1: approve
-        \\Approve records the verdict; it does not close the step: its owner closes it with close{step=1}.|close: step 2 is your own work; its owner closes it. End your work with done{status="pass", summary="...", checks={{cmd="...", exit=0}}}.|close: step 1 has 1 open criteria; give one check per criterion, checks={{n=1, pass=true, note="..."}} (n: the number), or checks="claimed": 1 "it builds";|false P1 step 1 closed
-    ++ comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4,plan,failed" ++
-        ",-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n  8,close,ok,-"), output
-        .text);
+        \\  [ ] 2 test · 0/2 criteria passed|P1 "ship" (open, 0/2 done)
+        \\  [>] 1 build · 0/1 criteria passed
+    ++ "\n  [ ] 2 test · 0/2 criteria passed|start: name is required without step=. Think " ++
+        "of a short name (2-5 words) that describes the task: start{task=\"...\", name=\"fix " ++
+        "login timeout\", scout_skip=\"...\"}|plan: a step closes with close{step=1, " ++
+        "checks={{n=1, pass=true}}}, not state=\"done\".|approve P1.1 review saved as yw_1 " ++
+        "(own review): no reviewer run (of=) recorded it.\nApprove records the verdict; it " ++
+        "does not close the step: its owner closes it with close{step=1}.|close: step 2 is " ++
+        "your own work; its owner closes it. End your work with done{status=\"pass\", " ++
+        "summary=\"...\", checks={{cmd=\"...\", exit=0}}}.|close: step 1 has 1 open " ++
+        "criteria; give one check per criterion, checks={{n=1, pass=true, note=\"...\"}} (n: " ++
+        "the number), or checks=\"claimed\": 1 \"it builds\";|false 2 \"\" P1 step 1 " ++
+        "\"build\": done; next: step 2 \"test\" is active|ended,next_owner,next_step,plan,text" ++
+        comptime trace_tail(8, "  1,plan,ok,-\n  2,plan,ok,-\n  3,start,failed,-\n  4," ++
+            "plan,failed,-\n  5,review,ok,-\n  6,close,failed,-\n  7,close,failed,-\n" ++
+            "  8,close,ok,-"), output.text);
 
     var reviewer: CoordinationRig = undefined;
     try reviewer.init(.{ .id = "yw_r", .agent = .reviewer });
@@ -8287,7 +8548,7 @@ test "runner process: worker filters give the reason for an invalid tree or stat
         \\local state = 'state "todo" is one of queued, running, sleeping, done, failed, cancelled, died, live, ended'
         \\refused(workers, {tree='other', state='todo'}, 'worker find: ' .. tree)
         \\refused(workers, {state='todo'}, 'worker find: ' .. state)
-        \\refused(worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
+        \\refused(tools.worker, {action='orphans', tree='other'}, 'worker orphans: ' .. tree)
         \\local rows, text = workers{tree='', state=''}
         \\local default_rows, default_text = workers{}
         \\assert(#rows == #default_rows and text == default_text)
@@ -8323,6 +8584,13 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
     try worker_db.run_put(
         db,
         gpa,
+        &.{ .id = "yw_c2", .parent = "yw_1", .state = .running },
+        "s_1",
+        null,
+    );
+    try worker_db.run_put(
+        db,
+        gpa,
         &.{ .id = "yw_o", .parent = "sup:s_1", .state = .running },
         "s_1",
         null,
@@ -8332,32 +8600,36 @@ test "runner process: worker{} in a worker's codemode call gives a child's statu
         \\local s = worker{id='fixer'}
         \\local b = worker{id='yw_c1', brief=true}
         \\local _, e = pcall(worker, {id='yw_o', cancel=true})
-        \\local _, f = pcall(worker, {id='yw_c1', cancel=true})
+        \\local _, f = pcall(worker, {id='yw_c2', cancel=true})
         \\local _, g = pcall(worker, {id='yw_zz'})
         \\local _, h = pcall(worker, {cancel=true})
-        \\return s.state .. ' ' .. s.text .. '|' .. b.text .. '|' .. tostring(e) .. '|' .. tostring(f) .. '|' .. tostring(g) .. '|' .. tostring(h)
+        \\local _, i = pcall(worker, {id='yw_c1', cancel=true})
+        \\return s.text .. '|' .. b.text .. '|' .. tostring(e) .. '|' .. tostring(f) .. '|' ..
+        \\  tostring(g) .. '|' .. tostring(h) .. '|' .. tostring(i)
     ;
     const output = try rig.run(SCRIPT);
     errdefer std.debug.print("codemode output:\n{s}\n", .{output.text});
     try testing.expect(!output.failed);
     // A child resolves by name. A run of another parent is not cancelled; a child's cancel goes
-    // to the host as a request row.
-    try testing.expectEqualStrings("done yw_c1 (fixer) · worker · done · done: answered · " ++
+    // to the host as a request row; an ended child has nothing to cancel.
+    try testing.expectEqualStrings("yw_c1 (fixer) · worker · done · done: answered · " ++
         "answer cost own: cost unknown; subtree: cost unknown (excludes summaries and " ++
         "keepwarm) · usage own: 0 turns, 0 tokens, 0 s active; subtree: 0 tokens · " ++
         "fix the login\ncleanup: none\nworktree: none (worktree=false), works in \n\n" ++
-        "fixed\nmore|fix the login|worker cancel: " ++
+        "fixed\nmore|Task of yw_c1 (fixer) (done):\nfix the login\n\nSent later (0):\n\n" ++
+        "Last report:\nfixed\nmore\n\nResult: none (no report{} in this attempt)\n\n" ++
+        "No branch of its own.|worker cancel: " ++
         "yw_o is not a run you started|worker: the session host's worker scheduler did not " ++
         "answer|worker: no worker yw_zz|worker: id is required; fields: " ++
-        "id, cancel, model, effort, brief" ++ comptime trace_tail(
-        6,
+        "id, cancel, model, effort, brief|yw_c1 has ended: worker action=resume id=yw_c1 " ++
+        "text=... continues it with its context" ++ comptime trace_tail(
+        7,
         "  1,worker,ok,-\n  2,worker,ok,-\n  3,worker,failed,-\n  4,worker,failed,-" ++
-            "\n  5,worker,failed,-\n  6,worker,failed,-",
+            "\n  5,worker,failed,-\n  6,worker,failed,-\n  7,worker,failed,-",
     ), output.text);
-    var statement = try db.prepare("SELECT count(*) FROM mail WHERE sender = 'yw_1' AND " ++
-        "recipient = ?1 AND text LIKE '%\"cancel\"%yw_c1%'");
+    var statement = try db.prepare("SELECT count(*) FROM request WHERE sender = 'yw_1' AND " ++
+        "op = 'control' AND body LIKE '%\"cancel\"%yw_c%'");
     defer statement.finalize();
-    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     _ = try statement.step();
     try testing.expectEqual(@as(i64, 1), statement.column_int(0));
 }
@@ -8405,10 +8677,9 @@ test "runner process: done{} in a worker's codemode call checks the result as re
         comptime trace_tail(6, "  1,done,failed,-\n  2,done,failed,-\n  3,done,failed,-\n  " ++
             "4,done,failed,-\n  5,done,failed,-\n  6,done,failed,-"), output.text);
     var statement = try db.prepare(
-        "SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1",
+        "SELECT body FROM request WHERE sender = 'yw_1' AND op = 'control'",
     );
     defer statement.finalize();
-    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     try testing.expect(try statement.step());
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"pass\"") != null);
@@ -8440,10 +8711,9 @@ test "runner process: report{} in a worker's codemode call files the result as d
     try testing.expectEqualStrings("report{}: the host did not take the result (NoReply); " ++
         "call done{} again." ++ comptime trace_tail(1, "  1,report,failed,-"), output.text);
     var statement = try rig.coordination.db.prepare(
-        "SELECT text FROM mail WHERE sender = 'yw_1' AND recipient = ?1",
+        "SELECT body FROM request WHERE sender = 'yw_1' AND op = 'control'",
     );
     defer statement.finalize();
-    try statement.bind_text(1, @import("../workers/requests.zig").HOST);
     try testing.expect(try statement.step());
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"kind\":\"report\"") != null);
     try testing.expect(std.mem.find(u8, statement.column_text(0), "\"status\":\"issues\"") != null);
@@ -8676,13 +8946,15 @@ test "runner process: case 35 control refusals and the worker brief" {
         \\  assert(not ok and string.find(e, why, 1, true), tostring(e))
         \\end
         \\local parent_run, extra = parent()
-        \\assert(parent_run == nil and extra == nil)
+        \\assert(parent_run.id == 'sup:s_1' and parent_run.kind == 'session' and extra == nil)
         \\refuses(start, 'x', 'start refused: bad arguments')
         \\refuses(decide, {id=3}, 'result is required')
         \\refuses(decide, nil, 'what is required; why is required; evidence is required')
         \\refuses(close, {}, 'step= is required')
         \\local w = worker{id='yw_1', brief=true}
-        \\assert(w.id == 'yw_1' and w.text == 'look')
+        \\assert(w.id == nil and w.text == 'Task of yw_1 (running):\nlook\n\nSent later (0):' ..
+        \\  '\n\nLast report:\n(none yet)\n\nResult: none (no report{} in this attempt)' ..
+        \\  '\n\nNo branch of its own.', w.text)
         \\refuses(worker, {brief=true}, 'id is required')
         \\refuses(done, {}, 'status is required')
         \\refuses(done, {status='x'}, 'is not one of')
@@ -8763,7 +9035,10 @@ test "runner process: a worker records a plan decision, reads prior answers and 
         .{today},
     );
     try testing.expectEqualStrings(
-        try std.mem.concat(arena, u8, &.{ expected, trace_tail(1, "  2,plan,ok,-") }),
+        try std.mem.concat(arena, u8, &.{
+            expected,
+            trace_tail(3, "  2,plan,ok,-\n  7,decisions,ok,-\n  8,decisions,failed,-"),
+        }),
         output.text,
     );
 

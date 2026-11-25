@@ -39,8 +39,8 @@ pub const ReadScope = struct {
     tool_check: ?*const fn (*anyopaque, Allocator, Reader, []const u8) Allocator.Error![]const u8 =
         null,
 
-    /// The path tools that read through a scope.
-    pub const Reader = enum { read, grep, find, ls };
+    /// The tools that read through a scope.
+    pub const Reader = enum { read, grep, find, ls, scout };
 
     pub fn tool_refusal(
         scope: ReadScope,

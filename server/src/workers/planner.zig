@@ -16,9 +16,12 @@ pub const PLAN_STEPS_MAX: u32 = 8;
 pub const CRITERIA_MAX: u32 = 8;
 pub const CRITERION_BYTES_MAX: usize = 240;
 pub const BRIEF_BYTES_MAX: usize = 500;
+pub const BRIEF_LINES: u32 = 3;
+/// The decisions plan show lists; more is a fault of the caller.
+const DECISIONS_SHOWN_MAX: u32 = 256;
 pub const NOTE_BYTES_MAX: usize = 500;
 const STEP_NOTES_BYTES_MAX: u32 = 4096;
-const STEP_SKILLS_MAX: u32 = 4;
+pub const STEP_SKILLS_MAX: u32 = 4;
 const STEP_SKILL_BYTES_MAX: u32 = 64;
 pub const DECISION_WHAT_MAX: usize = 200;
 pub const DECISION_TEXT_MAX: usize = 500;
@@ -45,6 +48,8 @@ pub const StepIn = struct {
     accept: []const []const u8 = &.{},
     /// Steps (1-based) this one needs ended first.
     needs: []const u32 = &.{},
+    /// The skill names its owner works with, one per line.
+    skills: []const u8 = "",
 };
 
 pub const Criterion = struct {
@@ -61,6 +66,8 @@ pub const Step = struct {
     who: []const u8,
     brief: []const u8,
     notes: []const u8,
+    /// The skill names, one per line.
+    skills: []const u8,
     criteria: []Criterion,
     needs: []u32,
     /// Steps (1-based) whose work this one builds on.
@@ -72,6 +79,7 @@ pub const Plan = struct {
     id: i64,
     session: []const u8,
     title: []const u8,
+    summary: []const u8,
     state: PlanState,
     steps: []Step,
 
@@ -160,7 +168,7 @@ pub fn create(
     try exec_plan(db, "INSERT INTO plan_seq (k, last) VALUES (0, ?1) ON CONFLICT(k) DO UPDATE " ++
         "SET last = excluded.last", id);
     var step_insert = try db.prepare("INSERT INTO step (plan, n, title, summary, state, who, " ++
-        "updated) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)");
+        "updated, skills) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)");
     defer step_insert.finalize();
     var criterion_insert = try db.prepare(
         "INSERT INTO criterion (plan, n, k, text) VALUES (?1, ?2, ?3, ?4)",
@@ -179,6 +187,7 @@ pub fn create(
         try step_insert.bind_int(5, @backingInt(if (first) StepState.active else StepState.todo));
         try step_insert.bind_text(6, step.who);
         try step_insert.bind_int(7, now_ms);
+        try step_insert.bind_text(8, step.skills);
         _ = try step_insert.step();
         step_insert.reset();
         for (step.accept, 1..) |text, k| {
@@ -218,7 +227,9 @@ fn one_line(text: []const u8, max: usize) bool {
 pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
     var plan: Plan = undefined;
     {
-        var statement = try db.prepare("SELECT session, title, state FROM plan WHERE id = ?1");
+        var statement = try db.prepare(
+            "SELECT session, title, state, summary FROM plan WHERE id = ?1",
+        );
         defer statement.finalize();
         try statement.bind_int(1, id);
         if (!try statement.step()) return null;
@@ -230,13 +241,14 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
                 PlanState,
                 statement.column_int(2),
             ) orelse return error.Mismatch,
+            .summary = try arena.dupe(u8, statement.column_text(3)),
             .steps = &.{},
         };
     }
     var steps: std.ArrayList(Step) = .empty;
     {
         var statement = try db.prepare(
-            "SELECT n, title, state, who, brief, notes FROM step WHERE plan = ?1 " ++
+            "SELECT n, title, state, who, brief, notes, skills FROM step WHERE plan = ?1 " ++
                 "ORDER BY n LIMIT ?2",
         );
         defer statement.finalize();
@@ -253,6 +265,7 @@ pub fn load(db: Db, arena: std.mem.Allocator, id: i64) Error!?Plan {
                 .who = try arena.dupe(u8, statement.column_text(3)),
                 .brief = try arena.dupe(u8, statement.column_text(4)),
                 .notes = try arena.dupe(u8, statement.column_text(5)),
+                .skills = try arena.dupe(u8, statement.column_text(6)),
                 .criteria = &.{},
                 .needs = &.{},
                 .uses = &.{},
@@ -348,7 +361,6 @@ pub fn set_step(
     update: StepUpdate,
     now_ms: i64,
 ) Error!Result(Changed) {
-    if (update.brief.len > BRIEF_BYTES_MAX) return .{ .refused = .bad_text };
     for (update.checks) |check| if (check.note.len > NOTE_BYTES_MAX)
         return .{ .refused = .bad_text };
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -423,7 +435,7 @@ pub fn set_step(
         );
         defer statement.finalize();
         try statement.bind_int(1, @backingInt(next));
-        try statement.bind_text(2, update.brief);
+        try statement.bind_text(2, try clip_brief(arena, update.brief));
         try statement.bind_text(3, update.who);
         try statement.bind_int(4, now_ms);
         try statement.bind_int(5, id);
@@ -456,8 +468,18 @@ pub fn set_step(
         var have_active = false;
         for (plan.steps) |other| have_active = have_active or other.state == .active;
         if (!have_active) {
-            for (plan.steps) |*other| {
+            // The first free step after this one, else the first free step.
+            var first: u32 = 0;
+            for (plan.steps) |other| {
                 if (other.state != .todo or plan.waits_for(other.n) != 0) continue;
+                if (first == 0) first = other.n;
+                if (other.n > n) {
+                    first = other.n;
+                    break;
+                }
+            }
+            if (first != 0) {
+                const other = &plan.steps[first - 1];
                 other.state = .active;
                 changed.next_active = other.n;
                 var statement = try db.prepare(
@@ -468,7 +490,6 @@ pub fn set_step(
                 try statement.bind_int(2, id);
                 try statement.bind_int(3, other.n);
                 _ = try statement.step();
-                break;
             }
         }
     }
@@ -485,6 +506,91 @@ pub fn set_step(
     committed = true;
     assert(changed.state == step.state);
     return .{ .ok = changed };
+}
+
+/// A brief as a step keeps it: trimmed, at most BRIEF_LINES lines and BRIEF_BYTES_MAX bytes
+/// (cut at a character, then "…").
+pub fn clip_brief(arena: std.mem.Allocator, brief: []const u8) error{OutOfMemory}![]const u8 {
+    var out = std.mem.trim(u8, brief, " \t\r\n");
+    var lines: u32 = 0;
+    for (out, 0..) |byte, index| {
+        if (byte != '\n') continue;
+        lines += 1;
+        if (lines == BRIEF_LINES) {
+            out = out[0..index];
+            break;
+        }
+    }
+    if (out.len <= BRIEF_BYTES_MAX) return out;
+    var end: usize = BRIEF_BYTES_MAX;
+    while (end > 0 and out[end] & 0xc0 == 0x80) end -= 1;
+    return std.mem.concat(arena, u8, &.{ std.mem.trim(u8, out[0..end], " \t\r\n"), "…" });
+}
+
+/// The plan as a short outline, one line per step: what plan show and create give.
+pub fn write_outline(out: *std.Io.Writer, plan: Plan) std.Io.Writer.Error!void {
+    var done: u32 = 0;
+    for (plan.steps) |step| done += @intFromBool(ended(step.state));
+    try out.print("P{d} {f} ({t}, {d}/{d} done)", .{
+        plan.id, std.json.fmt(plan.title, .{}), plan.state, done, plan.steps.len,
+    });
+    if (plan.summary.len > 0) try out.print("\n  {s}", .{plan.summary});
+    for (plan.steps) |step| {
+        const mark: u8 = switch (step.state) {
+            .todo => ' ',
+            .active => '>',
+            .done => 'x',
+            .skipped => '-',
+            .blocked => '!',
+        };
+        try out.print("\n  [{c}] {d} {s}", .{ mark, step.n, step.title });
+        if (step.who.len > 0) try out.print(" · {s}", .{step.who});
+        if (step.needs.len + step.uses.len > 0) try out.writeAll(" · ");
+        for (step.needs, 0..) |need, index| {
+            try out.print("{s}{d}", .{ if (index == 0) "needs " else ", ", need });
+        }
+        for (step.uses, 0..) |use, index| {
+            const lead = if (index > 0) ", " else if (step.needs.len > 0) " · uses " else "uses ";
+            try out.print("{s}{d}", .{ lead, use });
+            const owner = plan.steps[use - 1].who;
+            if (owner.len > 0) try out.print(" (ask {s})", .{owner});
+        }
+        if (step.skills.len > 0) {
+            try out.writeAll(" · skills ");
+            var names = std.mem.splitScalar(u8, step.skills, '\n');
+            var index: u32 = 0;
+            while (names.next()) |name| : (index += 1) {
+                try out.print("{s}{s}", .{ if (index == 0) "" else ", ", name });
+            }
+        }
+        if (step.criteria.len > 0) {
+            var passed: u32 = 0;
+            for (step.criteria) |criterion| passed += @intFromBool(criterion.pass orelse false);
+            try out.print(" · {d}/{d} criteria passed", .{ passed, step.criteria.len });
+        }
+    }
+}
+
+/// "\nDecisions:\n" and one line per decision of plan `id`, oldest first; nothing with none.
+pub fn write_decisions(db: Db, out: *std.Io.Writer, id: i64) (Error || std.Io.Writer.Error)!void {
+    var statement = try db.prepare("SELECT id, n, what, why, evidence, result FROM decision " ++
+        "WHERE plan = ?1 ORDER BY id LIMIT ?2");
+    defer statement.finalize();
+    try statement.bind_int(1, id);
+    try statement.bind_int(2, DECISIONS_SHOWN_MAX);
+    var count: u32 = 0;
+    while (try statement.step()) : (count += 1) {
+        if (count == 0) try out.writeAll("\nDecisions:\n");
+        try out.print("D{d}", .{statement.column_int(0)});
+        const n = statement.column_int(1);
+        if (n > 0) try out.print(" step {d}", .{n});
+        try out.print(": {s} · why: {s} · evidence: {s}", .{
+            statement.column_text(2), statement.column_text(3), statement.column_text(4),
+        });
+        const result = statement.column_text(5);
+        if (result.len > 0) try out.print(" · result: {s}", .{result});
+        try out.writeByte('\n');
+    }
 }
 
 /// Deletes a plan and every row of it (the triggers take criteria, entries, decisions).

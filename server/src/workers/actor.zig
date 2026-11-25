@@ -120,7 +120,14 @@ pub const TurnEnd = union(enum) {
 /// The end of a worktree preparation: the tree, or the text of why there is none (it
 /// becomes the run's error).
 pub const Prepared = union(enum) {
-    ready: struct { path: []const u8, branch: []const u8, notice: []const u8 = "" },
+    /// `base`: the branch name of the repository's HEAD (empty: unknown); a run keeps the
+    /// first base it gets across its resumes.
+    ready: struct {
+        path: []const u8,
+        branch: []const u8,
+        base: []const u8 = "",
+        notice: []const u8 = "",
+    },
     failed: []const u8,
 };
 
@@ -343,6 +350,9 @@ pub fn receive(actor: *Actor, msg: Msg, now_ms: i64, out: *Effects) Error!void {
                 .ready => |tree| {
                     try entry.run.set(actor.gpa, "wt_path", tree.path);
                     try entry.run.set(actor.gpa, "wt_branch", tree.branch);
+                    if (entry.run.wt_base.len == 0) {
+                        try entry.run.set(actor.gpa, "wt_base", tree.base);
+                    }
                     try entry.run.set(actor.gpa, "wt_notice", tree.notice);
                     entry.retained_ready = needs_retained_check(&entry.run);
                     if (entry.retained_ready) {
@@ -851,11 +861,15 @@ fn end(
     run.wait_kind = .none;
     run.told = false;
     if (message.len != 0) try run.set(actor.gpa, "error", message);
+    // Each end writes its resume note head; a fresh worker's brief shows it before any resume.
+    const note = try resume_note.head(actor.gpa, state, cause, run.@"error");
+    actor.gpa.free(run.note);
+    run.note = note;
     // What it made waits for its cleanup; the execution state stays terminal apart from it.
     const refused_restore = cause == .start and needs_retained_check(run);
     if (run.wt_path.len != 0 and run.cleanup == .none and !refused_restore) {
         run.cleanup = .waiting;
-        try run.set(actor.gpa, "cleanup_why", CleanupWhy.PENDING ++ "the run ended");
+        try run.set(actor.gpa, "cleanup_why", CleanupWhy.PHYSICAL);
     }
     try out.add(.{ .persist = index });
     try out.add(.{ .end_notice = index });
@@ -1022,10 +1036,9 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         if (run.wait_kind == .limit) continue;
         const retained = run.worktree and needs_retained_check(run);
         if (run.worktree and !retained and run.wt_path.len == 0) {
+            // The row is written when the work ends, not while git works.
             entry.preparing = true;
             try out.add(.{ .prepare = index });
-            // The row shows the git work to its readers.
-            try out.add(.{ .persist = index });
             continue;
         }
         const session = actor.session_of(index);
@@ -1049,7 +1062,6 @@ fn fill_slots(actor: *Actor, now_ms: i64, out: *Effects) Error!void {
         if (retained and !entry.retained_ready) {
             entry.preparing = true;
             try out.add(.{ .prepare = index });
-            try out.add(.{ .persist = index });
             continue;
         }
         entry.retained_ready = false;
@@ -1133,7 +1145,10 @@ test "workers actor: an end with a tree waits for its cleanup apart from its sta
     try f.send(.{ .turn_ended = .{ .run = b, .end = .{ .done = "ok" } } });
     try testing.expectEqual(State.done, f.state(a));
     try testing.expectEqual(Cleanup.waiting, f.actor.get(a).cleanup);
-    try testing.expectEqualStrings("cleanup pending: the run ended", f.actor.get(a).cleanup_why);
+    try testing.expectEqualStrings(
+        "physical cleanup pending; source acceptance is separate",
+        f.actor.get(a).cleanup_why,
+    );
     try testing.expectEqual(Cleanup.none, f.actor.get(b).cleanup);
     // A check that waits for approval only sets the why: no ask to the parent is counted.
     try f.send(.{ .cleaned = .{

@@ -623,6 +623,66 @@ fn prerun_refusal(
     return check.check(check.context, arena, known.items);
 }
 
+/// The tool order of ALL_TOOLS and TOOL_CATALOG, as the model reads it.
+const SCRIPT_ORDER = std.StaticStringMap(u8).initComptime(.{
+    .{ "read", 0 },          .{ "write", 1 },            .{ "edit", 2 },
+    .{ "bash", 3 },          .{ "grep", 4 },             .{ "find", 5 },
+    .{ "ls", 6 },            .{ "scout", 7 },            .{ "ask_user", 8 },
+    .{ "decisions", 9 },     .{ "codemode", 10 },        .{ "worker", 11 },
+    .{ "msg", 12 },          .{ "claim", 13 },           .{ "plan", 14 },
+    .{ "read_link", 15 },    .{ "consult", 16 },         .{ "checkpoint", 17 },
+    .{ "rewind", 18 },       .{ "check", 19 },           .{ "lsp", 20 },
+    .{ "skill", 21 },        .{ "test_run", 22 },        .{ "git_state", 23 },
+    .{ "code_outline", 24 }, .{ "search_index", 25 },    .{ "lesson_store", 26 },
+    .{ "proc_stack", 27 },   .{ "worker_look", 28 },     .{ "db_query", 29 },
+    .{ "coord", 30 },        .{ "reload_settings", 31 },
+});
+
+/// The tools a script sees: the listed ones, in SCRIPT_ORDER; a tool with no place there
+/// (a plugin or MCP tool) keeps its catalog order after them.
+fn script_tools(arena: Allocator, catalog: Catalog) Allocator.Error![]const Tool {
+    const all = catalog.list();
+    const out = try arena.alloc(Tool, all.len);
+    var count: usize = 0;
+    for (all) |tool| {
+        if (!tool.listed) continue;
+        out[count] = tool;
+        count += 1;
+    }
+    std.sort.insertion(Tool, out[0..count], {}, script_before);
+    return out[0..count];
+}
+
+/// The tools of a run: the ones a script sees (script_tools), then the unlisted ones, which only
+/// the helper of the same name calls.
+fn run_tools(arena: Allocator, catalog: Catalog) Allocator.Error![]const Tool {
+    const all = catalog.list();
+    const listed = try script_tools(arena, catalog);
+    const out = try arena.alloc(Tool, all.len);
+    @memcpy(out[0..listed.len], listed);
+    var count = listed.len;
+    for (all) |tool| {
+        if (tool.listed) continue;
+        out[count] = tool;
+        count += 1;
+    }
+    assert(count == all.len);
+    return out;
+}
+
+/// The part of a run's tools (run_tools) that a script sees.
+fn seen_tools(tools: []const Tool) []const Tool {
+    for (tools, 0..) |tool, index| {
+        if (!tool.listed) return tools[0..index];
+    }
+    return tools;
+}
+
+fn script_before(_: void, a: Tool, b: Tool) bool {
+    const last: u8 = SCRIPT_ORDER.kvs.len;
+    return (SCRIPT_ORDER.get(a.name) orelse last) < (SCRIPT_ORDER.get(b.name) orelse last);
+}
+
 fn has_tool(tools: []const Tool, name: []const u8) bool {
     for (tools) |tool| {
         if (std.mem.eql(u8, tool.name, name)) return true;
@@ -647,7 +707,7 @@ fn run_parsed(
     options: Options,
     kept: ?*resume_module.Kept,
 ) Allocator.Error!Result {
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     if (try static_check.check(arena, &parser.ast, tools)) |problems| {
         return read_ahead(
             arena,
@@ -668,7 +728,7 @@ fn run_parsed(
         .arena = arena,
         .catalog = catalog,
         .options = options,
-        .tools = tools,
+        .tools = try run_tools(arena, catalog),
         .catalog_global = names_catalog(source),
         .trace = trace_of(options),
         .clock = .start(options),
@@ -744,7 +804,7 @@ fn resume_run(
             code_bytes,
         ),
     };
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     if (try static_check.check(arena, &parser.ast, tools)) |problems| {
         return keep_refused(
             arena,
@@ -776,7 +836,7 @@ fn resume_run(
         .arena = arena,
         .catalog = catalog,
         .options = options,
-        .tools = tools,
+        .tools = try run_tools(arena, catalog),
         .catalog_global = names_catalog(ready.source),
         .trace = trace_of(options),
         .clock = .start(options),
@@ -909,8 +969,9 @@ pub fn repairs_streamed(
 /// The name check of a whole script after the setup: its problem, then the note that no code ran.
 fn check_names(ev: *Eval, tree: *const @import("../lua/ast.zig").Ast) value.Error!?[]const u8 {
     const runner = runner_of(ev);
-    const names = try ev.arena.alloc([]const u8, runner.tools.len);
-    for (runner.tools, names) |tool, *name| name.* = tool.name;
+    const seen = seen_tools(runner.tools);
+    const names = try ev.arena.alloc([]const u8, seen.len);
+    for (seen, names) |tool, *name| name.* = tool.name;
     const problem = try name_check.check(
         ev.arena,
         tree,
@@ -992,7 +1053,7 @@ pub fn stream_run(
     hold: ?Hold,
     s: *Streamed,
 ) Allocator.Error!void {
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
     s.* = .{
@@ -1000,7 +1061,7 @@ pub fn stream_run(
             .arena = arena,
             .catalog = catalog,
             .options = options,
-            .tools = tools,
+            .tools = try run_tools(arena, catalog),
             .trace = trace_of(options),
             .clock = .start(options),
             .revert = .{ .gpa = gpa, .files = options.files },
@@ -1062,7 +1123,7 @@ fn stream_verdict(
         arena,
         batch.tree,
         batch.first_node,
-        s.runner.tools,
+        seen_tools(s.runner.tools),
     )) |found| {
         s.stop_line = source_lines(batch.tree.source);
         return .{ .stop = try arena.print(
@@ -1386,28 +1447,36 @@ fn runner_of(ev: *Eval) *Runner {
 
 // ---- the tools table
 
-/// Installs `tools`: one built-in per catalog tool.
+/// Installs `tools`: one built-in per listed catalog tool. The helpers call the catalog tools
+/// through their own table, which also holds the unlisted ones.
 fn setup(ev: *Eval) LuaFailure!void {
     const runner = runner_of(ev);
     ev.on_stmt = record_stmt;
     ev.on_stmt_error = recover_statement;
     const table = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "tools", value.table_value(table));
+    var worker_wait: ?Value = null;
     const handle_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "async", value.table_value(handle_tools));
     try lib.set_fn(ev, ev.globals, "parallel", lua_parallel);
+    const helper_tools = try value.new_table(&ev.o, ev.arena, 0, .none);
     for (runner.tools, 0..) |tool, index| {
         const f = try lib.builtin(ev, tool.name, tool_call);
         const vals = try ev.arena.alloc(Value, 1);
         vals[0] = value.int_value(@intCast(index));
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(f.u.func))] = vals;
+        try value.raw_set_str(&ev.o, ev.arena, helper_tools, tool.name, f);
+        if (!tool.listed) continue;
         const begin = try lib.builtin(ev, tool.name, lua_begin_tool);
         ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(begin.u.func))] = vals;
         try value.raw_set_str(&ev.o, ev.arena, handle_tools, tool.name, begin);
-        // Client prefixes name the catalog tool. Only the plain wait name is the helper.
+        // Client prefixes name the catalog tool, regardless of the plain wait binding.
         if (std.mem.eql(u8, tool.name, "wait")) {
             try value.raw_set_str(&ev.o, ev.arena, table, "mcp__ymir__wait", f);
             try value.raw_set_str(&ev.o, ev.arena, table, "ymir__wait", f);
+            if (runner.options.coordination) |link| {
+                if (link.worker_wait) worker_wait = f;
+            }
         } else {
             try value.raw_set_str(&ev.o, ev.arena, table, tool.name, f);
         }
@@ -1436,6 +1505,7 @@ fn setup(ev: *Eval) LuaFailure!void {
     try helpers.setup(
         ev,
         table,
+        helper_tools,
         runner.tools,
         read_file,
         read_page,
@@ -1453,12 +1523,12 @@ fn setup(ev: *Eval) LuaFailure!void {
         runner.options.stop,
     );
     try entry_helpers(ev, table);
-    // tools.wait and tools.read_mail route a call by its fields (lua_wait_any).
+    // Only the worker binds tools.wait to its turn-ending tool. Mail stays on the helper.
     const wait_any = try lib.builtin(ev, "wait", lua_wait_any);
     const wait_vals = try ev.arena.alloc(Value, 1);
     wait_vals[0] = mail_wait;
     ev.o.natives.items(.vals)[ev.o.native_index(@backingInt(wait_any.u.func))] = wait_vals;
-    try value.raw_set_str(&ev.o, ev.arena, table, "wait", wait_any);
+    try value.raw_set_str(&ev.o, ev.arena, table, "wait", worker_wait orelse wait_any);
     try value.raw_set_str(&ev.o, ev.arena, table, "read_mail", wait_any);
     ev.on_watch = watch_read;
     ev.on_string_field = string_field;
@@ -1605,7 +1675,7 @@ fn tools_alias(ev: *Eval, args: []const Value, _: FuncId) LuaFailure![]const Val
         return lib.ret1(ev, f);
     }
     const base = name_check.unprefixed(name) orelse return lib.ret1(ev, NIL);
-    for (runner_of(ev).tools) |tool| {
+    for (seen_tools(runner_of(ev).tools)) |tool| {
         if (std.mem.eql(u8, tool.name, base)) return lib.ret1(
             ev,
             value.raw_get_str(&ev.o, t.u.t, base),
@@ -2008,7 +2078,7 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         form.note = fixed.note;
         dropped = fixed.dropped;
     }
-    const args_json = try call_args(ev, tool.name, fields, &form, dropped);
+    const args_json = try call_args(ev, &tool, fields, &form, dropped);
     if (tool.nested_refusal) |why| {
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
@@ -2138,7 +2208,9 @@ const NestedCall = struct {
     run: u32,
     number: u32,
     traced: ?u32,
-    hide_unchanged_trace: bool,
+    /// A bash call that a helper runs for its own query (git, stacks): its trace row hides
+    /// when it changed nothing, and the guide's record does not keep it, so it is no verification.
+    helper_query: bool,
     change: ?u32,
     untimed_from: i64,
     refused: bool,
@@ -2239,9 +2311,9 @@ fn begin_nested(
         .expect = expect,
         .number = number,
         .traced = traced,
-        .hide_unchanged_trace = target == .builtin and target.builtin == .bash and
+        .helper_query = target == .builtin and target.builtin == .bash and
             switch (runner.bash_purpose) {
-                .git_query, .stack_query => true,
+                .git_query => true,
                 .tool, .test_runner => false,
             },
         .change = change,
@@ -2458,7 +2530,7 @@ fn record_nested(
     if (call.traced) |i| {
         const t = &runner.trace.?;
         try t.call_end(runner.arena, i, result.failed);
-        if (call.hide_unchanged_trace) t.hide_unchanged(i);
+        if (call.helper_query) t.hide_unchanged(i);
         // A helper's own calls take no expect of the script: their failure is a failure.
         if (result.failed and call.expect != .ok and t.inner == 0) t.expected(i);
     }
@@ -2499,6 +2571,7 @@ fn record_nested(
         try details_patch(arena, result.details_json)
     else
         "";
+    if (call.helper_query) return result;
     const kept_text = if (result.failed or searched) result.text else "";
     try nested_record(runner, .{
         .name = owned_name,
@@ -3216,7 +3289,7 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
     try drain_handles(runner, runner.handles.len);
     const native_wait = waits and if (runner.options.coordination) |link| link.native_wait else false;
     const result = if (native_wait)
-        try call_wait_tools(ev, runner, helper, call_json)
+        try call_wait_tools(ev, runner, call_json)
     else if (runner.options.coordination) |link|
         try link.call(link.context, ev.arena, helper, call_json, runner.options.stop)
     else if (runner.catalog.find(name) != null)
@@ -3238,6 +3311,21 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
         runner.wait_interrupted = true;
     }
     runner.last_details = try runner.arena.dupe(u8, result.details_json);
+    // db{} and transcript{} read through the db_query tool: the summary counts that call, and
+    // its failure is the tool's error.
+    const db_query = helper == .db or helper == .transcript;
+    if (db_query and runner.calls.items.len < runner.options.calls_max) try runner.calls.append(
+        runner.arena,
+        .{
+            .name = "db_query",
+            .what = "",
+            .failed = result.failed,
+            .read = true,
+            .stmt = ev.stmt_index,
+            .run = runner.top_started -| 1,
+        },
+    );
+    if (result.failed and db_query) return tool_error(ev, "db_query", result.text);
     // A coordination error has no position; a done{} that misses its form (the text ends with
     // the form) names the line of its call.
     if (result.failed) {
@@ -3338,6 +3426,15 @@ fn lua_coordination(ev: *Eval, args: []const Value, f: FuncId) LuaFailure![]cons
             try value.str_copy(&ev.o, ev.arena, result.details_json),
         );
         if (details.kind == .table and textual(helper)) {
+            // The catalog tool's details may hold only data ({run}): the text comes with it.
+            const text_field = value.raw_get_str(&ev.o, details.u.t, "text");
+            if (text_field.kind == .nil) try value.raw_set_str(
+                &ev.o,
+                ev.arena,
+                details.u.t,
+                "text",
+                try value.str_copy(&ev.o, ev.arena, result.text),
+            );
             return lib.ret1(ev, helpers.text_result(ev, details.u.t));
         }
         return lib.ret1(ev, details);
@@ -3438,12 +3535,11 @@ fn report_note(runner: *Runner, text: []const u8) Allocator.Error![]const u8 {
 fn call_wait_tools(
     ev: *Eval,
     runner: *Runner,
-    helper: helpers.Helper,
     args_json: []const u8,
 ) LuaFailure!Result {
     const arena = ev.arena;
     const Args = struct {
-        ids: []const []const u8 = &.{},
+        ids: ?[]const []const u8 = null,
         mail: bool = false,
         call: ?i64 = null,
         seconds: f64 = 30,
@@ -3452,9 +3548,7 @@ fn call_wait_tools(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return eval.throw(ev, "wait: ids is a list of run ids: wait{ids={\"yw_...\"}, seconds=30}");
     };
-    // wait_workers{} without ids waits for no run and reads no mail: an empty table.
-    if (helper == .wait_workers and args.ids.len == 0) return .{ .text = "{}", .details_json = "{}" };
-    if (args.mail or args.ids.len == 0) {
+    if (args.mail or args.ids == null) {
         const payload = try std.json.Stringify.valueAlloc(arena, .{
             .action = "read",
             .id = args.call,
@@ -3464,9 +3558,12 @@ fn call_wait_tools(
         if (result.failed) return tool_error(ev, "msg", result.text);
         return result;
     }
+    // Given ids, even none (wait{ids={}}, wait_workers{}), wait for runs, not mail.
+    const ids = args.ids.?;
+    if (ids.len == 0) return .{ .text = "{}", .details_json = "{}" };
     var rows: std.json.ObjectMap = .empty;
     var notice: ?std.json.Value = null;
-    for (args.ids) |id| {
+    for (ids) |id| {
         const payload = try std.json.Stringify.valueAlloc(arena, .{
             .action = "wait",
             .id = id,
@@ -3605,13 +3702,14 @@ fn read_expect(ev: *Eval, name: []const u8, t: TableId, form: *CallForm) LuaFail
 /// The arguments as one JSON object, without the codemode fields (expect, always).
 fn call_args(
     ev: *Eval,
-    name: []const u8,
+    tool: *const Tool,
     fields: Value,
     form: *CallForm,
     dropped: []const []const u8,
 ) LuaFailure![]const u8 {
     if (fields.kind == .nil) return "{}";
     const t = fields.u.t;
+    const name = tool.name;
     try read_expect(ev, name, t, form);
     const copy = try value.new_table(&ev.o, ev.arena, 0, .object);
     var key = NIL;
@@ -3631,15 +3729,53 @@ fn call_args(
             );
         }
         const k = value.as_str(&ev.o, next.k);
-        if (std.meta.stringToEnum(Option, k) != null) continue;
+        // expect="ok"|"fail"|"any" is the call's outcome; any other expect (a count) is the
+        // tool's own argument.
+        if (std.meta.stringToEnum(Option, k)) |option| switch (option) {
+            .always => continue,
+            .expect => if (next.v.kind == .string) continue,
+        };
         if (is_dropped(dropped, k)) continue;
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, 0));
         count += 1;
     }
     if (count == 0) return "{}";
+    if (tool.plan_lists) plan_arrays(ev, t, copy);
     const text = try json.encode(ev, &.{value.table_value(copy)});
     assert(text.len > 0 and text[0] == '{');
     return ev.arena.dupe(u8, text);
+}
+
+/// Mark only untagged empty lists in the native plan payload, not the caller's tables.
+fn plan_arrays(ev: *Eval, source: TableId, copy: TableId) void {
+    const meta = ev.o.tables.items(.meta);
+    if (meta[@backingInt(source)] == .array) return;
+    const step_fields = .{ "needs", "uses", "accept", "skills" };
+    inline for (step_fields ++ .{ "steps", "checks" }) |key| mark_plan_list(ev, source, copy, key);
+    const steps = value.raw_get_str(&ev.o, source, "steps");
+    const sent = value.raw_get_str(&ev.o, copy, "steps");
+    if (steps.kind != .table or sent.kind != .table or steps.u.t == sent.u.t) return;
+    var key = NIL;
+    // Walk only the entries of the supplied steps table, in the same order as its copy.
+    while (value.table_next(&ev.o, steps.u.t, key)) |next| {
+        if (next.k.kind == .nil) break;
+        key = next.k;
+        if (next.v.kind != .table or meta[@backingInt(next.v.u.t)] == .array) continue;
+        const step = value.raw_get(&ev.o, sent.u.t, key);
+        if (step.kind != .table or step.u.t == next.v.u.t) continue;
+        inline for (step_fields) |field| mark_plan_list(ev, next.v.u.t, step.u.t, field);
+    }
+}
+
+fn mark_plan_list(ev: *Eval, source: TableId, copy: TableId, key: []const u8) void {
+    const field = value.raw_get_str(&ev.o, source, key);
+    if (field.kind != .table or ev.o.tables.items(.meta)[@backingInt(field.u.t)] != .none) return;
+    const first = value.table_next(&ev.o, field.u.t, NIL) orelse return;
+    if (first.k.kind != .nil) return;
+    const sent = value.raw_get_str(&ev.o, copy, key);
+    if (sent.kind == .table and sent.u.t != field.u.t) {
+        ev.o.tables.items(.meta)[@backingInt(sent.u.t)] = .array;
+    }
 }
 
 fn is_dropped(dropped: []const []const u8, key: []const u8) bool {
@@ -3649,8 +3785,9 @@ fn is_dropped(dropped: []const []const u8, key: []const u8) bool {
     return false;
 }
 
-/// The JSON form of an argument: an empty table with no JSON kind is an empty list ([]), as in
-/// steps={{title="s", accept={}}}. Tables are copied, so the script's tables do not change.
+/// The JSON form of an argument: an empty table with no JSON kind is an empty object ({}), as
+/// json.encode writes a plain Lua table; json.array{} is an empty list. Tables are copied, so
+/// the script's tables do not change.
 fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
     if (v.kind != .table or v.u.t == ev.json_null or depth >= ARGS_DEPTH_MAX) return v;
     const t = v.u.t;
@@ -3666,7 +3803,7 @@ fn args_value(ev: *Eval, v: Value, depth: u32) LuaFailure!Value {
         try value.raw_set(&ev.o, ev.arena, copy, next.k, try args_value(ev, next.v, depth + 1));
         count += 1;
     }
-    if (count == 0 and kind == .none) ev.o.tables.items(.meta)[@backingInt(copy)] = .array;
+    if (count == 0 and kind == .none) ev.o.tables.items(.meta)[@backingInt(copy)] = .object;
     return value.table_value(copy);
 }
 
@@ -4179,7 +4316,7 @@ fn part(
 
 /// The names `tools.NAME` may use.
 fn tool_names(arena: Allocator, catalog: Catalog) Allocator.Error![]const []const u8 {
-    const tools = catalog.list();
+    const tools = try script_tools(arena, catalog);
     const names = try arena.alloc([]const u8, tools.len);
     for (tools, names) |tool, *name| name.* = tool.name;
     return names;

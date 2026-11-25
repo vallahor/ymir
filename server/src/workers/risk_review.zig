@@ -845,6 +845,8 @@ fn start_reviewer(
         .cwd = if (run.wt_path.len != 0) run.wt_path else run.cwd,
         .task = try brief(arena, run.id, review),
         .agent = .reviewer,
+        .role = .worker,
+        .specialty = .review,
         .model = review.model,
         .policy = run.policy,
         .security = .read_only,

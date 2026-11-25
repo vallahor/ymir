@@ -35,8 +35,8 @@ const SPACE = " \t\r\n\x0b\x0c";
 pub const NOTHING_WRITTEN = " Nothing from this call was written to the target file.";
 
 /// The failure of edit `number` whose oldText is not in the file. `original`: the file on
-/// disk; `path`: the path as the call gave it (the retry repeats it); `single`: the call has
-/// one edit, so the filled retry may follow.
+/// disk; `path`: the path as the call gave it (the retry repeats it). `offer_retry` is true for
+/// one edit when near is enabled.
 pub fn missing(
     arena: Allocator,
     original: []const u8,
@@ -45,7 +45,7 @@ pub fn missing(
     number: usize,
     shown_path: []const u8,
     path: []const u8,
-    single: bool,
+    offer_retry: bool,
 ) Allocator.Error![]const u8 {
     assert(number >= 1);
     assert(old.len > 0);
@@ -64,7 +64,7 @@ pub fn missing(
         hint = try miss_hint(arena, file, want);
         if (try near_place(arena, file, want)) |place| {
             near = try near_text(arena, file, want.len, place, shown_path);
-            if (single) retry_text = try retry(arena, file, want.len, place, old, new, path);
+            if (offer_retry) retry_text = try retry(arena, file, want.len, place, old, new, path);
         }
     };
     return arena.print("edit {d}: oldText not found in {s}{s} (it must match exactly, " ++
