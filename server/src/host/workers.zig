@@ -68,6 +68,7 @@ pub const Proc = struct {
     run_id: [RUN_ID_MAX]u8 = undefined,
     run_id_len: u32 = 0,
     child: Child = undefined,
+    record: ?host.records.groups.Record = null,
     /// The start failed before a process; null: it did not fail (or did not start yet).
     start_failure: ?StartFailure = null,
     /// The kept stdout was one line too long: the rest of that line is dropped.
@@ -144,7 +145,7 @@ pub fn start(h: *Host) void {
 /// Closes every open project and the bell. Call it after the pool has no preparation left.
 /// A running worker runner is killed. Its row stays for the next scheduler.
 pub fn stop(h: *Host) void {
-    for (h.worker_procs) |*proc| proc_free(proc);
+    for (h.worker_procs) |*proc| proc_free(h, proc);
     for (h.workers) |*project| close(h, project);
     if (h.bell) |*bell| {
         h.loop.unwatch_fd(bell.socket.handle) catch |err| std.log.warn(
@@ -887,9 +888,14 @@ fn kill(context: *anyopaque, run: *const Run) void {
     }
 }
 
-fn proc_free(proc: *Proc) void {
+fn proc_free(h: *Host, proc: *Proc) void {
     if (proc.state == .running or proc.state == .ended) {
-        if (proc.start_failure == null) proc.child.deinit();
+        if (proc.start_failure == null) {
+            proc.child.deinit();
+            if (proc.record) |record| record.remove(h.io, h.config.records_dir);
+            proc.record = null;
+            if (!h.stopping) h.reaper.soon(h.io, h.config.records_dir);
+        }
     }
     proc.state = .free;
     proc.start_failure = null;
@@ -943,6 +949,13 @@ fn proc_start(h: *Host, proc: *Proc, slot: u32) void {
     };
     proc.child.start(h.gpa, h.loop, options, host.token(.worker_child, slot, proc.gen, 0));
     proc.state = if (proc.child.end != null) .ended else .running;
+    if (proc.state == .running and h.config.records_dir.len != 0) {
+        proc.record = host.records.groups.session(
+            h.io,
+            h.config.records_dir,
+            @intCast(proc.child.os.pid),
+        ) catch null;
+    }
 }
 
 /// `<exe> --run --worker --session RUN --cwd DIR --session-db FILE [--model M]`, with
@@ -1005,7 +1018,7 @@ pub fn on_child(h: *Host, slot: u32, gen: u32, ev: host.Event) void {
 
 /// The runner ended: its end line (or its failure) goes to the scheduler, and the slot is free.
 fn finish(h: *Host, proc: *Proc) void {
-    defer proc_free(proc);
+    defer proc_free(h, proc);
     const project = &h.workers[proc.project];
     if (!project.open) return;
     // A run that ended may leave a tree: the next sweep checks at once.

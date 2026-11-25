@@ -39,6 +39,7 @@ const cap = @import("cap.zig");
 const CleanScanner = @import("model_text.zig").CleanScanner;
 const secret_mask = @import("../agent/secret_mask.zig");
 const status = @import("status.zig");
+pub const group_records = @import("../process/group_records.zig");
 const home_secrets = @import("../platform/secrets.zig");
 
 gpa: std.mem.Allocator,
@@ -51,6 +52,7 @@ profiles: []const ?Profile,
 proxy: ?*Proxy,
 root: []const u8,
 status_owner: []const u8,
+records_dir: []const u8,
 /// Read by the process thread only; `set_env` hands a new one through `env_next`.
 env: []const []const u8,
 /// The environment of the next shells, set under `mutex`; null: no change waits.
@@ -86,6 +88,7 @@ records_next: u32 = 0,
 loop: Loop = undefined,
 // Only the loop thread can transfer or release a group.
 groups: [GROUPS_MAX]?Child.Group = @splat(null),
+group_files: [GROUPS_MAX]?group_records.Record = @splat(null),
 retired: [GROUPS_MAX]std.EnumArray(Channel, Fd) = @splat(.initFill(-1)),
 thread: ?std.Thread = null,
 ready: Io.Event = .unset,
@@ -528,6 +531,7 @@ fn keep_tail(tail: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8
 }
 
 const Slot = struct {
+    group_file: ?group_records.Record = null,
     phase: Phase = .free,
     profile: u8 = 0,
     job: bool = false,
@@ -732,6 +736,7 @@ pub const JobStart = struct {
 };
 
 pub const Options = struct {
+    records_dir: []const u8 = "",
     gpa: std.mem.Allocator,
     io: Io,
     clock: Clock,
@@ -799,6 +804,7 @@ pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemor
             env_value(options.env, "TMPDIR") orelse "/tmp"),
         .env_memory = .init(options.gpa),
         .spill_dir = options.spill_dir,
+        .records_dir = options.records_dir,
         .spill_run = options.spill_run,
         .secrets = options.secrets,
         .worker_output = options.worker_output,
@@ -1304,7 +1310,7 @@ fn thread_main(procs: *Procs) void {
     for (0..SLOTS_MAX) |index| procs.release(index);
     if (!IS_WINDOWS) {
         for (procs.groups, 0..) |entry, i| {
-            if (entry) |group| _ = group.end(procs.io);
+            if (entry) |group| procs.end_recorded(group, procs.group_files[i]);
             procs.close_retired(i);
         }
     }
@@ -1352,7 +1358,10 @@ fn dispatch(procs: *Procs, ev: Event) void {
                 if (slot.stop != .none) slot.child.kill();
                 if (slot.child.take_group()) |group| {
                     for (std.enums.values(Channel)) |channel| procs.read_channel(index, channel);
-                    if (procs.keep_group(group)) |i| procs.retire_channels(slot, i);
+                    if (procs.keep_group(group, slot.group_file)) |i| {
+                        procs.retire_channels(slot, i);
+                    }
+                    slot.group_file = null;
                     procs.close_channels(index);
                 }
             }
@@ -1391,7 +1400,7 @@ fn dispatch(procs: *Procs, ev: Event) void {
 }
 
 /// If no entry is free, end the new group before its identity can be lost.
-fn keep_group(procs: *Procs, group: Child.Group) ?usize {
+fn keep_group(procs: *Procs, group: Child.Group, file: ?group_records.Record) ?usize {
     if (!group.empty()) {
         var count: u32 = 0;
         for (procs.groups) |entry| count += @intFromBool(entry != null);
@@ -1399,7 +1408,8 @@ fn keep_group(procs: *Procs, group: Child.Group) ?usize {
             for (&procs.groups, 0..) |*entry, i| {
                 const old = entry.* orelse continue;
                 if (!old.empty()) continue;
-                _ = old.end(procs.io);
+                procs.end_recorded(old, procs.group_files[i]);
+                procs.group_files[i] = null;
                 procs.close_retired(i);
                 entry.* = null;
             }
@@ -1407,11 +1417,18 @@ fn keep_group(procs: *Procs, group: Child.Group) ?usize {
         for (&procs.groups, 0..) |*entry, i| {
             if (entry.* != null) continue;
             entry.* = group;
+            procs.group_files[i] = file;
             return i;
         }
     }
-    _ = group.end(procs.io);
+    procs.end_recorded(group, file);
     return null;
+}
+
+fn end_recorded(procs: *Procs, group: Child.Group, file: ?group_records.Record) void {
+    if (group.end(procs.io)) {
+        if (file) |record| record.remove(procs.io, procs.records_dir);
+    }
 }
 
 /// A surviving child can still write. Give its read ends to the run, not the next call.
@@ -1749,6 +1766,17 @@ fn send_command(procs: *Procs, index: usize) void {
             if (slot.failed != null) return;
             const socket = slot.fds.get(.socket);
             if (slot.child_live and slot.child.end == null and socket >= 0) {
+                if (slot.keep_group and procs.records_dir.len != 0 and builtin.os.tag == .macos) {
+                    slot.group_file = group_records.register(
+                        procs.io,
+                        procs.records_dir,
+                        slot.child.os.pid,
+                    ) catch {
+                        // Do not launch an unowned command if its record cannot be saved.
+                        slot.child.kill();
+                        return;
+                    };
+                }
                 slot.started_ns = procs.clock.monotonic_ns();
                 if (send_all(
                     socket,
@@ -1890,6 +1918,9 @@ fn release(procs: *Procs, index: usize) void {
         slot.child.deinit();
         slot.child_live = false;
     }
+    // A failed or signalled command did not transfer a group. Leave its record
+    // for the validated sweep; the old leader PID alone cannot prove it empty.
+    slot.group_file = null;
     slot.output.deinit(procs.gpa, procs.io);
     slot.err_output.deinit(procs.gpa, procs.io);
     // `release` can replace a warm shell while its command is marked running.

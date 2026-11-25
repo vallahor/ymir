@@ -310,6 +310,7 @@ pub const Host = struct {
     catalog_job: ?model_catalog.Job = null,
     /// The workers of each project, by project index; `PROJECTS_MAX` slots that never move.
     workers: []workers.Project = &.{},
+    reaper: records.Reaper = .{},
     worker_procs: []workers.Proc = &.{},
     bell: ?Bell = null,
     live_bytes: u32 = 0,
@@ -454,6 +455,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, config: Config) u8 {
     var clean_stop = false;
     defer if (clean_stop) records.finish(gpa, io, config.records_dir);
     // After `work.wait_all`: no preparation job is left on the pool.
+    defer h.reaper.join();
     defer workers.stop(&h);
     for (config.projects) |entry| {
         add_project(&h, entry.id, entry.root) catch return fail(config.error_out, "out of memory");

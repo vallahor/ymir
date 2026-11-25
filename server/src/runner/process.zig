@@ -722,6 +722,7 @@ pub fn run(
             session_id,
         ),
         .spill_run = @intCast(@max(system_clock.clock().wall_ms(), 0)),
+        .records_dir = init.environ_map.get(Procs.group_records.ENV) orelse "",
         .secrets = &secrets.known,
         .worker_output = worker_run != null,
         .guard = sandbox_guard,
@@ -3106,6 +3107,7 @@ fn env_of(
         // The runner's own owner is not the shell's: a ymir process in the shell must not
         // take the host for its owner. The test harness marker stays (lifeline, safe_root).
         if (std.mem.eql(u8, entry.key_ptr.*, lifeline.OWNER_ENV)) continue;
+        if (std.mem.eql(u8, entry.key_ptr.*, Procs.group_records.ENV)) continue;
         try list.append(arena, try arena.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }));
     }
     return list.items;
@@ -3143,6 +3145,7 @@ const SessionTools = struct {
         stack: *const settings_layers.Stack,
         spill_dir: []const u8,
         spill_run: u64,
+        records_dir: []const u8 = "",
         /// The secret values masked in each spill file; null: the shapes only.
         secrets: ?*secret_mask.Known = null,
         worker_output: bool = false,
@@ -3266,6 +3269,7 @@ const SessionTools = struct {
             .env = inputs.env,
             .spill_dir = inputs.spill_dir,
             .spill_run = inputs.spill_run,
+            .records_dir = inputs.records_dir,
             .secrets = inputs.secrets,
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,

@@ -22,7 +22,7 @@ if path.sep == "\\" then
 end
 
 local CASES = { "turn", "stop", "reopen", "approve", "orphan", "workers", "pin", "policy", "restart", "cleanup", "consult",
-  "parentstart", "startpolicy", "oracle", "helpers" }
+  "parentstart", "startpolicy", "oracle", "helpers", "group_cancel", "group_stop" }
 local SKIPPED = {
   parallel = "needs workers (P7)",
   claude = "needs the Claude backend (P8)", parity = "needs the tool runtime and a client", fallback = "needs a client",
@@ -502,6 +502,75 @@ local function fake_codemode(home, script)
     "--tool-arg", "code", "--text", "DONE" })
 end
 
+-- A real worker returns from the first foreground bash with a live service. Only then
+-- can the second call publish its PID. Keep the worker in its provider turn at the stop.
+local function group_end(home, project, stop_host)
+  local script = [==[
+    tools.bash{command=[[
+      (trap 'echo term > group.term; exit 0' TERM
+       echo listening > group.listening
+       for ((i=0; i<600; i++)); do
+         if test -e group.release; then echo done > group.released; exit; fi; sleep .1
+       done
+      ) </dev/null >/dev/null 2>&1 & echo $! > group.pid
+    ]]}
+    tools.bash{command=[[
+      for ((i=0; i<100; i++)); do test -e group.listening && break; sleep .05; done
+      test -e group.listening && p=$(cat group.pid) && kill -0 "$p" && echo "$p" > group.ready
+    ]]}
+  ]==]
+  local _, url = fake_start(home, { "--tool", script, "--tool-name", "codemode",
+    "--tool-arg", "code", "--deltas", "300", "--delay", "200", "--text", "wait " })
+  local host, socket = host_start(home, url)
+  local c = connect(home, socket)
+  local session = session_of(c:call("session/create", { root = project }))
+  local run = c:call("workers/start", { session = session, task = "start service" }).session
+  assert(run and run:match("^yw_%w+$"), "worker did not start")
+  local ready = path.join(project, "group.ready")
+  local receipt = path.join(project, "group.term")
+  local release = path.join(project, "group.release")
+  guard(home, ready, receipt, release)
+  local ok, why = pcall(function()
+    local deadline = time.now() + WAIT_MS / 1000
+    local pid
+    repeat
+      pid = (fs.read(ready) or ""):match("^(%d+)\n$")
+      if not pid then time.sleep(0.05) end
+    until pid or time.now() >= deadline
+    assert(pid and tonumber(pid) > 1, "no live service after foreground return")
+    local function running()
+      local ps = proc.run(append(clean(home), "/bin/ps", "-o", "stat=", "-p", pid),
+        { cwd = project, timeout = 2 })
+      if ps.ok then return not (ps.stdout or ""):match("^%s*Z") end
+      assert(ps.exit == 1, "could not inspect service: " .. tostring(ps.stderr))
+      return false
+    end
+    assert(running() and not fs.exists(receipt), "service ended before the stop")
+    if stop_host then
+      assert(proc.run(append(clean(home), "/bin/kill", "-TERM", tostring(host.pid)),
+        { cwd = project, timeout = 2 }).ok, "could not stop the host")
+      assert(host:wait(10000) == 0, "host did not exit cleanly")
+    else
+      c:call("workers/cancel", { session = run })
+      assert(run_end(project, run) == "cancelled", "worker was not cancelled")
+    end
+    deadline = time.now() + 8
+    while running() and time.now() < deadline do time.sleep(0.05) end
+    assert(not running(), "service survived " .. (stop_host and "host stop" or "worker cancel"))
+    assert(fs.read(receipt) == "term\n", "service did not receive TERM")
+  end)
+  -- The baseline leaks this service. Release only this fixture's process, never a reused PID.
+  assert(fs.write(release, "release\n"))
+  if not ok then
+    local deadline = time.now() + 2
+    while not fs.exists(path.join(project, "group.released")) and time.now() < deadline do
+      time.sleep(0.05)
+    end
+  end
+  c.conn:close()
+  assert(ok, why)
+end
+
 -- The first child run of `parent`: its id once its row exists (nil after WAIT_MS).
 local function child_of(project, parent)
   local deadline = time.now() + WAIT_MS / 1000
@@ -906,6 +975,8 @@ end
 local bodies = { turn = case_turn, stop = case_stop, reopen = case_reopen, approve = case_approve, orphan = case_orphan,
   workers = case_workers, pin = case_pin, policy = case_policy, restart = case_restart,
   cleanup = case_cleanup, consult = case_consult,
+  group_cancel = function(h, p) group_end(h, p, false) end,
+  group_stop = function(h, p) group_end(h, p, true) end,
   parentstart = case_parentstart, startpolicy = case_startpolicy, oracle = case_oracle, helpers = case_helpers }
 for _, name in ipairs(CASES) do
   if want(name) then run_case(name, bodies[name]) end
