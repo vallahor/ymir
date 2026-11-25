@@ -635,37 +635,70 @@ local function mark(i)
   return i == 1 and PROMPT or ("YMIR-PARITY-CALL-%d"):format(i)
 end
 
--- The processes whose command line names `dir`: { pid, pgid } each.
-local function procs_in(dir)
-  local ps = proc.run({ "/bin/ps", "-axo", "pid=,pgid=,command=" }, { timeout = 15 })
-  local found = {}
-  for line in (ps.stdout or ""):gmatch("[^\n]+") do
-    local pid, pgid, command = line:match("^%s*(%d+)%s+(%d+)%s+(.*)$")
-    if pid and command:find(dir .. "/", 1, true) then
-      found[#found + 1] = { pid = pid, pgid = pgid }
-    end
-  end
-  return found
+-- Reject overflow at the producer. pipefail alone cannot distinguish pgrep's no-match
+-- status from an output limit, so check the two pipeline statuses separately.
+local ROWS_MAX, BYTES_MAX = 64, 65536
+local bounded_lookup = [[
+export LC_ALL=C
+rows=$1 bytes=$2; shift 2
+if [ "$1" = ps ]; then
+  # Include the shell so that a target that just exited is not a ps failure.
+  set -- /bin/ps -ww -p "$2,$$" -o pid=,pgid=,command=
+fi
+"$@" | /usr/bin/awk -v rows="$rows" -v bytes="$bytes" -v shell="$$" '
+  { n += length($0) + 1; if (NR > rows || n > bytes) exit 2; if ($1 != shell) print }'
+status=("${PIPESTATUS[@]}")
+[ "${status[1]}" -eq 0 ] || exit 2
+if [ "$1" = /usr/bin/pgrep ] && [ "${status[0]}" -eq 1 ]; then exit 0; fi
+exit "${status[0]}"
+]]
+local function lookup(...)
+  local r = proc.run({ "/bin/bash", "-c", bounded_lookup, "lookup",
+    tostring(ROWS_MAX), tostring(BYTES_MAX), ... }, { timeout = 5 })
+  if not r.ok or r.truncated or r.stderr ~= "" then return nil, "arm process lookup failed" end
+  return r.stdout
 end
 
--- Ends the processes an arm left in `dir`. A host's workers run in their own process groups, so the
--- host's kill does not end them. Left running, the first arm's workers write .ymir/local/project.db
--- into the next arm's new repository in the same folder: its first commit then holds those files,
--- and their later writes show as changes. Nil and why when one still runs after KILL_WAIT_S.
+local function procs_in(dir)
+  -- The dot is the only ERE metacharacter in the guarded arm path. The resulting
+  -- pattern cannot match the lookup shell's argv. pgrep excludes its own pid.
+  local pattern = (dir .. "/"):gsub("%.", "[.]")
+  return lookup("/usr/bin/pgrep", "-f", pattern)
+end
+
+-- A worker can outlive its host and write into the next arm's repository.
 local KILL_WAIT_S = 5
 local function end_leftovers(dir)
-  for _, p in ipairs(procs_in(dir)) do
-    local target = p.pid == p.pgid and ("-" .. p.pgid) or p.pid
-    proc.run({ "/bin/kill", "-KILL", "--", target }, { timeout = 15 })
+  local pids, why = procs_in(dir)
+  if not pids then return nil, why end
+  if pids == "" then return true end
+  for pid in pids:gmatch("[^\n]+") do
+    if not pid:match("^%d+$") or tonumber(pid) <= 1 then return nil, "invalid arm pid" end
+    local row, err = lookup("ps", pid)
+    if not row then return nil, err end
+    if row ~= "" then
+      local id, group, cmd = row:match("^%s*(%d+)%s+(%d+)%s+([^\n]*)\n$")
+      if id ~= pid then return nil, "invalid arm process row" end
+      if cmd:find(dir .. "/", 1, true) then
+        local target = pid
+        if id == group then
+          -- Do not signal an unverified member of a shared group.
+          local members, reason = lookup("/usr/bin/pgrep", "-g", group, ".*")
+          if not members then return nil, reason end
+          if members == pid .. "\n" then target = "-" .. group end
+        end
+        proc.run({ "/bin/kill", "-KILL", "--", target }, { timeout = 5 })
+      end
+    end
   end
   local deadline = time.now() + KILL_WAIT_S
-  local left = procs_in(dir)
-  while #left > 0 and time.now() < deadline do
+  repeat
+    pids, why = procs_in(dir)
+    if not pids then return nil, why end
+    if pids == "" then return true end
     time.sleep(0.05)
-    left = procs_in(dir)
-  end
-  if #left > 0 then return nil, ("%d processes of the arm still run"):format(#left) end
-  return true
+  until time.now() >= deadline
+  return nil, "processes of the arm still run"
 end
 
 -- One case on one binary in `dir`: { text, is_error } or nil and why it did not run.
@@ -922,6 +955,10 @@ local function run_arm(bin, case, dir)
   stop()
   local ended, left = end_leftovers(dir)
   if not ended then return nil, left end
+  if case.name == "start_worktree" or case.name == "plan_fan_out" then
+    print(("cleanup  %s %s: no arm processes remain"):format(
+      case.name, bin == ref and "ref" or "zig"))
+  end
   if not ok then return nil, tostring(result) end
   return result, why
 end
