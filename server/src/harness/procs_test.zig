@@ -391,6 +391,38 @@ test "harness procs: a pooled shell drops only whole setpgid lines of bash in an
     }
 }
 
+test "harness procs: a pooled shell that ends with no stderr marker keeps its held stderr" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const note = "/bin/bash: child setpgid (5 to 5): Operation not permitted";
+    const Case = struct { command: []const u8, err: []const u8, timeout_ms: u64 = 0 };
+    const cases = [_]Case{
+        // The shell dies during the command: the line start can still begin a note.
+        .{ .command = "printf '/bin/bash: c' >&2; kill -9 $$", .err = "/bin/bash: c" },
+        .{ .command = "printf '/bin' >&2; kill -9 $$", .err = "/bin" },
+        // A whole note with no newline still goes.
+        .{ .command = "printf 'a\\n" ++ note ++ "' >&2; kill -9 $$", .err = "a\n" },
+        // No markers within the grace after the timeout: the shell is replaced.
+        .{
+            .command = "printf '/bin/bash: c' >&2; kill -STOP $$; sleep 30",
+            .err = "/bin/bash: c",
+            .timeout_ms = 300,
+        },
+    };
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    try fixture.start(PLAIN, &.{null}, null);
+    defer fixture.deinit();
+    for (cases) |case| {
+        try fixture.wait_warm(1);
+        const done = try fixture.run(.{
+            .command = case.command,
+            .streams = .split,
+            .timeout_ns = case.timeout_ms * std.time.ns_per_ms,
+        });
+        try testing.expectEqualStrings(case.err, done.err.output);
+    }
+}
+
 /// A child that leaves the shell's session, waits and writes `late` to stdout and stderr.
 const SETSID_LATE = "perl -MPOSIX -e 'POSIX::setsid(); sleep 1; " ++
     "print STDOUT \"late\\n\"; print STDERR \"late\\n\"'";

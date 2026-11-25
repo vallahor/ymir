@@ -1005,6 +1005,20 @@ const Slot = struct {
         if (last.len > 0) slot.keep(procs, channel, last);
     }
 
+    /// The command ended with no marker on a stream (the shell died or was replaced): the
+    /// bytes held back on it are the command's; bash's whole note still goes.
+    fn pool_flush(slot: *Slot, procs: *Procs) void {
+        if (!slot.pooled or !slot.pool_sent) return;
+        for ([_]Channel{ .socket, .err }, 0..) |channel, k| {
+            const stream = &slot.pool_streams[k];
+            if (stream.marked) continue;
+            const held = stream.len;
+            stream.len = 0;
+            slot.pool_keep_bytes(procs, channel, stream.marks[0..held]);
+            slot.pool_marked(procs, channel);
+        }
+    }
+
     fn pool_parse(slot: *Slot, procs: *Procs, k: usize) void {
         const stream = &slot.pool_streams[k];
         for (0..MARKS_PER_READ_MAX) |_| {
@@ -2642,6 +2656,7 @@ fn finish(procs: *Procs, index: usize) void {
     procs.cancel_timer(index);
     if (!slot.pool_keep) procs.close_channels(index);
     procs.mutex.lockUncancelable(procs.io);
+    slot.pool_flush(procs);
     if (!slot.add_stderr) finish_streams(procs, slot);
     slot.ended_ns = procs.clock.monotonic_ns();
     slot.phase = .ended;
