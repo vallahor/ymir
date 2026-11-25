@@ -225,10 +225,11 @@ local function lines_code(n, fmt_line)
 end
 local RESULTS = {
   { "io_read_three_pieces", 'local f = assert(io.open("pages.bin", "rb"))\n' ..
-    'local s = f:read("*a"); f:close()\n' ..
-    'text(#s .. ":" .. s:byte(1) .. ":" .. s:byte(1048513) .. ":" .. s:byte(-1))',
+    'for i = 1, 3 do local s = assert(f:read(1048512)); local b = s:sub(1,1)\n' ..
+    'assert(s == b:rep(#s)); text("piece "..i..":"..#s..":"..b:byte()) end\n' ..
+    'assert(f:read(1) == nil); f:close()',
     { tree = { ["pages.bin"] = string.rep("a", 1048512) .. string.rep("b", 1048512) .. "\0" },
-      want = { "2097025:97:98:0" } } },
+      want = { "piece 1:1048512:97", "piece 2:1048512:98", "piece 3:1:0" } } },
   { "script_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\nlocal x = nil\nlocal y = x.field\n' ..
     'tools.write{path="w2.txt", content="b\\n"}' },
   { "tool_error_summary", 'tools.write{path="w1.txt", content="a\\n"}\ntext(tools.read{path="src/a.go"})\n' ..
@@ -733,18 +734,32 @@ local function run_arm(bin, case, dir)
     local events = {}
     local asked
     local turns, done, seq = 0, nil, 0
+    local page_case = case.name == "io_read_three_pieces"
+    local function fingerprint(bytes)
+      local file = path.join(tmp, "piece-digest.bin")
+      guard(repo, file)
+      assert(fs.write(file, bytes))
+      return #bytes .. ":" .. assert(fs.sha256(file))
+    end
     local function take(line)
-      -- The nested read reports a full page. Keep its frame below the script JSON limit.
-      -- The top-level tool result and the text in the provider request stay byte-exact.
-      local page = case.name == "io_read_three_pieces" and #line > 1048576
-      if page then
-        for _, byte in ipairs({ "a", "b" }) do
-          local first, last = line:find(string.rep(byte, 1048512), 1, true)
-          if first then line = line:sub(1, first - 1) .. line:sub(last + 1); break end
-        end
+      -- Decode the output alone when the complete frame exceeds the script JSON limit.
+      -- Only the two full ASCII pages can produce a frame this large in this fixture.
+      local large = page_case and #line > 1048576
+      if large then
+        local at = assert(line:find('"output":"', 1, true)) + #'"output":'
+        local last = assert(line:find('"', at + 1, true))
+        local output = json.decode(line:sub(at, last))
+        local newline = assert(output:find("\n", 1, true))
+        local header, bytes = output:sub(1, newline), output:sub(newline + 1)
+        assert(header == "2097025\n" and #bytes == 1048512)
+        local proof = fingerprint(bytes)
+        local want = case.tree["pages.bin"]
+        assert(proof == fingerprint(want:sub(1, 1048512)) or
+          proof == fingerprint(want:sub(1048513, 2097024)))
+        line = line:sub(1, at - 1) .. json.encode(header .. proof) .. line:sub(last + 1)
       end
       local m = json.decode(line)
-      if page then
+      if large then
         assert(m.method == "event" and m.params.type == "item.completed")
         assert(m.params.data.data.tool == "read", "expected a nested read page")
       end
@@ -887,6 +902,14 @@ local function run_arm(bin, case, dir)
       { home, (home:gsub(private, base)) })
     -- The state assertions of the case on this arm: each one that fails is a line.
     local failed = {}
+    if page_case then
+      -- Both Lua receivers report lossless runs after checking every byte, including NUL.
+      for i, size, value in text:gmatch("piece (%d+):(%d+):(%d+)") do
+        local count, byte = tonumber(size), tonumber(value)
+        assert(count <= 1048512 and byte <= 255)
+        text = text .. "\npage " .. i .. " " .. fingerprint(string.rep(string.char(byte), count))
+      end
+    end
     for _, w in ipairs(case.want or {}) do
       if not text:find(w, 1, true) then failed[#failed + 1] = ("the text has no %q"):format(w) end
     end
