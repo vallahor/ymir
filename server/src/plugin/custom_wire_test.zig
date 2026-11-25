@@ -299,6 +299,113 @@ const FakeRequest = struct {
     }
 };
 
+/// A stream plugin that counts its calls and the frames of each; the final call stops.
+const FakeStream = struct {
+    calls: u32 = 0,
+    frames: [CALLS_MAX]u32 = @splat(0),
+
+    const CALLS_MAX = 8;
+    const STOP = "{\"state\":null,\"events\":[{\"type\":\"stop\",\"delta\":\"stop\"}]}";
+    const MORE = "{\"state\":null,\"events\":[]}";
+
+    fn plugin(fake: *FakeStream) Plugin {
+        return .{ .context = fake, .invoke_fn = invoke };
+    }
+
+    fn invoke(
+        context: *anyopaque,
+        arena: Allocator,
+        _: []const u8,
+        input: []const u8,
+        _: Plugin.Payload,
+    ) Allocator.Error!Plugin.Outcome {
+        const fake: *FakeStream = @ptrCast(@alignCast(context));
+        const bad: Plugin.Outcome = .{ .is_error = true, .text = "the input is not a stream call" };
+        const root = std.json.parseFromSliceLeaky(std.json.Value, arena, input, .{}) catch |err|
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return bad,
+            };
+        if (root != .object) return bad;
+        const frames = root.object.get("frames") orelse return bad;
+        const final = root.object.get("final") orelse return bad;
+        if (frames != .array or final != .bool) return bad;
+        if (fake.calls == CALLS_MAX) return bad;
+        fake.frames[fake.calls] = @intCast(frames.array.items.len);
+        fake.calls += 1;
+        return .{ .is_error = false, .text = if (final.bool) STOP else MORE };
+    }
+};
+
+/// Pushes each chunk of NDJSON `chunks` to one stream of `fake`, then finishes it.
+fn fake_stream(
+    fake: *FakeStream,
+    arena: Allocator,
+    chunks: []const []const u8,
+) (custom_wire.StreamError || Allocator.Error)!void {
+    var stream: custom_wire.Stream = try .init(testing.allocator, fake.plugin(), "p", .ndjson, &.{});
+    defer stream.deinit();
+    var events: std.ArrayList(@import("../providers/types.zig").Event) = .empty;
+    for (chunks) |chunk| try stream.push(arena, chunk, &events, null);
+    try stream.finish(arena, &events, null);
+}
+
+/// `count` frames of `size` bytes, each with its line feed.
+fn frame_lines(arena: Allocator, count: usize, size: usize) ![]u8 {
+    const lines = try arena.alloc(u8, count * (size + 1));
+    for (0..count) |index| {
+        const line = lines[index * (size + 1) ..][0 .. size + 1];
+        @memset(line[0..size], 'x');
+        line[size] = '\n';
+    }
+    return lines;
+}
+
+test "custom wire stream: one push of 40 frames goes to calls of 32 and 8 frames" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeStream = .{};
+    try fake_stream(&fake, arena.allocator(), &.{try frame_lines(arena.allocator(), 40, 2)});
+    try testing.expectEqual(3, fake.calls);
+    try testing.expectEqualSlices(u32, &.{ 32, 8, 0 }, fake.frames[0..3]);
+}
+
+test "custom wire stream: frames over 64 KiB together go to separate calls" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var fake: FakeStream = .{};
+    // 100 KiB goes alone; 32 + 32 KiB is the limit and goes together; one more byte does not.
+    const chunk = try std.mem.concat(scratch, u8, &.{
+        try frame_lines(scratch, 1, 100 * 1024),
+        try frame_lines(scratch, 2, 32 * 1024),
+        try frame_lines(scratch, 1, 1),
+    });
+    try fake_stream(&fake, scratch, &.{chunk});
+    try testing.expectEqual(4, fake.calls);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 1, 0 }, fake.frames[0..4]);
+}
+
+test "custom wire stream: 16 MiB of transport bytes pass and one byte more fails" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var fake: FakeStream = .{};
+    var stream: custom_wire.Stream = try .init(testing.allocator, fake.plugin(), "p", .ndjson, &.{});
+    defer stream.deinit();
+    var events: std.ArrayList(@import("../providers/types.zig").Event) = .empty;
+    // Blank lines make no frames: the limit counts transport bytes.
+    const mebibyte = try scratch.alloc(u8, 1 << 20);
+    @memset(mebibyte, '\n');
+    for (0..16) |_| try stream.push(scratch, mebibyte, &events, null);
+    try testing.expectError(error.StreamTooLarge, stream.push(scratch, "\n", &events, null));
+    try testing.expectEqual(0, fake.calls);
+    try testing.expectEqualStrings(
+        "the stream is over 16 MiB",
+        custom_wire.describe(error.StreamTooLarge, .{}),
+    );
+}
+
 const GOOD_OUTPUT =
     "{\"url\":\"https://h/v1\",\"headers\":[{\"name\":\"X-A\",\"value\":\"1\"}],\"body\":\"{}\"}";
 const BUILT: custom_wire.Built = .{
