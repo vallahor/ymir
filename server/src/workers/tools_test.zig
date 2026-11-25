@@ -261,7 +261,11 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    for (Coordinator.TOOLS) |tool| try testing.expect(tool.strict);
+    for (Coordinator.TOOLS) |tool| {
+        const harness = !std.mem.eql(u8, tool.name, "consult") and
+            !std.mem.eql(u8, tool.name, "ask_user");
+        try testing.expectEqual(harness, tool.strict);
+    }
     // `txet` is one swap from the required `text`: the call takes it as text.
     const fixed = try rig.go("return tools.msg{to=\"yw_x\", txet=\"why?\"}");
     try testing.expect(!fixed.failed);
@@ -283,9 +287,86 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
         "return tools.review({verdict=\"approve\", step=1}, {expect=\"fail\"})",
     );
     try testing.expect(std.mem.find(u8, missing.text, "review: text is required") != null);
-    const no_question = try rig.go("return tools.consult({handoff=\"x\"}, {expect=\"fail\"})");
-    try testing.expect(std.mem.find(u8, no_question.text, "consult: question is required") != null);
     try testing.expectEqual(@as(usize, 1), rig.scheduler.actor.entries.items.len);
+}
+
+test "workers tools: consult takes the reference arguments and refuses with the reference texts" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    // The schema the model reads: the context values and the field descriptions.
+    const schema = try rig.go("for _, t in ipairs(TOOL_CATALOG) do if t.name == 'consult' then " ++
+        "local p = t.schema.properties return p.context.enum[1]..' '..p.context.enum[2]..' | '.." ++
+        "p.model.description..' | '..tostring(t.strict) end end");
+    try testing.expectEqualStrings(
+        "handoff full | provider/id[:thinking]; default: yours at thinking high | false",
+        schema.text,
+    );
+    // A missing question is an empty one.
+    const no_question = try rig.go("return tools.consult({handoff=\"x\"}, {expect=\"fail\"})");
+    try testing.expectEqualStrings("consult: the question is empty", no_question.text);
+    const bad_context = try rig.go(
+        "return tools.consult({question=\"q\", context=\"all\"}, {expect=\"fail\"})",
+    );
+    try testing.expectEqualStrings(
+        "consult: context is handoff or full, not \"all\"",
+        bad_context.text,
+    );
+    const bad_model = try rig.go(
+        "return tools.consult({question=\"q\", model=\" opus \"}, {expect=\"fail\"})",
+    );
+    try testing.expectEqualStrings("consult: model: \"opus\" is not provider/id", bad_model.text);
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
+    // An unknown field is ignored; a given model runs the consultant, trimmed.
+    rig.direct.end = .{ .done = "Yes." };
+    const got = try rig.go("return tools.consult{question=\"q\", extra=1, model=\" a/b \"}");
+    try testing.expect(!got.failed);
+    try testing.expect(std.mem.startsWith(u8, got.text, "Yes.\n\n[consultant "));
+    try testing.expectEqualStrings("a/b", rig.scheduler.actor.get(0).model);
+}
+
+test "workers tools: worker and consult refuse the removed controls with the reference texts" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const cases = [_]struct { source: []const u8, text: []const u8 }{
+        .{
+            .source = "tools.worker{action='start', task='t', explore=true}",
+            .text = "worker: explore has been removed; use scout",
+        },
+        .{
+            .source = "tools.worker{action='budget', id='yw_x'}",
+            .text = "worker: budget action has been removed",
+        },
+        .{
+            .source = "tools.worker{action='start', task='t', max_cost=1}",
+            .text = "worker: max_cost has been removed; worker budget controls are no longer " ++
+                "supported",
+        },
+        .{
+            .source = "tools.worker{action='start', task='t', task_context='c'}",
+            .text = "worker: task_context publisher delegation has been removed",
+        },
+        .{
+            .source = "tools.worker_start{task='t', release=true}",
+            .text = "worker_start: release has been removed; worker budget controls are no " ++
+                "longer supported",
+        },
+        .{
+            .source = "tools.consult{question='q', max_minutes=5}",
+            .text = "consult: max_minutes has been removed; consult budget controls are no " ++
+                "longer supported",
+        },
+    };
+    for (cases) |case| {
+        const source = try rig.arena.allocator().print(
+            "return select(2, pcall(function() return {s} end))",
+            .{case.source},
+        );
+        const result = try rig.go(source);
+        try testing.expectEqualStrings(case.text, result.text);
+    }
+    try testing.expectEqual(@as(usize, 0), rig.scheduler.actor.entries.items.len);
 }
 
 test "workers tools: consult starts a read-only consultant and returns its answer" {
@@ -598,6 +679,43 @@ test "workers tools: claim discovery uses the native schema and return modes" {
         "m returns data (structured=true): {text, metadata?, navigation?}\"}";
     try testing.expectEqualStrings(expected, result.text);
 }
+
+test "workers tools: claim, decisions and plan carry the reference schema bytes" {
+    const cases = [_]struct { name: []const u8, schema: []const u8 }{
+        .{
+            .name = "claim",
+            .schema = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+                "{\"type\":\"string\",\"enum\":[\"claim\",\"release\"]},\"paths\":{\"type\":" ++
+                "\"array\",\"items\":{\"type\":\"string\"}},\"priority\":{\"type\":\"integer\"}}}",
+        },
+        .{
+            .name = "decisions",
+            .schema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}," ++
+                "\"limit\":{\"type\":\"integer\",\"maximum\":20},\"id\":{\"type\":\"string\"}," ++
+                "\"offset\":{\"type\":\"integer\",\"minimum\":0}}}",
+        },
+        // The plan schema is long: its start, its end and its length.
+        .{
+            .name = "plan",
+            .schema = "{\"type\":\"object\",\"required\":[\"action\"],\"properties\":{\"action\":" ++
+                "{\"type\":\"string\",\"enum\":[\"create\",\"step\",\"entry\",\"decide\",\"show\"," ++
+                "\"list\",\"drop\",\"continuation\"]},\"what\":{\"type\":\"string\"},",
+        },
+    };
+    for (cases) |case| {
+        const tool = for (Coordinator.TOOLS) |tool| {
+            if (std.mem.eql(u8, tool.name, case.name)) break tool;
+        } else return error.TestToolMissing;
+        if (std.mem.eql(u8, case.name, "plan")) {
+            try testing.expectEqualStrings(case.schema, tool.schema_json[0..case.schema.len]);
+            try testing.expect(std.mem.endsWith(u8, tool.schema_json, REFERENCE_PLAN_END));
+            try testing.expectEqual(REFERENCE_PLAN_LEN, tool.schema_json.len);
+        } else try testing.expectEqualStrings(case.schema, tool.schema_json);
+    }
+}
+
+const REFERENCE_PLAN_LEN: usize = 2062;
+const REFERENCE_PLAN_END = "scription\":\"show step=N: entries after this id (next: N)\"}}}";
 
 test "workers tools: plan with a create action shows the outline" {
     var rig: Rig = undefined;

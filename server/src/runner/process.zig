@@ -8345,9 +8345,9 @@ test "runner process: a worker records a plan decision, reads prior answers and 
             "source_day=today project=current-cwd session=\"s_0\" key=\"db\" " ++
             "question_bytes=15 answer_bytes=6\nQ: \"Which database?\"\nA: \"SQLite\"\n" ++
             "|Original unavailable, wrong project, changed identity, or invalid UTF-8 byte " ++
-            "offset.|ask_user: no questions|ask_user: the questions could not be read (each " ++
-            "needs question and options or a kind)|ask_user: this run has no user card; a " ++
-            "worker asks its parent: msg{{call=true, text=...}}",
+            "offset.|ask_user: no questions|ask_user: this run has no user card; a worker " ++
+            "asks its parent: msg{{call=true, text=...}}|ask_user: this run has no user card; " ++
+            "a worker asks its parent: msg{{call=true, text=...}}",
         .{today},
     );
     try testing.expectEqualStrings(

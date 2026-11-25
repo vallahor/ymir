@@ -1986,6 +1986,9 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
             ),
         );
     }
+    if (fields.kind == .table) {
+        if (try removed_control(ev, tool.name, fields.u.t)) |why| return eval.throw(ev, why);
+    }
     var dropped: []const []const u8 = &.{};
     if (tool.strict) {
         const fixed = try tool_fields.check(
@@ -2018,6 +2021,39 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
     }
     if (!form.structured) try remember_text(ev, runner, index, fields, args_json, out);
     return out;
+}
+
+/// The refusal of a field or action that a tool no longer takes; null: none. It comes before
+/// the field check, so a strict tool does not drop the field as unknown.
+fn removed_control(ev: *Eval, name: []const u8, fields: TableId) LuaFailure!?[]const u8 {
+    const Removable = enum { worker, worker_start, consult };
+    const RemovedAction = enum { budget };
+    const tool = std.meta.stringToEnum(Removable, name) orelse return null;
+    const o = &ev.o;
+    switch (tool) {
+        .worker, .worker_start => {
+            if (value.raw_get_str(o, fields, "explore").kind != .nil)
+                return try ev.arena.print("{s}: explore has been removed; use scout", .{name});
+            const action = value.raw_get_str(o, fields, "action");
+            if (action.kind == .string and
+                std.meta.stringToEnum(RemovedAction, value.as_str(o, action)) != null)
+                return try ev.arena.print("{s}: budget action has been removed", .{name});
+            const keys = [_][]const u8{ "budget", "release", "report", "max_cost", "max_minutes" };
+            for (keys) |key| {
+                if (value.raw_get_str(o, fields, key).kind == .nil) continue;
+                return try ev.arena.print("{s}: {s} has been removed; worker budget controls " ++
+                    "are no longer supported", .{ name, key });
+            }
+            if (tool == .worker and value.raw_get_str(o, fields, "task_context").kind != .nil)
+                return "worker: task_context publisher delegation has been removed";
+        },
+        .consult => for ([_][]const u8{ "max_cost", "max_minutes" }) |key| {
+            if (value.raw_get_str(o, fields, key).kind == .nil) continue;
+            return try ev.arena.print("consult: {s} has been removed; consult budget controls " ++
+                "are no longer supported", .{key});
+        },
+    }
+    return null;
 }
 
 /// Keeps a call's navigation line for the end of the run: once, and while there is room.
