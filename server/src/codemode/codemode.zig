@@ -1631,8 +1631,9 @@ fn effects_process(
     var link: Link = .{ .ev = ev, .runner = runner_of(ev) };
     const args = try std.json.Stringify.valueAlloc(arena, .{ .command = command }, .{});
     const effect = link.effect_of(.bash);
-    const result = try nested_call(ev, link.runner, .{ .builtin = .bash }, args, true, effect, .ok);
-    const values = try give_result(ev, link.runner, "bash", result, .{ .structured = true });
+    const target: catalog_module.CallName = .{ .builtin = .bash };
+    const result = try nested_call(ev, link.runner, target, args, true, effect, .ok);
+    const values = try give_result(ev, link.runner, target, result, .{ .structured = true });
     const completed = values[0].u.t;
     const status = value.raw_get_str(&ev.o, completed, "exit");
     const output = value.raw_get_str(&ev.o, completed, "text");
@@ -1799,16 +1800,17 @@ fn string_field(ev: *Eval, s: Value, k: Value, lib_value: Value) LuaFailure!Valu
 /// A recent plain result's call made again, as data: a second call of the tool.
 fn structured_again(ev: *Eval, runner: *Runner, call: recent_text.Call) LuaFailure!Value {
     const tool = runner.tools[call.index];
+    const target: catalog_module.CallName = .decode(tool.name);
     const result = try nested_call(
         ev,
         runner,
-        .decode(tool.name),
+        target,
         call.args_json,
         true,
         tool.effect,
         .ok,
     );
-    const out = try give_result(ev, runner, tool.name, result, .{ .structured = true });
+    const out = try give_result(ev, runner, target, result, .{ .structured = true });
     return lib.arg(out, 0);
 }
 
@@ -2315,17 +2317,18 @@ fn call_tool(ev: *Eval, args: []const Value, f: FuncId, mode: ToolReturn) LuaFai
         return eval.throw(ev, try ev.arena.print("{s}: {s}", .{ tool.name, why }));
     }
     if (mode == .handle) return begin_handle(ev, runner, tool, args_json, form);
+    const target: catalog_module.CallName = .decode(tool.name);
     const result = try nested_call(
         ev,
         runner,
-        .decode(tool.name),
+        target,
         args_json,
         form.structured,
         tool.effect,
         form.expect,
     );
     const change = runner.last_change;
-    const out = try give_result(ev, runner, tool.name, result, form);
+    const out = try give_result(ev, runner, target, result, form);
     if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
         if (change) |change_index| try attach_revert(ev, out[0], change_index);
     }
@@ -2632,7 +2635,7 @@ fn await_handle(ev: *Eval, runner: *Runner, handle: HandleId) LuaFailure!Value {
     const call = runner.handles.items(.call)[index];
     const form = runner.handles.items(.form)[index];
     runner.last_details = result.details_json;
-    const results = try give_result(ev, runner, call.target.spelling(), result, form);
+    const results = try give_result(ev, runner, call.target, result, form);
     if (form.structured and outcome_pieces.revert_on(runner.options.outcome)) {
         if (call.change) |change| try attach_revert(ev, results[0], change);
     }
@@ -4141,7 +4144,7 @@ fn json_equal(a: std.json.Value, b: std.json.Value, depth: u32) bool {
 fn give_result(
     ev: *Eval,
     runner: *Runner,
-    name: []const u8,
+    target: catalog_module.CallName,
     result: Result,
     form: CallForm,
 ) LuaFailure![]const Value {
@@ -4149,7 +4152,14 @@ fn give_result(
         "{s}\n{s}",
         .{ result.text, form.note },
     ) else result.text;
-    const kept = std.meta.stringToEnum(recent_text.Tool, name);
+    const name = target.spelling();
+    const kept: ?recent_text.Tool = switch (target) {
+        .builtin => |kind| switch (kind) {
+            inline .read, .grep, .bash, .find, .ls => |tag| @field(recent_text.Tool, @tagName(tag)),
+            .write, .edit => null,
+        },
+        .other, .mcp, .scout => null,
+    };
     const v = if (form.structured)
         try structured_value(ev, kept, result, text, form)
     else
