@@ -2730,8 +2730,8 @@ fn pool_script(
     cwd: []const u8,
 ) error{OutOfMemory}!void {
     const parts = [_][]const u8{
-        "IFS= read -r -d '' __ymir_c <<'__YMIR_", tok,                            "'\n",
-        command,                                  "\n__YMIR_",                    tok,
+        "IFS= read -r -d '' __ymir_c <<'__YMIR_", tok,         "'\n",
+        command,                                  "\n__YMIR_", tok,
         "\n( cd -- ",
     };
     for (parts) |part| try script.appendSlice(gpa, part);
@@ -2741,16 +2741,15 @@ fn pool_script(
     }
     try script.append(gpa, '\'');
     const tail = [_][]const u8{
-        " || exit 125; trap 'printf \"\\036YMIRP",        tok,
+        " || exit 125; trap 'printf \"\\036YMIRP", tok,
         " %s\\036\" \"$PWD\" >&2' EXIT; eval \"$__ymir_c\" ) </dev/null &\n" ++
             "__ymir_j=$!\nwait $__ymir_j 2>/dev/null\n__ymir_r=$?\nprintf '\\036YMIRE",
+        tok,                                       " %d\\036' $__ymir_r; printf '\\036YMIRB",
         tok,
-        " %d\\036' $__ymir_r; printf '\\036YMIRB",       tok,
         " %d\\036' $__ymir_j >&2; if kill -0 -- -$__ymir_j 2>/dev/null; then " ++
             "printf '\\036YMIRJ",
-        tok,
-        " %d\\036' $__ymir_j >&2; fi; printf '\\036YMIRE", tok,
-        " %d\\036' $__ymir_r >&2\n",
+        tok,                                       " %d\\036' $__ymir_j >&2; fi; printf '\\036YMIRE",
+        tok,                                       " %d\\036' $__ymir_r >&2\n",
     };
     for (tail) |part| try script.appendSlice(gpa, part);
 }
