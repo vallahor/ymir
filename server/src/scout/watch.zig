@@ -141,7 +141,8 @@ fn stable(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     var lines = std.mem.splitScalar(u8, text, '\n');
     var lsp = false;
     while (lines.index != null and lines.index.? < text.len) {
-        const line = lines.next().?;
+        const raw = lines.next().?;
+        const line = if (std.mem.endsWith(u8, raw, "\r")) raw[0 .. raw.len - 1] else raw;
         if (std.mem.startsWith(u8, line, "[LSP ")) {
             lsp = true;
             continue;

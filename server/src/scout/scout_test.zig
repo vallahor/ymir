@@ -1008,6 +1008,42 @@ test "scout watch: mask the delivered baseline and the changed notice" {
     try testing.expect(std.mem.find(u8, changed[0], token) == null);
 }
 
+test "scout watch: refresh ignores CR and navigation changes but keeps delivered bytes" {
+    var state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var files = [_]File{.{ .path = "src/one\r\ntwo/readme.md", .data = "# A\n" }};
+    var fixture: Fixture = undefined;
+    fixture.init(&files);
+    defer fixture.deinit();
+    var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
+    defer watches.clear();
+    fixture.scout.watches = &watches;
+    var stop: std.atomic.Value(bool) = .init(false);
+    const args = "{\"path\":\"src\",\"watch\":true,\"mode\":\"tree\"}";
+    const first = try fixture.scout.call(arena, args, false);
+    try testing.expect(!first.failed);
+    try testing.expect(std.mem.find(u8, first.text, "one\r\ntwo") != null);
+    files[0].path = "src/one\ntwo/readme.md";
+    try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+    files[0].path = "src/three\r\ntwo/readme.md";
+    const changed = try fixture.scout.refresh(arena, .none, &stop);
+    try testing.expectEqual(1, changed.len);
+    try testing.expect(std.mem.find(u8, changed[0], "three\r\ntwo") != null);
+    watches.clear();
+    const file = "{\"path\":\"src/three\\r\\ntwo/readme.md\",\"watch\":true}";
+    const baseline = try fixture.scout.call(arena, file, false);
+    try testing.expect(!baseline.failed);
+    const settings: @import("../settings/languages.zig").Table = .{};
+    fixture.scout.inventory_settings = &settings;
+    try testing.expectEqual(0, (try fixture.scout.refresh(arena, .none, &stop)).len);
+    watches.folded();
+    const current = try fixture.scout.refresh(arena, .none, &stop);
+    try testing.expectEqual(1, current.len);
+    try testing.expect(std.mem.find(u8, current[0], "no configured language server") != null);
+    try testing.expect(std.mem.find(u8, baseline.text, "no native LSP callback") != null);
+}
+
 test "scout watch: bound the recipes and ignore navigation changes" {
     var state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer state.deinit();
