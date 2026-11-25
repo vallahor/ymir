@@ -11,6 +11,27 @@
 //! - `ymir-server --trust-save DIR [command...]` and the `/ymir-trust` command record a root.
 //! - `YMIR_TRUST_ROOTS` (`ENV`) trusts roots for one process and the processes it starts;
 //!   nothing is written to the store.
+//!
+//! Who can grant:
+//! - the user, with `/ymir-trust` from a client that may start a turn, or with
+//!   `ymir-server --trust-save DIR`: both write a row;
+//! - the user who starts a process with `--trust DIR` or with `YMIR_TRUST_ROOTS` in its
+//!   environment: that process only;
+//! - a client of the host's local Unix socket at a level that permits the admin methods, with
+//!   the create key `x-ymir/invocation-trust-root` (what `ymir -p --trust DIR` sends): only the
+//!   session that it creates. The session ends with that connection, and a reopen is untrusted;
+//! - the host, for a worker: the parent session's trust (`YMIR_TRUST`) and its accepted hosts
+//!   (`YMIR_TRUST_HOSTS`, a JSON list, or null for every host).
+//!
+//! Limits:
+//! - A command that the agent runs is the same user and can reach the host socket. So the
+//!   create key and `--trust DIR` are not a barrier against the agent itself. The barrier would
+//!   be the sandbox's socket deny list, and today no setting puts the host socket in it. This
+//!   code does not depend on that list.
+//! - The folder checks of the store name paths and do not pin them: a folder that the same
+//!   user renames after the check is not detected.
+//! - Every folder above the store must be closed to writes by others, so a store under a sticky
+//!   folder such as `/tmp` (mode 1777) is untrusted.
 
 const std = @import("std");
 const store = @import("../store/store.zig");

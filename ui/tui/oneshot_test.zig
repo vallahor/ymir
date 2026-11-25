@@ -646,7 +646,7 @@ test "one-shot invocation trust: cold and warm print load instructions only with
     }
 }
 
-test "one-shot invocation trust: a warm host trusts only the fresh session" {
+test "one-shot invocation trust: on a warm host only a session created with the matching key is trusted; the key never reads back, never writes and saves nothing" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();

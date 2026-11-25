@@ -421,10 +421,31 @@ A worker takes the trust of its project's root.
 | `ymir-server --trust-save DIR [COMMAND...]` | DIR's tree from now on | `<state>/trust.db` |
 | `YMIR_TRUST_ROOTS` (roots joined by `:`, Windows `;`) | this process and the processes it starts | nothing |
 
+Who can grant, and for how long:
+
+- The user, with `/ymir-trust` from a client that may start a turn, or with `--trust-save DIR`. Both
+  write a row.
+- The user who starts a process with `--trust DIR` or with `YMIR_TRUST_ROOTS` in its environment:
+  that process only.
+- A client of the host's local Unix socket at a level that permits the admin methods, with the create
+  key `x-ymir/invocation-trust-root` of `session/create` (what `ymir -p --trust DIR` sends). Another
+  transport or level gets `forbidden`. The grant covers only the session that the client creates.
+  That session belongs to the creating connection: when the connection ends for any reason, the host
+  ends the runner (first in order, then by force after the grace). A reopen is untrusted.
+- The host, for a worker: the parent session's trust in `YMIR_TRUST` and its accepted hosts in
+  `YMIR_TRUST_HOSTS` (a JSON list, or `null` for every host). A missing or bad list accepts no host.
+
+The limit: a command that the agent runs is the same user and can reach the host socket. So the
+create key and `--trust DIR` are not a barrier against the agent itself. The barrier would be the
+sandbox's socket deny list, and today no setting puts the host socket in it. The trust code does not
+depend on that list.
+
 `<state>/trust.db` is a consent store (`server/src/settings/trust.zig:trust`). The server opens it only when
 the file and its folder belong to the user and nobody else can write them. A store that is unsafe or does not
 read gives an untrusted tree, and the runner logs why. Only a user's act writes a row: there is no rule that
-trusts a tree because the server saw it before.
+trusts a tree because the server saw it before. Every folder above the store must be closed to writes by
+others, so a store under a sticky folder such as `/tmp` (mode 1777) is untrusted. The checks name paths
+and do not pin them: a folder that the same user renames after the check is not detected.
 
 A trust records the `net_allow` hosts that the tree's shared settings file has at that time. When the
 repository adds a host later, the host does not apply. `session/read` names it in `x-ymir/state`

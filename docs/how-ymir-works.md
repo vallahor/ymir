@@ -698,9 +698,24 @@ its user can read. Any failure of the store gives an untrusted tree: the check f
 user's act writes a row; there is no "known before" rule. `session/read` shows the trust in `x-ymir/state` as `workspaceTrust` (`root` and `trusted`).
 
 For print mode, `session/create.settings["x-ymir/invocation-trust-root"]` carries the canonical
-root to the new session. Only that session and its workers receive the grant. The host does not
-save it, and a new invocation does not inherit it. A directly started `--trust DIR --host` uses
-its own argument for matching trees until it exits. See `00-phases.md`, carried item at line 135.
+root to the new session. Only a client of the host's local Unix socket at a level that permits the
+admin methods may send it (`server/src/host/host.zig:may_grant`); another gets `forbidden`. Only
+that session and its workers receive the grant. The session belongs to the creating connection:
+when it ends for any reason, the host ends the runner, and a reopen is untrusted. The host does
+not save the grant, and a new invocation does not inherit it. A directly started
+`--trust DIR --host` uses its own argument for matching trees until it exits. See
+`00-phases.md`, carried item at line 135.
+
+A worker gets its parent's trust in `YMIR_TRUST` and the accepted hosts in `YMIR_TRUST_HOSTS`
+(a JSON list, or `null` for every host; a missing or bad list accepts no host).
+
+Who can grant, in one list: the user with `/ymir-trust` or `--trust-save DIR` (saved); the user
+who starts a process with `--trust DIR` or `YMIR_TRUST_ROOTS` (that process); a local admin-level
+client with the create key (that session); the host for a worker (the parent's trust). A command
+that the agent runs can reach the host socket as the same user, so the create key and
+`--trust DIR` are not a barrier against the agent itself; today no setting puts the host socket in
+the sandbox's socket deny list. A store under a sticky folder such as `/tmp` is untrusted, and the
+folder checks do not pin a folder that the same user renames.
 
 **Repository hosts.** The tree's `<root>/.ymir/settings.json` can add hosts to the sandbox's network allowlist with
 `net_allow`. They apply only in a trusted tree, and only the hosts that the user accepted with the trust
