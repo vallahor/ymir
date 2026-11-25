@@ -342,10 +342,17 @@ pub fn search_excludes(
         if (rule.kind != .file_read) continue;
         const end = rule.glob_start + rule.glob_count;
         for (policy.globs[rule.glob_start..end]) |glob| {
-            const head = std.mem.trimEnd(u8, glob.text[0..glob.head], "/"); // A candidate glob cannot prevent rg from loading an ignore file.
+            const head = std.mem.trimEnd(u8, glob.text[0..glob.head], "/");
+            // A candidate glob cannot prevent rg from loading an ignore file.
             if (rule.decision != .allow) {
                 const leaf = std.fs.path.basename(glob.text);
-                for ([_][]const u8{ ".ignore", ".gitignore", ".rgignore", ".git/info/exclude" }) |control| {
+                const controls = [_][]const u8{
+                    ".ignore",
+                    ".gitignore",
+                    ".rgignore",
+                    ".git/info/exclude",
+                };
+                for (controls) |control| {
                     if (!rules_module.glob_match(leaf, std.fs.path.basename(control))) continue;
                     if (head.len == 0 or secrets_module.inside(head, root) or
                         secrets_module.inside(root, head)) return null;
