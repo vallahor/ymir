@@ -43,6 +43,8 @@ const policy_check = @import("../policy/check.zig");
 const proc_stacks = @import("../platform/proc_stacks.zig");
 const builtin = @import("builtin");
 const Procs = @import("../harness/procs.zig");
+const worker_wire = @import("../workers/wire.zig");
+const native_module = @import("../agent/agent.zig");
 const look_module = @import("../workers/look.zig");
 const link_module = @import("../workers/link.zig");
 const resume_note = @import("../workers/resume_note.zig");
@@ -77,6 +79,10 @@ db_notes: db_read.Notes = .{},
 /// The harness's shells: stacks{} also reads a process in a running job's group. Null: none.
 /// Points into the harness, which is allocated once and outlives every call.
 shells: ?*Procs = null,
+/// The wait of the worker's wait tool: the turn ends after its batch and the run sleeps.
+/// `arg` is owned (gpa). Null: none. Tool calls of a batch may run at once: `wait_mutex`.
+pending_wait: ?worker_wire.Wait = null,
+wait_mutex: std.Io.Mutex = .init,
 
 /// The longest a request waits for the host's reply row.
 pub const REPLY_TIMEOUT_MS: i64 = 30_000;
@@ -157,6 +163,7 @@ pub fn open(
                 .decisions_fn = decisions,
                 .ask_user_fn = native_ask_user,
                 .data_fn = native_data,
+                .turn_wait_fn = native_turn_wait,
             },
             .clock = clock,
             .caller = options.caller,
@@ -173,9 +180,85 @@ pub fn deinit(coordination: *Coordination) void {
     );
     coordination.bell.close(coordination.io);
     if (coordination.ymir_db) |*ymir_db| ymir_db.close();
+    if (coordination.pending_wait) |pending| coordination.gpa.free(pending.arg);
     coordination.planner_db.close();
     coordination.db.close();
     coordination.* = undefined;
+}
+
+/// wait{}'s end of the turn: refused while a background job runs (the sleeping run has no
+/// process, so the turn's end stops the job), else the wait is kept for the turn's end line.
+fn native_turn_wait(
+    context: *anyopaque,
+    arena: Allocator,
+    wait_call: Coordinator.TurnWait,
+) Allocator.Error!catalog_module.Result {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    if (coordination.shells) |shells| {
+        var numbers: [Procs.SLOTS_MAX]u32 = undefined;
+        const running = shells.running_job_numbers(&numbers);
+        if (running.len > 0) {
+            return .{ .text = try wait_jobs_refusal(arena, running), .failed = true };
+        }
+    }
+    const until_ms: i64 = if (wait_call.seconds > 0)
+        coordination.clock.wall_ms() +| std.math.lossyCast(i64, wait_call.seconds * 1000)
+    else
+        0;
+    const arg = try coordination.gpa.dupe(u8, wait_call.arg);
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    if (coordination.pending_wait) |pending| coordination.gpa.free(pending.arg);
+    coordination.pending_wait = .{ .kind = wait_call.kind, .arg = arg, .until_ms = until_ms };
+    return .{ .text = "Waiting: your turn ends here; you go on when it comes." };
+}
+
+/// The reference's refusal of a wait while background jobs run (`b1, b2`).
+fn wait_jobs_refusal(arena: Allocator, numbers: []const u32) Allocator.Error![]const u8 {
+    std.debug.assert(numbers.len > 0);
+    var jobs: std.Io.Writer.Allocating = .init(arena);
+    for (numbers, 0..) |number, index| {
+        if (index > 0) jobs.writer.writeAll(", ") catch return error.OutOfMemory;
+        jobs.writer.print("b{d}", .{number}) catch return error.OutOfMemory;
+    }
+    return arena.print("wait refused: your background job {s} still runs, and ending your " ++
+        "turn stops it. Wait for it inside your turn: tools.bash{{job=\"b{d}\", wait=120}} or " ++
+        "wait_for{{path=..., match=..., seconds=...}} in a script, again until it ends; or kill " ++
+        "it (tools.bash{{job=\"b{d}\", kill=true}}) first.", .{
+        jobs.written(),
+        numbers[0],
+        numbers[0],
+    });
+}
+
+/// The agent's hook of the wait tool: after a batch, whether a wait ends the turn.
+pub fn turn_wait_hook(coordination: *Coordination) native_module.TurnWait {
+    return .{ .context = coordination, .ending_fn = wait_ending, .settle_fn = wait_settle };
+}
+
+fn wait_ending(context: *anyopaque) bool {
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    return coordination.pending_wait != null;
+}
+
+/// sleeps false: a message came meanwhile, so the run goes on and the wait is taken back.
+fn wait_settle(context: *anyopaque, sleeps: bool) void {
+    if (sleeps) return;
+    const coordination: *Coordination = @ptrCast(@alignCast(context));
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    const pending = coordination.pending_wait orelse return;
+    coordination.gpa.free(pending.arg);
+    coordination.pending_wait = null;
+}
+
+/// The wait the turn ended in, for its end line; null: none. Its text lives until deinit.
+pub fn turn_wait(coordination: *Coordination) ?worker_wire.Wait {
+    coordination.wait_mutex.lockUncancelable(coordination.io);
+    defer coordination.wait_mutex.unlock(coordination.io);
+    return coordination.pending_wait;
 }
 
 /// The coordination tools on top of `inner`: the catalog that codemode gets. Call it once.
@@ -4126,6 +4209,88 @@ test "runner coordination: tools.worker_look and proc_stack give the reference t
         options,
     );
     try testing.expectEqualStrings("{\"result\":{\"status\":\"pass\"}}", filed.text);
+}
+
+test "runner coordination: wait{} keeps the wait for the turn's end; a running job refuses it" {
+    if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var clock: clock_module.FakeClock = .{ .wall = 1_000 };
+    var coordination: Coordination = undefined;
+    try coordination.open(gpa, io, clock.clock(), .{
+        .project_db = ":memory:",
+        .planner_db = ":memory:",
+        .caller = .{ .id = "yw_wait", .session = "s_1", .cwd = "/p", .role = .worker },
+    });
+    defer coordination.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    var system: clock_module.SystemClock = .init(io);
+    var procs: Procs = undefined;
+    try procs.start(.{
+        .gpa = gpa,
+        .io = io,
+        .clock = system.clock(),
+        .guard = .{ .kind = .passthrough, .available = false },
+        .profiles = &.{null},
+        .root = root,
+        .env = &.{"PATH=/usr/bin:/bin"},
+        .spill_dir = try std.fs.path.join(arena, &.{ root, "spill" }),
+        .bash = "/bin/bash",
+        .warm = false,
+    });
+    defer procs.deinit();
+    coordination.shells = &procs;
+    const hook = coordination.turn_wait_hook();
+    const timer = "{\"for\":\"timer\",\"seconds\":1.5}";
+
+    // A running background job would stop with the turn: the wait is refused and not kept.
+    const id = try procs.submit(.{ .command = "sleep 600", .job = true });
+    const job = procs.job_number(id);
+    const busy = try coordination.coordinator.call(arena, .wait, timer);
+    try testing.expect(busy.failed);
+    try testing.expectEqualStrings(try arena.print("wait refused: your background job b{d} " ++
+        "still runs, and ending your turn stops it. Wait for it inside your turn: " ++
+        "tools.bash{{job=\"b{d}\", wait=120}} or wait_for{{path=..., match=..., seconds=...}} " ++
+        "in a script, again until it ends; or kill it (tools.bash{{job=\"b{d}\", kill=true}}) " ++
+        "first.", .{ job, job, job }), busy.text);
+    try testing.expect(!hook.ending_fn(hook.context));
+    try testing.expect(coordination.turn_wait() == null);
+
+    // After the job's end the wait is kept, with its time limit as wall time.
+    procs.cancel(id, .kill);
+    var no_stop: std.atomic.Value(bool) = .init(false);
+    try testing.expect(procs.wait(id, &no_stop, 20 * std.time.ns_per_s, false));
+    _ = try procs.take(id, arena);
+    const waited = try coordination.coordinator.call(arena, .wait, timer);
+    try testing.expect(!waited.failed);
+    try testing.expectEqualStrings(
+        "Waiting: your turn ends here; you go on when it comes.",
+        waited.text,
+    );
+    try testing.expect(hook.ending_fn(hook.context));
+    const kept = coordination.turn_wait() orelse return error.TestNoWait;
+    try testing.expectEqual(run_module.WaitKind.timer, kept.kind);
+    try testing.expectEqualStrings("", kept.arg);
+    try testing.expectEqual(@as(i64, 2_500), kept.until_ms);
+
+    // A user message came meanwhile: the wait is taken back and the turn goes on.
+    hook.settle_fn(hook.context, false);
+    try testing.expect(!hook.ending_fn(hook.context));
+    try testing.expect(coordination.turn_wait() == null);
+
+    // A later wait replaces an earlier one of the same batch; the sleep keeps it.
+    _ = try coordination.coordinator.call(arena, .wait, "{\"for\":\"message\",\"arg\":\"yw_b\"}");
+    _ = try coordination.coordinator.call(arena, .wait, "{\"for\":\"worker\",\"arg\":\"yw_c\"}");
+    hook.settle_fn(hook.context, true);
+    const last = coordination.turn_wait() orelse return error.TestNoWait;
+    try testing.expectEqual(run_module.WaitKind.worker, last.kind);
+    try testing.expectEqualStrings("yw_c", last.arg);
+    try testing.expectEqual(@as(i64, 0), last.until_ms);
 }
 
 test "runner coordination: stacks reads a process in a running job's group, not after the job" {

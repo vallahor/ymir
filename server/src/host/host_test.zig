@@ -2481,6 +2481,201 @@ fn worker_start_and_mail(exit: ?WorkerExitFixture) !void {
     );
 }
 
+/// Starts a host for `root` with `worker_exe` and waits until it listens; `ready` and `code`
+/// outlive the thread.
+fn start_worker_host(
+    root: []const u8,
+    resolved: *const project.Resolved,
+    listen_dir: []const u8,
+    records_dir: []const u8,
+    worker_exe: []const u8,
+    clock: *@import("../clock.zig").FakeClock,
+    stub: *StubStarter,
+    ready: *Ready,
+    code: *u8,
+) !std.Thread {
+    try host.records.write_worker_roots(testing.io, records_dir, &.{root});
+    const thread = try std.Thread.spawn(.{}, run_host, .{ host.Config{
+        .listen_dir = listen_dir,
+        .projects = &.{.{ .id = &resolved.id, .root = root }},
+        .starter = stub.starter(),
+        .clock = clock.clock(),
+        .worker_exe = worker_exe,
+        .records_dir = records_dir,
+        .build = "test",
+        .ready = Ready.on_ready,
+        .ready_context = ready,
+        .pool_threads = 1,
+    }, code });
+    for (0..500) |_| {
+        if (ready.done.load(.acquire)) break;
+        sleep_ms(10);
+    }
+    return thread;
+}
+
+/// The number of lines in `path`; 0: no file yet.
+fn line_count(path: []const u8) !usize {
+    var buffer: [256]u8 = undefined;
+    const data = std.Io.Dir.cwd().readFile(testing.io, path, &buffer) catch |err| switch (err) {
+        error.FileNotFound => return 0,
+        else => |other| return other,
+    };
+    return std.mem.count(u8, data, "\n");
+}
+
+test "host workers: a wait end sleeps without a process; mail wakes it after a restart" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const store = @import("../store/store.zig");
+    const db_module = @import("../workers/db.zig");
+    const requests = @import("../workers/requests.zig");
+    const Bell = @import("../workers/bell.zig");
+    const run_module = @import("../workers/run.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base = try @import("safe_root").create_host_root(arena, io);
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch |err| {
+        std.log.warn("cannot remove worker test folder: {t}", .{err});
+    };
+    const root = try paths.real_path(arena, io, base);
+    const listen_dir = try paths.join(arena, .native, &.{ root, "l" });
+    const records_dir = try paths.join(arena, .native, &.{ listen_dir, "procs" });
+    try std.Io.Dir.cwd().createDirPath(io, records_dir);
+    const resolved = try project.resolve(arena, io, root, true);
+    // Each start of the worker adds a line; the first turn ends in a wait for a message.
+    const starts = try paths.join(arena, .native, &.{ root, "starts" });
+    const worker_exe = try paths.join(arena, .native, &.{ root, "fake_worker" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = worker_exe, .data = try arena.print(
+        "#!/bin/sh\necho start >> '{s}'\n" ++
+            "if [ \"$(wc -l < '{s}')\" -eq 1 ]; then\n" ++
+            "printf '%s\\n' '{{\"type\":\"end\",\"status\":\"wait\",\"text\":\"\"," ++
+            "\"wait\":{{\"kind\":\"message\",\"arg\":\"\",\"until_ms\":0}}}}'\n" ++
+            "else\nprintf '%s\\n' '{{\"type\":\"end\",\"status\":\"completed\"," ++
+            "\"text\":\"woke\"}}'\nfi\n",
+        .{ starts, starts },
+    ) });
+    const exe_z = try arena.dupeSentinel(u8, worker_exe, 0);
+    try testing.expectEqual(@as(c_int, 0), c.chmod(exe_z, 0o755));
+    const db_path = try paths.project_file(arena, .native, root, .project_db);
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(db_path).?);
+    var refusal: store.Refusal = undefined;
+    const db_z = try arena.dupeSentinel(u8, db_path, 0);
+    var db = try store.open(.project, db_z, .read_write, &refusal);
+    defer db.close();
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1_000 };
+
+    var stub: StubStarter = .{};
+    var ready: Ready = .{};
+    var code: u8 = 99;
+    var thread: ?std.Thread = try start_worker_host(
+        root,
+        &resolved,
+        listen_dir,
+        records_dir,
+        worker_exe,
+        &clock,
+        &stub,
+        &ready,
+        &code,
+    );
+    defer if (thread) |running| {
+        host.request_stop();
+        running.join();
+    };
+    try testing.expect(ready.done.load(.acquire));
+    var ports_buffer: [4]u16 = undefined;
+    var ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
+    try testing.expectEqual(@as(usize, 1), ports.len);
+    var run: run_module.Run = .{ .restart = .temporary, .worktree = false };
+    defer run.deinit(gpa);
+    try run.set(gpa, "id", "yw_wait1");
+    try run.set(gpa, "parent", "sup:s_1");
+    try run.set(gpa, "name", "sleeper");
+    try run.set(gpa, "task", "wait");
+    _ = try requests.send(db, gpa, "sup:s_1", .{ .kind = .start, .run = run }, 1_000);
+    var bell = try Bell.open(io);
+    defer bell.close(io);
+    bell.ring(io, ports[0]);
+
+    // The wait end line: the run sleeps for a message, and its process is gone.
+    const Sleep = struct {
+        fn state(db_handle: db_module.Db) !?run_module.Run {
+            const rows = try db_module.run_load(db_handle, gpa, false);
+            defer gpa.free(rows);
+            var found: ?run_module.Run = null;
+            for (rows) |*row| {
+                if (found == null and std.mem.eql(u8, row.id, "yw_wait1")) {
+                    found = row.*;
+                } else row.deinit(gpa);
+            }
+            return found;
+        }
+    };
+    var slept = false;
+    for (0..6000) |_| {
+        var row = (try Sleep.state(db)) orelse {
+            sleep_ms(5);
+            continue;
+        };
+        defer row.deinit(gpa);
+        if (row.state == .sleeping) {
+            try testing.expectEqual(run_module.WaitKind.message, row.wait_kind);
+            slept = true;
+            break;
+        }
+        sleep_ms(5);
+    }
+    try testing.expect(slept);
+    try testing.expectEqual(@as(usize, 1), try line_count(starts));
+
+    // The host stops and starts again: the sleeping run keeps its wait.
+    host.request_stop();
+    thread.?.join();
+    thread = null;
+    try testing.expectEqual(@as(u8, 0), code);
+    ready = .{};
+    code = 99;
+    thread = try start_worker_host(
+        root,
+        &resolved,
+        listen_dir,
+        records_dir,
+        worker_exe,
+        &clock,
+        &stub,
+        &ready,
+        &code,
+    );
+    try testing.expect(ready.done.load(.acquire));
+    // Time for a recovery that would start it again.
+    sleep_ms(200);
+    {
+        var row = (try Sleep.state(db)) orelse return error.TestNoRun;
+        defer row.deinit(gpa);
+        try testing.expectEqual(run_module.State.sleeping, row.state);
+        try testing.expectEqual(run_module.WaitKind.message, row.wait_kind);
+    }
+    try testing.expectEqual(@as(usize, 1), try line_count(starts));
+
+    // A message wakes it: a new process runs the next turn, which completes the run.
+    _ = try db_module.mail_send(db, .{
+        .sender = "sup:s_1",
+        .recipient = "yw_wait1",
+        .text = "go on",
+    }, 2_000);
+    ports = try db_module.bell_ports(db, requests.SCHEDULER_BELL, &ports_buffer);
+    try testing.expectEqual(@as(usize, 1), ports.len);
+    bell.ring(io, ports[0]);
+    for (0..6000) |_| {
+        if (try line_count(starts) >= 2) break;
+        sleep_ms(5);
+    }
+    try testing.expect(try line_count(starts) >= 2);
+}
+
 /// Sends a request and reads lines until both its reply and a `worker.updated` event with
 /// `state` came, in any order. Returns the reply, copied to `reply_buffer`.
 fn request_and_update(

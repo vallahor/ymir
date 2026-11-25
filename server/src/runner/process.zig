@@ -1059,6 +1059,10 @@ pub fn run(
         .descriptor = undefined,
         .model = "",
         .model_control = if (model_control.db != null) model_control.source() else null,
+        .turn_wait = if (coordinated and worker_run != null)
+            coordination.turn_wait_hook()
+        else
+            null,
         .session = session_id,
         .stats_session_path = own_db,
         .skills = &skills,
@@ -1399,7 +1403,8 @@ pub fn run(
             if (notice.len > 0) try runner.agent.send_notice(.{ .text = notice, .literal = true });
         }
         const drift = if (note_sources.focus) |*focus| &focus.drift else null;
-        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, drift, out);
+        const waits = if (coordinated) &coordination else null;
+        return worker_turn(gpa, &runner, &loop, session_id, first_prompt, drift, waits, out);
     }
     var reader = try frame.LineReader.init(gpa, frame.MESSAGE_BYTES_MAX);
     defer reader.deinit(gpa);
@@ -1486,6 +1491,7 @@ fn worker_turn(
     session_id: []const u8,
     prompt_text: []const u8,
     drift: ?*NoteSources.DriftLines,
+    waits: ?*Coordination,
     out: *std.Io.Writer,
 ) !u8 {
     var line: std.Io.Writer.Allocating = .init(gpa);
@@ -1533,7 +1539,12 @@ fn worker_turn(
     const failed = runner.failed_calls - failed_before;
     if (failed > 0) try worker_wire.write_usage(out, .{ .calls = failed });
     const end: worker_wire.End = switch (runner.last_status) {
-        .completed => .{ .status = .completed, .text = runner.last_text.items },
+        // A wait tool ended the turn: the run sleeps until what it waits for comes.
+        .completed => if (if (waits) |coordination| coordination.turn_wait() else null) |wait| .{
+            .status = .wait,
+            .text = runner.last_text.items,
+            .wait = wait,
+        } else .{ .status = .completed, .text = runner.last_text.items },
         .interrupted => .{ .status = .interrupted, .text = runner.last_text.items },
         .failed => .{
             .status = .failed,
@@ -4224,9 +4235,10 @@ test "runner process: a worker turn writes one usage line per model call before 
     defer loop.deinit();
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
+    const gpa = std.testing.allocator;
     try std.testing.expectEqual(
         @as(u8, 0),
-        try worker_turn(std.testing.allocator, &runner, &loop, "yw_1", "go", null, &out.writer),
+        try worker_turn(gpa, &runner, &loop, "yw_1", "go", null, null, &out.writer),
     );
     const usage = "{\"type\":\"usage\",\"usage\":" ++
         "{\"input\":10,\"output\":2,\"cache_read\":0,\"cache_write\":0,\"cost\":0.5,\"calls\":1}" ++
@@ -4235,6 +4247,73 @@ test "runner process: a worker turn writes one usage line per model call before 
         "ls\",\"usage\":" ++
         "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
     try std.testing.expectEqualStrings(usage ++ usage ++ end, out.written());
+}
+
+test "runner process: a turn that the wait tool ended writes a wait end line" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    var clock: @import("../clock.zig").FakeClock = .{ .wall = 1767323100000 };
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(std.testing.io, "p/.ymir/local");
+    try tmp.dir.createDirPath(std.testing.io, "state");
+    const project_root = try std.fs.path.join(arena, &.{ root, "p" });
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ root, "state" }),
+        .settings_file = "",
+    };
+    var coordination: Coordination = undefined;
+    try std.testing.expect(try open_coordination(
+        &coordination,
+        gpa,
+        std.testing.io,
+        clock.clock(),
+        arena,
+        &layout,
+        project_root,
+        project_root,
+        "yw_1",
+        "",
+        .{ .id = "yw_1", .agent = .worker },
+    ));
+    defer coordination.deinit();
+    const waiting = try coordination.coordinator.call(
+        arena,
+        .wait,
+        "{\"for\":\"message\",\"arg\":\"yw_2\",\"seconds\":30}",
+    );
+    try std.testing.expect(!waiting.failed);
+    var fake: FakeAgent = .init(gpa);
+    defer fake.deinit();
+    var discard_buffer: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buffer);
+    var runner = try Runner.open(gpa, std.testing.io, &discard.writer, .{
+        .root = root,
+        .session = "yw_1",
+        .launch_folder = root,
+        .settings_files = .{},
+        .agent = fake.agent(),
+        .clock = clock.clock(),
+        .lock_wait_ms = 0,
+    });
+    defer runner.close();
+    var loop = try Loop.init(gpa, std.testing.io, clock.clock(), .{});
+    defer loop.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try std.testing.expectEqual(
+        @as(u8, 0),
+        try worker_turn(gpa, &runner, &loop, "yw_1", "go", null, &coordination, &out.writer),
+    );
+    const end = "{\"type\":\"end\",\"status\":\"wait\",\"text\":\"fake " ++
+        "reply: go\",\"wait\":{\"kind\":\"message\",\"arg\":\"yw_2\",\"until_ms\":1767323130000}," ++
+        "\"usage\":" ++
+        "{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0,\"calls\":0}}\n";
+    try std.testing.expectEqualStrings(end, out.written());
 }
 
 test "runner process: the receiver resumes a 503 storm after 10 s and 60 s, then tells the parent" {
@@ -4488,7 +4567,8 @@ fn test_worker_provider_turn(
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const start = clock.wall;
-    try testing.expectEqual(0, try worker_turn(gpa, &runner, &loop, id, "go", null, &out.writer));
+    const status = try worker_turn(gpa, &runner, &loop, id, "go", null, null, &out.writer);
+    try testing.expectEqual(0, status);
     try testing.expectEqual(if (case.cause == .quota) start else start + 30_000, clock.wall);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -5383,6 +5463,7 @@ fn subscription_receipt(package: SubscriptionReceipt.Package) !void {
         &loop,
         "s_1",
         SubscriptionReceipt.PROMPT,
+        null,
         null,
         &wire_out.writer,
     ));
@@ -6380,6 +6461,7 @@ test "runner process: consult first input carries handoff and only full restores
             &loop,
             consultant.id,
             input,
+            null,
             null,
             &out.writer,
         );
@@ -8672,7 +8754,10 @@ test "runner process: a worker records a plan decision, reads prior answers and 
         .{today},
     );
     try testing.expectEqualStrings(
-        try std.mem.concat(arena, u8, &.{ expected, trace_tail(1, "  2,plan,ok,-") }),
+        try std.mem.concat(arena, u8, &.{
+            expected,
+            trace_tail(3, "  2,plan,ok,-\n  7,decisions,ok,-\n  8,decisions,failed,-"),
+        }),
         output.text,
     );
 

@@ -309,6 +309,16 @@ pub const ModelControl = struct {
     read: *const fn (*anyopaque, *Native) error{OutOfMemory}!void,
 };
 
+/// A worker's wait tool: its turn ends after the batch, and the run sleeps without a process.
+pub const TurnWait = struct {
+    context: *anyopaque,
+    /// Whether a wait call of the batch ends the turn.
+    ending_fn: *const fn (*anyopaque) bool,
+    /// sleeps false: a user message came meanwhile, so the wait is taken back and the turn
+    /// goes on.
+    settle_fn: *const fn (*anyopaque, sleeps: bool) void,
+};
+
 /// The parts of the system text that each request reads again: the instruction files as they
 /// are on disk now and today's date. A changed file adopts a fresh prefix at the next request.
 pub const PartsSource = struct {
@@ -320,6 +330,8 @@ const provider_hook = @import("../plugin/provider_hook.zig");
 
 pub const Config = struct {
     model_control: ?ModelControl = null,
+    /// Null: no wait tool ends a turn (not a worker).
+    turn_wait: ?TurnWait = null,
     skills: ?*@import("../runner/skill_session.zig") = null,
     descriptor: *const Descriptor,
     credential: adapter.Credential = .{},
@@ -1537,11 +1549,25 @@ fn turn(native: *Native) TurnError!TurnResult {
                 const edited = try native.run_batch();
                 native.run_stats.call.tool_ns += native.clock.monotonic_ns() -| batch_ns;
                 try native.prewalk_after(edited);
+                if (native.wait_ends()) return .completed;
             },
         }
     }
     try native.push_text(.failure, "the turn reached its step limit");
     return .ended;
+}
+
+/// A wait call of the batch ends the turn unless a user message came meanwhile; then the
+/// wait is taken back and the turn goes on (the reference's wait_end).
+fn wait_ends(native: *Native) bool {
+    const hook = native.config.turn_wait orelse return false;
+    if (!hook.ending_fn(hook.context)) return false;
+    native.lock();
+    const sleeps = native.steers.items.len == 0;
+    if (sleeps) native.accepting_steers = false;
+    native.unlock();
+    hook.settle_fn(hook.context, sleeps);
+    return sleeps;
 }
 
 fn take_supervisor_steers(native: *Native) TurnError!bool {

@@ -26,9 +26,28 @@ const DirectControl = struct {
     stop_caller: ?*std.atomic.Value(bool) = null,
     /// The running consultant's process dies (exit code 9) at the caller's wait.
     die: bool = false,
+    /// The waits the wait tool handed to the runner, and the last one.
+    turn_waits: u32 = 0,
+    turn_wait: ?Coordinator.TurnWait = null,
 
     fn control(direct: *DirectControl) Coordinator.Control {
-        return .{ .context = direct, .request_fn = request, .wait_fn = wait };
+        return .{
+            .context = direct,
+            .request_fn = request,
+            .wait_fn = wait,
+            .turn_wait_fn = take_turn_wait,
+        };
+    }
+
+    fn take_turn_wait(
+        context: *anyopaque,
+        _: std.mem.Allocator,
+        turn_wait: Coordinator.TurnWait,
+    ) std.mem.Allocator.Error!catalog_module.Result {
+        const direct: *DirectControl = @ptrCast(@alignCast(context));
+        direct.turn_waits += 1;
+        direct.turn_wait = turn_wait;
+        return .{ .text = "Waiting: your turn ends here; you go on when it comes." };
     }
 
     fn wait(context: *anyopaque, _: i64) void {
@@ -261,13 +280,14 @@ test "workers tools: the coordination tools are strict: a misspelt field is take
     var rig: Rig = undefined;
     try rig.init();
     defer rig.deinit();
-    // The reference marks consult, ask_user and the data tools not strict.
+    // The reference marks consult, ask_user, wait and the data tools not strict.
     for (Coordinator.TOOLS) |tool| {
         const name = std.meta.stringToEnum(Coordinator.Name, tool.name) orelse
             return error.UnknownTool;
         const harness = switch (name) {
             .consult,
             .ask_user,
+            .wait,
             .db_query,
             .search_index,
             .lesson_store,
@@ -1023,9 +1043,20 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     var reply = (try db_module.reply_take(rig.db, testing.allocator, 1)).?;
     defer reply.deinit(testing.allocator);
     try testing.expectEqualStrings("because", reply.text);
-    // tools.wait in a script routes ids to the wait_workers helper; the wait tool is direct.
-    const waited = try rig.coordinator.call(rig.arena.allocator(), .wait, "{\"ids\":[\"yw_a\"]}");
-    try testing.expect(std.mem.startsWith(u8, waited.text, "waiting: worker"));
+    // The wait tool hands the worker's wait to the runner, which ends the turn with it.
+    const waited = try rig.coordinator.call(
+        rig.arena.allocator(),
+        .wait,
+        "{\"for\":\"worker\",\"arg\":\"yw_a\",\"seconds\":2.5}",
+    );
+    try testing.expectEqualStrings(
+        "Waiting: your turn ends here; you go on when it comes.",
+        waited.text,
+    );
+    const handed = rig.direct.turn_wait orelse return error.TestNoWait;
+    try testing.expectEqual(run_module.WaitKind.worker, handed.kind);
+    try testing.expectEqualStrings("yw_a", handed.arg);
+    try testing.expectEqual(@as(f64, 2.5), handed.seconds);
     const request = try requests.send(rig.db, testing.allocator, "yw_x", .{ .kind = .cancel }, 1);
     _ = try db_module.mail_send(rig.db, .{
         .sender = requests.HOST,
@@ -1047,6 +1078,72 @@ test "workers tools: msg call and reply; wait ends the turn with its kind; query
     try testing.expect(std.mem.find(u8, internal.text, "0 rows") != null);
     const bad = try rig.go("return tools.query({from=\"unknown\"}, {expect=\"fail\"})");
     try testing.expect(std.mem.find(u8, bad.text, "query: unknown entity unknown") != null);
+}
+
+test "workers tools: wait gives the reference refusals and hands each kind to the runner" {
+    var rig: Rig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const arena = rig.arena.allocator();
+    // A session is not a worker: its workers' messages come to it.
+    const session = try rig.coordinator.call(arena, .wait, "{\"for\":\"message\"}");
+    try testing.expect(session.failed);
+    try testing.expectEqualStrings("wait is a worker's: a supervisor gets its workers' messages " ++
+        "and ends as they come (keep working, or end your turn).", session.text);
+    rig.coordinator.caller.id = "yw_x";
+    const Case = struct { args: []const u8, text: []const u8 };
+    for ([_]Case{
+        .{ .args = "{", .text = "wait: the arguments are not JSON" },
+        // A field of another JSON type is not JSON either.
+        .{ .args = "{\"for\":5}", .text = "wait: the arguments are not JSON" },
+        .{ .args = "{\"for\":true}", .text = "wait: the arguments are not JSON" },
+        .{ .args = "{\"for\":\"worker\",\"arg\":5}", .text = "wait: the arguments are not JSON" },
+        .{
+            .args = "{\"for\":\"timer\",\"seconds\":\"x\"}",
+            .text = "wait: the arguments are not JSON",
+        },
+        .{
+            .args = "{\"for\":\"message\",\"seconds\":\"x\"}",
+            .text = "wait: the arguments are not JSON",
+        },
+        .{ .args = "{}", .text = "wait: cannot wait for \"\"" },
+        .{ .args = "{\"for\":\"a\\\"b\"}", .text = "wait: cannot wait for \"a\\\"b\"" },
+        .{ .args = "{\"for\":\"timer\",\"seconds\":-1}", .text = "wait timer: how many seconds?" },
+        // An unknown field is dropped, as the reference's typed read drops it.
+        .{ .args = "{\"ids\":[\"x\"]}", .text = "wait: cannot wait for \"\"" },
+        .{ .args = "{\"mail\":true,\"seconds\":0}", .text = "wait: cannot wait for \"\"" },
+        .{ .args = "{\"for\":\"nope\"}", .text = "wait: cannot wait for \"nope\"" },
+        .{ .args = "{\"for\":\"Timer\"}", .text = "wait: cannot wait for \"Timer\"" },
+        .{ .args = "{\"for\":\"timer\"}", .text = "wait timer: how many seconds?" },
+        .{ .args = "{\"for\":\"timer\",\"seconds\":0}", .text = "wait timer: how many seconds?" },
+        .{ .args = "{\"for\":\"worker\"}", .text = "wait worker: which (arg)?" },
+        .{ .args = "{\"for\":\"reply\",\"arg\":\"\"}", .text = "wait reply: which (arg)?" },
+    }) |case| {
+        errdefer std.debug.print("args: {s}\n", .{case.args});
+        const refused = try rig.coordinator.call(arena, .wait, case.args);
+        try testing.expect(refused.failed);
+        try testing.expectEqualStrings(case.text, refused.text);
+    }
+    try testing.expectEqual(@as(u32, 0), rig.direct.turn_waits);
+    // Each kind goes to the runner with its argument and time limit; seconds are optional.
+    const Handed = struct { args: []const u8, kind: run_module.WaitKind, arg: []const u8 };
+    for ([_]Handed{
+        .{ .args = "{\"for\":\"message\"}", .kind = .message, .arg = "" },
+        .{ .args = "{\"for\":\"message\",\"arg\":\"yw_b\"}", .kind = .message, .arg = "yw_b" },
+        .{ .args = "{\"for\":\"reply\",\"arg\":\"#3\"}", .kind = .reply, .arg = "#3" },
+        .{ .args = "{\"for\":\"worker\",\"arg\":\"builder\"}", .kind = .worker, .arg = "builder" },
+        .{ .args = "{\"for\":\"children\"}", .kind = .children, .arg = "" },
+        .{ .args = "{\"for\":\"timer\",\"seconds\":0.5}", .kind = .timer, .arg = "" },
+    }, 1..) |case, count| {
+        errdefer std.debug.print("args: {s}\n", .{case.args});
+        const waited = try rig.coordinator.call(arena, .wait, case.args);
+        try testing.expect(!waited.failed);
+        try testing.expectEqual(count, rig.direct.turn_waits);
+        const handed = rig.direct.turn_wait orelse return error.TestNoWait;
+        try testing.expectEqual(case.kind, handed.kind);
+        try testing.expectEqualStrings(case.arg, handed.arg);
+    }
+    try testing.expectEqual(@as(f64, 0.5), rig.direct.turn_wait.?.seconds);
 }
 
 test "workers tools: approval: msg refuses the wake prefix and a reply to a wake mail" {
@@ -1451,7 +1548,7 @@ test "coordination tools: each description and schema equals the reference text"
         try testing.expectEqualStrings(schema, tool.schema_json);
         seen += 1;
     }
-    try testing.expectEqual(6, seen);
+    try testing.expectEqual(7, seen);
 }
 
 test "coordination tools: a script sees the reference names and flags; helpers keep the rest" {

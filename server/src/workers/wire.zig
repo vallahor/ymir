@@ -2,12 +2,14 @@
 //! it writes a usage line, which the host reads while the turn runs:
 //! `{"type":"usage","usage":USAGE}`. When its turn ends it writes the end line, which the host
 //! reads after the process exits:
-//! `{"type":"end","status":"completed"|"interrupted"|"failed","text":TEXT,"usage":USAGE}`.
+//! `{"type":"end","status":"completed"|"interrupted"|"failed"|"wait","text":TEXT,"usage":USAGE}`;
+//! a `wait` end also has `"wait":{"kind":KIND,"arg":ARG,"until_ms":N}`: the run sleeps.
 //! USAGE: `{input,output,cache_read,cache_write,cost,calls}`; in the end line, the model calls
 //! that no usage line carried. A focus signal of its agent goes out at once as
 //! `{"type":"ymir_drift","signal":SIGNAL,"level":N,"text":TEXT}`; an empty signal: back on task.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const codec = @import("../wire/codec.zig");
 const run_module = @import("run.zig");
 const ProviderEnd = @import("../providers/transport.zig").Ended;
@@ -85,7 +87,23 @@ const USAGE_HEAD = "{\"type\":\"" ++ TYPE_USAGE ++ "\"";
 /// The longest usage line the host parses; a longer one is not a usage line.
 const USAGE_LINE_BYTES_MAX = 512;
 
-pub const Status = enum { completed, interrupted, failed };
+pub const Status = enum { completed, interrupted, failed, wait };
+
+/// The wait of a turn that ended in the agent's wait tool. `until_ms`: the time limit as wall
+/// time; 0: none.
+pub const Wait = struct {
+    kind: run_module.WaitKind,
+    arg: []const u8 = "",
+    until_ms: i64 = 0,
+
+    /// The kinds a wait tool gives; the others (none, paused, limit) are the host's own.
+    fn valid(wait: Wait) bool {
+        return switch (wait.kind) {
+            .message, .reply, .worker, .children, .timer => true,
+            .none, .paused, .limit => false,
+        };
+    }
+};
 
 pub const End = struct {
     status: Status,
@@ -93,6 +111,8 @@ pub const End = struct {
     text: []const u8 = "",
     usage: run_module.Usage = .{},
     provider_end: ?ProviderEnd = null,
+    /// Set exactly when `status` is `wait`.
+    wait: ?Wait = null,
 
     pub fn cause(end: End) run_module.EndCause {
         const typed = end.provider_end orelse return run_module.cause_of_text(end.text, .provider);
@@ -105,10 +125,17 @@ pub const End = struct {
 };
 
 pub fn write_end(out: *std.Io.Writer, end: End) std.Io.Writer.Error!void {
+    assert((end.status == .wait) == (end.wait != null));
     try out.writeAll("{\"type\":\"" ++ TYPE_END ++ "\",\"status\":\"");
     try out.writeAll(@tagName(end.status));
     try out.writeAll("\",\"text\":");
     try codec.write_string(out, end.text);
+    if (end.wait) |wait| {
+        assert(wait.valid());
+        try out.print(",\"wait\":{{\"kind\":\"{t}\",\"arg\":", .{wait.kind});
+        try codec.write_string(out, wait.arg);
+        try out.print(",\"until_ms\":{d}}}", .{wait.until_ms});
+    }
     if (end.provider_end) |provider_end| {
         try out.writeAll(",\"provider_end\":");
         try std.json.Stringify.value(provider_end, .{}, out);
@@ -208,6 +235,7 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
         text: []const u8 = "",
         usage: run_module.Usage = .{},
         provider_end: ?ProviderEnd = null,
+        wait: ?Wait = null,
     };
     var found: ?End = null;
     var lines = std.mem.splitScalar(u8, output, '\n');
@@ -219,11 +247,18 @@ pub fn find_end(arena: std.mem.Allocator, output: []const u8) ?End {
             line,
             .{ .ignore_unknown_fields = true },
         ) catch continue;
+        const status = parsed.status orelse continue;
+        // A wait end names a wait the host serves; any other end has none.
+        if (status == .wait) {
+            const wait = parsed.wait orelse continue;
+            if (!wait.valid()) continue;
+        } else if (parsed.wait != null) continue;
         found = .{
-            .status = parsed.status orelse continue,
+            .status = status,
             .text = parsed.text,
             .usage = parsed.usage,
             .provider_end = parsed.provider_end,
+            .wait = parsed.wait,
         };
     }
     return found;
@@ -273,6 +308,38 @@ test "workers wire: the end line goes out and comes back; other lines are skippe
         arena.allocator(),
         "{\"type\":\"end\",\"status\":\"odd\"}\n",
     ) == null);
+}
+
+test "workers wire: a wait end carries its kind, argument and time limit" {
+    var buffer: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buffer.deinit();
+    try write_end(&buffer.writer, .{
+        .status = .wait,
+        .text = "",
+        .wait = .{ .kind = .worker, .arg = "yw_\"c\"", .until_ms = 1_700_000_060_000 },
+    });
+    try testing.expectEqualStrings("{\"type\":\"end\",\"status\":\"wait\",\"text\":\"\"," ++
+        "\"wait\":{\"kind\":\"worker\",\"arg\":\"yw_\\\"c\\\"\",\"until_ms\":1700000060000}," ++
+        "\"usage\":{\"input\":0,\"output\":0,\"cache_read\":0,\"cache_write\":0,\"cost\":0," ++
+        "\"calls\":0}}\n", buffer.written());
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const end = find_end(arena.allocator(), buffer.written()) orelse return error.MissingEnd;
+    try testing.expectEqual(Status.wait, end.status);
+    const wait = end.wait orelse return error.MissingWait;
+    try testing.expectEqual(run_module.WaitKind.worker, wait.kind);
+    try testing.expectEqualStrings("yw_\"c\"", wait.arg);
+    try testing.expectEqual(@as(i64, 1_700_000_060_000), wait.until_ms);
+    // A wait end without its wait, with a kind the host owns, or a wait on another end: no end.
+    for ([_][]const u8{
+        "{\"type\":\"end\",\"status\":\"wait\",\"text\":\"\"}",
+        "{\"type\":\"end\",\"status\":\"wait\",\"wait\":{\"kind\":\"paused\"}}",
+        "{\"type\":\"end\",\"status\":\"wait\",\"wait\":{\"kind\":\"nope\"}}",
+        "{\"type\":\"end\",\"status\":\"completed\",\"wait\":{\"kind\":\"timer\"}}",
+    }) |line| {
+        errdefer std.debug.print("line: {s}\n", .{line});
+        try testing.expect(find_end(arena.allocator(), line) == null);
+    }
 }
 
 test "workers wire: only the last complete tool snapshot stays for the exit" {

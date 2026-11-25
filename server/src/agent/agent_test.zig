@@ -791,6 +791,62 @@ test "agent core: the tool loop runs the call, sends its result and ends with th
     try testing.expectEqual(@as(usize, 2), h.server.bodies.items.len);
 }
 
+test "agent core: a worker's wait ends the turn after its batch; a user message takes it back" {
+    const Hook = struct {
+        native: *Native,
+        steer: bool,
+        steered: bool = false,
+        settled: ?bool = null,
+        fn ending(context: *anyopaque) bool {
+            const hook: *@This() = @ptrCast(@alignCast(context));
+            if (hook.steer and !hook.steered) {
+                hook.steered = hook.native.agent().steer(.{ .text = "a user message" }) catch false;
+            }
+            return hook.settled == null;
+        }
+        fn settle(context: *anyopaque, sleeps: bool) void {
+            const hook: *@This() = @ptrCast(@alignCast(context));
+            hook.settled = sleeps;
+        }
+    };
+    for ([_]bool{ false, true }) |steer| {
+        const replies = [_]fake.Reply{
+            .{ .script = .{ .tool = "ls" } },
+            .{ .script = .{ .text = "after" } },
+        };
+        var tools: TestTools = .{};
+        defer tools.runs.deinit(testing.allocator);
+        var h: Harness = undefined;
+        try h.start_recovery(&replies, &tools);
+        defer h.close();
+        var hook: Hook = .{ .native = &h.native, .steer = steer };
+        h.native.config.turn_wait = .{
+            .context = &hook,
+            .ending_fn = Hook.ending,
+            .settle_fn = Hook.settle,
+        };
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try h.native.agent().prompt(.{ .text = "wait for it" });
+        try pull(&h.native, &out, null);
+        const bodies = try h.finish_recovery();
+        try testing.expectEqualStrings("bash ", tools.runs.items);
+        try testing.expectEqual(steer, hook.steered);
+        try testing.expectEqual(@as(?bool, !steer), hook.settled);
+        try testing.expect(std.mem.endsWith(u8, out.written(), "done\n"));
+        if (steer) {
+            // The message goes out with the next request, and the turn goes on to its text.
+            try testing.expectEqual(@as(usize, 2), bodies.len);
+            try testing.expect(std.mem.find(u8, bodies[1], "a user message") != null);
+            try testing.expect(std.mem.find(u8, out.written(), "end after") != null);
+        } else {
+            // The run sleeps: no request after the batch.
+            try testing.expectEqual(@as(usize, 1), bodies.len);
+            try testing.expect(std.mem.find(u8, out.written(), "after") == null);
+        }
+    }
+}
+
 test "agent core: the turn's end and the next turn do not wait for the idle work past its stop" {
     const replies = [_]fake.Reply{
         .{ .script = .{ .text = "one" } },

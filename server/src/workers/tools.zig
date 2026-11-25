@@ -330,11 +330,10 @@ pub const TOOLS = [_]Tool{
     .{
         .name = "wait",
         .listed = false,
-        .description = "End the turn and wait for workers or mail.",
-        .schema_json = schema_of(Coordinator.WaitArgs),
+        .description = WAIT_DESCRIPTION,
+        .schema_json = WAIT_SCHEMA,
         .effect = .agents,
-        .fields = &.{ "ids", "mail", "seconds" },
-        .strict = true,
+        .fields = &.{ "for", "arg", "seconds" },
     },
     .{
         .name = "consult",
@@ -615,6 +614,14 @@ pub const Control = struct {
         args_json: []const u8,
     ) Allocator.Error!Result = null,
 
+    /// Ends a worker's turn in `wait` after its batch, or refuses why it cannot (a background
+    /// job would stop). Null: this runner has no turn to end, as a session's.
+    turn_wait_fn: ?*const fn (
+        context: *anyopaque,
+        arena: Allocator,
+        wait: TurnWait,
+    ) Allocator.Error!Result = null,
+
     /// Asks the user on the question card and waits for the answer or `stop`.
     ask_user_fn: ?*const fn (
         context: *anyopaque,
@@ -783,7 +790,7 @@ fn dispatch(
         .close => coordinator.close(arena, try parse(CloseArgs, arena, args_json)),
         .review => coordinator.review(arena, try parse(ReviewArgs, arena, args_json)),
         .msg => coordinator.dispatch_msg(arena, args_json),
-        .wait => coordinator.wait(arena, try parse(WaitArgs, arena, args_json)),
+        .wait => coordinator.wait(arena, args_json),
         .query => query_module.run(
             coordinator.query_place(),
             arena,
@@ -2784,27 +2791,103 @@ fn recipient_wait(db: db_module.Db, arena: Allocator, to: []const u8) CallError!
     };
 }
 
-const WaitArgs = struct { ids: []const []const u8 = &.{}, mail: bool = false, seconds: i64 = 0 };
+const WAIT_DESCRIPTION = "End turn until message (arg: sender; its end wakes you too), " ++
+    "reply (#id), worker (id/name), children or timer. seconds: a time limit; only when you " ++
+    "must act at that time.";
+const WAIT_SCHEMA = "{\"type\":\"object\",\"required\":[\"for\"],\"properties\":{\"for\":" ++
+    "{\"type\":\"string\",\"enum\":[\"message\",\"reply\",\"worker\",\"children\",\"timer\"]}," ++
+    "\"arg\":{\"type\":\"string\"},\"seconds\":{\"type\":\"number\"}}}";
+pub const WAIT_NOT_WORKER = "wait is a worker's: a supervisor gets its workers' messages and " ++
+    "ends as they come (keep working, or end your turn).";
 
-/// Ends the turn in a wait: the runner reads `details_json` and ends with it; the run
-/// sleeps without a process.
-fn wait(coordinator: *Coordinator, arena: Allocator, args: WaitArgs) CallError!Result {
-    const kind: run_module.WaitKind = if (args.mail)
-        .message
-    else if (args.ids.len == 1)
-        .worker
-    else if (args.seconds > 0 and args.ids.len == 0)
-        .timer
-    else
-        .children;
-    const arg = if (kind == .worker) args.ids[0] else "";
-    const until = if (args.seconds > 0) coordinator.clock.wall_ms() + args.seconds * 1000 else 0;
-    return .{
-        .text = try arena.print("waiting: {t}", .{kind}),
-        .details_json = try std.json.Stringify.valueAlloc(arena, .{
-            .wait = .{ .kind = kind, .arg = arg, .until_ms = until },
-        }, .{}),
+/// A worker's checked wait: what wakes it, and its time limit in seconds (0 or less: none).
+pub const TurnWait = struct {
+    kind: run_module.WaitKind,
+    arg: []const u8,
+    seconds: f64,
+};
+
+const WaitArgs = struct { wait_for: []const u8 = "", arg: []const u8 = "", seconds: f64 = 0 };
+
+/// The wait fields, read as the reference's typed read takes them: a field of another JSON
+/// type, or input that is not an object, is not JSON; an unknown field is dropped.
+fn wait_args(arena: Allocator, args_json: []const u8) error{ OutOfMemory, NotJson }!WaitArgs {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err|
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NotJson,
+        };
+    const object = switch (value) {
+        .object => |object| object,
+        else => return error.NotJson,
     };
+    return .{
+        .wait_for = try wait_text(object.get("for")),
+        .arg = try wait_text(object.get("arg")),
+        .seconds = switch (object.get("seconds") orelse .null) {
+            .null => 0,
+            .integer => |integer| @floatFromInt(integer),
+            .float => |float| float,
+            .number_string => |number| std.fmt.parseFloat(f64, number) catch
+                return error.NotJson,
+            .bool, .string, .array, .object => return error.NotJson,
+        },
+    };
+}
+
+fn wait_text(field: ?std.json.Value) error{NotJson}![]const u8 {
+    return switch (field orelse .null) {
+        .null => "",
+        .string => |text| text,
+        .bool, .integer, .float, .number_string, .array, .object => error.NotJson,
+    };
+}
+
+/// The `for` values of wait, each a kind of run_module.WaitKind.
+const WaitFor = enum { message, reply, worker, children, timer };
+
+/// wait{for, arg?, seconds?}: a worker's turn ends after this batch and its run sleeps
+/// without a process until what it names comes. The texts are the reference's (wait_tool).
+fn wait(coordinator: *Coordinator, arena: Allocator, args_json: []const u8) CallError!Result {
+    if (std.mem.startsWith(u8, coordinator.caller.id, SESSION_PREFIX)) {
+        return .{ .text = WAIT_NOT_WORKER, .failed = true };
+    }
+    const args = wait_args(arena, args_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotJson => return .{ .text = "wait: the arguments are not JSON", .failed = true },
+    };
+    const wait_for = std.meta.stringToEnum(WaitFor, args.wait_for) orelse {
+        var quoted: std.Io.Writer.Allocating = .init(arena);
+        link.quote_write(&quoted.writer, args.wait_for) catch return error.OutOfMemory;
+        return .{
+            .text = try arena.print("wait: cannot wait for {s}", .{quoted.written()}),
+            .failed = true,
+        };
+    };
+    const kind: run_module.WaitKind = switch (wait_for) {
+        .message => .message,
+        .reply => .reply,
+        .worker => .worker,
+        .children => .children,
+        .timer => .timer,
+    };
+    switch (wait_for) {
+        .timer => if (args.seconds <= 0) {
+            return .{ .text = "wait timer: how many seconds?", .failed = true };
+        },
+        .reply, .worker => if (args.arg.len == 0) return .{
+            .text = try arena.print("wait {t}: which (arg)?", .{wait_for}),
+            .failed = true,
+        },
+        .message, .children => {},
+    }
+    const turn_wait = coordinator.control.turn_wait_fn orelse
+        return .{ .text = WAIT_NOT_WORKER, .failed = true };
+    return turn_wait(coordinator.control.context, arena, .{
+        .kind = kind,
+        .arg = args.arg,
+        .seconds = args.seconds,
+    });
 }
 
 const ApprovalArgs = struct { id: i64, answer: []const u8, note: []const u8 = "" };

@@ -1090,6 +1090,12 @@ fn finish(h: *Host, proc: *Proc) void {
             .cause = line.cause(),
             .@"error" = clip(line.text),
         } }, .usage = line.usage } },
+        // The agent's wait ended the turn: the run sleeps without a process.
+        .wait => .{ .turn_ended = .{ .run = index, .end = .{ .wait = .{
+            .kind = line.wait.?.kind,
+            .arg = line.wait.?.arg,
+            .until_ms = line.wait.?.until_ms,
+        } }, .usage = line.usage } },
     } else if (wire.find_failed(arena, output)) |text|
         .{ .turn_ended = .{
             .run = index,

@@ -289,7 +289,7 @@ fn run_worker(
         .home = files.home,
     });
     defer runner.close();
-    const code = try Process.turn(gpa, &runner, &loop, row.id, row.task, null, files.output);
+    const code = try Process.turn(gpa, &runner, &loop, row.id, row.task, null, null, files.output);
     try testing.expectEqual(0, code);
     try testing.expectEqual(1, gate.reads);
     try testing.expectEqual(if (env.get("YMIR_PREWALK") == null) @as(u32, 1) else 2, gate.edits);
