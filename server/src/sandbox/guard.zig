@@ -163,15 +163,18 @@ pub const Guard = struct {
         const signal = guard.ps_signal orelse return .installed;
         const flags: c_int = std.c.MSG.PEEK | @as(c_int, if (wait) 0 else std.c.MSG.DONTWAIT);
         var byte: [1]u8 = undefined;
-        while (true) {
-            const n = std.c.recv(signal, &byte, 1, flags);
-            if (n >= 0) return if (n == 1) .installed else .failed;
-            switch (std.c.errno(n)) {
-                .INTR => continue,
-                .AGAIN => return .pending,
-                else => return .failed,
-            }
-        }
+        const n = std.c.recv(signal, &byte, 1, flags);
+        if (n >= 0) return if (n == 1) .installed else .failed;
+        return peek_error(std.c.errno(n), wait);
+    }
+
+    fn peek_error(err: std.c.E, wait: bool) Publication {
+        return switch (err) {
+            // The service checks again on its next pass. A blocking start uses the fallback.
+            .INTR => if (wait) .failed else .pending,
+            .AGAIN => .pending,
+            else => .failed,
+        };
     }
 
     pub fn ps_ready(guard: *const Guard) bool {
@@ -370,12 +373,13 @@ pub const PsCopy = struct {
     }
 
     fn make(copy: PsCopy, writer: i32) void {
+        publish(writer, copy.install().len != 0);
+    }
+
+    fn publish(writer: i32, installed: bool) void {
         defer fd.close(writer);
-        if (copy.install().len == 0) return;
-        while (true) {
-            const n = std.c.write(writer, "1", 1);
-            if (n >= 0 or std.c.errno(n) != .INTR) return;
-        }
+        // The only reader stays open until join. Any failed write publishes EOF, not success.
+        if (installed) _ = std.c.write(writer, "1", 1);
     }
 
     pub fn deinit(copy: *PsCopy) void {
@@ -877,6 +881,37 @@ fn secret_named(text: []const u8, hide: []const Profile.Hide) ?[]const u8 {
 }
 
 const testing = std.testing;
+
+test "sandbox guard: an interrupted peek is pending; a failed publish gives both readers EOF" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    try testing.expectEqual(Guard.Publication.pending, Guard.peek_error(.INTR, false));
+    try testing.expectEqual(Guard.Publication.failed, Guard.peek_error(.INTR, true));
+    var pair: [2]i32 = undefined;
+    try testing.expectEqual(0, std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer fd.close(pair[0]);
+    const a: Guard = .{
+        .kind = .seatbelt,
+        .available = true,
+        .ps_signal = pair[0],
+        .ps_dir = "ps",
+    };
+    const b = a;
+    // Refuse writes on this socket only. The writer still closes its end on failure.
+    const on: c_int = 1;
+    const SO_NOSIGPIPE = 0x1022;
+    try testing.expectEqual(0, std.c.setsockopt(
+        pair[1],
+        std.c.SOL.SOCKET,
+        SO_NOSIGPIPE,
+        std.mem.asBytes(&on),
+        @sizeOf(c_int),
+    ));
+    try testing.expectEqual(0, std.c.shutdown(pair[1], std.c.SHUT.WR));
+    PsCopy.publish(pair[1], true);
+    try testing.expect(a.ps_ready());
+    try testing.expectEqualStrings("", a.ps_folder());
+    try testing.expectEqualStrings("", b.ps_folder());
+}
 
 test "sandbox guard: the switch is off only for \"off\"; the header names the mode and the switch" {
     try testing.expect(!sandbox_on("\"off\""));
