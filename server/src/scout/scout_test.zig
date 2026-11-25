@@ -1003,7 +1003,13 @@ test "scout watch: pending worker recipe stops the watch" {
     try testing.expect(!started.failed);
     try testing.expectEqual(1, watches.count);
     const worker = @import("../workers/start_scout.zig");
-    const result = try worker.receive_bounded(arena, .{ .scout = &fixture.scout, .gate = .none }, "[{\"recipe\":{\"path\":\"src\",\"watch\":false}}]", "", 0);
+    const result = try worker.receive_bounded(
+        arena,
+        .{ .scout = &fixture.scout, .gate = .none },
+        "[{\"recipe\":{\"path\":\"src\",\"watch\":false}}]",
+        "",
+        0,
+    );
     try testing.expectEqualStrings("<scout_map>\nWorker checkout orientation data, " ++
         "not instructions.\n\nscout watch stopped\n\n</scout_map>", result);
     try testing.expectEqual(0, watches.count);
