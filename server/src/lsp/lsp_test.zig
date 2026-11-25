@@ -39,6 +39,7 @@ const Fixture = struct {
     table: languages.Table,
     system: SystemClock,
     servers: Servers,
+    admission: @import("../sandbox/admission.zig"),
     line_finder: LineFinder = .{},
     client: Client,
 
@@ -47,6 +48,7 @@ const Fixture = struct {
     fn init(fixture: *Fixture, setup: Setup) !void {
         const io = testing.io;
         fixture.system = .init(io);
+        fixture.admission = .{};
         fixture.tmp = testing.tmpDir(.{});
         errdefer fixture.tmp.cleanup();
         fixture.arena_state = .init(testing.allocator);
@@ -119,7 +121,7 @@ const Fixture = struct {
             .io = io,
             .clock = fixture.system.clock(),
             .servers = &fixture.servers,
-            .admission = &.{ .base = null },
+            .admission = &fixture.admission,
             .workspace = fixture.workspace,
             .path_env = "/usr/bin:/bin",
             .fallback = fixture.line_finder.finder(),
@@ -179,7 +181,7 @@ const Fixture = struct {
             .io = testing.io,
             .clock = fixture.system.clock(),
             .servers = &fixture.servers,
-            .admission = &.{ .base = null },
+            .admission = &fixture.admission,
             .workspace = try std.fs.path.join(arena, &.{ base, folder }),
             .path_env = "/usr/bin:/bin",
             .fallback = fixture.line_finder.finder(),
@@ -1183,7 +1185,7 @@ test "lsp client: the timeouts and diagnostics waits of the doc, and no idle tim
         .io = testing.io,
         .clock = undefined,
         .servers = undefined,
-        .admission = &.{ .base = null },
+        .admission = undefined,
         .workspace = "/",
         .path_env = "",
     };
@@ -1521,7 +1523,7 @@ fn run_check_script(fixture: *Fixture, script: []const u8) !codemode.Result {
         testing.allocator,
         lsp_catalog.catalog(),
         &check,
-        &.{ .base = null },
+        &fixture.admission,
     );
     defer check_catalog.deinit();
     var stop: std.atomic.Value(bool) = .init(false);

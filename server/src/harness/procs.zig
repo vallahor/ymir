@@ -696,18 +696,6 @@ pub const SandboxSwitch = struct {
     }
 };
 
-/// Session-owned admission for requests that can start a tool child.
-pub const ChildAdmission = struct {
-    base: ?*const Profile,
-    setting: ?SandboxSwitch = null,
-
-    pub fn select(owner: ChildAdmission) ?*const Profile {
-        // A request admitted OFF stays OFF even if the switch changes before spawn.
-        if (owner.setting) |live| if (!live.on()) return null;
-        return owner.base;
-    }
-};
-
 /// Starts the process thread. `procs` must not move until `deinit`.
 pub fn start(procs: *Procs, options: Options) error{ SystemResources, OutOfMemory }!void {
     assert(options.profiles.len > 0 and options.profiles.len <= PROFILES_MAX);

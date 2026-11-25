@@ -488,7 +488,6 @@ test "syntax install tools: live sandbox: zig cc builds the grammar in the writa
         .session = "fixture",
         .env = env,
         .path_env = path_env,
-        .admission = .{ .base = &session },
     });
     defer catalog.deinit();
     const cc = catalog.store.compiler;

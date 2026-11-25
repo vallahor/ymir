@@ -101,7 +101,7 @@ const Slot = struct {
     /// Set by the caller of `launch`, valid while it waits.
     argv: []const []const u8 = &.{},
     cwd: []const u8 = "",
-    profile: ?*const Profile = null,
+    profile: ?Profile = null,
     // Shared under the mutex.
     end: ?End = null,
     failure: ?Failure = null,
@@ -172,7 +172,7 @@ pub fn launch(
     servers: *Servers,
     argv: []const []const u8,
     cwd: []const u8,
-    profile: ?*const Profile,
+    profile: ?Profile,
 ) Launched {
     if (IS_WINDOWS) return .{ .failure = .unsupported };
     assert(argv.len > 0);
@@ -198,6 +198,7 @@ pub fn launch(
     defer servers.unlock();
     slot.argv = &.{};
     slot.cwd = "";
+    slot.profile = null;
     if (servers.quit) return stopped;
     if (slot.failure) |failure| {
         slot.phase = .releasing;
@@ -360,7 +361,7 @@ fn spawn(servers: *Servers, arena: std.mem.Allocator, index: usize) ?Failure {
     defer fd_module.close(pair[1]);
     var missing: Capabilities = .empty;
     const prepared = guard_module.prepare(arena, &servers.guard, .{
-        .profile = slot.profile,
+        .profile = if (slot.profile) |*base| base else null,
         .options = .{
             .argv = slot.argv,
             .env = servers.env,
@@ -400,6 +401,10 @@ fn release(servers: *Servers, index: usize) void {
     }
     if (!IS_WINDOWS and slot.socket >= 0) fd_module.close(slot.socket);
     slot.socket = -1;
+}
+
+test "lsp start requests carry the profile by value" {
+    try std.testing.expect(@FieldType(Slot, "profile") == ?Profile);
 }
 
 test {

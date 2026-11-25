@@ -162,7 +162,6 @@ fn run_configured_case(
         .env = env,
         .path_env = options.path_env,
         .guard = .{ .kind = .passthrough, .available = false },
-        .admission = .{ .base = null },
         .session = "s_golden",
         .checks = .{ .io = io, .files = &.{
             try std.fs.path.join(arena, &.{ home, ".ymir/checks.json" }),

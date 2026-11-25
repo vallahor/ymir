@@ -14,6 +14,7 @@ const bash = @import("bash.zig");
 const cap = @import("cap.zig");
 const outcome = @import("outcome.zig");
 const Procs = @import("procs.zig");
+const Admission = @import("../sandbox/admission.zig");
 const ChangedFiles = @import("changed_files.zig");
 const spill_module = @import("spill.zig");
 const shell_hints = @import("shell_hints.zig");
@@ -26,6 +27,7 @@ const Result = catalog.Result;
 gpa: std.mem.Allocator,
 context: files.Context,
 library_roots: LibraryRoots,
+admission: Admission = .{},
 /// Started only when the machine has bash (`has_bash`); else the bash tool says so.
 procs: Procs = undefined,
 has_bash: bool = false,
@@ -65,6 +67,14 @@ const Call = struct {
 /// Starts the process thread (when `options.bash` is not empty). `harness` must not move
 /// until `deinit`.
 pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, OutOfMemory }!void {
+    return harness.init_with_setting(options, null);
+}
+
+pub fn init_with_setting(
+    harness: *Harness,
+    options: Procs.Options,
+    setting: ?Admission.Setting,
+) error{ SystemResources, OutOfMemory }!void {
     // The file tools show paths relative to the root in its clean form, also when it was
     // given with a doubled or a final '/'. The shells get the root as given.
     const root = try std.fs.path.resolve(options.gpa, &.{options.root});
@@ -73,6 +83,10 @@ pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, O
     errdefer options.gpa.free(home);
     harness.* = .{
         .gpa = options.gpa,
+        .admission = .{
+            .base = if (options.profiles.len == 0) null else options.profiles[0],
+            .setting = setting,
+        },
         .context = .{ .io = options.io, .root = root, .home = home },
         .spill = .{
             .io = options.io,
@@ -93,7 +107,9 @@ pub fn init(harness: *Harness, options: Procs.Options) error{ SystemResources, O
     errdefer harness.library_roots.deinit();
     errdefer harness.changed.deinit();
     if (options.bash.len > 0) {
-        try harness.procs.start(options);
+        var shells_options = options;
+        if (harness.admission.setting) |*live| shells_options.sandbox = live.procs_switch();
+        try harness.procs.start(shells_options);
         harness.has_bash = true;
     }
 }

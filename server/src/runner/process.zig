@@ -738,7 +738,7 @@ pub fn run(
     );
     defer session_tools.deinit(gpa, io);
     gate.secret_set = &session_tools.secret_set;
-    gate.sandbox_switch = session_tools.sandbox.procs_switch();
+    gate.sandbox_switch = session_tools.harness.admission.setting.?.procs_switch();
     gate.sandbox_active = sandbox_guard.available and sandbox_guard.kind != .passthrough and
         !sandbox_guard.nested;
     // The MCP servers the user trusted for this project. They outlive the agent, which calls
@@ -897,7 +897,6 @@ pub fn run(
         .env = shell_env,
         .path_env = init.environ_map.get("PATH") orelse "",
         .guard = session_tools.guard,
-        .admission = session_tools.catalog_admission(),
         .net_mode = session_tools.net_mode,
         .allowlist = &session_tools.allowlist,
         .auto_download = try settings_layers.auto_download(arena, &loaded.stack),
@@ -1158,7 +1157,7 @@ pub fn run(
             &session_tools.guard,
             &session_tools.profiles[0],
             claude_own,
-            session_tools.sandbox.procs_switch(),
+            session_tools.harness.admission.setting.?.procs_switch(),
         ),
         .secrets = &secrets.known,
         .secrets_refresh = secrets.refresher(),
@@ -1207,7 +1206,7 @@ pub fn run(
         .codemode = &session_catalog.codemode,
         .note_sources = &note_sources,
         .secrets = &secrets,
-        .sandbox = &session_tools.sandbox,
+        .sandbox = &session_tools.harness.admission.setting.?,
         .claude = &claude_agent,
     };
     var account_usage: AccountUsage = .{
@@ -3125,8 +3124,6 @@ const SessionTools = struct {
     /// The roots files and folder that `profiles[0]` protects from shell start, as named.
     /// `read_only_targets` of the profile holds their final paths.
     protected_roots: ProtectedRoots,
-    /// The user's `sandbox` switch; the shells ask it at each command.
-    sandbox: SandboxSetting,
     /// The sandbox of the MCP stdio servers too.
     guard: guard_module.Guard,
     /// The home's secrets that the shells hide and the hard locks refuse, with the grants.
@@ -3238,7 +3235,7 @@ const SessionTools = struct {
             "sandbox",
         )).value orelse "\"on\"";
         session_tools.profiles = .{profile};
-        session_tools.sandbox = .{
+        const setting: SandboxSetting = .{
             .gpa = gpa,
             .io = io,
             .files = inputs.settings_files,
@@ -3266,7 +3263,7 @@ const SessionTools = struct {
             try settings_layers.secret_grants_of(arena, inputs.stack, inputs.home),
         );
         if (inputs.walk_home) session_tools.secret_set.start();
-        try session_tools.harness.init(.{
+        try session_tools.harness.init_with_setting(.{
             .gpa = gpa,
             .io = io,
             .clock = clock,
@@ -3282,11 +3279,10 @@ const SessionTools = struct {
             .worker_output = inputs.worker_output,
             .bash = inputs.bash,
             .secret_set = &session_tools.secret_set,
-            .sandbox = session_tools.sandbox.procs_switch(),
             .allow_inherited_sandbox = net_setting.from == .default and !has_net_allow and
                 inputs.policy.mode != .read_only and !has_file_deny(inputs.policy) and
                 roots_file.len == 0 and !has_roots_file(io, protected),
-        });
+        }, setting);
         const roots = &session_tools.harness.library_roots;
         roots.options.command_file = command_file;
         roots.options.roots_folder = protected[ROOTS_FOLDER_INDEX];
@@ -3366,15 +3362,9 @@ const SessionTools = struct {
 
     /// The profile of a child that starts now and runs on (the claude child, an MCP server):
     /// null when the switch is off.
-    fn catalog_admission(session_tools: *SessionTools) Procs.ChildAdmission {
-        return .{
-            .base = if (session_tools.profiles[0]) |*base| base else null,
-            .setting = session_tools.sandbox.procs_switch(),
-        };
-    }
-
     fn start_profile(session_tools: *SessionTools) ?Profile {
-        return if (session_tools.sandbox.on()) session_tools.profiles[0] else null;
+        const base = session_tools.harness.admission.select() orelse return null;
+        return base.*;
     }
 
     fn deinit(session_tools: *SessionTools, gpa: std.mem.Allocator, io: std.Io) void {
@@ -3422,66 +3412,7 @@ const SessionTools = struct {
     }
 };
 
-/// The user's `sandbox` setting for the shells. Each command reads the settings files again
-/// when one changed (time or size), so a `/ymir-sandbox` write or a hand edit holds from the
-/// next command. A file that does not read or parse keeps the switch in force, as the
-/// runner keeps its settings in force. Must not move after `procs_switch`.
-const SandboxSetting = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    files: files.Files,
-    stamps: files.Stamps,
-    on_now: bool,
-    /// The working tree is trusted, so its local settings file applies whole; `/ymir-trust`
-    /// sets it from the runner's thread.
-    tree_trusted: std.atomic.Value(bool),
-    /// The trust that `on_now` was read with: a new trust reads the files again.
-    read_trusted: bool,
-    /// The shells of the tools and the runner ask from their own threads.
-    mutex: std.Io.Mutex = .init,
-
-    fn procs_switch(setting: *SandboxSetting) Procs.SandboxSwitch {
-        return .{ .context = setting, .on_fn = on_entry };
-    }
-
-    fn on_entry(context: *anyopaque) bool {
-        const setting: *SandboxSetting = @ptrCast(@alignCast(context));
-        return setting.on();
-    }
-
-    fn on(setting: *SandboxSetting) bool {
-        setting.mutex.lockUncancelable(setting.io);
-        defer setting.mutex.unlock(setting.io);
-        const trusted = setting.tree_trusted.load(.acquire);
-        const now = files.stamps_of(
-            setting.io,
-            std.Io.Dir.cwd(),
-            setting.files,
-        ) catch return setting.on_now;
-        if (trusted == setting.read_trusted and
-            files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
-        var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
-        defer scratch.deinit();
-        const loaded = files.load(
-            scratch.allocator(),
-            setting.io,
-            std.Io.Dir.cwd(),
-            setting.files,
-            reader_tree(trusted),
-        ) catch return setting.on_now;
-        // The stamps of a bad file too: it is read again only after its next change.
-        setting.stamps = loaded.stamps;
-        setting.read_trusted = trusted;
-        if (loaded.bad.len > 0) return setting.on_now;
-        const value = settings_layers.merge(
-            scratch.allocator(),
-            &loaded.stack,
-            "sandbox",
-        ) catch return setting.on_now;
-        setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
-        return setting.on_now;
-    }
-};
+const SandboxSetting = @import("../sandbox/admission.zig").Setting;
 
 /// The trust that the settings readers of the shells' sandbox switch and of the secrets pass.
 /// They read no `net_allow`, so a trusted tree accepts no hosts here; the shared file narrows
@@ -4572,7 +4503,6 @@ test "runner process: settings write and clear switch the live roots file" {
         .env = &.{},
         .path_env = "",
         .guard = guard,
-        .admission = .{ .base = null },
         .session = "s_1",
         .policy = &gate,
     });
@@ -5807,7 +5737,6 @@ test "runner process: one codemode call runs scout, read outline and lsp through
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .admission = .{ .base = null },
         .session = "s_1",
     });
     defer session_catalog.deinit();
@@ -5984,7 +5913,6 @@ test "runner process: a worker's first prompt carries the start evidence; its fi
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .admission = .{ .base = null },
         .session = "yw_1",
     });
     defer session_catalog.deinit();
@@ -7069,7 +6997,7 @@ const CoordinationRig = struct {
         var checks = checks_config.Config{};
         if (bodies != null) {
             // This fixture executes only stock commands in its private tree.
-            session_tools.sandbox.on_now = false;
+            session_tools.harness.admission.setting.?.on_now = false;
             const path = try std.fs.path.join(arena, &.{ rig.root, ".ymir", "checks.json" });
             const check_files = try arena.dupe([]const u8, &.{path});
             checks = (try checks_config.load(arena, io, check_files)).config;
@@ -7092,7 +7020,6 @@ const CoordinationRig = struct {
             .env = &.{"PATH=/usr/bin:/bin"},
             .path_env = "/usr/bin:/bin",
             .guard = .{ .kind = .passthrough, .available = false },
-            .admission = .{ .base = null },
             .session = rig.session_id,
             .coordination = &rig.coordination,
             .checks = checks,
@@ -8573,7 +8500,6 @@ fn run_policy_call(
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = .{ .kind = .passthrough, .available = false },
-        .admission = .{ .base = null },
         .session = "s_1",
         .policy = &gate,
     });
@@ -8965,7 +8891,6 @@ test "sandbox tools retain an inaccessible deny when the switch is off for catal
         .env = &.{try arena.print("HOME={s}", .{home})},
         .path_env = "/usr/bin:/bin",
         .guard = tools.guard,
-        .admission = tools.catalog_admission(),
         .session = "fixture",
         .checks = .{ .files = &.{try arena.print("{s}/checks.json", .{base})} },
     });
@@ -9956,7 +9881,6 @@ fn expect_model_request(
         .env = &.{"PATH=/usr/bin:/bin"},
         .path_env = "/usr/bin:/bin",
         .guard = guard,
-        .admission = .{ .base = null },
         .session = "s_request",
         .plugins = if (host) |*active| active else null,
     });

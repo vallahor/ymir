@@ -1,7 +1,7 @@
 //! Selects project checkers, runs them in the session sandbox and reports their diagnostics.
 const Check = @This();
 const std = @import("std");
-const Admission = @import("../harness/procs.zig").ChildAdmission;
+const Admission = @import("../sandbox/admission.zig");
 const Profile = @import("../sandbox/profile.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -68,7 +68,7 @@ pub fn call(
     args_json: []const u8,
     structured: bool,
     stop: Stop,
-    admission: *const Admission,
+    admission: *Admission,
 ) Failure!catalog.Result {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{
         .ignore_unknown_fields = true,
@@ -213,7 +213,7 @@ fn run_units(
     structured: bool,
     stop: Stop,
     prefix: std.ArrayList(u8),
-    admission: *const Admission,
+    admission: *Admission,
 ) Failure!catalog.Result {
     var writer = prefix;
     var state: report.State = .{};
@@ -251,7 +251,7 @@ const Batch = struct {
     began: Io.Timestamp,
     stop: Stop,
     single: bool,
-    admission: *const Admission,
+    admission: *Admission,
 };
 
 const Job = struct {
@@ -436,7 +436,7 @@ fn changed(
     paths: *std.ArrayList([]const u8),
     began: @FieldType(Batch, "began"),
     stop: Stop,
-    admission: *const Admission,
+    admission: *Admission,
 ) Failure!bool {
     const status = try check.exec(
         arena,
@@ -487,7 +487,7 @@ fn format_file(
     checker: *const config.Checker,
     began: @FieldType(Batch, "began"),
     stop: Stop,
-    admission: *const Admission,
+    admission: *Admission,
 ) Failure!Formatted {
     if (std.fs.path.isAbsolute(report.rel(file, cwd))) {
         return .{ .failed = .{ .text = "the file is outside the workspace" } };

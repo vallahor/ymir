@@ -18,7 +18,7 @@ pub const CHECK_BIT: u32 = 1 << 24;
 gpa: Allocator,
 inner: Catalog,
 tool: *Check,
-admission: *const Admission,
+admission: *Admission,
 tools: []const Tool,
 slots: [PENDING_MAX]Slot,
 
@@ -30,13 +30,13 @@ const Slot = struct {
 
 const VTABLE: Catalog.VTable = .{ .list = list, .start = start, .wait = wait };
 
-const Admission = @import("../harness/procs.zig").ChildAdmission;
+const Admission = @import("../sandbox/admission.zig");
 
 pub fn init(
     gpa: Allocator,
     inner: Catalog,
     tool: *Check,
-    admission: *const Admission,
+    admission: *Admission,
 ) Allocator.Error!CheckCatalog {
     const inner_tools = inner.list();
     const tools = try gpa.alloc(Tool, inner_tools.len + 1);

@@ -79,9 +79,6 @@ pub const Inputs = struct {
     /// The PATH the language servers are looked for in.
     path_env: []const u8,
     guard: guard_module.Guard,
-    /// The sandbox profile of the language servers and the grammar compiles; null: the
-    /// sandbox is off.
-    admission: @import("../harness/procs.zig").ChildAdmission,
     /// The session's network (`sandbox_net` and its allowlist): a grammar download host must
     /// pass it. Null: an empty list.
     net_mode: Profile.NetMode = .allowlist,
@@ -108,7 +105,6 @@ pub const SessionCatalog = struct {
     gpa: Allocator,
     io: Io,
     harness: *Harness,
-    admission: @import("../harness/procs.zig").ChildAdmission,
     install: InstallTools,
     store: Store,
     trees: TreeFinder,
@@ -146,7 +142,6 @@ pub const SessionCatalog = struct {
         session.gpa = gpa;
         session.io = io;
         session.harness = inputs.harness;
-        session.admission = inputs.admission;
         // The server installs grammars itself: the download host passes the session's network,
         // and the compile runs in the sandbox, writing only the install's `.tmp` folder.
         session.install = .{
@@ -193,7 +188,7 @@ pub const SessionCatalog = struct {
             .io = io,
             .clock = inputs.clock,
             .servers = &session.servers,
-            .admission = &session.admission,
+            .admission = &session.harness.admission,
             .workspace = inputs.root,
             .path_env = inputs.path_env,
             .fallback = session.trees.finder(),
@@ -240,7 +235,7 @@ pub const SessionCatalog = struct {
             gpa,
             session.lsp_catalog.catalog(),
             &session.check,
-            &session.admission,
+            &session.harness.admission,
         );
         errdefer session.check_catalog.deinit();
         session.mcp_catalog = try .init(gpa, session.check_catalog.catalog(), inputs.mcp_set);
@@ -308,7 +303,8 @@ pub const SessionCatalog = struct {
         diagnostics: ?*Store.ToolDiagnostics,
     ) Store.ToolCallError!void {
         const session: *SessionCatalog = @ptrCast(@alignCast(ctx));
-        return session.install.run(arena, argv, writable, diagnostics, session.admission.select());
+        const profile = session.harness.admission.select();
+        return session.install.run(arena, argv, writable, diagnostics, profile);
     }
 
     /// No call may be open: the agent is gone.
@@ -1253,7 +1249,6 @@ test "session catalog: Scout expansion refuses a source under a hard lock" {
         .env = &.{},
         .path_env = "",
         .guard = guard,
-        .admission = .{ .base = null },
         .session = "s_scout",
         .policy = &gate,
     });
@@ -1427,7 +1422,6 @@ test "session catalog: a library root passes the locks of its real path, owner-o
         .env = &.{},
         .path_env = "",
         .guard = guard,
-        .admission = .{ .base = null },
         .session = "s_roots",
         .policy = &gate,
     });

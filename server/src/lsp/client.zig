@@ -205,7 +205,7 @@ pub const Options = struct {
     io: Io,
     clock: Clock,
     servers: *Servers,
-    admission: *const @import("../harness/procs.zig").ChildAdmission,
+    admission: *@import("../sandbox/admission.zig"),
     /// The absolute workspace folder: files outside it are refused.
     workspace: []const u8,
     /// The PATH the servers are looked for in.
@@ -1056,7 +1056,8 @@ pub const Client = struct {
         argv: []const []const u8,
         root: []const u8,
     ) Servers.Launched {
-        return client.options.servers.launch(argv, root, client.options.admission.select());
+        const profile = client.options.admission.select();
+        return client.options.servers.launch(argv, root, if (profile) |base| base.* else null);
     }
 
     /// The session of (server, root), started and initialized when there is none. Null: it
@@ -3346,7 +3347,7 @@ test "lsp client: returned references teach the root listing" {
         .io = io,
         .clock = system.clock(),
         .servers = &servers,
-        .admission = &.{ .base = null },
+        .admission = &harness.admission,
         .workspace = project,
         .path_env = "",
         .library_roots = &harness.library_roots,

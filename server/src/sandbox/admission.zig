@@ -1,0 +1,78 @@
+//! Admission for tool children. The session harness owns the profile and the live reader.
+const Admission = @This();
+const std = @import("std");
+const Profile = @import("profile.zig");
+const Procs = @import("../harness/procs.zig");
+const files = @import("../settings/files.zig");
+const settings_layers = @import("../settings/layers.zig");
+const guard_module = @import("guard.zig");
+
+base: ?Profile = null,
+setting: ?Setting = null,
+
+pub fn select(owner: *Admission) ?*const Profile {
+    // A request admitted OFF stays OFF even if the switch changes before spawn.
+    if (owner.setting) |*live| if (!live.on()) return null;
+    return if (owner.base) |*base| base else null;
+}
+
+/// The user's `sandbox` setting for the shells. Each command reads the settings files again
+/// when one changed (time or size), so a `/ymir-sandbox` write or a hand edit holds from the
+/// next command. A file that does not read or parse keeps the switch in force, as the
+/// runner keeps its settings in force. Must not move after `procs_switch`.
+pub const Setting = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    files: files.Files,
+    stamps: files.Stamps,
+    on_now: bool,
+    /// The working tree is trusted, so its local settings file applies whole; `/ymir-trust`
+    /// sets it from the runner's thread.
+    tree_trusted: std.atomic.Value(bool),
+    /// The trust that `on_now` was read with: a new trust reads the files again.
+    read_trusted: bool,
+    /// The shells of the tools and the runner ask from their own threads.
+    mutex: std.Io.Mutex = .init,
+
+    pub fn procs_switch(setting: *Setting) Procs.SandboxSwitch {
+        return .{ .context = setting, .on_fn = on_entry };
+    }
+
+    fn on_entry(context: *anyopaque) bool {
+        const setting: *Setting = @ptrCast(@alignCast(context));
+        return setting.on();
+    }
+
+    pub fn on(setting: *Setting) bool {
+        setting.mutex.lockUncancelable(setting.io);
+        defer setting.mutex.unlock(setting.io);
+        const trusted = setting.tree_trusted.load(.acquire);
+        const now = files.stamps_of(
+            setting.io,
+            std.Io.Dir.cwd(),
+            setting.files,
+        ) catch return setting.on_now;
+        if (trusted == setting.read_trusted and
+            files.stamps_equal(&now, &setting.stamps)) return setting.on_now;
+        var scratch: std.heap.ArenaAllocator = .init(setting.gpa);
+        defer scratch.deinit();
+        const loaded = files.load(
+            scratch.allocator(),
+            setting.io,
+            std.Io.Dir.cwd(),
+            setting.files,
+            if (trusted) .{ .trusted = &.{} } else .untrusted,
+        ) catch return setting.on_now;
+        // The stamps of a bad file too: it is read again only after its next change.
+        setting.stamps = loaded.stamps;
+        setting.read_trusted = trusted;
+        if (loaded.bad.len > 0) return setting.on_now;
+        const value = settings_layers.merge(
+            scratch.allocator(),
+            &loaded.stack,
+            "sandbox",
+        ) catch return setting.on_now;
+        setting.on_now = guard_module.sandbox_on(value.value orelse "\"on\"");
+        return setting.on_now;
+    }
+};
