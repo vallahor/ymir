@@ -186,7 +186,11 @@ fn write_to(
                 .console,
                 if (std.mem.endsWith(u8, s, "\n")) s[0 .. s.len - 1] else s,
             ),
-            .disk => if (try cm_io.write_disk(ev.arena, f, s)) |fl| return result_fail(ev, fl),
+            .disk => {
+                if (try cm_io.write_disk(&ev.io.core, ev.arena, f, s)) |fl| {
+                    return result_fail(ev, fl);
+                }
+            },
             .stdin, .pipe => unreachable,
         }
     }

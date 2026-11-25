@@ -26,6 +26,9 @@ pub const ESPIPE: i64 = 29; // seek of a stream
 pub const FILE_MAX: usize = 64 * 1024 * 1024;
 /// Three standard streams and the file slots in use at once.
 const FILE_HANDLES_MAX = 256;
+/// A close cannot reclaim an old allocation from the run arena.
+const FILE_BYTES_MAX = 256 << 20;
+const BYTE_LIMIT: Fail = .{ .msg = "io: file byte limit reached", .errno = EFBIG };
 /// Each Lua file table keeps its identity, even when its core slot is reused.
 const FILE_IDENTITIES_MAX = 1 << 24;
 const HANDLE_LIMIT: Fail = .{ .msg = "io: file handle limit reached", .errno = 24 };
@@ -71,6 +74,7 @@ pub const Io = struct {
     /// The host's tools in place of `sys` (codemode), or null.
     effects: ?Effects = null,
     identities: u32 = 0,
+    file_bytes_left: u32 = FILE_BYTES_MAX,
     files: std.ArrayList(File) = .empty,
     open: std.ArrayList(FileId) = .empty, // disk files stored at the end, in open order
     stdin: FileId = undefined,
@@ -80,6 +84,12 @@ pub const Io = struct {
     output: FileId = undefined,
     line: std.ArrayList(u8) = .empty, // stdout's unfinished line
     tmp_count: u32 = 0,
+
+    fn take_bytes(io: *Io, n: usize) bool {
+        if (n > io.file_bytes_left) return false;
+        io.file_bytes_left -= @intCast(n);
+        return true;
+    }
 
     fn next_slot(io: *const Io) ?FileId {
         if (io.identities >= FILE_IDENTITIES_MAX) return null;
@@ -112,12 +122,13 @@ pub fn init(io: *Io, arena: Allocator) Allocator.Error!void {
 }
 
 /// A new file, its path and data copied: its id.
-pub fn add(io: *Io, arena: Allocator, f: File, data: []const u8) Allocator.Error!FileId {
+fn add(io: *Io, arena: Allocator, f: File, data: []const u8) Allocator.Error!FileId {
     const id = io.next_slot().?;
     var nf = f;
     nf.path = try arena.dupe(u8, f.path);
     nf.data = .empty;
-    try nf.data.appendSlice(arena, data);
+    try nf.data.ensureTotalCapacityPrecise(arena, data.len);
+    nf.data.appendSliceAssumeCapacity(data);
     if (@backingInt(id) == io.files.items.len) {
         try io.files.append(arena, nf);
     } else io.files.items[@backingInt(id)] = nf;
@@ -301,6 +312,7 @@ pub fn open_file(
             },
         }
     }
+    if (!io.take_bytes(path.len +| data.len +| f.orig.len)) return .{ .fail = BYTE_LIMIT };
     const id = try add(io, arena, f, data);
     try io.open.append(arena, id);
     return .{ .file = id };
@@ -308,7 +320,7 @@ pub fn open_file(
 
 /// io_store: a disk file's buffer stored; "" done, else why not. Append modes add their bytes to
 /// the file as it is now; r+ refuses when the file changed since open.
-pub fn store(io: *const Io, arena: Allocator, f: *File) Effects.Error![]const u8 {
+pub fn store(io: *Io, arena: Allocator, f: *File) Effects.Error![]const u8 {
     if (f.memory) {
         f.dirty = false;
         return "";
@@ -325,13 +337,20 @@ pub fn store(io: *const Io, arena: Allocator, f: *File) Effects.Error![]const u8
             },
             .data => |d| cur = d,
         }
+        const size = cur.len +| f.added.items.len;
+        if (!io.take_bytes(size +| cur.len)) return BYTE_LIMIT.msg;
+        if (!try reserve(io, arena, &f.data, size)) return BYTE_LIMIT.msg;
         content = try std.mem.concat(arena, u8, &.{ cur, f.added.items });
     } else if (f.same) {
         switch (try fetch(io, arena, f.path)) {
             .fail => return CHANGED_LINE,
-            .data => |d| if (!std.mem.eql(u8, d, f.orig)) return CHANGED_LINE,
+            .data => |d| {
+                if (!io.take_bytes(d.len)) return BYTE_LIMIT.msg;
+                if (!std.mem.eql(u8, d, f.orig)) return CHANGED_LINE;
+            },
         }
     }
+    if (f.same and !io.take_bytes(content.len)) return BYTE_LIMIT.msg;
     const fail = if (io.effects) |fx| written: {
         // The write tool carries text: other bytes are refused, never changed.
         if (!std.unicode.utf8ValidateSlice(content)) return BINARY_LINE;
@@ -344,7 +363,7 @@ pub fn store(io: *const Io, arena: Allocator, f: *File) Effects.Error![]const u8
         f.data.clearRetainingCapacity();
         try f.data.appendSlice(arena, content);
         f.added.clearRetainingCapacity();
-    } else {
+    } else if (f.same) {
         f.orig = try arena.dupe(u8, content);
     }
     return "";
@@ -364,15 +383,34 @@ pub fn readable(f: *const File) ?Fail {
     return null;
 }
 
+/// Charge the whole replacement. An arena can retain both the old and new blocks.
+fn reserve(
+    io: *Io,
+    arena: Allocator,
+    list: *std.ArrayList(u8),
+    size: usize,
+) Allocator.Error!bool {
+    if (size <= list.capacity) return true;
+    const capacity = @min(std.ArrayList(u8).growCapacity(size), io.file_bytes_left);
+    if (size > capacity) return false;
+    if (!io.take_bytes(capacity)) return false;
+    try list.ensureTotalCapacityPrecise(arena, capacity);
+    return true;
+}
+
 /// io_write_one for a disk file: s into the buffer at the position.
-pub fn write_disk(arena: Allocator, f: *File, s: []const u8) Allocator.Error!?Fail {
+pub fn write_disk(io: *Io, arena: Allocator, f: *File, s: []const u8) Allocator.Error!?Fail {
     assert(f.kind == .disk);
     if (f.appends) f.pos = f.data.items.len;
     if (f.pos + s.len > @max(FILE_MAX, f.data.items.len)) return .{
         .msg = "File too large",
         .errno = EFBIG,
     };
-    if (f.appends) try f.added.appendSlice(arena, s);
+    if (!try reserve(io, arena, &f.data, f.pos + s.len)) return BYTE_LIMIT;
+    if (f.appends) {
+        if (!try reserve(io, arena, &f.added, f.added.items.len + s.len)) return BYTE_LIMIT;
+        f.added.appendSliceAssumeCapacity(s);
+    }
     // a seek past the end leaves a gap the write fills with zeros
     if (f.pos > f.data.items.len) try f.data.appendNTimes(arena, 0, f.pos - f.data.items.len);
     const n = @min(s.len, f.data.items.len - f.pos);
@@ -518,7 +556,7 @@ pub fn close(io: *Io, arena: Allocator, id: FileId, ending: bool) Effects.Error!
 }
 
 /// io_flush: a changed disk file is stored; "" done, else the error to raise.
-pub fn flush(io: *const Io, arena: Allocator, f: *File) Effects.Error![]const u8 {
+pub fn flush(io: *Io, arena: Allocator, f: *File) Effects.Error![]const u8 {
     if (f.kind != .disk or !f.dirty) return "";
     const fail = try store(io, arena, f);
     if (fail.len > 0) return arena.print("io: {s} was not written: {s}", .{ f.path, fail });
@@ -558,6 +596,7 @@ pub fn popen(io: *Io, arena: Allocator, command: []const u8) Effects.Error!Opene
     if (line.len > 0) return .{ .fail = .{ .msg = line, .errno = EACCES } };
     const ran = try fx.vtable.process(fx.context, arena, command);
     const file: File = .{ .kind = .pipe, .path = command, .readable = true, .code = ran.code };
+    if (!io.take_bytes(command.len +| ran.text.len)) return .{ .fail = BYTE_LIMIT };
     return .{ .file = try add(io, arena, file, ran.text) };
 }
 
@@ -573,6 +612,7 @@ pub fn os_execute(io: *Io, arena: Allocator, command: []const u8) Effects.Error!
 
 pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!Opened {
     if (io.next_slot() == null) return .{ .fail = HANDLE_LIMIT };
+    if (!io.take_bytes("(tmpfile)".len)) return .{ .fail = BYTE_LIMIT };
     return .{ .file = try add(
         io,
         arena,
@@ -677,6 +717,21 @@ pub fn os_tmpname(io: *Io, arena: Allocator) Effects.Error![]const u8 {
     );
 }
 
+test "io files: closed slots do not refund their arena bytes" {
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    var io: Io = .{ .file_bytes_left = "(tmpfile)".len };
+    try init(&io, arena);
+    const first = try tmpfile(&io, arena);
+    try std.testing.expect(first == .file);
+    try std.testing.expect((try close(&io, arena, first.file, false)) == .done);
+    const second = try tmpfile(&io, arena);
+    try std.testing.expect(second == .fail);
+    try std.testing.expectEqualStrings("io: file byte limit reached", second.fail.msg);
+    try std.testing.expectEqual(EFBIG, second.fail.errno);
+}
+
 test "io buffers read, write and seek" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -685,7 +740,7 @@ test "io buffers read, write and seek" {
     try init(&io, arena);
     const id = (try tmpfile(&io, arena)).file;
     const f = io.get(id);
-    try std.testing.expect(try write_disk(arena, f, "12 x\nline\n") == null);
+    try std.testing.expect(try write_disk(&io, arena, f, "12 x\nline\n") == null);
     const start = SEEK_ORIGINS.get("set");
     try std.testing.expectEqual(@as(i64, 0), seek(f, start, 0).pos);
     try std.testing.expectEqualStrings("12", read_one(f, .number, 0).numeral);
