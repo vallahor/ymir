@@ -2507,3 +2507,8 @@ test "workers scheduler: cancel and reload after a restart" {
     try testing.expectEqual(run_module.EndCause.host_restart, s.actor.get(c).cause);
     try testing.expectEqual(@as(?u32, null), s.actor.find("yw_a"));
 }
+
+test {
+    // The housekeeping tests: no other test file imports it.
+    _ = @import("housekeeping.zig");
+}
