@@ -58,13 +58,21 @@ pub fn load_focus(
 }
 
 /// The text of `<root>/.ymir/notes.json`; null: no root or no file.
-fn read_text(arena: Allocator, io: std.Io, path: []const u8) Allocator.Error!?[]const u8 {
-    return std.Io.Dir.cwd().readFileAlloc(
-        io,
-        path,
-        arena,
-        .limited(BYTES_MAX),
-    ) catch |err| switch (err) {
+fn read_text(
+    arena: Allocator,
+    io: std.Io,
+    root: []const u8,
+    path: []const u8,
+) Allocator.Error!?[]const u8 {
+    const roots = @import("library_roots.zig");
+    const file = roots.open_folder_file(arena, io, root, root, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    return reader.interface.allocRemaining(arena, .limited(BYTES_MAX)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -74,7 +82,7 @@ fn read_text(arena: Allocator, io: std.Io, path: []const u8) Allocator.Error!?[]
 fn read_object(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error!?std.json.ObjectMap {
     if (root.len == 0) return null;
     const path = try std.fs.path.join(arena, &.{ root, FILE });
-    const data = try read_text(arena, io, path) orelse return null;
+    const data = try read_text(arena, io, root, path) orelse return null;
     const value = std.json.parseFromSliceLeaky(
         std.json.Value,
         arena,
@@ -233,7 +241,7 @@ var warned: std.atomic.Value(u64) = .init(0);
 pub fn load_db(arena: Allocator, io: std.Io, root: []const u8) Allocator.Error![]const DbNote {
     if (root.len == 0) return &.{};
     const path = try std.fs.path.join(arena, &.{ root, FILE });
-    const data = try read_text(arena, io, path) orelse return &.{};
+    const data = try read_text(arena, io, root, path) orelse return &.{};
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
