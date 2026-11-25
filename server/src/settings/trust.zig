@@ -364,23 +364,90 @@ fn stored(
 }
 
 /// Read only explicit consent in the HOME store, through the same reader as the primary
-/// store: a layout it does not identify exactly grants nothing.
+/// store: a layout it does not identify exactly grants nothing. The answer keeps the hosts
+/// that the user accepted with that consent; null: no consent.
 pub fn reference_consent(
     arena: std.mem.Allocator,
     io: std.Io,
     home: []const u8,
     root: []const u8,
-) error{OutOfMemory}!bool {
-    if (root.len == 0 or !std.fs.path.isAbsolute(home)) return false;
+) error{OutOfMemory}!?Answer {
+    if (root.len == 0 or !std.fs.path.isAbsolute(home)) return null;
     const home_z = try arena.dupeSentinel(u8, home, 0);
-    if (!private.safe_folder(home_z)) return false;
+    if (!private.safe_folder(home_z)) return null;
     const dir = try std.fs.path.join(arena, &.{ home, ".ymir" });
     const path = try std.fs.path.joinZ(arena, &.{ dir, STORE_FILE });
     const answer = stored(arena, io, path, root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+        else => return null,
     };
-    return answer.trusted;
+    return if (answer.trusted) answer else null;
+}
+
+/// The one effective trust of the tree of `folder`, for the read before a session, the
+/// session's settings and a worker's: the store of `state_root` and the process roots; then,
+/// for a private state (not `HOME/.ymir`), the explicit consent of the HOME store with its
+/// accepted hosts. A store that gave no answer stays a refusal: it is never read again as
+/// another store.
+pub fn effective(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    state_root: []const u8,
+    home: []const u8,
+    folder: []const u8,
+    process_roots: ProcessRoots,
+) error{OutOfMemory}!Answer {
+    const store_path = try std.fs.path.join(arena, &.{ state_root, STORE_FILE });
+    const answer = try check(arena, io, store_path, folder, process_roots);
+    if (answer.trusted or answer.failure != null or answer.root.len == 0) return answer;
+    if (home.len == 0) return answer;
+    const home_state = try std.fs.path.join(arena, &.{ home, ".ymir" });
+    if (paths.equal(.native, state_root, home_state)) return answer;
+    return (try reference_consent(arena, io, home, answer.root)) orelse answer;
+}
+
+/// The most bytes of an accepted-host list as JSON text: `YMIR_TRUST_HOSTS` and the `hosts`
+/// of a runner's trust note.
+pub const HOSTS_BYTES_MAX: u32 = 64 * 1024;
+
+/// An accepted-host list as JSON text: `null` (every host) or a list of at most
+/// `layers.SHARED_HOSTS_MAX` strings in at most `HOSTS_BYTES_MAX` bytes. The bounds are
+/// checked before anything is decoded or copied; another value is `error.BadHosts`.
+pub fn decode_hosts(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) error{ OutOfMemory, BadHosts }!?[]const []const u8 {
+    if (text.len > HOSTS_BYTES_MAX) return error.BadHosts;
+    var scanner: std.json.Scanner = .initCompleteInput(arena, text);
+    switch (scanner.next() catch return error.BadHosts) {
+        .null => {
+            if ((scanner.next() catch return error.BadHosts) != .end_of_document)
+                return error.BadHosts;
+            return null;
+        },
+        .array_begin => {},
+        else => return error.BadHosts,
+    }
+    var hosts: std.ArrayList([]const u8) = .empty;
+    for (0..layers.SHARED_HOSTS_MAX + 1) |_| {
+        const token = scanner.nextAlloc(arena, .alloc_always) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.BadHosts,
+        };
+        switch (token) {
+            .array_end => {
+                if ((scanner.next() catch return error.BadHosts) != .end_of_document)
+                    return error.BadHosts;
+                return hosts.items;
+            },
+            .allocated_string => |host| {
+                if (hosts.items.len == layers.SHARED_HOSTS_MAX) return error.BadHosts;
+                try hosts.append(arena, host);
+            },
+            else => return error.BadHosts,
+        }
+    }
+    return error.BadHosts;
 }
 
 /// `root` is one of the roots of `list` (an `ENV` value), at most `ENV_ROOTS_MAX` read.
@@ -822,7 +889,7 @@ test "workspace trust: a private reference store grants only explicit user conse
     try fixture.tmp.dir.createDirPath(testing.io, ".ymir");
     const path = try std.fs.path.joinZ(arena, &.{ fixture.base, ".ymir", STORE_FILE });
     const root = try fixture.path(arena, "repo");
-    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, root)));
+    try testing.expectEqual(null, try reference_consent(arena, testing.io, fixture.base, root));
     try private.ensure_private(path);
     var db = try @import("../store/sqlite.zig").Db.open(path, .read_write);
     defer db.close();
@@ -833,10 +900,10 @@ test "workspace trust: a private reference store grants only explicit user conse
     defer row.finalize();
     try row.bind_text(1, root);
     try testing.expect(!(try row.step()));
-    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, root)));
+    try testing.expectEqual(null, try reference_consent(arena, testing.io, fixture.base, root));
     try db.exec("UPDATE trusted_root SET how = 'user'");
-    try testing.expect(try reference_consent(arena, testing.io, fixture.base, root));
-    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, fixture.base)));
+    try testing.expect((try reference_consent(arena, testing.io, fixture.base, root)) != null);
+    try testing.expectEqual(null, try reference_consent(arena, testing.io, fixture.base, fixture.base));
     try db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0");
     try db.exec("DELETE FROM trusted_root");
     // Keep the writer open: the revocation exists only in the WAL. An immutable
@@ -854,7 +921,7 @@ test "workspace trust: a private reference store grants only explicit user conse
     }
     const wal = snapshot.get(STORE_FILE ++ "-wal") orelse return error.NoWal;
     try testing.expect(wal.data.len > 0);
-    try testing.expect(!(try reference_consent(arena, testing.io, fixture.base, root)));
+    try testing.expectEqual(null, try reference_consent(arena, testing.io, fixture.base, root));
     entries = dir.iterate();
     while (try entries.next(testing.io)) |entry| {
         const item = snapshot.fetchRemove(entry.name) orelse return error.UnexpectedStoreFile;
@@ -1454,6 +1521,67 @@ test "workspace trust flags: saved consent uses the command state folder" {
         @as(u8, 1),
         try run_in(arena, testing.io, &env, .save, &.{missing}, .{}, 1, &err.writer),
     );
+}
+
+test "workspace trust: a private state takes the HOME consent with its accepted hosts" {
+    if (IS_WINDOWS) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var fixture: Fixture = try .init(arena);
+    defer fixture.tmp.cleanup();
+    const repo = try fixture.path(arena, "repo");
+    const state = try fixture.path(arena, "state");
+    try fixture.tmp.dir.createDirPath(io, "repo/.ymir");
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = "{\"net_allow\": [\"a.example\"]}",
+    });
+    // The consent is in the HOME store only; the private state has none.
+    _ = try trust(arena, io, try fixture.path(arena, ".ymir/" ++ STORE_FILE), repo, 1);
+    const answer = try effective(arena, io, state, fixture.base, repo, .{});
+    try testing.expect(answer.trusted);
+    try testing.expectEqualStrings(repo, answer.root);
+    try testing.expectEqual(@as(usize, 1), answer.hosts.?.len);
+    try testing.expectEqualStrings("a.example", answer.hosts.?[0]);
+    try testing.expectEqualStrings("a.example", answer.tree().trusted.?[0]);
+    // The HOME state itself reads the HOME store once, as its own store.
+    const home_state = try fixture.path(arena, ".ymir");
+    const own = try effective(arena, io, home_state, fixture.base, repo, .{});
+    try testing.expectEqualStrings("a.example", own.hosts.?[0]);
+    // Another tree has no consent in either store.
+    const other = try effective(arena, io, state, fixture.base, try fixture.path(arena, "other"), .{});
+    try testing.expect(!other.trusted);
+}
+
+test "workspace trust: an accepted-host list is bounded before it is decoded" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(null, try decode_hosts(arena, "null"));
+    const two = (try decode_hosts(arena, "[\"a.example\",\"b.example:22\"]")).?;
+    try testing.expectEqual(@as(usize, 2), two.len);
+    try testing.expectEqualStrings("b.example:22", two[1]);
+    try testing.expectEqual(@as(usize, 0), (try decode_hosts(arena, "[]")).?.len);
+    // One host over the count.
+    var many: std.Io.Writer.Allocating = .init(arena);
+    try many.writer.writeByte('[');
+    for (0..layers.SHARED_HOSTS_MAX + 1) |i| {
+        if (i > 0) try many.writer.writeByte(',');
+        try many.writer.writeAll("\"h\"");
+    }
+    try many.writer.writeByte(']');
+    try testing.expectError(error.BadHosts, decode_hosts(arena, many.written()));
+    // One byte over the size.
+    const long = try arena.alloc(u8, HOSTS_BYTES_MAX + 1);
+    @memset(long, ' ');
+    long[0] = '[';
+    long[long.len - 1] = ']';
+    try testing.expectError(error.BadHosts, decode_hosts(arena, long));
+    for ([_][]const u8{ "", "{}", "[1]", "\"a\"", "[\"a\"] x", "null null" }) |bad| {
+        try testing.expectError(error.BadHosts, decode_hosts(arena, bad));
+    }
 }
 
 test "workspace trust: trust records the shared file's hosts; a new trust replaces them; a process-only root accepts every host" {

@@ -57,8 +57,9 @@ fn project_tree(h: *host.Host, root: []const u8) !layers.Tree {
     }
     if (h.config.state_root.len == 0) return .untrusted;
     const arena = h.arena.allocator();
-    const store = try host.paths.join(arena, .native, &.{ h.config.state_root, trust.STORE_FILE });
-    return (try trust.check(arena, h.io, store, root, h.config.trust_roots)).tree();
+    const roots = h.config.trust_roots;
+    const home = h.config.home;
+    return (try trust.effective(arena, h.io, h.config.state_root, home, root, roots)).tree();
 }
 
 fn read(h: *host.Host, ref: host.Ref, id: []const u8, root: []const u8, raw: []const u8) !void {

@@ -30,6 +30,7 @@ const records = @import("records.zig");
 const session_module = host.session_module;
 const fd_module = host.fd_module;
 const TimerId = @import("../loop/timers.zig").TimerId;
+const trust = @import("../settings/trust.zig");
 
 pub const READY_TIMEOUT_NS: u64 = 60 * std.time.ns_per_s;
 pub const IDLE_EXIT_NS: u64 = 10 * std.time.ns_per_min;
@@ -38,8 +39,6 @@ pub const REAP_GRACE_NS: u64 = 5 * std.time.ns_per_s;
 pub const EXIT_WAIT_NS: u64 = 200 * std.time.ns_per_ms;
 /// Client messages kept while a runner starts; past it a request gets overloaded.
 pub const BACKLOG_MAX: u32 = 1024;
-/// The most bytes of a runner's accepted hosts that the host keeps for its workers.
-pub const TRUST_HOSTS_BYTES_MAX: u32 = 64 * 1024;
 pub const BACKLOG_BYTES_MAX: u32 = 2 * frame.OUTPUT_BYTES_MAX;
 /// Bytes queued for one runner; past it a request gets overloaded.
 pub const RUNNER_OUT_BYTES: u32 = 2 * frame.OUTPUT_BYTES_MAX;
@@ -432,7 +431,8 @@ fn keep_hosts(h: *Host, entry: *Runner, params: []const Member) void {
         .array, .null => {},
         .object, .string, .number, .true, .false => return,
     }
-    if (hosts.value.len > TRUST_HOSTS_BYTES_MAX) return;
+    // The list is bounded in bytes and in count before the host keeps a copy.
+    _ = trust.decode_hosts(h.arena.allocator(), hosts.value) catch return;
     entry.trust_hosts = h.gpa.dupe(u8, hosts.value) catch &.{};
 }
 

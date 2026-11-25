@@ -3804,28 +3804,14 @@ fn workspace_trust_of(
     home: []const u8,
     folder: []const u8,
 ) std.mem.Allocator.Error!trust.Answer {
-    const store_path = layout.file(arena, paths.Os.native, trust.STORE_FILE) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .trusted = false, .root = "", .failure = .store_unreadable },
-        };
-    const answer = try trust.check(
+    const answer = try trust.effective(
         arena,
         io,
-        store_path,
+        layout.root,
+        home,
         folder,
         .from_env(environ_map),
     );
-    if (!answer.trusted and answer.failure == null and answer.root.len > 0) {
-        // A private state also takes the explicit consent of the HOME store. A store that gave
-        // no answer stays a refusal: it is never read again as another layout.
-        const home_state = try std.fs.path.join(arena, &.{ home, ".ymir" });
-        if (!paths.equal(.native, layout.root, home_state)) {
-            if (try trust.reference_consent(arena, io, home, answer.root)) {
-                return .{ .trusted = true, .root = answer.root };
-            }
-        }
-    }
     if (answer.failure) |failure| std.log.warn(
         "workspace trust: {s}: the working tree is not trusted",
         .{failure.text()},
@@ -3919,13 +3905,10 @@ fn worker_hosts(
     environ_map: *const std.process.Environ.Map,
 ) std.mem.Allocator.Error!?[]const []const u8 {
     const text = environ_map.get("YMIR_TRUST_HOSTS") orelse return &.{};
-    const hosts = std.json.parseFromSliceLeaky(?[]const []const u8, arena, text, .{}) catch |err|
-        switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return &.{},
-        };
-    const list = hosts orelse return null;
-    return list[0..@min(list.len, @import("../settings/layers.zig").SHARED_HOSTS_MAX)];
+    return trust.decode_hosts(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadHosts => return &.{},
+    };
 }
 
 /// Is `grant` the working-tree root of each of `folders`?
@@ -10443,6 +10426,56 @@ fn test_trust_store(path: [:0]const u8, sql: [:0]const u8) !void {
     var db = try sqlite.Db.open(path, .read_write);
     defer db.close();
     try db.exec(sql);
+}
+
+test "workspace trust: a session with a private state keeps the HOME consent's hosts" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "repo/.ymir");
+    try tmp.dir.createDirPath(io, "state");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.ymir/settings.json",
+        .data = "{\"net_allow\": [\"a.example\"]}",
+    });
+    const base = try paths.real_path(arena, io, try tmp.dir.realPathFileAlloc(io, ".", arena));
+    const root = try std.fs.path.join(arena, &.{ base, "repo" });
+    try test_git_init(arena, root);
+    const home_store = try std.fs.path.join(arena, &.{ base, ".ymir", trust.STORE_FILE });
+    _ = try trust.trust(arena, io, home_store, root, 1);
+    const layout: paths.StateLayout = .{
+        .root = try std.fs.path.join(arena, &.{ base, "state" }),
+        .settings_file = &.{},
+    };
+    var env: std.process.Environ.Map = .init(arena);
+    defer env.deinit();
+    const answer = try workspace_trust_of(arena, io, &layout, &env, base, root);
+    try testing.expect(answer.trusted);
+    try testing.expectEqual(@as(usize, 1), answer.hosts.?.len);
+    try testing.expectEqualStrings("a.example", answer.hosts.?[0]);
+    // A worker's list from its parent: bounded before it is decoded.
+    try env.put("YMIR_TRUST_HOSTS", "[\"a.example\"]");
+    try testing.expectEqualStrings("a.example", (try worker_hosts(arena, &env)).?[0]);
+    try env.put("YMIR_TRUST_HOSTS", "null");
+    try testing.expect((try worker_hosts(arena, &env)) == null);
+    // Under the count, over the bytes: 200 hosts of 400 bytes each.
+    var long: std.Io.Writer.Allocating = .init(arena);
+    try long.writer.writeByte('[');
+    for (0..200) |i| {
+        if (i > 0) try long.writer.writeByte(',');
+        try long.writer.writeByte('"');
+        try long.writer.splatByteAll('a', 400);
+        try long.writer.writeByte('"');
+    }
+    try long.writer.writeByte(']');
+    try testing.expect(long.written().len > trust.HOSTS_BYTES_MAX);
+    try env.put("YMIR_TRUST_HOSTS", long.written());
+    try testing.expectEqual(@as(usize, 0), (try worker_hosts(arena, &env)).?.len);
 }
 
 /// Makes `folder` a new Git repository, so its working-tree root is itself.
