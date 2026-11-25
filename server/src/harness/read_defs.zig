@@ -539,6 +539,9 @@ fn read_answer(
         "read takes at most {d} symbols",
         .{NAMES_MAX},
     );
+    // A folder that does not open reads as a file that does not open, as the reference's stat.
+    if (stat.kind == .directory) files.open_check(context.io, full, .directory) catch |err|
+        return files.open_error(arena, context, "read", full, err);
     const kind = stat.kind;
     const region = args.int("region");
     var unknown: ?[]const u8 = null;

@@ -2115,6 +2115,25 @@ pub fn kind_of_path(io: Io, full: []const u8) ?Io.File.Kind {
     return stat.kind;
 }
 
+pub const OpenCheckError = Io.Dir.OpenError || Io.File.OpenError;
+
+/// Opens a folder or a file that stats and closes it again. The stat of the reference opens the
+/// path, so a path that stats but does not open (mode 000) fails as its stat: with the open
+/// error. Other kinds (a pipe, a socket) are not opened: an open can block on them.
+pub fn open_check(io: Io, full: []const u8, kind: Io.File.Kind) OpenCheckError!void {
+    switch (kind) {
+        .directory => {
+            var dir = try Io.Dir.cwd().openDir(io, full, .{ .iterate = true });
+            dir.close(io);
+        },
+        .file => {
+            const file = try Io.Dir.cwd().openFile(io, full, .{});
+            file.close(io);
+        },
+        else => {},
+    }
+}
+
 /// A search root as grep and find check it before they search: its kind, or the failure that
 /// names a root that is not there (with the nearest folder that exists) or, for find, a root
 /// that is no folder. A missing root is not a result with no match.
@@ -2138,6 +2157,11 @@ fn search_root(
             .{ shown, missing_path.word(err), near },
         ) };
     };
+    open_check(context.io, full, stat.kind) catch |err| return .{ .failed = try fail(
+        arena,
+        "search path \"{s}\": {s}; verify the path before searching",
+        .{ shown, missing_path.word(err) },
+    ) };
     if (directory and stat.kind != .directory) return .{ .failed = try fail(
         arena,
         "find path \"{s}\" is not a directory; use its parent directory and a filename pattern",
@@ -5550,18 +5574,31 @@ test "harness files: scoped find reports failures from its admission walk" {
     const locked = try find(arena, &fixture.context, Args.parse(arena,
         \\{"path":"locked","pattern":"*"}
     ), false, search);
+    // A readable root with a folder inside that does not open: the walk fails after the root check.
+    try fixture.put("nest/locked/file", "x");
+    try fixture.tmp.dir.setFilePermissions(io, "nest/locked", .fromMode(0), .{});
+    defer fixture.tmp.dir.setFilePermissions(io, "nest/locked", .fromMode(0o700), .{}) catch
+        unreachable;
+    const nested = try find(arena, &fixture.context, Args.parse(arena,
+        \\{"path":"nest","pattern":"*"}
+    ), false, search);
     try fixture.put("open/trigger", "x");
     const stopped_find = try find(arena, &fixture.context, Args.parse(arena,
         \\{"path":"open","pattern":"*"}
     ), false, search);
     try testing.expect(locked.failed);
     try testing.expect(stopped_find.failed);
-    try testing.expectEqualStrings(try arena.print("cannot list {s}/locked: {s}", .{
+    try testing.expectEqualStrings("search path \"locked\": Permission_Denied; verify the path " ++
+        "before searching", locked.text);
+    // The root check fails before a backend runs: no backend answered.
+    try testing.expectEqualStrings("", locked.details_json);
+    try testing.expect(nested.failed);
+    try testing.expectEqualStrings(try arena.print("cannot list {s}/nest/locked: {s}", .{
         fixture.context.root, missing_path.word(error.AccessDenied),
-    }), locked.text);
+    }), nested.text);
     try testing.expectEqualStrings("search cancelled", stopped_find.text);
     const details = "{\"search\":\"odin\",\"wanted\":\"rg\"}";
-    try testing.expectEqualStrings(details, locked.details_json);
+    try testing.expectEqualStrings(details, nested.details_json);
     try testing.expectEqualStrings(details, stopped_find.details_json);
 }
 
@@ -5600,10 +5637,42 @@ test "harness files: find failures report the backend that answered" {
         .{ .searcher = &searcher, .stop = .{ .io = io } },
     );
     try testing.expect(folder.failed);
-    try testing.expectEqualStrings(try arena.print("cannot list {s}/locked: {s}", .{
+    try testing.expectEqualStrings("search path \"locked\": Permission_Denied; verify the path " ++
+        "before searching", folder.text);
+    // The root check fails before a backend runs: no backend answered.
+    try testing.expectEqualStrings("", folder.details_json);
+    // A readable root with a folder inside that does not open: the walk answers and fails.
+    try fixture.put("nest/locked/file", "x");
+    try fixture.tmp.dir.setFilePermissions(io, "nest/locked", .fromMode(0), .{});
+    defer fixture.tmp.dir.setFilePermissions(io, "nest/locked", .fromMode(0o700), .{}) catch
+        unreachable;
+    const nested = try find(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"*\",\"path\":\"nest\"}"),
+        false,
+        .{ .searcher = &searcher, .stop = .{ .io = io } },
+    );
+    try testing.expect(nested.failed);
+    try testing.expectEqualStrings(try arena.print("cannot list {s}/nest/locked: {s}", .{
         fixture.context.root, missing_path.word(error.AccessDenied),
-    }), folder.text);
-    try testing.expectEqualStrings("{\"search\":\"odin\"}", folder.details_json);
+    }), nested.text);
+    try testing.expectEqualStrings("{\"search\":\"odin\"}", nested.details_json);
+    // The rg arm on the same folder.
+    searcher.set_order(.rg);
+    const nested_rg = try find(
+        arena,
+        &fixture.context,
+        Args.parse(arena, "{\"pattern\":\"*\",\"path\":\"nest\"}"),
+        false,
+        .{ .searcher = &searcher, .stop = .{ .io = io } },
+    );
+    try testing.expect(nested_rg.failed);
+    try testing.expectEqualStrings(
+        "search failed (exit 2): ./locked: Permission denied (os error 13)",
+        nested_rg.text,
+    );
+    try testing.expectEqualStrings("{\"search\":\"rg\"}", nested_rg.details_json);
 }
 
 test "harness files: rg deadline after EOF and folder listing failures reach the caller" {
@@ -7111,4 +7180,52 @@ test "read: a limit below 1 shows no line, a limit over the default shows more" 
     try fixture.put("a", &many);
     const long = try fixture.call(read, "{\"path\":\"a\",\"offset\":1,\"limit\":5000}", false);
     try testing.expect(std.mem.startsWith(u8, long.text, "path: a\nlines: 1-5000 of 40000\n"));
+}
+test "harness files: a search root or a folder read that does not open fails as the stat" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.put("d000/x.odin", "package p\nTarget :: 1\n");
+    try fixture.put("f000.odin", "package p\nTarget :: 1\n");
+    const closed = [_][]const u8{ "d000", "f000.odin" };
+    for (closed) |path| try fixture.tmp.dir.setFilePermissions(testing.io, path, .fromMode(0), .{});
+    defer for (closed) |path| {
+        fixture.tmp.dir.setFilePermissions(testing.io, path, .fromMode(0o755), .{}) catch {};
+    };
+    // A user who reads every file (root) opens them.
+    if (fixture.tmp.dir.openFile(testing.io, "f000.odin", .{})) |file| {
+        file.close(testing.io);
+        return error.SkipZigTest;
+    } else |_| {}
+    const Case = struct { tool: enum { grep, find }, args: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .tool = .grep, .args = "{\"path\":\"d000\",\"pattern\":\"Target\"}", .want = "d000" },
+        .{ .tool = .find, .args = "{\"path\":\"d000\",\"pattern\":\"*.odin\"}", .want = "d000" },
+        .{
+            .tool = .grep,
+            .args = "{\"path\":\"f000.odin\",\"pattern\":\"Target\"}",
+            .want = "f000.odin",
+        },
+        .{
+            .tool = .find,
+            .args = "{\"path\":\"f000.odin\",\"pattern\":\"*.odin\"}",
+            .want = "f000.odin",
+        },
+    };
+    for (cases) |case| {
+        const got = switch (case.tool) {
+            .grep => try fixture.search(grep, case.args, false),
+            .find => try fixture.search(find, case.args, false),
+        };
+        try testing.expect(got.failed);
+        const want = try fixture.arena_state.allocator().print(
+            "search path \"{s}\": Permission_Denied; verify the path before searching",
+            .{case.want},
+        );
+        try testing.expectEqualStrings(want, got.text);
+    }
+    const symbol = try fixture.call(read, "{\"path\":\"d000\",\"symbol\":\"Target\"}", false);
+    try testing.expect(symbol.failed);
+    try testing.expectEqualStrings("cannot read d000: Permission_Denied", symbol.text);
 }

@@ -2349,7 +2349,8 @@ test "harness: grep, find and read recovery fail on a file or folder they cannot
                     .direct,
                 );
                 try testing.expect(got.failed);
-                try testing.expect(std.mem.find(u8, got.text, bad_file) != null);
+                try testing.expectEqualStrings("search path \"local/unreadable.odin\": " ++
+                    "Permission_Denied; verify the path before searching", got.text);
             }
         }
     }
