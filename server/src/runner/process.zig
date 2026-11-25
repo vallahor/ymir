@@ -2367,6 +2367,15 @@ const PartsFeed = struct {
             answer = .{ .trusted = true, .root = "" };
             launch_root = feed.admitted_root;
         }
+        if (answer.trusted) {
+            // The files load only from the admitted tree: a launch folder that is another tree
+            // now gives no file of that tree, as an untrusted tree gives none.
+            const tree_now = try launch_tree(arena, feed.io, feed.launch);
+            if (!paths.equal(.native, tree_now, launch_root)) {
+                answer = .{ .trusted = false, .root = tree_now };
+                launch_root = feed.launch;
+            }
+        }
         parts.instructions = try instructions_of(
             arena,
             feed.io,
@@ -4019,15 +4028,10 @@ fn instructions_of(
         if (try instruction_of(arena, io, path, &.{})) |item| try list.append(arena, item);
     }
     // Untrusted: neither the reported tree nor the launch folder's own tree gives a file.
-    // Trusted: `launch_root` is the admitted tree; a launch folder that is another tree now
-    // gives no file of that tree.
-    var blocked: [2][]const u8 = .{ "", "" };
-    if (!answer.trusted) {
-        blocked = .{ if (answer.root.len > 0) answer.root else launch, launch_root };
-    } else {
-        const tree_now = try launch_tree(arena, io, launch);
-        if (!paths.equal(.native, tree_now, launch_root)) blocked = .{ tree_now, launch };
-    }
+    const blocked: [2][]const u8 = if (answer.trusted)
+        .{ "", "" }
+    else
+        .{ if (answer.root.len > 0) answer.root else launch, launch_root };
     for (0..count) |index| {
         const dir = dirs[count - index - 1];
         if (std.mem.eql(u8, dir, skip) or under_any(dir, &blocked)) continue;
