@@ -247,6 +247,11 @@ local RESULTS = {
   { "bash_data_ok", bash_data("printf yes", 10), { want = { '"ok":true', '"exit":0' } } },
   { "bash_data_bad", bash_data("exit 7", 10), { want = { '"ok":false', '"exit":7' } } },
   { "bash_data_timeout", bash_data("sleep 3", 1), { want = { '"timed_out":true' } } },
+  { "io_reuse_300", 'local first; for i=1,300 do local f=assert(io.tmpfile()); ' ..
+    'assert(f:write(tostring(i))); assert(f:seek("set",0)); ' ..
+    'assert(f:read("*a")==tostring(i)); assert(f:close()); first=first or f end; ' ..
+    'assert(io.type(first)=="closed file"); text("300 files read and closed")',
+    { want = { "300 files read and closed" } } },
   { "io_open_read", 'local f = assert(io.open("f", "rb")); text(f:read("*a")); f:close()',
     { tree = { f = "read fixture" }, want = { "read fixture" } } },
   { "io_write_close", 'local f = assert(io.open("f", "w")); f:write("changed"); ' ..

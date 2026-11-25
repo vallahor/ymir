@@ -100,14 +100,18 @@ test "codemode os: a signed exit keeps the failure on the outer call" {
     }
 }
 
-test "codemode io: closed local files still count toward the run limit" {
+test "codemode io: reused file slots keep closed tables separate" {
     var memory: std.heap.ArenaAllocator = .init(testing.allocator);
     defer memory.deinit();
     const arena = memory.allocator();
     var fake: Fake = .{ .arena = arena };
     var stop: std.atomic.Value(bool) = .init(false);
     const source =
-        \\for i=1,253 do assert(io.tmpfile()):close() end
+        \\local first = assert(io.tmpfile()); assert(first:close())
+        \\for i=1,300 do local f=assert(io.tmpfile()); assert(f:close()) end
+        \\local keep={}; for i=1,253 do keep[i]=assert(io.tmpfile()) end
+        \\assert(io.type(first)=='closed file' and io.type(keep[1])=='file')
+        \\assert(not pcall(first.write,first,'old'))
         \\local f, why, code = io.tmpfile()
         \\assert(f == nil and code == 24); return why
     ;

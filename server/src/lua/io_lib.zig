@@ -39,7 +39,9 @@ pub fn setup(ev: *Eval) Error!void {
     };
     for (methods) |m| try lib.set_fn(ev, st.methods, m[0], m[1]);
     try cm_io.init(&st.core, ev.arena);
-    for (st.core.files.items) |_| _ = try new_table(ev);
+    for (0..st.core.files.items.len) |i| {
+        _ = try new_table(ev, @fromBackingInt(@as(u32, @intCast(i))));
+    }
     const io = try value.new_table(&ev.o, ev.arena, 0, .none);
     try value.raw_set_str(&ev.o, ev.arena, ev.globals, "io", value.table_value(io));
     const fns = [_]struct { []const u8, value.Builtin }{
@@ -72,10 +74,9 @@ pub fn setup(ev: *Eval) Error!void {
     );
 }
 
-/// io_new_table: the table of the first core file without one (the newest after setup).
-fn new_table(ev: *Eval) Error!TableId {
+/// A fresh table for this slot. An older table cannot refer to the new file.
+fn new_table(ev: *Eval, id: FileId) Error!TableId {
     const st = &ev.io;
-    assert(st.tables.items.len < st.core.files.items.len);
     const t = try value.new_table(&ev.o, ev.arena, 0, .none);
     var k = NIL;
     while (value.table_next(&ev.o, st.methods, k)) |n| {
@@ -83,8 +84,9 @@ fn new_table(ev: *Eval) Error!TableId {
         k = n.k;
         try value.raw_set(&ev.o, ev.arena, t, n.k, n.v);
     }
-    const id: FileId = @fromBackingInt(@as(u32, @intCast(st.tables.items.len)));
-    try st.tables.append(ev.arena, t);
+    if (@backingInt(id) == st.tables.items.len) {
+        try st.tables.append(ev.arena, t);
+    } else st.tables.items[@backingInt(id)] = t;
     try st.ids.put(ev.arena, t, id);
     return t;
 }
@@ -106,7 +108,7 @@ fn open_file(
 ) Error!union(enum) { t: TableId, fail: cm_io.Fail } {
     switch (try cm_io.open_file(&ev.io.core, ev.arena, path, mode)) {
         .fail => |fl| return .{ .fail = fl },
-        .file => return .{ .t = try new_table(ev) },
+        .file => |id| return .{ .t = try new_table(ev, id) },
     }
 }
 
@@ -132,7 +134,7 @@ fn file_arg(ev: *Eval, args: []const Value, i: usize, name: []const u8) Error!Fi
     const v = lib.arg(args, i);
     if (v.kind == .table) {
         if (ev.io.ids.get(v.u.t)) |id| {
-            if (ev.io.core.get(id).closed) return eval.throw_at_caller(
+            if (table_of(ev, id) != v.u.t or ev.io.core.get(id).closed) return eval.throw_at_caller(
                 ev,
                 "attempt to use a closed file",
             );
@@ -273,7 +275,8 @@ fn lines_read(ev: *Eval, f: FuncId, closes: bool) Error![]const Value {
     const index = ev.o.native_index(@backingInt(f));
     const vals = ev.o.natives.items(.vals)[index];
     const id = ev.io.ids.get(vals[0].u.t).?;
-    if (ev.io.core.get(id).closed) return eval.throw_at_caller(ev, "file is already closed");
+    if (table_of(ev, id) != vals[0].u.t or ev.io.core.get(id).closed)
+        return eval.throw_at_caller(ev, "file is already closed");
     const r = try read_from(ev, id, vals, 1, "lines");
     if ((r.len == 0 or r[0].kind == .nil) and closes) _ = try close_file(ev, id, false);
     return r;
@@ -383,7 +386,8 @@ fn io_type(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     const v = args[0];
     if (v.kind == .table) {
         if (ev.io.ids.get(v.u.t)) |id| {
-            const s = if (ev.io.core.get(id).closed) "closed file" else "file";
+            const closed = table_of(ev, id) != v.u.t or ev.io.core.get(id).closed;
+            const s = if (closed) "closed file" else "file";
             return lib.ret1(ev, try value.str_copy(&ev.o, ev.arena, s));
         }
     }
@@ -439,7 +443,7 @@ fn io_popen(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     }
     switch (try cm_io.popen(&ev.io.core, ev.arena, command)) {
         .fail => |fl| return result_fail(ev, fl),
-        .file => return lib.ret1(ev, value.table_value(try new_table(ev))),
+        .file => |id| return lib.ret1(ev, value.table_value(try new_table(ev, id))),
     }
 }
 
@@ -447,7 +451,7 @@ fn io_tmpfile(ev: *Eval, args: []const Value, _: FuncId) Error![]const Value {
     _ = args;
     return switch (try cm_io.tmpfile(&ev.io.core, ev.arena)) {
         .fail => |fl| result_fail(ev, fl),
-        .file => lib.ret1(ev, value.table_value(try new_table(ev))),
+        .file => |id| lib.ret1(ev, value.table_value(try new_table(ev, id))),
     };
 }
 

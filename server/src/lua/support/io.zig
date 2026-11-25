@@ -24,8 +24,10 @@ pub const EFBIG: i64 = 27; // past FILE_MAX
 pub const ESPIPE: i64 = 29; // seek of a stream
 /// The largest position a seek or write reaches in a buffer (IO_FILE_MAX).
 pub const FILE_MAX: usize = 64 * 1024 * 1024;
-/// Closed handles keep their identity for io.type. Count them until the run ends.
+/// Three standard streams and the file slots in use at once.
 const FILE_HANDLES_MAX = 256;
+/// Each Lua file table keeps its identity, even when its core slot is reused.
+const FILE_IDENTITIES_MAX = 1 << 24;
 const HANDLE_LIMIT: Fail = .{ .msg = "io: file handle limit reached", .errno = 24 };
 /// L_MAXLENNUM: the longest numeral read with "n".
 pub const READ_NUMBER_MAX: usize = 200;
@@ -68,6 +70,7 @@ pub const Io = struct {
     env: ?*const std.process.Environ.Map = null,
     /// The host's tools in place of `sys` (codemode), or null.
     effects: ?Effects = null,
+    identities: u32 = 0,
     files: std.ArrayList(File) = .empty,
     open: std.ArrayList(FileId) = .empty, // disk files stored at the end, in open order
     stdin: FileId = undefined,
@@ -77,6 +80,18 @@ pub const Io = struct {
     output: FileId = undefined,
     line: std.ArrayList(u8) = .empty, // stdout's unfinished line
     tmp_count: u32 = 0,
+
+    fn next_slot(io: *const Io) ?FileId {
+        if (io.identities >= FILE_IDENTITIES_MAX) return null;
+        for (io.files.items, 0..) |file, i| {
+            if (!file.closed) continue;
+            const id: FileId = @fromBackingInt(@as(u32, @intCast(i)));
+            // A closed default must still return its original table.
+            if (id != io.input and id != io.output) return id;
+        }
+        if (io.files.items.len == FILE_HANDLES_MAX) return null;
+        return @fromBackingInt(@as(u32, @intCast(io.files.items.len)));
+    }
 
     /// The file of id. The pointer lives until the next `add`.
     pub fn get(io: *Io, id: FileId) *File {
@@ -98,13 +113,15 @@ pub fn init(io: *Io, arena: Allocator) Allocator.Error!void {
 
 /// A new file, its path and data copied: its id.
 pub fn add(io: *Io, arena: Allocator, f: File, data: []const u8) Allocator.Error!FileId {
-    assert(io.files.items.len < FILE_HANDLES_MAX);
+    const id = io.next_slot().?;
     var nf = f;
     nf.path = try arena.dupe(u8, f.path);
     nf.data = .empty;
     try nf.data.appendSlice(arena, data);
-    const id: FileId = @fromBackingInt(@as(u32, @intCast(io.files.items.len)));
-    try io.files.append(arena, nf);
+    if (@backingInt(id) == io.files.items.len) {
+        try io.files.append(arena, nf);
+    } else io.files.items[@backingInt(id)] = nf;
+    io.identities += 1;
     return id;
 }
 
@@ -248,7 +265,7 @@ pub fn open_file(
     mode: []const u8,
 ) Effects.Error!Opened {
     assert(mode_ok(mode));
-    if (io.files.items.len >= FILE_HANDLES_MAX) return .{ .fail = HANDLE_LIMIT };
+    if (io.next_slot() == null) return .{ .fail = HANDLE_LIMIT };
     const plus = mode.len > 1 and mode[1] == '+';
     const m = mode[0];
     var f: File = .{
@@ -535,7 +552,7 @@ pub fn seek(f: *File, whence: ?SeekOrigin, offset: i64) Seek {
 
 /// io_popen: command run at once by the bash tool (effects only); the pipe reads its text.
 pub fn popen(io: *Io, arena: Allocator, command: []const u8) Effects.Error!Opened {
-    if (io.files.items.len >= FILE_HANDLES_MAX) return .{ .fail = HANDLE_LIMIT };
+    if (io.next_slot() == null) return .{ .fail = HANDLE_LIMIT };
     const fx = io.effects.?;
     const line = try cap(io, arena, .process, command);
     if (line.len > 0) return .{ .fail = .{ .msg = line, .errno = EACCES } };
@@ -555,7 +572,7 @@ pub fn os_execute(io: *Io, arena: Allocator, command: []const u8) Effects.Error!
 }
 
 pub fn tmpfile(io: *Io, arena: Allocator) Allocator.Error!Opened {
-    if (io.files.items.len >= FILE_HANDLES_MAX) return .{ .fail = HANDLE_LIMIT };
+    if (io.next_slot() == null) return .{ .fail = HANDLE_LIMIT };
     return .{ .file = try add(
         io,
         arena,
