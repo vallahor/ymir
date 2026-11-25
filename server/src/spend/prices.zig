@@ -29,26 +29,49 @@ pub const RESPONSE_BYTES_MAX: u32 = 16 << 20;
 /// The context size of the list's older `context_over_200k` field.
 pub const LEGACY_CONTEXT_THRESHOLD: i64 = 200_000;
 
-pub const CURRENCY = "USD";
-pub const UNIT = "per_million_tokens";
-
+pub const Currency = enum { USD };
+pub const Unit = enum { per_million_tokens };
 pub const Kind = enum { manual, fetched };
 pub const State = enum { valid, estimated };
 
-pub const Price = struct {
-    provider: []const u8,
-    model: []const u8,
-    kind: Kind,
-    /// Empty for a manual row; the list's URL for a fetched one.
-    source_url: []const u8,
-    /// Milliseconds since the epoch; a manual row may use 0.
-    fetched_at: i64,
-    state: State = .valid,
-    snapshot: []const u8,
-};
+pub const Price = PriceRow(false);
+pub const PriceInput = PriceRow(true);
+
+fn PriceRow(comptime input: bool) type {
+    return struct {
+        provider: []const u8,
+        model: []const u8,
+        kind: Kind,
+        /// Empty for a manual row; the list's URL for a fetched one.
+        source_url: []const u8,
+        /// Milliseconds since the epoch; a manual row may use 0.
+        fetched_at: i64,
+        currency: if (input) []const u8 else Currency = if (input) @tagName(Currency.USD) else .USD,
+        unit: if (input) []const u8 else Unit = if (input)
+            @tagName(Unit.per_million_tokens)
+        else
+            .per_million_tokens,
+        state: State = .valid,
+        snapshot: []const u8,
+    };
+}
+
+fn decode_price(input: PriceInput) error{BadValue}!Price {
+    return .{
+        .provider = input.provider,
+        .model = input.model,
+        .kind = input.kind,
+        .source_url = input.source_url,
+        .fetched_at = input.fetched_at,
+        .state = input.state,
+        .snapshot = input.snapshot,
+        .currency = std.meta.stringToEnum(Currency, input.currency) orelse return error.BadValue,
+        .unit = std.meta.stringToEnum(Unit, input.unit) orelse return error.BadValue,
+    };
+}
 
 /// What one refresh read: the rows, or the one-line reason it read none.
-pub const Parsed = union(enum) { rows: []Price, failure: []const u8 };
+pub const Parsed = union(enum) { rows: []PriceInput, failure: []const u8 };
 
 /// The network side of a refresh: one URL to its bytes, at most `bytes_max`.
 pub const Source = struct {
@@ -143,7 +166,7 @@ pub fn parse(arena: Allocator, text: []const u8, fetched_at: i64) Allocator.Erro
     };
     if (root != .object or root.object.count() == 0)
         return .{ .failure = "the price list has no providers" };
-    var rows: std.ArrayList(Price) = .empty;
+    var rows: std.ArrayList(PriceInput) = .empty;
     var providers = root.object.iterator();
     while (providers.next()) |provider| {
         const models = member(provider.value_ptr.*, "models");
@@ -359,11 +382,15 @@ pub fn replace_fetched(
     db: Db,
     scratch: Allocator,
     source_url: []const u8,
-    rows: []const Price,
+    inputs: []const PriceInput,
     cancel: ?*const std.atomic.Value(bool),
 ) Error!void {
     if (cancelled(cancel)) return error.Cancelled;
-    if (!source_valid(source_url) or rows.len == 0 or rows.len > ROWS_MAX) return error.BadValue;
+    if (!source_valid(source_url)) return error.BadValue;
+    if (inputs.len == 0 or inputs.len > ROWS_MAX) return error.BadValue;
+    const rows = try scratch.alloc(Price, inputs.len);
+    defer scratch.free(rows);
+    for (inputs, rows) |input, *row| row.* = try decode_price(input);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     defer seen.deinit(scratch);
     try seen.ensureTotalCapacity(scratch, @intCast(rows.len));
@@ -418,21 +445,24 @@ fn cancelled(cancel: ?*const std.atomic.Value(bool)) bool {
 
 const INSERT_SQL = "INSERT INTO model_price (provider, model, kind, source_url, currency, unit, " ++
     "fetched_at, state, snapshot) " ++
-    "VALUES (?, ?, ?, ?, '" ++ CURRENCY ++ "', '" ++ UNIT ++ "', ?, ?, ?)";
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 fn bind_row(statement: sqlite.Statement, row: Price) sqlite.Error!void {
     try statement.bind_text(1, row.provider);
     try statement.bind_text(2, row.model);
     try statement.bind_text(3, @tagName(row.kind));
     try statement.bind_text(4, row.source_url);
-    try statement.bind_int(5, row.fetched_at);
-    try statement.bind_text(6, @tagName(row.state));
-    try statement.bind_text(7, row.snapshot);
+    try statement.bind_text(5, @tagName(row.currency));
+    try statement.bind_text(6, @tagName(row.unit));
+    try statement.bind_int(7, row.fetched_at);
+    try statement.bind_text(8, @tagName(row.state));
+    try statement.bind_text(9, row.snapshot);
 }
 
 /// Sets a person's price for a provider and model; it wins over every fetched row. `scratch`
 /// is used for the check only.
-pub fn put_manual(db: Db, scratch: Allocator, price: Price) Error!void {
+pub fn put_manual(db: Db, scratch: Allocator, input: PriceInput) Error!void {
+    const price = try decode_price(input);
     if (price.kind != .manual) return error.BadValue;
     if (!try price_valid(scratch, price)) return error.BadValue;
     var statement = try db.prepare(INSERT_SQL ++
@@ -472,7 +502,7 @@ pub fn list(db: Db, arena: Allocator) Error![]Price {
 const LIST_ROWS_MAX: u32 = 4 * ROWS_MAX;
 
 const SELECT_SQL = "SELECT provider, model, kind, " ++
-    "source_url, fetched_at, state, snapshot FROM model_price";
+    "source_url, fetched_at, state, snapshot, currency, unit FROM model_price";
 
 fn row_read(statement: sqlite.Statement, arena: Allocator) Error!Price {
     const price: Price = .{
@@ -486,6 +516,9 @@ fn row_read(statement: sqlite.Statement, arena: Allocator) Error!Price {
             statement.column_text(5),
         ) orelse return error.BadValue,
         .snapshot = try arena.dupe(u8, statement.column_text(6)),
+        .currency = std.meta.stringToEnum(Currency, statement.column_text(7)) orelse
+            return error.BadValue,
+        .unit = std.meta.stringToEnum(Unit, statement.column_text(8)) orelse return error.BadValue,
     };
     if (!try price_valid(arena, price)) return error.BadValue;
     return price;
@@ -911,7 +944,7 @@ fn fixture(
     source_url: []const u8,
     fetched_at: i64,
     snapshot: []const u8,
-) Price {
+) PriceInput {
     return .{
         .provider = "provider",
         .model = model,
@@ -922,7 +955,7 @@ fn fixture(
     };
 }
 
-fn fetched(model: []const u8) Price {
+fn fetched(model: []const u8) PriceInput {
     return fixture(model, .fetched, CATALOG, 1, "{\"rates\":{\"input\":3,\"output\":15}}");
 }
 
@@ -935,9 +968,11 @@ fn expect_denominations(db: sqlite.Db) !void {
     try testing.expect(!try rows.step());
 }
 
-fn expect_price(expected: Price, actual: Price) !void {
+fn expect_price(expected: PriceInput, actual: Price) !void {
     try testing.expectEqualStrings(expected.provider, actual.provider);
     try testing.expectEqualStrings(expected.model, actual.model);
+    try testing.expectEqualStrings(expected.currency, @tagName(actual.currency));
+    try testing.expectEqualStrings(expected.unit, @tagName(actual.unit));
     try testing.expectEqual(expected.kind, actual.kind);
     try testing.expectEqualStrings(expected.source_url, actual.source_url);
     try testing.expectEqual(expected.fetched_at, actual.fetched_at);
@@ -1112,21 +1147,22 @@ test "spend prices: an invalid, repeated or cancelled set keeps the last rows" {
             replace_fetched(db, testing.allocator, CATALOG, &.{ initial, bad }, null),
         );
     }
-    var bad_rows: [6]Price = @splat(initial);
+    var bad_rows: [8]PriceInput = @splat(initial);
     bad_rows[0].provider = "";
     bad_rows[1].model = " ";
     bad_rows[2].fetched_at = 0;
     bad_rows[3].source_url = "https://different.example/prices";
     bad_rows[4].kind = .manual;
     bad_rows[5].source_url = "http://prices.example/catalog";
+    bad_rows[6].currency = "EUR";
+    bad_rows[7].unit = "per_token";
     for (bad_rows) |bad| {
         try testing.expectError(
             error.BadValue,
             replace_fetched(db, testing.allocator, CATALOG, &.{bad}, null),
         );
     }
-    // A Price has no currency or unit: only USD per million tokens can be written, and the
-    // table refuses any other.
+    // The table also refuses a direct insert with a different currency or unit.
     for ([_][:0]const u8{
         "INSERT INTO model_price VALUES ('provider','eur','fetched','" ++ CATALOG ++
             "','EUR','per_million_tokens',1,'valid','{}')",
