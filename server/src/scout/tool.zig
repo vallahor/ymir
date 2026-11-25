@@ -303,6 +303,9 @@ pub const Scout = struct {
             if (try w.changed(arena, index, body)) |change| {
                 batch.changes[batch.count] = change;
                 batch.count += 1;
+                // The private lookup key can contain secrets absent from the masked body.
+                const masked = try secret_mask.mask_watch(arena, change.notice, scout.secrets);
+                batch.changes[batch.count - 1].notice = masked.text;
             }
         }
         return batch;

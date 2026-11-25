@@ -1060,14 +1060,14 @@ test "scout watch: mask the delivered baseline and the changed notice" {
     defer state.deinit();
     const arena = state.allocator();
     const token = "ghp_" ++ "1234567890abcdefghijklmnopqrstuv12345678";
-    var files = [_]File{.{ .path = "file.md", .data = "# Alpha " ++ token ++ "\n" }};
+    var files = [_]File{.{ .path = token ++ ".md", .data = "# Alpha " ++ token ++ "\n" }};
     var fixture: Fixture = undefined;
     fixture.init(&files);
     defer fixture.deinit();
     var watches: tool.Watches = .{ .gpa = testing.allocator, .io = testing.io };
     defer watches.clear();
     fixture.scout.watches = &watches;
-    const args = "{\"path\":\"file.md\",\"watch\":true}";
+    const args = "{\"path\":\"" ++ token ++ ".md\",\"watch\":true}";
     const result = try fixture.scout.call(arena, args, false);
     try testing.expect(!result.failed);
     try testing.expect(std.mem.find(u8, result.text, "[secret: github_token]") != null);
@@ -1080,6 +1080,7 @@ test "scout watch: mask the delivered baseline and the changed notice" {
     try testing.expect(std.mem.find(u8, changed[0], "Bravo") != null);
     try testing.expect(std.mem.find(u8, changed[0], "[secret: github_token]") != null);
     try testing.expect(std.mem.find(u8, changed[0], token) == null);
+    try testing.expect(std.mem.find(u8, watches.items[0].key, token) != null);
 }
 
 test "scout watch: refresh ignores CR and navigation changes but keeps delivered bytes" {

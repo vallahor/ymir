@@ -2142,6 +2142,7 @@ fn account(
 
 fn refresh_scout(native: *Native, arena: Allocator) TurnError!void {
     const scout = native.watch_scout orelse return;
+    native.config.secrets_refresh.run();
     var batch = try scout.stage(arena, native.gate, &native.stop);
     defer batch.deinit();
     for (batch.changes[0..batch.count]) |*change| {
